@@ -96,12 +96,22 @@ fn child_fixture() {
             };
             let mut recorder = store.start("long-lecture", fmt).unwrap();
             let mut second = vec![0_i16; 16_000];
+            let mut sync_times = Vec::with_capacity(3600);
             for index in 0..3600 {
                 second.fill(index);
+                let start = Instant::now();
                 recorder.append_pcm(&second).unwrap();
+                sync_times.push(start.elapsed());
             }
             recorder.commit_segment(0, 16_000, "first second").unwrap();
-            fs::write(root.join("ready"), b"hour committed").unwrap();
+            sync_times.sort_unstable();
+            let metrics = format!(
+                "3600 one-second PCM commits: median {:?}, p95 {:?}",
+                sync_times[1799], sync_times[3419]
+            );
+            // Publish the timing receipt only when complete; the parent kills us as soon as it sees the name.
+            fs::write(root.join("timings"), metrics).unwrap();
+            fs::rename(root.join("timings"), root.join("ready")).unwrap();
             std::thread::sleep(Duration::from_secs(30));
             drop(recorder);
         }
@@ -208,7 +218,16 @@ fn recover_every_sample_of_one_hour_after_process_death() {
     child.0.kill().unwrap();
     assert!(!child.0.wait().unwrap().success());
     let store = Store::open(&root.0).unwrap();
+    let start = Instant::now();
     let mut take = store.recover("long-lecture").unwrap();
+    println!(
+        "{}; validated {} journal bytes on reopen in {:?}",
+        fs::read_to_string(root.0.join("ready")).unwrap(),
+        fs::metadata(root.0.join("capture-long-lecture.ulc"))
+            .unwrap()
+            .len(),
+        start.elapsed()
+    );
     assert_eq!(take.summary().state, State::Interrupted);
     assert_eq!(take.summary().frames, 57_600_000);
     let mut frames = 0_u64;
