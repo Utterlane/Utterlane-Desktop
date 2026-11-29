@@ -5,6 +5,7 @@ use std::sync::mpsc::Sender;
 
 mod bindings;
 mod pointer;
+pub mod reminders;
 pub use bindings::{Bindings, Chord};
 pub use pointer::PointerAnchor;
 
@@ -12,21 +13,31 @@ pub use pointer::PointerAnchor;
 mod win;
 #[cfg(windows)]
 pub use win::{
-    PlatformActions, capture_target, configure_hud, copy_text, insert_text, place_picker,
-    pointer_anchor, show_hud,
+    PlatformActions, capture_target, configure_hud, copy_text, hud_work_area, insert_text,
+    place_picker, pointer_anchor, show_hud,
 };
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
-pub use mac::{PlatformActions, copy_text, place_picker, pointer_anchor};
+pub use mac::{HudAction, HudCaptureState, MacHudPanel, PlatformActions, copy_text, place_picker, pointer_anchor};
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "mac/hud_controls.rs"]
+mod mac_hud_controls;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(any(target_os = "linux", all(windows, test)))]
+mod linux_portal;
 #[cfg(any(target_os = "linux", all(test, windows)))]
 #[cfg_attr(all(windows, test), allow(dead_code))]
 // Compile the actual X11 queries but run only the in-process routing tests on this host.
 mod x11;
 #[cfg(target_os = "linux")]
-pub use x11::{PlatformActions, copy_text, pointer_anchor};
+pub use linux::PlatformActions;
+#[cfg(target_os = "linux")]
+pub use x11::{copy_text, pointer_anchor};
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[derive(Clone)]
 enum EventSink {
     Legacy(Sender<Intent>),
     Contextual(Sender<PlatformEvent>),
@@ -41,6 +52,8 @@ impl EventSink {
                     PlatformEvent::Action(intent) => intent,
                     PlatformEvent::HistoryPicker { .. } => Intent::Recents,
                     PlatformEvent::ShortcutStatus(_) => return,
+                    #[cfg(target_os = "linux")]
+                    PlatformEvent::TrayAvailable => return,
                 });
             }
             Self::Contextual(sender) => {
@@ -86,6 +99,9 @@ pub enum PlatformEvent {
     },
     /// Replaces the failure list after a keyboard-layout change or loss of the native shortcut service.
     ShortcutStatus(Vec<(Shortcut, String)>),
+    /// The Linux watcher now lists our item and reports a live tray host.
+    #[cfg(target_os = "linux")]
+    TrayAvailable,
 }
 
 /// An ephemeral snapshot; never persist it or use it after app restart. Contains no window titles or field contents.
@@ -136,12 +152,23 @@ pub struct Availability {
     pub tray_available: bool,
 }
 
+/// No trustworthy usable rectangle is available for this window. Let the native toolkit place it instead of assuming a primary display at (0, 0).
+#[cfg(not(windows))]
+pub fn hud_work_area(
+    _: &(impl raw_window_handle::HasWindowHandle + ?Sized),
+) -> io::Result<[f32; 4]> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "The HUD monitor's usable work area is unavailable",
+    ))
+}
+
 #[cfg(not(windows))]
 fn hud_unavailable() -> io::Error {
     #[cfg(target_os = "macos")]
     let reason = "Interactive nonactivating floating controls require a nonactivating NSPanel created as such; the supplied Iced NSWindow can become key.";
     #[cfg(target_os = "linux")]
-    let reason = "This desktop has no verified nonactivating surface for the supplied Iced window. The floating controls remain hidden.";
+    let reason = "This Iced window has no verified nonactivating surface. An X11 override-redirect window bypasses window management but cannot preserve keyboard delivery under PointerRoot focus; Wayland requires compositor support.";
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let reason = "Nonactivating floating controls are unavailable on this desktop.";
     io::Error::new(io::ErrorKind::Unsupported, reason)

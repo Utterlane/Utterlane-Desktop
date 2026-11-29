@@ -862,6 +862,11 @@ impl App {
             return Task::none();
         }
         let event = match event {
+            #[cfg(target_os = "linux")]
+            PlatformEvent::TrayAvailable => {
+                self.workspace.can_tray = true;
+                return Task::none();
+            }
             PlatformEvent::HistoryPicker { target, pointer } => {
                 return self.open_picker(true, target, pointer);
             }

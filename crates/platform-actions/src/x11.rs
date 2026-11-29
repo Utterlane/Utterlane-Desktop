@@ -27,7 +27,7 @@ fn local_x11_display(
     display.starts_with(':').then(|| display.to_owned())
 }
 
-fn display() -> io::Result<String> {
+pub(crate) fn display() -> io::Result<String> {
     if ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
         .iter()
         .any(|key| std::env::var_os(key).is_some())
