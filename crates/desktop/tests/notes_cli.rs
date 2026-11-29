@@ -146,3 +146,28 @@ fn split_files_are_unique_and_never_adopt_or_overwrite_existing_files() {
         "Note: Hello, corrected."
     );
 }
+
+#[test]
+fn explicit_prepare_understands_versioned_plain_and_notes_ids_after_relaunch() {
+    let private = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let root = private.path();
+    ok(
+        root,
+        &[
+            "configure",
+            "folder",
+            dest.path().to_str().unwrap(),
+            "{date} ",
+        ],
+    );
+    for id in ["take-v2-946728000000000000", "notes-v2-946728060000000000"] {
+        take(root, id, "Saved words");
+        ok(root, &["prepare", id]);
+        ok(root, &["deliver", id, "--segments"]);
+        ok(root, &["deliver", id, "--segments"]);
+        let note = fs::read_to_string(dest.path().join(format!("{id}.md"))).unwrap();
+        assert!(note.starts_with("2000-01-0"), "{note}");
+        assert_eq!(note.matches("Saved words").count(), 1);
+    }
+}

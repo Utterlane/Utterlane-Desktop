@@ -7,6 +7,7 @@ use super::{
     CaptureSource, EngineSelection, HourlyReminder, InputError, InputFormat, InputStatus, PcmSink,
     RecordingAwareness, RunningTake, Take, publish_new,
 };
+use crate::retention::RetentionPolicy;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -75,7 +76,7 @@ fn journal_id(id: &str, index: usize) -> String {
 }
 
 fn validate(receipt: &TrackReceipt, id: &str) -> io::Result<()> {
-    if receipt.version != 1
+    if !matches!(receipt.version, 1 | 2)
         || receipt.take_id != id
         || !(1..=MAX_ROUTES).contains(&receipt.tracks.len())
         || receipt
@@ -379,6 +380,16 @@ impl Prepared {
         sources: &[CaptureSource],
         language: Option<&str>,
     ) -> io::Result<Self> {
+        Self::new_with_retention(root, id, sources, language, None)
+    }
+
+    fn new_with_retention(
+        root: &Path,
+        id: &str,
+        sources: &[CaptureSource],
+        language: Option<&str>,
+        retention: Option<RetentionPolicy>,
+    ) -> io::Result<Self> {
         let dir = group_dir(root, id)?;
         if !(1..=MAX_ROUTES).contains(&sources.len()) {
             return Err(invalid("a group requires 1–16 distinct routes"));
@@ -386,7 +397,7 @@ impl Prepared {
         let wall = SystemTime::now();
         let epoch = Instant::now();
         let receipt = TrackReceipt {
-            version: 1,
+            version: if retention.is_some() { 2 } else { 1 },
             take_id: id.to_owned(),
             started_unix_ms: wall
                 .duration_since(UNIX_EPOCH)
@@ -405,6 +416,10 @@ impl Prepared {
                 .collect(),
         };
         validate(&receipt, id)?;
+        let document = match retention {
+            Some(policy) => super::capture_consent::route_document(&receipt, policy)?,
+            None => serde_json::to_value(&receipt)?,
+        };
         let _namespace = namespace_lock(root)?;
         for track in &receipt.tracks {
             match fs::symlink_metadata(root.join(format!("capture-{}.ulc", track.journal_id))) {
@@ -423,7 +438,7 @@ impl Prepared {
         File::open(root)?.sync_all()?;
         let owner = File::create_new(dir.join("owner.lock"))?;
         owner.try_lock()?;
-        publish(&dir.join("routes.json"), &receipt)?;
+        publish(&dir.join("routes.json"), &document)?;
         // One bounded metadata queue for the whole group. Even a stalled timing filesystem cannot block a device callback or a journal writer. Mapping is already durable before opening a device.
         let issues: Vec<_> = sources
             .iter()
@@ -589,6 +604,27 @@ impl MultiTrackTake {
             &sources,
             selection.as_ref().and_then(|s| s.language.as_deref()),
         )?;
+        Self::open_group(root, group, selection)
+    }
+
+    /// Publish retention and the ordered routes in the same create-only operation, before any device can deliver a frame. The language is frozen even when no model is ready.
+    pub fn start_with_retention(
+        root: &Path,
+        id: &str,
+        sources: Vec<CaptureSource>,
+        selection: Option<EngineSelection>,
+        language: Option<&str>,
+        retention: RetentionPolicy,
+    ) -> io::Result<Self> {
+        let group = Prepared::new_with_retention(root, id, &sources, language, Some(retention))?;
+        Self::open_group(root, group, selection)
+    }
+
+    fn open_group(
+        root: &Path,
+        group: Prepared,
+        selection: Option<EngineSelection>,
+    ) -> io::Result<Self> {
         let handles = group.open(|index, route, mut timeline| {
             let ended = group.end_observer(index);
             let selection = if index == 0 { selection.clone() } else { None };
@@ -766,6 +802,49 @@ mod tests {
     use super::*;
     use crate::recording::{self, InputFormat, PcmSink};
     use std::sync::Barrier;
+
+    #[test]
+    fn versioned_registration_freezes_consent_before_the_first_frame() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "meeting-v2-123";
+        let policy = crate::settings::Settings {
+            keep_history: false,
+            keep_audio: true,
+            ..Default::default()
+        }
+        .retention_policy(false);
+        let group = Prepared::new_with_retention(
+            root.path(),
+            id,
+            &[CaptureSource::Input(None)],
+            Some("fr"),
+            Some(policy),
+        )
+        .unwrap();
+        assert_eq!(load_receipt(root.path(), id).unwrap(), group.receipt);
+        assert_eq!(
+            super::super::capture_consent::read(root.path(), id).unwrap(),
+            Some(policy)
+        );
+        assert_eq!(group.receipt.language.as_deref(), Some("fr"));
+        assert!(!root.path().join(format!("capture-{id}.ulc")).exists());
+        let mut sink = group.sink(root.path(), 0, None).unwrap();
+        sink.accept(
+            InputFormat {
+                channels: 1,
+                sample_rate: 16000,
+            },
+            &[7; 320],
+        )
+        .unwrap();
+        drop(sink);
+        drop(group);
+        assert!(recording::inspect(root.path(), id).unwrap().can_export());
+        assert_eq!(
+            super::super::capture_consent::read(root.path(), id).unwrap(),
+            Some(policy)
+        );
+    }
 
     #[test]
     fn concurrent_sources_keep_independent_samples_formats_times_and_a_failed_route() {

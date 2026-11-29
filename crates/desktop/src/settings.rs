@@ -37,7 +37,9 @@ pub struct Settings {
     pub import_max_mb: Option<f64>,
     pub lecture_keep_transcript: bool,
     pub lecture_keep_audio_tracks: bool,
+    /// Retain older saved preferences. The process-per-call adapter always unloads immediately; it cannot honor a resident interval.
     pub idle_unload_minutes: Option<u32>,
+    /// Force a new pass after Stop even when the entire durable input is accounted for by committed live recognition.
     pub final_decode: bool,
     pub vocabulary: Vec<(String, String)>,
     /// None until the user explicitly chooses an existing external notebook or folder.
@@ -64,7 +66,7 @@ impl Default for Settings {
             import_max_mb: None,
             lecture_keep_transcript: false,
             lecture_keep_audio_tracks: false,
-            idle_unload_minutes: Some(20),
+            idle_unload_minutes: Some(0),
             final_decode: false,
             vocabulary: Vec::new(),
             notes: None,

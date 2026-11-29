@@ -1,16 +1,20 @@
 //! Best-effort local captions on the source frame clock. Only the capture writer publishes recognized text, after a successful journal commit. This worker never owns the recorder or opens a microphone.
 
 use crate::transcription::EngineSelection;
-use local_asr::{AsrError, CrispAsr};
+use local_asr::{AsrError, Cancellation, CrispAsr};
 use std::{
     io,
     sync::{
         Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     },
     thread,
 };
 use utterlane_audio_input::InputFormat;
+
+mod final_decode;
+pub use final_decode::StoppedLiveCoverage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LivePhase {
@@ -40,7 +44,7 @@ pub struct SkippedRange {
 #[derive(Debug, Clone)]
 pub struct LiveStatus {
     pub phase: LivePhase,
-    /// Can remain true briefly after Stop while a previously started native inference finishes. Its late output will never be committed.
+    /// True until the owned decoder exits. The capture finalizer joins it after native device release.
     pub worker_running: bool,
     pub latest: Option<LiveSegment>,
     pub committed_segments: u64,
@@ -55,26 +59,38 @@ pub struct LiveStatus {
 }
 
 #[derive(Clone, Debug)]
-pub struct LiveMonitor(Arc<Mutex<LiveStatus>>);
+pub struct LiveMonitor(Arc<MonitorState>);
+
+#[derive(Debug)]
+struct MonitorState {
+    status: Mutex<LiveStatus>,
+    selection: Option<EngineSelection>,
+    /// On the same frame clock as the journal; updated by the sole audio consumer before Stop completes.
+    last_nonzero_end: AtomicU64,
+}
 
 impl LiveMonitor {
-    fn new() -> Self {
-        Self(Arc::new(Mutex::new(LiveStatus {
-            phase: LivePhase::Preparing,
-            worker_running: true,
-            latest: None,
-            committed_segments: 0,
-            captured_frames: 0,
-            committed_frames: 0,
-            skipped_frames: 0,
-            pending_frames: 0,
-            last_skipped: None,
-            error: None,
-        })))
+    fn new(selection: Option<&EngineSelection>) -> Self {
+        Self(Arc::new(MonitorState {
+            selection: selection.cloned(),
+            last_nonzero_end: AtomicU64::new(0),
+            status: Mutex::new(LiveStatus {
+                phase: LivePhase::Preparing,
+                worker_running: true,
+                latest: None,
+                committed_segments: 0,
+                captured_frames: 0,
+                committed_frames: 0,
+                skipped_frames: 0,
+                pending_frames: 0,
+                last_skipped: None,
+                error: None,
+            }),
+        }))
     }
 
     fn state(&self) -> MutexGuard<'_, LiveStatus> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.0.status.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Safe to retain after Stop. The lock covers only counters and the latest caption, never audio I/O or inference.
@@ -149,7 +165,9 @@ enum Outcome {
 pub(crate) struct Live {
     pub(crate) monitor: LiveMonitor,
     sender: Option<SyncSender<Window>>,
-    results: Receiver<Outcome>,
+    results: Option<Receiver<Outcome>>,
+    cancellation: Cancellation,
+    worker: Option<thread::JoinHandle<()>>,
     partial: Vec<i16>,
     quiet_frames: usize,
     has_signal: bool,
@@ -159,8 +177,10 @@ impl Live {
     pub(crate) fn start(selection: EngineSelection) -> Self {
         let (sender, work) = mpsc::sync_channel(1);
         let (send_result, results) = mpsc::sync_channel(2);
-        let monitor = LiveMonitor::new();
+        let monitor = LiveMonitor::new(Some(&selection));
         let observer = monitor.clone();
+        let cancellation = Cancellation::default();
+        let decoder = cancellation.clone();
         // Even probing the selected CLI is asynchronous. Failure to start this optional worker never vetoes the recording.
         let worker = thread::Builder::new()
             .name("utterlane-live-asr".into())
@@ -173,18 +193,22 @@ impl Live {
                 }
                 let _exited = Exited(&observer);
                 // Keep the channels alive until the specific error is published; a concurrent drain must not replace it with a generic disconnection.
-                if let Err(e) = recognize(selection, &work, &send_result, &observer) {
+                if let Err(e) = recognize(selection, &work, &send_result, &observer, decoder) {
                     observer.fail(e.to_string());
                 }
             });
-        if let Err(e) = worker {
-            monitor.fail(format!("Start live recognition worker: {e}"));
-            monitor.state().worker_running = false;
-        }
+        let worker = worker
+            .map_err(|e| {
+                monitor.fail(format!("Start live recognition worker: {e}"));
+                monitor.state().worker_running = false;
+            })
+            .ok();
         Self {
             monitor,
             sender: Some(sender),
-            results,
+            results: Some(results),
+            cancellation,
+            worker,
             partial: Vec::new(),
             quiet_frames: 0,
             has_signal: false,
@@ -206,11 +230,15 @@ impl Live {
         let silence = hz.saturating_mul(55).div_ceil(100).max(1);
         let start_of_block = end - (pcm.len() / channels) as u64;
         let mut copied = 0;
+        let mut last_nonzero = None;
         let mut frames = self.partial.len() / channels;
         for (i, frame) in pcm.chunks_exact(channels).enumerate() {
             frames += 1;
             let peak = frame.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
             self.has_signal |= peak != 0;
+            if peak != 0 {
+                last_nonzero = Some(start_of_block + i as u64 + 1);
+            }
             self.quiet_frames = if peak <= 256 {
                 self.quiet_frames + 1
             } else {
@@ -256,6 +284,12 @@ impl Live {
             }
         }
         self.partial.extend_from_slice(&pcm[copied..]);
+        if let Some(end) = last_nonzero {
+            self.monitor
+                .0
+                .last_nonzero_end
+                .store(end, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn drain(&mut self, mut commit: impl FnMut(&LiveSegment) -> io::Result<()>) {
@@ -263,7 +297,7 @@ impl Live {
             return;
         }
         loop {
-            match self.results.try_recv() {
+            match self.results.as_ref().unwrap().try_recv() {
                 Ok(Outcome::Recognized(segment)) => {
                     if let Err(e) = commit(&segment) {
                         self.monitor
@@ -289,6 +323,8 @@ impl Live {
 
     fn disable(&mut self) {
         self.sender = None;
+        self.cancellation.cancel();
+        self.results.take();
         self.partial.clear();
         self.monitor.settle(false);
     }
@@ -296,8 +332,14 @@ impl Live {
 
 impl Drop for Live {
     fn drop(&mut self) {
-        // No join and no recorder reference in the worker: an already-started native process may finish, but cannot publish or restart this take.
         self.monitor.settle(true);
+        // A decoder can be blocked waiting for a window, sending a finished caption, writing PCM, or waiting on the native process. Release each before joining.
+        self.sender.take();
+        self.results.take();
+        self.cancellation.cancel();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -306,8 +348,10 @@ fn recognize(
     windows: &Receiver<Window>,
     results: &SyncSender<Outcome>,
     monitor: &LiveMonitor,
+    cancellation: Cancellation,
 ) -> Result<(), AsrError> {
-    let mut engine = CrispAsr::new(&selection.executable, &selection.model)?;
+    let mut engine =
+        CrispAsr::new_with_cancellation(&selection.executable, &selection.model, cancellation)?;
     if let Some(language) = selection.language {
         engine = engine.with_language(&language)?;
     }
@@ -315,7 +359,7 @@ fn recognize(
         return Ok(());
     }
     for window in windows {
-        // Stop detaches the current native inference. Rapid stop/start cycles must not accumulate concurrent model loads in memory. The next take keeps recording even if the old CLI is still finishing.
+        // A new capture does not wait for the preceding finalizer to reap its decoder.
         static LIVE_ENGINE: Mutex<()> = Mutex::new(());
         let _slot = match LIVE_ENGINE.try_lock() {
             Ok(slot) => slot,
@@ -371,11 +415,13 @@ mod tests {
         // Keep the worker's input channel full. No recognizer, real or simulated, supplies a transcript in this test.
         let (tx, rx) = mpsc::sync_channel(1);
         let (_replies, results) = mpsc::sync_channel(2);
-        let monitor = LiveMonitor::new();
+        let monitor = LiveMonitor::new(None);
         let mut live = Live {
             monitor: monitor.clone(),
             sender: Some(tx),
-            results,
+            results: Some(results),
+            cancellation: Cancellation::default(),
+            worker: None,
             partial: Vec::new(),
             quiet_frames: 0,
             has_signal: false,
