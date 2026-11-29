@@ -1,0 +1,339 @@
+use super::*;
+use capture_store::PcmFormat;
+use std::process::Command;
+
+#[test]
+fn completed_managed_job_never_resurrects_expired_text_from_a_legacy_filename() {
+    use crate::retention;
+    let temp = tempfile::tempdir().unwrap();
+    let jobs = JobStore::open(temp.path()).unwrap();
+    let selection = EngineSelection {
+        executable: temp.path().join("missing.exe"),
+        model: temp.path().join("missing.gguf"),
+        language: None,
+    };
+    let job = jobs.enqueue_take("expired", &selection).unwrap();
+    let result = JobResult {
+        raw: "original".into(),
+        corrected: "corrected".into(),
+        recovery_warning: None,
+    };
+    let policy = Settings::default().retention_policy(false);
+    retention::publish_result(temp.path(), &job.id, policy, 100, &result).unwrap();
+    assert_eq!(jobs.get(&job.id).unwrap().status, JobStatus::Completed);
+    let dir = jobs.directory(&job.id).unwrap();
+    fs::write(
+        dir.join("result.json"),
+        serde_json::to_vec(&result).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(jobs.result(&job.id).unwrap(), None);
+    let err = jobs
+        .run(&job.id, &Vocabulary::new(&[]).unwrap())
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+}
+
+#[test]
+fn only_the_speaker_lock_owner_can_clean_interrupted_speaker_exports() {
+    let temp = tempfile::tempdir().unwrap();
+    let jobs = JobStore::open(temp.path()).unwrap();
+    let selection = EngineSelection {
+        executable: temp.path().join("absent.exe"),
+        model: temp.path().join("absent.gguf"),
+        language: None,
+    };
+    let job = jobs.enqueue_take("test", &selection).unwrap();
+    let private = jobs.directory(&job.id).unwrap();
+    let work = private.join("speaker-work");
+    private_directory(&work).unwrap();
+    fs::write(work.join("pass-0123456789ab.wav"), b"interrupted temporary").unwrap();
+    fs::write(work.join("unrelated.wav"), b"unrelated").unwrap();
+    let lock = lock_worker(&private, "speaker.lock").unwrap();
+    jobs.scan().unwrap();
+    assert!(work.join("pass-0123456789ab.wav").exists());
+    let empty = JobResult {
+        raw: String::new(),
+        corrected: String::new(),
+        recovery_warning: None,
+    };
+    assert_eq!(
+        jobs.run_speaker_labels(&job.id, &selection.model, &empty)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(lock);
+    jobs.scan().unwrap();
+    assert!(!work.join("pass-0123456789ab.wav").exists());
+    assert_eq!(fs::read(work.join("unrelated.wav")).unwrap(), b"unrelated");
+}
+
+#[test]
+fn speaker_worker_only_enriches_its_published_raw_words_and_preserves_both_inputs_on_failure() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let canonical = sandbox.path().canonicalize().unwrap();
+    let root = canonical.as_path();
+    let executable = root.join(format!("fixture{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        Command::new("rustc")
+            .args(["--edition=2024", "--crate-name", "speaker_fixture"])
+            .arg(Path::new(file!()).with_file_name("fixture_cli.rs"))
+            .arg("-o")
+            .arg(&executable)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let model = root.join("test.gguf");
+    fs::write(&model, b"GGUF").unwrap();
+    let speaker = ModelArtifact {
+        id: "fixture",
+        name: "Fixture",
+        kind: ModelKind::Speaker,
+        filename: "test.gguf",
+        url: "",
+        bytes: 4,
+        sha256: "b83633aa785344791618f2fddf131b010ea04912a60430760b070bad293f65bd",
+    };
+    let config = EngineSelection {
+        executable: executable.clone(),
+        model: model.clone(),
+        language: None,
+    };
+    let captures = Store::open(root).unwrap();
+    let mut recorder = captures
+        .start(
+            "meeting",
+            PcmFormat {
+                sample_rate: 16000,
+                channels: 1,
+            },
+        )
+        .unwrap();
+    recorder.append_pcm(&[1, 2, 3]).unwrap();
+    drop(recorder); // Labeling must use the same verified prefix, even when a recording never finalized.
+    let audio = root.join("original.wav");
+    captures
+        .recover("meeting")
+        .unwrap()
+        .write_wav(&mut File::create(&audio).unwrap())
+        .unwrap();
+    let journal = root.join("capture-meeting.ulc");
+    let original_audio = fs::read(&audio).unwrap();
+    let original_journal = fs::read(&journal).unwrap();
+    let jobs = JobStore::open(root).unwrap();
+    let imported = jobs.enqueue_file(&audio, &config).unwrap();
+    let meeting = jobs.enqueue_take("meeting", &config).unwrap();
+    for job in [&imported, &meeting] {
+        let empty = JobResult {
+            raw: "unpublished".into(),
+            corrected: "unpublished".into(),
+            recovery_warning: None,
+        };
+        assert!(jobs.run_speaker_labels(&job.id, &model, &empty).is_err());
+        let result = jobs
+            .run(
+                &job.id,
+                &Vocabulary::new(&[("Bonjour".into(), "Corrected".into())]).unwrap(),
+            )
+            .unwrap();
+        assert_ne!(result.corrected, result.raw);
+        let dir = jobs.directory(&job.id).unwrap();
+        let result_bytes = fs::read(dir.join("result.json")).unwrap();
+        let labels = || jobs.label_with_artifact(&job.id, &model, &result, &speaker);
+        assert!(jobs.speaker_labels(&job.id, &result).unwrap().is_none());
+        // The real entry rejects this synthetic model even though it has a GGUF header.
+        assert!(
+            jobs.spawn_speaker_labels(&job.id, model.clone(), result.clone())
+                .unwrap()
+                .join()
+                .unwrap()
+                .is_err()
+        );
+        fs::write(root.join("mismatch"), []).unwrap();
+        let mismatch = labels().unwrap_err();
+        assert!(
+            mismatch
+                .to_string()
+                .contains("match the retained transcript"),
+            "{mismatch}"
+        );
+        assert!(jobs.speaker_labels(&job.id, &result).unwrap().is_none());
+        assert_eq!(fs::read(dir.join("result.json")).unwrap(), result_bytes);
+        assert!(
+            fs::read_dir(dir.join("speaker-work"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        fs::remove_file(root.join("mismatch")).unwrap();
+        let core_lock = lock_job(&dir).unwrap();
+        fs::write(dir.join("working.wav"), b"core-owned").unwrap();
+        let got = labels().unwrap();
+        drop(core_lock);
+        assert_eq!(fs::read(dir.join("working.wav")).unwrap(), b"core-owned");
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            (
+                got[0].speaker,
+                got[0].start_ms,
+                got[0].end_ms,
+                got[0].text.as_str()
+            ),
+            (Some(1), 0, 100, "Bonjour.")
+        );
+        assert_eq!((got[1].speaker, got[1].text.as_str()), (None, "世界。"));
+        assert_eq!(jobs.speaker_labels(&job.id, &result).unwrap().unwrap(), got);
+        assert!(jobs.speaker_labels(&job.id, &empty).is_err());
+        assert_eq!(
+            jobs.run_speaker_labels(&job.id, &root.join("missing.gguf"), &result)
+                .unwrap(),
+            got
+        );
+        assert!(
+            !fs::read_to_string(dir.join("speaker-labels.json"))
+                .unwrap()
+                .contains("Bonjour")
+        );
+        assert_eq!(fs::read(dir.join("result.json")).unwrap(), result_bytes);
+        assert_eq!(fs::read(&audio).unwrap(), original_audio);
+        assert_eq!(fs::read(&journal).unwrap(), original_journal);
+    }
+    // Consent is recorded before work starts; neither a restart nor a broader worker preference may resurrect disabled text.
+    let default_policy = Settings::default().retention_policy(false);
+    let mut transient = default_policy;
+    transient.text = None;
+    let forgotten = jobs
+        .enqueue_file_with_retention(&audio, &config, transient)
+        .unwrap();
+    let reopened = JobStore::open(root).unwrap();
+    let immediate = reopened
+        .spawn_with_retention(&forgotten.id, Vocabulary::new(&[]).unwrap(), default_policy)
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap();
+    assert_eq!(immediate.raw, "Bonjour. 世界。");
+    assert_eq!(
+        reopened.get(&forgotten.id).unwrap().status,
+        JobStatus::Completed
+    );
+    assert!(reopened.result(&forgotten.id).unwrap().is_none());
+    assert!(
+        !jobs
+            .directory(&forgotten.id)
+            .unwrap()
+            .join("result.json")
+            .exists()
+    );
+    assert_eq!(
+        reopened
+            .run(&forgotten.id, &Vocabulary::new(&[]).unwrap())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AlreadyExists
+    );
+
+    // A managed retry after core model failure has both its source and its original retention decision.
+    let missing = EngineSelection {
+        executable: root.join("absent.exe"),
+        ..config.clone()
+    };
+    let managed = jobs
+        .enqueue_file_with_retention(&audio, &missing, default_policy)
+        .unwrap();
+    let vocabulary = Vocabulary::new(&[]).unwrap();
+    assert!(jobs.run(&managed.id, &vocabulary).is_err());
+    assert_eq!(jobs.get(&managed.id).unwrap().status, JobStatus::Pending);
+    jobs.reselect(&managed.id, &config).unwrap();
+    let result = jobs.run(&managed.id, &vocabulary).unwrap();
+    assert_eq!(jobs.result(&managed.id).unwrap(), Some(result.clone()));
+    assert!(
+        !jobs
+            .directory(&managed.id)
+            .unwrap()
+            .join("result.json")
+            .exists()
+    );
+
+    // Simulate interruption after publication of the first text but before the completion marker. A retry must return the same text that History will read.
+    let interrupted = jobs
+        .enqueue_file_with_retention(&audio, &config, default_policy)
+        .unwrap();
+    let original = JobResult {
+        raw: "First pass".into(),
+        corrected: "First pass".into(),
+        recovery_warning: None,
+    };
+    retention::publish_result(
+        root,
+        &interrupted.id,
+        default_policy,
+        unix_now().unwrap(),
+        &original,
+    )
+    .unwrap();
+    fs::remove_file(
+        jobs.directory(&interrupted.id)
+            .unwrap()
+            .join("retention-v1")
+            .join("completed"),
+    )
+    .unwrap();
+    assert_eq!(jobs.run(&interrupted.id, &vocabulary).unwrap(), original);
+    assert_eq!(jobs.result(&interrupted.id).unwrap(), Some(original));
+    let got = jobs
+        .label_with_artifact(&managed.id, &model, &result, &speaker)
+        .unwrap();
+    assert_eq!(
+        jobs.speaker_labels(&managed.id, &result).unwrap(),
+        Some(got)
+    );
+    retention::expire(root, &managed.id, u64::MAX).unwrap();
+    assert!(jobs.speaker_labels(&managed.id, &result).unwrap().is_none());
+    assert!(
+        !jobs
+            .directory(&managed.id)
+            .unwrap()
+            .join("speaker-labels.json")
+            .exists()
+    );
+
+    let changed = jobs.enqueue_file(&audio, &config).unwrap();
+    let result = jobs.run(&changed.id, &vocabulary).unwrap();
+    let mut other_audio = original_audio.clone();
+    other_audio.extend_from_slice(b"changed external file");
+    fs::write(&audio, &other_audio).unwrap();
+    let error = jobs
+        .label_with_artifact(&changed.id, &model, &result, &speaker)
+        .unwrap_err();
+    assert!(error.to_string().contains("changed"), "{error}");
+    assert!(jobs.speaker_labels(&changed.id, &result).unwrap().is_none());
+    assert_eq!(jobs.result(&changed.id).unwrap().unwrap(), result);
+    assert_eq!(fs::read(&audio).unwrap(), other_audio);
+
+    // Statistics should not require keeping the original recording. Three interleaved channels here make one frame.
+    let mut timed = captures
+        .start(
+            "dictation-timed",
+            PcmFormat {
+                sample_rate: 16_000,
+                channels: 3,
+            },
+        )
+        .unwrap();
+    timed.append_pcm(&[1, 2, 3]).unwrap();
+    timed.finish().unwrap();
+    let timed_job = jobs
+        .enqueue_take_with_retention("dictation-timed", &config, default_policy)
+        .unwrap();
+    jobs.run(&timed_job.id, &vocabulary).unwrap();
+    crate::recording::discard(root, "dictation-timed").unwrap();
+    let reopened = JobStore::open(root).unwrap();
+    assert_eq!(
+        reopened.get(&timed_job.id).unwrap().recorded_duration,
+        Some(std::time::Duration::from_nanos(62_500))
+    );
+    assert_eq!(reopened.get(&imported.id).unwrap().recorded_duration, None);
+}

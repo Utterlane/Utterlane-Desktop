@@ -1,9 +1,19 @@
+use crate::retention::{RetentionPolicy, RetentionWindow};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
 };
+
+/// `None` follows the system default for this source kind. An output is never silently replaced by a microphone.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioRoute {
+    Input(Option<String>),
+    Playback(Option<String>),
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -11,10 +21,22 @@ pub struct Settings {
     pub model: Option<PathBuf>,
     pub engine: Option<PathBuf>,
     pub microphone: Option<String>,
+    /// Missing mode entries inherit the legacy microphone, except Lecture which defaults to playback.
+    pub capture_routes: BTreeMap<String, Vec<AudioRoute>>,
+    pub recognition_language: Option<String>,
+    pub meeting_speaker_labels: bool,
     pub onboarding_complete: bool,
     pub start_cue: bool,
     pub auto_hud: bool,
+    /// Preserve the original setting name and existing users' transcript opt-out.
     pub keep_history: bool,
+    pub text_retention: RetentionWindow,
+    pub keep_audio: bool,
+    pub audio_retention: RetentionWindow,
+    pub import_max_seconds: Option<f64>,
+    pub import_max_mb: Option<f64>,
+    pub lecture_keep_transcript: bool,
+    pub lecture_keep_audio_tracks: bool,
     pub idle_unload_minutes: Option<u32>,
     pub final_decode: bool,
     pub vocabulary: Vec<(String, String)>,
@@ -28,10 +50,20 @@ impl Default for Settings {
             model: None,
             engine: None,
             microphone: None,
+            capture_routes: BTreeMap::new(),
+            recognition_language: None,
+            meeting_speaker_labels: false,
             onboarding_complete: false,
             start_cue: true,
             auto_hud: true,
             keep_history: true,
+            text_retention: RetentionWindow::OneHour,
+            keep_audio: false,
+            audio_retention: RetentionWindow::OneHour,
+            import_max_seconds: None,
+            import_max_mb: None,
+            lecture_keep_transcript: false,
+            lecture_keep_audio_tracks: false,
             idle_unload_minutes: Some(20),
             final_decode: false,
             vocabulary: Vec::new(),
@@ -41,25 +73,39 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The CLI recorder and Notes command create a durable recovery journal. Respect the legacy opt-out before opening a device or creating a pending speech job.
     pub fn require_history(&self) -> io::Result<()> {
         if !self.keep_history {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "History is off. Recording and transcription require durable local storage in this build.",
-            ));
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "History is off. The command-line recorder and speech jobs require durable local storage."));
         }
         Ok(())
     }
 
+    pub fn retention_policy(&self, lecture: bool) -> RetentionPolicy {
+        RetentionPolicy {
+            text: (self.keep_history && (!lecture || self.lecture_keep_transcript))
+                .then_some(self.text_retention),
+            audio: (self.keep_audio && (!lecture || self.lecture_keep_audio_tracks))
+                .then_some(self.audio_retention),
+            import_max_seconds: self.import_max_seconds,
+            import_max_mb: self.import_max_mb,
+        }
+    }
+
     pub fn load(root: &Path) -> io::Result<Self> {
         match fs::File::open(root.join("settings.json")) {
-            Ok(file) => Ok(serde_json::from_reader(file)?),
+            Ok(file) => {
+                let settings: Self = serde_json::from_reader(file)?;
+                settings.retention_policy(false).validate()?;
+                Ok(settings)
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error),
         }
     }
 
     pub fn save(&self, root: &Path) -> io::Result<()> {
+        self.retention_policy(false).validate()?;
         // Never truncate the only copy of a user's dictionary. Publish the fully
         // written replacement in the same directory, avoiding cross-volume moves.
         let mut next = tempfile::NamedTempFile::new_in(root)?;

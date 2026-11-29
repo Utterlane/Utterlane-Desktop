@@ -1,21 +1,40 @@
 //! Explicit, local speech jobs. A durable manifest is pending until a separately published, immutable result exists. Listing jobs never starts recognition.
 
-use crate::{settings::Settings, vocabulary::Vocabulary};
+use crate::{
+    retention::{self, RetentionPolicy},
+    settings::Settings,
+    vocabulary::Vocabulary,
+};
 use capture_store::{State, Store, Tail};
-use local_asr::CrispAsr;
+use local_asr::{CrispAsr, MODEL_CATALOG, ModelArtifact, ModelKind, SpeakerSegment};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     thread::{self, JoinHandle},
+    time::SystemTime,
 };
+
+#[cfg(test)]
+#[path = "../tests/speaker/worker.rs"]
+mod speaker_tests;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineSelection {
     pub executable: PathBuf,
     pub model: PathBuf,
     pub language: Option<String>,
+}
+
+impl EngineSelection {
+    fn engine(&self) -> io::Result<CrispAsr> {
+        let engine = CrispAsr::new(&self.executable, &self.model).map_err(io::Error::other)?;
+        match &self.language {
+            Some(language) => engine.with_language(language).map_err(io::Error::other),
+            None => Ok(engine),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +56,8 @@ pub struct Job {
     pub source: JobSource,
     pub selection: EngineSelection,
     pub status: JobStatus,
+    /// Duration of the verified primary journal prefix used for recognition. Absent for imports and older jobs without timing evidence.
+    pub recorded_duration: Option<std::time::Duration>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +71,122 @@ pub struct JobResult {
 struct Manifest {
     source: JobSource,
     selection: EngineSelection,
+    /// Snapshot at submission (or first explicit managed retry of a legacy pending job). Absence preserves the old publication contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retention: Option<RetentionPolicy>,
+    /// Old manifests have no file identity. Do not assume an external pathname still names the audio originally submitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    import_version: Option<ImportVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    primary_timing: Option<RecordedTiming>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RecordedTiming {
+    frames: u64,
+    sample_rate: u32,
+}
+
+impl RecordedTiming {
+    fn duration(&self) -> Option<std::time::Duration> {
+        let rate = u64::from(self.sample_rate);
+        let seconds = self.frames.checked_div(rate)?;
+        let nanos = (self.frames % rate) * 1_000_000_000 / rate;
+        Some(std::time::Duration::new(seconds, nanos as u32))
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct ImportVersion {
+    len: u64,
+    modified_ns: i128,
+    #[cfg(unix)]
+    #[serde(default)]
+    inode: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    #[serde(default)]
+    created: u64,
+}
+
+impl ImportVersion {
+    fn nanos(time: SystemTime) -> i128 {
+        // SystemTime's serde representation rejects dates before 1970. Such timestamps on a valid imported WAV must not prevent core transcription.
+        match time.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(duration) => duration.as_nanos() as i128,
+            Err(error) => -(error.duration().as_nanos() as i128),
+        }
+    }
+
+    fn from_metadata(meta: &fs::Metadata) -> io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
+        Ok(Self {
+            len: meta.len(),
+            modified_ns: Self::nanos(meta.modified()?),
+            #[cfg(unix)]
+            inode: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            #[cfg(windows)]
+            created: meta.creation_time(),
+        })
+    }
+}
+
+/// Keep only annotations. A second copy of the words would outlive the plain transcript's independent retention decision.
+#[derive(Serialize, Deserialize)]
+struct SpeakerReceipt {
+    job_id: String,
+    spans: Vec<SpeakerSpan>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SpeakerSpan {
+    start_ms: u64,
+    end_ms: u64,
+    speaker: Option<u8>,
+    text_bytes: usize,
+}
+
+impl SpeakerReceipt {
+    fn restore(self, id: &str, mut raw: &str) -> io::Result<Vec<SpeakerSegment>> {
+        let damaged =
+            || io::Error::new(io::ErrorKind::InvalidData, "Invalid speaker-label receipt.");
+        if self.job_id != id || !self.spans.iter().any(|span| span.speaker.is_some()) {
+            return Err(damaged());
+        }
+        let mut segments = Vec::new();
+        let mut previous_start = 0;
+        for span in self.spans {
+            if span.start_ms < previous_start
+                || span.start_ms >= span.end_ms
+                || span
+                    .speaker
+                    .is_some_and(|number| !(1..=8).contains(&number))
+            {
+                return Err(damaged());
+            }
+            let (text, rest) = raw
+                .trim_start()
+                .split_at_checked(span.text_bytes)
+                .ok_or_else(damaged)?;
+            if text.is_empty() || text.trim_end() != text {
+                return Err(damaged());
+            }
+            segments.push(SpeakerSegment {
+                start_ms: span.start_ms,
+                end_ms: span.end_ms,
+                speaker: span.speaker,
+                text: text.to_owned(),
+            });
+            previous_start = span.start_ms;
+            raw = rest;
+        }
+        if !raw.trim().is_empty() {
+            return Err(damaged());
+        }
+        Ok(segments)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -133,7 +270,7 @@ pub fn discover(path: &Path) -> io::Result<Discovery> {
     Ok(found)
 }
 
-fn check_wav(path: &Path) -> io::Result<()> {
+fn check_wav(path: &Path) -> io::Result<fs::Metadata> {
     if !path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
@@ -142,10 +279,11 @@ fn check_wav(path: &Path) -> io::Result<()> {
         return Err(invalid("Only regular .wav files are supported."));
     }
     let mut file = File::open(path)?;
+    let metadata = file.metadata()?;
     let mut riff = [0; 12];
     file.read_exact(&mut riff)?;
     let end = u64::from(u32::from_le_bytes(riff[4..8].try_into().unwrap())) + 8;
-    if &riff[..4] != b"RIFF" || &riff[8..] != b"WAVE" || end > file.metadata()?.len() {
+    if &riff[..4] != b"RIFF" || &riff[8..] != b"WAVE" || end > metadata.len() {
         return Err(invalid("Expected a finalized RIFF/WAVE file."));
     }
     let mut pos = 12;
@@ -193,7 +331,9 @@ fn check_wav(path: &Path) -> io::Result<()> {
         pos += size % 2;
     }
     match (block, data) {
-        (Some(block), Some(size)) if size > 0 && size.is_multiple_of(u64::from(block)) => Ok(()),
+        (Some(block), Some(size)) if size > 0 && size.is_multiple_of(u64::from(block)) => {
+            Ok(metadata)
+        }
         _ => Err(invalid("Missing or incomplete WAV audio frames.")),
     }
 }
@@ -218,8 +358,51 @@ impl JobStore {
     }
 
     pub fn enqueue_file(&self, path: &Path, selection: &EngineSelection) -> io::Result<Job> {
+        self.enqueue_file_inner(path, selection, None)
+    }
+
+    pub fn enqueue_file_with_retention(
+        &self,
+        path: &Path,
+        selection: &EngineSelection,
+        policy: RetentionPolicy,
+    ) -> io::Result<Job> {
+        policy.validate()?;
+        self.enqueue_file_inner(path, selection, Some(policy))
+    }
+
+    /// Archive only this job's original import. An external path is never accepted from a controller row; both checks run against the descriptor actually being copied, before publication.
+    pub fn archive_import_audio(
+        &self,
+        id: &str,
+        now: u64,
+    ) -> io::Result<retention::ArchiveOutcome> {
+        let dir = self.directory(id)?;
+        let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+        let JobSource::File(path) = manifest.source else {
+            return Err(invalid("Expected an imported file job."));
+        };
+        retention::archive_import_checked(&self.root, id, now, &path, |input| {
+            let expected = manifest.import_version.as_ref().ok_or_else(|| {
+                invalid("No verified source identity was recorded for this import.")
+            })?;
+            if &ImportVersion::from_metadata(&input.metadata()?)? != expected {
+                return Err(invalid(
+                    "The submitted audio changed; no archive was published.",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn enqueue_file_inner(
+        &self,
+        path: &Path,
+        selection: &EngineSelection,
+        retention: Option<RetentionPolicy>,
+    ) -> io::Result<Job> {
         let path = checked_path(path)?;
-        check_wav(&path)?;
+        let inspected = check_wav(&path)?;
         validate_selection(selection)?;
         let tmp = tempfile::Builder::new()
             .prefix("file-")
@@ -228,8 +411,11 @@ impl JobStore {
             tmp.path(),
             "job.json",
             &Manifest {
+                primary_timing: None,
+                import_version: ImportVersion::from_metadata(&inspected).ok(),
                 source: JobSource::File(path),
                 selection: selection.clone(),
+                retention,
             },
             false,
         )?;
@@ -240,6 +426,25 @@ impl JobStore {
 
     /// Repeated recovery of one take always returns the original job, even if settings have since changed. Use `reselect` for an intentional pending-job retry with new settings.
     pub fn enqueue_take(&self, take_id: &str, selection: &EngineSelection) -> io::Result<Job> {
+        self.enqueue_take_inner(take_id, selection, None)
+    }
+
+    pub fn enqueue_take_with_retention(
+        &self,
+        take_id: &str,
+        selection: &EngineSelection,
+        policy: RetentionPolicy,
+    ) -> io::Result<Job> {
+        policy.validate()?;
+        self.enqueue_take_inner(take_id, selection, Some(policy))
+    }
+
+    fn enqueue_take_inner(
+        &self,
+        take_id: &str,
+        selection: &EngineSelection,
+        retention: Option<RetentionPolicy>,
+    ) -> io::Result<Job> {
         if !(1..=100).contains(&take_id.len())
             || !take_id
                 .bytes()
@@ -257,8 +462,11 @@ impl JobStore {
         }
         validate_selection(selection)?;
         let manifest = Manifest {
+            primary_timing: None,
             source: JobSource::Take(take_id.to_owned()),
             selection: selection.clone(),
+            retention,
+            import_version: None,
         };
         match publish(&dir, "job.json", &manifest, false) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -305,12 +513,20 @@ impl JobStore {
         self.read_job(id).map(|(job, _)| job)
     }
 
-    /// Inspect the manifest and current result together, without moving or repairing any files.
+    /// Inspect without moving, repairing, or starting inference. A completed text-off or expired job stays completed; visible but malformed text leaves the source in recovery.
     pub fn read_job(&self, id: &str) -> io::Result<(Job, Option<JobResult>)> {
         let dir = self.directory(id)?;
-        let manifest: Manifest = serde_json::from_reader(File::open(dir.join("job.json"))?)?;
-        let (status, result) = match self.result(id) {
+        let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+        let now = unix_now()?;
+        let managed = retention::status(&self.root, id, now)?;
+        let payload = match &managed {
+            Some(_) => read_valid_result(retention::read_text(&self.root, id, now)),
+            None if manifest.retention.is_some() => Ok(None),
+            None => legacy_result(&dir),
+        };
+        let (status, result) = match payload {
             Ok(Some(result)) => (JobStatus::Completed, Some(result)),
+            Ok(None) if managed.is_some_and(|s| s.completed) => (JobStatus::Completed, None),
             Ok(None) => (JobStatus::Pending, None),
             Err(e) if e.kind() == io::ErrorKind::InvalidData => (JobStatus::DamagedResult, None),
             Err(e) => return Err(e),
@@ -321,38 +537,34 @@ impl JobStore {
                 source: manifest.source,
                 selection: manifest.selection,
                 status,
+                recorded_duration: manifest.primary_timing.and_then(|t| t.duration()),
             },
             result,
         ))
     }
 
     pub fn result(&self, id: &str) -> io::Result<Option<JobResult>> {
-        match File::open(self.directory(id)?.join("result.json")) {
-            Ok(f) => {
-                let result: JobResult = serde_json::from_reader(BufReader::new(f)).map_err(
-                    |error: serde_json::Error| {
-                        if error.is_io() {
-                            io::Error::from(error)
-                        } else {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("Damaged transcription result: {error}"),
-                            )
-                        }
-                    },
-                )?;
-                // Corrections may remove words; the engine never commits an empty raw transcript.
-                if result.raw.trim().is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Damaged transcription result: empty raw text.",
-                    ));
-                }
-                Ok(Some(result))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+        let dir = self.directory(id)?;
+        if !dir.try_exists()? {
+            return Ok(None);
         }
+        let now = unix_now()?;
+        if retention::status(&self.root, id, now)?.is_some() {
+            return read_valid_result(retention::read_text(&self.root, id, now));
+        }
+        // No legacy fallback even if a managed job's publication was interrupted before the retention receipt was written.
+        match regular_file(&dir.join("job.json")) {
+            Ok(f) => {
+                let manifest: Manifest = serde_json::from_reader(f)?;
+                if manifest.retention.is_some() {
+                    return Ok(None);
+                }
+            }
+            // A standalone immutable result is a supported legacy Notes input.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        legacy_result(&dir)
     }
 
     pub fn reselect(&self, id: &str, selection: &EngineSelection) -> io::Result<Job> {
@@ -363,59 +575,90 @@ impl JobStore {
         if job.status == JobStatus::Completed {
             return Err(invalid("This job already has a committed result."));
         }
-        publish(
-            &dir,
-            "job.json",
-            &Manifest {
-                source: job.source,
-                selection: selection.clone(),
-            },
-            true,
-        )?;
+        let mut manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+        manifest.selection = selection.clone();
+        publish(&dir, "job.json", &manifest, true)?;
         self.get(id)
     }
 
     /// Blocking worker entry point. A duplicate concurrent run gets WouldBlock. A retry after publication simply reads the original result.
     pub fn run(&self, id: &str, vocabulary: &Vocabulary) -> io::Result<JobResult> {
-        self.run_with(id, |job, dir| self.recognize(job, dir, vocabulary))
+        self.run_inner(id, vocabulary, None)
     }
 
-    fn run_with(
+    pub fn run_with_retention(
         &self,
         id: &str,
-        recognize: impl FnOnce(&Job, &Path) -> io::Result<JobResult>,
+        vocabulary: &Vocabulary,
+        policy: RetentionPolicy,
+    ) -> io::Result<JobResult> {
+        policy.validate()?;
+        self.run_inner(id, vocabulary, Some(policy))
+    }
+
+    fn run_inner(
+        &self,
+        id: &str,
+        vocabulary: &Vocabulary,
+        requested: Option<RetentionPolicy>,
     ) -> io::Result<JobResult> {
         let dir = self.directory(id)?;
         let _lock = lock_job(&dir)?;
-        let (job, previous) = self.read_job(id)?;
-        if let Some(result) = previous {
-            return Ok(result);
+        let mut manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+        let now = unix_now()?;
+        let managed = retention::status(&self.root, id, now)?;
+        let payload = if managed.is_some() {
+            read_valid_result(retention::read_text(&self.root, id, now))
+        } else if manifest.retention.is_some() {
+            Ok(None)
+        } else {
+            legacy_result(&dir)
+        };
+        let damaged = match payload {
+            Ok(Some(existing)) => return Ok(existing),
+            Ok(None) => None,
+            Err(e)
+                if e.kind() == io::ErrorKind::InvalidData
+                    && managed.is_none()
+                    && manifest.retention.is_none() =>
+            {
+                Some(ImportVersion::from_metadata(
+                    &regular_file(&dir.join("result.json"))?.metadata()?,
+                )?)
+            }
+            Err(e) if e.kind() == io::ErrorKind::InvalidData && managed.is_some() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Damaged managed transcript. This retry cannot replace it. Recovery can still read any retained source audio.",
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        if managed.as_ref().is_some_and(|s| s.completed) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Transcription already completed; its text was not retained or has expired.",
+            ));
         }
-        let result = recognize(&job, &dir)?;
-        // Inspection and failed retries leave the damaged file in place. Sync a uniquely named copy before atomically replacing it.
-        let repair = job.status == JobStatus::DamagedResult;
-        if repair {
-            let mut original = File::open(dir.join("result.json"))?;
-            let mut backup = tempfile::Builder::new()
-                .prefix("result.damaged-")
-                .suffix(".json")
-                .tempfile_in(&dir)?;
-            io::copy(&mut original, backup.as_file_mut())?;
-            backup.as_file().sync_all()?;
-            backup.keep()?;
-            sync_dir(&dir)?;
+        // Repairing an existing legacy result must not move it or its evidence into an expiring namespace, even if the caller supplies its new-job policy.
+        if let Some(policy) = requested
+            && damaged.is_none()
+        {
+            let mut snapshot = manifest.retention.unwrap_or(policy);
+            snapshot.restrict(policy);
+            if manifest.retention != Some(snapshot) {
+                manifest.retention = Some(snapshot);
+                publish(&dir, "job.json", &manifest, true)?;
+            }
         }
-        publish(&dir, "result.json", &result, repair)?;
-        Ok(result)
-    }
-
-    fn recognize(&self, job: &Job, dir: &Path, vocabulary: &Vocabulary) -> io::Result<JobResult> {
-        let mut engine = CrispAsr::new(&job.selection.executable, &job.selection.model)
-            .map_err(io::Error::other)?;
-        if let Some(language) = &job.selection.language {
-            engine = engine.with_language(language).map_err(io::Error::other)?;
+        if manifest.retention.is_none() && managed.is_some() {
+            return Err(invalid(
+                "An interrupted managed job requires its retention policy to resume.",
+            ));
         }
-        let (raw, recovery_warning) = match &job.source {
+        let engine = manifest.selection.engine()?;
+        let mut primary_timing = None;
+        let (raw, recovery_warning) = match &manifest.source {
             JobSource::File(path) => {
                 let path = checked_path(path)?;
                 check_wav(&path)?;
@@ -424,26 +667,23 @@ impl JobStore {
             JobSource::Take(take_id) => {
                 let mut recovered = Store::open(&self.root)?.recover(take_id)?;
                 let summary = recovered.summary();
-                if summary.frames == 0
-                    || summary.frames
-                        > u64::from(u32::MAX - 36) / (2 * u64::from(summary.format.channels))
-                {
-                    return Err(invalid(
-                        "Take has no PCM frames, or exceeds the engine's single RIFF/WAVE input limit.",
-                    ));
-                }
+                check_take_size(summary)?;
+                primary_timing = Some(RecordedTiming {
+                    frames: summary.frames,
+                    sample_rate: summary.format.sample_rate,
+                });
                 let warning = match (summary.state, summary.tail) {
                     (_, Tail::Short(_) | Tail::Damaged(_)) => Some("Transcribed only the recoverable prefix; the original journal is unchanged.".into()),
                     (State::Interrupted, _) => Some("Transcribed an interrupted take up to its last saved frame.".into()),
                     _ => None,
                 };
                 // One deterministic disposable name per job. A hard exit can strand the export; discovery or the next attempt clears only that name while holding this job's OS lock.
-                remove_export(dir)?;
+                remove_export(&dir)?;
                 let mut wav = tempfile::Builder::new()
                     .prefix("working")
                     .suffix(".wav")
                     .rand_bytes(0)
-                    .tempfile_in(dir)?;
+                    .tempfile_in(&dir)?;
                 recovered.write_wav(wav.as_file_mut())?;
                 drop(recovered);
                 let raw = engine
@@ -454,11 +694,30 @@ impl JobStore {
             }
         };
         let corrected = vocabulary.apply(&raw);
-        Ok(JobResult {
+        let result = JobResult {
             raw,
             corrected,
             recovery_warning,
-        })
+        };
+        if let Some(version) = damaged {
+            replace_damaged_result(&dir, version, &result)?;
+        } else if let Some(policy) = manifest.retention {
+            retention::publish_result(&self.root, id, policy, unix_now()?, &result)?;
+            // Timing is optional metadata for Statistics. A failed metadata update or a crash here must never take a completed transcript away or rerun recognition.
+            if managed.is_none() && primary_timing.is_some() {
+                manifest.primary_timing = primary_timing;
+                let _ = publish(&dir, "job.json", &manifest, true);
+            }
+            // A crash can leave a fully written text payload just before the completion marker. The retention store preserves those first bytes; deliver that same committed version on resume.
+            if managed.is_some()
+                && let Some(existing) = self.result(id)?
+            {
+                return Ok(existing);
+            }
+        } else {
+            publish(&dir, "result.json", &result, false)?;
+        }
+        Ok(result)
     }
 
     /// Explicitly start a detached-from-capture worker. Retain the handle to receive its result or error; dropping a handle does not cancel a job.
@@ -467,11 +726,187 @@ impl JobStore {
         id: &str,
         vocabulary: Vocabulary,
     ) -> io::Result<JoinHandle<io::Result<JobResult>>> {
+        self.spawn_inner(id, vocabulary, None)
+    }
+
+    pub fn spawn_with_retention(
+        &self,
+        id: &str,
+        vocabulary: Vocabulary,
+        policy: RetentionPolicy,
+    ) -> io::Result<JoinHandle<io::Result<JobResult>>> {
+        policy.validate()?;
+        self.spawn_inner(id, vocabulary, Some(policy))
+    }
+
+    fn spawn_inner(
+        &self,
+        id: &str,
+        vocabulary: Vocabulary,
+        policy: Option<RetentionPolicy>,
+    ) -> io::Result<JoinHandle<io::Result<JobResult>>> {
         let store = self.clone();
         let id = id.to_owned();
         thread::Builder::new()
             .name("utterlane-transcription".into())
-            .spawn(move || store.run(&id, &vocabulary))
+            .spawn(move || store.run_inner(&id, &vocabulary, policy))
+    }
+
+    /// Read optional labels for this job's retained raw result, without scanning, repairing, or starting a worker. An error here does not invalidate the separately readable plain result.
+    pub fn speaker_labels(
+        &self,
+        id: &str,
+        plain: &JobResult,
+    ) -> io::Result<Option<Vec<SpeakerSegment>>> {
+        let path = self.directory(id)?.join("speaker-labels.json");
+        let now = unix_now()?;
+        let receipt: SpeakerReceipt = if retention::status(&self.root, id, now)?.is_some() {
+            match retention::read_speaker_labels(&self.root, id, now)? {
+                Some(receipt) => receipt,
+                None => return Ok(None),
+            }
+        } else {
+            match regular_file(&path) {
+                Ok(file) => serde_json::from_reader(io::BufReader::new(file))?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        };
+        self.check_plain(id, plain)?;
+        receipt.restore(id, &plain.raw).map(Some)
+    }
+
+    fn check_plain(&self, id: &str, plain: &JobResult) -> io::Result<()> {
+        if plain.raw.trim().is_empty()
+            || !self
+                .result(id)?
+                .is_some_and(|published| published.raw == plain.raw)
+        {
+            return Err(invalid(
+                "Speaker labels require this job's retained plain transcript.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Explicit background action, independent of the core transcription worker. Call after plain delivery, either for an opted-in Meeting or an explicit label/retry request. Surface thread errors as optional failures; do not retry from scan or startup.
+    pub fn spawn_speaker_labels(
+        &self,
+        id: &str,
+        speaker_model: PathBuf,
+        plain: JobResult,
+    ) -> io::Result<JoinHandle<io::Result<Vec<SpeakerSegment>>>> {
+        let store = self.clone();
+        let id = id.to_owned();
+        thread::Builder::new()
+            .name("utterlane-speaker-labels".into())
+            .spawn(move || store.run_speaker_labels(&id, &speaker_model, &plain))
+    }
+
+    pub fn run_speaker_labels(
+        &self,
+        id: &str,
+        speaker_model: &Path,
+        plain: &JobResult,
+    ) -> io::Result<Vec<SpeakerSegment>> {
+        let artifact = MODEL_CATALOG
+            .iter()
+            .find(|model| model.kind == ModelKind::Speaker)
+            .ok_or_else(|| invalid("No verified speaker model is available in the catalog."))?;
+        self.label_with_artifact(id, speaker_model, plain, artifact)
+    }
+
+    fn label_with_artifact(
+        &self,
+        id: &str,
+        speaker_model: &Path,
+        plain: &JobResult,
+        artifact: &ModelArtifact,
+    ) -> io::Result<Vec<SpeakerSegment>> {
+        let dir = self.directory(id)?;
+        let _lock = lock_worker(&dir, "speaker.lock")?;
+        if let Some(existing) = self.speaker_labels(id, plain)? {
+            return Ok(existing);
+        }
+        self.check_plain(id, plain)?;
+        let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+        let work = dir.join("speaker-work");
+        private_directory(&work)?;
+        clear_speaker_scratch(&work)?;
+        let pinned = PinnedInput::open(speaker_model, &work, ".gguf", artifact.bytes)?;
+        let model = artifact
+            .verify_local(&pinned.path)
+            .map_err(io::Error::other)?;
+        let engine = manifest.selection.engine()?;
+        let label = |wav: &Path| {
+            engine
+                .label_wav(wav, &model, &plain.raw)
+                .map_err(io::Error::other)
+        };
+        let segments = match manifest.source {
+            JobSource::Take(take_id) if id.strip_prefix("take-") == Some(&take_id) => {
+                let mut recovered = Store::open(&self.root)?.recover(&take_id)?;
+                check_take_size(recovered.summary())?;
+                let mut wav = speaker_temp(&work, ".wav")?;
+                recovered.write_wav(wav.as_file_mut())?;
+                drop(recovered);
+                let segments = label(wav.path())?;
+                wav.close()?;
+                segments
+            }
+            JobSource::File(source) if id.starts_with("file-") => {
+                let wav = PinnedInput::open(&source, &work, ".wav", u64::from(u32::MAX) + 8)?;
+                let version = ImportVersion::from_metadata(&wav.original)?;
+                // Older jobs predate identity tracking. Reject a newer source and rely on the adapter's full transcript alignment for the remaining legacy cases.
+                let changed = match manifest.import_version {
+                    Some(expected) => expected != version,
+                    None => {
+                        version.modified_ns
+                            > ImportVersion::nanos(fs::metadata(dir.join("job.json"))?.modified()?)
+                    }
+                };
+                if changed {
+                    return Err(invalid("Imported audio changed since this job was queued."));
+                }
+                check_wav(&wav.path)?;
+                label(&wav.path)?
+            }
+            _ => return Err(invalid("The job does not own this audio source.")),
+        };
+        drop(pinned);
+        // Text may have expired while inference ran. No new annotations may be published against an unavailable result.
+        self.check_plain(id, plain)?;
+        let receipt = SpeakerReceipt {
+            job_id: id.to_owned(),
+            spans: segments
+                .iter()
+                .map(|s| SpeakerSpan {
+                    start_ms: s.start_ms,
+                    end_ms: s.end_ms,
+                    speaker: s.speaker,
+                    text_bytes: s.text.len(),
+                })
+                .collect(),
+        };
+        let now = unix_now()?;
+        if retention::status(&self.root, id, now)?.is_some() {
+            match retention::publish_speaker_labels(&self.root, id, now, &receipt)? {
+                retention::ArchiveOutcome::Stored => {}
+                retention::ArchiveOutcome::AlreadyStored => {
+                    return self
+                        .speaker_labels(id, plain)?
+                        .ok_or_else(|| invalid("The retained speaker labels are unavailable."));
+                }
+                _ => {
+                    return Err(invalid(
+                        "Speaker labels were not retained because the plain transcript is no longer available.",
+                    ));
+                }
+            }
+        } else {
+            publish(&dir, "speaker-labels.json", &receipt, false)?;
+        }
+        Ok(segments)
     }
 
     fn directory(&self, id: &str) -> io::Result<PathBuf> {
@@ -490,6 +925,14 @@ impl JobStore {
 
     fn clear_abandoned_export(&self, id: &str) -> io::Result<()> {
         let dir = self.directory(id)?;
+        let work = dir.join("speaker-work");
+        if work.try_exists()? {
+            match lock_worker(&dir, "speaker.lock") {
+                Ok(_lock) => clear_speaker_scratch(&work)?,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+        }
         if !dir.join("working.wav").try_exists()? {
             return Ok(());
         }
@@ -497,6 +940,215 @@ impl JobStore {
             Ok(_lock) => remove_export(&dir),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
             Err(e) => Err(e),
+        }
+    }
+}
+
+fn check_take_size(summary: capture_store::Summary) -> io::Result<()> {
+    if summary.frames == 0
+        || summary.frames > u64::from(u32::MAX - 36) / (2 * u64::from(summary.format.channels))
+    {
+        return Err(invalid(
+            "Take has no PCM frames, or exceeds the engine's single RIFF/WAVE input limit.",
+        ));
+    }
+    Ok(())
+}
+
+fn unix_now() -> io::Result<u64> {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|t| t.as_secs())
+        .map_err(io::Error::other)
+}
+
+fn backup_damaged(dir: &Path, mut source: File, prefix: &str) -> io::Result<()> {
+    let mut backup = tempfile::Builder::new()
+        .prefix(prefix)
+        .suffix(".json")
+        .tempfile_in(dir)?;
+    io::copy(&mut source, backup.as_file_mut())?;
+    backup.as_file().sync_all()?;
+    backup.keep()?;
+    sync_dir(dir)
+}
+
+/// The caller owns the core worker lock and has successfully recognized the source. Preserve the damaged bytes and retire any previous speaker ranges before switching to different words.
+fn replace_damaged_result(
+    dir: &Path,
+    version: ImportVersion,
+    result: &JobResult,
+) -> io::Result<()> {
+    let _speaker_lock = lock_worker(dir, "speaker.lock")?;
+    let path = dir.join("result.json");
+    let mut original = regular_file(&path)?;
+    if ImportVersion::from_metadata(&original.metadata()?)? != version {
+        return Err(invalid(
+            "Transcription result changed during recovery; reopen it before retrying.",
+        ));
+    }
+    // Re-read the exact file about to be backed up. Even a replacement with matching timestamps and size must not overwrite a now-valid transcript.
+    match parse_result(&original) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {}
+        Err(e) => return Err(e),
+        Ok(_) => {
+            return Err(invalid(
+                "The transcript is now readable. Reopen the existing result.",
+            ));
+        }
+    }
+    original.rewind()?;
+    backup_damaged(dir, original, "result.damaged-")?;
+    let labels = dir.join("speaker-labels.json");
+    match regular_file(&labels) {
+        Ok(file) => {
+            backup_damaged(dir, file, "speaker-labels.damaged-")?;
+            fs::remove_file(labels)?;
+            sync_dir(dir)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if ImportVersion::from_metadata(&fs::symlink_metadata(path)?)? != version {
+        return Err(invalid(
+            "The original changed while its backup was being saved; the result was not replaced.",
+        ));
+    }
+    publish(dir, "result.json", result, true)
+}
+
+fn legacy_result(dir: &Path) -> io::Result<Option<JobResult>> {
+    match regular_file(&dir.join("result.json")) {
+        Ok(file) => parse_result(&file),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn parse_result(file: &File) -> io::Result<Option<JobResult>> {
+    read_valid_result(
+        serde_json::from_reader(io::BufReader::new(file))
+            .map(Some)
+            .map_err(Into::into),
+    )
+}
+
+fn read_valid_result(result: io::Result<Option<JobResult>>) -> io::Result<Option<JobResult>> {
+    match result {
+        // serde_json maps truncated input to UnexpectedEof. Keep actual storage errors distinct from malformed payloads.
+        Err(e)
+            if e.get_ref()
+                .and_then(|cause| cause.downcast_ref::<serde_json::Error>())
+                .is_some_and(|cause| !cause.is_io()) =>
+        {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Damaged transcription result: {e}"),
+            ))
+        }
+        Ok(Some(value)) if value.raw.trim().is_empty() => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Damaged transcription result: empty raw text.",
+        )),
+        other => other,
+    }
+}
+
+fn regular_file(path: &Path) -> io::Result<File> {
+    let meta = fs::symlink_metadata(path)?;
+    if is_link(&meta) || !meta.is_file() {
+        return Err(invalid("Expected a regular private job file."));
+    }
+    File::open(path)
+}
+
+fn speaker_temp(dir: &Path, suffix: &str) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix("pass-")
+        .rand_bytes(12)
+        .suffix(suffix)
+        .tempfile_in(dir)
+}
+
+/// Only the speaker lock owner may reclaim these random, job-private names after an abrupt process exit. Neither a core export nor an unrelated file is a cleanup target.
+fn clear_speaker_scratch(dir: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if is_link(&meta) || !meta.is_dir() {
+        return Err(invalid("Unexpected speaker workspace."));
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(random) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("pass-"))
+            .and_then(|s| s.strip_suffix(".wav").or_else(|| s.strip_suffix(".gguf")))
+        else {
+            continue;
+        };
+        if random.len() == 12 && random.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            let meta = fs::symlink_metadata(entry.path())?;
+            if !is_link(&meta) && meta.is_file() {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Keep pathname-based native inference tied to the verified bytes. Windows share modes prevent replacement or writes while the engine reopens the path; elsewhere use a bounded, private snapshot rather than trusting advisory locking by an external file's writer.
+struct PinnedInput {
+    path: PathBuf,
+    original: fs::Metadata,
+    #[cfg(windows)]
+    _guard: File,
+    #[cfg(not(windows))]
+    _guard: tempfile::NamedTempFile,
+}
+
+impl PinnedInput {
+    fn open(path: &Path, _work: &Path, _suffix: &str, limit: u64) -> io::Result<Self> {
+        if !path.is_absolute() {
+            return Err(invalid("Select an absolute local file."));
+        }
+        let path = checked_path(path)?;
+        if !fs::symlink_metadata(&path)?.is_file() {
+            return Err(invalid("Select a regular local file."));
+        }
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(1); // FILE_SHARE_READ only.
+        }
+        let file = options.open(&path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > limit {
+            return Err(invalid("Input exceeds the speaker pass file limit."));
+        }
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                path,
+                original: meta,
+                _guard: file,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let mut snapshot = speaker_temp(_work, _suffix)?;
+            if io::copy(&mut (&file).take(meta.len() + 1), snapshot.as_file_mut())? != meta.len()
+                || ImportVersion::from_metadata(&file.metadata()?)?
+                    != ImportVersion::from_metadata(&meta)?
+            {
+                return Err(invalid("The selected input changed while reading it."));
+            }
+            Ok(Self {
+                path: snapshot.path().to_owned(),
+                original: meta,
+                _guard: snapshot,
+            })
         }
     }
 }
@@ -536,12 +1188,24 @@ fn private_directory(path: &Path) -> io::Result<()> {
 }
 
 fn lock_job(dir: &Path) -> io::Result<File> {
+    lock_worker(dir, "worker.lock")
+}
+
+fn lock_worker(dir: &Path, name: &str) -> io::Result<File> {
+    let path = dir.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if is_link(&meta) || !meta.is_file() => {
+            return Err(invalid("Unexpected worker lock."));
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let f = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join("worker.lock"))?;
+        .open(path)?;
     f.try_lock()?;
     Ok(f)
 }
@@ -592,7 +1256,7 @@ pub fn run_command(
                 .model
                 .clone()
                 .ok_or_else(|| invalid("Select a local GGUF model in settings."))?,
-            language: None,
+            language: settings.recognition_language.clone(),
         })
     };
     let mut pending = Vec::new();
@@ -610,9 +1274,15 @@ pub fn run_command(
         }
         ("result", [id]) => {
             let job = jobs.get(id)?;
-            let result = jobs
-                .result(&job.id)?
-                .ok_or_else(|| invalid("Job is pending; there is no committed result yet."))?;
+            let result = jobs.result(&job.id)?.ok_or_else(|| match job.status {
+                JobStatus::Pending => invalid("Job is pending; there is no committed result yet."),
+                JobStatus::Completed => {
+                    invalid("Job completed; its text was not retained or has expired.")
+                }
+                JobStatus::DamagedResult => {
+                    invalid("Damaged transcription result. Retry from its retained source.")
+                }
+            })?;
             if let Some(warning) = result.recovery_warning {
                 eprintln!("{warning}");
             }
@@ -624,7 +1294,11 @@ pub fn run_command(
             match jobs.get(&format!("take-{id}")) {
                 Ok(job) => pending.push(current_selection_for_retry(&jobs, job, settings)?),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    pending.push(jobs.enqueue_take(id, &selection()?)?)
+                    pending.push(jobs.enqueue_take_with_retention(
+                        id,
+                        &selection()?,
+                        settings.retention_policy(id.starts_with("lecture-")),
+                    )?)
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -654,7 +1328,13 @@ pub fn run_command(
             for file in discovered.files {
                 let queued = match existing.remove(&file) {
                     Some(job) => current_selection_for_retry(&jobs, job, settings),
-                    None => selection().and_then(|config| jobs.enqueue_file(&file, &config)),
+                    None => selection().and_then(|config| {
+                        jobs.enqueue_file_with_retention(
+                            &file,
+                            &config,
+                            settings.retention_policy(false),
+                        )
+                    }),
                 };
                 match queued {
                     Ok(job) => pending.push(job),
@@ -710,60 +1390,4 @@ fn current_selection_for_retry(jobs: &JobStore, job: Job, settings: &Settings) -
         );
     }
     Ok(job)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn successful_retry_preserves_each_damaged_copy_and_reuses_the_repaired_result() {
-        let root = tempfile::tempdir().unwrap();
-        let store = JobStore::open(root.path()).unwrap();
-        let job = store
-            .enqueue_take(
-                "source",
-                &EngineSelection {
-                    executable: root.path().join("unused"),
-                    model: root.path().join("unused.gguf"),
-                    language: None,
-                },
-            )
-            .unwrap();
-        let dir = store.directory(&job.id).unwrap();
-        let recovered = JobResult {
-            raw: "synthetic words".into(),
-            corrected: "Synthetic words".into(),
-            recovery_warning: None,
-        };
-        for damage in [b"{first".as_slice(), b"{second"] {
-            fs::write(dir.join("result.json"), damage).unwrap();
-            assert_eq!(
-                store
-                    .run_with(&job.id, |_, _| Ok(recovered.clone()))
-                    .unwrap(),
-                recovered
-            );
-            assert_eq!(store.get(&job.id).unwrap().status, JobStatus::Completed);
-            assert_eq!(
-                store
-                    .run_with(&job.id, |_, _| panic!("already repaired"))
-                    .unwrap(),
-                recovered
-            );
-        }
-        let mut originals: Vec<_> = fs::read_dir(dir)
-            .unwrap()
-            .map(Result::unwrap)
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("result.damaged-")
-            })
-            .map(|entry| fs::read(entry.path()).unwrap())
-            .collect();
-        originals.sort();
-        assert_eq!(originals, [b"{first".to_vec(), b"{second".to_vec()]);
-    }
 }
