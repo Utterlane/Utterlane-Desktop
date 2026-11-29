@@ -184,7 +184,8 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         driver = [sys.executable, "-B", Path(__file__).resolve(), "--drive", desktop, str(pid), phase, directory, ocr]
         with child(driver, desktop, directory, "driver.log") as (process, _):
             # PrintWindow is synchronous; bound the driver from a separate process even if the renderer hangs.
-            result = win32event.WaitForSingleObject(process, 100000)
+            # At 200% DPI, OCR and traversal alone exceeded 100 s before reaching Settings. The outer watchdog covers the whole journey; the individual focus, activation and ordinary-close deadlines remain unchanged.
+            result = win32event.WaitForSingleObject(process, 30000 if phase == "probe" else 240000)
             print((directory / "driver.log").read_text(encoding="utf-8", errors="replace"), end="", flush=True)
             driver_ok = result == win32event.WAIT_OBJECT_0 and win32process.GetExitCodeProcess(process) == 0
         if win32event.WaitForSingleObject(app, 8000) != win32event.WAIT_OBJECT_0 or win32process.GetExitCodeProcess(app) != 0:
