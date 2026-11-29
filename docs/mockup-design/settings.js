@@ -6,6 +6,8 @@
     { name: 'Moondream Parakeet Ultra Q8', detail: 'The default speech model for this desktop preview.' },
     { name: 'R2T2 quantized', detail: 'An optional alternative to the default model.' }
   ];
+  // Matches Utterlane Mobile's DiarizationModel.definition; pin the publisher revision so the displayed size and digest stay valid.
+  const speakerModelURL = 'https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/52a432672732425e4c19765b9fec9b5810e6f4ba/Nemotron-3-Diarization.q8_0.gguf?download=true';
   // Same idle intervals and default as Mobile's ModelIdlePolicy. No model is loaded by this study.
   const idleDurations = ['Immediately', '5 minutes', '20 minutes', '1 hour', '3 hours', '24 hours', 'Never'];
   const hudScales = [50, 55, 60, 70, 80, 90, 100, 120, 150, 175, 200, 250, 300];
@@ -59,6 +61,9 @@
     }).join('');
     return `<div class="stack">
       ${panel('Speech models', `<p class="muted">Choose the model for the next sample. Your existing transcripts stay as they are.</p><div>${choices}</div>`, '<span class="chip">Preview catalog</span>')}
+      ${panel('Multi-speaker diarization', `<div><strong>NVIDIA Nemotron-3-Diarization · Q8_0</strong><p class="muted">Adds speaker labels such as “Speaker 1” and “Speaker 2”. Plain transcription does not require this model.</p></div>
+        <div class="toolrow"><a id="diarization-download" class="btn" href="${speakerModelURL}" target="_blank" rel="noopener noreferrer" data-act="pref-download-speaker">Download diarization model</a><span class="muted">GGUF · 107 MB · Hugging Face</span></div>
+        <small class="muted">This saves the actual model file. Use your browser’s Downloads to track or cancel it. The preview uses sample speaker labels and cannot install the file into CrispASR.</small>`)}
       ${panel('Speech recognition', `<div class="rowline"><strong>CrispASR</strong>${destination('Engine', 'Engine status')}</div>
         ${window.capturePreferences.languageField()}
         ${selectField('idleUnload', 'Unload the model after it is idle for', idleDurations, prefs.idleUnload)}
@@ -66,7 +71,7 @@
         ${checkbox('fullFinalDecode', 'Run a full final decode after Stop', prefs.fullFinalDecode)}
         <small class="muted">An extra pass over the whole take can revise the streaming text, but takes more time. No inference runs in this preview.</small>
         <div class="rowline"><span>Word corrections</span>${destination('Vocabulary', 'Edit vocabulary')}</div>`)}
-      ${panel('Other compatible models', `<p class="muted">Local import is an alternative for compatible CrispASR model files. This preview does not open files, download models, or run recognition.</p>
+      ${panel('Other compatible models', `<p class="muted">Local import is an alternative for compatible CrispASR speech models. This preview does not import files or run recognition.</p>
         <div>${button('import-info', 'Preview local import', { icon: 'folder' })}</div>`)}
     </div>`;
   }
@@ -395,6 +400,14 @@
           break;
         case 'pref-preview-reminder': window.studio.testReminder(); break;
         case 'pref-model': setModel(value); break;
+        case 'pref-speaker-model':
+          app.openSettings('Models', element);
+          document.getElementById('diarization-download').focus();
+          break;
+        case 'pref-download-speaker':
+          // A browser-managed transfer has no observable completion event here; never mark the native model installed.
+          window.diagnostics?.write('Models', 'Requested Nemotron-3-Diarization Q8_0 download in the browser.');
+          break;
         case 'pref-import-info':
           app.dialog('Local model import preview', `<div class="stack"><p>In the desktop design, you choose compatible model files from disk, check their format against CrispASR, then select the model for a future take.</p><p class="muted">This prototype does not read local files, check compatibility, or add a model.</p><div>${button('close-preview', 'Back to models')}</div></div>`);
           break;
