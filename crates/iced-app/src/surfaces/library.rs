@@ -550,20 +550,36 @@ pub fn imports(app: &App) -> Element<'_, Message> {
         ]
         .spacing(12),
     );
+    let mut sections = column![
+        page("Imports", "Transcribe files and folders while you keep recording."),
+        setup,
+        queue,
+    ];
+    // A mixed folder may contain thousands of unrelated files. Show every reason without constructing a widget for every path on each UI update.
+    const PER_PAGE: usize = 10;
+    let mut pages = app.skipped_imports.chunks(PER_PAGE);
+    if !app.skipped_imports.is_empty() {
+        let last = pages.len() - 1;
+        let current = app.skipped_import_page.min(last);
+        let mut skipped = column![strong(format!("Skipped files ({})", app.skipped_imports.len()), 18.)].spacing(8);
+        for reason in pages.nth(current).unwrap_or_default() {
+            skipped = skipped.push(muted(reason.as_str()).wrapping(text::Wrapping::WordOrGlyph));
+        }
+        if last > 0 {
+            skipped = skipped.push(row![
+                command("Previous", Look::Secondary, current.checked_sub(1).map(Message::SkippedImportPage)),
+                muted(format!("Page {} of {}", current + 1, last + 1)),
+                command("Next", Look::Secondary, (current < last).then_some(Message::SkippedImportPage(current + 1))),
+            ].align_y(Center).spacing(8));
+        }
+        sections = sections.push(card(skipped));
+    }
     document(
         "import-jobs",
-        column![
-            page(
-                "Imports",
-                "Transcribe files and folders while you keep recording."
-            ),
-            setup,
-            queue,
-            muted(
+        sections.push(muted(
                 "Imports read the original file in place. History keeps the transcript only when text retention is on."
             )
-            .size(12)
-        ],
+            .size(12)),
     )
 }
 

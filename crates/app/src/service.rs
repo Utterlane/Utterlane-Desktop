@@ -205,6 +205,9 @@ pub enum Update {
     },
     NotesSettings(Option<NotesPreferences>),
     Notice(String),
+    /// The current import selection only. Keep local filenames on the Imports page rather than in diagnostics or persistent History.
+    #[cfg(any(test, feature = "workspace-ui"))]
+    SkippedImports(Vec<String>),
     #[cfg(any(test, feature = "workspace-ui"))]
     TrackExportError(String),
     Options {
@@ -2408,11 +2411,12 @@ impl Service {
                     self.queue(job, &cfg)?;
                 }
                 self.publish_catalog();
-                self.notice(format!(
-                    "{count} audio files queued; {} skipped. {}",
-                    skipped.len(),
-                    skipped.first().map(String::as_str).unwrap_or("")
-                ));
+                let notice = format!("{count} audio files queued; {} skipped.", skipped.len());
+                #[cfg(any(test, feature = "workspace-ui"))]
+                self.send(Update::SkippedImports(skipped));
+                #[cfg(not(any(test, feature = "workspace-ui")))]
+                let notice = if skipped.is_empty() { notice } else { format!("{notice}\n{}", skipped.join("\n")) };
+                self.notice(notice);
             }
             Request::Open(id) | Request::OpenQueued(id) => {
                 if queued_result && self.delivery.fallback_groups.contains_key(&id) {

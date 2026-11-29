@@ -141,6 +141,7 @@ pub enum Message {
     DismissReminder,
     StopReminder,
     CompletedImports,
+    SkippedImportPage(usize),
     CopyText(String),
     Retry(String),
     RecoveryReview,
@@ -303,6 +304,8 @@ pub struct App {
     pub recovery: Recovery,
     pub detail: Option<Detail>,
     pub queue: Vec<Row>,
+    pub skipped_imports: Vec<String>,
+    pub skipped_import_page: usize,
     pub session_results: Vec<(String, String)>,
     pub viewing_session: bool,
     pub history: Search,
@@ -389,6 +392,8 @@ impl App {
                 recovery: Recovery::default(),
                 detail: None,
                 queue: vec![],
+                skipped_imports: vec![],
+                skipped_import_page: 0,
                 session_results: vec![],
                 viewing_session: false,
                 history: Search::default(),
@@ -786,6 +791,10 @@ impl App {
                 }
             }
             Update::Notice(text) => self.workspace.notice = text,
+            Update::SkippedImports(reasons) => {
+                self.skipped_imports = reasons;
+                self.skipped_import_page = 0;
+            }
             Update::TrackExportError(text) => {
                 // Closing can deliver the error and Quit in one UI tick. Keep the explanation visible until dismissed.
                 if self.quitting {
@@ -1509,6 +1518,7 @@ impl App {
                 if self.reminder.is_some() && self.workspace.active { self.send(Request::Stop); }
             }
             Message::ImportFolder => return self.pick(Pick::ImportFolder),
+            Message::SkippedImportPage(page) => self.skipped_import_page = page,
             Message::Recent(in_picker, id) => {
                 if in_picker {
                     let Some(picker) = self.picker else {

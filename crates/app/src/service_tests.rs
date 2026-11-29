@@ -159,6 +159,23 @@ impl Drop for Session {
 }
 
 #[test]
+fn import_feedback_reports_every_skipped_file_and_replaces_previous_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::open(root.path());
+    session.until(|e| matches!(e, Update::Ready));
+    for reasons in [vec!["first.3gp: no audio".to_owned(), "second.wav: truncated".to_owned()], vec![]] {
+        session.tx.send(Request::Imported(Ok((vec![], reasons.clone())))).unwrap();
+        let mut feedback = None;
+        session.until(|event| match event {
+            Update::SkippedImports(items) => { feedback = Some(items); false }
+            Update::Notice(text) => text.contains("files queued"),
+            _ => false,
+        });
+        assert_eq!(feedback, Some(reasons));
+    }
+}
+
+#[test]
 fn relaunch_clears_confirmed_notes_retry_payloads_but_keeps_unconfirmed_text() {
     use utterlane_desktop::notes::{self, Destination, NotesPreferences};
     let dir = tempfile::tempdir().unwrap();
