@@ -1,5 +1,8 @@
 //! Desktop capture and recovery. `root` is the existing private directory for the capture store. Run device setup, Stop, journal discovery, transcript replay and export off the GUI thread.
 
+#[path = "tracks.rs"]
+pub mod tracks;
+
 use crate::{
     live::{Live, LiveMonitor},
     transcription::EngineSelection,
@@ -7,7 +10,7 @@ use crate::{
 use capture_store::{PcmFormat, Record, Recorder, State, Store, Summary, Tail};
 use std::{
     fs, io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -15,7 +18,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 pub use utterlane_audio_input::{CaptureSource, InputFormat, InputStatus};
-use utterlane_audio_input::{InputSession, start_source};
+use utterlane_audio_input::{InputError, InputSession, start_source_timed};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Evidence {
@@ -133,6 +136,11 @@ pub fn export_wav(root: &Path, id: &str, destination: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
+    publish_new(destination, |out| write_wav(root, id, out))
+}
+
+/// Stream the verified nonempty journal prefix to a caller-owned output at its current position, using the same eligibility checks as export.
+pub fn write_wav(root: &Path, id: &str, out: &mut fs::File) -> io::Result<()> {
     let mut capture = Store::open(root)?.recover(id)?;
     if capture.summary().frames == 0 {
         return Err(io::Error::new(
@@ -140,7 +148,7 @@ pub fn export_wav(root: &Path, id: &str, destination: &Path) -> io::Result<()> {
             "no recoverable audio frames to export",
         ));
     }
-    publish_new(destination, |file| capture.write_wav(file))
+    capture.write_wav(out)
 }
 
 fn publish_new(
@@ -255,6 +263,8 @@ impl HourlyReminder {
 /// Writable end of one take. The first real PCM block supplies its format. There is no synthetic rate, silence, extra queue, or finish-on-drop.
 pub struct PcmSink {
     store: Store,
+    // Standalone writers check group reservations under the namespace lock when creating their first journal. An owning track group has already reserved its exact IDs.
+    standalone_root: Option<PathBuf>,
     id: String,
     active: Option<(PcmFormat, Recorder)>,
     frames: u64,
@@ -268,6 +278,7 @@ impl PcmSink {
     pub fn new(root: &Path, id: &str) -> io::Result<Self> {
         Ok(Self {
             store: Store::open(root)?,
+            standalone_root: Some(root.canonicalize()?),
             id: id.to_owned(),
             active: None,
             frames: 0,
@@ -282,6 +293,17 @@ impl PcmSink {
         let mut sink = Self::new(root, id)?;
         sink.live = Some(Live::start(selection));
         Ok(sink)
+    }
+
+    fn with_selection(
+        root: &Path,
+        id: &str,
+        selection: Option<EngineSelection>,
+    ) -> io::Result<Self> {
+        match selection {
+            Some(selection) => Self::new_with_live(root, id, selection),
+            None => Self::new(root, id),
+        }
     }
 
     pub fn live_monitor(&self) -> Option<LiveMonitor> {
@@ -327,9 +349,15 @@ impl PcmSink {
         };
         let (original, recorder) = match &mut self.active {
             Some(active) => active,
-            None => self
-                .active
-                .insert((format, self.store.start(&self.id, format)?)),
+            None => {
+                let _reservation = self
+                    .standalone_root
+                    .as_deref()
+                    .map(|root| tracks::guard_standalone(root, &self.id))
+                    .transpose()?;
+                self.active
+                    .insert((format, self.store.start(&self.id, format)?))
+            }
         };
         if *original != format {
             return Err(io::Error::new(
@@ -427,21 +455,42 @@ impl RunningTake {
         source: CaptureSource,
         selection: Option<EngineSelection>,
     ) -> io::Result<Self> {
-        let sink = match selection {
-            Some(selection) => PcmSink::new_with_live(root, id, selection)?,
-            None => PcmSink::new(root, id)?,
-        };
+        Self::start_observed(
+            PcmSink::with_selection(root, id, selection)?,
+            source,
+            |_, _, _, _| {},
+            |_, _| {},
+        )
+    }
+
+    fn start_observed(
+        sink: PcmSink,
+        source: CaptureSource,
+        mut block: impl FnMut(InputFormat, u64, Instant, Option<&str>) + Send + 'static,
+        ended: impl FnOnce(u64, Option<&InputError>) + Send + 'static,
+    ) -> io::Result<Self> {
         let live = sink.live_monitor();
         let words = sink.words.clone();
         let sink = Arc::new(Mutex::new(sink));
         let writer = Arc::clone(&sink);
-        let input = start_source(source, move |format, samples| {
-            writer
-                .lock()
-                .map_err(|_| worker_failed().to_string())?
-                .accept(format, samples)
-                .map_err(|e| e.to_string())
-        })
+        let input = start_source_timed(
+            source,
+            move |format, samples, captured, endpoint| {
+                writer
+                    .lock()
+                    .map_err(|_| worker_failed().to_string())?
+                    .accept(format, samples)
+                    .map_err(|e| e.to_string())?;
+                block(
+                    format,
+                    (samples.len() / usize::from(format.channels)) as u64,
+                    captured,
+                    endpoint,
+                );
+                Ok(())
+            },
+            ended,
+        )
         .map_err(io::Error::other)?;
         // A slow device open or permission prompt is not part of a live take.
         words.start();

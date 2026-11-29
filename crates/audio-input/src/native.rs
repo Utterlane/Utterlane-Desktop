@@ -1,6 +1,6 @@
 use super::{
     BLOCK_SAMPLES, CaptureSource, InputError, InputFormat, InputSession, Producer, guard_native,
-    launch,
+    launch_timed,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
@@ -70,11 +70,30 @@ where
 }
 
 /// As `start_input`, with an explicit, single route. An unavailable or ambiguous route fails rather than silently changing what is recorded.
-pub fn start_source<C>(source: CaptureSource, consumer: C) -> Result<InputSession, InputError>
+pub fn start_source<C>(source: CaptureSource, mut consumer: C) -> Result<InputSession, InputError>
 where
     C: FnMut(InputFormat, &[i16]) -> Result<(), String> + Send + 'static,
 {
-    launch(move |input| open(source, input), consumer)
+    start_source_timed(
+        source,
+        move |format, pcm, _, _| consumer(format, pcm),
+        |_, _| {},
+    )
+}
+
+/// As `start_source`, also providing the host callback arrival instant and the opened endpoint's label where available. Independent device clocks are not synchronized. `ended` runs on the owner thread after drain, even on source loss.
+pub fn start_source_timed<C, E>(
+    source: CaptureSource,
+    consumer: C,
+    ended: E,
+) -> Result<InputSession, InputError>
+where
+    C: FnMut(InputFormat, &[i16], std::time::Instant, Option<&str>) -> Result<(), String>
+        + Send
+        + 'static,
+    E: FnOnce(u64, Option<&InputError>) + Send + 'static,
+{
+    launch_timed(move |input| open(source, input), consumer, ended)
 }
 
 fn input_error(error: impl std::fmt::Display) -> InputError {
@@ -162,6 +181,9 @@ fn open(source: CaptureSource, input: Producer) -> Result<Stream, InputError> {
         CaptureSource::Playback(name) => playback_endpoint(name.as_deref()),
     }?;
     let config = supported.config();
+    if let Ok(name) = device.name() {
+        let _ = input.state.endpoint_name.set(name);
+    }
     if config.channels == 0
         || usize::from(config.channels) > BLOCK_SAMPLES
         || config.sample_rate.0 == 0
