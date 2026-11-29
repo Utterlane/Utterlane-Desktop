@@ -1,0 +1,1054 @@
+//! Explicit opt-in recovery-spool release for new live groups in a trusted private desktop workspace. Run on a worker under the normal AppData instance lease. A missing delivery acknowledgement always preserves the source.
+
+use super::{
+    EndReceipt, MultiTrackTake, Prepared, TrackEnd, TrackOutcome, group_dir, load_receipt,
+    namespace_lock, publish, read_end, read_json,
+};
+use crate::{recording::Evidence, retention};
+use capture_store::{State, Store, Tail};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const PREFIX: &str = "capture-release-";
+
+fn invalid() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "Release evidence is missing, inconsistent or belongs to another track group.",
+    )
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseKey {
+    id: String,
+    generation: String,
+}
+
+impl ReleaseKey {
+    pub fn take_id(&self) -> &str {
+        &self.id
+    }
+
+    fn paths(&self, root: &Path) -> io::Result<(PathBuf, PathBuf, PathBuf)> {
+        let dir = group_dir(root, &self.id)?;
+        if self.generation.len() != 24
+            || !self.generation.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err(invalid());
+        }
+        Ok((
+            root.join(format!("{PREFIX}{}.json", self.id)),
+            dir,
+            root.join(format!("released-{}.{}", self.id, self.generation)),
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Confirmation {
+    TextDelivered,
+    ArchiveStored { ordinal: usize },
+    SpeakersDone,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Progress {
+    Waiting,
+    Released,
+    Absent,
+}
+
+fn present(path: &Path, directory: bool) -> io::Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(invalid());
+        }
+    }
+    if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+        return Err(invalid());
+    }
+    Ok(true)
+}
+
+/// A name or PCM length is not file identity. Check the OS file ID as well as the version observed at explicit Stop.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stamp {
+    volume: u64,
+    file: u128,
+    length: u64,
+    modified: SystemTime,
+}
+
+impl Stamp {
+    fn read(path: &Path) -> io::Result<Self> {
+        if !present(path, false)? {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Self::from_file(&File::open(path)?)
+    }
+
+    fn from_file(handle: &File) -> io::Result<Self> {
+        let meta = handle.metadata()?;
+        #[cfg(unix)]
+        let (volume, file) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), u128::from(meta.ino()))
+        };
+        #[cfg(windows)]
+        let (volume, file) = windows_file_id(handle)?;
+        if file == 0 {
+            return Err(invalid());
+        }
+        Ok(Self {
+            volume,
+            file,
+            length: meta.len(),
+            modified: meta.modified()?,
+        })
+    }
+}
+
+#[cfg(windows)]
+fn windows_file_id(file: &File) -> io::Result<(u64, u128)> {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle};
+    // FILE_ID_INFO from winbase.h (the stable std MetadataExt still lacks the volume + file index). Unsupported filesystems retain their recovery data.
+    #[repr(C)]
+    struct FileIdInfo {
+        volume: u64,
+        id: [u8; 16],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: *mut c_void,
+            class: i32,
+            info: *mut c_void,
+            size: u32,
+        ) -> i32;
+    }
+    let mut info = FileIdInfo {
+        volume: 0,
+        id: [0; 16],
+    };
+    // SAFETY: the live File owns this handle and the correctly sized FILE_ID_INFO is writable for the synchronous call.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            18,
+            (&raw mut info).cast(),
+            size_of::<FileIdInfo>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.volume, u128::from_le_bytes(info.id)))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sealed {
+    journal: Stamp,
+    timing: Stamp,
+    end: EndReceipt,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plan {
+    version: u8,
+    key: ReleaseKey,
+    routes: Stamp,
+    count: usize,
+    archive_requested: bool,
+    speakers_requested: bool,
+    text_delivered: bool,
+    speakers_done: bool,
+    archives: Vec<Option<Stamp>>,
+    sealed: Option<Vec<Sealed>>,
+    /// next is the number of confirmed removals. Only an explicitly armed ordinal can be missing across a crash.
+    next: usize,
+    armed: bool,
+    purging: bool,
+    detached: bool,
+}
+
+impl Plan {
+    fn ready(&self) -> bool {
+        self.sealed.is_some()
+            && self.text_delivered
+            && (!self.speakers_requested || self.speakers_done)
+            && (!self.archive_requested || self.archives.iter().all(Option::is_some))
+    }
+
+    fn validate(&self, key: &ReleaseKey) -> io::Result<()> {
+        if self.version != 1
+            || &self.key != key
+            || !(1..=super::MAX_ROUTES).contains(&self.count)
+            || self.archives.len() != self.count
+            || self.sealed.as_ref().is_some_and(|s| s.len() != self.count)
+            || self.next > self.count
+            || (self.armed && self.next == self.count)
+            || (self.purging && self.next != self.count)
+            || (self.detached && !self.purging)
+            || ((self.armed || self.next > 0 || self.purging) && !self.ready())
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn group(&self, root: &Path, dir: &Path) -> io::Result<super::TrackReceipt> {
+        if !present(dir, true)? || self.routes != Stamp::read(&dir.join("routes.json"))? {
+            return Err(invalid());
+        }
+        let group = load_receipt(root, self.key.take_id())?;
+        if group.tracks.len() != self.count {
+            return Err(invalid());
+        }
+        Ok(group)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope<T> {
+    plan: T,
+    checksum: u32,
+}
+
+// Adler-32 over this version's canonical struct encoding detects accidental damage which still parses as valid JSON. This is not authentication against writers outside the private-workspace contract.
+fn checksum(plan: &Plan) -> io::Result<u32> {
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in serde_json::to_vec(plan)? {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    Ok((b << 16) | a)
+}
+
+fn envelope(plan: &Plan) -> io::Result<Envelope<&Plan>> {
+    Ok(Envelope {
+        plan,
+        checksum: checksum(plan)?,
+    })
+}
+
+fn verified_plan(path: &Path) -> io::Result<Plan> {
+    if !present(path, false)? {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let record: Envelope<Plan> = read_json(path)?;
+    if checksum(&record.plan)? != record.checksum {
+        return Err(invalid());
+    }
+    record.plan.validate(&record.plan.key)?;
+    Ok(record.plan)
+}
+
+fn save(path: &Path, plan: &Plan) -> io::Result<()> {
+    plan.validate(&plan.key)?;
+    let root = path.parent().ok_or_else(invalid)?;
+    let tmp = tempfile::NamedTempFile::new_in(root)?;
+    serde_json::to_writer(tmp.as_file(), &envelope(plan)?)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    sync_dir(root)
+}
+
+fn sync_dir(_dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(_dir)?.sync_all()?;
+    Ok(())
+}
+
+fn read_plan(path: &Path, key: &ReleaseKey) -> io::Result<Plan> {
+    let plan = verified_plan(path)?;
+    plan.validate(key)?;
+    Ok(plan)
+}
+
+/// Register during the capture that owns this exact route receipt. Release must never be retrofitted to an existing or recovered take. Repeating registration with different consent is an error.
+pub fn register(
+    root: &Path,
+    take: &MultiTrackTake,
+    archive_requested: bool,
+    speakers_requested: bool,
+) -> io::Result<ReleaseKey> {
+    enroll(root, &take.group, archive_requested, speakers_requested)
+}
+
+fn enroll(
+    root: &Path,
+    group: &Prepared,
+    archive_requested: bool,
+    speakers_requested: bool,
+) -> io::Result<ReleaseKey> {
+    let _namespace = namespace_lock(root)?;
+    let id = &group.receipt.take_id;
+    let dir = group_dir(root, id)?;
+    if dir.canonicalize()? != group.dir.canonicalize()? || load_receipt(root, id)? != group.receipt
+    {
+        return Err(invalid());
+    }
+    let routes = Stamp::read(&dir.join("routes.json"))?;
+    let path = root.join(format!("{PREFIX}{id}.json"));
+    if present(&path, false)? {
+        let plan = verified_plan(&path)?;
+        if plan.key.id != *id
+            || plan.routes != routes
+            || plan.archive_requested != archive_requested
+            || plan.speakers_requested != speakers_requested
+        {
+            return Err(invalid());
+        }
+        return Ok(plan.key);
+    }
+    if present(
+        &root.join("transcription-jobs").join(format!("take-{id}")),
+        true,
+    )? {
+        return Err(invalid());
+    }
+    let nonce = tempfile::Builder::new()
+        .prefix("")
+        .rand_bytes(24)
+        .tempfile_in(root)?;
+    let generation = nonce
+        .path()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(invalid)?
+        .to_string();
+    let key = ReleaseKey {
+        id: id.clone(),
+        generation,
+    };
+    key.paths(root)?;
+    let count = group.receipt.tracks.len();
+    let plan = Plan {
+        version: 1,
+        key: key.clone(),
+        routes,
+        count,
+        archive_requested,
+        speakers_requested,
+        text_delivered: false,
+        speakers_done: false,
+        archives: vec![None; count],
+        sealed: None,
+        next: 0,
+        armed: false,
+        purging: false,
+        detached: false,
+    };
+    publish(&path, &envelope(&plan)?)?;
+    Ok(key)
+}
+
+fn journal_path(root: &Path, id: &str) -> PathBuf {
+    root.join(format!("capture-{id}.ulc"))
+}
+
+fn evidence(
+    root: &Path,
+    group: &super::TrackReceipt,
+    i: usize,
+) -> io::Result<(Sealed, capture_store::Recovered)> {
+    let id = &group.tracks[i].journal_id;
+    let capture = Store::open(root)?.recover(id)?;
+    let summary = capture.summary();
+    let end = read_end(root, &group.take_id, i)?.ok_or_else(invalid)?;
+    if summary.state != State::Completed
+        || summary.tail != Tail::Clean
+        || summary.frames == 0
+        || end.cause != TrackEnd::Drained
+        || end.accepted_frames != summary.frames
+    {
+        return Err(invalid());
+    }
+    let timing_path = group_dir(root, &group.take_id)?.join(format!("timing-{i}.jsonl"));
+    let timing = Stamp::read(&timing_path)?;
+    Ok((
+        Sealed {
+            journal: Stamp::read(&journal_path(root, id))?,
+            timing,
+            end,
+        },
+        capture,
+    ))
+}
+
+fn owner(dir: &Path) -> io::Result<File> {
+    if !present(dir, true)? {
+        return Err(invalid());
+    }
+    let path = dir.join("owner.lock");
+    if !present(&path, false)? {
+        return Err(invalid());
+    }
+    let f = File::open(path)?;
+    f.try_lock()?;
+    Ok(f)
+}
+
+/// Only positive Stop results (including the exact ordinal, journal ID, format, frame count, and clean explicit stop marker) may bind a generation to its immutable source files.
+pub fn seal(root: &Path, key: &ReleaseKey, outcomes: &[TrackOutcome]) -> io::Result<()> {
+    let (path, dir, _) = key.paths(root)?;
+    let _namespace = namespace_lock(root)?;
+    let _owner = owner(&dir)?;
+    drop(_namespace);
+    let mut plan = read_plan(&path, key)?;
+    let group = plan.group(root, &dir)?;
+    if outcomes.len() != plan.count || plan.armed || plan.next != 0 {
+        return Err(invalid());
+    }
+    let mut stamps = Vec::new();
+    for (i, outcome) in outcomes.iter().enumerate() {
+        let take = outcome.result.as_ref().map_err(|_| invalid())?;
+        let (stamp, source) = evidence(root, &group, i)?;
+        let summary = source.summary();
+        let mut first = None;
+        let mut last = None;
+        let mut previous_frame = 0;
+        let mut previous_time = 0;
+        let complete = super::visit_timing(root, key.take_id(), i, |event| {
+            use super::TimingEvent::*;
+            match event {
+                FirstBlock {
+                    callback_us,
+                    frames,
+                    sample_rate,
+                    channels,
+                    ..
+                } if first.is_none()
+                    && frames > 0
+                    && frames <= summary.frames
+                    && sample_rate == summary.format.sample_rate
+                    && channels == summary.format.channels =>
+                {
+                    first = Some(frames);
+                    previous_time = callback_us;
+                    previous_frame = frames;
+                }
+                DeliveryGap {
+                    after_frames,
+                    previous_callback_us,
+                    callback_us,
+                } if first.is_some()
+                    && last.is_none()
+                    && after_frames >= previous_frame
+                    && after_frames < summary.frames
+                    && previous_callback_us >= previous_time
+                    && callback_us > previous_callback_us =>
+                {
+                    previous_frame = after_frames;
+                    previous_time = callback_us;
+                }
+                LastBlock {
+                    callback_us,
+                    accepted_frames,
+                } if first.is_some()
+                    && last.is_none()
+                    && callback_us >= previous_time
+                    && callback_us <= stamp.end.observed_us
+                    && accepted_frames == summary.frames =>
+                {
+                    last = Some(accepted_frames)
+                }
+                _ => return Err(invalid()),
+            }
+            Ok(())
+        })?;
+        if !complete || last.is_none() {
+            return Err(invalid());
+        }
+        if take.id != group.tracks[i].journal_id
+            || outcome.journal_id != take.id
+            || outcome.metadata_error.is_some()
+            || take.evidence != Evidence::Completed
+            || take.summary != Some(source.summary())
+        {
+            return Err(invalid());
+        }
+        stamps.push(stamp);
+    }
+    if let Some(old) = &plan.sealed {
+        return if *old == stamps {
+            Ok(())
+        } else {
+            Err(invalid())
+        };
+    }
+    plan.sealed = Some(stamps);
+    save(&path, &plan)
+}
+
+/// Compare the actual managed archive, including WAV header and EOF, with the sealed journal. Existing files or a successful job status alone do not establish the identity of an audio output.
+struct Compare(File);
+impl Write for Compare {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut buf = [0; 8192];
+        for chunk in bytes.chunks(buf.len()) {
+            self.0.read_exact(&mut buf[..chunk.len()])?;
+            if &buf[..chunk.len()] != chunk {
+                return Err(invalid());
+            }
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn archive(root: &Path, key: &ReleaseKey, ordinal: usize) -> io::Result<File> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs();
+    retention::open_audio(root, &format!("take-{}", key.id), ordinal as u16, now)?
+        .ok_or_else(invalid)
+}
+
+/// Call only after the named final delivery or after all requested speaker consumers have finished and relinquished the source. Those two external facts are controller attestations; the helper independently verifies archived audio.
+pub fn confirm(root: &Path, key: &ReleaseKey, event: Confirmation) -> io::Result<()> {
+    let (path, dir, _) = key.paths(root)?;
+    let _namespace = namespace_lock(root)?;
+    let _owner = owner(&dir)?;
+    drop(_namespace);
+    let mut plan = read_plan(&path, key)?;
+    let group = plan.group(root, &dir)?;
+    let sealed = plan.sealed.as_ref().ok_or_else(invalid)?;
+    match event {
+        Confirmation::TextDelivered => plan.text_delivered = true,
+        Confirmation::SpeakersDone if plan.speakers_requested => plan.speakers_done = true,
+        Confirmation::ArchiveStored { ordinal }
+            if plan.archive_requested && ordinal < plan.count =>
+        {
+            let file = archive(root, key, ordinal)?;
+            let archive_stamp = Stamp::from_file(&file)?;
+            if let Some(existing) = &plan.archives[ordinal] {
+                return if *existing == archive_stamp {
+                    Ok(())
+                } else {
+                    Err(invalid())
+                };
+            }
+            let (stamp, mut source) = evidence(root, &group, ordinal)?;
+            if stamp != sealed[ordinal] {
+                return Err(invalid());
+            }
+            let mut cmp = Compare(file);
+            source.write_wav(&mut cmp)?;
+            if cmp.0.read(&mut [0])? != 0 {
+                return Err(invalid());
+            }
+            if Stamp::from_file(&cmp.0)? != archive_stamp {
+                return Err(invalid());
+            }
+            plan.archives[ordinal] = Some(archive_stamp);
+        }
+        _ => return Err(invalid()),
+    }
+    save(&path, &plan)
+}
+
+/// Enumerate only explicitly enrolled groups. Corrupt enrollment is an error; it never grants deletion authority.
+pub fn pending(root: &Path) -> io::Result<Vec<ReleaseKey>> {
+    let _namespace = namespace_lock(root)?;
+    let mut keys = Vec::new();
+    for item in fs::read_dir(root)? {
+        let entry = item?;
+        let name = entry.file_name();
+        if let Some(id) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix(PREFIX))
+            .and_then(|s| s.strip_suffix(".json"))
+        {
+            let plan = verified_plan(&entry.path())?;
+            if plan.key.id != id || plan.key.paths(root)?.0 != entry.path() {
+                return Err(invalid());
+            }
+            keys.push(plan.key);
+        }
+    }
+    keys.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(keys)
+}
+
+fn metadata_names(count: usize) -> Vec<String> {
+    let mut names = vec!["owner.lock".into()];
+    for i in 0..count {
+        names.extend([format!("end-{i}.json"), format!("timing-{i}.jsonl")]);
+    }
+    names.push("routes.json".into()); // Keep the group identity until the detached directory is otherwise empty.
+    names
+}
+
+fn check_entries(dir: &Path, names: &[String]) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if !names.iter().any(|s| entry.file_name() == s.as_str()) || !present(&entry.path(), false)?
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+/// Crash replay: first preflight the whole group, then persist intent for one ordinal before calling the capture store's lock-aware explicit discard. Only that ordinal may be absent when replaying intent.
+pub fn resume(root: &Path, key: &ReleaseKey) -> io::Result<Progress> {
+    let (path, dir, tomb) = key.paths(root)?;
+    // All desktop journal creators honor the track namespace or already own this exact group. Holding it across identity check and Store::discard prevents a same-name replacement in that interval.
+    let mut namespace = Some(namespace_lock(root)?);
+    if !present(&path, false)? {
+        return Ok(Progress::Absent);
+    }
+    let mut plan = read_plan(&path, key)?;
+    if !plan.ready() {
+        return Ok(Progress::Waiting);
+    }
+    let names = metadata_names(plan.count);
+    if !plan.purging {
+        if present(&tomb, true)? {
+            return Err(invalid());
+        }
+        let _owner = owner(&dir)?;
+        drop(namespace.take());
+        plan = read_plan(&path, key)?;
+        let group = plan.group(root, &dir)?;
+        check_entries(&dir, &names)?;
+        for (i, route) in group.tracks.iter().enumerate() {
+            if let Some(expected) = &plan.archives[i]
+                && Stamp::from_file(&archive(root, key, i)?)? != *expected
+            {
+                return Err(invalid());
+            }
+            let exists = present(&journal_path(root, &route.journal_id), false)?;
+            if !exists && (i < plan.next || (plan.armed && i == plan.next)) {
+                continue;
+            }
+            if !exists
+                || i < plan.next
+                || evidence(root, &group, i)?.0 != plan.sealed.as_ref().ok_or_else(invalid)?[i]
+            {
+                return Err(invalid());
+            }
+        }
+        // Lengthy journal scans and the archive comparison never hold the global capture-start lock. Recheck identities under that lock immediately before the short name operations.
+        namespace = Some(namespace_lock(root)?);
+        let store = Store::open(root)?;
+        while plan.next < plan.count {
+            let id = &group.tracks[plan.next].journal_id;
+            let journal = journal_path(root, id);
+            let exists = present(&journal, false)?;
+            if exists {
+                if Stamp::read(&journal)?
+                    != plan.sealed.as_ref().ok_or_else(invalid)?[plan.next].journal
+                {
+                    return Err(invalid());
+                }
+            } else if !plan.armed {
+                return Err(invalid());
+            }
+            if !plan.armed {
+                plan.armed = true;
+                save(&path, &plan)?;
+            }
+            if exists {
+                store.discard(id)?;
+            }
+            plan.next += 1;
+            plan.armed = false;
+            save(&path, &plan)?;
+        }
+        plan.purging = true;
+        save(&path, &plan)?;
+    }
+    // Detach the entire metadata directory before removing any part. Restart never interprets a partially removed route receipt as a live group or acts on a reused name.
+    if !plan.detached {
+        if present(&tomb, true)? {
+            // Crash after rename but before its acknowledgement. A same-name unrelated directory is never authority to remove its contents.
+            if Stamp::read(&tomb.join("routes.json"))? != plan.routes
+                || (present(&dir, true)? && plan.group(root, &dir).is_ok())
+            {
+                return Err(invalid());
+            }
+        } else {
+            let group = plan.group(root, &dir)?;
+            let lease = owner(&dir)?;
+            for route in &group.tracks {
+                if present(&journal_path(root, &route.journal_id), false)? {
+                    return Err(invalid());
+                }
+            }
+            check_entries(&dir, &names)?;
+            drop(lease);
+            fs::rename(&dir, &tomb)?;
+            sync_dir(root)?;
+        }
+        plan.detached = true;
+        save(&path, &plan)?;
+    }
+    if present(&tomb, true)? {
+        check_entries(&tomb, &names)?;
+        if fs::read_dir(&tomb)?.next().is_some()
+            && Stamp::read(&tomb.join("routes.json"))? != plan.routes
+        {
+            return Err(invalid());
+        }
+        for name in names {
+            let entry = tomb.join(name);
+            if present(&entry, false)? {
+                fs::remove_file(entry)?;
+            }
+        }
+        fs::remove_dir(tomb)?;
+        sync_dir(root)?;
+    }
+    fs::remove_file(path)?;
+    sync_dir(root)?;
+    drop(namespace);
+    Ok(Progress::Released)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recording::{
+        self, CaptureSource, InputFormat,
+        tracks::{Prepared, TrackOutcome},
+    };
+
+    fn fixture(root: &Path, audio: bool, speakers: bool) -> (ReleaseKey, Vec<TrackOutcome>) {
+        let group = Prepared::new(
+            root,
+            "meeting-101",
+            &[CaptureSource::Input(None), CaptureSource::Playback(None)],
+            None,
+        )
+        .unwrap();
+        let key = enroll(root, &group, audio, speakers).unwrap();
+        let results = group.open(|i, _, mut timeline| {
+            let mut sink = group.sink(root, i, None).unwrap();
+            let format = InputFormat {
+                sample_rate: 16_000,
+                channels: 1,
+            };
+            sink.accept(format, &[i as i16 + 5; 32]).unwrap();
+            timeline.block(format, 32, std::time::Instant::now(), None);
+            group.end_observer(i)(32, super::super::TrackEnd::Drained);
+            let take = sink.finish().unwrap();
+            Ok(TrackOutcome {
+                journal_id: take.id.clone(),
+                result: Ok(take),
+                metadata_error: None,
+            })
+        });
+        (key, results.into_iter().map(Result::unwrap).collect())
+    }
+
+    #[test]
+    fn held_read_lock_interrupts_cleanup_and_restart_releases_only_remaining_ordinal() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (key, outcomes) = fixture(root, false, true);
+        seal(root, &key, &outcomes).unwrap();
+        assert_eq!(resume(root, &key).unwrap(), Progress::Waiting);
+        confirm(root, &key, Confirmation::TextDelivered).unwrap();
+        assert_eq!(resume(root, &key).unwrap(), Progress::Waiting);
+        confirm(root, &key, Confirmation::SpeakersDone).unwrap();
+        let reader = Store::open(root)
+            .unwrap()
+            .recover(&outcomes[1].journal_id)
+            .unwrap();
+        assert_eq!(
+            resume(root, &key).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            Store::open(root).unwrap().discover().unwrap(),
+            [outcomes[1].journal_id.clone()]
+        );
+        assert!(super::super::load_receipt(root, key.take_id()).is_ok());
+        drop(reader);
+        let reopened = pending(root).unwrap().pop().unwrap();
+        assert_eq!(resume(root, &reopened).unwrap(), Progress::Released);
+        assert_eq!(resume(root, &key).unwrap(), Progress::Absent);
+        assert!(pending(root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_or_damaged_sources_are_never_released_even_with_audio_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (key, mut outcomes) = fixture(root, false, false);
+        outcomes[1].metadata_error = Some("missing timing".into());
+        assert!(seal(root, &key, &outcomes).is_err());
+        assert_eq!(resume(root, &key).unwrap(), Progress::Waiting);
+        outcomes[1].metadata_error = None;
+        seal(root, &key, &outcomes).unwrap();
+        confirm(root, &key, Confirmation::TextDelivered).unwrap();
+        let path = root.join(format!("capture-{}.ulc", outcomes[1].journal_id));
+        File::options()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"damage")
+            .unwrap();
+        assert!(resume(root, &key).is_err());
+        assert_eq!(recording::discover(root).unwrap().len(), 2);
+    }
+
+    fn verify_archives(damage_after_confirmation: bool) {
+        use crate::{settings::Settings, transcription::JobResult};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (key, outcomes) = fixture(root, true, false);
+        seal(root, &key, &outcomes).unwrap();
+        confirm(root, &key, Confirmation::TextDelivered).unwrap();
+        assert!(confirm(root, &key, Confirmation::ArchiveStored { ordinal: 0 }).is_err());
+        let id = format!("take-{}", key.take_id());
+        fs::create_dir_all(root.join("transcription-jobs").join(&id)).unwrap();
+        let policy = Settings {
+            keep_audio: true,
+            ..Settings::default()
+        }
+        .retention_policy(false);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        retention::publish_result(
+            root,
+            &id,
+            policy,
+            now,
+            &JobResult {
+                raw: "synthetic".into(),
+                corrected: "synthetic".into(),
+                recovery_warning: None,
+            },
+        )
+        .unwrap();
+        for i in 0..2 {
+            retention::archive_live_track(root, &id, i as u16, now, |out| {
+                recording::write_wav(root, &outcomes[0].journal_id, out)
+            })
+            .unwrap();
+        }
+        confirm(root, &key, Confirmation::ArchiveStored { ordinal: 0 }).unwrap();
+        assert!(confirm(root, &key, Confirmation::ArchiveStored { ordinal: 1 }).is_err());
+        assert_eq!(resume(root, &key).unwrap(), Progress::Waiting);
+        let folder = root
+            .join("transcription-jobs")
+            .join(&id)
+            .join("retention-v1");
+        recording::write_wav(
+            root,
+            &outcomes[1].journal_id,
+            &mut File::create(folder.join("track-1.wav")).unwrap(),
+        )
+        .unwrap();
+        confirm(root, &key, Confirmation::ArchiveStored { ordinal: 1 }).unwrap();
+        if damage_after_confirmation {
+            fs::write(folder.join("track-0.wav"), b"damaged").unwrap();
+            assert!(resume(root, &key).is_err());
+            assert_eq!(recording::discover(root).unwrap().len(), 2);
+        } else {
+            assert_eq!(resume(root, &key).unwrap(), Progress::Released);
+            for i in 0..2 {
+                assert_eq!(
+                    &fs::read(folder.join(format!("track-{i}.wav"))).unwrap()[44..],
+                    (5 + i as i16).to_le_bytes().repeat(32)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn archive_must_match_each_ordinal_and_remain_intact_until_release() {
+        verify_archives(true);
+        verify_archives(false);
+    }
+
+    #[test]
+    fn stale_keys_swapped_outcomes_and_same_size_replacement_preserve_journals() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (key, mut outcomes) = fixture(root, false, false);
+        outcomes.swap(0, 1);
+        assert!(seal(root, &key, &outcomes).is_err());
+        outcomes.swap(0, 1);
+        seal(root, &key, &outcomes).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let (foreign, _) = fixture(other.path(), false, false);
+        assert!(confirm(root, &foreign, Confirmation::TextDelivered).is_err());
+        confirm(root, &key, Confirmation::TextDelivered).unwrap();
+        let journal = journal_path(root, &outcomes[1].journal_id);
+        let replacement = root.join("replacement");
+        fs::copy(&journal, &replacement).unwrap();
+        fs::rename(replacement, journal).unwrap();
+        assert!(resume(root, &key).is_err());
+        assert_eq!(recording::discover(root).unwrap().len(), 2);
+    }
+
+    #[test]
+    #[ignore = "abrupt process-exit fixture invoked by the restart test"]
+    fn crash_after_unlink_fixture() {
+        let root = PathBuf::from(std::env::var_os("UTTERLANE_RELEASE_TEST_ROOT").unwrap());
+        let (key, outcomes) = fixture(&root, false, false);
+        seal(&root, &key, &outcomes).unwrap();
+        confirm(&root, &key, Confirmation::TextDelivered).unwrap();
+        let (path, _, _) = key.paths(&root).unwrap();
+        let mut plan = read_plan(&path, &key).unwrap();
+        plan.armed = true;
+        save(&path, &plan).unwrap();
+        Store::open(&root)
+            .unwrap()
+            .discard(&outcomes[0].journal_id)
+            .unwrap();
+        std::process::exit(37); // exact post-unlink/pre-progress image; no graceful cleanup.
+    }
+
+    #[test]
+    fn restart_finishes_armed_unlink_without_adopting_a_legacy_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut legacy = recording::PcmSink::new(root, "legacy").unwrap();
+        legacy
+            .accept(
+                InputFormat {
+                    sample_rate: 8_000,
+                    channels: 1,
+                },
+                &[55, 66],
+            )
+            .unwrap();
+        legacy.finish().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "recording::tracks::release::tests::crash_after_unlink_fixture",
+            ])
+            .env("UTTERLANE_RELEASE_TEST_ROOT", root)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(37));
+        let keys = pending(root).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(
+            Store::open(root).unwrap().discover().unwrap(),
+            ["aux-1-meeting-101", "legacy"]
+        );
+        assert_eq!(resume(root, &keys[0]).unwrap(), Progress::Released);
+        assert_eq!(Store::open(root).unwrap().discover().unwrap(), ["legacy"]);
+    }
+
+    #[test]
+    fn damaged_permission_record_and_torn_timing_are_not_positive_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (key, outcomes) = fixture(root, false, false);
+        let (path, dir, _) = key.paths(root).unwrap();
+        let timing = dir.join("timing-1.jsonl");
+        File::options()
+            .append(true)
+            .open(timing)
+            .unwrap()
+            .write_all(b"{")
+            .unwrap();
+        assert!(seal(root, &key, &outcomes).is_err());
+        let encoded = fs::read_to_string(&path).unwrap();
+        let damaged = encoded.replace("\"text_delivered\":false", "\"text_delivered\":true");
+        assert_ne!(encoded, damaged);
+        fs::write(&path, damaged).unwrap();
+        assert!(resume(root, &key).is_err());
+        assert_eq!(Store::open(root).unwrap().discover().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_interrupted_or_unaccounted_for_track_blocks_the_entire_group() {
+        for missing in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let (key, outcomes) = fixture(root, false, false);
+            let store = Store::open(root).unwrap();
+            let id = &outcomes[1].journal_id;
+            // Model a missing journal or a different, unsealed recording claiming the expected ID. Neither the old positive outcome nor a drained marker authorizes release.
+            store.discard(id).unwrap();
+            if !missing {
+                let mut writer = store
+                    .start(
+                        id,
+                        capture_store::PcmFormat {
+                            sample_rate: 16000,
+                            channels: 1,
+                        },
+                    )
+                    .unwrap();
+                writer.append_pcm(&[66; 32]).unwrap();
+                drop(writer);
+            }
+            assert!(seal(root, &key, &outcomes).is_err());
+            assert!(confirm(root, &key, Confirmation::TextDelivered).is_err());
+            assert_eq!(resume(root, &key).unwrap(), Progress::Waiting);
+            assert_eq!(store.recover(key.take_id()).unwrap().summary().frames, 32);
+            if !missing {
+                assert_eq!(
+                    store.recover(id).unwrap().summary().state,
+                    State::Interrupted
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restart_after_metadata_rename_preserves_a_new_group_at_the_old_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (key, outcomes) = fixture(root, false, false);
+        seal(root, &key, &outcomes).unwrap();
+        confirm(root, &key, Confirmation::TextDelivered).unwrap();
+        let (path, dir, tomb) = key.paths(root).unwrap();
+        let mut plan = read_plan(&path, &key).unwrap();
+        let store = Store::open(root).unwrap();
+        for outcome in &outcomes {
+            store.discard(&outcome.journal_id).unwrap();
+        }
+        plan.next = plan.count;
+        plan.purging = true;
+        save(&path, &plan).unwrap();
+        fs::rename(&dir, &tomb).unwrap();
+        let new =
+            Prepared::new(root, key.take_id(), &[CaptureSource::Playback(None)], None).unwrap();
+        let mut sink = new.sink(root, 0, None).unwrap();
+        sink.accept(
+            InputFormat {
+                sample_rate: 8000,
+                channels: 1,
+            },
+            &[99; 11],
+        )
+        .unwrap();
+        sink.finish().unwrap();
+        assert_eq!(resume(root, &key).unwrap(), Progress::Released);
+        assert_eq!(store.recover(key.take_id()).unwrap().summary().frames, 11);
+        assert!(dir.join("routes.json").is_file());
+    }
+}
