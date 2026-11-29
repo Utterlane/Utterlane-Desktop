@@ -41,18 +41,23 @@ impl CrispAsr {
             "--diarize-embedder",
             if cfg!(windows) { "./NUL" } else { "/dev/null" },
         ]);
-        let (stdout, diagnostic) =
-            run(command, Input::Wav(wav), "speaker labeling").map_err(|err| {
-                match err {
-                    // The pass must emit diagnostics to prove that it used Sortformer. Those diagnostics can include local paths or text; do not expose them to the caller's UI or logs.
-                    AsrError::Engine { stage, status, .. } => AsrError::Engine {
-                        stage,
-                        status,
-                        diagnostic: "The local speaker pass could not complete.".to_owned(),
-                    },
-                    other => other,
-                }
-            })?;
+        let (stdout, diagnostic) = run(
+            command,
+            Input::Wav(wav),
+            "speaker labeling",
+            &self.cancellation,
+        )
+        .map_err(|err| {
+            match err {
+                // The pass must emit diagnostics to prove that it used Sortformer. Those diagnostics can include local paths or text; do not expose them to the caller's UI or logs.
+                AsrError::Engine { stage, status, .. } => AsrError::Engine {
+                    stage,
+                    status,
+                    diagnostic: "The local speaker pass could not complete.".to_owned(),
+                },
+                other => other,
+            }
+        })?;
         confirmed_segments(&stdout, &diagnostic, plain)
     }
 }
