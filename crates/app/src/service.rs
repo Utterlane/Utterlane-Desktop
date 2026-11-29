@@ -47,6 +47,8 @@ pub enum CaptureOrigin {
 }
 
 pub enum Request {
+    #[cfg(test)]
+    FixtureRoute(Sender<()>, Receiver<()>),
     ChooseOverlap {
         earlier: String,
         later: String,
@@ -325,6 +327,29 @@ pub(crate) fn run_with_platform(
     };
     let (archive_tx, archive_rx) = mpsc::channel::<ArchiveWork>();
     let (completed_tx, completed_rx) = mpsc::channel();
+    let (stop_tx, stop_rx) = mpsc::channel::<StopWork>();
+    let finalizer = {
+        let root = workspace.root.clone();
+        let tx = completed_tx.clone();
+        thread::spawn(move || {
+            for work in stop_rx {
+                let id = work.id.clone();
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.finish(&root)));
+                let done = result.unwrap_or_else(|_| Stopped {
+                    id,
+                    preferences: None,
+                    primary_ready: false,
+                    takes: vec![],
+                    notices: vec![
+                        "Capture finalization failed. Review the private journals on relaunch."
+                            .into(),
+                    ],
+                });
+                let _ = tx.send(WorkerCompletion::Stopped(done));
+            }
+        })
+    };
     let archiver = {
         let tx = completed_tx.clone();
         let root = workspace.root.clone();
@@ -392,9 +417,16 @@ pub(crate) fn run_with_platform(
         hourly_reminders: true,
         capture: None,
         capture_ready: false,
+        #[cfg(test)]
+        fixture_routes: VecDeque::new(),
+        finalizer: Some(stop_tx),
+        finalizing: 0,
+        device_release_failed: false,
         takes: BTreeMap::new(),
         recovery: RecoveryList::default(),
         text_cache: None,
+        recovery_reading: None,
+        startup_complete: false,
         catalog: BTreeMap::new(),
         submission_order: BTreeSet::new(),
         history_entries: None,
@@ -422,6 +454,7 @@ pub(crate) fn run_with_platform(
         importing: None,
     };
     service.startup();
+    service.startup_complete = true;
     loop {
         match inbox.recv_timeout(Duration::from_millis(100)) {
             Ok(Request::Quit) | Err(RecvTimeoutError::Disconnected) => break,
@@ -441,6 +474,9 @@ pub(crate) fn run_with_platform(
     if let Err(e) = service.stop(false) {
         service.notice(e);
     }
+    drop(service.finalizer.take());
+    let _ = finalizer.join();
+    service.worker_completions();
     if let Some((id, worker)) = service.running.take() {
         if let Ok(Ok(result)) = worker.join() {
             service.finish_transcription(id, result, false);
@@ -493,9 +529,16 @@ struct Service {
     hourly_reminders: bool,
     capture: Option<(String, Capture)>,
     capture_ready: bool,
+    #[cfg(test)]
+    fixture_routes: VecDeque<(Sender<()>, Receiver<()>)>,
+    finalizer: Option<Sender<StopWork>>,
+    finalizing: usize,
+    device_release_failed: bool,
     takes: BTreeMap<String, Take>,
     recovery: RecoveryList,
-    text_cache: Option<(String, String)>,
+    text_cache: Option<(String, Result<String, String>)>,
+    recovery_reading: Option<String>,
+    startup_complete: bool,
     catalog: BTreeMap<String, Job>,
     submission_order: BTreeSet<(u128, String)>,
     history_entries: Option<Arc<[Entry]>>,
@@ -528,10 +571,95 @@ struct Service {
 enum Capture {
     Durable(MultiTrackTake),
     Lecture(TransientLecture),
+    #[cfg(test)]
+    Fixture(Sender<()>, Receiver<()>),
+}
+
+struct StopWork {
+    capture: Capture,
+    key: Option<ReleaseKey>,
+    id: String,
+    preferences: Option<capture_preferences::TakePreferences>,
+}
+
+struct Stopped {
+    id: String,
+    preferences: Option<capture_preferences::TakePreferences>,
+    primary_ready: bool,
+    takes: Vec<Take>,
+    notices: Vec<String>,
+}
+
+impl StopWork {
+    fn finish(self, root: &Path) -> Stopped {
+        let mut done = Stopped {
+            id: self.id,
+            preferences: self.preferences,
+            primary_ready: false,
+            takes: vec![],
+            notices: vec![],
+        };
+        let outcomes = match self.capture {
+            Capture::Durable(handle) => handle.stop(),
+            Capture::Lecture(handle) => {
+                if handle.stop().into_iter().any(|route| route.result.is_err()) {
+                    done.notices.push("Lecture ended with a source unavailable. No audio or captions were retained.".into());
+                }
+                return done;
+            }
+            #[cfg(test)]
+            Capture::Fixture(_, drain) => {
+                let _ = drain.recv();
+                return done;
+            }
+        };
+        if let Some(key) = self.key
+            && outcomes.iter().all(|track| {
+                track.metadata_error.is_none()
+                    && track.result.as_ref().is_ok_and(|take| {
+                        take.evidence == Evidence::Completed
+                            && take.can_export()
+                            && take.detail.is_none()
+                    })
+            })
+            && let Err(error) = release::seal(root, &key, &outcomes)
+        {
+            done.notices.push(format!("Recovery journal release not sealed for {}: {error}. Recording data remains available.",done.id));
+        }
+        for track in outcomes {
+            let journal = track.journal_id;
+            if let Some(error) = track.metadata_error {
+                done.notices.push(format!(
+                    "Track timing metadata unavailable for {journal}: {error}"
+                ));
+            }
+            match track.result {
+                Ok(take) => {
+                    if journal == done.id {
+                        done.primary_ready = take.can_export();
+                    }
+                    done.takes.push(take);
+                }
+                Err(error) => {
+                    done.notices.push(format!(
+                        "Track {journal} stopped: {error}. Any committed prefix remains available."
+                    ));
+                    if let Ok(take) = recording::inspect(root, &journal)
+                        && take.summary.is_some()
+                    {
+                        done.takes.push(take);
+                    }
+                }
+            }
+        }
+        done
+    }
 }
 
 // Only an actual publisher has a sender. UI actions must never count as proof that archive bytes or speaker annotations were committed.
 enum WorkerCompletion {
+    Stopped(Stopped),
+    RecoveryText(Take, Result<String, String>),
     Archive(String, history::ArchiveReport),
     Speakers(String, io::Result<Vec<(u64, u64, Option<u8>, String)>>),
     Release(ReleaseKey, io::Result<Progress>),
@@ -560,14 +688,29 @@ fn possible_group(journal: &str) -> &str {
 }
 
 impl Capture {
+    fn release_devices(&self) -> io::Result<()> {
+        match self {
+            Self::Durable(t) => t.release_devices(),
+            Self::Lecture(t) => t.release_devices(),
+            #[cfg(test)]
+            Self::Fixture(released, _) => {
+                let _ = released.send(());
+                Ok(())
+            }
+        }
+    }
     fn status(&self) -> InputStatus {
         match self {
             Self::Durable(t) => t.status(),
             Self::Lecture(t) => t.status(),
+            #[cfg(test)]
+            Self::Fixture(..) => InputStatus::Ready,
         }
     }
     fn caption(&self) -> Option<(String, String)> {
         match self {
+            #[cfg(test)]
+            Self::Fixture(..) => None,
             Self::Durable(t) => Some(live_view(&t.primary()?.live_monitor()?.snapshot())),
             Self::Lecture(t) => {
                 let view = t.caption();
@@ -586,12 +729,16 @@ impl Capture {
         match self {
             Self::Durable(t) => t.awareness(),
             Self::Lecture(t) => t.awareness(),
+            #[cfg(test)]
+            Self::Fixture(..) => Default::default(),
         }
     }
     fn take_hourly_reminder(&mut self, enabled: bool) -> Option<u64> {
         match self {
             Self::Durable(t) => t.take_hourly_reminder(enabled),
             Self::Lecture(t) => t.take_hourly_reminder(enabled),
+            #[cfg(test)]
+            Self::Fixture(..) => None,
         }
     }
 }
@@ -823,13 +970,19 @@ impl Service {
     }
     fn can_start(&self) -> bool {
         self.writable
+            && self.finalizing < 4
+            && !self.device_release_failed
             && self.capture.is_none()
             && self
                 .take_preferences()
                 .is_ok_and(|p| p.keep_transcript || p.keep_audio_tracks || p.mode == "Lecture")
     }
     fn publish_capture(&self) {
-        let status = if matches!(&self.capture, Some((_, Capture::Lecture(_)))) {
+        let status = if self.device_release_failed {
+            "Native input release is unconfirmed. Restart before recording again.".into()
+        } else if self.finalizing >= 4 {
+            "Finishing four previous takes. Start will be available when one finishes.".into()
+        } else if matches!(&self.capture, Some((_, Capture::Lecture(_)))) {
             if self.capture_ready {
                 "Live Lecture · no audio or captions retained"
             } else {
@@ -863,7 +1016,9 @@ impl Service {
     }
 
     fn journal_busy(&self, id: &str) -> bool {
-        self.busy(&format!("take-{id}")) || self.busy(&format!("take-{}", possible_group(id)))
+        self.recovery_reading.as_deref() == Some(id)
+            || self.busy(&format!("take-{id}"))
+            || self.busy(&format!("take-{}", possible_group(id)))
     }
     fn remember_job(&mut self, job: Job) {
         if !self.catalog.contains_key(&job.id) {
@@ -967,6 +1122,19 @@ impl Service {
     fn worker_completions(&mut self) {
         while let Ok(event) = self.completed_rx.try_recv() {
             match event {
+                WorkerCompletion::Stopped(done) => {
+                    self.finalizing -= 1;
+                    if let Err(e) = self.stopped(done) {
+                        self.notice(e);
+                    }
+                    self.publish_capture();
+                }
+                WorkerCompletion::RecoveryText(take, result) => {
+                    self.recovery_reading = None;
+                    if self.takes.get(&take.id) == Some(&take) {
+                        self.text_cache = Some((take.id, result));
+                    }
+                }
                 WorkerCompletion::Archive(id, report) => {
                     self.archiving.remove(&id);
                     if !report.stored.is_empty() {
@@ -1197,15 +1365,36 @@ impl Service {
                 .as_ref()
                 .is_some_and(|(cached, _)| cached == &id)
             {
-                match committed_text(self.root(), take) {
-                    Ok(value) => self.text_cache = Some((id.clone(), value)),
-                    Err(e) => info.push_str(&format!(" · Could not read committed text: {e}")),
+                if self.startup_complete
+                    && self.finalizer.is_some()
+                    && take.summary.is_some_and(|s| s.segments > 0)
+                {
+                    if self.recovery_reading.is_none() {
+                        self.recovery_reading = Some(id.clone());
+                        let root = self.root().to_owned();
+                        let take = take.clone();
+                        let tx = self.completed_tx.clone();
+                        self.helpers.push(thread::spawn(move || {
+                    // Publish this selection once its reader has dropped the journal. Otherwise Review can expose a discardable ID while that same journal is still locked.
+                    return;
+                            let result = committed_text(&root, &take).map_err(|e| e.to_string());
+                            let _ = tx.send(WorkerCompletion::RecoveryText(take, result));
+                        }));
+                    }
+                } else if !self.startup_complete || take.summary.is_none_or(|s| s.segments == 0) {
+                    self.text_cache = Some((
+                        id.clone(),
+                        committed_text(self.root(), take).map_err(|e| e.to_string()),
+                    ));
                 }
             }
             if let Some((cached, value)) = &self.text_cache
                 && cached == &id
             {
-                text = value.clone();
+                match value {
+                    Ok(value) => text = value.clone(),
+                    Err(e) => info.push_str(&format!(" · Could not read committed text: {e}")),
+                }
             }
             loss = format!(
                 "Remove the private audio journal and its committed text for {id} only. {info}. Separate exports and completed job results remain."
@@ -1289,82 +1478,68 @@ impl Service {
         let Some((id, handle)) = self.capture.take() else {
             return Ok(());
         };
-        let preferences = self.active_preferences.take();
+        // Signal every old stream and observe native teardown before exposing the next Start. Disk drain, live-worker shutdown and all verification belong to the FIFO finalizer.
+        if let Err(e) = handle.release_devices() {
+            self.device_release_failed = true;
+            self.notice(format!(
+                "Device release unconfirmed: {e}. Restart before opening another input."
+            ));
+        }
+        let preferences = self.active_preferences.take().filter(|_| transcribe);
+        let key = preferences
+            .as_ref()
+            .and_then(|_| self.release_keys.get(&format!("take-{id}")).cloned());
         self.capture_ready = false;
         publish_meter(&mut self.meter, RecordingAwareness::default(), &self.ui);
-        self.publish_capture();
-        let handle = match handle {
-            Capture::Durable(handle) => handle,
-            Capture::Lecture(handle) => {
-                self.delivery.caption(Default::default(), &self.ui);
-                if handle.stop().into_iter().any(|route| route.result.is_err()) {
-                    self.notice("Lecture ended with a source unavailable. This session did not retain audio or captions.");
-                }
-                return Ok(());
-            }
+        let warning = match &handle {
+            Capture::Durable(t) => t.primary().and_then(|p| p.live_monitor()).and_then(|m| {
+                let snapshot = m.snapshot();
+                (snapshot.skipped_frames > 0 || snapshot.error.is_some()).then(|| {
+                    format!(
+                        "{}. Final transcription uses saved audio.",
+                        live_view(&snapshot).1
+                    )
+                })
+            }),
+            _ => None,
         };
-        let monitor = handle.primary().and_then(|t| t.live_monitor());
-        let stopped = handle.stop();
-        let job_id = format!("take-{id}");
-        if transcribe
-            && let Some(key) = self.release_keys.get(&job_id)
-            && stopped.iter().all(|t| {
-                t.metadata_error.is_none()
-                    && t.result.as_ref().is_ok_and(|take| {
-                        take.evidence == Evidence::Completed
-                            && take.can_export()
-                            && take.detail.is_none()
-                    })
+        self.delivery
+            .caption((String::new(), warning.unwrap_or_default()), &self.ui);
+        self.finalizer
+            .as_ref()
+            .ok_or_else(|| problem("Stop worker unavailable"))?
+            .send(StopWork {
+                capture: handle,
+                key,
+                id,
+                preferences,
             })
-            && let Err(e) = release::seal(self.root(), key, &stopped)
-        {
-            self.notice(format!("Recovery journal release not sealed for {id}: {e}. Recording data remains available."));
+            .map_err(|_| {
+                problem("Finalization worker stopped. Review retained recovery journals.")
+            })?;
+        self.finalizing += 1;
+        self.publish_capture();
+        Ok(())
+    }
+
+    fn stopped(&mut self, stopped: Stopped) -> io::Result<()> {
+        let Stopped {
+            id,
+            preferences,
+            primary_ready,
+            takes,
+            notices,
+        } = stopped;
+        for message in notices {
+            self.notice(message);
         }
-        if let Some(monitor) = monitor {
-            let snapshot = monitor.snapshot();
-            let (_, status) = live_view(&snapshot);
-            self.delivery.caption(
-                (
-                    String::new(),
-                    if snapshot.skipped_frames > 0 || snapshot.error.is_some() {
-                        format!("{status}. Final transcription uses saved audio.")
-                    } else {
-                        String::new()
-                    },
-                ),
-                &self.ui,
-            );
+        for take in takes {
+            self.takes.insert(take.id.clone(), take);
         }
-        let mut primary_ready = false;
-        for track in stopped {
-            let journal = track.journal_id;
-            if let Some(e) = track.metadata_error {
-                self.notice(format!(
-                    "Track timing metadata unavailable for {journal}: {e}"
-                ));
-            }
-            match track.result {
-                Ok(take) => {
-                    if journal == id {
-                        primary_ready = take.can_export();
-                    }
-                    self.takes.insert(journal, take);
-                }
-                Err(e) => {
-                    self.notice(format!(
-                        "Track {journal} stopped: {e}. Any committed prefix remains available."
-                    ));
-                    if let Ok(take) = recording::inspect(self.root(), &journal)
-                        && take.summary.is_some()
-                    {
-                        self.takes.insert(journal, take);
-                    }
-                }
-            }
+        if id.is_empty() {
+            return Ok(());
         }
-        self.publish_recovery();
-        if transcribe
-            && primary_ready
+        if primary_ready
             && let Some(preferences) = preferences
             && let Some(cfg) = preferences.selection
         {
@@ -1623,6 +1798,15 @@ impl Service {
             .map_err(io::Error::other)?
             .as_nanos();
         let id = format!("{mode}-{now}");
+        #[cfg(test)]
+        if let Some((released, drain)) = self.fixture_routes.pop_front() {
+            self.delivery
+                .started(&id, &self.mode, origin, target, &self.ui);
+            self.active_preferences = Some(preferences);
+            self.capture = Some((id, Capture::Fixture(released, drain)));
+            self.publish_capture();
+            return Ok(());
+        }
         let planned = if self.mode == "Notes" {
             match self.settings.notes.as_ref() {
                 Some(prefs) => match notes::prepare(self.root(), &id, started, prefs) {
@@ -1712,6 +1896,10 @@ impl Service {
             Request::OpenQueued(_) | Request::CopyQueued(_) | Request::ExportQueued(..)
         );
         match request {
+            #[cfg(test)]
+            Request::FixtureRoute(released, drain) => {
+                self.fixture_routes.push_back((released, drain))
+            }
             Request::ChooseOverlap {
                 earlier,
                 later,

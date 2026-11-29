@@ -308,6 +308,14 @@ impl TransientLecture {
         }
     }
 
+    pub fn release_devices(&self) -> io::Result<()> {
+        self.signal_stop();
+        for input in self.routes.iter().filter_map(|s| s.as_ref().ok()) {
+            input.wait_for_device_release().map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
     /// Counts report delivery only. No text, raw audio, recovery ID or result path escapes on Stop.
     pub fn stop(mut self) -> Vec<TransientOutcome> {
         self.signal_stop();

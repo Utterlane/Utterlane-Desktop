@@ -12,6 +12,96 @@ struct Session {
     events: mpsc::Receiver<Update>,
     worker: Option<thread::JoinHandle<()>>,
 }
+
+#[test]
+fn next_start_is_accepted_while_a_released_take_is_still_finalizing() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = utterlane_desktop::app_data::AppData::open(dir.path()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (ui, events) = mpsc::channel();
+    let sender = tx.clone();
+    let worker = thread::spawn(move || {
+        service::run_with_platform(
+            workspace,
+            rx,
+            sender,
+            ui,
+            || Ok(vec!["Fixture mic".into()]),
+            || Ok(vec![]),
+            |_| panic!("unexpected clipboard"),
+        )
+    });
+    let session = Session {
+        tx,
+        events,
+        worker: Some(worker),
+    };
+    session.until(|e| matches!(e, Update::Ready));
+    let (released, release) = mpsc::channel();
+    let (unblock, old_verification) = mpsc::channel();
+    let (second_released, second_release) = mpsc::channel();
+    let (second_done, second_verification) = mpsc::channel();
+    // Declare gates after the session, so even a failed assertion unblocks shutdown before joining the service.
+    session
+        .tx
+        .send(Request::FixtureRoute(released, old_verification))
+        .unwrap();
+    session
+        .tx
+        .send(Request::FixtureRoute(second_released, second_verification))
+        .unwrap();
+    session.tx.send(Request::Start).unwrap();
+    session.until(|e| matches!(e, Update::Capture { active: true, .. }));
+    session.tx.send(Request::Stop).unwrap();
+    release.recv_timeout(Duration::from_secs(2)).unwrap();
+    session.tx.send(Request::Start).unwrap();
+    // Neither a Ready event for the previous take nor an optimistic idle label can satisfy this: the previous active event was consumed and its hardware release has been observed.
+    session.until(|e| matches!(e, Update::Capture { active: true, .. }));
+    session.tx.send(Request::Stop).unwrap();
+    second_release.recv_timeout(Duration::from_secs(2)).unwrap();
+    second_done.send(()).unwrap();
+    unblock.send(()).unwrap();
+}
+
+#[test]
+#[ignore = "local duration-scaling measurement, kept out of routine controller checks"]
+fn measure_writer_finish_and_verified_journal_replay() {
+    use std::time::Instant;
+    for seconds in [1, 300] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut stop = Vec::new();
+        let mut read = Vec::new();
+        for run in 0..3 {
+            let id = format!("duration-{run}");
+            let mut source = PcmSink::new(root, &id).unwrap();
+            for _ in 0..seconds {
+                source
+                    .accept(
+                        InputFormat {
+                            sample_rate: 16000,
+                            channels: 1,
+                        },
+                        &[7; 16000],
+                    )
+                    .unwrap();
+            }
+            let begin = Instant::now();
+            source.finish().unwrap();
+            stop.push(begin.elapsed().as_micros());
+            let begin = Instant::now();
+            let summary = recording::inspect(root, &id).unwrap().summary.unwrap();
+            read.push(begin.elapsed().as_micros());
+            assert_eq!(summary.frames, seconds * 16000);
+        }
+        stop.sort();
+        read.sort();
+        eprintln!(
+            "{seconds}s, 16 kHz mono: median writer finish {} us; median verified PCM replay {} us",
+            stop[1], read[1]
+        );
+    }
+}
 impl Session {
     fn open(root: &Path) -> Self {
         Self::with_clipboard(root, |_| panic!("unexpected clipboard write"))

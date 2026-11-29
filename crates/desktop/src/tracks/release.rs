@@ -735,6 +735,16 @@ mod tests {
     };
 
     fn fixture(root: &Path, audio: bool, speakers: bool) -> (ReleaseKey, Vec<TrackOutcome>) {
+        fixture_blocks(root, audio, speakers, 1, 32)
+    }
+
+    fn fixture_blocks(
+        root: &Path,
+        audio: bool,
+        speakers: bool,
+        blocks: u64,
+        frames: usize,
+    ) -> (ReleaseKey, Vec<TrackOutcome>) {
         let group = Prepared::new(
             root,
             "meeting-101",
@@ -749,9 +759,12 @@ mod tests {
                 sample_rate: 16_000,
                 channels: 1,
             };
-            sink.accept(format, &[i as i16 + 5; 32]).unwrap();
-            timeline.block(format, 32, std::time::Instant::now(), None);
-            group.end_observer(i)(32, super::super::TrackEnd::Drained);
+            let pcm = vec![i as i16 + 5; frames];
+            for _ in 0..blocks {
+                sink.accept(format, &pcm).unwrap();
+                timeline.block(format, frames as u64, std::time::Instant::now(), None);
+            }
+            group.end_observer(i)(blocks * frames as u64, super::super::TrackEnd::Drained);
             let take = sink.finish().unwrap();
             Ok(TrackOutcome {
                 journal_id: take.id.clone(),
@@ -760,6 +773,26 @@ mod tests {
             })
         });
         (key, results.into_iter().map(Result::unwrap).collect())
+    }
+
+    #[test]
+    #[ignore = "local Stop seal scaling measurement"]
+    fn measure_two_route_seal() {
+        for seconds in [1, 300] {
+            let temp = tempfile::tempdir().unwrap();
+            let (key, outcomes) = fixture_blocks(temp.path(), false, false, seconds, 16000);
+            let mut samples = [0; 3];
+            for sample in &mut samples {
+                let begin = std::time::Instant::now();
+                seal(temp.path(), &key, &outcomes).unwrap();
+                *sample = begin.elapsed().as_micros();
+            }
+            samples.sort();
+            eprintln!(
+                "{seconds}s per 16kHz mono route / 2 routes: median seal {} us",
+                samples[1]
+            );
+        }
     }
 
     #[test]

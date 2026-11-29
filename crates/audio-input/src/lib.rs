@@ -113,6 +113,7 @@ impl State {
 pub struct InputSession {
     state: Arc<State>,
     owner: Option<JoinHandle<Result<u64, InputError>>>,
+    released: Receiver<()>,
 }
 
 impl InputSession {
@@ -152,6 +153,13 @@ impl InputSession {
     /// Signal release without waiting for disk or another source. A group can signal all streams first, then call `stop` on each to join and inspect its drain.
     pub fn request_stop(&self) {
         let _ = self.state.shutdown.try_send(Shutdown::Requested);
+    }
+
+    /// Once per handoff, after `request_stop`. A panic during native teardown is not proof the endpoint was released.
+    pub fn wait_for_device_release(&self) -> Result<(), InputError> {
+        self.released
+            .recv()
+            .map_err(|_| InputError::Input("Native stream release was not confirmed.".into()))
     }
 
     fn finish(&mut self) -> Result<u64, InputError> {
@@ -320,6 +328,7 @@ where
         shutdown,
     });
     let (started, startup) = mpsc::channel();
+    let (release, released) = mpsc::channel();
     let owner_state = state.clone();
     let owner = thread::Builder::new()
         .name("audio-input".into())
@@ -347,6 +356,7 @@ where
                 let reason = stop.recv();
                 // The callback alone owns the filled sender. Dropping the stream first lets in-flight callbacks finish, then signals EOF to the writer.
                 drop(stream);
+                let _ = release.send(());
                 if let Ok(Shutdown::CallbackEnded) = reason {
                     return Err(InputError::Input(
                         "audio input delivery ended unexpectedly".into(),
@@ -354,6 +364,7 @@ where
                 }
                 Ok(())
             });
+            drop(release);
             if let Err(error) = result {
                 owner_state.fail(error);
             }
@@ -371,6 +382,7 @@ where
     let session = InputSession {
         state,
         owner: Some(owner),
+        released,
     };
     if startup.recv().is_err() {
         return Err(session

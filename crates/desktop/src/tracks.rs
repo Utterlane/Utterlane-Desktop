@@ -688,6 +688,18 @@ impl MultiTrackTake {
         }
     }
 
+    /// Close every native route before awaiting any one of them. Ownership of the stopped group's writers stays with this handle until `stop` drains and finalizes it on a worker.
+    pub fn release_devices(&self) -> io::Result<()> {
+        self.signal_stop();
+        for handle in self.handles.iter().filter_map(|h| h.as_ref().ok()) {
+            handle
+                .input
+                .wait_for_device_release()
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
     /// Stop all devices before joining any slow storage drain. Failed rows retain their journal prefix; inspect that exact journal ID. No route substitutes for the primary recognition input.
     pub fn stop(mut self) -> Vec<TrackOutcome> {
         self.signal_stop();
