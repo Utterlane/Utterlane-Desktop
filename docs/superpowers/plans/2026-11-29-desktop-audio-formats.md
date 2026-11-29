@@ -2,11 +2,11 @@
 
 > **For agentic workers:** Use `subagent-driven-development` or `executing-plans` to implement and verify these milestones separately.
 
-**Goal:** Import common audio files by reference, write recoverable live PCM as WAV parts, and optionally retain live History as M4A/AAC or 3GP/AMR.
+**Goal:** Import common audio files, including 3GP, by reference. Write recoverable live PCM as WAV parts and optionally retain live History as M4A/AAC. Never encode or save 3GP on Desktop.
 
 **Architecture:** An external import owns a verified file reference, never an audio asset. A live take owns lossless working samples and may have a separate retained representation. Stored metadata distinguishes the source, format, track and timebase; the local recognizer consumes PCM independently of the stored representation.
 
-**Tech stack:** Rust, Iced, CrispASR and offline streaming media codecs verified on the target platform. **Specification:** [Desktop audio design](../specs/2026-11-29-desktop-audio-formats-design.md).
+**Tech stack:** Rust, Iced, CrispASR and FFmpeg’s software libraries for offline media decoding, encoding, containers and resampling. **Specification:** [Desktop audio design](../specs/2026-11-29-desktop-audio-formats-design.md).
 
 ## Global constraints
 
@@ -37,7 +37,7 @@ Protect against five cases: an external file replaced at the same path; expiry d
 
 ### Task 4: Live History compression and release
 
-- [ ] Compare real encoded fixtures with known input duration and estimated storage needs. Verify encoding, decoding and container finalization for M4A/AAC-LC and 3GP/AMR; probe the installed encoder and choose an actually supported mono mode for AMR. Keep WAV available. If distribution requires a new dependency or tool, report the exact gap and required approval.
+- [ ] Compare real encoded fixtures with known input duration and estimated storage needs. Verify software AAC-LC encoding, M4A finalization, decoding and padding. Keep WAV available. Test that 3GP is accepted for reading but absent from all output formats, including when the input has a video track. Qualify Utterlane’s own packaged FFmpeg libraries on each platform.
 - [ ] Add a backward-compatible format preference in Desktop settings. Under **Storage & privacy**, keep live audio retention independent and compression opt-in. Persist the choice at Start. Use versioned per-track descriptors in `crates/desktop/src/retention.rs`, preserving reads for `track-N.wav`.
 - [ ] On the low-priority archive worker, encode progressively, validate the completed representation and duration, and publish it under expiry/ownership checks. Recovery must retain the verified prefix plus any required lossless tail if the encoder fails or the process exits. Update History open/export/session recognition to use the actual representation.
 - [ ] Test both archive races (Stop then Quit, expiry/delete during encode), overlap, legacy WAV and journal recovery, real filesize, and fallback without data loss. Review the exact candidate and run the normal Windows user entry points before a functional version bump and `main` publication.
