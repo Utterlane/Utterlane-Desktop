@@ -1,0 +1,187 @@
+//! New captures keep PCM only in regular WAV parts. The index commits a part number, byte count and PCM checksum after the part itself is durable. Offsets within a part are implicit and contiguous.
+use crate::{PcmFormat, State, Summary, Tail, check_file, invalid, journal};
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+const WAV_HEADER: u64 = 44;
+pub(super) const DISCARD_MARK: &str = "discarded-index.ulc";
+
+pub(super) fn directory_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Ok(meta) if meta.is_dir() && !crate::redirected(&meta) => Ok(true),
+        Ok(_) => Err(invalid("expected a private capture part directory")),
+        Err(e) => Err(e),
+    }
+}
+
+fn part_name(number: u32) -> String {
+    format!("part-{number}.wav")
+}
+
+/// Only canonical numbered WAV names belong to the capture. Do not follow links or remove unrecognized contents even after explicit discard.
+pub(super) fn files(dir: &Path, discarding: bool) -> io::Result<Vec<(u32, PathBuf)>> {
+    if !directory_exists(dir)? {
+        return Ok(Vec::new());
+    }
+    let mut parts = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        check_file(&entry.path())?;
+        if discarding && name == DISCARD_MARK {
+            continue;
+        }
+        let number = name
+            .to_str()
+            .and_then(|s| {
+                s.strip_prefix("part-")?
+                    .strip_suffix(".wav")?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .ok_or_else(|| invalid("unrecognized entry in capture part directory"))?;
+        if name.to_str() != Some(&part_name(number)) {
+            return Err(invalid("noncanonical capture part name"));
+        }
+        parts.push((number, entry.path()));
+    }
+    parts.sort_unstable_by_key(|(n, _)| *n);
+    Ok(parts)
+}
+
+pub(super) struct Writer {
+    dir: PathBuf,
+    format: PcmFormat,
+    file: Option<File>,
+    number: u32,
+    size: u64,
+    limit: u64,
+}
+
+impl Writer {
+    pub(super) fn create(dir: PathBuf, format: PcmFormat) -> io::Result<Self> {
+        fs::create_dir(&dir)?;
+        // Rotate at about a minute (at most 16 MiB). Keep each already-bounded input block whole so that acknowledging it needs only one index checkpoint.
+        let per_minute = u64::from(format.sample_rate) * u64::from(format.block_align()) * 60;
+        Ok(Self {
+            dir,
+            format,
+            file: None,
+            number: 0,
+            size: 0,
+            limit: per_minute.min(16 << 20),
+        })
+    }
+
+    pub(super) fn append(&mut self, data: &[u8]) -> io::Result<[u8; 12]> {
+        if self.file.is_some() && self.size + data.len() as u64 > self.limit {
+            self.number = self
+                .number
+                .checked_add(1)
+                .ok_or_else(|| invalid("too many WAV parts"))?;
+            self.file = None;
+            self.size = 0;
+        }
+        if self.file.is_none() {
+            let mut file = File::create_new(self.dir.join(part_name(self.number)))?;
+            file.write_all(&journal::wav_header(Summary {
+                format: self.format,
+                frames: 0,
+                segments: 0,
+                state: State::Interrupted,
+                tail: Tail::Clean,
+            })?)?;
+            #[cfg(unix)]
+            File::open(&self.dir)?.sync_all()?;
+            self.file = Some(file);
+        }
+        let file = self.file.as_mut().expect("opened part");
+        file.seek(SeekFrom::Start(WAV_HEADER + self.size))?;
+        file.write_all(data)?;
+        self.size += data.len() as u64;
+        // A standalone reader gets a conventional header after every acknowledgement. Recovery does not use either mutable length field.
+        let size = self.size as u32;
+        file.seek(SeekFrom::Start(4))?;
+        file.write_all(&(36 + size).to_le_bytes())?;
+        file.seek(SeekFrom::Start(40))?;
+        file.write_all(&size.to_le_bytes())?;
+        file.sync_all()?;
+        let mut record = [0; 12];
+        record[..4].copy_from_slice(&self.number.to_le_bytes());
+        record[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        record[8..].copy_from_slice(&journal::checksum(&[data]).to_le_bytes());
+        Ok(record)
+    }
+}
+
+pub(super) struct Reader<'a> {
+    dir: &'a Path,
+    current: Option<(u32, File)>,
+    leftover: bool,
+    pcm: Vec<u8>,
+}
+
+impl<'a> Reader<'a> {
+    pub(super) fn new(dir: &'a Path) -> Self {
+        Self {
+            dir,
+            current: None,
+            leftover: false,
+            pcm: Vec::new(),
+        }
+    }
+
+    fn current_exhausted(&mut self) -> io::Result<bool> {
+        match &mut self.current {
+            Some((_, file)) => Ok(file.stream_position()? == file.metadata()?.len()),
+            None => Ok(true),
+        }
+    }
+
+    pub(super) fn fully_accounted(&mut self) -> io::Result<bool> {
+        let count = self.current.as_ref().map_or(0, |(n, _)| u64::from(*n) + 1);
+        Ok(!self.leftover
+            && self.current_exhausted()?
+            && files(self.dir, false)?.len() as u64 == count)
+    }
+
+    /// Missing or torn sample bytes mark the end of the verified prefix. Other OS errors (such as permissions or media removal) propagate rather than presenting them as permanent data loss.
+    pub(super) fn block(&mut self, record: &[u8], align: u16) -> io::Result<Option<&[u8]>> {
+        if record.len() != 12 {
+            return Ok(None);
+        }
+        let number = u32::from_le_bytes(record[..4].try_into().unwrap());
+        let size = u32::from_le_bytes(record[4..8].try_into().unwrap()) as usize;
+        if size == 0 || size > journal::MAX_PAYLOAD || !size.is_multiple_of(usize::from(align)) {
+            return Ok(None);
+        }
+        if self.current.as_ref().map(|(n, _)| *n) != Some(number) {
+            self.leftover |= !self.current_exhausted()?;
+            let next = self
+                .current
+                .as_ref()
+                .map_or(Some(0), |(n, _)| n.checked_add(1));
+            if next != Some(number) || !directory_exists(self.dir)? {
+                return Ok(None);
+            }
+            let path = self.dir.join(part_name(number));
+            let mut file = match check_file(&path).and_then(|()| File::open(path)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                result => result?,
+            };
+            file.seek(SeekFrom::Start(WAV_HEADER))?;
+            self.current = Some((number, file));
+        }
+        self.pcm.resize(size, 0);
+        match self.current.as_mut().unwrap().1.read_exact(&mut self.pcm) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => Err(e),
+            Ok(()) if record[8..] == journal::checksum(&[&self.pcm]).to_le_bytes() => {
+                Ok(Some(&self.pcm))
+            }
+            Ok(()) => Ok(None),
+        }
+    }
+}

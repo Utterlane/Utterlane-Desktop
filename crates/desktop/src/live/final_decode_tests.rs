@@ -58,6 +58,7 @@ fn final_decode_requires_ordered_commits_and_checks_the_real_stereo_tail() {
                 language: None,
             },
             version: ImportVersion::capture(root.path(), id).unwrap(),
+            parts: part_stamps(root.path(), id).unwrap(),
             frames: 4,
             segments: 2,
             decoded_end: ranges[1].1,

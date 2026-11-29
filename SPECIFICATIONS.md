@@ -22,6 +22,8 @@ Production UI: Rust + Iced on all three desktop OSes. Production speech recognit
 
 Temporary recovery is not permanent History. Explain lifetime and the limits of deliberately disabling retention or recovery; do not retain secret copies. Confirm explicit discard, state its scope and default to keeping the take. Never delete the user's original import, external notebook or exported copy as a side effect of clearing internal data.
 
+**New live capture storage:** Write interleaved PCM16 into `capture-<id>.parts/part-<n>.wav`. After synchronizing a block, append its part number, byte count and checksum to the separate `capture-<id>.ulc` index and synchronize that checkpoint before acknowledging the input. Replay the verified prefix using the recorded sample clock even if a WAV header length is stale. Read older `ULCS16L1` inline journals in place. A release must bind the index and each part to the sealed take, including when resuming an interrupted removal.
+
 ## M3 · Recognition, corrections and progress
 
 Offer local import and user-initiated model downloads with source, size, format and integrity checks. A cancelled, corrupt, missing or incompatible artifact is not installed or running; preserve the last working choice. Offer a smaller compatible model when resources cannot support the preferred one. Validate the actual CrispASR/model pair with real audio before claiming Parakeet Ultra support. If unavailable, expose that limit and retain the recording rather than using another engine.

@@ -32,6 +32,7 @@
 #![forbid(unsafe_code)]
 
 mod journal;
+mod parts;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -155,12 +156,21 @@ impl Store {
         format.validate()?;
         let path = self.path(id)?;
         let _namespace = self.namespace_lock()?;
-        let mut journal = File::create_new(path)?;
+        let dir = path.with_extension("parts");
+        if parts::directory_exists(&dir)? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "existing capture parts must be recovered or discarded",
+            ));
+        }
+        let mut journal = File::create_new(&path)?;
         journal.try_lock()?;
         journal::write_header(&mut journal, format)?;
+        let parts = parts::Writer::create(dir, format)?;
         self.sync_directory()?;
         Ok(Recorder {
             journal,
+            parts,
             format,
             frames: 0,
             failed: false,
@@ -182,9 +192,18 @@ impl Store {
                 && entry.file_type()?.is_file()
             {
                 ids.push(id.to_owned());
+            } else if let Some(id) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("capture-")?.strip_suffix(".parts"))
+                && valid_id(id)
+                && entry.file_type()?.is_dir()
+            {
+                // A crash during a requested multi-file discard leaves a retryable ID until its last sample has been unlinked.
+                ids.push(id.to_owned());
             }
         }
         ids.sort_unstable();
+        ids.dedup();
         Ok(ids)
     }
 
@@ -193,16 +212,31 @@ impl Store {
         let path = self.path(id)?;
         let mut file = {
             let _namespace = self.namespace_lock()?;
-            check_file(&path)?;
-            let file = File::open(path)?;
+            if let Err(error) = check_file(&path) {
+                let dir = path.with_extension("parts");
+                if error.kind() == io::ErrorKind::NotFound
+                    && parts::directory_exists(&dir)?
+                    && dir.join(parts::DISCARD_MARK).try_exists()?
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Discard was interrupted. Select Discard again to finish removing this recording.",
+                    ));
+                }
+                return Err(error);
+            }
+            let file = File::open(&path)?;
             file.try_lock_shared()?;
             file
         };
-        let format = journal::read_header(&mut file)?;
+        let (format, has_parts) = journal::read_header(&mut file)?;
+        let parts_dir = has_parts.then(|| path.with_extension("parts"));
         let len = file.metadata()?.len();
-        let (summary, valid_end) = journal::scan(&mut file, format, len, |_| Ok(()))?;
+        let (summary, valid_end) =
+            journal::scan(&mut file, format, len, parts_dir.as_deref(), |_| Ok(()))?;
         Ok(Recovered {
             file,
+            parts_dir,
             summary,
             valid_end,
         })
@@ -210,26 +244,109 @@ impl Store {
 
     /// Permanently remove one explicitly selected session. Fails with `WouldBlock` while a recorder or recovery reader owns the journal.
     pub fn discard(&self, id: &str) -> io::Result<()> {
+        self.discard_checked(id, |_, _| Ok(()))
+    }
+
+    /// For an automated release, check the index (`None`) and every surviving numbered part under the namespace lock before removing any. Applies equally to a new discard and a retry after detachment.
+    pub fn discard_checked(
+        &self,
+        id: &str,
+        mut verify: impl FnMut(Option<u32>, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
         let path = self.path(id)?;
         let _namespace = self.namespace_lock()?;
-        check_file(&path)?;
-        let file = File::open(&path)?;
-        file.try_lock()?;
-        fs::remove_file(path)?;
+        let dir = path.with_extension("parts");
+        if !parts::directory_exists(&dir)? {
+            check_file(&path)?;
+            let file = File::open(&path)?;
+            file.try_lock()?;
+            verify(None, &path)?;
+            fs::remove_file(path)?;
+            return self.sync_directory();
+        }
+        let marker = dir.join(parts::DISCARD_MARK);
+        let has_index = path.try_exists()?;
+        let entries = parts::files(&dir, !has_index)?;
+        for (n, file) in &entries {
+            verify(Some(*n), file)?;
+        }
+        if has_index {
+            check_file(&path)?;
+            let mut index = File::open(&path)?;
+            index.try_lock()?;
+            verify(None, &path)?;
+            match journal::read_header(&mut index) {
+                Ok((_, false)) => return Err(invalid("legacy journal does not own WAV parts")),
+                Err(e)
+                    if !matches!(
+                        e.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    return Err(e);
+                }
+                _ => (), // Explicit discard also applies to a damaged capture within its own private, preflighted namespace.
+            }
+            // Detach the index under the same lock as capture creation. If unlinking fails or the process dies, this marker is the durable discard intent. A new capture cannot reuse the name while the directory exists.
+            fs::rename(&path, &marker)?;
+            self.sync_directory()?;
+            #[cfg(unix)]
+            File::open(&dir)?.sync_all()?;
+        } else if marker.try_exists()? {
+            verify(None, &marker)?;
+        } else {
+            if !entries.is_empty() {
+                return Err(invalid("capture parts without discard authorization"));
+            }
+            fs::remove_dir(dir)?;
+            return self.sync_directory();
+        }
+        for (_, file) in entries {
+            fs::remove_file(file)?;
+        }
+        fs::remove_file(marker)?;
+        fs::remove_dir(dir)?;
         self.sync_directory()
     }
 }
 
 fn check_file(path: &Path) -> io::Result<()> {
-    if !fs::symlink_metadata(path)?.is_file() {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || redirected(&meta) {
         return Err(invalid("expected a regular capture journal"));
     }
     Ok(())
 }
 
+fn redirected(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
+    }
+}
+
+/// Current versions of every owned WAV part, for binding a replay or release to a specific capture. A v1 inline journal has no part files. Call under the application's capture namespace or an existing reader lease when a stable snapshot is needed.
+pub fn part_files(root: &Path, id: &str) -> io::Result<Vec<PathBuf>> {
+    if !valid_id(id) {
+        return Err(invalid("invalid capture ID"));
+    }
+    Ok(
+        parts::files(&root.join(format!("capture-{id}.parts")), false)?
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect(),
+    )
+}
+
 /// Unique append owner. Send it to one storage worker and serialize input from the device and committed recognition results there.
 pub struct Recorder {
     journal: File,
+    parts: parts::Writer,
     format: PcmFormat,
     frames: u64,
     failed: bool,
@@ -273,7 +390,14 @@ impl Recorder {
         for sample in samples {
             self.payload.extend_from_slice(&sample.to_le_bytes());
         }
-        self.commit(journal::PCM)?;
+        let result = self
+            .parts
+            .append(&self.payload)
+            .and_then(|record| journal::append(&mut self.journal, journal::PCM, &record));
+        if let Err(error) = result {
+            self.failed = true;
+            return Err(error);
+        }
         self.frames += (samples.len() / channels) as u64;
         Ok(self.frames)
     }
@@ -317,6 +441,7 @@ pub enum Record<'a> {
 
 pub struct Recovered {
     file: File,
+    parts_dir: Option<PathBuf>,
     summary: Summary,
     valid_end: u64,
 }
@@ -328,7 +453,13 @@ impl Recovered {
 
     /// Replay the validated prefix from the beginning on each call, in append order. Memory is bounded by the largest record, independent of total capture duration.
     pub fn visit(&mut self, visitor: impl FnMut(Record<'_>) -> io::Result<()>) -> io::Result<()> {
-        let (_, end) = journal::scan(&mut self.file, self.summary.format, self.valid_end, visitor)?;
+        let (_, end) = journal::scan(
+            &mut self.file,
+            self.summary.format,
+            self.valid_end,
+            self.parts_dir.as_deref(),
+            visitor,
+        )?;
         if end != self.valid_end {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

@@ -18,6 +18,120 @@ fn new_store_opens_in_existing_private_directory() {
     Store::open(root.0.as_path()).unwrap();
 }
 
+#[test]
+fn wav_parts_keep_the_audio_out_of_the_index_and_recover_a_damaged_last_part() {
+    let root = Sandbox::new();
+    let store = Store::open(&root.0).unwrap();
+    let format = PcmFormat {
+        sample_rate: 10,
+        channels: 2,
+    };
+    let mut capture = store.start("parts", format).unwrap();
+    let first: Vec<i16> = (0..1200).map(|n| n - 500).collect();
+    capture.append_pcm(&first).unwrap();
+    capture.commit_segment(0, 600, "first minute").unwrap();
+    capture.append_pcm(&[-7, 8, 9, -10]).unwrap();
+    drop(capture); // No Stop: both acknowledged blocks must already be durable.
+    let dir = root.0.join("capture-parts.parts");
+    let first_path = dir.join("part-0.wav");
+    let last_path = dir.join("part-1.wav");
+    let first_wav = fs::read(&first_path).expect("first minute is a regular WAV part");
+    let pcm: Vec<u8> = first.iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert_eq!(&first_wav[..4], b"RIFF");
+    assert_eq!(&first_wav[40..44], &2400u32.to_le_bytes());
+    assert_eq!(&first_wav[44..], &pcm);
+    assert_eq!(
+        &fs::read(&last_path).unwrap()[44..],
+        &[249, 255, 8, 0, 9, 0, 246, 255]
+    );
+    assert!(
+        fs::metadata(root.0.join("capture-parts.ulc"))
+            .unwrap()
+            .len()
+            < pcm.len() as u64
+    );
+    // Recovery uses the committed clock even if an interrupted header update advertised zero frames.
+    let mut damaged_header = first_wav;
+    damaged_header[40..44].fill(0);
+    fs::write(first_path, damaged_header).unwrap();
+    assert_eq!(store.recover("parts").unwrap().summary().frames, 602);
+    OpenOptions::new()
+        .write(true)
+        .open(last_path)
+        .unwrap()
+        .set_len(49)
+        .unwrap();
+    let mut recovered = store.recover("parts").unwrap();
+    let summary = recovered.summary();
+    assert_eq!(
+        (summary.frames, summary.segments, summary.state),
+        (600, 1, State::Interrupted)
+    );
+    assert!(matches!(summary.tail, Tail::Damaged(_)));
+    let mut wav = Vec::new();
+    recovered.write_wav(&mut wav).unwrap();
+    assert_eq!(&wav[44..], &pcm);
+    drop(recovered);
+    store.discard("parts").unwrap();
+    assert!(!dir.exists());
+}
+
+#[test]
+fn original_v1_inline_pcm_and_explicit_stop_still_open_without_conversion() {
+    let root = Sandbox::new();
+    let path = root.0.join("capture-legacy.ulc");
+    // Independent fixture: recording at 8 kHz, mono, with one signed sample followed by Stop.
+    fn crc(bytes: &[u8]) -> [u8; 4] {
+        let mut value = u32::MAX;
+        for &b in bytes {
+            value ^= u32::from(b);
+            for _ in 0..8 {
+                value = (value >> 1) ^ if value & 1 != 0 { 0xedb88320 } else { 0 };
+            }
+        }
+        (!value).to_le_bytes()
+    }
+    let mut bytes = Vec::new();
+    for block in [
+        &b"ULCS16L1\x40\x1f\0\0\x01\0"[..],
+        &[1, 2, 0, 0, 0, 255, 255],
+        &[3, 0, 0, 0, 0],
+    ] {
+        bytes.extend_from_slice(block);
+        bytes.extend_from_slice(&crc(block));
+    }
+    fs::write(&path, &bytes).unwrap();
+    let store = Store::open(&root.0).unwrap();
+    let mut old = store.recover("legacy").unwrap();
+    assert_eq!(
+        (old.summary().frames, old.summary().state),
+        (1, State::Completed)
+    );
+    let mut wav = Vec::new();
+    old.write_wav(&mut wav).unwrap();
+    assert_eq!(&wav[44..], &[255, 255]);
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert!(!root.0.join("capture-legacy.parts").exists());
+}
+
+#[test]
+fn extra_audio_after_an_otherwise_clean_stop_is_not_a_complete_recording() {
+    let root = Sandbox::new();
+    let store = Store::open(&root.0).unwrap();
+    capture(&store).finish().unwrap();
+    let part = root.0.join("capture-meeting-1.parts/part-0.wav");
+    OpenOptions::new()
+        .append(true)
+        .open(part)
+        .unwrap()
+        .write_all(&[55; 4])
+        .unwrap();
+    let mut recovered = store.recover("meeting-1").unwrap();
+    assert!(matches!(recovered.summary().tail, Tail::Damaged(_)));
+    assert_ne!(recovered.summary().state, State::Completed);
+    assert_content(&mut recovered);
+}
+
 fn capture(store: &Store) -> capture_store::Recorder {
     let mut recorder = store.start("meeting-1", STEREO).unwrap();
     assert_eq!(recorder.append_pcm(&[1, -2, 256, -32768]).unwrap(), 2);

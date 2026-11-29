@@ -85,7 +85,7 @@ fn present(path: &Path, directory: bool) -> io::Result<bool> {
 /// A name or PCM length is not file identity. Check the OS file ID as well as the version observed at explicit Stop.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Stamp {
+pub(crate) struct Stamp {
     volume: u64,
     file: u128,
     length: u64,
@@ -162,6 +162,8 @@ pub(crate) fn windows_file_id(file: &File) -> io::Result<(u64, u128)> {
 #[serde(deny_unknown_fields)]
 struct Sealed {
     journal: Stamp,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<Stamp>,
     timing: Stamp,
     end: EndReceipt,
 }
@@ -363,6 +365,13 @@ fn journal_path(root: &Path, id: &str) -> PathBuf {
     root.join(format!("capture-{id}.ulc"))
 }
 
+pub(crate) fn part_stamps(root: &Path, id: &str) -> io::Result<Vec<Stamp>> {
+    capture_store::part_files(root, id)?
+        .iter()
+        .map(|path| Stamp::read(path))
+        .collect()
+}
+
 fn evidence(
     root: &Path,
     group: &super::TrackReceipt,
@@ -385,6 +394,7 @@ fn evidence(
     Ok((
         Sealed {
             journal: Stamp::read(&journal_path(root, id))?,
+            parts: part_stamps(root, id)?,
             timing,
             end,
         },
@@ -656,21 +666,23 @@ pub fn resume(root: &Path, key: &ReleaseKey) -> io::Result<Progress> {
             let id = &group.tracks[plan.next].journal_id;
             let journal = journal_path(root, id);
             let exists = present(&journal, false)?;
-            if exists {
-                if Stamp::read(&journal)?
-                    != plan.sealed.as_ref().ok_or_else(invalid)?[plan.next].journal
-                {
-                    return Err(invalid());
-                }
-            } else if !plan.armed {
+            if !exists && !plan.armed {
                 return Err(invalid());
             }
             if !plan.armed {
                 plan.armed = true;
                 save(&path, &plan)?;
             }
-            if exists {
-                store.discard(id)?;
+            if exists || present(&journal.with_extension("parts"), true)? {
+                let expected = &plan.sealed.as_ref().ok_or_else(invalid)?[plan.next];
+                store.discard_checked(id, |part, path| {
+                    let stamp = match part {
+                        Some(n) => expected.parts.get(n as usize).ok_or_else(invalid)?,
+                        None => &expected.journal,
+                    };
+                    if Stamp::read(path)? != *stamp { return Err(invalid()); }
+                    Ok(())
+                })?;
             }
             plan.next += 1;
             plan.armed = false;
@@ -935,6 +947,50 @@ mod tests {
     fn archive_must_match_each_ordinal_and_remain_intact_until_release() {
         verify_archives(true);
         verify_archives(false);
+    }
+
+    #[test]
+    fn replacing_a_sealed_wav_part_with_an_identical_copy_blocks_release() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (key, outcomes) = fixture(root, false, false);
+        seal(root, &key, &outcomes).unwrap();
+        confirm(root, &key, Confirmation::TextDelivered).unwrap();
+        let part = root.join(format!("capture-{}.parts/part-0.wav", outcomes[1].journal_id));
+        let copy = root.join("replacement.wav");
+        fs::copy(&part, &copy).unwrap();
+        fs::rename(copy, &part).unwrap();
+        assert!(resume(root, &key).is_err(), "a different file must not inherit release permission");
+        assert_eq!(Store::open(root).unwrap().discover().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn interrupted_part_cleanup_checks_each_surviving_file_before_retry() {
+        for replace in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let (key, outcomes) = fixture(root, false, false);
+            seal(root, &key, &outcomes).unwrap();
+            confirm(root, &key, Confirmation::TextDelivered).unwrap();
+            let (path, _, _) = key.paths(root).unwrap();
+            let mut plan = read_plan(&path, &key).unwrap();
+            plan.armed = true;
+            save(&path, &plan).unwrap();
+            let index = journal_path(root, &outcomes[0].journal_id);
+            let dir = index.with_extension("parts");
+            fs::rename(index, dir.join("discarded-index.ulc")).unwrap();
+            let part = dir.join("part-0.wav");
+            if replace {
+                let copy = root.join("replacement.wav");
+                fs::copy(&part, &copy).unwrap();
+                fs::rename(copy, &part).unwrap();
+                assert!(resume(root, &key).is_err());
+                assert!(part.exists());
+            } else {
+                assert_eq!(resume(root, &key).unwrap(), Progress::Released);
+                assert!(!dir.exists());
+            }
+        }
     }
 
     #[test]

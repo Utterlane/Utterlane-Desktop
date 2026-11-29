@@ -1,10 +1,11 @@
-//! Journal v1. All integers are little-endian. The 18-byte header is `ULCS16L1`, sample rate (u32), channel count (u16), IEEE CRC-32 over the preceding 14 bytes. PCM is interleaved signed 16-bit little-endian; a frame contains one sample per channel.
+//! Capture index. All integers are little-endian. The 18-byte header is `ULCS16L1` (inline PCM, legacy) or `ULCS16L2` (WAV parts), sample rate (u32), channel count (u16), IEEE CRC-32 over the preceding 14 bytes. PCM is interleaved signed 16-bit little-endian; a frame contains one sample per channel.
 //!
-//! Each record is kind (u8), payload length (u32), payload, IEEE CRC-32 over kind + length + payload. Kind 1 is whole PCM frames, kind 2 is [inclusive start frame (u64), exclusive end frame (u64), UTF-8 text], kind 3 is a zero-length stop. EOF without a valid stop denotes interruption. The bounded length limits memory even for malformed input; a damaged or partial record never authorizes skipping forward.
+//! Each record is kind (u8), payload length (u32), payload, IEEE CRC-32 over kind + length + payload. Kind 1 in v1 holds whole PCM frames; in v2 it holds the part ordinal, block byte count and PCM CRC-32 (all u32). Kind 2 is [inclusive start frame (u64), exclusive end frame (u64), UTF-8 text]; kind 3 is a zero-length stop. EOF without a valid stop denotes interruption. The bounded length limits memory even for malformed input; a damaged or partial record never authorizes skipping forward.
 
 use crate::{PcmFormat, Record, State, Summary, Tail, invalid};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
 pub(super) const HEADER_LEN: u64 = 18;
 pub(super) const MAX_PAYLOAD: usize = 1024 * 1024;
@@ -13,6 +14,7 @@ pub(super) const SEGMENT: u8 = 2;
 pub(super) const STOP: u8 = 3;
 
 const MAGIC: &[u8; 8] = b"ULCS16L1";
+const WAV_PARTS_MAGIC: &[u8; 8] = b"ULCS16L2";
 const CRC_TABLE: [u32; 256] = {
     let mut values = [0; 256];
     let mut i = 0;
@@ -33,7 +35,7 @@ const CRC_TABLE: [u32; 256] = {
     values
 };
 
-fn checksum(parts: &[&[u8]]) -> u32 {
+pub(super) fn checksum(parts: &[&[u8]]) -> u32 {
     let mut crc = u32::MAX;
     for part in parts {
         for &byte in *part {
@@ -45,7 +47,7 @@ fn checksum(parts: &[&[u8]]) -> u32 {
 
 pub(super) fn write_header(file: &mut File, format: PcmFormat) -> io::Result<()> {
     let mut prefix = [0; 14];
-    prefix[..8].copy_from_slice(MAGIC);
+    prefix[..8].copy_from_slice(WAV_PARTS_MAGIC);
     prefix[8..12].copy_from_slice(&format.sample_rate.to_le_bytes());
     prefix[12..].copy_from_slice(&format.channels.to_le_bytes());
     file.write_all(&prefix)?;
@@ -53,10 +55,13 @@ pub(super) fn write_header(file: &mut File, format: PcmFormat) -> io::Result<()>
     file.sync_all()
 }
 
-pub(super) fn read_header(file: &mut File) -> io::Result<PcmFormat> {
+pub(super) fn read_header(file: &mut File) -> io::Result<(PcmFormat, bool)> {
     let mut header = [0; HEADER_LEN as usize];
     file.read_exact(&mut header)?;
-    if &header[..8] != MAGIC || header[14..] != checksum(&[&header[..14]]).to_le_bytes() {
+    let has_parts = &header[..8] == WAV_PARTS_MAGIC;
+    if (!has_parts && &header[..8] != MAGIC)
+        || header[14..] != checksum(&[&header[..14]]).to_le_bytes()
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid or unsupported capture header",
@@ -69,7 +74,7 @@ pub(super) fn read_header(file: &mut File) -> io::Result<PcmFormat> {
     format
         .validate()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    Ok(format)
+    Ok((format, has_parts))
 }
 
 pub(super) fn append(file: &mut File, kind: u8, payload: &[u8]) -> io::Result<()> {
@@ -118,11 +123,13 @@ pub(super) fn scan(
     file: &mut File,
     format: PcmFormat,
     end: u64,
+    parts_dir: Option<&Path>,
     mut visit: impl FnMut(Record<'_>) -> io::Result<()>,
 ) -> io::Result<(Summary, u64)> {
     file.seek(SeekFrom::Start(HEADER_LEN))?;
     let mut position = HEADER_LEN;
     let mut data = Vec::new();
+    let mut parts = parts_dir.map(crate::parts::Reader::new);
     let mut summary = Summary {
         format,
         frames: 0,
@@ -161,12 +168,25 @@ pub(super) fn scan(
             break;
         }
         if prefix[0] == STOP && data.is_empty() {
+            if let Some(parts) = &mut parts
+                && !parts.fully_accounted()?
+            {
+                summary.tail = Tail::Damaged(remaining);
+                break;
+            }
             summary.state = State::Completed;
-        } else if let Some(record) = decode(prefix[0], &data, &mut summary) {
-            visit(record)?;
         } else {
-            summary.tail = Tail::Damaged(remaining);
-            break;
+            let payload = match (&mut parts, prefix[0]) {
+                (Some(parts), PCM) => parts.block(&data, format.block_align())?,
+                _ => Some(data.as_slice()),
+            };
+            match payload.and_then(|bytes| decode(prefix[0], bytes, &mut summary)) {
+                Some(record) => visit(record)?,
+                None => {
+                    summary.tail = Tail::Damaged(remaining);
+                    break;
+                }
+            }
         }
         position += record_size;
     }
