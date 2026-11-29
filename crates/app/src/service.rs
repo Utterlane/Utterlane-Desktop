@@ -6,7 +6,7 @@ use crate::{
     history::{self, Entry, ReadRequest},
     recovery::RecoveryList,
 };
-use delivery::TakeDelivery;
+use delivery::{StartedDelivery, TakeDelivery};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs, io,
@@ -24,7 +24,11 @@ use utterlane_desktop::{
     live::{LivePhase, LiveStatus},
     notes::{self, Destination, NotesPreferences},
     recording::{
-        self, Evidence, InputStatus, RecordingAwareness, Take, tracks::MultiTrackTake,
+        self, Evidence, InputStatus, RecordingAwareness, Take,
+        tracks::{
+            self, MultiTrackTake,
+            release::{self, Confirmation, Progress, ReleaseKey},
+        },
         transient::TransientLecture,
     },
     retention::{self, RetainedStatus, RetentionPolicy},
@@ -51,10 +55,6 @@ pub enum Request {
     Start,
     StartFrom(CaptureOrigin),
     HourlyReminders(bool),
-    Archived {
-        id: String,
-        warnings: Vec<String>,
-    },
     RecheckJob(String),
     CapturePreference(capture_preferences::CapturePreference),
     RetentionPolicy(RetentionPolicy),
@@ -323,17 +323,49 @@ pub(crate) fn run_with_platform(
         let stopped = stopped.clone();
         thread::spawn(move || history::run_reader(&root, read_rx, ui, tx, &stopped, copy))
     };
-    let (archive_tx, archive_rx) = mpsc::channel::<(JobStore, Job)>();
+    let (archive_tx, archive_rx) = mpsc::channel::<ArchiveWork>();
+    let (completed_tx, completed_rx) = mpsc::channel();
     let archiver = {
-        let tx = tx.clone();
+        let tx = completed_tx.clone();
         let root = workspace.root.clone();
         thread::spawn(move || {
-            for (store, job) in archive_rx {
-                let warnings = history::archive_audio(&root, &store, &job);
-                let _ = tx.send(Request::Archived {
-                    id: job.id,
-                    warnings,
-                });
+            for work in archive_rx {
+                let event = match work {
+                    ArchiveWork::Publish(store, job) => {
+                        let report = history::archive_audio(&root, &store, &job);
+                        WorkerCompletion::Archive(job.id, report)
+                    }
+                    ArchiveWork::Release(store, key, confirmations) => {
+                        let result = (|| {
+                            // Release evidence cannot turn a damaged or missing result into a completed transcription. Expired managed jobs still have their content-free completion receipt.
+                            let id = format!("take-{}", key.take_id());
+                            match store.get(&id) {
+                                Ok(job)
+                                    if job.status == JobStatus::Completed
+                                        && retention::status(&root, &id, history::now())?
+                                            .is_some_and(|s| s.completed) =>
+                                {
+                                    ()
+                                }
+                                Ok(_) => return Ok(Progress::Waiting),
+                                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                    return Ok(Progress::Waiting);
+                                }
+                                Err(e) => return Err(e),
+                            }
+                            for confirmation in confirmations {
+                                release::confirm(&root, &key, confirmation)?;
+                            }
+                            release::resume(&root, &key)
+                        })();
+                        WorkerCompletion::Release(key, result)
+                    }
+                    ArchiveWork::Flush(done) => {
+                        let _ = done.send(());
+                        continue;
+                    }
+                };
+                let _ = tx.send(event);
             }
         })
     };
@@ -371,7 +403,16 @@ pub(crate) fn run_with_platform(
         immediate: BTreeMap::new(),
         retry_policies: BTreeMap::new(),
         reader: read_tx,
-        archiver: archive_tx,
+        archiver: Some(archive_tx),
+        archiving: BTreeSet::new(),
+        release_keys: BTreeMap::new(),
+        discarded_tracks: BTreeSet::new(),
+        live_destinations: BTreeMap::new(),
+        verified_plain: BTreeSet::new(),
+        releasing: BTreeMap::new(),
+        speakers_running: BTreeSet::new(),
+        completed_tx,
+        completed_rx,
         searches: BTreeMap::new(),
         waiting: VecDeque::new(),
         running: None,
@@ -396,17 +437,13 @@ pub(crate) fn run_with_platform(
     stopped.store(true, Ordering::Relaxed);
     // Drain the microphone before releasing the instance lock. Already enqueued jobs retain their manifests; finish only the one inference already in progress.
     service.notice("Closing: releasing microphone and waiting for active local work.");
+    service.delivery = TakeDelivery::default();
     if let Err(e) = service.stop(false) {
         service.notice(e);
     }
     if let Some((id, worker)) = service.running.take() {
         if let Ok(Ok(result)) = worker.join() {
-            service.archive_completed(&id);
-            if let Some(take) = service.note_source(&id) {
-                if let Err(e) = service.deliver_note(&take, &result.corrected) {
-                    service.notice(e);
-                }
-            }
+            service.finish_transcription(id, result, false);
         }
     }
     for worker in service.helpers.drain(..) {
@@ -415,8 +452,19 @@ pub(crate) fn run_with_platform(
     if let Some(worker) = service.label_worker.take() {
         let _ = worker.join();
     }
-    drop(service.archiver);
+    // Consume the last completed publications while the worker can still persist their release acknowledgements. A failed join/send never manufactures an acknowledgement.
+    let (done, drained) = mpsc::channel();
+    if service
+        .archiver
+        .as_ref()
+        .is_some_and(|w| w.send(ArchiveWork::Flush(done)).is_ok())
+    {
+        let _ = drained.recv();
+    }
+    service.worker_completions();
+    drop(service.archiver.take());
     let _ = archiver.join();
+    service.worker_completions();
     drop(service.reader);
     let _ = reader.join();
     let _ = service.ui.send(Update::Quit);
@@ -457,7 +505,17 @@ struct Service {
     immediate: BTreeMap<String, String>,
     retry_policies: BTreeMap<String, RetentionPolicy>,
     reader: Sender<(JobStore, ReadRequest)>,
-    archiver: Sender<(JobStore, Job)>,
+    archiver: Option<Sender<ArchiveWork>>,
+    archiving: BTreeSet<String>,
+    // Keys only come from an owned live handle or verified enrollment. A recovered pathname is never sufficient authority.
+    release_keys: BTreeMap<String, ReleaseKey>,
+    discarded_tracks: BTreeSet<String>,
+    live_destinations: BTreeMap<String, TextDestination>,
+    verified_plain: BTreeSet<String>,
+    releasing: BTreeMap<String, usize>,
+    speakers_running: BTreeSet<String>,
+    completed_tx: Sender<WorkerCompletion>,
+    completed_rx: Receiver<WorkerCompletion>,
     searches: BTreeMap<u64, Weak<AtomicBool>>,
     waiting: VecDeque<String>,
     running: Option<(String, JoinHandle<io::Result<transcription::JobResult>>)>,
@@ -470,6 +528,35 @@ struct Service {
 enum Capture {
     Durable(MultiTrackTake),
     Lecture(TransientLecture),
+}
+
+// Only an actual publisher has a sender. UI actions must never count as proof that archive bytes or speaker annotations were committed.
+enum WorkerCompletion {
+    Archive(String, history::ArchiveReport),
+    Speakers(String, io::Result<Vec<(u64, u64, Option<u8>, String)>>),
+    Release(ReleaseKey, io::Result<Progress>),
+}
+
+enum ArchiveWork {
+    Publish(JobStore, Job),
+    Release(JobStore, ReleaseKey, Vec<Confirmation>),
+    Flush(Sender<()>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextDestination {
+    Queue,
+    Notebook,
+    Directed,
+}
+
+// A possible parent is used only to *restrict* access while work is running. Authority to remove a journal comes exclusively from the storage layer's validated receipt.
+fn possible_group(journal: &str) -> &str {
+    journal
+        .strip_prefix("aux-")
+        .and_then(|rest| rest.split_once('-'))
+        .filter(|(ordinal, _)| ordinal.parse::<u16>().is_ok())
+        .map_or(journal, |(_, group)| group)
 }
 
 impl Capture {
@@ -631,6 +718,19 @@ impl Service {
             }
             Err(e) => self.notice(format!("Transcription queue unavailable: {e}")),
         }
+        match release::pending(self.root()) {
+            Ok(keys) => {
+                for key in keys {
+                    let job = format!("take-{}", key.take_id());
+                    self.release_keys.insert(job.clone(), key);
+                    // Resume only previously persisted confirmations. Startup never synthesizes a delivery from a job's existence.
+                    self.advance_release(&job, vec![]);
+                }
+            }
+            Err(e) => self.notice(format!(
+                "Could not verify pending journal releases: {e}. Recovery remains available."
+            )),
+        }
         self.publish_catalog();
         self.expire_payloads(self.managed.keys().cloned().collect(), history::now());
         self.publish_recovery();
@@ -729,11 +829,19 @@ impl Service {
                 .is_ok_and(|p| p.keep_transcript || p.keep_audio_tracks || p.mode == "Lecture")
     }
     fn publish_capture(&self) {
-        let status = if self.capture.is_none()
+        let status = if matches!(&self.capture, Some((_, Capture::Lecture(_)))) {
+            if self.capture_ready {
+                "Live Lecture · no audio or captions retained"
+            } else {
+                "Opening Lecture sources · no audio or captions retained"
+            }
+            .into()
+        } else if self.capture.is_none()
             && (!self.writable
                 || self.take_preferences().is_ok_and(|p| {
                     !p.keep_transcript && !p.keep_audio_tracks && p.mode != "Lecture"
-                })) {
+                }))
+        {
             "Capture unavailable: this recorder requires explicit local storage".into()
         } else {
             self.route_status()
@@ -749,6 +857,13 @@ impl Service {
     fn busy(&self, job: &str) -> bool {
         self.running.as_ref().is_some_and(|(id, _)| id == job)
             || self.waiting.iter().any(|id| id == job)
+            || self.archiving.contains(job)
+            || self.releasing.contains_key(job)
+            || self.speakers_running.contains(job)
+    }
+
+    fn journal_busy(&self, id: &str) -> bool {
+        self.busy(&format!("take-{id}")) || self.busy(&format!("take-{}", possible_group(id)))
     }
     fn remember_job(&mut self, job: Job) {
         if !self.catalog.contains_key(&job.id) {
@@ -815,11 +930,105 @@ impl Service {
         }
     }
 
-    fn archive_completed(&self, id: &str) {
-        if let (Some(store), Some(job)) = (&self.jobs, self.catalog.get(id))
-            && self.archiver.send((store.clone(), job.clone())).is_err()
+    fn archive_completed(&mut self, id: &str) {
+        if let (Some(store), Some(job), Some(sender)) =
+            (&self.jobs, self.catalog.get(id), &self.archiver)
+            && self.archiving.insert(id.to_owned())
         {
-            self.notice("Audio archival worker unavailable. Source audio remains unchanged.");
+            if sender
+                .send(ArchiveWork::Publish(store.clone(), job.clone()))
+                .is_err()
+            {
+                self.archiving.remove(id);
+                self.notice("Audio archival worker unavailable. Source audio remains unchanged.");
+            }
+        }
+    }
+
+    fn advance_release(&mut self, job: &str, confirmations: Vec<Confirmation>) {
+        let (Some(key), Some(store)) = (self.release_keys.get(job), self.jobs.as_ref()) else {
+            return;
+        };
+        if self.archiver.as_ref().is_some_and(|worker| {
+            worker
+                .send(ArchiveWork::Release(
+                    store.clone(),
+                    key.clone(),
+                    confirmations,
+                ))
+                .is_ok()
+        }) {
+            *self.releasing.entry(job.to_owned()).or_default() += 1;
+        } else {
+            self.notice("Journal release unavailable. Recovery data remains protected.");
+        }
+    }
+
+    fn worker_completions(&mut self) {
+        while let Ok(event) = self.completed_rx.try_recv() {
+            match event {
+                WorkerCompletion::Archive(id, report) => {
+                    self.archiving.remove(&id);
+                    if !report.stored.is_empty() {
+                        self.advance_release(
+                            &id,
+                            report
+                                .stored
+                                .into_iter()
+                                .map(|ordinal| Confirmation::ArchiveStored { ordinal })
+                                .collect(),
+                        );
+                    }
+                    self.refresh_assets(&id, history::now());
+                    self.history_entries = None;
+                    self.publish_catalog();
+                    for warning in report.warnings {
+                        self.notice(warning);
+                    }
+                }
+                WorkerCompletion::Speakers(id, result) => {
+                    self.speakers_running.remove(&id);
+                    match result {
+                        Ok(segments) => {
+                            self.advance_release(&id, vec![Confirmation::SpeakersDone]);
+                            self.send(Update::SpeakerLabels { id, segments });
+                        }
+                        Err(e) => self.notice(format!(
+                            "Optional speaker labels unavailable for {id}: {e}. Plain transcription is independent."
+                        )),
+                    }
+                }
+                WorkerCompletion::Release(key, result) => {
+                    let job = format!("take-{}", key.take_id());
+                    if let Some(count) = self.releasing.get_mut(&job) {
+                        *count -= 1;
+                        if *count == 0 {
+                            self.releasing.remove(&job);
+                        }
+                    }
+                    match result {
+                        Ok(Progress::Released) => {
+                            self.release_keys.remove(&job);
+                            // A restarted purge can have no remaining route receipt. Forget only absent primary/auxiliary journals in this group, never a new same-name file.
+                            let root = self.root().to_owned();
+                            self.takes.retain(|id, _| {
+                                let path = root.join(format!("capture-{id}.ulc"));
+                                possible_group(id) != key.take_id()
+                                    || !fs::symlink_metadata(path).is_err_and(|e| e.kind()==io::ErrorKind::NotFound)
+                            });
+                            self.text_cache = None;
+                            if let Ok(current) = self.store().and_then(|s| s.get(&job)) {
+                                self.remember_job(current);
+                            }
+                            self.history_entries = None;
+                        }
+                        Ok(Progress::Absent) => { self.release_keys.remove(&job); }
+                        Ok(Progress::Waiting) => (),
+                        Err(e) => self.notice(format!("Journal release not confirmed for {}: {e}. Review remaining recovery data.",key.take_id())),
+                    }
+                }
+            }
+            self.publish_recovery();
         }
     }
 
@@ -848,7 +1057,10 @@ impl Service {
                                     .get(id)
                                     .and_then(|t| t.summary)
                                     .filter(|s| s.frames > 0 && s.format.sample_rate > 0)
-                                    .map(|s| s.frames as f64 / f64::from(s.format.sample_rate));
+                                    .map(|s| s.frames as f64 / f64::from(s.format.sample_rate))
+                                    .or_else(|| {
+                                        job.recorded_duration.map(|duration| duration.as_secs_f64())
+                                    });
                                 (false, personal, seconds)
                             }
                             JobSource::File(_) => (true, false, None),
@@ -942,10 +1154,18 @@ impl Service {
             .values()
             .filter(|take| {
                 take.can_discard()
-                    && !self
-                        .catalog
-                        .get(&format!("take-{}", take.id))
-                        .is_some_and(|j| j.status == JobStatus::Completed)
+                    && (self
+                        .release_keys
+                        .contains_key(&format!("take-{}", possible_group(&take.id)))
+                        || self.managed.contains_key(&format!("take-{}", take.id))
+                        || matches!(
+                            take.evidence,
+                            Evidence::Damaged | Evidence::Interrupted | Evidence::Empty
+                        )
+                        || !self
+                            .catalog
+                            .get(&format!("take-{}", take.id))
+                            .is_some_and(|j| j.status == JobStatus::Completed))
             })
             .map(|t| t.id.clone())
             .collect();
@@ -990,12 +1210,23 @@ impl Service {
             loss = format!(
                 "Remove the private audio journal and its committed text for {id} only. {info}. Separate exports and completed job results remain."
             );
-            can_transcribe = take.can_export() && self.selection().is_some();
-            if take.can_export() && !can_transcribe {
-                info.push_str(" · Configure a local engine and model in Models to transcribe. Keeping or discarding does not require a model.");
+            if take.can_export() {
+                if possible_group(&id) != id {
+                    info.push_str(" · Auxiliary source: export its audio independently. Transcription uses the primary source.");
+                } else if self
+                    .catalog
+                    .get(&format!("take-{id}"))
+                    .is_some_and(|job| job.status == JobStatus::Completed)
+                {
+                    info.push_str(" · Transcription completed. This recovery journal is still available for export or explicit discard.");
+                } else if self.selection().is_some() {
+                    can_transcribe = true;
+                } else {
+                    info.push_str(" · Configure a local engine and model in Models to transcribe. Keeping or discarding does not require a model.");
+                }
             }
         }
-        let busy = self.busy(&format!("take-{id}"));
+        let busy = self.journal_busy(&id);
         self.send(Update::Recovery {
             id,
             title,
@@ -1017,7 +1248,7 @@ impl Service {
         Ok(())
     }
     fn check_recovery(&self, id: &str) -> io::Result<()> {
-        if !self.recovery.accepts(id) || self.busy(&format!("take-{id}")) {
+        if !self.recovery.accepts(id) || self.journal_busy(id) {
             return Err(problem(
                 "The recovery selection changed or is busy. Review the current take.",
             ));
@@ -1025,6 +1256,11 @@ impl Service {
         Ok(())
     }
     fn queue_take(&mut self, id: &str) -> io::Result<()> {
+        if possible_group(id) != id {
+            return Err(problem(
+                "This auxiliary route is available for audio export. Only the primary route can submit a transcription.",
+            ));
+        }
         let cfg = self.selection().ok_or_else(|| {
             problem("Choose a local engine and speech model in Models. The take is retained.")
         })?;
@@ -1069,6 +1305,21 @@ impl Service {
         };
         let monitor = handle.primary().and_then(|t| t.live_monitor());
         let stopped = handle.stop();
+        let job_id = format!("take-{id}");
+        if transcribe
+            && let Some(key) = self.release_keys.get(&job_id)
+            && stopped.iter().all(|t| {
+                t.metadata_error.is_none()
+                    && t.result.as_ref().is_ok_and(|take| {
+                        take.evidence == Evidence::Completed
+                            && take.can_export()
+                            && take.detail.is_none()
+                    })
+            })
+            && let Err(e) = release::seal(self.root(), key, &stopped)
+        {
+            self.notice(format!("Recovery journal release not sealed for {id}: {e}. Recording data remains available."));
+        }
         if let Some(monitor) = monitor {
             let snapshot = monitor.snapshot();
             let (_, status) = live_view(&snapshot);
@@ -1149,6 +1400,7 @@ impl Service {
     }
     fn tick(&mut self) {
         self.expire_due();
+        self.worker_completions();
         if let Some(view) = self.capture.as_ref().and_then(|(_, take)| take.caption()) {
             self.delivery.caption(view, &self.ui);
         }
@@ -1183,45 +1435,7 @@ impl Service {
                 .join()
                 .unwrap_or_else(|_| Err(problem("Transcription worker stopped unexpectedly.")))
             {
-                Ok(result) => {
-                    self.history_entries = None;
-                    if let Some(job) = self.catalog.get_mut(&id) {
-                        job.status = JobStatus::Completed;
-                    }
-                    self.refresh_assets(&id, history::now());
-                    if let Some(model) = self.job_speakers.remove(&id) {
-                        if self.managed.get(&id).is_some_and(|s| s.has_text) {
-                            self.label_queue.push_back((id.clone(), model));
-                        } else {
-                            self.notice("Speaker labels require retained text. The plain result remains available in this session.");
-                        }
-                    }
-                    let temporary = self
-                        .managed
-                        .get(&id)
-                        .is_some_and(|s| s.completed && !s.has_text)
-                        && !result.corrected.trim().is_empty();
-                    if temporary {
-                        self.immediate.insert(id.clone(), result.corrected.clone());
-                    }
-                    if let Some(take) = self.note_source(&id) {
-                        self.delivery.terminal(&id, false, &self.ui, self.copy);
-                        if let Err(error) = self.deliver_note(&take, &result.corrected) {
-                            self.notice(error);
-                        }
-                    } else {
-                        let delivery =
-                            self.delivery
-                                .finished(&id, result.corrected, &self.ui, self.copy);
-                        let available = if temporary {
-                            "for this session"
-                        } else {
-                            "in History"
-                        };
-                        self.notice(format!("Transcript ready {available}: {id}.{delivery}"));
-                    }
-                    self.archive_completed(&id);
-                }
+                Ok(result) => self.finish_transcription(id, result, true),
                 Err(e) => {
                     self.job_speakers.remove(&id);
                     self.delivery.terminal(&id, false, &self.ui, self.copy);
@@ -1256,6 +1470,7 @@ impl Service {
             self.publish_recovery();
         }
         self.helpers.retain(|w| !w.is_finished());
+        self.confirm_directed_text();
         if self.label_worker.as_ref().is_some_and(|w| w.is_finished()) {
             let _ = self.label_worker.take().unwrap().join();
         }
@@ -1263,7 +1478,7 @@ impl Service {
             && let Some((id, model)) = self.label_queue.pop_front()
             && let Some(store) = self.jobs.clone()
         {
-            let ui = self.ui.clone();
+            let tx = self.completed_tx.clone();
             self.label_worker = Some(thread::spawn(move || {
                 let result = (|| {
                     let plain = store
@@ -1277,16 +1492,76 @@ impl Service {
                             .collect(),
                     )
                 })();
-                let _ = ui.send(match result {
-                    Ok(segments)=>Update::SpeakerLabels{id,segments},
-                    Err(e)=>Update::Notice(format!("Optional speaker labels unavailable for {id}: {e}. Plain transcription is independent.")),
-                });
+                let _ = tx.send(WorkerCompletion::Speakers(id, result));
             }));
         }
     }
 }
 
 impl Service {
+    fn finish_transcription(
+        &mut self,
+        id: String,
+        result: transcription::JobResult,
+        session_open: bool,
+    ) {
+        self.history_entries = None;
+        if let Some(job) = self.catalog.get_mut(&id) {
+            job.status = JobStatus::Completed;
+        }
+        self.refresh_assets(&id, history::now());
+        let assets = self.managed.get(&id);
+        let has_text = assets.is_some_and(|s| s.has_text);
+        let temporary = session_open
+            && assets.is_some_and(|s| s.completed && !s.has_text)
+            && !result.corrected.trim().is_empty();
+        if let Some(model) = self.job_speakers.remove(&id)
+            && session_open
+        {
+            if has_text {
+                self.speakers_running.insert(id.clone());
+                self.label_queue.push_back((id.clone(), model));
+            } else {
+                self.notice("Speaker labels require retained text. Plain transcription remains available separately.");
+            }
+        }
+        if temporary {
+            self.immediate.insert(id.clone(), result.corrected.clone());
+        }
+        if self.live_destinations.contains_key(&id)
+            && result.recovery_warning.is_none()
+            && !result.corrected.trim().is_empty()
+            && (temporary
+                || self
+                    .store()
+                    .and_then(|s| s.result(&id))
+                    .is_ok_and(|published| published.as_ref() == Some(&result)))
+        {
+            self.verified_plain.insert(id.clone());
+        }
+        // Serialize archive access before any release verification. A shutdown can finish an in-progress job but cannot attest a temporary result that no one could see.
+        self.archive_completed(&id);
+        if let Some(take) = self.note_source(&id) {
+            self.delivery.terminal(&id, false, &self.ui, self.copy);
+            match self.deliver_note(&take, &result.corrected) {
+                Ok(()) => self.confirm_text(&id, TextDestination::Notebook),
+                Err(error) => self.notice(error),
+            }
+        } else {
+            if session_open {
+                let delivery = self
+                    .delivery
+                    .finished(&id, result.corrected, &self.ui, self.copy);
+                let available = if temporary {
+                    "for this session"
+                } else {
+                    "in History"
+                };
+                self.notice(format!("Transcript ready {available}: {id}.{delivery}"));
+            }
+            self.confirm_text(&id, TextDestination::Queue);
+        }
+    }
     fn note_source(&self, job: &str) -> Option<String> {
         match &self.catalog.get(job)?.source {
             JobSource::Take(id) if id.starts_with("notes-") => Some(id.clone()),
@@ -1297,6 +1572,20 @@ impl Service {
         let path = notes::deliver_take(self.root(),take,Some(text)).map_err(|e|problem(format!("Note delivery for {take} was not confirmed: {e}. Final text remains in History; use Retry note delivery or Save as a new file.")))?;
         self.notice(format!("Note delivered to {}", path.display()));
         Ok(())
+    }
+
+    fn confirm_text(&mut self, job: &str, destination: TextDestination) {
+        if self.live_destinations.get(job) == Some(&destination) && self.verified_plain.remove(job)
+        {
+            self.live_destinations.remove(job);
+            self.advance_release(job, vec![Confirmation::TextDelivered]);
+        }
+    }
+
+    fn confirm_directed_text(&mut self) {
+        for job in self.delivery.drain_confirmed_jobs() {
+            self.confirm_text(&job, TextDestination::Directed);
+        }
     }
     fn start(
         &mut self,
@@ -1371,8 +1660,37 @@ impl Service {
                 return Err(e);
             }
         };
-        self.delivery
+        match release::register(self.root(),&handle,preferences.keep_audio_tracks,preferences.speaker_labels) {
+            Ok(key) => { self.release_keys.insert(format!("take-{id}"),key); }
+            Err(e) => self.notice(format!("Automatic journal release unavailable: {e}. Recording continues; use recovery to review the source.")),
+        }
+        let delivery = self
+            .delivery
             .started(&id, &self.mode, origin, target, &self.ui);
+        let job = format!("take-{id}");
+        if self.release_keys.contains_key(&job) {
+            match delivery {
+                StartedDelivery::HomeClipboard(bound)
+                | StartedDelivery::OriginalField(bound)
+                | StartedDelivery::MissingOriginalField(bound)
+                    if bound == job =>
+                {
+                    self.live_destinations
+                        .insert(job, TextDestination::Directed);
+                }
+                StartedDelivery::NoDestination => {
+                    self.live_destinations.insert(
+                        job,
+                        if self.mode == "Notes" {
+                            TextDestination::Notebook
+                        } else {
+                            TextDestination::Queue
+                        },
+                    );
+                }
+                _ => (), // Unknown ownership cannot relax the release requirement.
+            }
+        }
         if preferences.speaker_labels {
             if let Some(model) = &self.speaker_model {
                 self.job_speakers
@@ -1434,6 +1752,7 @@ impl Service {
                     .note_source(&id)
                     .ok_or_else(|| problem("Select a completed Notes take."))?;
                 self.deliver_note(&take, &self.text_for_action(&id, true)?)?;
+                self.confirm_text(&id, TextDestination::Notebook);
             }
             Request::Start => self.start(CaptureOrigin::Hud, None)?,
             Request::StartFrom(origin) => self.start(origin, None)?,
@@ -1449,16 +1768,6 @@ impl Service {
                     self.send(Update::HistoryChanged { id });
                     self.publish_catalog();
                     self.publish_recovery();
-                }
-            }
-            Request::Archived { id, warnings } => {
-                if self.completed_job(&id).is_ok() {
-                    self.refresh_assets(&id, history::now());
-                    self.history_entries = None;
-                    self.publish_catalog();
-                }
-                for warning in warnings {
-                    self.notice(warning);
                 }
             }
             Request::SpeakerModel(model) => self.speaker_model = model,
@@ -1857,6 +2166,7 @@ impl Service {
                     ));
                 }
                 recording::discard(self.root(), &id)?;
+                self.discarded_group_member(&id);
                 self.delivery
                     .terminal(&format!("take-{id}"), true, &self.ui, self.copy);
                 if id.starts_with("notes-")
@@ -1880,5 +2190,34 @@ impl Service {
             Request::Quit => unreachable!(),
         }
         Ok(())
+    }
+
+    fn discarded_group_member(&mut self, id: &str) {
+        let group = possible_group(id);
+        // Never invalidate a pending generation, including an unreadable enrollment that discovery could not load.
+        if !fs::symlink_metadata(self.root().join(format!("capture-release-{group}.json")))
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            return;
+        }
+        if let Ok(receipt) = tracks::load_receipt(self.root(), group)
+            && receipt.tracks.iter().any(|t| t.journal_id == id)
+        {
+            self.discarded_tracks.insert(id.to_owned());
+            if receipt
+                .tracks
+                .iter()
+                .all(|t| self.discarded_tracks.contains(&t.journal_id))
+            {
+                match tracks::discard_receipt(self.root(), group) {
+                    Ok(()) => {
+                        for track in receipt.tracks {
+                            self.discarded_tracks.remove(&track.journal_id);
+                        }
+                    }
+                    Err(e) => self.notice(format!("Track receipt retained: {e}")),
+                }
+            }
+        }
     }
 }

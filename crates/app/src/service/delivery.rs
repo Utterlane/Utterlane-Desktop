@@ -3,11 +3,25 @@
 //! Three additional hooks: dispatch `ChooseOverlap` to `choose`; replace ticket removal on failure/discard with `terminal`; gate automatic HUD activation on `!protects_focus()`. Final job keys are `take-{journal_id}`. In `stop`, include failure of `store()` itself in the enqueue result before handling that result. Only revoke a discarded journal after discard succeeds. Keep source retention and session-only results in the service.
 //!
 //! `HomeFinal.id` is empty for joined text: no History job represents the group. Iced should set `home_result = (!id.is_empty()).then_some(id)` for any per-job bookkeeping. Explicit Home Copy must use the displayed `home_text`, including for single session-only results. History Copy remains keyed to its own retained job.
+//!
+//! For journal release, bind the requirement returned by `started` to the original take's release key. Drain confirmed job IDs after `finished`, `choose` and `terminal`; any of these can release an earlier group. A receipt acknowledges the destination action only, not durable archival, and never authorizes deleting audio on its own. Losing this in-memory queue on restart leaves delivery unconfirmed; do not reconstruct it from History, GUI notifications or retries.
 
 use super::overlap::{Begin, Choice, DecisionError, Delivery, Destination, Overlap, Pair};
 use super::{CaptureOrigin, Update};
 use platform_actions::{Insertion, Target};
 use std::{collections::BTreeSet, io, sync::mpsc::Sender};
+
+/// Exact ASR job keys, never field tickets. A missing shortcut target is an unmet requirement, not a successful private delivery.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StartedDelivery {
+    HomeClipboard(String),
+    OriginalField(String),
+    MissingOriginalField(String),
+    /// No automatic writing destination belongs to this adapter (e.g. HUD or Notes). Other stages may still require delivery.
+    NoDestination,
+    /// Preserve the existing requirement. A repeated notification cannot relax the release gate.
+    DuplicateOrStale,
+}
 
 pub(super) struct TakeDelivery<T = Target> {
     overlap: Overlap<T>,
@@ -17,6 +31,7 @@ pub(super) struct TakeDelivery<T = Target> {
     external_jobs: BTreeSet<String>,
     last_live: (String, String),
     home_preview: Option<String>,
+    confirmed_jobs: Vec<String>,
 }
 
 impl Default for TakeDelivery<Target> {
@@ -35,6 +50,7 @@ impl<T: Clone + Eq> TakeDelivery<T> {
             external_jobs: BTreeSet::new(),
             last_live: Default::default(),
             home_preview: None,
+            confirmed_jobs: Vec::new(),
         }
     }
 
@@ -45,24 +61,39 @@ impl<T: Clone + Eq> TakeDelivery<T> {
         origin: CaptureOrigin,
         target: Option<T>,
         ui: &Sender<Update>,
-    ) {
+    ) -> StartedDelivery {
         let job = format!("take-{id}");
         self.order = self.order.saturating_add(1);
         let begin = self.overlap.begin(self.order, &job, mode, origin, target);
         if begin == Begin::DuplicateOrStale {
-            return;
+            return StartedDelivery::DuplicateOrStale;
         }
-        if self.overlap.targets_external_field(&job) {
+        let requirement = if self.overlap.targets_external_field(&job) {
             self.external_jobs.insert(job.clone());
-        }
-        self.home_preview =
-            (begin != Begin::Ineligible && origin == CaptureOrigin::Home).then_some(job);
+            StartedDelivery::OriginalField(job)
+        } else if begin != Begin::Ineligible {
+            StartedDelivery::HomeClipboard(job)
+        } else if origin == CaptureOrigin::Shortcut && matches!(mode, "Dictation" | "Agentic") {
+            StartedDelivery::MissingOriginalField(job)
+        } else {
+            StartedDelivery::NoDestination
+        };
+        self.home_preview = match &requirement {
+            StartedDelivery::HomeClipboard(job) => Some(job.clone()),
+            _ => None,
+        };
         self.last_live = Default::default();
         let _ = ui.send(Update::HudLive(String::new(), String::new()));
         if self.home_preview.is_some() {
             let _ = ui.send(Update::Live(String::new(), String::new()));
         }
         self.publish_choices(ui, false);
+        requirement
+    }
+
+    /// Transfers receipts once, in delivery order and then spoken order within each joined group.
+    pub(super) fn drain_confirmed_jobs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.confirmed_jobs)
     }
 
     pub(super) fn caption(&mut self, view: (String, String), ui: &Sender<Update>) {
@@ -202,13 +233,14 @@ impl<T: Clone + Eq> TakeDelivery<T> {
                     if owns_field {
                         self.home_preview = None;
                         let id = if jobs.len() == 1 {
-                            jobs.into_iter().next().expect("one job")
+                            jobs[0].clone()
                         } else {
                             String::new()
                         };
                         let _ = ui.send(Update::HomeFinal { id, text, copied });
                     }
                     if copied {
+                        self.confirmed_jobs.extend(jobs);
                         " Copied to clipboard."
                     } else if owns_field {
                         " Clipboard unavailable. Select Copy on the Home transcript to retry."
@@ -217,6 +249,7 @@ impl<T: Clone + Eq> TakeDelivery<T> {
                     }
                 }
                 Destination::Original(ticket) => match (self.insert)(&ticket, &text) {
+                    // Win32 acknowledged processing EM_REPLACESEL. Neither that message nor this API returns the resulting text. Do not turn submission into evidence for releasing the source journal.
                     Insertion::Submitted => " Text submitted to the original control.",
                     Insertion::Fallback(_) => {
                         " Destination unavailable. Copy the source results manually."
@@ -267,6 +300,7 @@ mod tests {
         service.choose("1", "2", true, &ui, no_copy);
         service.finished("take-b", "duplicate".into(), &ui, no_copy);
         assert_eq!(copied, ["first\nline second\r\n"]);
+        assert!(service.drain_confirmed_jobs().is_empty());
         let finals: Vec<_> = events
             .try_iter()
             .filter_map(|e| match e {
@@ -301,6 +335,7 @@ mod tests {
             }
             service.terminal("take-next", true, &ui, no_copy);
             assert_eq!(attempts, ["original\r\n"]);
+            assert!(service.drain_confirmed_jobs().is_empty(), "{ending}");
             assert!(events.try_iter().any(|update| matches!(update, Update::HomeFinal { id, text, copied: false } if id == "take-first" && text == "original\r\n")), "{ending}");
         }
     }
@@ -337,6 +372,10 @@ mod tests {
             assert!(!service.protects_focus());
             service.finished("take-new", "late".into(), &ui, no_copy);
             assert_eq!(INSERTS.take(), [(ticket, "one\nline two\r\n".into())]);
+            assert!(
+                service.drain_confirmed_jobs().is_empty(),
+                "{expected_status} is not a verified edit"
+            );
             for update in events.try_iter() {
                 // A prompt updates inline UI only; private text never opens a result or writes to Home.
                 assert!(matches!(
@@ -369,5 +408,107 @@ mod tests {
             Ok(())
         });
         assert!(events.try_iter().any(|e| matches!(e, Update::HomeFinal { id, text, copied: true } if id == "take-two" && text == "newer final")));
+    }
+
+    #[test]
+    fn confirmed_jobs_follow_actual_home_copy_after_out_of_order_choices_and_finals() {
+        let (ui, _events) = mpsc::channel();
+        let mut service = TakeDelivery::new(no_insert);
+        for id in ["a", "b", "c"] {
+            service.started(id, "Dictation", CaptureOrigin::Home, None, &ui);
+        }
+        service.choose("2", "3", true, &ui, no_copy);
+        service.finished("take-c", "third".into(), &ui, no_copy);
+        service.finished("take-a", "first".into(), &ui, no_copy);
+        service.finished("take-b", "second".into(), &ui, no_copy);
+        service.choose("1", "3", true, &ui, no_copy); // Not a valid edge.
+        assert!(service.drain_confirmed_jobs().is_empty());
+        service.choose("1", "2", true, &ui, |text| {
+            assert_eq!(text, "first second third");
+            Ok(())
+        });
+        assert_eq!(
+            service.drain_confirmed_jobs(),
+            ["take-a", "take-b", "take-c"]
+        );
+        service.choose("1", "2", true, &ui, no_copy);
+        service.finished("take-a", "duplicate".into(), &ui, no_copy);
+        assert!(service.drain_confirmed_jobs().is_empty());
+    }
+
+    #[test]
+    fn start_requirement_names_exact_job_and_does_not_treat_an_unknown_field_as_private() {
+        let (ui, _events) = mpsc::channel();
+        let mut service = TakeDelivery::new(no_insert);
+        assert_eq!(
+            service.started("home", "Agentic", CaptureOrigin::Home, Some(9), &ui),
+            StartedDelivery::HomeClipboard("take-home".into())
+        );
+        assert_eq!(
+            service.started("home", "Dictation", CaptureOrigin::Shortcut, None, &ui),
+            StartedDelivery::DuplicateOrStale
+        );
+        assert_eq!(
+            service.started("field", "Dictation", CaptureOrigin::Shortcut, Some(8), &ui),
+            StartedDelivery::OriginalField("take-field".into())
+        );
+        assert_eq!(
+            service.started("missing", "Agentic", CaptureOrigin::Shortcut, None, &ui),
+            StartedDelivery::MissingOriginalField("take-missing".into())
+        );
+        assert_eq!(
+            service.started("private", "Dictation", CaptureOrigin::Hud, Some(8), &ui),
+            StartedDelivery::NoDestination
+        );
+        assert_eq!(
+            service.started("notes", "Notes", CaptureOrigin::Shortcut, Some(8), &ui),
+            StartedDelivery::NoDestination
+        );
+        for job in ["take-missing", "take-private", "take-notes", "unknown-job"] {
+            service.finished(job, "no ticket".into(), &ui, no_copy);
+        }
+        assert!(service.drain_confirmed_jobs().is_empty());
+    }
+
+    #[test]
+    fn one_decision_releasing_two_separate_copies_receipts_only_the_successful_one() {
+        let (ui, _events) = mpsc::channel();
+        for accepted in ["first", "second"] {
+            let mut service = TakeDelivery::new(no_insert);
+            service.started("one", "Dictation", CaptureOrigin::Home, None, &ui);
+            service.started("two", "Dictation", CaptureOrigin::Home, None, &ui);
+            service.finished("take-two", "second".into(), &ui, no_copy);
+            service.finished("take-one", "first".into(), &ui, no_copy);
+            service.choose("1", "2", false, &ui, |text| {
+                if text == accepted {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("denied"))
+                }
+            });
+            let expected = if accepted == "first" {
+                "take-one"
+            } else {
+                "take-two"
+            };
+            assert_eq!(service.drain_confirmed_jobs(), [expected]);
+            assert!(service.drain_confirmed_jobs().is_empty());
+        }
+    }
+
+    #[test]
+    fn terminating_the_successor_can_confirm_only_the_copied_predecessor() {
+        let (ui, _events) = mpsc::channel();
+        let mut service = TakeDelivery::new(no_insert);
+        service.started("survivor", "Dictation", CaptureOrigin::Home, None, &ui);
+        service.started("cancelled", "Agentic", CaptureOrigin::Home, None, &ui);
+        service.finished("take-survivor", "survives".into(), &ui, no_copy);
+        service.terminal("take-cancelled", true, &ui, |text| {
+            assert_eq!(text, "survives");
+            Ok(())
+        });
+        service.finished("take-cancelled", "late".into(), &ui, no_copy);
+        assert_eq!(service.drain_confirmed_jobs(), ["take-survivor"]);
+        assert!(service.drain_confirmed_jobs().is_empty());
     }
 }

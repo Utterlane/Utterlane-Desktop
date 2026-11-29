@@ -17,20 +17,30 @@ use utterlane_desktop::{
     transcription::{Job, JobResult, JobSource, JobStore},
 };
 
+#[derive(Default)]
+pub(crate) struct ArchiveReport {
+    /// Only an archive publisher returning Stored or AlreadyStored is positive evidence. A skipped export is not proof of an independent copy.
+    pub stored: Vec<usize>,
+    pub warnings: Vec<String>,
+}
+
 /// Optional archival happens after the plain result. A failed auxiliary route cannot prevent archival of the remaining verified tracks or withhold the transcript.
-pub(crate) fn archive_audio(root: &Path, store: &JobStore, job: &Job) -> Vec<String> {
-    let mut warnings = vec![];
+pub(crate) fn archive_audio(root: &Path, store: &JobStore, job: &Job) -> ArchiveReport {
+    let mut report = ArchiveReport::default();
     let mut observe = |track: usize, outcome: io::Result<ArchiveOutcome>| match outcome {
-        Ok(ArchiveOutcome::DurationLimit) => warnings
+        Ok(ArchiveOutcome::Stored | ArchiveOutcome::AlreadyStored) => report.stored.push(track),
+        Ok(ArchiveOutcome::NotRetained) => (),
+        Ok(ArchiveOutcome::DurationLimit) => report
+            .warnings
             .push("Imported audio exceeds its duration limit; the original is unchanged.".into()),
-        Ok(ArchiveOutcome::SizeLimit) => warnings
+        Ok(ArchiveOutcome::SizeLimit) => report
+            .warnings
             .push("Imported audio exceeds its size limit; the original is unchanged.".into()),
-        Err(e) => warnings.push(format!(
+        Err(e) => report.warnings.push(format!(
             "Audio archive unavailable for {} track {}: {e}. Source unchanged.",
             job.id,
             track + 1
         )),
-        _ => (),
     };
     match &job.source {
         JobSource::File(_) => observe(0, store.archive_import_audio(&job.id, now())),
@@ -39,10 +49,11 @@ pub(crate) fn archive_audio(root: &Path, store: &JobStore, job: &Job) -> Vec<Str
                 Ok(group) => group.tracks.into_iter().map(|t| t.journal_id).collect(),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => vec![id.clone()],
                 Err(e) => {
-                    return vec![format!(
+                    report.warnings.push(format!(
                         "Audio route receipt unavailable for {}: {e}. Sources retained.",
                         job.id
-                    )];
+                    ));
+                    return report;
                 }
             };
             for (track, journal) in journals.into_iter().enumerate() {
@@ -55,7 +66,7 @@ pub(crate) fn archive_audio(root: &Path, store: &JobStore, job: &Job) -> Vec<Str
             }
         }
     }
-    warnings
+    report
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

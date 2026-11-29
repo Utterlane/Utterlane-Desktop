@@ -752,7 +752,9 @@ fn audio_only_history_opens_and_exports_the_original_without_appearing_in_recent
         },
     )
     .unwrap();
-    assert!(crate::history::archive_audio(root, &store, &job).is_empty());
+    let report = crate::history::archive_audio(root, &store, &job);
+    assert!(report.warnings.is_empty());
+    assert_eq!(report.stored, [0]);
     let session = Session::open(root);
     session.until(|e| matches!(e, Update::Ready));
     session
@@ -830,5 +832,165 @@ fn newly_damaged_detail_reopens_recovery_instead_of_hiding_the_source() {
         recording::inspect(root, "dictation-19")
             .unwrap()
             .can_export()
+    );
+}
+
+#[test]
+fn uncertain_release_checkpoint_cannot_delete_a_journal_or_hide_the_retained_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut source = PcmSink::new(root, "dictation-42").unwrap();
+    source
+        .accept(
+            InputFormat {
+                sample_rate: 16_000,
+                channels: 1,
+            },
+            &[8; 32],
+        )
+        .unwrap();
+    source.finish().unwrap();
+    let id = retained_take(root, "dictation-42", "retained words");
+    let journal = root.join("capture-dictation-42.ulc");
+    let before = fs::read(&journal).unwrap();
+    let marker = root.join("capture-release-dictation-42.json");
+    fs::write(&marker, b"interrupted receipt write").unwrap();
+    {
+        let session = Session::open(root);
+        session.until(|e|matches!(e,Update::Notice(message) if message.contains("Could not verify pending journal releases")));
+        session.tx.send(Request::Open(id)).unwrap();
+        session.until(|e| matches!(e,Update::Detail{text,..} if text=="retained words"));
+    }
+    assert_eq!(fs::read(journal).unwrap(), before);
+    assert_eq!(fs::read(marker).unwrap(), b"interrupted receipt write");
+}
+
+#[test]
+fn released_primary_retains_its_measured_writing_duration_after_relaunch() {
+    use utterlane_desktop::{retention, transcription::JobResult};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let policy = Settings::default().retention_policy(false);
+    let job = JobStore::open(root)
+        .unwrap()
+        .enqueue_take_with_retention(
+            "dictation-41",
+            &EngineSelection {
+                executable: root.join("engine"),
+                model: root.join("model"),
+                language: None,
+            },
+            policy,
+        )
+        .unwrap();
+    // Fixture of an already published managed job: no raw journal or archive survives. Only its inference-time primary frame count and rate can supply a duration.
+    let manifest = root
+        .join("transcription-jobs")
+        .join(&job.id)
+        .join("job.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    saved["primary_timing"] = serde_json::json!({"frames":8000,"sample_rate":16000});
+    fs::write(manifest, saved.to_string()).unwrap();
+    retention::publish_result(
+        root,
+        &job.id,
+        policy,
+        crate::history::now(),
+        &JobResult {
+            raw: "real words".into(),
+            corrected: "real words".into(),
+            recovery_warning: None,
+        },
+    )
+    .unwrap();
+    let session = Session::open(root);
+    session.until(|e| matches!(e, Update::Ready));
+    session.tx.send(Request::Statistics).unwrap();
+    session.until(
+        |e| matches!(e,Update::Statistics(s) if s.timed_words==2 && s.recorded_seconds==0.5),
+    );
+}
+
+#[test]
+#[ignore = "requires the matching local desktop library test executable's abrupt-exit fixture"]
+fn controller_resumes_owned_release_after_a_real_post_unlink_exit() {
+    use utterlane_desktop::{retention, transcription::JobResult};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let exe = std::env::var_os("UTTERLANE_RELEASE_FIXTURE_EXE")
+        .expect("set the matching local desktop library test binary");
+    let status = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "--ignored",
+            "recording::tracks::release::tests::crash_after_unlink_fixture",
+        ])
+        .env("UTTERLANE_RELEASE_TEST_ROOT", root)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(37));
+    let remaining = root.join("capture-aux-1-meeting-101.ulc");
+    let marker = root.join("capture-release-meeting-101.json");
+    assert!(remaining.is_file() && marker.is_file());
+    assert!(!root.join("capture-meeting-101.ulc").exists());
+    let mut neighbor = PcmSink::new(root, "legacy").unwrap();
+    neighbor
+        .accept(
+            InputFormat {
+                sample_rate: 8000,
+                channels: 1,
+            },
+            &[55, 66],
+        )
+        .unwrap();
+    neighbor.finish().unwrap();
+    let neighbor = root.join("capture-legacy.ulc");
+    let original = fs::read(&neighbor).unwrap();
+    // A missing result cannot authorize deletion, even though the cleanup checkpoint itself is intact.
+    {
+        let session = Session::open(root);
+        session.until(|e| matches!(e, Update::Ready));
+    }
+    assert!(remaining.is_file() && marker.is_file());
+    let policy = Settings::default().retention_policy(false);
+    let job = JobStore::open(root)
+        .unwrap()
+        .enqueue_take_with_retention(
+            "meeting-101",
+            &EngineSelection {
+                executable: root.join("engine"),
+                model: root.join("model"),
+                language: None,
+            },
+            policy,
+        )
+        .unwrap();
+    retention::publish_result(
+        root,
+        &job.id,
+        policy,
+        crate::history::now(),
+        &JobResult {
+            raw: "stored words".into(),
+            corrected: "stored words".into(),
+            recovery_warning: None,
+        },
+    )
+    .unwrap();
+    {
+        let session = Session::open(root);
+        session.until(|e| matches!(e, Update::Ready));
+    }
+    assert!(!remaining.exists() && !marker.exists());
+    assert_eq!(fs::read(neighbor).unwrap(), original);
+    assert_eq!(
+        JobStore::open(root)
+            .unwrap()
+            .result(&job.id)
+            .unwrap()
+            .unwrap()
+            .corrected,
+        "stored words"
     );
 }
