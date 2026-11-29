@@ -1,3 +1,4 @@
+use super::speaker::speaker_segments;
 use super::*;
 
 #[test]
@@ -76,4 +77,130 @@ fn does_not_publish_empty_or_damaged_text() {
         transcript(" bonjour\n世界\r\n".as_bytes()).unwrap(),
         "bonjour\n世界"
     );
+}
+
+#[test]
+fn sortformer_stdout_preserves_languages_and_unattributed_segments() {
+    let output = "[00:00:00.210 --> 00:00:01.080]  (speaker 0) Bonjour.\r\n[00:00:01.080 --> 00:00:02.000]  你好！\r\n[00:00:02.000 --> 00:00:03.230]  (speaker 7) مرحبًا.\r\n";
+    let segments = speaker_segments(output.as_bytes(), "Bonjour. 你好！ مرحبًا.").unwrap();
+    assert_eq!(segments.len(), 3);
+    assert_eq!((segments[0].start_ms, segments[0].end_ms), (210, 1080));
+    assert_eq!(segments[0].speaker, Some(1));
+    assert_eq!(segments[1].speaker, None);
+    assert_eq!(segments[1].text, "你好！");
+    assert_eq!(segments[2].speaker, Some(8));
+    assert_eq!(segments[2].text, "مرحبًا.");
+}
+
+#[test]
+fn declined_enrichment_never_publishes_partial_changed_or_invented_labels() {
+    for (output, plain) in [
+        ("[00:00:00.000 --> 00:00:01.000]  hello", "hello"),
+        (
+            "[00:00:00.000 --> 00:00:01.000]  (speaker 0) hello",
+            "hello there",
+        ),
+        ("[00:00:00.000 --> 00:00:01.000]  (speaker 0) lost", "kept"),
+        (
+            "[00:00:00.000 --> 00:00:01.000]  (speaker 0) hello",
+            "(speaker 0) hello",
+        ),
+        (
+            "[00:00:01.000 --> 00:00:00.000]  (speaker 0) hello",
+            "hello",
+        ),
+        (
+            "[00:00:01.000 --> 00:00:01.000]  (speaker 0) hello",
+            "hello",
+        ),
+        (
+            "[00:00:00.000 --> 00:61:00.000]  (speaker 0) hello",
+            "hello",
+        ),
+        (
+            "[00:00:00.000 --> 00:00:01.000]  (speaker 8) hello",
+            "hello",
+        ),
+        (
+            "[00:00:00.000 --> 00:00:01.000]  (speaker ?) hello",
+            "hello",
+        ),
+        (
+            "[00:00:00.000 --> 00:00:01.000]  (speaker 0) hello\nunframed",
+            "hello",
+        ),
+    ] {
+        assert!(
+            speaker_segments(output.as_bytes(), plain).is_err(),
+            "{output}"
+        );
+    }
+    assert!(speaker_segments(&[0xff], "text").is_err());
+}
+
+#[test]
+fn labeled_output_requires_positive_confirmation_from_the_selected_diarizer() {
+    let stdout = b"[00:00:00.000 --> 00:00:01.000]  (speaker 0) test";
+    for diagnostic in [
+        "",
+        "crispasr[diarize]: foxnose global pass — 3 turn(s) over 1.0 s",
+        "crispasr[diarize]: sortformer global pass — 0 turn(s) over 1.0 s",
+        "crispasr[diarize]: sortformer global pass failed after 2 attempts",
+    ] {
+        assert!(super::speaker::confirmed_segments(stdout, diagnostic, "test").is_err());
+    }
+    let diagnostic = "crispasr[diarize]: sortformer global pass — 1 turn(s) over 1.0 s";
+    assert_eq!(
+        super::speaker::confirmed_segments(stdout, diagnostic, "test").unwrap()[0].speaker,
+        Some(1)
+    );
+}
+
+#[test]
+fn suggested_speech_artifact_matches_the_chosen_ultra_publisher_pin() {
+    let first = MODEL_CATALOG
+        .iter()
+        .find(|model| model.kind == ModelKind::Speech)
+        .unwrap();
+    assert_eq!(first.filename, "parakeet-ultra-q8_0.gguf");
+    assert_eq!(first.bytes, 674_342_400);
+    assert_eq!(
+        first.sha256,
+        "ebf1186c3dc7e77f71877a5380a73e39d5c0aaf5cb55e65e56b077b1b2aacef1"
+    );
+    assert_eq!(
+        first.url,
+        "https://huggingface.co/cstr/parakeet-ultra-GGUF/resolve/252cd632a21e98ba5edbdeb61c7274d01c54cb73/parakeet-ultra-q8_0.gguf"
+    );
+}
+
+#[test]
+fn catalog_verifies_all_bytes_including_after_the_first_buffer() {
+    let root = std::env::temp_dir().join(format!("utterlane-catalog-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let path = root.join("renamed.gguf");
+    let model = ModelArtifact {
+        id: "fixture",
+        name: "Fixture",
+        kind: ModelKind::Speaker,
+        filename: "original.gguf",
+        url: "",
+        bytes: 130004,
+        sha256: "e68ad29d28d4403db22913f19409be91d5adec2d13943cd892be5f05cbf093c5",
+    };
+    let mut bytes = b"GGUF".to_vec();
+    bytes.resize(130004, b'a');
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(
+        model.verify_local(&path).unwrap(),
+        path.canonicalize().unwrap()
+    );
+    *bytes.last_mut().unwrap() = b'b';
+    fs::write(&path, &bytes).unwrap();
+    assert!(model.verify_local(&path).is_err());
+    fs::write(&path, b"GGUF").unwrap();
+    assert!(model.verify_local(&path).is_err());
+    assert!(model.verify_local("auto").is_err());
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(root).unwrap();
 }
