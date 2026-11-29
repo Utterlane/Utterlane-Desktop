@@ -22,6 +22,8 @@ impl Vocabulary {
         let pattern = if source.is_empty() {
             None
         } else {
+            // Check the neighbors as part of matching. Otherwise a longer, ineligible phrase can consume a whole word that a shorter rule should have corrected.
+            let source = format!(r"\b{{start-half}}(?:{source})\b{{end-half}}");
             Some(RegexBuilder::new(&source).case_insensitive(true).build()?)
         };
         Ok(Self {
@@ -37,16 +39,10 @@ impl Vocabulary {
         let Some(pattern) = &self.pattern else {
             return text.to_owned();
         };
-        let word = |c: char| c.is_alphanumeric() || c == '_';
         let mut result = String::with_capacity(text.len());
         let mut copied = 0;
         for matched in pattern.captures_iter(text) {
             let span = matched.get(0).unwrap();
-            if text[..span.start()].chars().next_back().is_some_and(word)
-                || text[span.end()..].chars().next().is_some_and(word)
-            {
-                continue;
-            }
             let index = (1..matched.len())
                 .find(|i| matched.get(*i).is_some())
                 .unwrap()
