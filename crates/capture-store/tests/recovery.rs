@@ -89,6 +89,22 @@ fn child_fixture() {
     let root = PathBuf::from(std::env::var_os("UTTERLANE_TEST_RECORDER_ROOT").unwrap());
     let store = Store::open(&root).unwrap();
     match std::env::var("UTTERLANE_TEST_ROLE").unwrap().as_str() {
+        "record-hour" => {
+            let fmt = PcmFormat {
+                sample_rate: 16_000,
+                channels: 1,
+            };
+            let mut recorder = store.start("long-lecture", fmt).unwrap();
+            let mut second = vec![0_i16; 16_000];
+            for index in 0..3600 {
+                second.fill(index);
+                recorder.append_pcm(&second).unwrap();
+            }
+            recorder.commit_segment(0, 16_000, "first second").unwrap();
+            fs::write(root.join("ready"), b"hour committed").unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+            drop(recorder);
+        }
         "record" => {
             let recorder = capture(&store);
             fs::write(root.join("ready"), b"all four commits returned").unwrap();
@@ -171,6 +187,56 @@ fn restart_after_kill_retains_exact_committed_input_and_text() {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+/// Accelerated duration, not a real-time microphone or power-cut test. The
+/// writer is killed without ever emitting Stop or a finalized container.
+#[test]
+#[ignore = "writes 115 MB; run explicitly for the long-recording recovery milestone"]
+fn recover_every_sample_of_one_hour_after_process_death() {
+    let root = Sandbox::new();
+    let mut child = OwnedChild::start(&root.0, "record-hour");
+    let deadline = Instant::now() + Duration::from_secs(180);
+    while !root.0.join("ready").exists() {
+        assert!(child.0.try_wait().unwrap().is_none(), "writer exited early");
+        assert!(
+            Instant::now() < deadline,
+            "writer did not acknowledge the hour"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    child.0.kill().unwrap();
+    assert!(!child.0.wait().unwrap().success());
+    let store = Store::open(&root.0).unwrap();
+    let mut take = store.recover("long-lecture").unwrap();
+    assert_eq!(take.summary().state, State::Interrupted);
+    assert_eq!(take.summary().frames, 57_600_000);
+    let mut frames = 0_u64;
+    let mut segments = 0;
+    take.visit(|record| {
+        match record {
+            Record::Pcm(bytes) => {
+                for pair in bytes.chunks_exact(2) {
+                    assert_eq!(
+                        i16::from_le_bytes([pair[0], pair[1]]),
+                        (frames / 16_000) as i16
+                    );
+                    frames += 1;
+                }
+            }
+            Record::Segment {
+                text,
+                start_frame,
+                end_frame,
+            } => {
+                assert_eq!((text, start_frame, end_frame), ("first second", 0, 16_000));
+                segments += 1;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!((frames, segments), (57_600_000, 1));
 }
 
 #[test]
