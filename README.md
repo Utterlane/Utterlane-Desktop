@@ -9,6 +9,10 @@ Utterlane is a local-first desktop transcription application under development. 
 
 The mockup is a design reference. Its recording, model, import, clipboard and operating-system interactions are demonstrations; they do not establish native capability or crash durability.
 
+## Source and distribution licenses
+
+The platform adapter in `crates/platform-actions` is licensed under [GPL-3.0-only](licenses/GPL-3.0-only.txt). Other original production code, including the Rust + Iced interface, is available separately under [Apache-2.0](crates/LICENSE-APACHE). The linked Utterlane graphical application is distributed under GPL-3.0-only. When distributing that executable, provide the corresponding source for that build under the GPL and preserve the applicable license and attribution notices. This distinction does not change the licenses of independent dependencies, artwork, CrispASR, or model weights.
+
 ## Running the native command-line build
 
 With Rust and Cargo installed, run `cargo run --manifest-path crates/desktop/Cargo.toml -- --help`. This executable is a companion to the graphical workspace in `crates/app`; it does not open the tray or register shortcuts. Without a command it lists saved takes and pending jobs without opening the microphone or starting a model. Use `--data-dir DIR` **before** a command to select an isolated workspace. The default is under the current user’s local application data.
