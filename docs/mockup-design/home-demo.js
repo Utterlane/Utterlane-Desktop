@@ -38,8 +38,10 @@
   async function copy(entry) {
     try {
       await navigator.clipboard.writeText(entry.text);
+      window.diagnostics?.write('Delivery', `Take ${entry.order}: Home transcript copied to clipboard.`);
       entry.status = 'Copied to clipboard.';
     } catch {
+      window.diagnostics?.write('Delivery', `Take ${entry.order}: clipboard unavailable; Home transcript preserved.`, 'WARN');
       entry.status = 'Clipboard unavailable. Use Copy transcript to retry, or select and copy the text here.';
     }
     if (entry === current) refresh();

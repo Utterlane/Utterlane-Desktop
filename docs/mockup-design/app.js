@@ -179,6 +179,7 @@
     if($('modal').open)$('modal').close();
     if(settingsSection!==name)lastSettingsHTML=null;
     settingsSection=name;
+    window.diagnostics?.write('Settings', `Opened ${name}.`);
     $('settings-heading').textContent=name;
     const active=$('settings-nav').querySelector(`[data-settings-section="${CSS.escape(name)}"]`);
     for(const item of $('settings-nav').children){
@@ -207,6 +208,7 @@
     placeFeedback();
     if(page!==name)lastWorkspaceHTML=null;
     page=name;
+    window.diagnostics?.write('Workspace', `Showing ${name}.`);
     if(!returnFocus){
       document.body.classList.remove('drawer');$('desk').hidden=true;document.querySelector('.window').hidden=false;
       window.scrollTo(0,0);updateRail();
@@ -273,10 +275,12 @@
     if(action.startsWith('pref-'))return prefs.handle(action,b);
     if(action==='hud')studio.showHUD();
     if(action==='tray'){
+      window.diagnostics?.write('Workspace','Minimized to the preview tray.');
       document.querySelector('.window').hidden=true;$('desk').hidden=false;studio.positionHUD();
       $('desk').querySelector('[data-act=restore]').focus();
     }
     if(action==='restore'){
+      window.diagnostics?.write('Workspace','Restored from the preview tray.');
       $('desk').hidden=true;document.querySelector('.window').hidden=false;studio.positionHUD();
       $('content').focus({preventScroll:true});
     }
@@ -307,4 +311,5 @@
   paint();updateRail();
   if(sectionFor(initial))showSection(sectionFor(initial));
   studio.showHUD(false);
+  window.diagnostics?.write('App', 'Workspace initialized.');
 })();

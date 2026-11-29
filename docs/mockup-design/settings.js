@@ -153,6 +153,7 @@
       invalidField = 'heard';
     }
     if (invalidField) {
+      window.diagnostics?.write('Vocabulary', 'Correction was not saved: missing or duplicate entry.', 'WARN');
       const error = document.getElementById('pref-rule-error');
       error.textContent = draft.error;
       error.hidden = false;
@@ -161,6 +162,7 @@
     }
     if (draft.id === null) rules.push({ id: nextId++, heard, written });
     else Object.assign(rules.find(rule => rule.id === draft.id), { heard, written });
+    window.diagnostics?.write('Vocabulary', 'Correction saved in this tab.');
     draft = null;
     app.close();
     app.paint();
@@ -340,6 +342,7 @@
   function setModel(name) {
     if (!models.some(model => model.name === name)) return;
     prefs.model = name;
+    window.diagnostics?.write('Settings', `Selected preview model: ${name}.`);
     app.paint();
     app.toast(`${name} selected for the preview.`);
   }
@@ -398,6 +401,7 @@
           const fields = [...document.querySelectorAll('[data-import-limit]')];
           if (!fields.every(field => field.reportValidity())) return true;
           for (const field of fields) prefs[field.dataset.importLimit] = field.value === '' ? null : field.valueAsNumber;
+          window.diagnostics?.write('Settings', 'Applied import audio retention limits.');
           window.studio.restrictPendingRetention();
           app.toast('Import audio limits applied.');
           break;
@@ -416,6 +420,7 @@
           const index = rules.findIndex(rule => rule.id === draft?.id);
           if (index < 0) return false;
           rules.splice(index, 1);
+          window.diagnostics?.write('Vocabulary', 'Correction removed.');
           draft = null;
           app.close();
           app.paint();

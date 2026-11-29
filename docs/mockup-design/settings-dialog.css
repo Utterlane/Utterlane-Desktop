@@ -54,6 +54,20 @@
 #settings-content .toolrow > *, #settings-content .rowline > *, #settings-content label { min-width: 0; max-width: 100%; }
 #settings-dialog #recording-reminder { position: absolute; }
 
+#diagnostic-output {
+  margin: 0;
+  padding: .8rem;
+  max-height: 43dvh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--ink);
+  font: .83rem/1.55 ui-monospace, Consolas, monospace;
+}
+
 @media (max-width: 560px) {
   .settings-head { padding: 8px 44px; }
   .settings-head::before { height: 33px; background-size: min(144px, calc(100% - 60px)) auto, 24px auto; }

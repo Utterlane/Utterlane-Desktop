@@ -150,6 +150,7 @@
     dismissReminder();
     const inApp = () => {
       if (!window.prefs.hourlyReminder || (!testing && active !== take)) return;
+      window.diagnostics?.write('Reminders', 'Using in-app recording reminder.');
       const panel = document.getElementById('recording-reminder');
       panel.querySelector('p').textContent = body;
       panel.querySelector('[data-act=studio-reminder-stop]').hidden = testing;
@@ -158,6 +159,7 @@
     if (window.Notification?.permission !== 'granted' || !window.isSecureContext) { inApp(); return; }
     try {
       const notice = new Notification('Utterlane · Recording reminder', { body, tag: 'utterlane-preview-recording' });
+      window.diagnostics?.write('Reminders', 'Desktop recording reminder requested.');
       hostNotice = notice;
       notice.onerror = () => { if (hostNotice === notice) inApp(); };
       notice.onclick = () => {
@@ -189,6 +191,9 @@
     if (now >= wordDeadline) warning = 'no-words';
     else if (active.lastWordAt != null && volume !== 'normal') warning = 'low-volume';
     const changed = active.volume !== volume || active.warning !== warning;
+    if (warning !== (active.warning || '')) {
+      window.diagnostics?.write('Engine', `Take ${active.order}: ${warning || 'warning cleared'}.`, warning ? 'WARN' : 'INFO');
+    }
     active.volume = volume;
     active.warning = warning;
     if (active.lines !== previousLines) paint();
@@ -221,6 +226,8 @@
     const take = { order, mode, home, destination, started: Date.now(), ...prefs, retain, retainAudio, routes: capturePreferences.routes(mode), language: window.prefs.language, model: window.prefs.model, candidate, choice: candidate ? 'ask' : 'new', lines: 0 };
     restrictRetention(take);
     active = take;
+    window.diagnostics?.write('Capture', `Take ${order} started: ${mode}, ${take.routes.length} source(s), destination ${home ? 'Home' : 'mode default'}.`);
+    window.diagnostics?.write('Engine', `Take ${order}: sample decoder started; model ${take.model}, language ${take.language}.`);
     if (home) homeDemo.start(take);
     active.remindedHour = 0;
     startCue(take);
@@ -232,6 +239,7 @@
     let next = 0;
     take.preview = '';
     take.deliverPhrase = now => {
+      if (next === 0) window.diagnostics?.write('Engine', `Take ${order}: first decoded words after ${now - take.started} ms.`);
       take.preview += phrases[next++];
       take.lastWordAt = now;
       if (take.home) homeDemo.update(take);
@@ -250,6 +258,7 @@
     clearTimeout(recordingTimer);
     dismissReminder();
     take.seconds = Math.max(1, Math.round((Date.now() - take.started) / 1000));
+    window.diagnostics?.write('Capture', `Take ${take.order} stopped after ${take.seconds} s; finalization queued.`);
     finishing.set(take.order, take);
     paint();
     app().toast('Finishing in the background. You can record again now.');
@@ -342,6 +351,7 @@
     }
     scheduleExpiry(next);
     if (!changed.size) return;
+    window.diagnostics?.write('History', `Retention expiry updated ${changed.size} record(s).`);
     if (['Home', 'History', 'Imports'].includes(app().page)) app().paint();
     const modal = document.getElementById('modal');
     if (!modal.open) return;
@@ -360,6 +370,7 @@
   }
 
   function archiveResult(result, policy, tracks) {
+    window.diagnostics?.write('History', `Result ${result.order}: retain text=${Boolean(policy.retain)}, audio tracks=${tracks.length}.`);
     if (!policy.retain && !tracks.length) return null;
     const now = Date.now();
     const archived = { ...result, tracks };
@@ -376,13 +387,17 @@
 
   function finishGroup(take, parts) {
     const transcripts = parts.map(part => sampleText(part));
+    window.diagnostics?.write('Engine', `Sample finalization complete for take(s) ${parts.map(part => part.order).join(', ')}.`);
     parts.forEach((part, index) => usageStats.recordTake({mode: part.mode, started: part.started, seconds: part.seconds, text: transcripts[index]}));
     const text = transcripts.join(' ');
     const seconds = parts.reduce((total, part) => total + part.seconds, 0);
     parts.forEach(restrictRetention);
     const retain = parts.every(part => part.retain) && (take.mode !== 'Lecture' || take.captions);
     const retainAudio = parts.every(part => part.retainAudio) && (take.mode !== 'Lecture' || take.audio);
-    if (take.mode === 'Lecture' && !take.captions && !retainAudio) return 'Live captions ended. Nothing was kept.';
+    if (take.mode === 'Lecture' && !take.captions && !retainAudio) {
+      window.diagnostics?.write('History', `Take ${take.order}: live captions ended; neither transcript nor audio retained.`);
+      return 'Live captions ended. Nothing was kept.';
+    }
     const profile = profiles[take.mode === 'Agentic' ? 'Dictation' : take.mode];
     const record = {
       id: `take-${take.order}`, order: take.order, title: take.candidate ? 'One more thing' : profile.title,
@@ -397,11 +412,18 @@
       const prefix = take.prefix.replaceAll('{date}', started.toLocaleDateString()).replaceAll('{time}', started.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
       record.markdownEntry = prefix + text;
       notebooks.set(take.destination, previous ? previous + take.separator + record.markdownEntry : record.markdownEntry);
+      window.diagnostics?.write('Delivery', `Take ${take.order}: Markdown entry saved to the demo notebook.`);
     }
-    if (take.mode === 'Notes' && !record.destination) record.notice = 'No Markdown file was written. Choose a .md notebook or a folder in Capture modes.';
+    if (take.mode === 'Notes' && !record.destination) {
+      record.notice = 'No Markdown file was written. Choose a .md notebook or a folder in Capture modes.';
+      window.diagnostics?.write('Delivery', `Take ${take.order}: invalid Markdown destination; transcript remains available.`, 'WARN');
+    }
     const tracks = retainAudio ? [...new Set(parts.flatMap(part => part.routes))] : [];
     if (take.home) homeDemo.finish(parts, text);
-    else if (dictation(take.mode)) demoEditor += `${demoEditor ? '\n\n' : ''}${text}`;
+    else if (dictation(take.mode)) {
+      demoEditor += `${demoEditor ? '\n\n' : ''}${text}`;
+      window.diagnostics?.write('Delivery', `Take ${take.order}: transcript delivered to demo editor.`);
+    }
     lastCapture = record;
     const archived = archiveResult(record, {
       retain,
@@ -535,14 +557,20 @@
   function importBatch(samples) {
     samples.forEach((sample, index) => {
       const job = { order: ++sequence, started: Date.now(), sample, stage: 0, language: window.prefs.language, retain: window.prefs.retain, retainAudio: window.prefs.retainAudio };
+      window.diagnostics?.write('Imports', `Import ${job.order} queued.`);
       restrictRetention(job);
       jobs.unshift(job);
-      setTimeout(() => { job.stage = 1; paint(); }, 650 + 250 * index);
+      setTimeout(() => {
+        job.stage = 1;
+        window.diagnostics?.write('Engine', `Import ${job.order}: processing prepared sample.`);
+        paint();
+      }, 650 + 250 * index);
       setTimeout(() => {
         job.stage = 2;
         restrictRetention(job);
         job.record = { id: `import-${job.order}`, order: job.order, title: sample.title, mode: 'Import', file: sample.file, sizeMB: sample.sizeMB, language: job.language, time: timeLabel(job.started), text: sample.text, duration: duration(sample.seconds), audioNotice: job.audioNotice };
         const retained = archiveResult(job.record, job, job.retainAudio ? [sample.file] : []);
+        window.diagnostics?.write('Imports', `Import ${job.order} complete.${job.audioNotice ? ' Imported audio exceeded a retention limit.' : ''}`);
         usageStats.recordImport({started: job.started});
         paint();
         app().toast(`“${sample.title}” is ready in ${retained ? 'History' : 'the import queue'}.`);
@@ -669,6 +697,7 @@
         const take = active?.order === Number(data.id) ? active : finishing.get(Number(data.id));
         if (!take || take.choice !== 'ask' || !['append', 'new'].includes(data.choice)) break;
         take.choice = data.choice;
+        window.diagnostics?.write('Delivery', `Take ${take.order}: ${take.choice === 'append' ? 'appended to preceding take' : 'kept separate'}.`);
         settle();
         break;
       }

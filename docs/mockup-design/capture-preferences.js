@@ -30,7 +30,9 @@
     return `<div class="stack"><section class="panel stack"><span class="eyebrow">Engine status</span><h2>Local transcription engine</h2>
       <div class="rowline"><strong>CrispASR</strong><span class="chip">Not connected</span></div>
       <p class="muted">This browser preview does not start a native recognition service. Its health cannot be verified here.</p>
-      <div class="rowline"><span>Sample decoder</span><strong>${status}</strong></div></section></div>`;
+      <div class="rowline"><span>Sample decoder</span><strong>${status}</strong></div></section>
+      <section class="panel stack"><h2>Diagnostics</h2><p class="muted">Inspect app and engine events together, or save a report to share with the developer.</p>
+      <div><button type="button" class="btn" data-log-action="open">View debug logs</button></div></section></div>`;
   }
   // Contextual links from Home and Capture modes target that mode instead of the last one inspected in Settings.
   document.addEventListener('click', event => {
@@ -40,6 +42,7 @@
   document.addEventListener('change', ({ target }) => {
     if (target.matches('[data-capture-language]') && languages.includes(target.value)) {
       window.prefs.language = target.value;
+      window.diagnostics?.write('Settings', `Recognition language: ${target.value}.`);
       document.querySelectorAll('[data-capture-language]').forEach(field => { field.value = target.value; });
     }
     if (target.matches('[data-route-mode]') && studio.modes.includes(target.value)) {
@@ -63,6 +66,7 @@
       return;
     }
     selections.set(mode, allowed.filter(name => selected.has(name)));
+    window.diagnostics?.write('Audio', `${mode}: ${selected.size} source(s) selected for future takes.`);
     help.textContent = `Saved for the next ${mode} recording.`;
     document.querySelectorAll('[data-route-summary]').forEach(label => {
       label.textContent = routes(label.dataset.routeSummary).join(', ');
