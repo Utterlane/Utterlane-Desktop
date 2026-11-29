@@ -47,7 +47,8 @@
         <select id="scenario">
           <option value="loading">Active capture · model loading</option>
           <option value="model">Stopped · model could not load</option>
-          <option value="interrupted" selected>After restart · interrupted take</option>
+           <option value="interrupted" selected>After restart · interrupted take</option>
+           <option value="deferred">After deferral · take kept for later</option>
           <option value="partial">Interrupted take · committed text</option>
           <option value="resumed">After interruption · recording resumed</option>
           <option value="finishing">Background · retry in progress</option>
@@ -80,11 +81,19 @@
         <p>2:14 of audio and one transcript segment are available locally. No audio after 2:14 was recovered. The microphone is off.</p>
         <div class="toolrow">
           <button class="btn primary" data-next="finishing">Transcribe saved audio</button>
+          <button class="btn" data-next="deferred">Keep for later</button>
           <button class="btn" data-next="resumed">Resume recording</button>
           <button class="btn" data-next="partial">Review partial transcript</button>
           <button class="btn" data-dialog="export">Save audio as…</button>
         </div>
         <div class="toolrow"><button class="linkbtn" data-dialog="discard">Discard temporary take…</button></div>
+      </article>
+
+      <article id="deferred" class="panel stack" aria-labelledby="deferred-title" hidden>
+        <div class="rowline"><span class="eyebrow">Meeting · 10:42</span><span class="chip">Kept for later</span></div>
+        <h3 tabindex="-1" id="deferred-title">Your interrupted take is still available</h3>
+        <p>2:14 of local audio and one committed transcript segment remain. No transcription has started.</p>
+        <div class="toolrow"><button class="btn" data-next="interrupted">Review interrupted take</button></div>
       </article>
 
       <article id="resumed" class="panel stack" aria-labelledby="resumed-title" hidden>
