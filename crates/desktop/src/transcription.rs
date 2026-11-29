@@ -682,9 +682,9 @@ impl JobStore {
         let _lock = lock_job(&dir)?;
         let mut manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
         let now = unix_now()?;
-        let managed = retention::recovery_status(&self.root, id, now)?;
+        let managed = retention::status_with_consent(&self.root, id, now)?;
         if let Some((selection, _)) = session_model {
-            if !managed.as_ref().is_some_and(|s| s.completed && s.text_was_disabled)
+            if !managed.as_ref().is_some_and(|(assets, text_off)| assets.completed && *text_off)
                 || !matches!(&manifest.source, JobSource::Take(take) if format!("take-{take}") == id)
             {
                 return Err(invalid("Session recovery requires a completed take with an explicit text-off receipt."));
@@ -720,7 +720,7 @@ impl JobStore {
             }
             Err(e) => return Err(e),
         };
-        if session_model.is_none() && managed.as_ref().is_some_and(|s| s.completed) {
+        if session_model.is_none() && managed.as_ref().is_some_and(|(assets, _)| assets.completed) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "Transcription already completed; its text was not retained or has expired.",
@@ -767,7 +767,7 @@ impl JobStore {
                 inspect_wav(&mut audio)?;
                 let engine = manifest.selection.engine(&self.cancellation)?;
                 let words = engine.transcribe_wav_file(audio).map_err(io::Error::other)?;
-                if !retention::recovery_status(&self.root, id, unix_now()?)?.is_some_and(|s| s.can_retry_archived_take()) {
+                if !retention::status_with_consent(&self.root, id, unix_now()?)?.is_some_and(|(assets, text_off)| assets.completed && text_off && assets.audio_tracks.contains(&0)) {
                     return Err(invalid("The retained primary audio expired or was removed during transcription."));
                 }
                 (words, None)

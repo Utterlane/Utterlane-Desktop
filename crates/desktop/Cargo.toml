@@ -7,6 +7,7 @@ publish = false
 
 [features]
 controller-test-fixtures = []
+workspace-ui = []
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

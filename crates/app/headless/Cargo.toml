@@ -7,7 +7,7 @@ publish = false
 
 # Opt into the extended Iced request/update protocol. Standalone headless callers retain the original message shapes.
 [features]
-workspace-ui = []
+workspace-ui = ["utterlane-desktop/workspace-ui"]
 
 [lib]
 path = "../src/lib.rs"
@@ -21,4 +21,4 @@ serde_json = "1"
 tempfile = "3"
 
 [dev-dependencies]
-utterlane-desktop = { path = "../../desktop", features = ["controller-test-fixtures"] }
+utterlane-desktop = { path = "../../desktop", features = ["controller-test-fixtures", "workspace-ui"] }

@@ -33,11 +33,16 @@ use utterlane_desktop::{
         },
         transient::TransientLecture,
     },
-    retention::{self, RecoveryStatus, RetentionPolicy},
+    retention::{self, RetentionPolicy},
     settings::Settings,
     transcription::{self, EngineSelection, Job, JobSource, JobStatus, JobStore, SessionAudio},
     vocabulary::Vocabulary,
 };
+
+#[cfg(any(test, feature = "workspace-ui"))]
+use retention::RecoveryStatus as ManagedStatus;
+#[cfg(not(any(test, feature = "workspace-ui")))]
+use retention::RetainedStatus as ManagedStatus;
 
 pub type Row = (String, String, String);
 
@@ -594,7 +599,7 @@ struct Service {
     submission_order: BTreeSet<(Option<u128>, String)>,
     history_entries: Option<Arc<[Entry]>>,
     session_statistics: Arc<utterlane_desktop::statistics::Activity>,
-    managed: BTreeMap<String, RecoveryStatus>,
+    managed: BTreeMap<String, ManagedStatus>,
     expiries: BTreeSet<(u64, String)>,
     // Only immediate jobs for which text was explicitly not retained. Never load an expired transcript into this map.
     immediate: BTreeMap<String, String>,
@@ -1103,24 +1108,27 @@ impl Service {
         self.catalog.insert(job.id.clone(), job);
     }
 
-    fn refresh_assets(&mut self, id: &str, now: u64) {
+    fn refresh_assets(&mut self, id: &str, now: u64) -> bool {
         if let Some(old) = self.managed.remove(id)
             && let Some(end) = old.next_expiry
         {
             self.expiries.remove(&(end, id.to_owned()));
         }
-        let status = match retention::recovery_status(self.root(), id, now) {
-            Ok(Some(status)) => status,
-            Ok(None) => return, // Existing unversioned result: no authority to expire it.
+        let (status, text_was_disabled) = match retention::status_with_consent(self.root(), id, now) {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return false, // Existing unversioned result: no authority to expire it.
             Err(e) => {
                 self.notice(format!("Retention information unavailable for {id}: {e}"));
-                RecoveryStatus::default()
+                Default::default()
             }
         };
         if let Some(end) = status.next_expiry {
             self.expiries.insert((end, id.to_owned()));
         }
+        #[cfg(any(test, feature = "workspace-ui"))]
+        let status = ManagedStatus { assets: status, text_was_disabled };
         self.managed.insert(id.to_owned(), status);
+        text_was_disabled
     }
 
     fn expire_payloads(&mut self, ids: Vec<String>, now: u64) {
@@ -1420,6 +1428,7 @@ impl Service {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "workspace-ui"))]
     fn session_retry_available(&self, take: &str) -> bool {
         let job = format!("take-{take}");
         possible_group(take) == take
@@ -1526,9 +1535,11 @@ impl Service {
                     .get(&format!("take-{id}"))
                     .is_some_and(|job| job.status == JobStatus::Completed)
                 {
-                    if cfg!(any(test, feature = "workspace-ui")) && self.session_retry_available(&id) {
-                        #[cfg(any(test, feature = "workspace-ui"))]
-                        { session_retry = true; }
+                    #[cfg(any(test, feature = "workspace-ui"))]
+                    { session_retry = self.session_retry_available(&id); }
+                    #[cfg(not(any(test, feature = "workspace-ui")))]
+                    let session_retry = false;
+                    if session_retry {
                         can_transcribe = self.selection().is_some();
                         info.push_str(" · No transcript was kept. Transcribe the saved audio for this session only; nothing will be inserted, copied or added to History.");
                         if !can_transcribe { info.push_str(" Choose a local engine and model first."); }
@@ -1852,11 +1863,11 @@ impl Service {
             }
             job.status = JobStatus::Completed;
         }
-        self.refresh_assets(&id, history::now());
+        let text_was_disabled = self.refresh_assets(&id, history::now());
         let assets = self.managed.get(&id);
         let has_text = assets.is_some_and(|s| s.has_text);
         let temporary = session_open
-            && assets.is_some_and(|s| s.completed && s.text_was_disabled)
+            && assets.is_some_and(|s| s.completed) && text_was_disabled
             && !result.corrected.trim().is_empty();
         if let Some(model) = self.job_speakers.remove(&id)
             && session_open

@@ -530,15 +530,19 @@ pub(crate) fn run_reader(
         if let Some(id) = detail
             && !stopped.load(Ordering::Relaxed)
         {
-            let status = retention::recovery_status(root, &id, now())
-                .ok()
-                .flatten()
-                .unwrap_or_default();
+            #[cfg(any(test, feature = "workspace-ui"))]
+            let (tracks, session_retry) = {
+                let status = retention::recovery_status(root, &id, now()).ok().flatten().unwrap_or_default();
+                let eligible = id.starts_with("take-") && status.can_retry_archived_take();
+                (status.assets.audio_tracks, eligible)
+            };
+            #[cfg(not(any(test, feature = "workspace-ui")))]
+            let tracks = retention::status(root, &id, now()).ok().flatten().unwrap_or_default().audio_tracks;
             let _ = ui.send(Update::HistoryAudio {
                 id: id.clone(),
                 #[cfg(any(test, feature = "workspace-ui"))]
-                session_retry: id.starts_with("take-") && status.can_retry_archived_take(),
-                tracks: status.assets.audio_tracks,
+                session_retry,
+                tracks,
             });
             // Existing annotations are optional and are never a reason to withhold the already-delivered plain detail.
             if id.starts_with("take-meeting-")
