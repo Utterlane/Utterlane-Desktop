@@ -33,6 +33,7 @@
 .hud-body { display: flex; flex-direction: column; max-height: inherit; }
 .hud-output { flex: none; max-height: calc(var(--work-height) - var(--min-line-height)); overflow: auto; }
 .hud-bar {
+  container: hud-bar / inline-size;
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr) max-content;
   align-items: start;
@@ -43,6 +44,9 @@
 .hud-tools { display: flex; align-items: center; }
 .hud-tools:last-child { justify-content: flex-end; }
 .hud-bar .iconbtn { width: 28px; height: 28px; padding: 0; }
+@container hud-bar (max-width: 265px) {
+  .hud-tools .iconbtn { width: 24px; }
+}
 .hud-bar .ico { width: 16px; height: 16px; }
 .hud-grip { cursor: grab; }
 .hud-record::before {

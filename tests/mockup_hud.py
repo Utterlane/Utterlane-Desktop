@@ -50,6 +50,12 @@ def check(page):
     assert idle_box["height"] <= start.bounding_box()["height"] + 16
     gear = hud.get_by_role("button", name="Settings", exact=True)
     expect(gear).to_have_attribute("title", "Settings")
+    show_window = hud.get_by_role("button", name="Show main window")
+    expect(show_window).to_be_visible(timeout=1500)
+    assert not show_window.inner_text().strip()
+    assert gear.bounding_box()["x"] < show_window.bounding_box()["x"] < hud.get_by_role("button", name="Hide controls").bounding_box()["x"]
+    show_window.press("Enter")
+    expect(page.locator("main")).to_be_focused()
     gear.click()
     settings = page.get_by_role("dialog", name="Settings", exact=True)
     expect(settings).to_be_visible()
@@ -173,6 +179,7 @@ def check_lecture(page):
 
 
 def check_tray_restore(page):
+    page.get_by_role("button", name="History", exact=True).click()
     viewport(page, 390, 720)
     page.clock.install()
     page.keyboard.press("Control+Space")
@@ -184,8 +191,9 @@ def check_tray_restore(page):
     box = hud.bounding_box()
     assert abs(box["width"] - 390) <= 1
     assert box["y"] + box["height"] <= page.locator("#desk footer").bounding_box()["y"] + 1, "HUD covers the tray footer"
-    page.get_by_role("button", name="Restore Utterlane").click(timeout=2500)
-    expect(page.locator("main")).to_be_visible()
+    hud.get_by_role("button", name="Show main window").click(timeout=2500)
+    expect(page.locator("main")).to_be_focused()
+    expect(page.locator("main h1")).to_have_text("History")
     expect(hud.get_by_role("button", name="Stop recording")).to_be_visible()
     page.keyboard.press("Control+Space")
 
@@ -281,6 +289,9 @@ def check_scale(page):
     assert 0 <= bounds["x"] and bounds["x"] + bounds["width"] <= 280.01
     assert 0 <= bounds["y"] and bounds["y"] + bounds["height"] <= 520.01
     assert hud.locator(".hud-wave > svg").bounding_box()["width"] > 0
+    mode = hud.locator(".hud-mode").bounding_box()
+    first_utility = hud.get_by_role("button", name="Recent transcripts").bounding_box()
+    assert mode["x"] + mode["width"] <= first_utility["x"], "Mode label overlaps right-side utilities at minimum width"
     for button in hud.locator(".hud-bar button").all():
         button.click(trial=True)
     collapse()
