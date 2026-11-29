@@ -7,7 +7,7 @@ from urllib.parse import quote
 from playwright.sync_api import expect, sync_playwright
 
 
-URL = (Path(__file__).resolve().parents[1] / "docs/mockup-design/index.html").as_uri()
+URL = os.getenv("MOCKUP_URL") or (Path(__file__).resolve().parents[1] / "docs/mockup-design/index.html").as_uri()
 
 
 class SettingsTest(unittest.TestCase):
@@ -23,7 +23,7 @@ class SettingsTest(unittest.TestCase):
         self.addCleanup(self.page.close)
         self.errors = []
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
-        self.page.goto(URL)
+        self.page.goto(URL, wait_until="commit")
         self.page.get_by_role("main").get_by_role("heading", name="Home", exact=True).wait_for()
         # The companion's sign-in link redirects to its clean workspace URL before deep links are available.
         self.workspace_url = self.page.url.split("#", 1)[0]
@@ -69,6 +69,33 @@ class SettingsTest(unittest.TestCase):
         self.page.keyboard.press("Escape")
         expect(opener).to_contain_text("R2T2")
         expect(opener).to_be_focused()
+
+    def test_meeting_model_download_preserves_recording_and_speech_model(self):
+        self.entry.click()
+        self.section("Capture modes").click()
+        self.settings.get_by_role("button", name="Meeting", exact=True).click()
+        self.settings.get_by_role("button", name="Start recording", exact=True).click()
+        shortcut = self.settings.get_by_role("button", name="Get speaker model")
+        expect(shortcut).to_be_visible(timeout=1500)
+        shortcut.click()
+        expect(self.section("Models")).to_have_attribute("aria-current", "page")
+        link = self.settings.get_by_role("link", name="Download diarization model")
+        expect(link).to_be_focused()
+        artifact = "Nemotron-3-Diarization.q8_0.gguf"
+        # Exercise the browser's download handoff with a tiny response at the verified catalog URL, never fetch the real 107 MB during tests.
+        url = f"https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/52a432672732425e4c19765b9fec9b5810e6f4ba/{artifact}?download=true"
+        self.page.context.route("https://huggingface.co/**", lambda route: route.fulfill(
+            content_type="application/octet-stream", headers={"Content-Disposition": f'attachment; filename="{artifact}"'},
+            body=b"test model payload") if route.request.url == url else route.abort())
+        with self.page.expect_download(timeout=5000) as event:
+            link.click()
+        download = event.value
+        self.assertEqual(download.suggested_filename, artifact)
+        self.assertEqual(Path(download.path()).read_bytes(), b"test model payload")
+        expect(self.settings).to_be_visible()
+        expect(self.settings.locator(".listrow").filter(has_text="Moondream Parakeet")).to_contain_text("Selected")
+        self.section("Capture modes").click()
+        self.settings.get_by_role("button", name="Stop recording", exact=True).click()
 
     def test_last_result_and_reminder_controls_above_settings(self):
         self.page.clock.install()

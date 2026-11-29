@@ -615,7 +615,7 @@
         (append ? settingRow('Between additions', 'Defaults to two line breaks. Enter any separator.', `<textarea rows="2" aria-label="Between additions" data-note-format="separator" ${active ? 'disabled' : ''}>${esc(prefs.separator)}</textarea>`) : '') +
         settingRow('Prefix template', 'Optional Markdown before each take. Use {date} or {time} for the start of the recording.', `<textarea rows="2" aria-label="Prefix template" data-note-format="prefix" placeholder="## {date}" ${active ? 'disabled' : ''}>${esc(prefs.prefix)}</textarea>`);
     }
-    if (mode === 'Meeting') return settingRow('Speaker labels', 'Mark the two voices in the sample conversation.', switchButton('labels'));
+    if (mode === 'Meeting') return settingRow('Speaker labels', 'Mark the two voices in the sample conversation.', `<div class="toolrow">${switchButton('labels')}<button type="button" class="btn" data-act="pref-speaker-model">Get speaker model</button></div>`);
     if (mode === 'Lecture') return settingRow('Keep transcript', 'Include captions in the result. History also requires text retention in Settings.', switchButton('captions')) +
       settingRow('Keep separate audio tracks', 'Keep a synthetic sample for each selected source when audio retention is on in Settings.', switchButton('audio'));
     return settingRow('Destination', mode === 'Agentic' ? 'No agent is connected. Your words follow the Dictation route.' : 'Finished text is inserted into the simulated editor.', button('editor', 'Demo editor', 'monitor'));
