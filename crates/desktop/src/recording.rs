@@ -2,6 +2,8 @@
 
 #[path = "tracks.rs"]
 pub mod tracks;
+#[path = "transient.rs"]
+pub mod transient;
 
 use crate::{
     live::{Live, LiveMonitor},
