@@ -1,4 +1,4 @@
-/* Secondary screens for the desktop study. Only appearance persists across reloads. */
+/* Secondary screens for the desktop study. Appearance and keyboard shortcuts persist across reloads. */
 (() => {
   'use strict';
 
@@ -11,11 +11,6 @@
   // Same idle intervals and default as Mobile's ModelIdlePolicy. No model is loaded by this study.
   const idleDurations = ['Immediately', '5 minutes', '20 minutes', '1 hour', '3 hours', '24 hours', 'Never'];
   const hudScales = [50, 55, 60, 70, 80, 90, 100, 120, 150, 175, 200, 250, 300];
-  const shortcuts = [
-    [['Ctrl', 'Space'], 'Record or stop', 'Use the current capture mode.'],
-    [['Alt', 'Shift', 'F9'], 'Record a note', 'Start or stop a Notes take.'],
-    [['Alt', 'Shift', 'F10'], 'Recent transcripts', 'Choose a recent result for the captured text target.']
-  ];
   const rules = [
     { id: 1, heard: 'utter lane', written: 'Utterlane' },
     { id: 2, heard: 'crisp A S R', written: 'CrispASR' }
@@ -174,12 +169,6 @@
     app.toast('Correction saved in this tab.');
   }
 
-  function shortcutRows() {
-    return shortcuts.map(([keys, label, description]) => `<div class="listrow rowline">
-      <div><strong>${label}</strong><p class="muted">${description}</p></div>
-      <span class="chip" aria-label="${keys.join('+')}">${keys.map(key => `<kbd>${key}</kbd>`).join(' + ')}</span></div>`).join('');
-  }
-
   const limitDraft = {};
   const retentionWindows = [[1, '1 hour'], [6, '6 hours'], [24, '1 day'], [168, '7 days'], [720, '30 days'], [2160, '90 days'], [Infinity, 'Forever']];
   function retentionWindow(key, label) {
@@ -195,8 +184,8 @@
     return `<div class="stack">
       ${panel('Appearance', `${selectField('theme', 'Theme', window.appearance.choices, window.appearance.choice)}
         <small class="muted">System follows your device’s light or dark appearance.</small>`)}
-      ${panel('Voice input &amp; shortcuts', `${checkbox('startCue', 'Play a short cue when capture starts', prefs.startCue)}
-        <details><summary>Keyboard shortcuts</summary>${shortcutRows()}<small class="muted">Preview bindings only. No system shortcuts are registered.</small></details>`)}
+      ${panel('Voice input', `${checkbox('startCue', 'Play a short cue when capture starts', prefs.startCue)}
+        <div>${destination('Hotkeys', 'Edit keyboard shortcuts')}</div>`)}
       ${panel('Getting started', `<p class="muted">Revisit the introduction, adjust the optional setup, or try a sample recording.</p>
         <div>${button('guide', 'Open Getting started', { icon: 'book' })}</div>`)}
     </div>`;
@@ -282,10 +271,10 @@
       <div>${destination('Models', 'Model and language settings')}</div>
       <p class="muted">A native installation can use a compatible local model file. This guide never requests one.</p>` },
     { id: 'input', phase: 'Make it yours', title: 'Choose how you start speaking', next: 'Continue', body: () => `
-      <p class="muted">Start from Home, use the floating controls, or press Ctrl+Space. File transcription needs none of these.</p>
+      <p class="muted">Start from Home, use the floating controls, or press ${esc(hotkeys.label('record'))}. File transcription needs none of these.</p>
       <div class="rowline"><span>Dictation: ${esc(window.capturePreferences.routeSummary('Dictation'))}</span>${destination('Audio routes', 'Configure audio routes')}</div>
       ${checkbox('hud', 'Show the capture HUD', prefs.hud)}${checkbox('startCue', 'Play a start cue', prefs.startCue)}
-      <details><summary>Desktop shortcuts</summary>${shortcutRows()}</details>
+      <details><summary>Desktop shortcuts</summary>${hotkeys.rows()}</details>
       <small class="muted">The guide does not change OS shortcuts or request microphone permission.</small>` },
     { id: 'folders', phase: 'Make it yours', title: 'One file or a whole folder?', next: 'Continue', body: () => `
       <p>Use Imports for a single voice note or add a folder of recordings to the queue. A single file never needs folder monitoring.</p>
@@ -376,6 +365,8 @@
         case 'vocabulary': return vocabularyPage();
         case 'settings':
         case 'general': return generalPage();
+        case 'hotkeys': return panel('App shortcuts', `<p class="muted">Edit a shortcut to change it throughout Utterlane. In this preview the page must have focus, and shortcuts reserved by your browser or operating system may be unavailable.</p>
+          <div>${hotkeys.rows(true)}</div><div><button type="button" class="btn" data-hotkey-reset>Restore default hotkeys</button></div>`);
         case 'floating controls': return floatingControlsPage();
         case 'recording reminders': return remindersPage();
         case 'capture modes': return window.studio.renderCapture();

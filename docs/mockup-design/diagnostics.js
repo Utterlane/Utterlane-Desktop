@@ -3,7 +3,7 @@
   'use strict';
   const browser = navigator.userAgent.match(/Edg\/\d+/)?.[0] || navigator.userAgent.match(/(?:Firefox|Chrome|Version)\/\d+/)?.[0] || 'Browser';
   const lines = [`Utterlane Desktop · browser preview · diagnostics v1 · ${browser}`];
-  const knownFiles = new Set(['index.html', 'app.js', 'studio.js', 'hud.js', 'settings.js', 'capture-preferences.js', 'home-demo.js', 'statistics.js', 'diagnostics.js', 'theme.js']);
+  const knownFiles = new Set(['index.html', 'app.js', 'studio.js', 'hud.js', 'settings.js', 'hotkeys.js', 'capture-preferences.js', 'home-demo.js', 'statistics.js', 'diagnostics.js', 'theme.js']);
 
   function write(component, message, level = 'INFO') {
     const line = `${new Date().toISOString()} ${level} [${component}] ${message}`;

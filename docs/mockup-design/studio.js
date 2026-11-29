@@ -36,7 +36,9 @@
   let searchText = '';
   let demoClipboard = '';
   let demoEditor = '';
-  let recentAction = 'copy';
+  let lastPointer;
+  let recentAnchor;
+  let recentInvoker;
   let hud = null;
   let hudPlacement;
   let hudMenu = false;
@@ -355,7 +357,7 @@
     if (['Home', 'History', 'Imports'].includes(app().page)) app().paint();
     const modal = document.getElementById('modal');
     if (!modal.open) return;
-    if (modal.querySelector('[data-recents]')) recents();
+    if (modal.querySelector('[data-recents]')) refreshRecentRows();
     else if (viewedResult && modal.querySelector('[data-retention-view]')) {
       const { record, view } = viewedResult;
       const archived = view === 'history' ? record : record.archive;
@@ -382,6 +384,7 @@
     result.archive = archived;
     const deadline = Math.min(archived.textUntil ?? Infinity, archived.audioUntil ?? Infinity);
     if (deadline < nextExpiry) scheduleExpiry(deadline);
+    if (archived.text) refreshRecentRows();
     return archived;
   }
 
@@ -465,18 +468,21 @@
       </div>`).join('');
   }
 
-  function recordRow(record, recent = false) {
+  function recordRow(record) {
     const summary = record.text || 'Audio tracks only · no transcript retained';
-    return `<button type="button" class="listrow" data-act="studio-${recent ? 'select-recent' : 'open'}" data-id="${esc(record.id)}" style="display:flex;align-items:center;gap:12px;width:100%;text-align:left;font:inherit;color:inherit">
+    return `<button type="button" class="listrow" data-act="studio-open" data-id="${esc(record.id)}" style="display:flex;align-items:center;gap:12px;width:100%;text-align:left;font:inherit;color:inherit">
       ${badge(record.mode)}<span style="flex:1;min-width:0"><strong style="display:block">${esc(record.title)}</strong><small class="muted" style="display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis">${esc(summary)}</small></span>
       <small class="muted" style="white-space:nowrap;text-align:right">${esc(record.mode)} · ${esc(record.duration)}<br>${esc(record.time)}</small>${icon('chevron')}</button>`;
   }
 
+  const searchKey = text => text.trim().replace(/\s+/g, ' ').toLowerCase();
+  const matchesHistory = (record, query) => !query || searchKey(`${record.title} ${record.file || ''} ${record.text || ''}`).includes(query);
+
   function historyRows() {
     expireHistory();
-    const needle = searchText.trim().toLowerCase();
+    const needle = searchKey(searchText);
     const modeFilter = historyFilter === 'Imports' ? 'Import' : historyFilter;
-    const visible = records.filter(record => (modeFilter === 'All' || record.mode === modeFilter) && `${record.title} ${record.file || ''} ${record.text || ''}`.toLowerCase().includes(needle));
+    const visible = records.filter(record => (modeFilter === 'All' || record.mode === modeFilter) && matchesHistory(record, needle));
     return visible.map(record => recordRow(record)).join('') || '<p class="muted">No matching recordings. Try another mode or search term.</p>';
   }
 
@@ -633,15 +639,99 @@
       <p class="muted">${active ? esc(active.lines ? sampleText(active, active.lines) : 'Listening to the sample…') : 'Start a sample here or use the floating controls while you browse the app.'}</p>
       <div class="toolrow">${button('toggle', active ? 'Stop recording' : finishing.size ? 'Record again' : 'Start recording', 'mic', { cls: 'btn primary' })}${button('hud', 'Show floating controls', 'monitor')}${lastCapture ? button('open', 'View last result', 'history', { data: { id: lastCapture.id, view: 'capture' } }) : ''}</div>${routing()}
       ${active ? `<div class="toolrow">${sampleControl('sampleVolume', 'Sample volume', { '': 'Scripted', normal: 'Normal', low: 'Low', silent: 'Silent' })}${sampleControl('sampleDecoding', 'Sample decoding', { '': 'Scripted', deliver: 'Deliver phrases', pause: 'Pause phrases' })}</div>` : ''}
-      <small class="muted">The scripted sample pauses from 0:06 to 0:14. Each take plays through its prepared phrases once. While the preview is focused: Ctrl+Space starts or stops recording, Alt+Shift+F9 records Notes, and Alt+Shift+F10 opens Recents.</small></section></div>`;
+      <small class="muted">The scripted sample pauses from 0:06 to 0:14. Each take plays through its prepared phrases once. While the preview is focused: ${esc(hotkeys.label('record'))} starts or stops recording, ${esc(hotkeys.label('notes'))} records Notes, and ${esc(hotkeys.label('history'))} opens transcript history.</small></section></div>`;
   }
 
-  function recents(action = recentAction) {
+  // Snapshot the anchor on open. Moving the mouse through the results must not move the menu with it.
+  function rememberPointer(event) {
+    if (event.isPrimary) lastPointer = { x: event.clientX, y: event.clientY };
+  }
+  document.addEventListener('pointermove', rememberPointer, { passive: true });
+  document.addEventListener('pointerdown', rememberPointer, { passive: true });
+  document.addEventListener('pointerout', event => { if (!event.relatedTarget) lastPointer = null; });
+
+  function positionRecents() {
+    const list = document.getElementById('recent-results');
+    if (!list || !list.closest('dialog').open) return;
+    updateOlderButton(list);
+    const dialog = list.closest('dialog');
+    const { width, height } = dialog.getBoundingClientRect();
+    const availableX = document.documentElement.clientWidth - width;
+    const availableY = window.innerHeight - height;
+    const x = recentAnchor?.x ?? availableX / 2;
+    const y = recentAnchor?.y ?? availableY / 2;
+    dialog.style.setProperty('--recent-left', `${Math.max(8, Math.min(x, availableX - 8))}px`);
+    dialog.style.setProperty('--recent-top', `${Math.max(8, Math.min(y, availableY - 8))}px`);
+  }
+  window.addEventListener('resize', positionRecents);
+
+  function updateOlderButton(list) {
+    list.parentElement.querySelector('#recent-older').hidden = list.scrollTop + list.clientHeight >= list.scrollHeight - 1;
+  }
+
+  function refreshRecentRows(resetScroll = false) {
+    const list = document.getElementById('recent-results');
+    if (!list || !list.closest('dialog').open) return;
+    const search = document.getElementById('recent-search');
+    const query = searchKey(search.value);
+    const focusedId = list.contains(document.activeElement) ? document.activeElement.dataset.id : null;
+    const olderHadFocus = document.activeElement.id === 'recent-older';
+    const scrollTop = resetScroll ? 0 : list.scrollTop;
+    const matches = records.filter(record => record.text && matchesHistory(record, query));
+    list.innerHTML = matches.map(record => button('select-recent', record.text.replace(/\s+/g, ' ').trim(), null, { cls: 'recent-preview', data: { id: record.id } })).join('')
+      || `<p class="muted" role="status">${query ? 'No matching transcripts.' : 'No retained transcripts yet.'}</p>`;
+    list.scrollTop = scrollTop;
+    positionRecents();
+    // Never leave a stale row actionable after expiry, or discard a search field's focus, caret or query.
+    if (focusedId) (list.querySelector(`[data-id="${CSS.escape(focusedId)}"]`) || search).focus();
+    else if (olderHadFocus && document.getElementById('recent-older').hidden) search.focus();
+  }
+
+  function recents(action) {
     expireHistory();
-    recentAction = action;
-    const recent = records.filter(record => record.text).slice(0, 6);
-    app().dialog('Recent transcripts', `<div class="stack" data-recents><div class="toolrow">${['copy', 'insert'].map(key => button('recent-action', key === 'copy' ? 'Copy' : 'Insert into demo editor', key === 'copy' ? 'copy' : 'monitor', { data: { key }, pressed: key === action, cls: key === action ? 'btn primary' : 'btn' })).join('')}</div>
-      <small class="muted">Choose a transcript to ${action === 'copy' ? 'copy to the demo clipboard' : 'insert into the demo editor'}.</small>${recent.map(record => recordRow(record, true)).join('')}</div>`);
+    const dialog = document.getElementById('modal');
+    const opener = document.activeElement;
+    if (!dialog.open) recentInvoker = opener;
+    const box = opener !== document.body && !dialog.contains(opener) ? opener.getBoundingClientRect() : null;
+    recentAnchor = (action === 'insert' && lastPointer) || (box && { x: box.left, y: box.bottom });
+    app().dialog('Recent transcripts', `<div data-recents>
+      <input id="recent-search" type="search" placeholder="Search transcripts" aria-label="Search transcripts" aria-controls="recent-results" autofocus>
+      <div id="recent-results" role="group" aria-label="Matching transcripts"></div>
+      <div class="recent-footer"><select id="recent-action" aria-label="Action when selecting a transcript"><option value="copy">Copy to demo clipboard</option><option value="insert">Insert into demo editor</option></select>
+      <button type="button" class="iconbtn" id="recent-older" title="Older matching transcripts" aria-label="Older matching transcripts" aria-controls="recent-results" hidden>${icon('arrow')}</button></div></div>`);
+    document.getElementById('recent-action').value = action;
+    const search = document.getElementById('recent-search');
+    const list = document.getElementById('recent-results');
+    search.addEventListener('input', () => { expireHistory(); refreshRecentRows(true); });
+    list.addEventListener('scroll', () => updateOlderButton(list));
+    document.getElementById('recent-older').addEventListener('click', () => {
+      const bottom = list.getBoundingClientRect().bottom;
+      const next = Array.from(list.children).find(row => row.getBoundingClientRect().bottom > bottom + 1);
+      if (!next) return;
+      next.scrollIntoView({ block: 'start' });
+      next.focus({ preventScroll: true });
+      updateOlderButton(list);
+    });
+    search.parentElement.addEventListener('keydown', event => {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
+      if (event.key === 'Escape') {
+        // A native search field otherwise consumes the first Escape to clear its value.
+        event.preventDefault();
+        event.stopPropagation();
+        dialog.close();
+        return;
+      }
+      const first = list.querySelector('button');
+      const row = event.target.closest('.recent-preview');
+      if (!first || (!row && event.target !== search)) return;
+      if (event.key === 'ArrowDown') (row?.nextElementSibling || row || first).focus();
+      else if (event.key === 'ArrowUp') (row?.previousElementSibling || search).focus();
+      else if (event.key === 'Enter' && event.target === search) first.click();
+      else return;
+      event.preventDefault();
+    });
+    refreshRecentRows(true);
+    search.focus({ preventScroll: true });
   }
 
   function hideHUD() {
@@ -722,19 +812,19 @@
         app().dialog('Demo editor', `<p style="white-space:pre-wrap">${esc(demoEditor || 'Text from Dictation will appear here.')}</p>`);
         break;
       case 'studio-recents': recents('copy'); break;
-      case 'studio-recent-action': recents(data.key); break;
       case 'studio-copy':
       case 'studio-select-recent': {
         expireHistory();
         const record = action === 'studio-copy' ? viewedResult?.record : records.find(item => item.id === data.id);
         if (record?.id !== data.id || !record.text) break;
-        if (action === 'studio-select-recent' && recentAction === 'insert') {
+        if (action === 'studio-select-recent' && document.getElementById('recent-action')?.value === 'insert') {
           demoEditor += `${demoEditor ? '\n\n' : ''}${record.text}`;
           app().dialog('Inserted into demo editor', `<p style="white-space:pre-wrap">${esc(record.text)}</p>`);
         } else {
           demoClipboard = record.text;
           app().dialog('Demo clipboard', `<p style="white-space:pre-wrap">${esc(demoClipboard)}</p>`);
         }
+        if (action === 'studio-select-recent') document.querySelector('#modal [data-act="close"]').focus();
         break;
       }
       default: return false;
@@ -748,6 +838,13 @@
     document.querySelectorAll('#modal audio').forEach(player => player.pause());
     const content = document.getElementById('modal-content');
     if (content.querySelector('[data-retention-view],[data-recents]')) content.replaceChildren();
+    if (recentInvoker && (document.activeElement === document.body || event.currentTarget.contains(document.activeElement))) {
+      // The idle HUD can collapse, or a background completion can replace the original workspace control.
+      if (recentInvoker.closest('#studio-hud')) hud?.reveal();
+      const fallback = document.querySelector('dialog[open] [tabindex="-1"], #desk:not([hidden]) [data-act="restore"]') || document.getElementById('content');
+      (recentInvoker !== document.body && recentInvoker.isConnected && recentInvoker.checkVisibility() ? recentInvoker : fallback).focus({ preventScroll: true });
+    }
+    recentInvoker = null;
   });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) expireHistory(); });
   window.addEventListener('pageshow', expireHistory);
@@ -772,16 +869,12 @@
     if (!active && ['prefix','separator'].includes(event.target.dataset.noteFormat)) prefs[event.target.dataset.noteFormat] = event.target.value;
   });
   document.addEventListener('keydown', event => {
-    if (!app() || !document.hasFocus() || event.repeat || event.defaultPrevented || event.isComposing || event.metaKey) return;
-    const key = event.code || event.key;
-    if (event.ctrlKey && !event.altKey && !event.shiftKey && (key === 'Space' || key === ' ')) {
-      event.preventDefault();
-      toggle();
-      return;
-    }
-    if (!event.altKey || !event.shiftKey || event.ctrlKey || !['F9', 'F10'].includes(key)) return;
+    if (!app() || !document.hasFocus()) return;
+    const command = hotkeys.match(event);
+    if (!command) return;
     event.preventDefault();
-    if (key === 'F10') recents('insert');
+    if (command === 'record') toggle();
+    else if (command === 'history') recents('insert');
     else if (active && active.mode !== 'Notes') app().toast('Stop the active sample before starting Notes.');
     else { mode = 'Notes'; toggle(); }
   });
