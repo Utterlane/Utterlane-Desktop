@@ -199,7 +199,7 @@ impl ImportReference {
     /// Keep the descriptor through consumption. On Unix the second check also rejects a simultaneous in-place edit before the result can be published.
     pub fn with_file<T>(&self, read: impl FnOnce(File) -> io::Result<T>) -> io::Result<T> {
         let mut file = self.open_verified()?;
-        if is_wav(&self.path) {
+        if is_riff_wave(&mut file)? {
             inspect_wav(&mut file)?;
         }
         file.rewind()?;
@@ -362,11 +362,24 @@ fn is_wav(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
 }
 
+fn is_riff_wave(file: &mut File) -> io::Result<bool> {
+    let mut prefix = [0; 12];
+    file.rewind()?;
+    let header = file.read_exact(&mut prefix);
+    file.rewind()?;
+    match header {
+        Ok(()) => Ok(&prefix[..4] == b"RIFF" && &prefix[8..] == b"WAVE"),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn inspect_import(path: &Path, file: &mut File) -> io::Result<()> {
-    if is_wav(path) {
+    let worker = local_asr::media::worker_available()?;
+    if is_riff_wave(file)? || (!worker && is_wav(path)) {
         // Keep the strict integrity checks, including rejection of a truncated WAV even if the decoder tolerates it.
         inspect_wav(file)?;
-        if !local_asr::media::worker_available()? {
+        if !worker {
             return Ok(());
         }
     }
@@ -1087,9 +1100,9 @@ impl JobStore {
                 wav.close()?;
                 segments
             }
-            JobSource::File(path) if id.starts_with("file-") => {
-                manifest.import_reference().expect("file source").with_file(|file| {
-                    if is_wav(path) {
+            JobSource::File(_) if id.starts_with("file-") => {
+                manifest.import_reference().expect("file source").with_file(|mut file| {
+                    if is_riff_wave(&mut file)? {
                         engine.label_wav_file(file, &model, &plain.raw).map_err(io::Error::other)
                     } else {
                         engine.label_media_file(file, &model, &plain.raw).map_err(io::Error::other)

@@ -95,9 +95,10 @@ int main(int argc, char **argv) {
     }
     if (result >= 0 && fflush(stdout) != 0) result = AVERROR(EIO);
     if (result >= 0) return 0;
-    if (result == AVERROR_STREAM_NOT_FOUND)
+    if (result == AVERROR_STREAM_NOT_FOUND) {
         fputs("No supported audio track.\n", stderr);
-    else {
+        return 3;
+    } else {
         char message[AV_ERROR_MAX_STRING_SIZE];
         av_strerror(result, message, sizeof(message));
         fprintf(stderr, "Audio processing failed: %s.\n", message);

@@ -91,6 +91,11 @@ fn import_phone_video_by_reference_and_deliver_its_words() {
     );
     assert_eq!(discovered.skipped.len(), 1);
     assert_eq!(discovered.skipped[0].0, video_only);
+    assert!(
+        discovered.skipped[0].1.to_lowercase().contains("no supported audio track"),
+        "An intact video without speech needs a different explanation from damaged audio: {:?}",
+        discovered.skipped
+    );
     let engine = EngineSelection {
         executable: PathBuf::from(env::var_os("UTTERLANE_TEST_CRISPASR").unwrap()),
         model: PathBuf::from(env::var_os("UTTERLANE_TEST_GGUF").unwrap()),
@@ -126,4 +131,26 @@ fn import_phone_video_by_reference_and_deliver_its_words() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "requires the sibling codec worker and local FFmpeg fixture generator"]
+fn content_probe_accepts_rf64_and_supported_media_with_a_wav_suffix() {
+    let root = tempfile::tempdir().unwrap();
+    let ffmpeg = env::var_os("UTTERLANE_TEST_FFMPEG").unwrap();
+    for (name, format) in [
+        ("large-wave.wav", &["-rf64", "always", "-f", "wav"][..]),
+        ("phone.wav", &["-f", "flac"][..]),
+    ] {
+        let path = root.path().join(name);
+        assert!(Command::new(&ffmpeg).args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=duration=0.1"])
+            .args(format).arg(&path).status().unwrap().success());
+        let found = discover(&path).unwrap();
+        assert_eq!(found.files, [path], "{:?}", found.skipped);
+    }
+    let path = root.path().join("large-wave.wav");
+    let out = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    out.set_len(out.metadata().unwrap().len() - 700).unwrap();
+    drop(out);
+    assert!(discover(&path).unwrap().files.is_empty(), "A partial RF64 file cannot be submitted as an intact recording");
 }

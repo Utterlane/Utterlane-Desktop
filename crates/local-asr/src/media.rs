@@ -74,6 +74,11 @@ pub fn probe_file(file: File) -> io::Result<()> {
     let status = worker("probe", file)?.stdout(Stdio::null()).status()?;
     if status.success() {
         Ok(())
+    } else if status.code() == Some(3) {
+        Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "No supported audio track. Choose a recording containing speech.",
+        ))
     } else {
         Err(io::Error::new(
             ErrorKind::InvalidData,

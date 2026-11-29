@@ -146,6 +146,15 @@ int decode_audio(int probe_only) {
     int prefix_len = avio_read(io, prefix, sizeof(prefix));
     if (prefix_len < 0 || avio_seek(io, 0, SEEK_SET) < 0) { err = AVERROR_INVALIDDATA; goto done; }
     int webm = is_webm(prefix, prefix_len);
+    /* RF64 exports carry their real RIFF size in ds64. A decoder may otherwise emit the available tail and report a normal EOF for an incomplete file. */
+    if (prefix_len >= 12 && !memcmp(prefix, "RF64", 4) && !memcmp(prefix + 8, "WAVE", 4)) {
+        int64_t size = avio_size(io);
+        if (prefix_len < 48 || memcmp(prefix + 12, "ds64", 4) || AV_RL32(prefix + 16) < 28 ||
+            size < 48 || AV_RL64(prefix + 20) > (uint64_t)(size - 8)) {
+            err = AVERROR_INVALIDDATA;
+            goto done;
+        }
+    }
     if (!probe_only && prefix_len >= 12 && !memcmp(prefix, "RIFF", 4) && !memcmp(prefix + 8, "WAVE", 4)) {
         uint32_t declared = AV_RL32(prefix + 4);
         if (declared != UINT32_MAX && avio_size(io) < (int64_t)declared + 8) {
