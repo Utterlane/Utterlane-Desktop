@@ -22,7 +22,7 @@
     { id: 'follow-up', title: 'A quick follow-up', mode: 'Dictation', duration: '00:28', time: 'Yesterday, 11:06 AM', text: 'I have added the revised map to the meeting notes. Let me know if the west entrance needs a clearer label.' }
   ];
   const notebooks = new Map([[records[0].destination, records[0].text]]);
-  const prefs = { layout: 'append', file: 'Notes/Inbox.md', folder: 'Notes', separator: '\n\n', prefix: '', labels: true, captions: false, audio: false, extraMic: false };
+  const prefs = { layout: 'append', file: 'Notes/Inbox.md', folder: 'Notes', separator: '\n\n', prefix: '', labels: true, captions: false, audio: false };
   const finishing = new Map();
   const jobs = [];
   let mode = 'Dictation';
@@ -44,18 +44,18 @@
   let recordingTimer;
   let hostNotice;
   const hour = 3_600_000;
-  const silenceDelay = 5_000;
+  const wordTimeout = 5_000;
 
-  // Known level transitions in the demo input. The same input drives the meter and silence warning, independently of ASR progress.
+  // The prepared sample has a quiet passage. Volume and phrase availability can also be varied independently in Capture modes.
   const sampleSignal = [
-    { at: 0, peak: .6 }, { at: 6000, peak: 0 }, { at: 14000, peak: .5 }
+    { at: 0, volume: 'normal', decoding: true }, { at: 6000, volume: 'silent', decoding: false }, { at: 14000, volume: 'normal', decoding: true }
   ];
 
   const app = () => window.app;
   const esc = text => app().esc(String(text));
   const icon = name => app().icon(name);
   const dictation = name => name === 'Dictation' || name === 'Agentic';
-  const routeFor = take => take.mode === 'Notes' ? take.destination || 'Transcript only' : take.mode === 'Lecture' ? 'Live captions' : dictation(take.mode) ? 'Demo editor' : take.retain || take.retainAudio ? 'History' : 'Current result';
+  const routeFor = take => take.home ? 'Home transcript' : take.mode === 'Notes' ? take.destination || 'Transcript only' : take.mode === 'Lecture' ? 'Live captions' : dictation(take.mode) ? 'Demo editor' : take.retain || take.retainAudio ? 'History' : 'Current result';
   const duration = seconds => [Math.floor(seconds / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':');
   const timeLabel = at => `Today, ${new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
 
@@ -102,7 +102,7 @@
     if (take.candidate) lines = ['One more thing: the west gate closes early.', 'I will add that to the invitation.'];
     return lines.slice(0, count).map((line, index) => {
       if (take.mode === 'Meeting' && take.labels) return `Speaker ${index + 1}: ${line}`;
-      if (take.mode === 'Lecture' && take.extraMic && index === 1) return 'Room microphone: Could you play that final note again?';
+      if (take.mode === 'Lecture' && take.routes.includes('Room microphone') && index === 1) return 'Room microphone: Could you play that final note again?';
       return line;
     }).join(take.mode === 'Meeting' || take.mode === 'Lecture' ? '\n' : ' ');
   }
@@ -171,36 +171,37 @@
   function checkRecording() {
     clearTimeout(recordingTimer);
     if (!active) return;
-    const elapsed = Math.max(0, Date.now() - active.started);
-    const segment = active.manualSignal ?? sampleSignal.findLast(part => part.at <= elapsed);
-    const nextSegment = !active.manualSignal && sampleSignal.find(part => part.at > elapsed);
-    const silent = segment.peak <= .001;
-    const warningAt = segment.at + silenceDelay;
-    const warning = silent && elapsed >= warningAt;
-    if (active.silent !== silent || active.warning !== warning) {
-      active.silent = silent;
-      active.warning = warning;
-      if (hud) drawHUD();
-      const switchLabel = document.getElementById('sample-signal-action');
-      if (switchLabel) {
-        switchLabel.textContent = silent ? 'Restore sample sound' : 'Silence sample input';
-        document.getElementById('sample-signal-level').textContent = silent ? 'No sample signal.' : 'Sample signal present.';
-      }
-      if (!silent && active.resumePreview) {
-        const resume = active.resumePreview;
-        active.resumePreview = null;
-        resume();
-      }
-    }
+    const now = Date.now();
+    const elapsed = Math.max(0, now - active.started);
+    const segment = sampleSignal.findLast(part => part.at <= elapsed);
+    const nextSegment = sampleSignal.find(part => part.at > elapsed);
+    const volume = active.sampleVolume || segment.volume;
+    const decoding = active.sampleDecoding ? active.sampleDecoding === 'deliver' : segment.decoding;
+    const previousLines = active.lines;
+    if (decoding && active.deliverPhrase) active.nextPhraseAt ??= now + 800;
+    else active.nextPhraseAt = null;
+    const received = active.nextPhraseAt != null && now >= active.nextPhraseAt;
+    if (received) active.deliverPhrase(now);
+
+    // Only an actual phrase resets this deadline. Restoring the input level is not evidence that recognition resumed.
+    const wordDeadline = (active.lastWordAt ?? active.started) + wordTimeout;
+    let warning = '';
+    if (now >= wordDeadline) warning = 'no-words';
+    else if (active.lastWordAt != null && volume !== 'normal') warning = 'low-volume';
+    const changed = active.volume !== volume || active.warning !== warning;
+    active.volume = volume;
+    active.warning = warning;
+    if (active.lines !== previousLines) paint();
+    else if (hud && (received || changed)) drawHUD();
     // Evaluate the take's elapsed time after sleep or timer throttling. Coalesce missed hours to one current notice.
     const completed = Math.floor(elapsed / hour);
     if (completed > active.remindedHour) {
       active.remindedHour = completed;
       if (window.prefs.hourlyReminder) sendReminder(active, completed);
     }
-    const next = Math.min(nextSegment?.at ?? Infinity, silent && !warning ? warningAt : Infinity,
-      window.prefs.hourlyReminder ? (completed + 1) * hour : Infinity);
-    if (Number.isFinite(next)) recordingTimer = setTimeout(checkRecording, next - elapsed);
+    const next = Math.min(nextSegment ? active.started + nextSegment.at : Infinity, active.nextPhraseAt ?? Infinity,
+      now < wordDeadline ? wordDeadline : Infinity, window.prefs.hourlyReminder ? active.started + (completed + 1) * hour : Infinity);
+    if (Number.isFinite(next)) recordingTimer = setTimeout(checkRecording, Math.max(0, next - Date.now()));
   }
 
   function remindersChanged() {
@@ -211,40 +212,41 @@
     }
   }
 
-  function start() {
+  function start(origin) {
     const { retain, retainAudio } = window.prefs;
-    const candidate = dictation(mode) ? [...finishing.values()].reverse().find(take => dictation(take.mode) && take.retain === retain && take.retainAudio === retainAudio) : null;
+    const home = origin === 'home' && dictation(mode);
+    const candidate = dictation(mode) ? [...finishing.values()].reverse().find(take => take.home === home && dictation(take.mode) && take.retain === retain && take.retainAudio === retainAudio) : null;
     const order = ++sequence;
     const destination = prefs.layout === 'append' ? prefs.file.trim() : prefs.folder.trim() ? `${prefs.folder.trim()}/Field note ${order}.md` : '';
-    const take = { order, mode, destination, started: Date.now(), ...prefs, retain, retainAudio, mic: window.prefs?.mic || 'Laptop microphone', model: window.prefs?.model || 'English', candidate, choice: candidate ? 'ask' : 'new', lines: 0 };
+    const take = { order, mode, home, destination, started: Date.now(), ...prefs, retain, retainAudio, routes: capturePreferences.routes(mode), language: window.prefs.language, model: window.prefs.model, candidate, choice: candidate ? 'ask' : 'new', lines: 0 };
     restrictRetention(take);
     active = take;
+    if (home) homeDemo.start(take);
     active.remindedHour = 0;
     startCue(take);
     hudMenu = false;
     if (window.prefs?.hud !== false) ensureHUD();
-    checkRecording();
-    paint();
-    // Release short decoded phrases into the HUD. A stop or a newer take invalidates this preview.
+    // Leave enough phrases after the scripted quiet passage to demonstrate real decoding recovery.
     const text = sampleText(take);
     const phrases = text.match(/(?:\S+\s*){1,3}/g);
     let next = 0;
     take.preview = '';
-    function deliverPhrase() {
-      if (active !== take) return;
-      if (take.silent) { take.resumePreview = deliverPhrase; return; }
+    take.deliverPhrase = now => {
       take.preview += phrases[next++];
-      const lines = next === phrases.length ? 2 : Number(take.preview.length >= sampleText(take, 1).length);
-      if (lines !== take.lines) { take.lines = lines; paint(); }
-      else if (hud) drawHUD();
-      if (next < phrases.length) setTimeout(deliverPhrase, 370);
-    }
-    setTimeout(deliverPhrase, 800);
+      take.lastWordAt = now;
+      if (take.home) homeDemo.update(take);
+      take.lines = next === phrases.length ? 2 : Number(take.preview.length >= sampleText(take, 1).length);
+      take.nextPhraseAt = next < phrases.length ? now + 1200 : null;
+      if (next === phrases.length) take.deliverPhrase = null;
+    };
+    checkRecording();
+    paint();
   }
 
   function stop() {
     const take = active;
     active = null;
+    if (take.home) homeDemo.stop(take);
     clearTimeout(recordingTimer);
     dismissReminder();
     take.seconds = Math.max(1, Math.round((Date.now() - take.started) / 1000));
@@ -257,9 +259,9 @@
     }, 4000);
   }
 
-  function toggle() {
+  function toggle(origin) {
     if (active) stop();
-    else start();
+    else start(origin);
   }
 
   function insertRecord(record) {
@@ -373,7 +375,9 @@
   }
 
   function finishGroup(take, parts) {
-    const text = parts.map(part => sampleText(part)).join(' ');
+    const transcripts = parts.map(part => sampleText(part));
+    parts.forEach((part, index) => usageStats.recordTake({mode: part.mode, started: part.started, seconds: part.seconds, text: transcripts[index]}));
+    const text = transcripts.join(' ');
     const seconds = parts.reduce((total, part) => total + part.seconds, 0);
     parts.forEach(restrictRetention);
     const retain = parts.every(part => part.retain) && (take.mode !== 'Lecture' || take.captions);
@@ -384,7 +388,7 @@
       id: `take-${take.order}`, order: take.order, title: take.candidate ? 'One more thing' : profile.title,
       mode: take.mode, time: timeLabel(take.started), duration: duration(seconds), seconds,
       text: take.mode === 'Lecture' && !take.captions ? '' : text, model: take.model,
-      source: take.mode === 'Lecture' ? 'Computer playback' : take.mic
+      source: [...new Set(parts.flatMap(part => part.routes))].join(', '), language: [...new Set(parts.map(part => part.language))].join(', ')
     };
     if (take.mode === 'Notes' && /\.md$/i.test(take.destination)) {
       record.destination = take.destination;
@@ -395,9 +399,9 @@
       notebooks.set(take.destination, previous ? previous + take.separator + record.markdownEntry : record.markdownEntry);
     }
     if (take.mode === 'Notes' && !record.destination) record.notice = 'No Markdown file was written. Choose a .md notebook or a folder in Capture modes.';
-    const tracks = retainAudio ? [record.source] : [];
-    if (retainAudio && take.mode === 'Lecture' && take.extraMic) tracks.push('Room microphone');
-    if (dictation(take.mode)) demoEditor += `${demoEditor ? '\n\n' : ''}${text}`;
+    const tracks = retainAudio ? [...new Set(parts.flatMap(part => part.routes))] : [];
+    if (take.home) homeDemo.finish(parts, text);
+    else if (dictation(take.mode)) demoEditor += `${demoEditor ? '\n\n' : ''}${text}`;
     lastCapture = record;
     const archived = archiveResult(record, {
       retain,
@@ -517,9 +521,9 @@
     if (tracks.length) archived.audioUrls ??= tracks.map(syntheticClip);
     app().dialog(record.title, `<div class="stack" data-retention-view>
       <div class="toolrow"><span class="chip">${icon(record.mode === 'Import' ? 'folder' : profiles[record.mode].icon)} ${esc(record.mode)}</span><span class="muted">${esc(record.time)} · ${esc(record.duration)}</span></div>
-      ${record.file ? `<small class="muted">Sample file: ${esc(record.file)} · ${esc(record.sizeMB)} MB · prepared example, no recognition</small>` : ''}
+      ${record.file ? `<small class="muted">Sample file: ${esc(record.file)} · ${esc(record.sizeMB)} MB · Language: ${esc(record.language)} · prepared example, no recognition</small>` : ''}
       ${view === 'history' ? '' : '<small class="muted">Current result · available only in this page. History follows your retention choices.</small>'}
-      ${record.source ? `<small class="muted">Sample input: ${esc(record.source)} · ${esc(record.model)} model preview</small>` : ''}
+      ${record.source ? `<small class="muted">Sample input: ${esc(record.source)} · ${esc(record.model)} model preview${record.language ? ` · Language: ${esc(record.language)}` : ''}</small>` : ''}
       <section><span class="eyebrow">Transcript</span>${transcriptHtml(record)}</section>
       ${record.notice ? `<p>${esc(record.notice)}</p>` : ''}
       ${record.destination ? `<div class="rowline"><span>${icon('folder')} ${esc(record.destination)}</span>${button('markdown', view === 'history' ? 'View Markdown entry' : 'View Markdown notebook', 'note', { data: { id } })}</div>` : ''}
@@ -530,15 +534,16 @@
 
   function importBatch(samples) {
     samples.forEach((sample, index) => {
-      const job = { order: ++sequence, started: Date.now(), sample, stage: 0, retain: window.prefs.retain, retainAudio: window.prefs.retainAudio };
+      const job = { order: ++sequence, started: Date.now(), sample, stage: 0, language: window.prefs.language, retain: window.prefs.retain, retainAudio: window.prefs.retainAudio };
       restrictRetention(job);
       jobs.unshift(job);
       setTimeout(() => { job.stage = 1; paint(); }, 650 + 250 * index);
       setTimeout(() => {
         job.stage = 2;
         restrictRetention(job);
-        job.record = { id: `import-${job.order}`, order: job.order, title: sample.title, mode: 'Import', file: sample.file, sizeMB: sample.sizeMB, time: timeLabel(job.started), text: sample.text, duration: duration(sample.seconds), audioNotice: job.audioNotice };
+        job.record = { id: `import-${job.order}`, order: job.order, title: sample.title, mode: 'Import', file: sample.file, sizeMB: sample.sizeMB, language: job.language, time: timeLabel(job.started), text: sample.text, duration: duration(sample.seconds), audioNotice: job.audioNotice };
         const retained = archiveResult(job.record, job, job.retainAudio ? [sample.file] : []);
+        usageStats.recordImport({started: job.started});
         paint();
         app().toast(`“${sample.title}” is ready in ${retained ? 'History' : 'the import queue'}.`);
       }, 3800 + 1100 * index);
@@ -582,25 +587,25 @@
         (append ? settingRow('Between additions', 'Defaults to two line breaks. Enter any separator.', `<textarea rows="2" aria-label="Between additions" data-note-format="separator" ${active ? 'disabled' : ''}>${esc(prefs.separator)}</textarea>`) : '') +
         settingRow('Prefix template', 'Optional Markdown before each take. Use {date} or {time} for the start of the recording.', `<textarea rows="2" aria-label="Prefix template" data-note-format="prefix" placeholder="## {date}" ${active ? 'disabled' : ''}>${esc(prefs.prefix)}</textarea>`);
     }
-    if (mode === 'Meeting') return settingRow('Microphone', 'Choose the input for this conversation.', `<select aria-label="Meeting microphone" data-change="pref-mic" ${active ? 'disabled' : ''}>${['Laptop microphone','USB microphone','Bluetooth microphone'].map(mic => `<option${window.prefs.mic === mic ? ' selected' : ''}>${mic}</option>`).join('')}</select>`) + settingRow('Speaker labels', 'Mark the two voices in the sample conversation.', switchButton('labels'));
-    if (mode === 'Lecture') return settingRow('Room microphone', 'Add a second source beside computer playback.', switchButton('extraMic')) +
-      settingRow('Keep transcript', 'Include captions in the result. History also requires text retention in Settings.', switchButton('captions')) +
+    if (mode === 'Meeting') return settingRow('Speaker labels', 'Mark the two voices in the sample conversation.', switchButton('labels'));
+    if (mode === 'Lecture') return settingRow('Keep transcript', 'Include captions in the result. History also requires text retention in Settings.', switchButton('captions')) +
       settingRow('Keep separate audio tracks', 'Keep a synthetic sample for each selected source when audio retention is on in Settings.', switchButton('audio'));
     return settingRow('Destination', mode === 'Agentic' ? 'No agent is connected. Your words follow the Dictation route.' : 'Finished text is inserted into the simulated editor.', button('editor', 'Demo editor', 'monitor'));
   }
 
   function renderCapture() {
     const p = profiles[mode];
+    const sampleControl = (key, label, options) => `<label class="field">${label}<select data-watch="${key}">${Object.entries(options).map(([value, text]) => `<option value="${value}"${(active[key] || '') === value ? ' selected' : ''}>${text}</option>`).join('')}</select></label>`;
     return `<div class="stack"><section class="panel stack">
       <div class="sectionhead"><div><span class="eyebrow">Capture setup</span><h2>Choose a mode</h2></div></div>
       <div class="toolrow" aria-label="Capture mode">${modes.map(name => button('mode', name, profiles[name].icon, { cls: name === mode ? 'btn primary' : 'btn', data: { value: name }, pressed: mode === name, disabled: !!active && name !== mode })).join('')}</div>
       <div class="rowline" style="padding-top:12px"><div class="toolrow">${badge(mode)}<div><strong>${esc(mode)}</strong><br><small class="muted">${esc(p.summary)}</small></div></div><span class="chip">Sample input</span></div>
-      ${modeSettings()}</section>
+      ${settingRow('Audio routes', esc(capturePreferences.routeSummary(mode)), `<button class="btn" data-go="Audio routes" data-routes-for="${mode}">Choose sources</button>`)}${modeSettings()}</section>
       <section class="panel stack"><div class="sectionhead"><div><span class="eyebrow">Preview</span><h2>${active ? 'Recording sample' : 'Try a capture'}</h2></div><span class="chip">${esc(homeCaption())}</span></div>
       <p class="muted">${active ? esc(active.lines ? sampleText(active, active.lines) : 'Listening to the sample…') : 'Start a sample here or use the floating controls while you browse the app.'}</p>
       <div class="toolrow">${button('toggle', active ? 'Stop recording' : finishing.size ? 'Record again' : 'Start recording', 'mic', { cls: 'btn primary' })}${button('hud', 'Show floating controls', 'monitor')}${lastCapture ? button('open', 'View last result', 'history', { data: { id: lastCapture.id, view: 'capture' } }) : ''}</div>${routing()}
-      ${active ? `<div class="toolrow"><button class="btn" data-act="studio-sample-signal">${icon('audio')}<span id="sample-signal-action">${active.silent ? 'Restore sample sound' : 'Silence sample input'}</span></button><small class="muted" id="sample-signal-level">${active.silent ? 'No sample signal.' : 'Sample signal present.'}</small></div>` : ''}
-      <small class="muted">The demo input includes eight seconds of silence starting at 0:06. While the preview is focused: Alt+Shift+F8 records, F9 with the same modifiers records Notes, and F10 opens Recents.</small></section></div>`;
+      ${active ? `<div class="toolrow">${sampleControl('sampleVolume', 'Sample volume', { '': 'Scripted', normal: 'Normal', low: 'Low', silent: 'Silent' })}${sampleControl('sampleDecoding', 'Sample decoding', { '': 'Scripted', deliver: 'Deliver phrases', pause: 'Pause phrases' })}</div>` : ''}
+      <small class="muted">The scripted sample pauses from 0:06 to 0:14. Each take plays through its prepared phrases once. While the preview is focused: Ctrl+Space starts or stops recording, Alt+Shift+F9 records Notes, and Alt+Shift+F10 opens Recents.</small></section></div>`;
   }
 
   function recents(action = recentAction) {
@@ -628,7 +633,7 @@
   function drawHUD() {
     const menu = hudMenu ? `<div class="toolrow" aria-label="Choose capture mode">${modes.map(name => button('mode', name, profiles[name].icon, { data: { value: name }, pressed: name === mode })).join('')}</div>` : '';
     hud.update({ mode, menu: hudMenu, recording: !!active, started: active?.started, caption: active?.preview?.trimEnd() || '',
-      scale: window.prefs.hudScale, silent: !!active?.silent, warning: !!active?.warning,
+      scale: window.prefs.hudScale, volume: active?.volume, warning: active?.warning,
       busy: !!active || !!finishing.size || hudMenu, autoCollapse: window.prefs.collapseHUD,
       detail: active ? `Recording sample · ${routeFor(active)} · ${active.cue}` : finishing.size ? homeCaption() : '',
       extra: menu + routing() });
@@ -651,12 +656,6 @@
       case 'studio-hud': showHUD(); break;
       case 'studio-hide': hideHUD(); break;
       case 'studio-hud-menu': hudMenu = !hudMenu; drawHUD(); break;
-      case 'studio-sample-signal':
-        if (active) {
-          active.manualSignal = { at: Date.now() - active.started, peak: active.silent ? .5 : 0 };
-          checkRecording();
-        }
-        break;
       case 'studio-reminder-stop': if (active) stop(); break;
       case 'studio-reminder-dismiss': dismissReminder(); break;
       case 'studio-open': openRecord(data.id, data.view); break;
@@ -677,7 +676,7 @@
         if (!active && ['append', 'split'].includes(data.key)) { prefs.layout = data.key; paint(); }
         break;
       case 'studio-pref':
-        if (!active && ['captions', 'audio', 'extraMic', 'labels'].includes(data.key)) { prefs[data.key] = !prefs[data.key]; paint(); }
+        if (!active && ['captions', 'audio', 'labels'].includes(data.key)) { prefs[data.key] = !prefs[data.key]; paint(); }
         break;
       case 'studio-import-file': importBatch([importSamples[0]]); break;
       case 'studio-import-folder': importBatch(importSamples); break;
@@ -724,6 +723,10 @@
   document.addEventListener('visibilitychange', () => { if (!document.hidden) expireHistory(); });
   window.addEventListener('pageshow', expireHistory);
   document.addEventListener('change', event => {
+    if (active && ['sampleVolume', 'sampleDecoding'].includes(event.target.dataset.watch)) {
+      active[event.target.dataset.watch] = event.target.value;
+      checkRecording();
+    }
     if (event.target.dataset?.change === 'pref-hud') {
       if (event.target.checked) showHUD();
       else hideHUD();
@@ -740,12 +743,16 @@
     if (!active && ['prefix','separator'].includes(event.target.dataset.noteFormat)) prefs[event.target.dataset.noteFormat] = event.target.value;
   });
   document.addEventListener('keydown', event => {
-    if (!app() || event.repeat || event.defaultPrevented || !event.altKey || !event.shiftKey || event.ctrlKey || event.metaKey) return;
+    if (!app() || !document.hasFocus() || event.repeat || event.defaultPrevented || event.isComposing || event.metaKey) return;
     const key = event.code || event.key;
-    if (!['F8', 'F9', 'F10'].includes(key)) return;
+    if (event.ctrlKey && !event.altKey && !event.shiftKey && (key === 'Space' || key === ' ')) {
+      event.preventDefault();
+      toggle();
+      return;
+    }
+    if (!event.altKey || !event.shiftKey || event.ctrlKey || !['F9', 'F10'].includes(key)) return;
     event.preventDefault();
     if (key === 'F10') recents('insert');
-    else if (key === 'F8') toggle();
     else if (active && active.mode !== 'Notes') app().toast('Stop the active sample before starting Notes.');
     else { mode = 'Notes'; toggle(); }
   });

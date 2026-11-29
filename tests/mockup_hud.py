@@ -48,6 +48,14 @@ def check(page):
     assert abs(center(wave)[1] - center(label)[1]) < 1
     assert wave["x"] + wave["width"] <= label["x"]
     assert idle_box["height"] <= start.bounding_box()["height"] + 16
+    gear = hud.get_by_role("button", name="Settings", exact=True)
+    expect(gear).to_have_attribute("title", "Settings")
+    gear.click()
+    settings = page.get_by_role("dialog", name="Settings", exact=True)
+    expect(settings).to_be_visible()
+    expect(settings.locator("[data-settings-section=General]")).to_have_attribute("aria-current", "page")
+    page.keyboard.press("Escape")
+    expect(gear).to_be_focused()
     hud.locator(".hud-mode").click()
     choices = hud.locator(".hud-extra")
     expect(choices.get_by_role("button", name="Lecture")).to_be_visible()
@@ -70,8 +78,8 @@ def check(page):
     assert hud.bounding_box()["height"] > before["height"]
     line_height = caption.evaluate("p => parseFloat(getComputedStyle(p).lineHeight)")
     assert abs(caption.bounding_box()["height"] - line_height) <= 1
-    page.clock.run_for(4200)
-    expect(caption).to_contain_text("extra pencil")
+    page.clock.run_for(4800)
+    expect(caption).to_contain_text("field guide")
     assert abs(caption.bounding_box()["height"] - 2 * line_height) <= 1
     assert caption.bounding_box()["y"] >= wave["y"] + wave["height"]
     # Every border resizes in both directions while utilities stay in the same corner.
@@ -93,18 +101,20 @@ def check(page):
             assert abs(after["height"] - box["height"] - factor * abs(dy)) < 2, edge
             assert all(abs(a - b) < 2 for a, b in zip(inset, corner())), edge
     words = caption.inner_text()
-    page.clock.run_for(1000)
+    page.clock.run_for(400)
     expect(meter).to_have_attribute("d", flat_meter)
     expect(caption).to_be_visible()
     page.clock.run_for(5000)
     warning = hud.get_by_text("No sound detected, please check your microphone or audio capture settings.", exact=True)
     expect(warning).to_be_visible()
-    expect(caption).to_be_hidden()
+    expect(caption).to_have_text(words)
     page.clock.run_for(3000)
+    expect(warning).to_be_visible()
+    assert meter.get_attribute("d") != flat_meter
+    page.clock.run_for(800)
     expect(warning).to_be_hidden()
     expect(caption).to_be_visible()
-    expect(caption).to_have_text(words)
-    assert meter.get_attribute("d") != flat_meter
+    assert caption.inner_text() != words
     stop.click()
     page.mouse.move(15, 15)
     page.clock.run_for(4500)
@@ -112,24 +122,30 @@ def check(page):
     page.keyboard.press("Alt+Shift+F9")
     expect(stop).to_be_visible()
     expect(hud).to_contain_text("Notes")
-    page.keyboard.press("Alt+Shift+F8")
+    page.keyboard.press("Control+Space")
     page.locator(".navitem[data-go=Settings]").click()
+    page.locator("[data-settings-section='Floating controls']").click()
     option = page.get_by_role("checkbox", name="Collapse idle HUD to a green dot")
     expect(option).to_be_checked()
     option.uncheck()
+    page.keyboard.press("Escape")
     expect(start).to_be_visible()
     page.clock.run_for(4100)
     page.wait_for_function("studio.pending === 0")
     expect(start).to_be_visible()
+    page.locator(".navitem[data-go=Settings]").click()
+    page.locator("[data-settings-section='Floating controls']").click()
     option.check()
+    page.keyboard.press("Escape")
     page.clock.run_for(400)
     expect(idle).to_be_visible()
 
 
 def check_lecture(page):
     viewport(page, 900, 650)
-    page.get_by_role("button", name="Lecture", exact=True).click()
-    page.keyboard.press("Alt+Shift+F8")
+    page.locator(".modeitem[data-mode=Lecture]").click()
+    page.clock.install()
+    page.keyboard.press("Control+Space")
     hud = page.locator("#studio-hud")
     assert hud.bounding_box()["width"] == 540
     grip = hud.get_by_role("button", name="Move floating controls")
@@ -141,29 +157,55 @@ def check_lecture(page):
     # A native-scale narrow window must show the newest two lines, not clip the newest words.
     viewport(page, 280, 520)
     caption = hud.locator(".hudcaption")
+    page.clock.run_for(21000)
     expect(caption).to_contain_text("far wall.")
     assert caption.evaluate("(p) => p.scrollTop > 0 && Math.abs(p.scrollHeight - p.scrollTop - p.clientHeight) <= 1")
     assert hud.bounding_box()["width"] == 280
     expect(grip).to_be_focused()
     hud.get_by_role("button", name="Hide controls").click()
     expect(hud).to_have_count(0)
-    expect(page.locator(".capture .record")).to_have_text("Stop recording")
+    assert page.evaluate("studio.live"), "Hiding the HUD stopped capture"
     page.locator(".toolbar [data-act=hud]").click()
     expect(hud.get_by_role("button", name="Stop recording", exact=True)).to_be_visible()
     viewport(page, 900, 650)
     assert hud.bounding_box()["width"] == 528
-    page.keyboard.press("Alt+Shift+F8")
+    page.keyboard.press("Control+Space")
+
+
+def check_tray_restore(page):
+    viewport(page, 390, 720)
+    page.clock.install()
+    page.keyboard.press("Control+Space")
+    page.get_by_role("button", name="Minimize to demo tray").click()
+    page.clock.run_for(11000)
+    hud = page.locator("#studio-hud")
+    expect(hud.locator(".hud-warning")).to_be_visible()
+    expect(hud.locator(".hudcaption")).to_be_visible()
+    box = hud.bounding_box()
+    assert abs(box["width"] - 390) <= 1
+    assert box["y"] + box["height"] <= page.locator("#desk footer").bounding_box()["y"] + 1, "HUD covers the tray footer"
+    page.get_by_role("button", name="Restore Utterlane").click(timeout=2500)
+    expect(page.locator("main")).to_be_visible()
+    expect(hud.get_by_role("button", name="Stop recording")).to_be_visible()
+    page.keyboard.press("Control+Space")
 
 
 def check_scale(page):
     viewport(page, 1600, 900)
-    page.locator(".navitem[data-go=Settings]").click()
     scale = page.get_by_role("combobox", name="HUD scale")
     hud = page.locator("#studio-hud")
     dot = hud.get_by_role("button", name="Expand floating controls")
     grip = hud.get_by_role("button", name="Move floating controls")
     label = hud.locator(".hud-mode span")
     icon = grip.locator("svg")
+    settings = hud.get_by_role("button", name="Settings", exact=True)
+
+    def set_scale(percent):
+        page.locator(".navitem[data-go=Settings]").click()
+        page.locator("[data-settings-section='Floating controls']").click()
+        scale.select_option(label=f"{percent}%")
+        page.keyboard.press("Escape")
+        page.mouse.move(5, 5)
 
     def reopen():
         expect(dot).to_be_visible()
@@ -180,10 +222,11 @@ def check_scale(page):
 
     # Compare physical boxes, not CSS font sizes, to catch transforms that only scale the shell.
     for percent in (100, 50, 300, 150):
-        scale.select_option(label=f"{percent}%")
+        set_scale(percent)
         reopen()
         sizes = [element.bounding_box()[axis] for element, axis in
-                 ((hud, "width"), (hud, "height"), (icon, "height"), (label, "width"), (grip, "height"))]
+                 ((hud, "width"), (hud, "height"), (icon, "height"), (label, "width"), (grip, "height"), (settings, "width"), (settings.locator("svg"), "height"))]
+        assert abs(center(settings.bounding_box())[1] - center(grip.bounding_box())[1]) <= 1
         if percent == 100:
             baseline = sizes
         for measured, original in zip(sizes, baseline):
@@ -199,7 +242,7 @@ def check_scale(page):
     assert abs(after["width"] - before["width"] + 12) < 1
     assert abs(after["height"] - before["height"] - 12) < 1
     # Transfer keyboard focus away without changing the HUD settings.
-    scale.focus()
+    page.locator("#content").focus()
     collapse()
     reopen()
     box = hud.bounding_box()
@@ -208,7 +251,9 @@ def check_scale(page):
     minimum = hud.bounding_box()
     work_area = page.locator(".bodypane").bounding_box()
     right = work_area["x"] + work_area["width"]
-    drag(page, minimum["x"] + minimum["width"] - 2, center(minimum)[1], work_area["width"], 0)
+    # Release inside the last viewport pixel. Releasing off-screen legitimately collapses an idle HUD before the next drag.
+    right_handle = minimum["x"] + minimum["width"] - 2
+    drag(page, right_handle, center(minimum)[1], right - 1 - right_handle, 0)
     maximum = hud.bounding_box()
     assert abs(maximum["x"] - minimum["x"]) < 1 and abs(maximum["x"] + maximum["width"] - right) < 1
     x, y = center(grip.bounding_box())
@@ -229,7 +274,7 @@ def check_scale(page):
 
     # A high preference in a small work area must still leave every tool visible and hit-testable.
     collapse()
-    scale.select_option(label="300%")
+    set_scale(300)
     viewport(page, 280, 520)
     reopen()
     bounds = hud.bounding_box()
@@ -242,7 +287,7 @@ def check_scale(page):
     viewport(page, 600, 115)
     page.clock.install(time=1_800_000_000_000)
     page.clock.pause_at(1_800_000_010_000)
-    page.keyboard.press("Alt+Shift+F8")
+    page.keyboard.press("Control+Space")
     page.clock.run_for(11000)
     warning = hud.get_by_text("No sound detected, please check your microphone or audio capture settings.", exact=True)
     expect(warning).to_be_visible()
@@ -256,7 +301,7 @@ if __name__ == "__main__":
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel=environ.get("PLAYWRIGHT_CHANNEL"), args=["--mute-audio"])
         for theme in ("light", "dark"):
-            for scenario in (check, check_lecture, check_scale):
+            for scenario in (check, check_lecture, check_scale, check_tray_restore):
                 page = browser.new_page(color_scheme=theme, viewport={"width": 1280, "height": 850})
                 errors = []
                 page.on("pageerror", lambda err: errors.append(str(err)))
