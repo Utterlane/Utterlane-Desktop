@@ -145,6 +145,7 @@ pub enum Message {
     RecoveryReview,
     RecoveryTranscribe(String),
     RecoverSession(String),
+    RecoverArchived(String),
     RecoveryDefer(String),
     RecoveryConfirm(String),
     RecoveryKeep,
@@ -254,6 +255,7 @@ pub struct Detail {
     pub info: String,
     pub text: String,
     queued: bool,
+    pub can_retry_archive: bool,
 }
 
 enum ModelAction {
@@ -895,6 +897,7 @@ impl App {
                     info,
                     text,
                     queued: false,
+                    can_retry_archive: false,
                 });
                 // The History worker sends saved Meeting labels after the independently usable plain text.
                 if !id.starts_with("take-meeting-") {
@@ -915,6 +918,7 @@ impl App {
                     info,
                     text,
                     queued: true,
+                    can_retry_archive: false,
                 });
             }
             Update::SpeakerLabels { id, segments } => {
@@ -941,9 +945,10 @@ impl App {
                     self.workspace.notice = reason;
                 }
             }
-            Update::HistoryAudio { id, tracks } => {
-                if self.detail.as_ref().is_some_and(|d| d.id == id) {
+            Update::HistoryAudio { id, tracks, session_retry } => {
+                if let Some(detail) = self.detail.as_mut().filter(|d| d.id == id) {
                     self.audio_tracks = tracks;
+                    detail.can_retry_archive = session_retry;
                 }
             }
             Update::HistoryChanged { id } => {
@@ -1324,6 +1329,7 @@ impl App {
                     info: "Local transcript".into(),
                     text,
                     queued: false,
+                    can_retry_archive: false,
                 });
                 self.speaker_labels.clear();
                 self.audio_tracks.clear();
@@ -1518,6 +1524,7 @@ impl App {
             Message::RecoveryReview => self.send(Request::Review),
             Message::RecoveryTranscribe(id) => self.send(Request::Transcribe(id)),
             Message::RecoverSession(id) => self.send(Request::RecoverSession(id)),
+            Message::RecoverArchived(id) => self.send(Request::RecoverArchived(id)),
             Message::RecoveryDefer(id) => self.send(Request::Defer(id)),
             Message::RecoveryConfirm(id) => {
                 if self.recovery.id == id && !self.recovery.busy {

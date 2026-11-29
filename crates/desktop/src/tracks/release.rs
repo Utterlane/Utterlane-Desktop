@@ -726,6 +726,24 @@ pub fn resume(root: &Path, key: &ReleaseKey) -> io::Result<Progress> {
     Ok(Progress::Released)
 }
 
+/// Produce a genuinely sealed, single-route capture without opening a device.
+#[cfg(feature = "controller-test-fixtures")]
+pub fn synthetic_stopped_take(root: &Path, id: &str, policy: retention::RetentionPolicy) {
+    use crate::recording::{CaptureSource, InputFormat};
+    let group = Prepared::new_with_retention(root, id, &[CaptureSource::Input(None)], None, Some(policy)).unwrap();
+    let key = enroll(root, &group, policy.audio.is_some(), false).unwrap();
+    let outcomes = group.open(|i, _, mut timeline| {
+        let mut sink = group.sink(root, i, None)?;
+        let format = InputFormat { sample_rate: 10, channels: 1 };
+        sink.accept(format, &[12, 3, 4])?;
+        timeline.block(format, 3, std::time::Instant::now(), None);
+        group.end_observer(i)(3, TrackEnd::Drained);
+        Ok(TrackOutcome { journal_id: id.to_owned(), result: Ok(sink.finish()?), metadata_error: None })
+    });
+    drop(group);
+    seal(root, &key, &outcomes.into_iter().map(Result::unwrap).collect::<Vec<_>>()).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

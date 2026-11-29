@@ -390,6 +390,12 @@ impl std::ops::Deref for RecoveryStatus {
     fn deref(&self) -> &RetainedStatus { &self.assets }
 }
 
+impl RecoveryStatus {
+    pub fn can_retry_archived_take(&self) -> bool {
+        self.completed && self.text_was_disabled && self.audio_tracks.contains(&0)
+    }
+}
+
 pub fn status(root: &Path, id: &str, now: u64) -> io::Result<Option<RetainedStatus>> {
     Ok(recovery_status(root, id, now)?.map(|status| status.assets))
 }

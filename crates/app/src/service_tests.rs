@@ -1166,6 +1166,81 @@ fn quit_drains_accepted_track_exports_behind_a_blocked_history_read() {
     assert_eq!((successes, failures), (1, 1));
 }
 
+fn configure_synthetic_frame_counter(root: &Path) -> EngineSelection {
+    let executable = root.join(format!("synthetic{}", std::env::consts::EXE_SUFFIX));
+    assert!(std::process::Command::new("rustc").args(["--edition=2024", "-o"]).arg(&executable)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../desktop/tests/recording/volatile_cli.rs")).status().unwrap().success());
+    let model = root.join("count-frames.gguf");
+    fs::write(&model, b"GGUF").unwrap();
+    let cfg = EngineSelection { executable: executable.clone(), model: model.clone(), language: None };
+    Settings { engine: Some(executable), model: Some(model), keep_history: true, ..Default::default() }.save(root).unwrap();
+    cfg
+}
+
+#[test]
+fn quit_before_private_queue_presentation_can_retry_after_verified_archive_release() {
+    use utterlane_desktop::{recording::tracks::release, vocabulary::Vocabulary};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cfg = configure_synthetic_frame_counter(root);
+    let store = JobStore::open(root).unwrap();
+    let vocabulary = Vocabulary::new(&[]).unwrap();
+    for keep_history in [true, false] {
+        let take = if keep_history { "dictation-v2-101" } else { "dictation-v2-102" };
+        let policy = Settings { keep_history, keep_audio: true, ..Default::default() }.retention_policy(false);
+        release::synthetic_stopped_take(root, take, policy);
+        let journal = root.join(format!("capture-{take}.ulc"));
+        assert!(journal.is_file());
+        let job = store.enqueue_take_with_retention(take, &cfg, policy).unwrap();
+        let result = store.run(&job.id, &vocabulary).unwrap();
+        assert_eq!(result.corrected, "3 frames ending in 4");
+        let session = Session::open(root);
+        session.until(|e| matches!(e, Update::Ready));
+        session.tx.send(Request::FixtureQueueDestination(job.id.clone())).unwrap();
+        session.tx.send(Request::FixtureCompleted(job.id.clone(), result)).unwrap();
+        if !keep_history {
+            session.until(|e| matches!(e, Update::SessionResults(rows) if rows.iter().any(|(id, _)| id == &job.id)));
+        }
+        // No detail, Copy or Save is requested. Quit drains archive and release work after completion.
+        drop(session);
+        assert!(!journal.exists(), "the controller must reach actual verified release");
+        assert!(release::pending(root).unwrap().is_empty());
+        assert_eq!(store.result(&job.id).unwrap().is_some(), keep_history);
+        if keep_history { continue; }
+        let archive = root.join("transcription-jobs").join(&job.id).join("retention-v1/track-0.wav");
+        let original = fs::read(&archive).unwrap();
+        let session = Session::open(root);
+        session.until(|e| matches!(e, Update::Ready));
+        session.tx.send(Request::Open(job.id.clone())).unwrap();
+        session.until(|e| matches!(e, Update::Detail { id, text, .. } if id == job.id && text.is_empty()));
+        session.until(|e| matches!(e, Update::HistoryAudio { id, tracks, session_retry: true } if id == job.id && tracks == [0]));
+        session.tx.send(Request::RecoverArchived(job.id.clone())).unwrap();
+        session.tx.send(Request::RecoverArchived(job.id.clone())).unwrap();
+        session.until(|e| match e {
+            Update::HomeFinal { .. } | Update::QueuedDetail { .. } => panic!("recovery disclosed words without Open"),
+            Update::Notice(n) if n.contains("selection changed") || n.contains("recovery failed") => panic!("archive-only recovery rejected: {n}"),
+            Update::SessionResults(rows) => rows.len() == 1 && rows[0].0 == job.id,
+            _ => false,
+        });
+        session.tx.send(Request::OpenQueued(job.id.clone())).unwrap();
+        session.until(|e| matches!(e, Update::QueuedDetail { text, .. } if text == "3 frames ending in 4"));
+        let export = root.join("selected-transcript.txt");
+        session.tx.send(Request::ExportQueued(job.id.clone(), export.clone())).unwrap();
+        session.until(|e| matches!(e, Update::Notice(n) if n.starts_with("Transcript saved")));
+        assert_eq!(fs::read_to_string(export).unwrap(), "3 frames ending in 4");
+        drop(session);
+        assert_eq!(fs::read(archive).unwrap(), original);
+        assert!(store.result(&job.id).unwrap().is_none());
+        assert_eq!(store.get(&job.id).unwrap().retention, Some(policy));
+        assert_eq!(store.run(&job.id, &vocabulary).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        utterlane_desktop::retention::expire(root, &job.id, u64::MAX).unwrap();
+        let session = Session::open(root);
+        session.until(|e| matches!(e, Update::Ready));
+        session.tx.send(Request::RecoverArchived(job.id.clone())).unwrap();
+        session.until(|e| matches!(e, Update::Notice(n) if n.contains("No eligible retained primary audio")));
+    }
+}
+
 #[test]
 fn completed_text_off_journal_reopens_for_explicit_session_only_recovery() {
     use utterlane_desktop::{retention, transcription::JobResult, vocabulary::Vocabulary};
@@ -1177,13 +1252,7 @@ fn completed_text_off_journal_reopens_for_explicit_session_only_recovery() {
     sink.finish().unwrap();
     let journal = root.join(format!("capture-{id}.ulc"));
     let before = fs::read(&journal).unwrap();
-    let executable = root.join(format!("synthetic{}", std::env::consts::EXE_SUFFIX));
-    assert!(std::process::Command::new("rustc").args(["--edition=2024", "-o"]).arg(&executable)
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../desktop/tests/recording/volatile_cli.rs")).status().unwrap().success());
-    let model = root.join("count-frames.gguf");
-    fs::write(&model, b"GGUF").unwrap();
-    let cfg = EngineSelection { executable: executable.clone(), model: model.clone(), language: None };
-    Settings { engine: Some(executable), model: Some(model), keep_history: true, ..Default::default() }.save(root).unwrap();
+    let cfg = configure_synthetic_frame_counter(root);
     let policy = Settings { keep_history: false, keep_audio: true, ..Default::default() }.retention_policy(false);
     let store = JobStore::open(root).unwrap();
     let job = store.enqueue_take_with_retention(id, &cfg, policy).unwrap();

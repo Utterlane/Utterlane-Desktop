@@ -35,7 +35,7 @@ use utterlane_desktop::{
     },
     retention::{self, RecoveryStatus, RetentionPolicy},
     settings::Settings,
-    transcription::{self, EngineSelection, Job, JobSource, JobStatus, JobStore},
+    transcription::{self, EngineSelection, Job, JobSource, JobStatus, JobStore, SessionAudio},
     vocabulary::Vocabulary,
 };
 
@@ -55,6 +55,8 @@ pub enum Request {
     FixtureLabelGate(Sender<()>, Receiver<()>),
     #[cfg(test)]
     FixtureCompleted(String, transcription::JobResult),
+    #[cfg(test)]
+    FixtureQueueDestination(String),
     ChooseOverlap {
         earlier: String,
         later: String,
@@ -121,6 +123,8 @@ pub enum Request {
     Transcribe(String),
     #[cfg(any(test, feature = "workspace-ui"))]
     RecoverSession(String),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    RecoverArchived(String),
     Defer(String),
     Review,
     Discard(String),
@@ -159,6 +163,8 @@ pub enum Update {
     HistoryAudio {
         id: String,
         tracks: Vec<u16>,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        session_retry: bool,
     },
     QueuedDetail {
         id: String,
@@ -592,7 +598,7 @@ struct Service {
     expiries: BTreeSet<(u64, String)>,
     // Only immediate jobs for which text was explicitly not retained. Never load an expired transcript into this map.
     immediate: BTreeMap<String, String>,
-    session_retries: BTreeMap<String, EngineSelection>,
+    session_retries: BTreeMap<String, (EngineSelection, SessionAudio)>,
     retry_policies: BTreeMap<String, RetentionPolicy>,
     reader: Sender<(JobStore, ReadRequest)>,
     archiver: Option<Sender<ArchiveWork>>,
@@ -1398,6 +1404,22 @@ impl Service {
         self.send(Update::SessionResults(session));
         self.send(Update::Catalog { completed, queue });
     }
+    #[cfg(any(test, feature = "workspace-ui"))]
+    fn queue_session_retry(&mut self, job: String, source: SessionAudio) -> io::Result<()> {
+        if self.immediate.contains_key(&job) {
+            self.notice("Transcript already available in Session results.");
+            return Ok(());
+        }
+        if self.busy(&job) {
+            return Err(problem("This take is busy."));
+        }
+        let selection = self.selection().ok_or_else(|| problem("Choose a local engine and model first."))?;
+        self.session_retries.insert(job.clone(), (selection, source));
+        self.waiting.push_back(job);
+        self.publish_recovery();
+        Ok(())
+    }
+
     fn session_retry_available(&self, take: &str) -> bool {
         let job = format!("take-{take}");
         possible_group(take) == take
@@ -1736,7 +1758,7 @@ impl Service {
                 Ok(result) if session_retry => {
                     if !result.corrected.trim().is_empty() {
                         self.immediate.insert(id, result.corrected);
-                        self.notice("Recovered transcript ready in Session results. The journal is unchanged.");
+                        self.notice("Recovered transcript ready in Session results. The source audio is unchanged.");
                     } else { self.notice("No words were recognized in the saved audio."); }
                 }
                 Err(error) if session_retry => self.notice(format!("Session recovery failed: {error}")),
@@ -1759,10 +1781,10 @@ impl Service {
             let retry_policy = self.retry_policies.remove(&id);
             let started = Vocabulary::new(&self.settings.vocabulary)
                 .map_err(io::Error::other)
-                .and_then(|v| if let Some(selection) = self.session_retries.get(&id).cloned() {
+                .and_then(|v| if let Some((selection, source)) = self.session_retries.get(&id).cloned() {
                     let store = self.store()?.clone();
                     let job = id.clone();
-                    thread::Builder::new().name("utterlane-session-recovery".into()).spawn(move || store.recover_for_session(&job, &v, &selection))
+                    thread::Builder::new().name("utterlane-session-recovery".into()).spawn(move || store.recover_session_audio(&job, &v, &selection, source))
                 } else { match retry_policy {
                     Some(policy) => self.store()?.spawn_with_retention(&id, v, policy),
                     None => self.store()?.spawn(&id, v),
@@ -2048,6 +2070,10 @@ impl Service {
             #[cfg(test)]
             Request::FixtureRoute(released, drain) => {
                 self.fixture_routes.push_back((released, drain))
+            }
+            #[cfg(test)]
+            Request::FixtureQueueDestination(id) => {
+                self.live_destinations.insert(id, TextDestination::Queue);
             }
             #[cfg(test)]
             Request::FixtureCompleted(id, result) => {
@@ -2497,11 +2523,16 @@ impl Service {
                     self.publish_recovery();
                     return Err(problem("No eligible session-only recovery source is available."));
                 }
-                let selection = self.selection().ok_or_else(|| problem("Choose a local engine and model first."))?;
-                let job = format!("take-{id}");
-                self.session_retries.insert(job.clone(), selection);
-                self.waiting.push_back(job);
-                self.publish_recovery();
+                self.queue_session_retry(format!("take-{id}"), SessionAudio::Journal)?;
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            Request::RecoverArchived(job) => {
+                if !self.catalog.get(&job).is_some_and(|j| matches!(&j.source, JobSource::Take(take) if possible_group(take) == take && format!("take-{take}") == job))
+                    || !retention::recovery_status(self.root(), &job, history::now())?.is_some_and(|s| s.can_retry_archived_take())
+                {
+                    return Err(problem("No eligible retained primary audio is available."));
+                }
+                self.queue_session_retry(job, SessionAudio::RetainedPrimary)?;
             }
             Request::Transcribe(id) => {
                 self.check_recovery(&id)?;

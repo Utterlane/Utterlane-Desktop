@@ -28,7 +28,7 @@ fn standalone_hosts_can_still_match_the_public_protocol_exhaustively() {
             | Update::HomeFinal { .. }
             | Update::HistoryPage { .. }
             | Update::Statistics(_)
-            | Update::HistoryAudio { .. }
+            | Update::HistoryAudio { id: _, tracks: _ }
             | Update::QueuedDetail { .. }
             | Update::SpeakerLabels { .. }
             | Update::HistoryChanged { .. }

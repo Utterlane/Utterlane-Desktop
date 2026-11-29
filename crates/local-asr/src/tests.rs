@@ -71,6 +71,31 @@ fn pcm_header_describes_frames_and_rejects_lossy_or_overflowing_shapes() {
 }
 
 #[test]
+fn speaker_labeling_rejects_a_truncated_wav_before_launching_the_engine() {
+    let root = std::env::temp_dir().join(format!("utterlane-speaker-wav-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let wav = root.join("truncated.wav");
+    fs::write(&wav, b"RIFF\x26\0\0\0WAVE").unwrap();
+    let model = root.join("fixture.gguf");
+    fs::write(&model, b"GGUF").unwrap();
+    let engine = CrispAsr {
+        executable: root.join("absent-engine"),
+        model: model.clone(),
+        backend: "parakeet".into(),
+        language: None,
+        cancellation: Cancellation::default(),
+    };
+    let result = engine.label_wav(&wav, &model, "Prior transcript");
+    fs::remove_file(wav).unwrap();
+    fs::remove_file(model).unwrap();
+    fs::remove_dir(root).unwrap();
+    assert!(
+        matches!(result, Err(AsrError::InvalidAudio(_))),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn does_not_publish_empty_or_damaged_text() {
     assert!(transcript(b"\r\n").is_err());
     assert!(transcript(&[0xff]).is_err());
