@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Utterlane Desktop · Design kit</title>
+  <link rel="icon" href="../mockup-design/utterlane-icon.png">
+  <link rel="stylesheet" href="../mockup-design/studio.css">
+  <style>
+    /* Only the specimen sheet's arrangement lives here. Components and both palettes come from studio.css. */
+    .sheet-intro, .study { margin-bottom: 23px; }
+    .sheet-intro p { max-width: 70ch; }
+    .study iframe { width: 100%; height: clamp(360px, 62vh, 690px); border: 1px solid var(--line); border-radius: 14px; background: var(--bg); }
+    .example { max-width: 680px; }
+    .example select { width: 100%; }
+    .example progress { width: 100%; accent-color: var(--blue); }
+    .sample-actions a.btn { text-decoration: none; }
+    .sample-actions a.btn:hover { text-decoration: underline; }
+    @media (max-width: 640px) { .study iframe { height: clamp(350px, 60vh, 540px); } }
+  </style>
+</head>
+<body>
+  <main>
+    <header class="sheet-intro stack">
+      <div><p class="eyebrow">Utterlane Desktop</p><h1>Design kit</h1></div>
+      <p class="muted">Compare the native interface with the working reference, then inspect what a person sees when a take needs recovery. All examples use prepared data.</p>
+      <nav class="toolrow" aria-label="Design kit sections">
+        <a class="linkbtn" href="#approved">Approved workspace</a>
+        <a class="linkbtn" href="#recovery">Recovery guidance</a>
+        <a class="linkbtn" href="README.md">Native rules ↗</a>
+      </nav>
+    </header>
+
+    <section id="approved" class="study stack" aria-labelledby="workspace-title">
+      <div class="rowline">
+        <div><p class="eyebrow">01 · Approved working mockup</p><h2 id="workspace-title">Workspace and floating controls</h2></div>
+        <a class="linkbtn" href="../mockup-design/index.html">Open full workspace ↗</a>
+      </div>
+      <p class="muted">Choose Lecture, then Start recording to see the wider captions. Focus the HUD move grip and use arrow keys. Minimize to the demo tray and restore the same take. These controls exercise the original mockup below.</p>
+      <iframe title="Approved interactive Utterlane workspace" src="../mockup-design/index.html"></iframe>
+    </section>
+
+    <section id="recovery" class="example stack" aria-labelledby="recovery-title">
+      <div><p class="eyebrow">02 · Proposed native guidance</p><h2 id="recovery-title">When a take needs attention</h2></div>
+      <p class="muted">Select a snapshot or follow its actions. The examples below are proposed UI, separate from the approved mockup. Durations and retained text are illustrative; nothing is recorded, saved or discarded.</p>
+      <label class="field" for="scenario">Specimen state
+        <select id="scenario">
+          <option value="loading">Active capture · model loading</option>
+          <option value="model">Stopped · model could not load</option>
+          <option value="interrupted" selected>After restart · interrupted take</option>
+          <option value="partial">Interrupted take · committed text</option>
+          <option value="resumed">After interruption · recording resumed</option>
+          <option value="finishing">Background · retry in progress</option>
+          <option value="unavailable">After restart · nothing recoverable</option>
+          <option value="discarded">After explicit discard</option>
+        </select>
+      </label>
+
+      <article id="loading" class="panel stack" aria-labelledby="loading-title" hidden>
+        <div class="rowline"><span class="eyebrow">Recorder · Meeting</span><span class="chip">Recording</span></div>
+        <h3 tabindex="-1" id="loading-title">Recording with laptop microphone</h3>
+        <p class="muted">Loading speech model. You can keep speaking.</p>
+        <div class="toolrow"><button class="btn primary" data-next="model">Stop recording</button></div>
+      </article>
+
+      <article id="model" class="panel stack" aria-labelledby="model-title" hidden>
+        <div class="rowline"><span class="eyebrow">Meeting · 10:42</span><span class="chip">Capture stopped</span></div>
+        <h3 tabindex="-1" id="model-title">The speech model did not load</h3>
+        <p>2:14 of audio is available locally. Choose a compatible model or retry this take with the current model.</p>
+        <div class="toolrow sample-actions">
+          <a class="btn primary" href="../mockup-design/index.html#Models">Choose model</a>
+          <button class="btn" data-next="finishing">Retry transcription</button>
+        </div>
+        <small class="muted">“Choose model” opens the approved model selector. Return with the browser’s Back command.</small>
+      </article>
+
+      <article id="interrupted" class="panel stack" aria-labelledby="interrupted-title">
+        <div class="rowline"><span class="eyebrow">Meeting · 10:42</span><span class="chip">Interrupted take</span></div>
+        <h3 tabindex="-1" id="interrupted-title">Recording was interrupted</h3>
+        <p>2:14 of audio and one transcript segment are available locally. No audio after 2:14 was recovered. The microphone is off.</p>
+        <div class="toolrow">
+          <button class="btn primary" data-next="finishing">Transcribe saved audio</button>
+          <button class="btn" data-next="resumed">Resume recording</button>
+          <button class="btn" data-next="partial">Review partial transcript</button>
+          <button class="btn" data-dialog="export">Save audio as…</button>
+        </div>
+        <div class="toolrow"><button class="linkbtn" data-dialog="discard">Discard temporary take…</button></div>
+      </article>
+
+      <article id="resumed" class="panel stack" aria-labelledby="resumed-title" hidden>
+        <div class="rowline"><span class="eyebrow">Meeting · 10:42</span><span class="chip">Recording</span></div>
+        <h3 tabindex="-1" id="resumed-title">Recording resumed with laptop microphone</h3>
+        <p>The first 2:14 is available. New audio starts in a separate segment after the interruption.</p>
+        <div class="toolrow"><button class="btn primary" data-next="finishing">Stop recording</button></div>
+      </article>
+
+      <article id="partial" class="panel stack" aria-labelledby="partial-title" hidden>
+        <div class="rowline"><span class="eyebrow">Meeting · 10:42</span><span class="chip">Partial transcript</span></div>
+        <h3 tabindex="-1" id="partial-title">One committed segment</h3>
+        <p>“Let us meet at the garden entrance instead.”</p>
+        <p class="muted">The rest of this take has not been transcribed.</p>
+        <div class="toolrow"><button class="btn" data-next="interrupted">Back to interrupted take</button></div>
+      </article>
+
+      <article id="finishing" class="panel stack" aria-labelledby="finishing-title" hidden>
+        <div class="rowline"><span class="eyebrow">Meeting · 10:42</span><span class="chip">Transcribing locally</span></div>
+        <h3 tabindex="-1" id="finishing-title">Finishing in the background</h3>
+        <label class="field" for="processed">Recovered audio: 80 of 134 seconds transcribed · 54 seconds remaining in this segment</label>
+        <progress id="processed" max="134" value="80">80 of 134 seconds</progress>
+        <p class="muted">You can start another recording. Time to completion is not yet known.</p>
+      </article>
+
+      <article id="unavailable" class="panel stack" aria-labelledby="unavailable-title" hidden>
+        <div class="rowline"><span class="eyebrow">Lecture · Computer playback</span><span class="chip">Captions ended</span></div>
+        <h3 tabindex="-1" id="unavailable-title">No audio or captions to recover</h3>
+        <p>Keep transcript and Keep separate audio tracks were both off. This session has no saved result.</p>
+        <div class="toolrow sample-actions"><a class="btn" href="../mockup-design/index.html#Capture%20modes">Open capture modes</a></div>
+      </article>
+
+      <article id="discarded" class="panel stack" aria-labelledby="discarded-title" hidden>
+        <div class="rowline"><span class="eyebrow">Meeting · 10:42</span><span class="chip">Dismissed</span></div>
+        <h3 tabindex="-1" id="discarded-title">Temporary take discarded</h3>
+        <p>The temporary audio and text are no longer available. Other recordings are unchanged.</p>
+      </article>
+    </section>
+  </main>
+
+  <dialog id="export-dialog" aria-labelledby="export-title">
+    <div class="dialoghead"><h2 id="export-title">Save audio as…</h2></div>
+    <form method="dialog" class="stack">
+      <p>In the native application this action opens the system save dialog for the recovered audio. Canceling it keeps the take available. Report success only once the export finishes.</p>
+      <div><button class="btn" autofocus>Back to example</button></div>
+    </form>
+  </dialog>
+  <dialog id="discard-dialog" aria-labelledby="discard-title">
+    <div class="dialoghead"><h2 id="discard-title">Discard this temporary take?</h2></div>
+    <form method="dialog" class="stack">
+      <p>This would remove the 2:14 of temporary audio and its one temporary transcript segment. Other saved recordings and exports are unaffected.</p>
+      <div class="toolrow"><button class="btn" value="keep" autofocus>Keep take</button><button class="btn" value="discard">Discard temporary take</button></div>
+      <small class="muted">Specimen only: confirming previews the discarded state without changing any files.</small>
+    </form>
+  </dialog>
+
+  <script>
+    const scenario = document.getElementById('scenario');
+    const samples = document.querySelectorAll('.example article');
+
+    function showSample(id, moveFocus) {
+      for (const sample of samples) sample.hidden = sample.id !== id;
+      scenario.value = id;
+      if (moveFocus) document.getElementById(id).querySelector('h3').focus();
+    }
+
+    scenario.addEventListener('change', () => showSample(scenario.value, false));
+    document.getElementById('recovery').addEventListener('click', event => {
+      const button = event.target.closest('button');
+      if (button?.dataset.next) showSample(button.dataset.next, true);
+      if (button?.dataset.dialog) {
+        const dialog = document.getElementById(`${button.dataset.dialog}-dialog`);
+        dialog.returnValue = '';
+        dialog.showModal();
+      }
+    });
+    document.getElementById('discard-dialog').addEventListener('close', event => {
+      if (event.target.returnValue === 'discard') showSample('discarded', true);
+    });
+    showSample(scenario.value, false);
+  </script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+# Utterlane Desktop — agent guide
+
+## Mandatory: Read and Apply the Core Values
+
+Before starting any task, agents **must read [CORE_VALUES.md](CORE_VALUES.md) in full and apply it** when planning, implementing, reviewing, and verifying changes. It is the shared guide for human contributors and AI agents to Utterlane's future direction, covering product decisions, architecture, UI/UX, and optimization.
+
+- Treat the values as requirements that guide decisions, not optional background reading. Apply their intent beyond the listed examples; the examples are not an exhaustive checklist or a claim that every behavior is already implemented.
+- Evaluate changes against the complete user workflow and the relevant values. Protect user input, correctness, privacy, and recoverability when values compete; prefer removing redundant work to removing information.
+- Explain material trade-offs or conflicts with these values when proposing or reviewing a change, and seek an approach that preserves them. Existing behavior is not a reason to perpetuate a conflict with the intended direction.
+
+## Interface changes
+
+Before designing, implementing, or reviewing any interface change, read the [Desktop design kit](docs/design-kit/README.md) and consult the [approved interactive mockup](docs/mockup-design/index.html). Apply them to the main window, dialogs, onboarding, settings, keyboard behavior, tray and floating HUD. Check both system color schemes and the affected end-to-end journey. If a new UI pattern is necessary, document it in the kit; keep the approved reference identifiable rather than silently changing the baseline.
