@@ -1,0 +1,728 @@
+//! History, the transcript picker, and the import queue share stable job IDs. Preview strings are never used as the source for delivery or export.
+use super::{Action, App, Message, Search, action_button, named_action_button};
+use iced::advanced::text::{self as shaping, Paragraph};
+use iced::advanced::{
+    Layout, Widget, layout, mouse, renderer,
+    widget::{Operation, Tree, tree},
+};
+use iced::widget::{
+    Column, Text, button, column, container, row, scrollable, space, svg, text, text_input,
+};
+use iced::{
+    Border, Center, Color, Element, Fill, Font, Length, Rectangle, Renderer, Size, Theme, color,
+    font,
+};
+use std::borrow::Cow;
+use std::sync::LazyLock;
+
+fn strong<'a>(value: impl Into<Cow<'a, str>>, size: f32) -> Text<'a> {
+    text(value.into()).size(size).font(Font {
+        weight: font::Weight::Semibold,
+        ..Font::DEFAULT
+    })
+}
+
+fn muted_color(theme: &Theme) -> Color {
+    if theme.extended_palette().is_dark {
+        color!(0xadbad0)
+    } else {
+        color!(0x617088)
+    }
+}
+
+fn muted<'a>(value: impl Into<Cow<'a, str>>) -> Text<'a> {
+    text(value.into()).size(14).style(|t: &Theme| text::Style {
+        color: Some(muted_color(t)),
+    })
+}
+
+fn eyebrow(value: &str) -> Text<'_> {
+    strong(value, 10.).style(|t: &Theme| text::Style {
+        color: Some(t.palette().primary),
+    })
+}
+
+fn separator_color(t: &Theme) -> Color {
+    if t.extended_palette().is_dark {
+        color!(0x29374d)
+    } else {
+        color!(0xe5eaf3)
+    }
+}
+
+fn card<'a>(body: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(body)
+        .width(Fill)
+        .padding(16)
+        .style(|t: &Theme| {
+            let paper = t.extended_palette().secondary.base;
+            container::Style {
+                background: Some(paper.color.into()),
+                text_color: Some(paper.text),
+                border: Border::default()
+                    .color(separator_color(t))
+                    .width(1)
+                    .rounded(14),
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
+fn divider() -> Element<'static, Message> {
+    container(space())
+        .width(Fill)
+        .height(1)
+        .style(|t| container::Style::default().background(separator_color(t)))
+        .into()
+}
+
+fn chip<'a>(value: impl Into<Cow<'a, str>>) -> Element<'a, Message> {
+    container(strong(value, 12.))
+        .padding([3, 9])
+        .style(|t: &Theme| {
+            let tint = t.extended_palette().primary.weak;
+            container::Style {
+                background: Some(tint.color.into()),
+                text_color: Some(tint.text),
+                border: Border::default().rounded(20),
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
+#[derive(Clone, Copy)]
+enum Look {
+    Primary,
+    Secondary,
+    List,
+}
+
+fn button_style(look: Look) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let colors = theme.extended_palette();
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let surface = match look {
+            Look::Primary => colors.primary.base,
+            _ if hovered => colors.primary.weak,
+            _ => colors.secondary.base,
+        };
+        let mut edge = match look {
+            Look::List => Color::TRANSPARENT,
+            Look::Primary => colors.primary.base.color,
+            Look::Secondary if hovered => colors.primary.base.color,
+            Look::Secondary => colors.background.strong.color,
+        };
+        let mut fill = surface.color;
+        let mut ink = surface.text;
+        if status == button::Status::Disabled {
+            fill.a *= 0.55;
+            ink.a *= 0.55;
+            edge.a *= 0.55;
+        }
+        button::Style {
+            background: Some(fill.into()),
+            text_color: ink,
+            border: Border::default().color(edge).width(1).rounded(8),
+            ..Default::default()
+        }
+    }
+}
+
+fn command<'a>(
+    label: impl Into<Cow<'a, str>>,
+    look: Look,
+    action: Option<Message>,
+) -> Element<'a, Message> {
+    action_button(
+        button(strong(label, 13.))
+            .padding([7, 11])
+            .style(button_style(look)),
+        action,
+    )
+}
+
+// The same rounded-stroke artwork as the workspace shell. Tint at draw time so even the independent picker follows the live system appearance.
+macro_rules! icon {
+    ($name:literal, $size:expr) => {{
+        static HANDLE: LazyLock<svg::Handle> = LazyLock::new(|| {
+            svg::Handle::from_memory(
+                &include_bytes!(concat!("../workspace/assets/", $name, ".svg"))[..],
+            )
+        });
+        svg(HANDLE.clone())
+            .width($size)
+            .height($size)
+            .style(|t: &Theme, _| svg::Style {
+                color: Some(t.palette().primary),
+            })
+    }};
+}
+
+fn page(title: &'static str, description: &'static str) -> Column<'static, Message> {
+    column![strong(title, 32.), muted(description)].spacing(4)
+}
+
+fn document<'a>(id: &'static str, body: Column<'a, Message>) -> Element<'a, Message> {
+    let content = container(body.spacing(16))
+        .padding([20, 14])
+        .width(Fill)
+        .max_width(1390);
+    scrollable(container(content).center_x(Fill))
+        .id(id)
+        .height(Fill)
+        .width(Fill)
+        .into()
+}
+
+type Para = <Renderer as shaping::Renderer>::Paragraph;
+
+fn preview_format(value: &str) -> shaping::Text<&str> {
+    shaping::Text {
+        content: value,
+        bounds: Size::new(f32::INFINITY, f32::INFINITY),
+        size: 14.into(),
+        font: Font::DEFAULT,
+        line_height: Default::default(),
+        align_x: Default::default(),
+        align_y: iced::alignment::Vertical::Top,
+        shaping: shaping::Shaping::Advanced,
+        wrapping: shaping::Wrapping::None,
+    }
+}
+
+/// The reader already collapses newlines and bounds previews to 140 characters. Fit that small string to the actual row width, including proportional fonts and wide scripts.
+fn shortened_preview(value: &str, width: f32) -> String {
+    let measure = |s: &str| Para::with_text(preview_format(s)).min_width();
+    let available = width - measure("…");
+    let ends: Vec<_> = value
+        .char_indices()
+        .map(|(offset, ch)| offset + ch.len_utf8())
+        .collect();
+    let n = ends.partition_point(|&end| measure(&value[..end]) <= available);
+    let end = n.checked_sub(1).map_or(0, |i| ends[i]);
+    format!("{}…", value[..end].trim_end())
+}
+
+struct Preview<'a> {
+    text: &'a str,
+    picker: bool,
+}
+
+/// Shaping and width fitting happen only when the preview or available width changes. Keeping this cache in the widget tree also drops private previews when their rows disappear.
+#[derive(Default)]
+struct PreviewState {
+    full: shaping::paragraph::Plain<Para>,
+    width: f32,
+    clipped: Option<Para>,
+}
+
+impl Widget<Message, Theme, Renderer> for Preview<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<PreviewState>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(PreviewState::default())
+    }
+    fn size(&self) -> Size<Length> {
+        Size::new(Fill, Length::Fixed(20.))
+    }
+
+    fn layout(&mut self, tree: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+        let state = tree.state.downcast_mut::<PreviewState>();
+        let size = limits.resolve(Fill, Length::Fixed(20.), Size::ZERO);
+        if state.full.update(preview_format(self.text)) || state.width != size.width {
+            state.width = size.width;
+            state.clipped = (state.full.min_width() > size.width).then(|| {
+                Para::with_text(preview_format(&shortened_preview(self.text, size.width)))
+            });
+        }
+        layout::Node::new(size)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let state = tree.state.downcast_ref::<PreviewState>();
+        let bounds = layout.bounds();
+        if let Some(clip) = bounds.intersection(viewport) {
+            iced::advanced::widget::text::draw(
+                renderer,
+                style,
+                bounds,
+                state.clipped.as_ref().unwrap_or(state.full.raw()),
+                text::Style {
+                    color: (!self.picker).then(|| muted_color(theme)),
+                },
+                &clip,
+            );
+        }
+    }
+
+    fn operate(&mut self, _: &mut Tree, layout: Layout<'_>, _: &Renderer, op: &mut dyn Operation) {
+        op.text(None, layout.bounds(), self.text);
+    }
+}
+
+pub fn search(search: &Search, picker: bool) -> Element<'_, Message> {
+    let field = text_input(
+        if picker {
+            "Search full transcripts…"
+        } else {
+            "Search titles and transcripts…"
+        },
+        &search.query,
+    )
+    .id(if picker {
+        "recent-search"
+    } else {
+        "history-search"
+    })
+    .on_input(move |s| Message::Search(picker, s))
+    .size(14)
+    .padding([8, 10])
+    .style(|t: &Theme, status| {
+        let mut style = text_input::default(t, status);
+        let ext = t.extended_palette();
+        let focused = matches!(status, text_input::Status::Focused { .. });
+        style.background = ext.secondary.base.color.into();
+        style.placeholder = muted_color(t);
+        style.border = Border::default()
+            .rounded(7)
+            .width(if focused { 3. } else { 1. })
+            .color(if focused {
+                t.palette().primary
+            } else {
+                ext.background.strong.color
+            });
+        style
+    });
+    let mut list = column![].width(Fill);
+    for (index, (id, title, preview)) in search.rows.iter().enumerate() {
+        let line = Element::new(Preview {
+            text: preview,
+            picker,
+        });
+        let entry = if picker {
+            line
+        } else {
+            let source = if id.starts_with("take-") {
+                icon!("audio", 18)
+            } else {
+                icon!("folder", 18)
+            };
+            row![
+                source,
+                column![
+                    strong(title.as_str(), 15.).wrapping(text::Wrapping::WordOrGlyph),
+                    line
+                ]
+                .width(Fill)
+                .spacing(2),
+                icon!("chevron", 14)
+            ]
+            .spacing(10)
+            .align_y(Center)
+            .into()
+        };
+        let button = button(entry)
+            .padding(if picker { [6, 8] } else { [10, 4] })
+            .width(Fill)
+            .clip(true)
+            .style(button_style(Look::List));
+        let action = Some(Message::Recent(picker, id.clone()));
+        let result = if search.first_older == Some(index) {
+            named_action_button(
+                if picker {
+                    "recents-first-older"
+                } else {
+                    "history-first-older"
+                },
+                button,
+                action,
+            )
+        } else {
+            action_button(button, action)
+        };
+        list = list.push(divider()).push(result);
+    }
+    if search.rows.is_empty() {
+        list = list.push(muted(if search.loading() {
+            "Searching locally…"
+        } else if search.unavailable > 0 {
+            "No readable matches."
+        } else if !search.query.is_empty() && picker {
+            "No matching transcripts."
+        } else if !search.query.is_empty() {
+            "No matching recordings."
+        } else if picker {
+            "No retained transcripts to show."
+        } else if search.imports_only {
+            "No retained imports to show."
+        } else {
+            "No retained recordings to show."
+        }));
+    }
+    if search.unavailable > 0 {
+        list = list.push(muted(format!(
+            "{} result(s) could not be read.",
+            search.unavailable
+        )));
+    }
+    let more = search.has_more.then(|| {
+        command(
+            if search.loading() {
+                "Loading older matches…"
+            } else {
+                "↓  Older matches"
+            },
+            Look::Secondary,
+            (!search.loading()).then_some(Message::More(picker)),
+        )
+    });
+    if picker {
+        return container(
+            column![
+                strong("Recent transcripts", 18.),
+                field,
+                scrollable(list).id("recents-results").height(Fill)
+            ]
+            .extend(more)
+            .spacing(8),
+        )
+        .padding(12)
+        .height(Fill)
+        .width(Fill)
+        .into();
+    }
+    let filter = |label, imports| {
+        let selected = search.imports_only == imports;
+        command(
+            if selected {
+                format!("✓ {label}")
+            } else {
+                String::from(label)
+            },
+            if selected {
+                Look::Primary
+            } else {
+                Look::Secondary
+            },
+            Some(Message::Filter(imports)),
+        )
+    };
+    let count = search.rows.len();
+    let suffix = if search.has_more { "+" } else { "" };
+    let noun = if count == 1 && !search.has_more {
+        "match"
+    } else {
+        "matches"
+    };
+    let heading = row![
+        column![eyebrow("LIBRARY"), strong("Recordings", 19.)].width(Fill),
+        chip(if count == 0 && search.loading() {
+            "Searching…".into()
+        } else {
+            format!("{count}{suffix} {noun}")
+        })
+    ]
+    .align_y(Center);
+    let panel = column![
+        heading,
+        column![strong("Search recordings", 13.), field].spacing(6),
+        row![filter("All", false), filter("Imports", true)]
+            .spacing(8)
+            .wrap(),
+        list
+    ]
+    .extend(more)
+    .spacing(12);
+    document(
+        "history-results",
+        column![
+            page(
+                "History",
+                "Find a recording and pick up where you left off."
+            ),
+            card(panel)
+        ],
+    )
+}
+
+// The queue may still hold the immediate transcript when History retained only audio. Name the scope of each retention claim explicitly.
+fn queue_stage(stage: &str) -> &str {
+    match stage {
+        "Completed · transcript and audio retained" => "Completed · History: transcript and audio",
+        "Completed · transcript retained" => "Completed · History: transcript only",
+        "Completed · audio only" => "Completed · History: audio only",
+        "Completed · text available for this session only" => {
+            "Completed · Transcript available this session only · Not kept in History"
+        }
+        _ => stage,
+    }
+}
+
+pub fn imports(app: &App) -> Element<'_, Message> {
+    let tools = row![
+        command(
+            "Add audio files",
+            Look::Primary,
+            Some(Message::Workspace(Action::ImportFiles))
+        ),
+        command("Add folder", Look::Secondary, Some(Message::ImportFolder)),
+        command(
+            "View imports in History",
+            Look::Secondary,
+            Some(Message::CompletedImports)
+        )
+    ]
+    .spacing(8)
+    .wrap();
+    let setup = card(column![
+        row![column![eyebrow("AUDIO TO TEXT"), strong("Import recordings", 19.)].width(Fill), icon!("upload", 20)].align_y(Center),
+        muted("Choose local WAV files or a folder. Folders are scanned recursively. Open each result here as soon as it is ready."),
+        tools,
+    ].spacing(12));
+    let mut jobs = Column::new().width(Fill).spacing(8);
+    let mut count = 0;
+    let mut running = 0;
+    for (id, name, stage) in &app.queue {
+        if id.starts_with("take-") {
+            continue;
+        }
+        count += 1;
+        if matches!(stage.as_str(), "Queued" | "Transcribing locally") {
+            running += 1;
+        }
+        let action = if stage.starts_with("Completed") {
+            command(
+                "Open result",
+                Look::Secondary,
+                (stage != "Completed · no retained result")
+                    .then(|| Message::OpenQueued(id.clone())),
+            )
+        } else {
+            command(
+                "Retry",
+                Look::Secondary,
+                stage
+                    .starts_with("Pending")
+                    .then(|| Message::Retry(id.clone())),
+            )
+        };
+        jobs = jobs.push(divider()).push(
+            row![
+                icon!("audio", 17),
+                column![
+                    strong(name.as_str(), 15.).wrapping(text::Wrapping::WordOrGlyph),
+                    muted(queue_stage(stage)).size(13)
+                ]
+                .width(Fill)
+                .spacing(3),
+                action
+            ]
+            .align_y(Center)
+            .spacing(8),
+        );
+    }
+    if count == 0 {
+        jobs = jobs.push(muted(
+            "No files in the import queue. Add a file or folder to begin.",
+        ));
+    }
+    let status = if running == 0 {
+        "Ready".to_owned()
+    } else {
+        format!("{running} in progress")
+    };
+    let queue = card(
+        column![
+            row![strong("Import queue", 19.).width(Fill), chip(status)].align_y(Center),
+            jobs,
+        ]
+        .spacing(12),
+    );
+    document(
+        "import-jobs",
+        column![
+            page(
+                "Imports",
+                "Transcribe files and folders while you keep recording."
+            ),
+            setup,
+            queue,
+            muted(
+                "History keeps text and audio independently, according to your storage settings."
+            )
+            .size(12)
+        ],
+    )
+}
+
+/// Reveal no transcript or preview before the user explicitly opens a result.
+pub fn session_results(results: &[(String, String)]) -> Element<'_, Message> {
+    let mut list = column![eyebrow("THIS SESSION"), strong("Completed takes", 19.)].spacing(8);
+    for (id, title) in results {
+        list = list.push(divider()).push(
+            row![
+                strong(title.as_str(), 15.)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .width(Fill),
+                command(
+                    "Open result",
+                    Look::Secondary,
+                    Some(Message::OpenQueued(id.clone()))
+                )
+            ]
+            .spacing(8)
+            .align_y(Center),
+        );
+    }
+    if results.is_empty() {
+        list = list.push(muted("No session results are available."));
+    }
+    document(
+        "session-results",
+        column![
+            page(
+                "Session results",
+                "These results are available until you quit. Opening one does not copy it or add it to History."
+            ),
+            card(list),
+            command(
+                "Back to workspace",
+                Look::Secondary,
+                Some(Message::SessionResults(false))
+            )
+        ],
+    )
+}
+
+pub fn detail(app: &App) -> Element<'_, Message> {
+    let Some(d) = &app.detail else {
+        return muted("No recording selected.").into();
+    };
+    let has_text = !d.text.is_empty();
+    let has_audio = !app.audio_tracks.is_empty();
+    let audio_only = !has_text && (has_audio || d.info == "Audio only · no retained text");
+    let header = column![
+        eyebrow("COMPLETED RESULT"),
+        row![
+            strong(d.title.as_str(), 24.)
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
+            command("Close", Look::Secondary, Some(Message::CloseDetail))
+        ]
+        .align_y(Center)
+        .spacing(8),
+        muted(d.info.as_str())
+    ]
+    .spacing(6);
+    let mut transcript = column![strong("Transcript", 18.)].spacing(10);
+    if has_text {
+        transcript = transcript
+            .push(crate::workspace::result_transcript(&d.text, app.dark()).map(Message::Workspace));
+    } else {
+        transcript = transcript.push(muted(if audio_only {
+            "Audio only. No transcript was retained. Copy, text export and speaker labeling are unavailable."
+        } else {
+            "No transcript text is available to copy, export or label."
+        }));
+    }
+    transcript = transcript.push(
+        row![
+            command(
+                "Copy transcript",
+                Look::Primary,
+                has_text.then_some(Message::CopyDetail)
+            ),
+            command(
+                "Save as…",
+                Look::Secondary,
+                has_text.then_some(Message::SaveDetail)
+            ),
+        ]
+        .spacing(8)
+        .wrap(),
+    );
+
+    let mut audio = column![strong("Audio", 18.)].spacing(8);
+    if has_audio {
+        let mut tracks = row![].spacing(8);
+        for &track in &app.audio_tracks {
+            tracks = tracks.push(command(
+                format!("Save retained audio · track {}…", u32::from(track) + 1),
+                Look::Secondary,
+                Some(Message::SaveTrack(d.id.clone(), track)),
+            ));
+        }
+        audio = audio.push(tracks.wrap());
+    } else {
+        // Track metadata arrives independently, and a session-only transcript says nothing about whether a History audio copy exists.
+        audio = audio.push(muted("No audio tracks are available to export here."));
+    }
+    let busy = app.labeling.as_ref() == Some(&d.id);
+    let temporary = has_text && app.session_results.iter().any(|(id, _)| id == &d.id);
+    let can_label = has_text && !temporary && app.has_speaker_model() && app.labeling.is_none();
+    let mut speakers = column![
+        strong("Speaker estimates", 18.),
+        muted(if temporary {
+            "Speaker labeling requires retained text."
+        } else if !has_text {
+            "Speaker labeling requires a transcript."
+        } else if busy {
+            "Labeling speakers. The original transcript is available above."
+        } else if !app.has_speaker_model() {
+            "Choose an optional speaker model to label the original wording."
+        } else if app.labeling.is_some() {
+            "Another recording is being labeled."
+        } else {
+            "Optional labels leave the original wording unchanged."
+        }),
+        row![
+            command(
+                if busy {
+                    "Labeling speakers…"
+                } else {
+                    "Label speakers"
+                },
+                Look::Secondary,
+                can_label.then(|| Message::LabelSpeakers(d.id.clone()))
+            ),
+            command(
+                "Speaker model…",
+                Look::Secondary,
+                Some(Message::Workspace(Action::SettingsSection("Models")))
+            )
+        ]
+        .spacing(8)
+        .wrap(),
+    ]
+    .spacing(10);
+    for segment in &app.speaker_labels {
+        let speaker = segment
+            .speaker
+            .map_or_else(|| "Unknown speaker".into(), |n| format!("Speaker {n}"));
+        let seconds = segment.start_ms / 1000;
+        speakers = speakers
+            .push(divider())
+            .push(chip(format!(
+                "{speaker} · {}:{:02}",
+                seconds / 60,
+                seconds % 60
+            )))
+            .push(text(&segment.text).size(14));
+    }
+    document(
+        "transcript-detail",
+        column![header, card(transcript), card(audio), card(speakers)],
+    )
+}

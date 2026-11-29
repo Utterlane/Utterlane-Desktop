@@ -14,6 +14,8 @@ use iced::{Element, Event, Fill, Length, Rectangle, Renderer, Size, Theme};
 struct Field<'a> {
     value: &'a str,
     colors: Colors,
+    height: f32,
+    placeholder: &'static str,
 }
 
 struct EditorState {
@@ -23,38 +25,55 @@ struct EditorState {
 }
 
 pub(super) fn field(value: &str, colors: Colors) -> Element<'_, Action> {
-    Element::new(Field { value, colors })
+    Element::new(Field {
+        value,
+        colors,
+        height: 82.,
+        placeholder: "Start Dictation here to see your words appear.",
+    })
 }
 
-fn editor(content: &Content, c: Colors) -> Element<'_, text_editor::Action> {
-    text_editor(content)
-        .placeholder("Start Dictation here to see your words appear.")
-        .size(14)
-        .padding([8, 10])
-        .height(82)
-        .on_action(std::convert::identity)
-        .key_binding(|press| {
-            Binding::from_key_press(press).filter(|binding| {
-                matches!(
-                    binding,
-                    Binding::Copy
-                        | Binding::Move(_)
-                        | Binding::Select(_)
-                        | Binding::SelectAll
-                        | Binding::SelectWord
-                        | Binding::SelectLine
-                        | Binding::Unfocus
-                )
+pub(super) fn result(value: &str, colors: Colors) -> Element<'_, Action> {
+    Element::new(Field {
+        value,
+        colors,
+        height: 200.,
+        placeholder: "",
+    })
+}
+
+impl Field<'_> {
+    fn editor<'c>(&self, content: &'c Content) -> Element<'c, text_editor::Action> {
+        let c = self.colors;
+        text_editor(content)
+            .placeholder(self.placeholder)
+            .size(14)
+            .padding([8, 10])
+            .height(self.height)
+            .on_action(std::convert::identity)
+            .key_binding(|press| {
+                Binding::from_key_press(press).filter(|binding| {
+                    matches!(
+                        binding,
+                        Binding::Copy
+                            | Binding::Move(_)
+                            | Binding::Select(_)
+                            | Binding::SelectAll
+                            | Binding::SelectWord
+                            | Binding::SelectLine
+                            | Binding::Unfocus
+                    )
+                })
             })
-        })
-        .style(move |_, _| text_editor::Style {
-            background: c.tint.into(),
-            border: border(c.outline, 7., 1.),
-            placeholder: c.on_tint,
-            value: c.on_tint,
-            selection: iced::Color { a: 0.35, ..c.blue },
-        })
-        .into()
+            .style(move |_, _| text_editor::Style {
+                background: c.tint.into(),
+                border: border(c.outline, 7., 1.),
+                placeholder: c.on_tint,
+                value: c.on_tint,
+                selection: iced::Color { a: 0.35, ..c.blue },
+            })
+            .into()
+    }
 }
 
 impl Widget<Action, Theme, Renderer> for Field<'_> {
@@ -63,7 +82,7 @@ impl Widget<Action, Theme, Renderer> for Field<'_> {
     }
     fn state(&self) -> tree::State {
         let content = Content::with_text(self.value);
-        let child = Tree::new(editor(&content, self.colors).as_widget());
+        let child = Tree::new(self.editor(&content).as_widget());
         tree::State::new(EditorState {
             source: self.value.into(),
             content,
@@ -97,7 +116,7 @@ impl Widget<Action, Theme, Renderer> for Field<'_> {
         }
     }
     fn size(&self) -> Size<Length> {
-        Size::new(Fill, Length::Fixed(82.))
+        Size::new(Fill, Length::Fixed(self.height))
     }
     fn layout(
         &mut self,
@@ -106,11 +125,9 @@ impl Widget<Action, Theme, Renderer> for Field<'_> {
         limits: &layout::Limits,
     ) -> layout::Node {
         let state = tree.state.downcast_mut::<EditorState>();
-        editor(&state.content, self.colors).as_widget_mut().layout(
-            &mut state.child,
-            renderer,
-            limits,
-        )
+        self.editor(&state.content)
+            .as_widget_mut()
+            .layout(&mut state.child, renderer, limits)
     }
     fn operate(
         &mut self,
@@ -120,12 +137,9 @@ impl Widget<Action, Theme, Renderer> for Field<'_> {
         op: &mut dyn Operation,
     ) {
         let state = tree.state.downcast_mut::<EditorState>();
-        editor(&state.content, self.colors).as_widget_mut().operate(
-            &mut state.child,
-            layout,
-            renderer,
-            op,
-        );
+        self.editor(&state.content)
+            .as_widget_mut()
+            .operate(&mut state.child, layout, renderer, op);
     }
     fn draw(
         &self,
@@ -138,7 +152,7 @@ impl Widget<Action, Theme, Renderer> for Field<'_> {
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_ref::<EditorState>();
-        editor(&state.content, self.colors).as_widget().draw(
+        self.editor(&state.content).as_widget().draw(
             &state.child,
             renderer,
             theme,
@@ -176,7 +190,7 @@ impl Widget<Action, Theme, Renderer> for Field<'_> {
         let state = tree.state.downcast_mut::<EditorState>();
         let mut actions = Vec::new();
         let mut local = Shell::new(&mut actions);
-        editor(&state.content, self.colors).as_widget_mut().update(
+        self.editor(&state.content).as_widget_mut().update(
             &mut state.child,
             event,
             layout,

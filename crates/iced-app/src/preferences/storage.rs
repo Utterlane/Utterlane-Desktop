@@ -34,7 +34,9 @@ impl fmt::Display for ThemeChoice {
 pub(super) struct UiSettings {
     pub appearance: ThemeChoice,
     pub hud_percent: u16,
+    pub collapse_hud: bool,
     pub hourly_reminders: bool,
+    pub desktop_reminders: bool,
     #[serde(with = "hotkeys")]
     pub bindings: platform_actions::Bindings,
 }
@@ -44,7 +46,9 @@ impl Default for UiSettings {
         Self {
             appearance: ThemeChoice::System,
             hud_percent: 100,
+            collapse_hud: true,
             hourly_reminders: true,
+            desktop_reminders: false,
             bindings: platform_actions::Bindings::default(),
         }
     }

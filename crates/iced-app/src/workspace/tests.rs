@@ -86,7 +86,7 @@ fn breakpoints_and_manual_toggles_preserve_content_space() {
 fn stop_stays_available_if_start_becomes_unavailable_during_capture() {
     let mut s = ViewState::default();
     assert!(!s.record_enabled());
-    s.active = true;
+    s.can_stop = true; // The input can be released before its first confirmed frame.
     assert!(s.record_enabled());
     assert!(!s.mode_enabled());
 }
@@ -118,34 +118,103 @@ fn file_only_guide_back_returns_to_the_step_that_offered_the_shortcut() {
 
 #[test]
 fn writing_pace_pairs_words_only_with_their_own_positive_duration() {
-    let mut stats = WritingStatistics {
+    let mut stats = utterlane_desktop::statistics::Counts {
         writing_words: 360,
         writing_takes: 3,
         timed_words: 200,
         recorded_seconds: 60.,
         live_takes: 5,
         imports: 1,
-        unavailable: 0,
+        timed_takes: 2,
     };
-    assert_eq!(statistics::pace_and_savings(&stats), Some((200, 4)));
+    assert_eq!(stats.pace_and_savings(), Some((200, 4)));
     stats.recorded_seconds = 600.;
-    assert_eq!(statistics::pace_and_savings(&stats), Some((20, 0)));
+    assert_eq!(stats.pace_and_savings(), Some((20, 0)));
 }
 
 #[test]
 fn missing_timing_does_not_invent_a_writing_rate_or_savings() {
-    let mut stats = WritingStatistics {
+    let mut stats = utterlane_desktop::statistics::Counts {
         timed_words: 77,
         writing_words: 99,
         ..Default::default()
     };
     for seconds in [0., -3., f64::NAN, f64::INFINITY] {
         stats.recorded_seconds = seconds;
-        assert_eq!(statistics::pace_and_savings(&stats), None);
+        assert_eq!(stats.pace_and_savings(), None);
     }
     stats.recorded_seconds = 3.;
     stats.timed_words = 0;
-    assert_eq!(statistics::pace_and_savings(&stats), None);
+    assert_eq!(stats.pace_and_savings(), None);
+}
+
+#[test]
+fn statistics_view_keeps_measured_session_history_and_examples_distinct_in_both_themes() {
+    use iced::advanced::{
+        Layout,
+        layout::Limits,
+        widget::{Id, Operation, Tree},
+    };
+    use iced::{Font, Pixels, Rectangle, Renderer, Size};
+    use utterlane_desktop::statistics::{Activity, Kind, Period, today};
+
+    #[derive(Default)]
+    struct VisibleText(Vec<String>);
+    impl Operation for VisibleText {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text(&mut self, _: Option<&Id>, _: Rectangle, content: &str) {
+            self.0.push(content.into());
+        }
+    }
+    let mut session = Activity::default();
+    session.record(Some(today()), Kind::Writing, 81, Some(60.));
+    let mut history = Activity::default();
+    history.record(Some(today()), Kind::Writing, 17, None);
+    let mut state = ViewState {
+        width: 360.,
+        page: Page::Statistics,
+        statistics: Some(WritingStatistics {
+            session: session.into(),
+            retained: history.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+    for dark in [false, true] {
+        for source in [
+            statistics::Source::Session,
+            statistics::Source::History,
+            statistics::Source::Examples,
+        ] {
+            state.statistics_filters = statistics::Filters {
+                source,
+                period: Period::Week,
+            };
+            let mut view = page(&state, dark);
+            let mut tree = Tree::new(view.as_widget());
+            let node = view.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &Limits::new(Size::ZERO, Size::new(332., 3000.)),
+            );
+            let mut labels = VisibleText::default();
+            view.as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut labels);
+            let has = |value: &str| labels.0.iter().any(|label| label == value);
+            assert_eq!(has("81 wpm"), source == statistics::Source::Session);
+            assert_eq!(has("17"), source == statistics::Source::History);
+            assert_eq!(
+                labels
+                    .0
+                    .iter()
+                    .any(|s| s.contains("Fictional daily totals")),
+                source == statistics::Source::Examples
+            );
+        }
+    }
 }
 
 #[test]

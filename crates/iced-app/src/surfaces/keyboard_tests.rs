@@ -18,13 +18,17 @@ struct Surface<'a> {
 }
 
 impl<'a> Surface<'a> {
-    fn new(mut view: Element<'a, Message>) -> Self {
+    fn new(view: Element<'a, Message>) -> Self {
+        Self::at_size(view, Size::new(800., 600.))
+    }
+
+    fn at_size(mut view: Element<'a, Message>, size: Size) -> Self {
         let renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
         let mut tree = Tree::new(view.as_widget());
         let node = view.as_widget_mut().layout(
             &mut tree,
             &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(800., 600.)),
+            &layout::Limits::new(Size::ZERO, size),
         );
         Self {
             view,
@@ -93,6 +97,101 @@ fn picker_tab_then_enter_delivers_only_the_explicitly_activated_result() {
     assert!(
         matches!(surface.press(Named::Enter, false).as_slice(), [Message::Recent(true, id)] if id == "file-4")
     );
+}
+
+#[test]
+fn session_result_opens_its_exact_queue_id_only_on_activation() {
+    let rows = vec![
+        ("take-private".to_owned(), "Same title".to_owned()),
+        ("joined-take-next".to_owned(), "Same title".to_owned()),
+    ];
+    let mut surface = Surface::new(session_results(&rows));
+    for (expected, _) in &rows {
+        surface.focus(operation::focusable::focus_next());
+        assert!(surface.press(Named::Enter, true).is_empty());
+        assert!(
+            matches!(surface.press(Named::Enter, false).as_slice(), [Message::OpenQueued(id)] if id == expected)
+        );
+    }
+}
+
+#[test]
+fn narrow_history_renders_recordings_and_filter_on_both_blue_harmony_surfaces() {
+    use iced::advanced::renderer::{Headless, Style};
+    let mut state = Search::default();
+    state.rows.push((
+        "file-8".into(),
+        "Field recording.wav".into(),
+        "Audio only · no retained text".into(),
+    ));
+    let mut surface = Surface::at_size(search(&state, false), Size::new(340., 540.));
+    // Iced sets a button's active/disabled paint state on RedrawRequested, before drawing the frame on a real window.
+    surface.view.as_widget_mut().update(
+        &mut surface.tree,
+        &Event::Window(iced::window::Event::RedrawRequested(
+            iced::time::Instant::now(),
+        )),
+        Layout::new(&surface.node),
+        mouse::Cursor::Unavailable,
+        &surface.renderer,
+        &mut clipboard::Null,
+        &mut Shell::new(&mut Vec::new()),
+        &Rectangle::with_size(surface.node.size()),
+    );
+    for dark in [false, true] {
+        let theme = crate::workspace::theme(dark);
+        let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+        surface.view.as_widget().draw(
+            &surface.tree,
+            &mut renderer,
+            &theme,
+            &Style::default(),
+            Layout::new(&surface.node),
+            mouse::Cursor::Unavailable,
+            &Rectangle::with_size(surface.node.size()),
+        );
+        let pixels = renderer.screenshot(Size::new(340, 540), 1., theme.palette().background);
+        let count = |target: [u8; 4]| {
+            pixels
+                .chunks_exact(4)
+                .filter(|pixel| pixel[..3] == target[..3])
+                .count()
+        };
+        assert!(
+            count(theme.extended_palette().secondary.base.color.into_rgba8()) > 4_000,
+            "Missing recording panel; dark={dark}"
+        );
+        assert!(
+            count(theme.palette().primary.into_rgba8()) > 200,
+            "Missing active filter; dark={dark}"
+        );
+    }
+}
+
+#[test]
+fn history_and_picker_can_focus_the_first_new_match_by_id_without_delivering_it() {
+    for (picker, target) in [
+        (false, "history-first-older"),
+        (true, "recents-first-older"),
+    ] {
+        let mut state = Search::default();
+        state.rows = (0..4)
+            .map(|n| {
+                (
+                    format!("file-{n}"),
+                    "Same title".into(),
+                    "Same preview".into(),
+                )
+            })
+            .collect();
+        state.first_older = Some(2);
+        let mut surface = Surface::new(search(&state, picker));
+        surface.focus(operation::focusable::focus(target.into()));
+        assert!(matches!(
+            surface.press(Named::Enter, false).as_slice(),
+            [Message::Recent(surface, id)] if *surface == picker && id == "file-2"
+        ));
+    }
 }
 
 #[test]

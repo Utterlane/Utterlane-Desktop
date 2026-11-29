@@ -4,9 +4,10 @@ use super::{Service, Update};
 use std::{collections::BTreeMap, io};
 pub use utterlane_desktop::settings::AudioRoute;
 use utterlane_desktop::{
+    live::{LiveMonitor, StoppedLiveCoverage},
     recording::{
         CaptureSource, RunningTake,
-        tracks::{MAX_LABEL, MAX_ROUTES},
+        tracks::{MAX_LABEL, MAX_ROUTES, TrackOutcome},
     },
     retention::RetentionPolicy,
     settings::Settings,
@@ -23,6 +24,7 @@ pub enum CapturePreference {
         enabled: bool,
     },
     Language(Option<String>),
+    FinalDecode(bool),
     LectureTranscript(bool),
     LectureAudioTracks(bool),
     MeetingSpeakerLabels(bool),
@@ -33,6 +35,7 @@ pub struct CapturePreferences {
     pub routes: BTreeMap<String, Vec<AudioRoute>>,
     pub devices: RouteDevices,
     pub language: Option<String>,
+    pub final_decode: bool,
     pub lecture_keep_transcript: bool,
     pub lecture_keep_audio_tracks: bool,
     pub meeting_speaker_labels: bool,
@@ -212,6 +215,7 @@ pub struct TakePreferences {
     /// Resolved in user selection order. Named outputs and inputs keep distinct namespaces even when their display names match.
     pub routes: Vec<AudioRoute>,
     pub selection: Option<EngineSelection>,
+    pub final_decode: bool,
     pub language: Option<String>,
     pub retention: RetentionPolicy,
     pub keep_transcript: bool,
@@ -287,6 +291,7 @@ impl TakePreferences {
             mode: mode.into(),
             routes,
             selection,
+            final_decode: settings.final_decode,
             language,
             retention,
             keep_transcript: retention.text.is_some(),
@@ -303,6 +308,25 @@ impl TakePreferences {
                 AudioRoute::Playback(name) => CaptureSource::Playback(name.clone()),
             })
             .collect()
+    }
+
+    /// Additional routes are separate real inputs; evidence for the primary cannot certify a whole multi-input take.
+    pub(super) fn live_coverage(
+        &self,
+        root: &std::path::Path,
+        id: &str,
+        monitor: Option<&LiveMonitor>,
+        stopped: &[TrackOutcome],
+    ) -> Option<StoppedLiveCoverage> {
+        let [primary] = stopped else { return None };
+        if self.final_decode || self.routes.len() != 1 || primary.metadata_error.is_some() {
+            return None;
+        }
+        let take = primary.result.as_ref().ok()?;
+        if take.id != primary.journal_id || take.id != id {
+            return None;
+        }
+        StoppedLiveCoverage::from_stop(root, id, self.selection.as_ref()?, monitor?, take.summary?)
     }
 
     pub fn start_single(&self, root: &std::path::Path, id: &str) -> io::Result<RunningTake> {
@@ -329,6 +353,7 @@ impl Service {
                 .collect(),
             devices: self.route_devices(),
             language: self.settings.recognition_language.clone(),
+            final_decode: self.settings.final_decode,
             lecture_keep_transcript: self.settings.lecture_keep_transcript,
             lecture_keep_audio_tracks: self.settings.lecture_keep_audio_tracks,
             meeting_speaker_labels: self.settings.meeting_speaker_labels,
@@ -344,6 +369,7 @@ impl Service {
                 enabled,
             } => toggle(&mut next, &self.route_devices(), &mode, source, enabled)?,
             CapturePreference::Language(code) => next.recognition_language = language_code(code)?,
+            CapturePreference::FinalDecode(enabled) => next.final_decode = enabled,
             CapturePreference::LectureTranscript(enabled) => next.lecture_keep_transcript = enabled,
             CapturePreference::LectureAudioTracks(enabled) => {
                 next.lecture_keep_audio_tracks = enabled
@@ -507,6 +533,7 @@ mod tests {
             .unwrap();
         }
         let take = TakePreferences::from_settings(&settings, "Lecture", &devices).unwrap();
+        settings.final_decode = true;
         settings.recognition_language = Some("en".into());
         settings.model = None;
         settings.lecture_keep_audio_tracks = false;
@@ -524,6 +551,7 @@ mod tests {
         assert!(take.retention.text.is_none() && take.retention.audio.is_some());
         assert!(!take.speaker_labels);
         let meeting = TakePreferences::from_settings(&settings, "Meeting", &devices).unwrap();
+        assert!(!take.final_decode && meeting.final_decode);
         assert!(meeting.selection.is_none() && meeting.speaker_labels);
         assert_eq!(meeting.language.as_deref(), Some("en"));
     }
@@ -545,6 +573,7 @@ mod tests {
             CapturePreference::LectureTranscript(true),
             CapturePreference::LectureAudioTracks(false),
             CapturePreference::MeetingSpeakerLabels(true),
+            CapturePreference::FinalDecode(true),
             CapturePreference::Route {
                 mode: "Lecture".into(),
                 source: output.clone(),
@@ -571,6 +600,7 @@ mod tests {
             |_| panic!("no clipboard action requested"),
         );
         let saved = Settings::load(root.path()).unwrap();
+        assert!(saved.final_decode);
         assert_eq!(selected(&saved, "Lecture"), [output]);
         assert_eq!(selected(&saved, "Meeting"), [AudioRoute::Input(None)]);
         assert_eq!(saved.recognition_language.as_deref(), Some("fr"));

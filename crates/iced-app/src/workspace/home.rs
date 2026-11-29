@@ -96,13 +96,13 @@ fn hero(s: &ViewState, c: Colors) -> Element<'_, Action> {
     if !s.recognition_status.is_empty() {
         copy = copy.push(text(&s.recognition_status).size(13).color(color!(0xC8E8FF)));
     }
-    let icon = if s.active { Glyph::Stop } else { Glyph::Mic };
-    let ink = if s.active {
+    let icon = if s.can_stop { Glyph::Stop } else { Glyph::Mic };
+    let ink = if s.can_stop {
         c.on_recording
     } else {
         color!(0x082957)
     };
-    let label = if s.active {
+    let label = if s.can_stop {
         "Stop recording"
     } else {
         "Start recording"
@@ -114,8 +114,8 @@ fn hero(s: &ViewState, c: Colors) -> Element<'_, Action> {
                 .align_y(Center),
         )
         .padding([10, 16])
-        .style(Look::Record(s.active).style(c)),
-        s.record_enabled().then_some(Action::StartStop),
+        .style(Look::Record(s.can_stop).style(c)),
+        s.record_enabled().then_some(if s.can_stop { Action::Stop } else { Action::Start }),
         Color::WHITE,
     );
     let mut actions = row![record].align_y(Center).spacing(12);

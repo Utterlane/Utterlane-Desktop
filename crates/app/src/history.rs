@@ -14,6 +14,7 @@ use std::{
 use utterlane_desktop::{
     recording::{self, tracks},
     retention::{self, ArchiveOutcome},
+    statistics::{Activity, Day, Kind, Period, local_start_day, today},
     transcription::{Job, JobResult, JobSource, JobStore},
 };
 
@@ -78,6 +79,9 @@ pub struct WritingStatistics {
     pub timed_words: usize,
     pub recorded_seconds: f64,
     pub unavailable: usize,
+    /// Disjoint data sources: a rebuildable History view and aggregate-only completions observed in this process.
+    pub retained: Arc<Activity>,
+    pub session: Arc<Activity>,
 }
 
 pub(crate) struct Entry {
@@ -86,6 +90,7 @@ pub(crate) struct Entry {
     pub imported: bool,
     pub personal: bool,
     pub seconds: Option<f64>,
+    pub day: Option<Day>,
     pub has_audio: bool,
 }
 
@@ -96,21 +101,68 @@ pub(crate) fn now() -> u64 {
         .as_secs()
 }
 
-pub(crate) fn submission_nanos(root: &Path, job: &Job) -> u128 {
-    if let JobSource::Take(id) = &job.source
-        && let Some((_, start)) = id.split_once('-')
-        && let Ok(nanos) = start.parse::<u128>()
-    {
-        return nanos;
+pub(crate) fn submission_nanos(root: &Path, job: &Job) -> Option<u128> {
+    if let JobSource::Take(id) = &job.source {
+        let (_, stamp) = id.split_once('-')?;
+        return stamp.strip_prefix("v2-").unwrap_or(stamp).parse().ok();
     }
-    // Imported job IDs are random. Directory birth time survives pending-job reselection and final publication. Older filesystems may only expose the manifest's timestamp.
+    // Imported job IDs are random. Its own directory was created at submission; the manifest can be rewritten at completion and is never a start timestamp.
     let dir = root.join("transcription-jobs").join(&job.id);
     fs::symlink_metadata(&dir)
         .and_then(|m| m.created())
-        .or_else(|_| fs::symlink_metadata(dir.join("job.json"))?.modified())
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos())
+        .map(|d| d.as_nanos())
+}
+
+pub(crate) fn measured_source(
+    job: &Job,
+    takes: &std::collections::BTreeMap<String, recording::Take>,
+) -> (Kind, Option<f64>) {
+    let JobSource::Take(id) = &job.source else {
+        return (Kind::Import, None);
+    };
+    let kind = match id.split('-').next() {
+        Some("dictation" | "notes" | "agentic") => Kind::Writing,
+        _ => Kind::OtherLive,
+    };
+    let seconds = job
+        .recorded_duration
+        .filter(|d| !d.is_zero())
+        .map(|d| d.as_secs_f64())
+        .or_else(|| {
+            let summary = takes.get(id)?.summary?;
+            (summary.frames > 0 && summary.format.sample_rate > 0)
+                .then(|| summary.frames as f64 / f64::from(summary.format.sample_rate))
+        });
+    (kind, seconds)
+}
+
+pub(crate) fn observe_completion(
+    session: &mut Arc<Activity>,
+    root: &Path,
+    job: &Job,
+    takes: &std::collections::BTreeMap<String, recording::Take>,
+    text: &str,
+) {
+    let (kind, seconds) = measured_source(job, takes);
+    let day = submission_nanos(root, job).and_then(local_start_day);
+    record_result(Arc::make_mut(session), day, kind, seconds, text);
+}
+
+fn record_result(
+    activity: &mut Activity,
+    day: Option<Day>,
+    kind: Kind,
+    seconds: Option<f64>,
+    text: &str,
+) {
+    let words = if kind == Kind::Writing {
+        text.split_whitespace().count()
+    } else {
+        0
+    };
+    activity.record(day, kind, words, seconds);
 }
 
 fn retained_result(store: &JobStore, id: &str) -> io::Result<JobResult> {
@@ -118,6 +170,9 @@ fn retained_result(store: &JobStore, id: &str) -> io::Result<JobResult> {
         .result(id)?
         .ok_or_else(|| io::Error::other("The transcript was not retained or has expired."))
 }
+
+#[cfg(test)]
+mod statistics_tests;
 
 fn preview(text: &str) -> String {
     let mut chars = single_line(text);
@@ -149,7 +204,7 @@ pub(crate) enum ReadRequest {
         imports_only: bool,
         include_audio: bool,
     },
-    Statistics(Arc<[Entry]>),
+    Statistics(Arc<[Entry]>, Arc<Activity>),
     Open {
         id: String,
         title: String,
@@ -282,14 +337,18 @@ impl ReadRequest {
                     unavailable,
                 })
             }
-            Self::Statistics(entries) => {
+            Self::Statistics(entries, session) => {
                 let catalog = Arc::downgrade(&entries);
                 if let Some((saved, totals)) = &cache.totals
                     && saved.ptr_eq(&catalog)
                 {
-                    return Ok(Update::Statistics(totals.clone()));
+                    return Ok(Update::Statistics(WritingStatistics {
+                        session,
+                        ..totals.clone()
+                    }));
                 }
                 let mut totals = WritingStatistics::default();
+                let mut retained = Activity::default();
                 for entry in entries.iter() {
                     if stopped.load(Ordering::Relaxed) {
                         break;
@@ -302,26 +361,33 @@ impl ReadRequest {
                             continue;
                         }
                     };
-                    if entry.imported {
-                        totals.imports += 1;
+                    let kind = if entry.imported {
+                        Kind::Import
+                    } else if entry.personal {
+                        Kind::Writing
                     } else {
-                        totals.live_takes += 1;
-                    }
-                    if entry.personal {
-                        let words = result.corrected.split_whitespace().count();
-                        if words > 0 {
-                            totals.writing_takes += 1;
-                            totals.writing_words += words;
-                            if let Some(seconds) = entry.seconds {
-                                totals.timed_words += words;
-                                totals.recorded_seconds += seconds;
-                            }
-                        }
-                    }
+                        Kind::OtherLive
+                    };
+                    record_result(
+                        &mut retained,
+                        entry.day,
+                        kind,
+                        entry.seconds,
+                        &result.corrected,
+                    );
                 }
+                let counts = retained.report(Period::All, today()).total;
+                totals.live_takes = counts.live_takes;
+                totals.imports = counts.imports;
+                totals.writing_takes = counts.writing_takes;
+                totals.writing_words = counts.writing_words;
+                totals.timed_words = counts.timed_words;
+                totals.recorded_seconds = counts.recorded_seconds;
+                totals.retained = Arc::new(retained);
                 if totals.unavailable == 0 {
                     cache.totals = Some((catalog, totals.clone()));
                 }
+                totals.session = session;
                 Ok(Update::Statistics(totals))
             }
             Self::Open { id, title, queued } => {
@@ -364,18 +430,12 @@ impl ReadRequest {
                 id,
                 track,
                 destination,
-            } => {
-                let mut source = retention::open_audio(root, &id, track, now())?
-                    .ok_or_else(|| io::Error::other("Audio was not retained or has expired."))?;
-                let parent = destination
-                    .parent()
-                    .ok_or_else(|| io::Error::other("Select a local destination."))?;
-                let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-                io::copy(&mut source, staged.as_file_mut())?;
-                staged.as_file().sync_all()?;
-                staged.persist_noclobber(destination)?;
-                Ok(Update::Notice("Retained audio exported.".into()))
-            }
+            } => Ok(match export_track(root, &id, track, &destination) {
+                Ok(()) => Update::Notice("Retained audio exported.".into()),
+                Err(e) => Update::TrackExportError(format!(
+                    "Could not export audio to {}: {e}", destination.display()
+                )),
+            }),
             Self::Copy(id) => {
                 copy(&delivery_text(store, &id)?)?;
                 Ok(Update::Notice("Transcript copied.".into()))
@@ -400,6 +460,19 @@ fn delivery_text(store: &JobStore, id: &str) -> io::Result<String> {
     Ok(text)
 }
 
+fn export_track(root: &Path, id: &str, track: u16, destination: &Path) -> io::Result<()> {
+    let mut source = retention::open_audio(root, id, track, now())?
+        .ok_or_else(|| io::Error::other("Audio was not retained or has expired."))?;
+    let parent = destination
+        .parent()
+        .ok_or_else(|| io::Error::other("Select a local destination."))?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    io::copy(&mut source, staged.as_file_mut())?;
+    staged.as_file().sync_all()?;
+    staged.persist_noclobber(destination)?;
+    Ok(())
+}
+
 /// One reader bounds concurrent parsing to one transcript and leaves the capture controller free to accept Stop while a large library is searched.
 pub(crate) fn run_reader(
     root: &Path,
@@ -411,8 +484,10 @@ pub(crate) fn run_reader(
 ) {
     let mut cache = ReadCache::default();
     for (store, request) in inbox {
-        if stopped.load(Ordering::Relaxed) {
-            break;
+        // An accepted export owns one write attempt. Drain those in FIFO order even after Quit; do not replay a clipboard action or start more UI work.
+        let export = matches!(request, ReadRequest::ExportTrack { .. });
+        if !export && stopped.load(Ordering::Relaxed) {
+            continue;
         }
         let cancelled = match &request {
             ReadRequest::Search { cancelled, .. } if cancelled.load(Ordering::Relaxed) => continue,
@@ -441,8 +516,9 @@ pub(crate) fn run_reader(
         if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             continue;
         }
-        if !stopped.load(Ordering::Relaxed) && ui.send(update).is_err() {
-            break;
+        if (export || !stopped.load(Ordering::Relaxed)) && ui.send(update).is_err() {
+            stopped.store(true, Ordering::Relaxed);
+            continue;
         }
         if let Some(id) = detail
             && !stopped.load(Ordering::Relaxed)

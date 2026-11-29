@@ -97,13 +97,16 @@ fn appearance_and_hud_size_survive_restart_without_touching_controller_settings(
     let mut prefs = Preferences::load(root).unwrap();
     assert_eq!(prefs.appearance(), None);
     assert_eq!(prefs.hud_scale(), 1.0);
+    assert!(prefs.collapse_hud());
     prefs
         .update(Message::Theme(ThemeChoice::Dark), root)
         .unwrap();
     prefs.update(Message::HudScale(175), root).unwrap();
+    prefs.update(Message::CollapseHud(false), root).unwrap();
     let reopened = Preferences::load(root).unwrap();
     assert_eq!(reopened.appearance(), Some(true));
     assert_eq!(reopened.hud_scale(), 1.75);
+    assert!(!reopened.collapse_hud());
     assert_eq!(fs::read(service).unwrap(), b"service owns this file");
 }
 
@@ -233,6 +236,7 @@ fn device_refresh_uses_confirmed_audio_or_text_and_ignores_unsaved_consent() {
             mode: mode.into(),
             active: false,
             can_start: false,
+            can_stop: false,
             can_edit_notes: false,
             status: String::new(),
         });
@@ -261,6 +265,7 @@ fn microphone_picker_uses_confirmed_unambiguous_sources_and_guards_capture() {
         mode: "Dictation".into(),
         active: false,
         can_start: editable,
+        can_stop: !editable,
         can_edit_notes: editable,
         status: String::new(),
     };
@@ -288,6 +293,7 @@ fn note_format_round_trips_literal_backslashes_and_line_breaks() {
         mode: "Notes".into(),
         active: false,
         can_start: true,
+        can_stop: false,
         can_edit_notes: true,
         status: String::new(),
     });

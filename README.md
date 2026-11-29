@@ -9,13 +9,21 @@ Utterlane is a local-first desktop transcription application under development. 
 
 The mockup is a design reference. Its recording, model, import, clipboard and operating-system interactions are demonstrations; they do not establish native capability or crash durability.
 
+## Run the desktop app
+
+From the repository root, run `cargo run --locked --manifest-path crates/iced-app/Cargo.toml`. This opens the native Rust + Iced workspace. To use a separate local workspace without registering global shortcuts or a tray item, append `-- --data-dir "PATH/TO/WORKSPACE" --no-shortcuts --no-tray`.
+
+Open **Settings → Models** to select an installed CrispASR executable and compatible speech model. A model is not required to start recording with retention enabled. Completed text, pending imports, and interrupted recordings are accessible separately. With both retention choices off in Lecture, captions are temporary: stopping or closing the process leaves no recording to recover. Meeting speaker labels are optional.
+
+Floating controls and global shortcuts depend on the window system. The app keeps recording and exposes Stop in the workspace if desktop integration is unavailable. See the [native acceptance record](docs/superpowers/plans/2026-11-29-iced-desktop.md#native-recovery-checkpoint) for what has been exercised on each desktop.
+
 ## Source and distribution licenses
 
 The platform adapter in `crates/platform-actions` is licensed under [GPL-3.0-only](licenses/GPL-3.0-only.txt). Other original production code, including the Rust + Iced interface, is available separately under [Apache-2.0](crates/LICENSE-APACHE). The linked Utterlane graphical application is distributed under GPL-3.0-only. When distributing that executable, provide the corresponding source for that build under the GPL and preserve the applicable license and attribution notices. This distinction does not change the licenses of independent dependencies, artwork, CrispASR, or model weights.
 
 ## Running the native command-line build
 
-With Rust and Cargo installed, run `cargo run --manifest-path crates/desktop/Cargo.toml -- --help`. This executable is a companion to the graphical workspace in `crates/app`; it does not open the tray or register shortcuts. Without a command it lists saved takes and pending jobs without opening the microphone or starting a model. Use `--data-dir DIR` **before** a command to select an isolated workspace. The default is under the current user’s local application data.
+With Rust and Cargo installed, run `cargo run --locked --manifest-path crates/desktop/Cargo.toml -- --help`. This executable is a companion to the graphical workspace in `crates/iced-app`; it does not open the tray or register shortcuts. Without a command it lists saved takes and pending jobs without opening the microphone or starting a model. Use `--data-dir DIR` **before** a command to select an isolated workspace. The default is under the current user's local application data.
 
 | Action | Command after Cargo’s `--` |
 | --- | --- |
@@ -27,8 +35,11 @@ With Rust and Cargo installed, run `cargo run --manifest-path crates/desktop/Car
 | Import WAV files and read committed text | `import "FILE_OR_FOLDER"`, `jobs`, `result JOB_ID` |
 | Set the Markdown Notes destination | `notes configure notebook "EXISTING.md" [PREFIX [SEPARATOR]]` or `notes configure folder "DIR" [PREFIX]`; `{date}` and `{time}` refer to capture start |
 | Record a Markdown note | `notes record`; `notes text TAKE_ID` reads the prepared note if the destination rejects delivery |
+| Abandon a Notes retry | `notes skip TAKE_ID --confirm` releases its place in notebook order and keeps staged text. `notes discard TAKE_ID --confirm` also removes its private retry copies. Neither edits the destination Markdown. |
 
-The source journal remains in the private workspace until explicitly discarded. `discard TAKE_ID --confirm` removes that journal, including its committed segments; it does not remove previously exported files or a separate transcription result. An imported file must remain available until its job succeeds. A retry of the same saved take reuses its job and any committed result.
+The graphical app can release its own recovery journals after a clean Stop, confirmed text delivery and completion of the requested archival and speaker work. Uncertain or interrupted journals remain available. `discard TAKE_ID --confirm` removes that journal, including its committed segments; it does not remove previously exported files or a separate transcription result. An imported file must remain available until its job succeeds. A retry of the same saved take reuses its job and any committed result. With transcript History off, explicit CLI transcription is available only for a verified nonempty versioned capture originally retained as audio only. Its transcript is printed to stdout without saving text in History.
+
+For older recordings with neither a job nor a capture-time retention receipt, current preferences do not authorize new History copies. With History enabled, `transcribe TAKE_ID` prints the legacy result for this invocation. On first submission, `transcribe TAKE_ID --keep-text-one-hour` explicitly retains text for later retrieval or delivery of a prepared Note. The graphical workspace instead exposes temporary text in **Session results**, with explicit Open, Copy and Save actions. Confirmed Markdown deliveries keep a receipt for safe retries and remove the extra private text copies.
 
 ## What has been exercised
 

@@ -22,6 +22,10 @@ use iced::Element;
 use style::Colors;
 use utterlane_controller::service::WritingStatistics;
 
+pub(crate) fn result_transcript(value: &str, dark: bool) -> Element<'_, Action> {
+    transcript::result(value, Colors::new(dark))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Page {
     #[default]
@@ -61,7 +65,8 @@ pub enum Action {
     Settings,
     Hud,
     Tray,
-    StartStop,
+    Start,
+    Stop,
     Mode(String),
     /// A retained result's stable ID, never the displayed title or a list index.
     Open(String),
@@ -71,6 +76,7 @@ pub enum Action {
     CopyHome,
     GuideTo(usize),
     GuideBack,
+    StatisticsFilter(statistics::Filters),
 }
 
 pub struct ViewState {
@@ -81,6 +87,7 @@ pub struct ViewState {
     pub expanded: bool,
     pub mode: String,
     pub active: bool,
+    pub can_stop: bool,
     pub can_start: bool,
     pub capture_status: String,
     /// Only a Home-originating take belongs in this field.
@@ -103,6 +110,7 @@ pub struct ViewState {
     pub guide: Guide,
     /// `None` means the retained-results reader has not supplied a snapshot.
     pub statistics: Option<WritingStatistics>,
+    pub statistics_filters: statistics::Filters,
 }
 
 impl Default for ViewState {
@@ -113,6 +121,7 @@ impl Default for ViewState {
             expanded: false,
             mode: "Dictation".into(),
             active: false,
+            can_stop: false,
             can_start: false,
             capture_status: String::new(),
             home_text: String::new(),
@@ -129,6 +138,7 @@ impl Default for ViewState {
             home_status: String::new(),
             guide: Guide::default(),
             statistics: None,
+            statistics_filters: Default::default(),
         }
     }
 }
@@ -155,11 +165,11 @@ impl ViewState {
     }
 
     fn record_enabled(&self) -> bool {
-        self.active || self.can_start
+        self.can_stop || self.can_start
     }
 
     fn mode_enabled(&self) -> bool {
-        !self.active
+        !self.can_stop
     }
 
     pub fn can_copy_home(&self) -> bool {

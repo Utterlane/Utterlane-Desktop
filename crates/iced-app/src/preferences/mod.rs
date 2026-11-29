@@ -2,6 +2,7 @@
 
 mod diagnostics;
 mod hotkeys;
+mod reminders;
 mod retention;
 mod routes;
 mod storage;
@@ -10,6 +11,7 @@ mod tests;
 mod view;
 
 pub use diagnostics::{DiagnosticFailure, TransferStage};
+pub use reminders::ReminderAction;
 use iced::widget::text_editor;
 use platform_actions::{Bindings, Chord, Shortcut};
 pub use retention::RetentionMessage;
@@ -54,7 +56,9 @@ pub enum Message {
     ExportDiagnostics,
     Theme(ThemeChoice),
     HudScale(u16),
+    CollapseHud(bool),
     HourlyReminders(bool),
+    Reminder(ReminderAction),
     EditHotkey(Shortcut),
     DefaultHotkey(Shortcut),
     HotkeyPressed(iced::keyboard::Key, iced::keyboard::Modifiers),
@@ -86,6 +90,9 @@ pub enum Message {
 
 pub enum Effect {
     None,
+    Notify(u64, platform_actions::reminders::Command),
+    ClearDesktopReminder,
+    ClearTestReminder,
     Close,
     CopyDiagnostics(String),
     ExportDiagnostics(String),
@@ -114,6 +121,7 @@ pub struct CatalogEntry {
 #[derive(Default)]
 pub struct Preferences {
     section: Section,
+    reminders: reminders::Reminders,
     diagnostics: diagnostics::SessionLog,
     reviewed_log: Option<text_editor::Content>,
     diagnostic_feedback: Option<&'static str>,
@@ -171,6 +179,10 @@ impl Preferences {
         f32::from(self.saved.unwrap_or_default().hud_percent) / 100.0
     }
 
+    pub fn collapse_hud(&self) -> bool {
+        self.ui_choice().collapse_hud
+    }
+
     pub fn hourly_reminders(&self) -> bool {
         self.saved.unwrap_or_default().hourly_reminders
     }
@@ -191,10 +203,6 @@ impl Preferences {
         }
         self.section = section;
         self.error = None;
-    }
-
-    pub fn show_models(&mut self) {
-        self.show(Section::Models);
     }
 
     /// Optional status from the actual platform registration attempt; mere existence of a binding is never evidence of registration.
@@ -314,6 +322,7 @@ impl Preferences {
 
     fn apply(&mut self, msg: Message, root: &Path) -> io::Result<Effect> {
         match msg {
+            Message::Reminder(action) => return self.reminder_action(action, root),
             Message::ReviewDiagnostics => {
                 if self.section == Section::Engine {
                     self.reviewed_log =
@@ -375,6 +384,11 @@ impl Preferences {
             Message::Theme(theme) => {
                 let mut next = self.ui_choice();
                 next.appearance = theme;
+                return self.save_ui(next, root);
+            }
+            Message::CollapseHud(enabled) => {
+                let mut next = self.ui_choice();
+                next.collapse_hud = enabled;
                 return self.save_ui(next, root);
             }
             Message::HudScale(scale) => {
@@ -539,6 +553,9 @@ impl Preferences {
         self.saved = Some(next);
         self.report_sync_warning(warning);
         self.ui_draft = None;
+        if update_reminders && !next.hourly_reminders {
+            self.reset_reminder_feedback();
+        }
         Ok(if update_reminders {
             Effect::Request(Request::HourlyReminders(next.hourly_reminders))
         } else {

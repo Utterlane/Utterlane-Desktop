@@ -12,6 +12,39 @@ use utterlane_controller::service::{self, CaptureOrigin, Request, Row, Update};
 use utterlane_desktop::{app_data::AppData, notes::Destination};
 use workspace::{Action, Page};
 
+pub(crate) mod hud;
+#[cfg(target_os = "macos")]
+mod mac_hud;
+mod reminders;
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn quit_exits_even_if_the_service_ends_without_its_final_event() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, help: false,
+        });
+        assert!(app.runtime.is_none());
+        let (tx, requests) = mpsc::channel();
+        let worker = thread::spawn(move || assert!(matches!(requests.recv(), Ok(Request::Quit))));
+        app.runtime = Some(Runtime {
+            tx, updates: mpsc::channel().1, intents: mpsc::channel().1,
+            registration: None, platform: None, worker: Some(worker),
+        });
+        let _ = app.quit();
+        let worker = app.runtime.as_ref().unwrap().worker.as_ref().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !worker.is_finished() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(app.tick().units() > 0, "Quit must still dispatch an Iced exit task");
+    }
+}
+
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let options = launch::Options::parse(std::env::args_os().skip(1))?;
     if options.help {
@@ -21,15 +54,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     iced::daemon(move || App::boot(&options), App::update, App::view)
         .title(App::title)
         .subscription(App::subscriptions)
-        .theme(|app: &App, _| app.theme())
+        .theme(|app: &App, id| if app.hud == Some(id) { hud::theme(app.dark()) } else { app.theme() })
         .scale_factor(|app, id| {
             if app.hud == Some(id) {
-                app.prefs.hud_scale()
+                app.hud_scale()
             } else {
                 1.0
             }
         })
         .run()?;
+
     Ok(())
 }
 
@@ -72,12 +106,14 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+
         let _ = self.tx.send(Request::Quit);
         if let Some(platform) = self.platform.take() {
             let _ = platform.stop();
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+
         }
     }
 }
@@ -103,6 +139,7 @@ pub enum Message {
     Recent(bool, String),
     Closed(window::Id),
     DismissReminder,
+    StopReminder,
     CompletedImports,
     CopyText(String),
     Retry(String),
@@ -122,14 +159,16 @@ pub enum Message {
     DiagnosticResult(Result<Option<&'static str>, String>),
     CloseDetail,
     PickRecents,
-    MoveHud,
+    HudEvent(window::Id, hud::Event),
     HideHud,
     HudShown(window::Id, Result<(), String>),
     SaveTrack(String, u16),
     OpenQueued(String),
+    SessionResults(bool),
     CopyDetail,
     SaveDetail,
-    HudRecord,
+    HudStart,
+    HudStop,
     Restore,
     Error(String),
     LabelSpeakers(String),
@@ -158,6 +197,7 @@ pub struct Search {
     pub imports_only: bool,
     pub has_more: bool,
     pub unavailable: usize,
+    pub first_older: Option<usize>,
     pending: Option<u64>,
     append: bool,
 }
@@ -165,6 +205,45 @@ pub struct Search {
 impl Search {
     pub fn loading(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// Only move keyboard focus for a page the user explicitly requested. A newer search can replace a request while its worker is reading an old result.
+    fn finish_page(&mut self, request: u64, rows: Vec<Row>, has_more: bool, unavailable: usize) -> bool {
+        if self.pending != Some(request) {
+            return false;
+        }
+        self.pending = None;
+        if !self.append {
+            self.rows.clear();
+        }
+        self.first_older = (self.append && !rows.is_empty()).then_some(self.rows.len());
+        self.rows.extend(rows);
+        self.has_more = has_more;
+        self.unavailable = unavailable;
+        self.first_older.is_some()
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_explicit_page_request_reveals_the_first_new_match() {
+        let row = |id: &str| (id.to_owned(), id.to_owned(), "A full result".to_owned());
+        let mut search = Search::default();
+        search.pending = Some(11);
+        assert!(!search.finish_page(11, vec![row("latest"), row("second")], true, 1));
+        search.pending = Some(13);
+        search.append = true;
+        assert!(!search.finish_page(12, vec![row("stale")], false, 5));
+        assert_eq!(search.rows.len(), 2);
+        assert!(search.finish_page(13, vec![row("older")], false, 1));
+        assert_eq!(search.first_older, Some(2));
+        assert_eq!(search.rows[2].0, "older");
+        assert!(!search.has_more);
+        assert!(!search.finish_page(13, vec![row("duplicate")], false, 0));
+        assert_eq!(search.rows.len(), 3);
     }
 }
 
@@ -199,6 +278,9 @@ pub struct App {
     root: PathBuf,
     main: window::Id,
     hud: Option<window::Id>,
+    hud_state: hud::State,
+    #[cfg(target_os = "macos")]
+    mac_hud: Option<mac_hud::FloatingPanel>,
     settings: Option<window::Id>,
     picker: Option<window::Id>,
     picker_target: Option<Target>,
@@ -213,6 +295,8 @@ pub struct App {
     pub recovery: Recovery,
     pub detail: Option<Detail>,
     pub queue: Vec<Row>,
+    pub session_results: Vec<(String, String)>,
+    pub viewing_session: bool,
     pub history: Search,
     pub recents: Search,
     sequence: u64,
@@ -221,6 +305,7 @@ pub struct App {
     pub levels: Vec<u8>,
     pub warning: Option<String>,
     pub reminder: Option<u64>,
+    reminder_client: Option<platform_actions::reminders::Client>,
     pub platform_notice: String,
     pub shortcut_notice: String,
     transfer: Option<Receiver<models::Progress>>,
@@ -279,6 +364,9 @@ impl App {
                 root,
                 main,
                 hud: None,
+                hud_state: hud::State::default(),
+                #[cfg(target_os = "macos")]
+                mac_hud: None,
                 settings: None,
                 picker: None,
                 picker_target: None,
@@ -293,6 +381,8 @@ impl App {
                 recovery: Recovery::default(),
                 detail: None,
                 queue: vec![],
+                session_results: vec![],
+                viewing_session: false,
                 history: Search::default(),
                 recents: Search::default(),
                 sequence: 0,
@@ -301,6 +391,7 @@ impl App {
                 levels: vec![],
                 warning: None,
                 reminder: None,
+                reminder_client: None,
                 platform_notice: String::new(),
                 shortcut_notice: String::new(),
                 transfer: None,
@@ -366,7 +457,7 @@ impl App {
         });
     }
 
-    fn dark(&self) -> bool {
+    pub(crate) fn dark(&self) -> bool {
         self.prefs.appearance().unwrap_or(self.system_dark)
     }
     fn theme(&self) -> Theme {
@@ -414,6 +505,13 @@ impl App {
                     repeat: false,
                     ..
                 }) => Some(Message::Key(id, key, modifiers)),
+                iced::Event::Window(window::Event::Moved(p)) => Some(Message::HudEvent(id,hud::Event::Moved(p))),
+                iced::Event::Window(window::Event::Rescaled(_)) => Some(Message::HudEvent(id,hud::Event::Rescaled)),
+                iced::Event::Window(window::Event::Focused) => Some(Message::HudEvent(id,hud::Event::Keyboard(true))),
+                iced::Event::Window(window::Event::Unfocused) => Some(Message::HudEvent(id,hud::Event::Keyboard(false))),
+                iced::Event::Mouse(iced::mouse::Event::CursorEntered) => Some(Message::HudEvent(id,hud::Event::Hover(true))),
+                iced::Event::Mouse(iced::mouse::Event::CursorLeft) => Some(Message::HudEvent(id,hud::Event::Hover(false))),
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Message::HudEvent(id,hud::Event::Release)),
                 _ => None,
             }),
         ])
@@ -430,6 +528,8 @@ impl App {
         }
         let body = if self.detail.is_some() {
             surfaces::detail(self)
+        } else if self.viewing_session {
+            surfaces::session_results(&self.session_results)
         } else {
             match self.workspace.page {
                 Page::History => surfaces::search(&self.history, false),
@@ -463,6 +563,8 @@ impl App {
         search.append = more;
         if !more {
             search.rows.clear();
+            search.first_older = None;
+            search.has_more = false;
         }
         let request_id = self.sequence;
         let query = search.query.clone();
@@ -487,20 +589,20 @@ impl App {
         };
         self.send(request);
     }
+    #[cfg(not(target_os = "macos"))]
     fn open_hud(&mut self) -> Task<Message> {
-        if self.hud.is_some() {
-            return Task::none();
+        if let Some(id) = self.hud {
+            return self.hud_event(id,hud::Event::Show);
         }
         let scale = self.prefs.hud_scale();
-        let width = if self.workspace.mode == "Lecture" {
-            540.0
-        } else {
-            440.0
-        };
+        let (size,position) = self.hud_state.initial_window(self.workspace.mode == "Lecture",scale);
+        self.hud_state.reopen();
         let (id, open) = window::open(window::Settings {
-            size: Size::new(width * scale, 108.0 * scale),
+            size,
             visible: false,
-            min_size: Some(Size::new(260.0, 52.0)),
+            transparent: true,
+            position,
+            min_size: Some(Size::new(28.0 * scale, 28.0 * scale)),
             decorations: false,
             level: window::Level::AlwaysOnTop,
             exit_on_close_request: false,
@@ -579,6 +681,7 @@ impl App {
             .chain(window::gain_focus(self.main))
     }
     fn quit(&mut self) -> Task<Message> {
+
         if self.quitting {
             return Task::none();
         }
@@ -588,6 +691,7 @@ impl App {
             .is_some_and(|r| r.tx.send(Request::Quit).is_ok())
         {
             self.quitting = true;
+
             self.workspace.notice = "Closing · preserving audio and finishing active work".into();
             self.restore()
         } else {
@@ -666,27 +770,60 @@ impl App {
                 self.levels = levels;
                 self.warning = warning;
             }
-            Update::HourlyReminder(hour) => self.reminder = Some(hour),
+            Update::HourlyReminder(hour) => {
+                if let Some((hour, desktop)) = self.prefs.recording_reminder(hour) {
+                    // An OS submission acknowledgment cannot establish that the user saw it. Keep Stop reachable without showing or focusing any window.
+                    self.reminder = Some(hour);
+                    if let Some(preferences::Effect::Notify(sequence, command)) = desktop {
+                        self.notify_reminder(sequence, command);
+                    }
+                }
+            }
             Update::Notice(text) => self.workspace.notice = text,
+            Update::TrackExportError(text) => {
+                // Closing can deliver the error and Quit in one UI tick. Keep the explanation visible until dismissed.
+                if self.quitting {
+                    rfd::MessageDialog::new()
+                        .set_level(rfd::MessageLevel::Error)
+                        .set_title("Audio export")
+                        .set_description(&text)
+                        .show();
+                }
+                self.workspace.notice = text;
+            }
+            Update::SessionResults(rows) => {
+                if self.detail.as_ref().is_some_and(|d| d.id.starts_with("joined-") && !rows.iter().any(|(id, _)| id == &d.id)) {
+                    self.detail = None;
+                    self.workspace.notice = "A source transcript is no longer available. Reopen the remaining takes individually.".into();
+                }
+                self.session_results = rows;
+            }
             Update::Capture {
                 mode,
                 active,
+                can_stop,
                 can_start,
                 status,
                 ..
             } => {
-                if !active {
-                    self.reminder = None;
+                if !active && self.workspace.active {
+                    self.clear_reminder();
                 }
+                self.prefs.reminder_capture(active);
                 if let Some(routes) = self.prefs.selected_route_label(&mode) {
                     self.workspace.route_name = routes;
                 }
                 self.workspace.mode = mode;
                 self.workspace.active = active;
+                self.workspace.can_stop = can_stop;
                 self.workspace.can_start = can_start;
                 self.workspace.capture_status = status;
             }
             Update::Catalog { completed, queue } => {
+                self.hud_state.catalog(&queue);
+                if self.workspace.page == Page::Statistics {
+                    self.send(Request::Statistics);
+                }
                 self.workspace.history = completed;
                 self.workspace.history_loaded = true;
                 self.queue = queue;
@@ -703,17 +840,13 @@ impl App {
                 has_more,
                 unavailable,
             } => {
-                for search in [&mut self.history, &mut self.recents] {
-                    if search.pending == Some(request_id) {
-                        if !search.append {
-                            search.rows.clear();
-                        }
-                        search.rows.extend(rows);
-                        search.pending = None;
-                        search.has_more = has_more;
-                        search.unavailable = unavailable;
-                        break;
-                    }
+                let picker = self.recents.pending == Some(request_id);
+                let search = if picker { &mut self.recents } else { &mut self.history };
+                if search.finish_page(request_id, rows, has_more, unavailable)
+                    && (picker && self.picker.is_some() || !picker && self.workspace.page == Page::History)
+                {
+                    let id = if picker { "recents-first-older" } else { "history-first-older" };
+                    return iced::widget::operation::focus(id).chain(workspace::reveal_focus());
                 }
             }
             Update::PickedTranscript {
@@ -852,7 +985,10 @@ impl App {
                 };
             }
             Update::ShowHud => return self.open_hud(),
-            Update::Quit => return iced::exit(),
+            Update::Quit => {
+
+                return iced::exit();
+            }
             _ => {}
         }
         Task::none()
@@ -892,23 +1028,43 @@ impl App {
         Task::none()
     }
     fn tick(&mut self) -> Task<Message> {
+        if let Some(client) = &self.reminder_client {
+            for (sequence, outcome) in client.results() {
+                self.prefs.reminder_result(sequence, outcome);
+            }
+        }
         let progress = self.transfer.as_ref().and_then(|rx| rx.try_iter().last());
         if let Some(p) = progress {
             let _ = self.update(Message::ModelProgress(p));
         }
         let Some(runtime) = &self.runtime else {
-            return Task::none();
+            return self.sync_hud();
         };
-        if runtime.worker.as_ref().is_some_and(|w| w.is_finished()) && !self.quitting {
+        let finished = runtime.worker.as_ref().is_some_and(|w| w.is_finished());
+        let updates: Vec<_> = runtime.updates.try_iter().take(64).collect();
+        if finished && updates.is_empty() {
+            // The worker may unwind after accepting Quit. First drain its existing messages, including the outcome of any explicit export.
+            if self.quitting {
+
+                return iced::exit();
+            }
+            if self.workspace.active {
+                self.clear_reminder();
+                self.prefs.reminder_capture(false);
+            }
             self.workspace.can_start = false;
+            self.workspace.can_stop = false;
             self.workspace.active = false;
             self.workspace.notice =
                 "Workspace service stopped. Reopen to inspect saved audio.".into();
+            return self.sync_hud();
         }
-        let updates: Vec<_> = runtime.updates.try_iter().take(64).collect();
         let intents: Vec<_> = runtime.intents.try_iter().take(16).collect();
         let mut tasks: Vec<_> = updates.into_iter().map(|u| self.service_event(u)).collect();
         tasks.extend(intents.into_iter().map(|i| self.platform_event(i)));
+        #[cfg(target_os = "macos")]
+        tasks.extend(self.mac_panel_updates());
+        tasks.push(self.sync_hud());
         Task::batch(tasks)
     }
     fn pick(&self, kind: Pick) -> Task<Message> {
@@ -1089,6 +1245,7 @@ impl App {
         match action {
             Action::Navigate(page) => {
                 self.detail = None;
+                self.viewing_session = false;
                 self.workspace.navigate(page);
                 if page == Page::History {
                     self.refresh_search(false, false);
@@ -1108,11 +1265,8 @@ impl App {
                     window::minimize(self.main, true)
                 };
             }
-            Action::StartStop => self.send(if self.workspace.active {
-                Request::Stop
-            } else {
-                Request::StartFrom(CaptureOrigin::Home)
-            }),
+            Action::Start => self.send(Request::StartFrom(CaptureOrigin::Home)),
+            Action::Stop => self.send(Request::Stop),
             Action::Mode(mode) => self.send(Request::Mode(mode)),
             Action::Open(id) => self.send(Request::Open(id)),
             Action::ImportFiles => return self.pick(Pick::Files),
@@ -1147,6 +1301,7 @@ impl App {
             }
             Action::GuideTo(step) => self.workspace.guide.go_to(step),
             Action::GuideBack => self.workspace.guide.back(),
+            Action::StatisticsFilter(filters) => self.workspace.statistics_filters = filters,
         }
         Task::none()
     }
@@ -1188,12 +1343,14 @@ impl App {
             Message::Tick => return self.tick(),
             Message::Theme(mode) => self.system_dark = mode == iced::theme::Mode::Dark,
             Message::Resize(id, size) => {
+                if self.hud == Some(id) { self.hud_resized(size); }
                 if id == self.main {
                     self.workspace.width = size.width;
                 }
             }
             Message::Close(id) => return self.close(id),
             Message::Key(id, key, mods) => {
+                if let Some(task) = self.hud_key(id,&key,mods) { return task; }
                 if key == keyboard::Key::Named(keyboard::key::Named::Tab) {
                     let focus = if mods.shift() {
                         iced::widget::operation::focus_previous()
@@ -1214,7 +1371,7 @@ impl App {
                     return self.close(id);
                 } else {
                     if self.recovery.confirming.take().is_none() && !self.workspace.close_drawer() {
-                        self.detail = None;
+                        if self.detail.take().is_none() { self.viewing_session = false; }
                     }
                 }
             }
@@ -1226,7 +1383,21 @@ impl App {
                         return self.close(id);
                     }
                 }
-                Ok(preferences::Effect::Request(req)) => self.send(req),
+                Ok(preferences::Effect::Notify(sequence, command)) => self.notify_reminder(sequence, command),
+                Ok(preferences::Effect::ClearTestReminder) => {
+                    if self.reminder.is_none() {
+                        self.clear_reminder();
+                    }
+                }
+                Ok(preferences::Effect::ClearDesktopReminder) => {
+                    if let Some(client) = &self.reminder_client { client.clear(); }
+                }
+                Ok(preferences::Effect::Request(req)) => {
+                    if matches!(req, Request::HourlyReminders(false)) {
+                        self.clear_reminder();
+                    }
+                    self.send(req);
+                }
                 Ok(preferences::Effect::PickModel) => return self.pick(Pick::Model),
                 Ok(preferences::Effect::PickSpeakerModel) => {
                     return self.model_task(ModelAction::SelectSpeaker);
@@ -1306,7 +1477,10 @@ impl App {
                 self.history.imports_only = true;
                 return self.workspace_action(Action::Navigate(Page::History));
             }
-            Message::DismissReminder => self.reminder = None,
+            Message::DismissReminder => self.clear_reminder(),
+            Message::StopReminder => {
+                if self.reminder.is_some() && self.workspace.active { self.send(Request::Stop); }
+            }
             Message::ImportFolder => return self.pick(Pick::ImportFolder),
             Message::Recent(in_picker, id) => {
                 if in_picker {
@@ -1389,11 +1563,7 @@ impl App {
             },
             Message::CloseDetail => self.detail = None,
             Message::PickRecents => return self.open_picker(false, None, None),
-            Message::MoveHud => {
-                if let Some(id) = self.hud {
-                    return window::drag(id);
-                }
-            }
+            Message::HudEvent(id,event) => return self.hud_event(id,event),
             Message::HideHud => {
                 if let Some(id) = self.hud {
                     return self.close(id);
@@ -1405,9 +1575,11 @@ impl App {
                 );
                 return self.close(id);
             }
+            Message::HudShown(id,Ok(())) if self.hud==Some(id) => return self.hud_event(id,hud::Event::Ready),
             Message::HudShown(..) => {}
             Message::SaveTrack(id, track) => return self.pick(Pick::Track(id, track)),
             Message::OpenQueued(id) => self.send(Request::OpenQueued(id)),
+            Message::SessionResults(open) => self.viewing_session = open,
             Message::CopyDetail => {
                 if let Some(d) = &self.detail {
                     self.send(if d.queued {
@@ -1425,11 +1597,8 @@ impl App {
                     });
                 }
             }
-            Message::HudRecord => self.send(if self.workspace.active {
-                Request::Stop
-            } else {
-                Request::StartFrom(CaptureOrigin::Hud)
-            }),
+            Message::HudStart => self.send(Request::StartFrom(CaptureOrigin::Hud)),
+            Message::HudStop => self.send(Request::Stop),
             Message::Restore => return self.restore(),
             Message::Error(error) => {
                 self.prefs

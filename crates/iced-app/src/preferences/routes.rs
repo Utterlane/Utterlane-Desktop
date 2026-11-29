@@ -65,7 +65,13 @@ fn change(value: CapturePreference) -> Message {
 impl Preferences {
     pub fn selected_route_label(&self, mode: &str) -> Option<String> {
         let routes = self.routes.confirmed.as_ref()?.routes.get(mode)?;
-        Some(routes.iter().map(route_label).collect::<Vec<_>>().join(", "))
+        Some(
+            routes
+                .iter()
+                .map(route_label)
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
     }
 
     fn route_mode(&self) -> &str {
@@ -235,6 +241,19 @@ impl Preferences {
         .into()
     }
 
+    pub(super) fn final_decode_view(&self) -> Element<'_, Message> {
+        let Some(state) = &self.routes.confirmed else {
+            return hint("Waiting for final decoding settings…");
+        };
+        checkbox(state.final_decode)
+            .label("Run a full final decode after Stop")
+            .on_toggle_maybe(
+                (self.writable == Some(true))
+                    .then_some(|on| change(CapturePreference::FinalDecode(on))),
+            )
+            .into()
+    }
+
     pub(super) fn mode_options_view(&self) -> Element<'_, Message> {
         let Some(state) = &self.routes.confirmed else {
             return hint("Waiting for mode preferences…");
@@ -346,5 +365,28 @@ mod tests {
             Effect::Request(Request::CapturePreference(CapturePreference::Language(Some(lang)))) if lang == "fr"
         ));
         assert!(prefs.routes.confirmed.as_ref().unwrap().language.is_none());
+    }
+
+    #[test]
+    fn final_decode_changes_wait_for_a_confirmed_service_save() {
+        let mut prefs = Preferences {
+            writable: Some(true),
+            ..Default::default()
+        };
+        let change = || RouteMessage::Change(CapturePreference::FinalDecode(true));
+        assert!(prefs.apply_routes(change()).is_err());
+        prefs.routes.observe(&CapturePreferences::default());
+        assert!(matches!(
+            prefs.apply_routes(change()).unwrap(),
+            Effect::Request(Request::CapturePreference(CapturePreference::FinalDecode(
+                true
+            )))
+        ));
+        assert!(!prefs.routes.confirmed.as_ref().unwrap().final_decode);
+        prefs.routes.observe(&CapturePreferences {
+            final_decode: true,
+            ..Default::default()
+        });
+        assert!(prefs.routes.confirmed.as_ref().unwrap().final_decode);
     }
 }

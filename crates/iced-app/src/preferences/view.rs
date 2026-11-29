@@ -275,12 +275,7 @@ impl Preferences {
             Section::General => self.general(),
             Section::Hotkeys => self.hotkeys(),
             Section::Floating => self.floating(),
-            Section::Reminders => card("Hourly recording reminder", column![
-                iced::widget::checkbox(self.ui_choice().hourly_reminders)
-                    .label("Remind me every hour while recording")
-                    .on_toggle(Message::HourlyReminders),
-                hint("Applies to an ongoing live take. Imported audio and background transcription do not count.")
-            ]),
+            Section::Reminders => self.reminders_view(),
             Section::Capture => self.capture(),
             Section::Models => self.models(),
             Section::Vocabulary => self.vocabulary(),
@@ -335,6 +330,9 @@ impl Preferences {
         card(
             "HUD appearance",
             column![
+                iced::widget::checkbox(self.collapse_hud())
+                    .label("Collapse idle HUD to a green dot")
+                    .on_toggle(Message::CollapseHud),
                 heading("HUD scale", 14),
                 pick_list(
                     storage::SCALES.map(Percent),
@@ -440,6 +438,10 @@ impl Preferences {
                 "Speech recognition",
                 column![
                     self.language_view(),
+                    heading("Unload the model after it is idle for", 14),
+                    hint("Immediately · Fixed for the local command-line engine. Each recognition call exits and releases its model memory."),
+                    self.final_decode_view(),
+                    hint("A full pass can revise live text. With this off, a single-source recording can reuse saved captions if every frame is accounted for. Missing coverage still triggers a full pass. A captions-only Lecture has no saved audio to decode."),
                     row![
                         action("Engine status", Message::Navigate(Section::Engine), true),
                         action(
@@ -536,6 +538,7 @@ impl Preferences {
             "Local CrispASR engine",
             column![
                 hint(selection),
+                hint("This adapter runs one local process per decode. No model stays loaded between calls."),
                 heading("Executable", 14),
                 text(path).size(14),
                 heading("Live recognition", 14),
