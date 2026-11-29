@@ -19,6 +19,8 @@ Open **Settings → Models** to select an installed CrispASR executable and comp
 
 Floating controls and global shortcuts depend on the window system. The app keeps recording and exposes Stop in the workspace if desktop integration is unavailable. See the [native acceptance record](docs/superpowers/plans/2026-11-29-iced-desktop.md#native-recovery-checkpoint) for what has been exercised on each desktop.
 
+If you kept audio but not text and closed the app before reading a HUD result, open the take in **History** and choose **Transcribe retained audio for this session**. Then choose **Open session transcript** to read the words. This requires an unexpired primary audio track and a configured local model. It does not save text to History or send it to a previous destination.
+
 ## Source and distribution licenses
 
 The platform adapter in `crates/platform-actions` is licensed under [GPL-3.0-only](licenses/GPL-3.0-only.txt). Other original production code, including the Rust + Iced interface, is available separately under [Apache-2.0](crates/LICENSE-APACHE). The linked Utterlane graphical application is distributed under GPL-3.0-only. When distributing that executable, provide the corresponding source for that build under the GPL and preserve the applicable license and attribution notices. This distinction does not change the licenses of independent dependencies, artwork, CrispASR, or model weights.
