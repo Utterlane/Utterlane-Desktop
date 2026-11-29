@@ -28,6 +28,12 @@ The Rust source includes a command-line recorder and a headless workspace contro
 
 A damaged transcript is identified separately from a completed result. Inspecting it does not repair it or hide its recoverable take. For a damaged legacy result, explicit transcription or re-import retries from the source. Failed recognition leaves the damaged bytes in place; successful replacement preserves them under a unique `result.damaged-*.json` name in the private job directory. A damaged managed transcript is reported while eligible and is not overwritten by retry. See the [storage and jobs checkpoint](TODO.md#managed-storage-and-jobs-checkpoint) for how library callers can archive audio, expire payloads and release sealed tracks after delivery.
 
+## Headless workspace controller
+
+The [controller library](crates/app/headless/Cargo.toml) exposes the workspace through requests and updates. A host can defer and recover a take, search full retained text, export audio-only History entries, and deliver a corrected note to its original notebook. The controller schedules managed expiry and optional archival. After restart, it can finish releasing an enrolled group only when the job and its persisted release evidence allow it. The standalone recorder CLI has its own storage behavior, described above.
+
+The [controller checkpoint](TODO.md#production-headless-controller-checkpoint) records the offline Windows tests, including real speech recovery through both the controller and the CLI. No graphical workspace or installer is included.
+
 ## Verification and limits
 
 The [milestone ledger](TODO.md) distinguishes the tested source from outstanding native acceptance. On Windows, synthetic tests exercise bounded PCM delivery, interrupted-process recovery, Notes retry and measured level/word timing. The accelerated one-hour journal test verifies all 57,600,000 frames and the committed segment after killing its writer. This is process-death evidence; physical device buffers, power loss, speech accuracy, GUI behavior and other operating systems need their own checks. Final transcription currently accepts a single RIFF/WAVE input and cannot transcribe an arbitrarily long recoverable journal in one job.
@@ -36,6 +42,6 @@ Run `cargo test --locked --offline --manifest-path crates/desktop/Cargo.toml` wi
 
 ## Source and distribution licenses
 
-The first native recorder and headless controller checkpoint excluded the platform adapter. Its [source is now available separately](crates/platform-actions/Cargo.toml) under its original [GPL-3.0-only](licenses/GPL-3.0-only.txt) grant. The CLI and headless controller do not link it. Other original production sources retain their [Apache-2.0](crates/LICENSE-APACHE) grant.
+The original controller sources retain their [Apache-2.0](crates/LICENSE-APACHE) grant. The headless controller now links [platform-actions](crates/platform-actions/Cargo.toml), which retains its [GPL-3.0-only](licenses/GPL-3.0-only.txt) grant. The standalone recorder CLI does not link this adapter.
 
-Distribute an Utterlane application that links this adapter under GPL-3.0-only, with the corresponding source for that build and the applicable license and attribution notices. Dependencies, CrispASR, models and [Mobile-derived artwork](docs/mockup-design/README.md) retain their own terms. No engine, model weights or test recordings are distributed here.
+Distribute a linked executable, including a headless executable that incorporates this controller and adapter, under GPL-3.0-only with the corresponding source for that build and the applicable license and attribution notices. Other original production sources retain their Apache-2.0 grant. Dependencies, CrispASR, models and [Mobile-derived artwork](docs/mockup-design/README.md) retain their own terms. No engine, model weights or test recordings are distributed here.
