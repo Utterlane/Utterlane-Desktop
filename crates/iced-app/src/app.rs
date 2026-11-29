@@ -1101,8 +1101,8 @@ impl App {
                 let request = match kind {
                     Pick::Files => Request::Import(
                         dialog
-                            .set_title("Add WAV files")
-                            .add_filter("WAV", &["wav"])
+                            .set_title("Add audio files")
+                            .add_filter("Audio recordings", local_asr::media::IMPORT_EXTENSIONS)
                             .pick_files()
                             .await?
                             .into_iter()
@@ -1111,7 +1111,7 @@ impl App {
                     ),
                     Pick::ImportFolder => Request::Import(vec![
                         dialog
-                            .set_title("Add folder of WAV files")
+                            .set_title("Add folder of recordings")
                             .pick_folder()
                             .await?
                             .path()
@@ -1138,6 +1138,8 @@ impl App {
                         id,
                         dialog
                             .set_file_name("recovered.wav")
+                            .add_filter("WAV", &["wav"])
+                            .add_filter("M4A (AAC)", &["m4a"])
                             .save_file()
                             .await?
                             .path()
@@ -1148,6 +1150,7 @@ impl App {
                         track,
                         destination: dialog
                             .set_file_name(format!("track-{}.wav", u32::from(track) + 1))
+                            .add_filter("WAV", &["wav"])
                             .save_file()
                             .await?
                             .path()

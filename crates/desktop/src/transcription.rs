@@ -191,7 +191,7 @@ impl ImportReference {
         if !self.path.is_absolute() {
             return Err(invalid("No absolute import path was recorded."));
         }
-        let file = open_wav(&checked_path(&self.path)?)?;
+        let file = open_import(&checked_path(&self.path)?)?;
         self.verify(&file)?;
         Ok(file)
     }
@@ -199,7 +199,9 @@ impl ImportReference {
     /// Keep the descriptor through consumption. On Unix the second check also rejects a simultaneous in-place edit before the result can be published.
     pub fn with_file<T>(&self, read: impl FnOnce(File) -> io::Result<T>) -> io::Result<T> {
         let mut file = self.open_verified()?;
-        inspect_wav(&mut file)?;
+        if is_wav(&self.path) {
+            inspect_wav(&mut file)?;
+        }
         file.rewind()?;
         let value = read(file.try_clone()?)?;
         self.verify(&file)?;
@@ -327,7 +329,7 @@ fn checked_path(path: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Discover finalized, nonempty PCM or IEEE-float WAVs recursively without following filesystem links. Other file types and unsupported WAV encodings are reported.
+/// Discover local audio recursively without following filesystem links. A candidate extension is not proof of a decodable stream.
 pub fn discover(path: &Path) -> io::Result<Discovery> {
     let mut found = Discovery::default();
     let mut todo = vec![std::path::absolute(path)?];
@@ -342,7 +344,7 @@ pub fn discover(path: &Path) -> io::Result<Discovery> {
                     }
                 }
             } else {
-                check_wav(&checked)?;
+                inspect_import(&checked, &mut open_import(&checked)?)?;
                 found.files.push(checked);
             }
             Ok(())
@@ -356,17 +358,26 @@ pub fn discover(path: &Path) -> io::Result<Discovery> {
     Ok(found)
 }
 
-fn check_wav(path: &Path) -> io::Result<fs::Metadata> {
-    inspect_wav(&mut open_wav(path)?)
+fn is_wav(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
 }
 
-fn open_wav(path: &Path) -> io::Result<File> {
-    if !path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-        || !fs::symlink_metadata(path)?.is_file()
-    {
-        return Err(invalid("Only regular .wav files are supported."));
+fn inspect_import(path: &Path, file: &mut File) -> io::Result<()> {
+    if is_wav(path) {
+        // Keep the strict integrity checks, including rejection of a truncated WAV even if the decoder tolerates it.
+        inspect_wav(file)?;
+        if !local_asr::media::worker_available()? {
+            return Ok(());
+        }
+    }
+    file.rewind()?;
+    local_asr::media::probe_file(file.try_clone()?)
+}
+
+fn open_import(path: &Path) -> io::Result<File> {
+    if !path.extension().is_some_and(|ext| local_asr::media::IMPORT_EXTENSIONS.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)))
+        || !fs::symlink_metadata(path)?.is_file() {
+        return Err(invalid("Select a regular file with a supported audio extension."));
     }
     let mut options = File::options();
     options.read(true);
@@ -512,9 +523,9 @@ impl JobStore {
         retention: Option<RetentionPolicy>,
     ) -> io::Result<Job> {
         let path = checked_path(path)?;
-        let mut file = open_wav(&path)?;
+        let mut file = open_import(&path)?;
         let version = ImportVersion::imported(&file)?;
-        inspect_wav(&mut file)?;
+        inspect_import(&path, &mut file)?;
         validate_selection(selection)?;
         let tmp = tempfile::Builder::new()
             .prefix("file-")
@@ -837,7 +848,11 @@ impl JobStore {
                 let original = manifest.import_reference().expect("file source");
                 let words = original.with_file(|file| {
                     let engine = manifest.selection.engine(&self.cancellation)?;
-                    engine.transcribe_wav_file(file).map_err(io::Error::other)
+                    if is_wav(original.path()) && !local_asr::media::worker_available()? {
+                        engine.transcribe_wav_file(file).map_err(io::Error::other)
+                    } else {
+                        engine.transcribe_media_file(file).map_err(io::Error::other)
+                    }
                 })?;
                 (words, None)
             }
@@ -1072,9 +1087,13 @@ impl JobStore {
                 wav.close()?;
                 segments
             }
-            JobSource::File(_) if id.starts_with("file-") => {
+            JobSource::File(path) if id.starts_with("file-") => {
                 manifest.import_reference().expect("file source").with_file(|file| {
-                    engine.label_wav_file(file, &model, &plain.raw).map_err(io::Error::other)
+                    if is_wav(path) {
+                        engine.label_wav_file(file, &model, &plain.raw).map_err(io::Error::other)
+                    } else {
+                        engine.label_media_file(file, &model, &plain.raw).map_err(io::Error::other)
+                    }
                 })?
             }
             _ => return Err(invalid("The job does not own this audio source.")),
@@ -1567,7 +1586,7 @@ pub fn run_command(
                 eprintln!("Skipped {}: {why}", path.display());
             }
             if discovered.files.is_empty() {
-                return Err(invalid("No supported WAV files found.").into());
+                return Err(invalid("No supported audio files found.").into());
             }
             // Re-importing an unfinished file retries its durable job; completed files can be deliberately transcribed again.
             let mut existing: std::collections::HashMap<_, _> = jobs

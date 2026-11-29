@@ -197,6 +197,7 @@ pub(crate) enum ReadRequest {
         session_text: Option<String>,
     },
     Copy(String),
+    ExportRecovery { id: String, destination: PathBuf },
     ExportTrack {
         id: String,
         track: u16,
@@ -427,6 +428,10 @@ impl ReadRequest {
                     })
                 }
             }
+            Self::ExportRecovery { id, destination } => {
+                recording::export_audio(root, &id, &destination)?;
+                Ok(Update::Notice(format!("Verified audio exported to {}", destination.display())))
+            }
             Self::ExportTrack {
                 id,
                 track,
@@ -462,6 +467,9 @@ fn delivery_text(store: &JobStore, id: &str) -> io::Result<String> {
 }
 
 fn export_track(root: &Path, id: &str, track: u16, destination: &Path) -> io::Result<()> {
+    if !recording::wav_destination(destination) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Save this retained WAV track with a .wav extension."));
+    }
     let mut source = retention::open_audio(root, id, track, now())?
         .ok_or_else(|| io::Error::other("Audio was not retained or has expired."))?;
     let parent = destination
@@ -486,7 +494,7 @@ pub(crate) fn run_reader(
     let mut cache = ReadCache::default();
     for (store, request) in inbox {
         // An accepted export owns one write attempt. Drain those in FIFO order even after Quit; do not replay a clipboard action or start more UI work.
-        let export = matches!(request, ReadRequest::ExportTrack { .. });
+        let export = matches!(request, ReadRequest::ExportTrack { .. } | ReadRequest::ExportRecovery { .. });
         if !export && stopped.load(Ordering::Relaxed) {
             continue;
         }

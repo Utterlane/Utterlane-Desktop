@@ -13,6 +13,7 @@ use std::{
 };
 
 mod catalog;
+pub mod media;
 mod speaker;
 pub use catalog::{MODEL_CATALOG, ModelArtifact, ModelKind};
 pub use speaker::SpeakerSegment;
@@ -389,7 +390,7 @@ fn run(
         let stderr = child.0.stderr.take().expect("configured piped stderr");
         // Drain both pipes while sending PCM: a backend can log more than the OS pipe capacity before it ever reads audio.
         let diagnostic = scope.spawn(move || diagnostic_tail(stderr));
-        let live_pcm = pcm.is_some();
+        let live_pcm = pcm.is_some() && stage != "speaker labeling";
         let output = scope.spawn(move || match stdout {
             None => Ok(Vec::new()),
             Some(stdout) => read_transcript_output(stdout, live_pcm),

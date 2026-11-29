@@ -30,13 +30,22 @@ impl CrispAsr {
         speaker_model: impl AsRef<Path>,
         plain: &str,
     ) -> Result<Vec<SpeakerSegment>, AsrError> {
+        let wav = validate_wav(wav)?;
+        self.label_input(Input::Wav(wav), speaker_model.as_ref(), plain)
+    }
+
+    pub(super) fn label_input(
+        &self,
+        input: Input<'_>,
+        speaker_model: &Path,
+        plain: &str,
+    ) -> Result<Vec<SpeakerSegment>, AsrError> {
         if plain.trim().is_empty() {
             return Err(AsrError::NoTranscript);
         }
-        let speaker_model = local_selection(speaker_model.as_ref())?;
+        let speaker_model = local_selection(speaker_model)?;
         let _speaker = open_gguf(&speaker_model)?;
         let _speech = open_gguf(&self.model)?;
-        let wav = validate_wav(wav)?;
         let mut command = self.inference_command();
         // Never use `auto`: it would download the speaker GGUF. Do not use `--diarize-speakers`, which selects the separate pyannote/embedding pipeline.
         command
@@ -54,7 +63,7 @@ impl CrispAsr {
         ]);
         let (stdout, diagnostic) = run(
             command,
-            Input::Wav(wav),
+            input,
             "speaker labeling",
             &self.cancellation,
         )

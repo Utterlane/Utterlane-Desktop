@@ -1,0 +1,33 @@
+# Utterlane audio codec worker
+
+This standalone process links FFmpeg's public `libavformat`, `libavcodec`, `libavutil` and `libswresample` C APIs. The Rust application can build without their development headers. The release packager builds the helper separately and puts `utterlane-audio-codec[.exe]` beside the Utterlane executables. There is no runtime FFmpeg command, path argument or network input.
+
+| Command | stdin | stdout |
+| --- | --- | --- |
+| `probe` | Seekable regular input file | Empty; success requires at least one decoded audio frame. |
+| `decode` | Seekable regular input file | Signed 16-bit little-endian PCM, mono, 16 kHz, no header. May be a pipe. |
+| `encode-m4a RATE CHANNELS` | Interleaved signed 16-bit little-endian PCM, no header. May be a pipe. | Empty, seekable regular file opened by the caller. Writes fragmented M4A with software AAC-LC targeting 96 kb/s. |
+
+Use inherited handles in binary mode. `probe` and `decode` rewind their input; callers sharing a file description must account for its cursor. `RATE` is the actual input clock in Hz and `CHANNELS` is 1–8 in FFmpeg's default layout. The encoder preserves standard AAC rates and resamples other positive rates up to 768 kHz to 48 kHz. The muxer writes short fragments rather than holding the entire recording's packet table until Stop. AAC may include encoder delay and trailing frame padding; the caller must retain the original sample count and rate for source timing.
+
+Inputs are detected from content and checked by container and codec: PCM/float WAV, MP3, ADTS AAC, M4A/MP4 AAC, FLAC, Ogg Vorbis/Opus, WebM Opus, and 3GP AMR-NB, AMR-WB or AAC. A video track can coexist with supported audio; its frames are never decoded. Raw AMR, Matroska, playlists, and video-only files are outside the protocol. The custom file reader does not expose URLs, and secondary FFmpeg opens are denied. Pack a software decoder for every advertised input.
+
+Exit status zero means success. Decode and encode must run to completion; partial stdout followed by failure is not a complete result. Diagnostics on stderr do not identify the source file. The caller owns cancellation, source identity checks, protected staging, verification and publication. Capture and lossless recovery must continue independently if this worker fails. There is no 3GP output command.
+
+## Build and exercise
+
+Use matching headers, linker inputs and runtime binaries from the **same** FFmpeg SDK/build for each target. The source targets the `AVChannelLayout` / `swr_alloc_set_opts2` API introduced in the FFmpeg 5.1 series, with the const AVIO write callback on FFmpeg 7 and newer. This is a source compatibility target, not binary compatibility across FFmpeg major versions. Qualify each shipped version and OS with the protocol suite.
+
+```text
+cmake -S native/audio-codec -B <build> -DFFMPEG_ROOT=<sdk> -DTEST_FFMPEG=<existing-test-ffmpeg>
+cmake --build <build> --config Release
+ctest --test-dir <build> -C Release --output-on-failure
+```
+
+`FFMPEG_ROOT` must have `include/libavformat/avformat.h`, sibling component headers, and `lib/` with matching link libraries. Without it CMake uses pkg-config. This project does not download FFmpeg. For packaging without tests use `-DBUILD_TESTING=OFF`; Python and the test-only CLI are not runtime dependencies. For shared builds, deploy the matching shared libraries and their transitive dependencies in the application's private loader location (including DLLs beside the helper on Windows); do not rely on an unrelated application's install directory.
+
+With `TEST_FFMPEG`, tests additionally manufacture synthetic input in each container, including mixed video/AMR and video-only 3GP. The checked-in `tests/fixtures/jfk-amr.3gp` is one second of the approved public JFK speech sample, remuxed without an AMR encoder. The source `crispasr/samples/jfk.amr` has SHA-256 `da49da52f36740c385ec508c2c14a4dc42efd11cd53fb535d05fd853a8e9b915`. Reproduce it with `ffmpeg -nostdin -ss 1 -t 1 -i jfk.amr -map 0:a:0 -map_metadata -1 -c:a copy -f 3gp jfk-amr.3gp`. The suite does not require the original file or the generator to exercise this fixture.
+
+## Distribution boundary
+
+Original worker source is Apache-2.0. FFmpeg and optional codec libraries remain separately licensed. Pin the actual SDK build, inspect its configuration and all linked libraries, and ship their required notices, source and relinking materials for the chosen configuration. Prefer a redistributable shared LGPL configuration with the required native decoders and AAC encoder. Do not assume GPL-enabled or nonfree SDK builds have the same redistribution terms. The Desktop binary linking `crates/platform-actions` remains GPL-3.0-only. FFmpeg binaries from Shotcut, VLC or another desktop product are not part of this worker's deployment.

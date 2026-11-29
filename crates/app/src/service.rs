@@ -2333,7 +2333,7 @@ impl Service {
                 }
                 let cfg = self.selection().ok_or_else(|| {
                     problem(
-                        "Configure the local speech model and engine before importing WAV audio.",
+                        "Configure the local speech model and engine before importing audio.",
                     )
                 })?;
                 let store = self.store()?.clone();
@@ -2409,7 +2409,7 @@ impl Service {
                 }
                 self.publish_catalog();
                 self.notice(format!(
-                    "{count} WAV files queued; {} skipped. {}",
+                    "{count} audio files queued; {} skipped. {}",
                     skipped.len(),
                     skipped.first().map(String::as_str).unwrap_or("")
                 ));
@@ -2627,8 +2627,7 @@ impl Service {
             }
             Request::ExportAudio(id, dest) => {
                 self.check_recovery(&id)?;
-                recording::export_wav(self.root(), &id, &dest)?;
-                self.notice(format!("Verified audio exported to {}", dest.display()));
+                self.read(ReadRequest::ExportRecovery { id, destination: dest })?;
             }
             Request::Quit => unreachable!(),
         }

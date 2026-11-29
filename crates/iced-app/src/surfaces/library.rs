@@ -488,7 +488,7 @@ pub fn imports(app: &App) -> Element<'_, Message> {
     .wrap();
     let setup = card(column![
         row![column![eyebrow("AUDIO TO TEXT"), strong("Import recordings", 19.)].width(Fill), icon!("upload", 20)].align_y(Center),
-        muted("Choose local WAV files or a folder. Folders are scanned recursively. Open each result here as soon as it is ready."),
+        muted("Choose local recordings or a folder. For 3GP phone videos, only the audio is transcribed. Folders are scanned recursively."),
         tools,
     ].spacing(12));
     let mut jobs = Column::new().width(Fill).spacing(8);
