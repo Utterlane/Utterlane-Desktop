@@ -86,6 +86,8 @@ pub enum ArchiveOutcome {
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct RetainedStatus {
     pub completed: bool,
+    /// Set only by an explicit text-off receipt, never by a missing or expired payload.
+    pub text_was_disabled: bool,
     pub has_text: bool,
     pub audio_tracks: Vec<u16>,
     /// Earliest future policy deadline in Unix seconds, including optional audio still being archived.
@@ -386,6 +388,7 @@ pub fn status(root: &Path, id: &str, now: u64) -> io::Result<Option<RetainedStat
     let r = read_receipt(&dir, id)?.ok_or_else(|| invalid("Missing retention receipt."))?;
     Ok(Some(RetainedStatus {
         completed,
+        text_was_disabled: r.policy.text.is_none(),
         has_text: completed && r.has_text(&dir, now)?,
         audio_tracks: if completed && r.allows_audio(&dir, now)? {
             tracks(&dir)?

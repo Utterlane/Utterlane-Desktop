@@ -61,7 +61,8 @@ fn recovery_panel(r: &Recovery) -> Element<'_, Message> {
         if !r.text.is_empty() { panel = panel.push(copy()); }
     } else {
         panel = panel.push(row![
-            command("Transcribe saved audio", (r.can_transcribe && !r.busy).then(|| Message::RecoveryTranscribe(r.id.clone()))),
+            command(if r.session_retry { "Transcribe for this session" } else { "Transcribe saved audio" },
+                (r.can_transcribe && !r.busy).then(|| if r.session_retry { Message::RecoverSession(r.id.clone()) } else { Message::RecoveryTranscribe(r.id.clone()) })),
             command("Choose model…", Message::Workspace(Action::SettingsSection("Models"))),
             command("Save audio as…", (!r.busy).then(|| Message::ExportAudio(r.id.clone()))),
             command("Keep for later", (!r.busy).then(|| Message::RecoveryDefer(r.id.clone()))),

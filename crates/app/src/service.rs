@@ -115,6 +115,7 @@ pub enum Request {
     Export(String, PathBuf),
     Copy(String),
     Transcribe(String),
+    RecoverSession(String),
     Defer(String),
     Review,
     Discard(String),
@@ -212,6 +213,7 @@ pub enum Update {
         text: String,
         loss: String,
         can_transcribe: bool,
+        session_retry: bool,
         busy: bool,
         deferred: usize,
     },
@@ -445,6 +447,7 @@ pub(crate) fn run_with_platform(
         managed: BTreeMap::new(),
         expiries: BTreeSet::new(),
         immediate: BTreeMap::new(),
+        session_retries: BTreeMap::new(),
         retry_policies: BTreeMap::new(),
         reader: read_tx,
         archiver: Some(archive_tx),
@@ -491,7 +494,7 @@ pub(crate) fn run_with_platform(
     let _ = finalizer.join();
     service.worker_completions();
     if let Some((id, worker)) = service.running.take() {
-        if let Ok(Ok(result)) = worker.join() {
+        if let Ok(Ok(result)) = worker.join() && !service.session_retries.contains_key(&id) {
             service.finish_transcription(id, result, false);
         }
     }
@@ -565,6 +568,7 @@ struct Service {
     expiries: BTreeSet<(u64, String)>,
     // Only immediate jobs for which text was explicitly not retained. Never load an expired transcript into this map.
     immediate: BTreeMap<String, String>,
+    session_retries: BTreeMap<String, EngineSelection>,
     retry_policies: BTreeMap<String, RetentionPolicy>,
     reader: Sender<(JobStore, ReadRequest)>,
     archiver: Option<Sender<ArchiveWork>>,
@@ -1360,6 +1364,16 @@ impl Service {
         self.send(Update::SessionResults(session));
         self.send(Update::Catalog { completed, queue });
     }
+    fn session_retry_available(&self, take: &str) -> bool {
+        let job = format!("take-{take}");
+        possible_group(take) == take
+            && self.takes.get(take).is_some_and(|t| t.can_export())
+            && self.managed.get(&job).is_some_and(|s| s.completed && s.text_was_disabled)
+            && self.catalog.get(&job).is_some_and(|j| j.status == JobStatus::Completed && matches!(&j.source, JobSource::Take(id) if id == take))
+            && !self.immediate.contains_key(&job)
+            && fs::symlink_metadata(self.root().join(format!("capture-{take}.ulc"))).is_ok_and(|m| m.is_file())
+    }
+
     fn publish_recovery(&mut self) {
         self.recovery.ids = self
             .takes
@@ -1393,6 +1407,7 @@ impl Service {
         let mut text = String::new();
         let mut loss = String::new();
         let mut can_transcribe = false;
+        let mut session_retry = false;
         if let Some(take) = self.takes.get(&id) {
             title = format!(
                 "{} · {id}",
@@ -1454,7 +1469,14 @@ impl Service {
                     .get(&format!("take-{id}"))
                     .is_some_and(|job| job.status == JobStatus::Completed)
                 {
-                    info.push_str(" · Transcription completed. This recovery journal is still available for export or explicit discard.");
+                    if self.session_retry_available(&id) {
+                        session_retry = true;
+                        can_transcribe = self.selection().is_some();
+                        info.push_str(" · No transcript was kept. Transcribe the saved audio for this session only; nothing will be inserted, copied or added to History.");
+                        if !can_transcribe { info.push_str(" Choose a local engine and model first."); }
+                    } else {
+                        info.push_str(" · Transcription completed. This recovery journal is still available for export or explicit discard.");
+                    }
                 } else if self.selection().is_some() {
                     can_transcribe = true;
                 } else {
@@ -1470,6 +1492,7 @@ impl Service {
             text,
             loss,
             can_transcribe,
+            session_retry,
             busy,
             deferred,
         });
@@ -1668,10 +1691,18 @@ impl Service {
         }
         if self.running.as_ref().is_some_and(|(_, w)| w.is_finished()) {
             let (id, w) = self.running.take().unwrap();
+            let session_retry = self.session_retries.remove(&id).is_some();
             match w
                 .join()
                 .unwrap_or_else(|_| Err(problem("Transcription worker stopped unexpectedly.")))
             {
+                Ok(result) if session_retry => {
+                    if !result.corrected.trim().is_empty() {
+                        self.immediate.insert(id, result.corrected);
+                        self.notice("Recovered transcript ready in Session results. The journal is unchanged.");
+                    } else { self.notice("No words were recognized in the saved audio."); }
+                }
+                Err(error) if session_retry => self.notice(format!("Session recovery failed: {error}")),
                 Ok(result) => self.finish_transcription(id, result, true),
                 Err(e) => {
                     self.job_speakers.remove(&id);
@@ -1691,14 +1722,20 @@ impl Service {
             let retry_policy = self.retry_policies.remove(&id);
             let started = Vocabulary::new(&self.settings.vocabulary)
                 .map_err(io::Error::other)
-                .and_then(|v| match retry_policy {
+                .and_then(|v| if let Some(selection) = self.session_retries.get(&id).cloned() {
+                    let store = self.store()?.clone();
+                    let job = id.clone();
+                    thread::Builder::new().name("utterlane-session-recovery".into()).spawn(move || store.recover_for_session(&job, &v, &selection))
+                } else { match retry_policy {
                     Some(policy) => self.store()?.spawn_with_retention(&id, v, policy),
                     None => self.store()?.spawn(&id, v),
-                });
+                }});
             match started {
                 Ok(worker) => self.running = Some((id, worker)),
                 Err(e) => {
-                    self.delivery.terminal(&id, false, &self.ui, self.copy);
+                    if self.session_retries.remove(&id).is_none() {
+                        self.delivery.terminal(&id, false, &self.ui, self.copy);
+                    }
                     self.failures.insert(id, e.to_string());
                     self.notice(e);
                 }
@@ -1753,7 +1790,7 @@ impl Service {
         let assets = self.managed.get(&id);
         let has_text = assets.is_some_and(|s| s.has_text);
         let temporary = session_open
-            && assets.is_some_and(|s| s.completed && !s.has_text)
+            && assets.is_some_and(|s| s.completed && s.text_was_disabled)
             && !result.corrected.trim().is_empty();
         if let Some(model) = self.job_speakers.remove(&id)
             && session_open
@@ -2389,6 +2426,18 @@ impl Service {
                     staged.persist_noclobber(&dest)?;
                 }
                 self.notice(format!("Transcript saved to {}", dest.display()));
+            }
+            Request::RecoverSession(id) => {
+                self.check_recovery(&id)?;
+                if !self.session_retry_available(&id) {
+                    self.publish_recovery();
+                    return Err(problem("No eligible session-only recovery source is available."));
+                }
+                let selection = self.selection().ok_or_else(|| problem("Choose a local engine and model first."))?;
+                let job = format!("take-{id}");
+                self.session_retries.insert(job.clone(), selection);
+                self.waiting.push_back(job);
+                self.publish_recovery();
             }
             Request::Transcribe(id) => {
                 self.check_recovery(&id)?;

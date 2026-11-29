@@ -145,6 +145,7 @@ pub enum Message {
     Retry(String),
     RecoveryReview,
     RecoveryTranscribe(String),
+    RecoverSession(String),
     RecoveryDefer(String),
     RecoveryConfirm(String),
     RecoveryKeep,
@@ -185,6 +186,7 @@ pub struct Recovery {
     pub text: String,
     pub loss: String,
     pub can_transcribe: bool,
+    pub session_retry: bool,
     pub busy: bool,
     pub deferred: usize,
     pub confirming: Option<String>,
@@ -964,6 +966,7 @@ impl App {
                 text,
                 loss,
                 can_transcribe,
+                session_retry,
                 busy,
                 deferred,
             } => {
@@ -979,6 +982,7 @@ impl App {
                     text,
                     loss,
                     can_transcribe,
+                    session_retry,
                     busy,
                     deferred,
                     confirming,
@@ -1516,6 +1520,7 @@ impl App {
             Message::Retry(id) => self.send(Request::RetryJob(id)),
             Message::RecoveryReview => self.send(Request::Review),
             Message::RecoveryTranscribe(id) => self.send(Request::Transcribe(id)),
+            Message::RecoverSession(id) => self.send(Request::RecoverSession(id)),
             Message::RecoveryDefer(id) => self.send(Request::Defer(id)),
             Message::RecoveryConfirm(id) => {
                 if self.recovery.id == id && !self.recovery.busy {
