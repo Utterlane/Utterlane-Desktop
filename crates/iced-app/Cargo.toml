@@ -1,6 +1,6 @@
 [package]
 name = "utterlane"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 # The license field describes the original source of this crate.
 license = "Apache-2.0"
@@ -25,6 +25,10 @@ tempfile = "3"
 [profile.dev]
 debug = 0
 incremental = false
+
+# Home paints its SVG artwork and gradients in software. Keep that pixel loop optimized on high-DPI displays even when debugging application code.
+[profile.dev.package.tiny-skia]
+opt-level = 2
 
 [profile.test]
 debug = 0

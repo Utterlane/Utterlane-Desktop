@@ -141,8 +141,7 @@ def drive(name, pid, phase, directory, ocr):
         d.keyboard_activate(hwnd, HOME, seen["Settings"], phase, "settings")
         settings = d.window(SETTINGS)
         d.observe(settings, SETTINGS, "settings", phase, ["Appearance", "Theme", phase.capitalize(), "Voice input"])
-        d.escape(settings, SETTINGS)
-        until("Escape did not close Settings", lambda: not win32gui.IsWindow(settings))
+        d.dismiss_on_escape(settings, SETTINGS)
         d.observe(hwnd, HOME, "home-return", phase, evidence)
     finally:
         d.post(hwnd, title, wc.WM_CLOSE)

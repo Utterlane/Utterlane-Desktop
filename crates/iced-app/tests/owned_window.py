@@ -42,12 +42,14 @@ def until(description, check, timeout=12):
 
 
 class Driver:
+    check_desktop = staticmethod(assert_private)
+
     def __init__(self, name, pid, artifacts, ocr):
         self.desktop = win32service.GetThreadDesktop(win32api.GetCurrentThreadId())
         if desktop_name(self.desktop) != name:
             raise RuntimeError("Test driver is outside its assigned desktop")
         self.name = name
-        assert_private(name)
+        self.check_desktop(name)
         self.pid = pid
         self.artifacts = artifacts
         self.ocr = ocr
@@ -78,7 +80,7 @@ class Driver:
         return until(f"No visible owned window titled {title!r}", find)
 
     def verify(self, hwnd, title):
-        assert_private(self.name)
+        self.check_desktop(self.name)
         tid, pid = win32process.GetWindowThreadProcessId(hwnd)
         if pid != self.pid or desktop_name(win32service.GetThreadDesktop(tid)) != self.name or gui.GetWindowText(hwnd) != title:
             raise RuntimeError(f"Window identity changed: {hwnd}, expected {title!r}")
@@ -215,6 +217,12 @@ class Driver:
 
     def escape(self, hwnd, title):
         self.key(hwnd, title, wc.VK_ESCAPE)
+
+    def dismiss_on_escape(self, hwnd, title):
+        # Iced dismisses Settings on KeyPressed. Its HWND may be destroyed before key-up; no physical key was pressed and no release should be delivered to a different window.
+        scan = win32api.MapVirtualKey(wc.VK_ESCAPE, 0) << 16
+        self.post(hwnd, title, wc.WM_KEYDOWN, wc.VK_ESCAPE, scan | 1)
+        until("Escape did not close Settings", lambda: not gui.IsWindow(hwnd))
 
     def keyboard_activate(self, hwnd, title, hits, theme, stage, *, default_focus=False):
         """Press Enter only when both horizontal edges of a visible focus ring bracket the OCR-verified control text."""
