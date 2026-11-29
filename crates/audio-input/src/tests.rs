@@ -8,6 +8,121 @@ const STEREO: InputFormat = InputFormat {
 };
 
 #[test]
+fn hud_measures_accepted_pcm_in_fixed_time_windows_across_callbacks_and_channels() {
+    // Four stereo frames per 25 ms. Opposite signs must not cancel, and callback boundaries are not meter boundaries.
+    let format = InputFormat {
+        sample_rate: 160,
+        channels: 2,
+    };
+    let (entered, waiting) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let session = launch(
+        move |mut input| {
+            input.push(format, &[0i16; 8]);
+            input.push(format, &[16_384i16, -16_384]);
+            input.push(format, &[16_384i16, -16_384].repeat(3));
+            input.push(format, &[i16::MIN; 8]);
+            input.push(format, &[5i16; 8]);
+            Ok(input)
+        },
+        move |_, samples| {
+            if samples[0] == 5 {
+                entered.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    // Silence, half scale (-6.02 dBFS) and full scale, on the -60..0 dBFS display scale.
+    assert_eq!(session.levels(), [0, 90, 100]);
+    release.send(()).unwrap();
+    assert_eq!(session.stop(), Ok(16));
+}
+
+#[test]
+fn old_audio_is_not_reported_as_a_current_signal() {
+    use std::time::Instant;
+    let then = Instant::now();
+    let format = InputFormat {
+        sample_rate: 40,
+        channels: 1,
+    };
+    let mut meter = meter::Meter::default();
+    meter.observe(format, &[1000; 65], then);
+    meter.observe(format, &[i16::MIN], then);
+    let levels = meter.history.levels_at(then);
+    assert_eq!(levels.len(), 64);
+    assert_eq!(levels[63], 100);
+    assert!(
+        meter
+            .history
+            .levels_at(then + Duration::from_secs(2))
+            .is_empty()
+    );
+    // After a gap, old loud history must not mask new low input. A single full-scale impulse in four samples is half-scale RMS, not a full-scale sustained signal.
+    let later = then + Duration::from_secs(3);
+    let next_format = InputFormat {
+        sample_rate: 160,
+        channels: 1,
+    };
+    meter.observe(next_format, &[i16::MIN, 0, 0, 0], later);
+    assert_eq!(meter.history.levels_at(later), [90]);
+}
+
+#[test]
+fn monitor_discovery_and_selection_never_treat_a_generic_microphone_as_system_playback() {
+    for name in [
+        "alsa_output.pci-0000_00_1f.3.analog-stereo.monitor",
+        "Monitor of Built-in Audio",
+        "monitor",
+    ] {
+        assert!(native::monitor_name(name));
+    }
+    for name in [
+        "default",
+        "pulse",
+        "USB monitor microphone",
+        "Monitoring headset",
+    ] {
+        assert!(!native::monitor_name(name));
+    }
+}
+
+#[test]
+fn stalled_meter_reader_does_not_block_audio_acknowledgment() {
+    let (continue_capture, continue_rx) = mpsc::channel();
+    let (written, write_rx) = mpsc::channel();
+    let session = launch(
+        move |mut input| {
+            let source = std::thread::spawn(move || {
+                continue_rx.recv().unwrap();
+                let format = InputFormat {
+                    sample_rate: 160,
+                    channels: 1,
+                };
+                input.push(format, &[i16::MIN; 4]);
+                input.push(format, &[0; 4]);
+                input
+            });
+            Ok(source)
+        },
+        move |_, samples| written.send(samples[0]).map_err(|e| e.to_string()),
+    )
+    .unwrap();
+    let reader = session.state.levels.lock().unwrap();
+    continue_capture.send(()).unwrap();
+    assert_eq!(
+        write_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        i16::MIN
+    );
+    assert_eq!(write_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
+    drop(reader);
+    assert_eq!(session.stop(), Ok(8));
+}
+
+#[test]
 fn stop_drains_converted_frames_with_the_stream_format() {
     let (tx, rx) = mpsc::channel();
     let session = launch(

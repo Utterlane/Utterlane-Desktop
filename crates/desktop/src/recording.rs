@@ -8,10 +8,14 @@ use capture_store::{PcmFormat, Record, Recorder, State, Store, Summary, Tail};
 use std::{
     fs, io,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
 };
-pub use utterlane_audio_input::{InputFormat, InputStatus};
-use utterlane_audio_input::{InputSession, start_input};
+pub use utterlane_audio_input::{CaptureSource, InputFormat, InputStatus};
+use utterlane_audio_input::{InputSession, start_source};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Evidence {
@@ -161,6 +165,93 @@ pub fn discard(root: &Path, id: &str) -> io::Result<()> {
     Store::open(root)?.discard(id)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecordingWarning {
+    NoWords,
+    LowVolume,
+}
+
+impl RecordingWarning {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NoWords => {
+                "No sound detected, please check your microphone or audio capture settings."
+            }
+            Self::LowVolume => {
+                "Microphone or captured audio volume is low or silent, please increase volume or get closer to improve transcription quality."
+            }
+        }
+    }
+}
+
+/// Both durations use the same take-relative clock. Input levels are the chronological 25 ms RMS observations from `InputSession::levels`.
+pub fn recording_warning(
+    elapsed: Duration,
+    last_word: Option<Duration>,
+    levels: &[u8],
+) -> Option<RecordingWarning> {
+    if elapsed.saturating_sub(last_word.unwrap_or_default()) >= Duration::from_secs(5) {
+        return Some(RecordingWarning::NoWords);
+    }
+    // Require measured quiet (about -40 dBFS or below) across the most recent 300 ms; ordinary gaps within a syllable should not flash a warning.
+    if last_word.is_some()
+        && !levels.is_empty()
+        && levels.iter().rev().take(12).all(|&level| level <= 33)
+    {
+        return Some(RecordingWarning::LowVolume);
+    }
+    None
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RecordingAwareness {
+    /// Up to 64 actual RMS levels, oldest first, in 0..=100 (-60..0 dBFS). Empty means no fresh observation.
+    pub levels: Vec<u8>,
+    pub warning: Option<RecordingWarning>,
+}
+
+#[derive(Default)]
+struct WordClock {
+    started: OnceLock<Instant>,
+    // Zero means no words yet. Keep time only; no transcript, audio or device identity is shared with the HUD through this channel.
+    last_nanos_plus_one: AtomicU64,
+}
+
+impl WordClock {
+    fn start(&self) -> Instant {
+        *self.started.get_or_init(Instant::now)
+    }
+
+    fn received(&self) {
+        let nanos = u64::try_from(self.start().elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.last_nanos_plus_one
+            .store(nanos.saturating_add(1), Ordering::Relaxed);
+    }
+
+    fn last_word(&self) -> Option<Duration> {
+        self.last_nanos_plus_one
+            .load(Ordering::Relaxed)
+            .checked_sub(1)
+            .map(Duration::from_nanos)
+    }
+}
+
+#[derive(Default)]
+struct HourlyReminder {
+    last_hour: u64,
+}
+
+impl HourlyReminder {
+    fn poll(&mut self, elapsed: Duration, enabled: bool) -> Option<u64> {
+        let completed = elapsed.as_secs() / 3600;
+        if completed <= self.last_hour {
+            return None;
+        }
+        self.last_hour = completed;
+        enabled.then_some(completed)
+    }
+}
+
 /// Writable end of one take. The first real PCM block supplies its format. There is no synthetic rate, silence, extra queue, or finish-on-drop.
 pub struct PcmSink {
     store: Store,
@@ -170,6 +261,7 @@ pub struct PcmSink {
     segments: u64,
     failed: bool,
     live: Option<Live>,
+    words: Arc<WordClock>,
 }
 
 impl PcmSink {
@@ -182,6 +274,7 @@ impl PcmSink {
             segments: 0,
             failed: false,
             live: None,
+            words: Arc::new(WordClock::default()),
         })
     }
 
@@ -260,6 +353,9 @@ impl PcmSink {
         })?;
         recorder.commit_segment(start_frame, end_frame, text)?;
         self.segments += 1;
+        if text.chars().any(char::is_alphanumeric) {
+            self.words.received();
+        }
         Ok(())
     }
 
@@ -291,6 +387,9 @@ pub struct RunningTake {
     input: InputSession,
     sink: Arc<Mutex<PcmSink>>,
     live: Option<LiveMonitor>,
+    words: Arc<WordClock>,
+    wall_start: SystemTime,
+    reminder: HourlyReminder,
 }
 
 fn worker_failed() -> io::Error {
@@ -299,7 +398,7 @@ fn worker_failed() -> io::Error {
 
 impl RunningTake {
     pub fn start(root: &Path, id: &str, mic: Option<&str>) -> io::Result<Self> {
-        Self::start_sink(PcmSink::new(root, id)?, mic)
+        Self::start_source(root, id, CaptureSource::Input(mic.map(str::to_owned)), None)
     }
 
     /// Explicit opt-in for dictation or a meeting. Missing/incompatible models disable captions only, and do not gate microphone startup.
@@ -309,18 +408,34 @@ impl RunningTake {
         mic: Option<&str>,
         selection: EngineSelection,
     ) -> io::Result<Self> {
-        Self::start_sink(PcmSink::new_with_live(root, id, selection)?, mic)
+        Self::start_source(
+            root,
+            id,
+            CaptureSource::Input(mic.map(str::to_owned)),
+            Some(selection),
+        )
     }
 
     pub fn live_monitor(&self) -> Option<LiveMonitor> {
         self.live.clone()
     }
 
-    fn start_sink(sink: PcmSink, mic: Option<&str>) -> io::Result<Self> {
+    /// Capture one explicit input or playback endpoint, with optional independent live recognition.
+    pub fn start_source(
+        root: &Path,
+        id: &str,
+        source: CaptureSource,
+        selection: Option<EngineSelection>,
+    ) -> io::Result<Self> {
+        let sink = match selection {
+            Some(selection) => PcmSink::new_with_live(root, id, selection)?,
+            None => PcmSink::new(root, id)?,
+        };
         let live = sink.live_monitor();
+        let words = sink.words.clone();
         let sink = Arc::new(Mutex::new(sink));
         let writer = Arc::clone(&sink);
-        let input = start_input(mic, move |format, samples| {
+        let input = start_source(source, move |format, samples| {
             writer
                 .lock()
                 .map_err(|_| worker_failed().to_string())?
@@ -328,7 +443,16 @@ impl RunningTake {
                 .map_err(|e| e.to_string())
         })
         .map_err(io::Error::other)?;
-        Ok(Self { input, sink, live })
+        // A slow device open or permission prompt is not part of a live take.
+        words.start();
+        Ok(Self {
+            input,
+            sink,
+            live,
+            words,
+            wall_start: SystemTime::now(),
+            reminder: HourlyReminder::default(),
+        })
     }
 
     /// Nonblocking; `Ready` is reported by audio-input after the consumer has returned success.
@@ -337,6 +461,34 @@ impl RunningTake {
     }
     pub fn accepted_frames(&self) -> u64 {
         self.input.accepted_frames()
+    }
+
+    /// Current live-take evidence; reading this never locks the journal writer or copies a transcript.
+    pub fn awareness(&self) -> RecordingAwareness {
+        if matches!(self.status(), InputStatus::Failed(_)) {
+            return RecordingAwareness::default();
+        }
+        let levels = self.input.levels();
+        let warning = recording_warning(
+            self.words.start().elapsed(),
+            self.words.last_word(),
+            &levels,
+        );
+        RecordingAwareness { levels, warning }
+    }
+
+    /// Poll even while hidden or disabled. Stop consumes the take and its timer. Missed hours yield a single current hour, without transcript content.
+    pub fn take_hourly_reminder(&mut self, enabled: bool) -> Option<u64> {
+        if self.status() != InputStatus::Ready {
+            return None;
+        }
+        // Instant may exclude system suspend on some hosts. Wall elapsed includes it; a backward clock correction cannot repeat a notification.
+        let elapsed = self
+            .wall_start
+            .elapsed()
+            .unwrap_or_default()
+            .max(self.words.start().elapsed());
+        self.reminder.poll(elapsed, enabled)
     }
 
     /// May wait for the current storage write; call on a recognition/storage worker, not a device or GUI callback.
@@ -387,5 +539,65 @@ mod publication_tests {
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(destination).unwrap(), b"other file");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod awareness_tests {
+    use super::*;
+
+    #[test]
+    fn only_new_words_reset_the_deadline_and_only_measured_quiet_triggers_low_volume() {
+        let secs = Duration::from_secs;
+        let warning = recording_warning;
+        assert_eq!(warning(secs(4), None, &[0]), None);
+        assert_eq!(
+            warning(secs(5), None, &[100]),
+            Some(RecordingWarning::NoWords)
+        );
+        assert_eq!(
+            warning(secs(9), Some(secs(5)), &[0, 15]),
+            Some(RecordingWarning::LowVolume)
+        );
+        assert_eq!(warning(secs(9), Some(secs(5)), &[]), None);
+        assert_eq!(warning(secs(9), Some(secs(5)), &[90, 0]), None);
+        assert_eq!(
+            warning(secs(10), Some(secs(5)), &[100]),
+            Some(RecordingWarning::NoWords)
+        );
+    }
+
+    #[test]
+    fn take_updates_word_time_only_for_a_successful_segment_with_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = PcmSink::new(dir.path(), "awareness").unwrap();
+        sink.accept(
+            InputFormat {
+                sample_rate: 16_000,
+                channels: 1,
+            },
+            &[10; 32],
+        )
+        .unwrap();
+        sink.commit_segment(0, 8, "…").unwrap();
+        assert_eq!(sink.words.last_word(), None);
+        assert!(sink.commit_segment(8, 50, "invalid").is_err());
+        assert_eq!(sink.words.last_word(), None);
+        sink.commit_segment(8, 16, "発話").unwrap();
+        assert!(sink.words.last_word().is_some());
+    }
+
+    #[test]
+    fn hourly_reminders_coalesce_across_suspension_and_reset_for_the_next_take() {
+        let mut reminder = HourlyReminder::default();
+        let secs = Duration::from_secs;
+        assert_eq!(reminder.poll(secs(3599), true), None);
+        assert_eq!(reminder.poll(secs(3600), true), Some(1));
+        assert_eq!(reminder.poll(secs(3601), true), None);
+        assert_eq!(reminder.poll(secs(4 * 3600 + 42), true), Some(4));
+        assert_eq!(reminder.poll(secs(4 * 3600 + 43), true), None);
+        assert_eq!(reminder.poll(secs(5 * 3600), false), None);
+        assert_eq!(reminder.poll(secs(5 * 3600 + 1), true), None);
+        assert_eq!(HourlyReminder::default().poll(secs(2), true), None);
     }
 }

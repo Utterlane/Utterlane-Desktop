@@ -1,14 +1,16 @@
 //! Local microphone capture. Opening a stream, accepting its first PCM block, and draining its last block are distinct events.
 
+mod meter;
 mod native;
-pub use native::{list_input_devices, start_input};
+pub use native::{list_input_devices, list_playback_devices, start_input, start_source};
 
 use cpal::{FromSample, Sample};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 // 512 KiB of reusable PCM space independent of session duration. Reserve it before opening the microphone.
 const BLOCK_COUNT: usize = 64;
@@ -19,6 +21,13 @@ const BLOCK_SAMPLES: usize = 4096;
 pub struct InputFormat {
     pub sample_rate: u32,
     pub channels: u16,
+}
+
+/// Exactly one source, snapshotted at Start. Playback never falls back to a default microphone.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CaptureSource {
+    Input(Option<String>),
+    Playback(Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +66,7 @@ pub enum InputStatus {
 
 struct State {
     accepted: AtomicU64,
+    levels: Mutex<meter::History>,
     source_error: OnceLock<InputError>,
     consumer_error: OnceLock<InputError>,
     shutdown: SyncSender<Shutdown>,
@@ -119,6 +129,18 @@ impl InputSession {
         self.state.accepted.load(Ordering::Acquire)
     }
 
+    /// Up to 64 measured 25 ms RMS levels, oldest first. 0..100 maps -60..0 dBFS; no fresh accepted PCM returns an empty vector, measured silence returns zeroes.
+    pub fn levels(&self) -> Vec<u8> {
+        if self.state.error().is_some() {
+            return Vec::new();
+        }
+        self.state
+            .levels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .levels_at(Instant::now())
+    }
+
     /// Stop native delivery, drain the queued prefix in order and join the consumer. Run off the UI thread: this waits for in-flight writes and cannot interrupt a stalled consumer.
     pub fn stop(mut self) -> Result<u64, InputError> {
         self.finish()
@@ -145,6 +167,7 @@ impl Drop for InputSession {
 struct Block {
     format: InputFormat,
     samples: Vec<i16>,
+    captured: Instant,
 }
 
 struct Producer {
@@ -177,6 +200,7 @@ impl Producer {
         let complete = samples.len() - samples.len() % channels;
         // A callback may exceed one block. Never split a frame or wait on the storage worker from the device callback.
         let limit = BLOCK_SAMPLES - BLOCK_SAMPLES % channels;
+        let captured = Instant::now();
         for part in samples[..complete].chunks(limit) {
             let mut pcm = match self.free.try_recv() {
                 Ok(buffer) => buffer,
@@ -198,6 +222,7 @@ impl Producer {
                 .try_send(Block {
                     format,
                     samples: pcm,
+                    captured,
                 })
                 .is_err()
             {
@@ -219,6 +244,7 @@ fn consume_blocks(
     state: Arc<State>,
     mut consumer: impl FnMut(InputFormat, &[i16]) -> Result<(), String>,
 ) {
+    let mut meter = meter::Meter::default();
     for block in queue {
         let frames = block.samples.len() / usize::from(block.format.channels);
         let write = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -228,6 +254,12 @@ fn consume_blocks(
         if let Err(message) = write {
             state.fail(InputError::Consumer(message));
             break;
+        }
+        // The device callback does no metering. A slow HUD reader can at most miss a snapshot; it cannot stall storage or native capture.
+        if meter.observe(block.format, &block.samples, block.captured)
+            && let Ok(mut levels) = state.levels.try_lock()
+        {
+            *levels = meter.history.clone();
         }
         state.accepted.fetch_add(frames as u64, Ordering::Release);
         // After stop the free-list receiver is gone. The filled queue must still be drained.
@@ -249,6 +281,7 @@ where
     let (shutdown, stop) = mpsc::sync_channel(1);
     let state = Arc::new(State {
         accepted: AtomicU64::new(0),
+        levels: Mutex::new(meter::History::default()),
         source_error: OnceLock::new(),
         consumer_error: OnceLock::new(),
         shutdown,
@@ -283,7 +316,7 @@ where
                 drop(stream);
                 if let Ok(Shutdown::CallbackEnded) = reason {
                     return Err(InputError::Input(
-                        "microphone delivery ended unexpectedly".into(),
+                        "audio input delivery ended unexpectedly".into(),
                     ));
                 }
                 Ok(())
