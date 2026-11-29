@@ -215,6 +215,7 @@ dependencies = [
  "objc2-app-kit",
  "objc2-foundation",
  "raw-window-handle",
+ "rustix",
  "windows-sys 0.61.2",
  "x11rb",
 ]

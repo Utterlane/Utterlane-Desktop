@@ -5,9 +5,10 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSEvent, NSMenu, NSMenuItem, NSScreen, NSStatusBar, NSStatusItem,
-    NSVariableStatusItemLength,
+    NSVariableStatusItemLength, NSView,
 };
-use objc2_foundation::{NSObject, NSString, ns_string};
+use objc2_foundation::{NSArray, NSObject, NSPoint, NSRect, NSSize, NSString, ns_string};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 fn main_thread() -> io::Result<MainThreadMarker> {
     MainThreadMarker::new()
@@ -141,13 +142,29 @@ impl PlatformActions {
     }
 }
 
-/// Uses AppKit on the main thread. Match Winit's desktop pixel representation: flip the vertical axis around the primary display, then scale by the pointer display's backing factor.
-pub fn pointer_anchor() -> io::Result<PointerAnchor> {
+fn displays() -> io::Result<(Retained<NSArray<NSScreen>>, f64)> {
     let screens = NSScreen::screens(main_thread()?);
     let primary = screens
         .firstObject()
         .ok_or_else(|| io::Error::other("No displays available"))?;
     let primary_top = primary.frame().origin.y + primary.frame().size.height;
+    Ok((screens, primary_top))
+}
+
+fn work_area(screen: &NSScreen, primary_top: f64) -> [i32; 4] {
+    let area = screen.visibleFrame();
+    let scale = screen.backingScaleFactor();
+    [
+        (area.origin.x * scale).ceil() as i32,
+        ((primary_top - area.origin.y - area.size.height) * scale).ceil() as i32,
+        ((area.origin.x + area.size.width) * scale).floor() as i32,
+        ((primary_top - area.origin.y) * scale).floor() as i32,
+    ]
+}
+
+/// Uses AppKit on the main thread. Match Winit's desktop pixel representation: flip the vertical axis around the primary display, then scale by the pointer display's backing factor.
+pub fn pointer_anchor() -> io::Result<PointerAnchor> {
+    let (screens, primary_top) = displays()?;
     let p = NSEvent::mouseLocation();
     for screen in screens.iter() {
         let frame = screen.frame();
@@ -158,18 +175,57 @@ pub fn pointer_anchor() -> io::Result<PointerAnchor> {
         {
             continue;
         }
-        let area = screen.visibleFrame();
+        let [left, top, right, bottom] = work_area(&screen, primary_top);
         let scale = screen.backingScaleFactor();
         return Ok(PointerAnchor {
             x: (p.x * scale).floor() as i32,
             y: ((primary_top - p.y) * scale).floor() as i32,
-            left: (area.origin.x * scale).ceil() as i32,
-            top: ((primary_top - area.origin.y - area.size.height) * scale).ceil() as i32,
-            right: ((area.origin.x + area.size.width) * scale).floor() as i32,
-            bottom: ((primary_top - area.origin.y) * scale).floor() as i32,
+            left,
+            top,
+            right,
+            bottom,
         });
     }
     Err(io::Error::other("Pointer monitor unavailable"))
+}
+
+/// Position the window containing this Iced view. Setting a frame does not order the window forward or make it key.
+pub fn place_picker(
+    window: &(impl HasWindowHandle + ?Sized),
+    anchor: PointerAnchor,
+    width: u32,
+    height: u32,
+) -> io::Result<()> {
+    let (screens, primary_top) = displays()?;
+    let bounds = [anchor.left, anchor.top, anchor.right, anchor.bottom];
+    let mut matches = screens
+        .iter()
+        .filter(|screen| work_area(screen, primary_top) == bounds);
+    let screen = matches
+        .next()
+        .ok_or_else(|| io::Error::other("Pointer display work area changed"))?;
+    if matches.next().is_some() {
+        return Err(io::Error::other("Pointer display is ambiguous"));
+    }
+    let (x, y, w, h) = anchor
+        .appkit_frame(screen.backingScaleFactor(), primary_top, width, height)
+        .ok_or_else(|| io::Error::other("Invalid popup dimensions"))?;
+    let handle = window.window_handle().map_err(io::Error::other)?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return Err(io::Error::other("Expected an AppKit window"));
+    };
+    // The borrowed WindowHandle guarantees that ns_view remains a live NSView. displays() verified the main thread before any AppKit access.
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let window = view
+        .window()
+        .ok_or_else(|| io::Error::other("The popup view is not attached to a window"))?;
+    let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+    window.setFrame_display(frame, true);
+    let actual = window.frame();
+    if actual != frame {
+        return Err(io::Error::other("AppKit constrained the popup frame"));
+    }
+    Ok(())
 }
 
 pub fn copy_text(text: &str) -> io::Result<()> {

@@ -119,6 +119,28 @@ fn pointer_placement_respects_negative_origins_taskbar_and_small_work_areas() {
 }
 
 #[test]
+fn appkit_retina_popup_flips_about_the_primary_display_after_fitting_on_the_pointer_display() {
+    // Retina secondary screen to the left, extending below the primary. The Dock takes 50 points at the bottom (y=1500 in backing pixels).
+    let anchor = PointerAnchor {
+        x: -30,
+        y: 1540,
+        left: -2400,
+        top: -400,
+        right: 0,
+        bottom: 1500,
+    };
+    assert_eq!(
+        anchor.appkit_frame(2.0, 900.0, 440, 360),
+        Some((-440.0, 150.0, 440.0, 360.0))
+    );
+    assert_eq!(
+        anchor.appkit_frame(2.0, 900.0, 2000, 2000),
+        Some((-1200.0, 150.0, 1200.0, 950.0))
+    );
+    assert_eq!(anchor.appkit_frame(0.0, 900.0, 440, 360), None);
+}
+
+#[test]
 fn delivery_uncertainty_is_preserved_without_retry() {
     let mut calls = 0;
     let result = route(&target(), Some(&target()), |_| {

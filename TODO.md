@@ -40,6 +40,14 @@ Callers keep the plain transcript before requesting a separate Sortformer pass. 
 
 **Still open:** physical microphone and playback capture, cross-device synchronization, real-model recognition, and routing these library choices through the workspace. This checkpoint neither qualifies an OS nor changes the retention policy for ordinary recording.
 
+## Standalone platform adapter checkpoint · M4
+
+[platform-actions 0.1.0](crates/platform-actions/Cargo.toml) is the first public source release of the adapter. The existing CLI and headless controller do not link it. The [source and distribution licenses](README.md#source-and-distribution-licenses) apply when a graphical host incorporates it.
+
+**Verified on Windows:** 18 synthetic checks cover target identity, shortcut conflicts and failed rebinds, pointer placement, AppKit coordinate conversion, and X11 layout, grab and event handling using in-process fixtures. One [native Win32 lifecycle test](crates/platform-actions/src/win/hud.rs) creates a private desktop without requesting permission to switch to it. Its reference editor stays active while the floating controls are configured, restyled, shown twice and destroyed. Run the standalone checks with `cargo test --locked --offline --manifest-path crates/platform-actions/Cargo.toml --lib`; on Windows run the private test separately by adding `win::hud::tests::nonactivating_hud_lifecycle_on_private_desktop -- --exact --ignored`.
+
+**Still open:** the ordinary graphical workspace, delivery into another application, runtime checks on native X11 and macOS, Wayland integration, and installed-package acceptance. The private window test does not exercise a physical desktop. Synthetic X11 and AppKit checks are not native runtime qualification.
+
 ## Publishing each milestone
 
 1. Name the outcome, intended paths, accountable integration writer and tested candidate. Work on an isolated branch based on a freshly verified `origin/main`. Review an existing component before reuse; bring only the intended changes. Preserve the approved mockup and upstream notices.
