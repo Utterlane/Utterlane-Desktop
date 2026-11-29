@@ -67,6 +67,17 @@ The [headless controller 0.2.0](crates/app/headless/Cargo.toml) connects per-tak
 
 This evidence covers the headless Windows paths and the named model/fixture. Physical capture, delivery into a real external application, Parakeet Ultra, the Iced workspace and installation remain unqualified.
 
+## M4 native workspace source and validation
+
+The graphical entry point is the Rust/Iced `utterlane` application. See [Run the native graphical workspace](README.md#run-the-native-graphical-workspace). The controller remains a separately buildable headless library, and the recorder CLI retains its own entry point. This checkpoint concerns source; it does not deliver a binary, installer or model.
+
+| Journey | Evidence and limits |
+| --- | --- |
+| Reopen a take without a pre-existing job | The [public headless checkpoint](#production-headless-controller-checkpoint) verified consent and language on first recovery, narrower managed retries, and byte-preserving recovery through both the controller and CLI. This is the regression baseline for M4. |
+| Open the ordinary Iced application and recover through its controls | Native window acceptance is pending. Record the tested platform, candidate and executable; verify light and dark appearance, recover or defer through the rendered window, reopen, and compare the original journal. |
+| Stop, start another take, and receive the result | Verify Stop and the next Start independently of the prior take's final decoding. Check the last words, original destination, retry behavior, and statistics for eligible writing modes. Keep inference and UI timing claims specific to the measured configuration. |
+| Use the HUD, tray, shortcuts and external delivery | Record each native path actually exercised. A private-window test, synthetic target or successful build does not establish physical capture, delivery into a real external app, accessibility, or support on a different display server. See the [platform qualification requirements](SPECIFICATIONS.md#m7--platform-qualification). |
+
 ## Publishing each milestone
 
 1. Name the outcome, intended paths, accountable integration writer and tested candidate. Work on an isolated branch based on a freshly verified `origin/main`. Review an existing component before reuse; bring only the intended changes. Preserve the approved mockup and upstream notices.

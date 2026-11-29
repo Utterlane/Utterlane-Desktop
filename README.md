@@ -2,6 +2,7 @@
 
 Utterlane is a local-first desktop transcription application under development. Its accepted interaction design covers Dictation, Markdown Notes, speaker-labelled Meetings, Lecture captions from computer audio and optional microphones, and a reserved Agentic mode that currently follows the Dictation path.
 
+- [Run the native graphical workspace](#run-the-native-graphical-workspace) from an Iced source checkout, or use the separate [recorder CLI](#native-recorder-and-recovery-cli).
 - [Run the approved desktop mockup](docs/mockup-design/README.md#run-the-mockup). Open `docs/mockup-design/index.html` locally to try the Blue Harmony workspace, floating controls and searchable transcript history. No build is required.
 - [Desktop design kit](docs/design-kit/README.md). Use this reference when building a screen, a dialog or an overlay.
 - [Core values](CORE_VALUES.md). These are requirements, including preserving recoverable audio and text after interruption.
@@ -9,9 +10,19 @@ Utterlane is a local-first desktop transcription application under development. 
 
 The mockup is a design reference. Its recording, model, import, clipboard and operating-system interactions are demonstrations; they do not establish native capability or crash durability.
 
+## Run the native graphical workspace
+
+For a source checkout containing `crates/iced-app/Cargo.toml`, run this from the repository root:
+
+```sh
+cargo run --locked --manifest-path crates/iced-app/Cargo.toml
+```
+
+This starts the `utterlane` Iced application. Add `--offline` before Cargo's `--manifest-path` when the pinned dependencies are already cached. To use a separate workspace, append `-- --data-dir "PATH/TO/PRIVATE-DIR"`. The recorder CLI below is a different executable. The [M4 ledger](TODO.md#m4-native-workspace-source-and-validation) records what has been verified through the graphical entry point. This is a source milestone; no downloadable application binary or installer is provided.
+
 ## Native recorder and recovery CLI
 
-The Rust source includes a command-line recorder and a headless workspace controller. There is no Iced executable or installer in this milestone. Run `cargo run --locked --manifest-path crates/desktop/Cargo.toml -- --help`. With no command, the CLI lists saved takes and pending work without starting a microphone or speech model. Use `--data-dir DIR` before a command to select a private local directory; otherwise the CLI uses the current user's application data.
+Run `cargo run --locked --manifest-path crates/desktop/Cargo.toml -- --help` for recorder commands. With no command, the CLI lists saved takes and pending work without starting a microphone or speech model. Use `--data-dir DIR` before a command to select a private local directory; otherwise the CLI uses the current user's application data.
 
 | Action | Command after Cargo's `--` |
 | --- | --- |
@@ -34,7 +45,7 @@ A damaged transcript is identified separately from a completed result. Inspectin
 
 The [controller library](crates/app/headless/Cargo.toml) exposes the workspace through requests and updates. A host can defer and recover a take, search full retained text, export audio-only History entries, and deliver a corrected note to its original notebook. The controller schedules managed expiry and optional archival. After restart, it can finish releasing an enrolled group only when the job and its persisted release evidence allow it. The standalone recorder CLI has its own storage behavior, described above.
 
-The [controller checkpoint](TODO.md#production-headless-controller-checkpoint) records the offline Windows tests, including real speech recovery through both the controller and the CLI. No graphical workspace or installer is included.
+The [controller checkpoint](TODO.md#production-headless-controller-checkpoint) records the offline Windows tests, including real speech recovery through both the controller and the CLI. Those tests run without a window.
 
 ## Verification and limits
 
@@ -44,6 +55,6 @@ Run `cargo test --locked --offline --manifest-path crates/desktop/Cargo.toml` wi
 
 ## Source and distribution licenses
 
-The original controller sources retain their [Apache-2.0](crates/LICENSE-APACHE) grant. The headless controller now links [platform-actions](crates/platform-actions/Cargo.toml), which retains its [GPL-3.0-only](licenses/GPL-3.0-only.txt) grant. The standalone recorder CLI does not link this adapter.
+Original Iced application and controller sources are [Apache-2.0](crates/LICENSE-APACHE). The graphical application and the headless controller link [platform-actions](crates/platform-actions/Cargo.toml), which retains its [GPL-3.0-only](licenses/GPL-3.0-only.txt) grant. The standalone recorder CLI does not link this adapter.
 
-Distribute a linked executable, including a headless executable that incorporates this controller and adapter, under GPL-3.0-only with the corresponding source for that build and the applicable license and attribution notices. Other original production sources retain their Apache-2.0 grant. Dependencies, CrispASR, models and [Mobile-derived artwork](docs/mockup-design/README.md) retain their own terms. No engine, model weights or test recordings are distributed here.
+Distribute the linked `utterlane` executable, or a headless executable incorporating the controller and adapter, under GPL-3.0-only with the corresponding source for that build and the applicable license and attribution notices. Other original production sources retain their Apache-2.0 grant. Dependencies, CrispASR, models and [Mobile-derived artwork](docs/mockup-design/README.md#artwork) retain their own terms. No engine, model weights or test recordings are distributed here.

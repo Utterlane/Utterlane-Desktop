@@ -2,11 +2,11 @@
 
 Utterlane turns speech into text people can use where they are already working. A writer can dictate into an editor, a note-taker can add to a Markdown notebook, and a listener can read captions without having to keep the recording. Someone with an existing audio file can start there, without setting up a microphone. All four journeys should work locally after model setup, without an account, subscription, per-minute charge or service quota.
 
-**Publication status:** The approved [Blue Harmony workspace](docs/mockup-design/index.html) runs in a browser; its [run instructions](docs/mockup-design/README.md#run-the-mockup) explain which interactions use sample data. The native source now includes the recorder CLI, a headless controller, and capture APIs for retaining separate tracks or following a Lecture without saving it. The [milestone ledger](TODO.md) records which paths have synthetic evidence. The Lecture choices are not yet exposed through the CLI or an Iced workspace. Windows, Linux and macOS remain delivery targets; no installed application is qualified.
+**Publication status:** The approved [Blue Harmony workspace](docs/mockup-design/index.html) runs in a browser; its [run instructions](docs/mockup-design/README.md#run-the-mockup) explain which interactions use sample data. The public headless controller and recorder CLI have separate [recovery evidence](TODO.md#production-headless-controller-checkpoint). The [M4 ledger](TODO.md#m4-native-workspace-source-and-validation) tracks the ordinary graphical entry point. Windows, Linux and macOS remain delivery targets; no installed application is qualified.
 
 ## What must a user be able to do?
 
-The storage and jobs checkpoint supplies independent text and audio lifetimes for managed jobs. A person can receive the plain result before optional speaker labeling, and a completed job stays completed after its text expires. The library provides these building blocks; scheduling expiry, archiving and safe journal release in the ordinary workspace remains part of M5 and M6.
+The storage and jobs checkpoint supplies independent text and audio lifetimes for managed jobs. A person can receive the plain result before optional speaker labeling, and a completed job stays completed after its text expires. The headless controller schedules expiry, optional archival and journal release. M5 and M6 still require verification of those behaviors through the ordinary workspace.
 
 | Milestone | Person and journey | Outcome that matters |
 | --- | --- | --- |
