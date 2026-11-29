@@ -1250,13 +1250,9 @@ fn recovery_export_cannot_be_overtaken_by_discard() {
     assert_eq!(&fs::read(dest).unwrap()[44..], &[7, 0, 254, 255, 65, 1]);
 }
 
-#[test]
-fn recovery_export_precedes_newly_eligible_group_release_on_quit() {
+fn sealed_export_fixture(root: &Path, take: &str, keep_history: bool) -> (String, utterlane_desktop::transcription::JobResult) {
     use utterlane_desktop::{recording::tracks::release, retention, transcription::JobResult};
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let take = "dictation-v2-101";
-    let policy = Settings { keep_history: true, keep_audio: false, ..Default::default() }
+    let policy = Settings { keep_history, keep_audio: false, ..Default::default() }
         .retention_policy(false);
     release::synthetic_stopped_take(root, take, policy);
     let store = JobStore::open(root).unwrap();
@@ -1268,6 +1264,16 @@ fn recovery_export_precedes_newly_eligible_group_release_on_quit() {
     let job = store.enqueue_take_with_retention(take, &selection, policy).unwrap();
     let result = JobResult { raw: "test".into(), corrected: "test".into(), recovery_warning: None };
     retention::publish_result(root, &job.id, policy, crate::history::now(), &result).unwrap();
+    (job.id, result)
+}
+
+#[test]
+fn recovery_export_precedes_newly_eligible_group_release_on_quit() {
+    use utterlane_desktop::recording::tracks::release;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let take = "dictation-v2-101";
+    let (job, result) = sealed_export_fixture(root, take, true);
     let session = Session::open(root);
     session.until(|u| matches!(u, Update::Ready));
     session.until(|u| matches!(u, Update::Recovery { id, busy: false, .. } if id == take));
@@ -1277,8 +1283,8 @@ fn recovery_export_precedes_newly_eligible_group_release_on_quit() {
     let dest = root.join("explicit.wav");
     session.tx.send(Request::ExportAudio(take.into(), dest.clone())).unwrap();
     session.until(|u| matches!(u, Update::Recovery { id, busy: true, .. } if id == take));
-    session.tx.send(Request::FixtureQueueDestination(job.id.clone())).unwrap();
-    session.tx.send(Request::FixtureCompleted(job.id, result)).unwrap();
+    session.tx.send(Request::FixtureQueueDestination(job.clone())).unwrap();
+    session.tx.send(Request::FixtureCompleted(job, result)).unwrap();
     session.tx.send(Request::Quit).unwrap();
     session.until(|u| matches!(u, Update::Notice(msg) if msg.starts_with("Closing")));
     assert!(!dest.exists());
@@ -1287,6 +1293,82 @@ fn recovery_export_precedes_newly_eligible_group_release_on_quit() {
     assert_eq!(&fs::read(dest).unwrap()[44..], &[12, 0, 3, 0, 4, 0]);
     assert!(!root.join(format!("capture-{take}.ulc")).exists());
     assert!(release::pending(root).unwrap().is_empty());
+}
+
+#[test]
+fn failed_export_survives_eligible_release_quit_and_relaunch_until_retry_or_discard() {
+    use utterlane_desktop::retention;
+    for (discard, keep_history) in [(false, false), (true, false), (false, true), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let take = "dictation-v2-101";
+        let neighbor = "dictation-v2-102";
+        let journal = root.join(format!("capture-{take}.ulc"));
+        let (job, result) = sealed_export_fixture(root, take, keep_history);
+        let (other, other_result) = sealed_export_fixture(root, neighbor, keep_history);
+        let occupied = root.join("occupied.wav");
+        fs::write(&occupied, b"keep").unwrap();
+        let session = Session::open(root);
+        session.until(|u| matches!(u, Update::Ready));
+        session.until(|u| matches!(u, Update::Recovery { id, busy: false, .. } if id == take));
+        let resume = pause_archive_worker(&session);
+        session.tx.send(Request::ExportAudio(take.into(), occupied.clone())).unwrap();
+        session.until(|u| matches!(u, Update::Recovery { id, busy: true, .. } if id == take));
+        let duplicate = root.join("duplicate.wav");
+        session.tx.send(Request::ExportAudio(take.into(), duplicate.clone())).unwrap();
+        session.until(|u| matches!(u, Update::Notice(msg) if msg.contains("busy")));
+        for (id, words) in [(job.clone(), result), (other, other_result)] {
+            session.tx.send(Request::FixtureQueueDestination(id.clone())).unwrap();
+            session.tx.send(Request::FixtureCompleted(id, words)).unwrap();
+        }
+        session.tx.send(Request::Quit).unwrap();
+        session.until(|u| matches!(u, Update::Notice(msg) if msg.starts_with("Closing")));
+        drop(resume);
+        session.until(|u| matches!(u, Update::TrackExportError(msg) if msg.contains("occupied.wav")));
+        drop(session);
+        assert!(journal.is_file(), "a failed explicit save lost the only audio to group release");
+        assert!(!root.join(format!("capture-{neighbor}.ulc")).exists());
+        assert!(!duplicate.exists());
+        assert_eq!(fs::read(&occupied).unwrap(), b"keep");
+        let session = Session::open(root);
+        session.until(|u| matches!(u, Update::Ready));
+        session.until(|u| matches!(u, Update::Recovery { id, busy: false, .. } if id == take));
+        assert_eq!(recording::inspect(root, take).unwrap().summary.unwrap().frames, 3);
+        let assets = retention::status(root, &job, crate::history::now()).unwrap().unwrap();
+        assert_eq!(assets.has_text, keep_history);
+        assert!(assets.audio_tracks.is_empty());
+        session.tx.send(Request::ExportAudio(take.into(), occupied.clone())).unwrap();
+        session.until(|u| matches!(u, Update::TrackExportError(msg) if msg.contains("occupied.wav")));
+        let dest = root.join("retry.wav");
+        let request = if discard { Request::Discard(take.into()) }
+            else { Request::ExportAudio(take.into(), dest.clone()) };
+        session.tx.send(request).unwrap();
+        drop(session);
+        assert!(!journal.exists(), "retry or explicit discard must end temporary recovery");
+        if !discard { assert_eq!(&fs::read(dest).unwrap()[44..], &[12, 0, 3, 0, 4, 0]); }
+        assert!(retention::open_audio(root, &job, 0, crate::history::now()).unwrap().is_none());
+    }
+}
+
+#[test]
+fn export_requested_after_release_is_queued_is_not_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let take = "dictation-v2-101";
+    let (job, result) = sealed_export_fixture(root, take, false);
+    let session = Session::open(root);
+    session.until(|u| matches!(u, Update::Ready));
+    session.until(|u| matches!(u, Update::Recovery { id, busy: false, .. } if id == take));
+    let resume = pause_archive_worker(&session);
+    session.tx.send(Request::FixtureQueueDestination(job.clone())).unwrap();
+    session.tx.send(Request::FixtureCompleted(job, result)).unwrap();
+    let dest = root.join("late.wav");
+    session.tx.send(Request::ExportAudio(take.into(), dest.clone())).unwrap();
+    session.until(|u| matches!(u, Update::Notice(msg) if msg.contains("busy")));
+    drop(resume);
+    drop(session);
+    assert!(!dest.exists());
+    assert!(!root.join(format!("capture-{take}.ulc")).exists());
 }
 
 #[test]

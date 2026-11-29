@@ -2,7 +2,7 @@
 
 use super::{
     EndReceipt, MAX_ROUTES, MultiTrackTake, Prepared, TrackEnd, TrackOutcome, group_dir, load_receipt,
-    namespace_lock, publish, read_end,
+    namespace_lock, publish, read_end, read_json,
 };
 use crate::{recording::Evidence, retention};
 use capture_store::{State, Store, Tail};
@@ -444,6 +444,65 @@ fn journal_path(root: &Path, id: &str) -> PathBuf {
     root.join(format!("capture-{id}.ulc"))
 }
 
+fn export_marker(root: &Path, journal: &str) -> PathBuf {
+    root.join(format!("recovery-export-{journal}.json"))
+}
+
+fn has_export_marker(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The marker is a veto only. It stores the source name, never a destination, an audio copy, or evidence of delivery. Keep it outside the group: a standalone journal can resemble an auxiliary route without belonging to that group.
+pub fn set_export_hold(root: &Path, group: &str, journal: &str, held: bool) -> io::Result<bool> {
+    if group_dir(root, group).is_err()
+        || !(0..super::MAX_ROUTES).any(|i| super::journal_id(group, i) == journal)
+    {
+        return Ok(false);
+    }
+    let marker = export_marker(root, journal);
+    // A legacy source needs no writable release state. Clearing must still work if a similarly named but unrelated enrollment has already been removed.
+    let required = if held {
+        root.join(format!("{PREFIX}{group}.json"))
+    } else {
+        marker.clone()
+    };
+    if fs::symlink_metadata(required).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        return Ok(false);
+    }
+    let _namespace = namespace_lock(root)?;
+    if held && !present(&journal_path(root, journal), false)? {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    if has_export_marker(&marker)? {
+        // Presence already prevents deletion. A damaged marker must not prevent saving the audio, but only our own record may be removed.
+        if !held {
+            if !present(&marker, false)? || read_json::<String>(&marker)? != journal {
+                return Err(invalid());
+            }
+            fs::remove_file(marker)?;
+            sync_dir(root)?;
+        }
+        return Ok(true);
+    }
+    if held {
+        publish(&marker, &journal)?;
+    }
+    Ok(held)
+}
+
+fn export_held(root: &Path, group: &str, count: usize) -> io::Result<bool> {
+    for i in 0..count {
+        if has_export_marker(&export_marker(root, &super::journal_id(group, i)))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn part_stamps(root: &Path, id: &str) -> io::Result<Vec<Stamp>> {
     part_stamps_bounded(root, id, usize::MAX)
 }
@@ -731,7 +790,7 @@ pub fn resume(root: &Path, key: &ReleaseKey) -> io::Result<Progress> {
         return Ok(Progress::Absent);
     }
     let mut plan = read_plan(&path, key)?;
-    if !plan.ready() {
+    if !plan.ready() || (!plan.purging && export_held(root, key.take_id(), plan.count)?) {
         return Ok(Progress::Waiting);
     }
     let names = metadata_names(plan.count);
@@ -764,6 +823,10 @@ pub fn resume(root: &Path, key: &ReleaseKey) -> io::Result<Progress> {
         }
         // Lengthy journal scans and the archive comparison never hold the global capture-start lock. Recheck identities under that lock immediately before the short name operations.
         namespace = Some(namespace_lock(root)?);
+        // A save may have been accepted during preflight. This check and journal removal share the lock used to publish the veto.
+        if export_held(root, key.take_id(), plan.count)? {
+            return Ok(Progress::Waiting);
+        }
         let store = Store::open(root)?;
         while plan.next < plan.count {
             let id = &group.tracks[plan.next].journal_id;
@@ -997,6 +1060,85 @@ mod tests {
                 samples[1]
             );
         }
+    }
+
+    #[test]
+    fn recovery_export_holds_are_independent_across_routes_and_do_not_confirm_delivery() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (key, outcomes) = fixture(root, false, false);
+        seal(root, &key, &outcomes).unwrap();
+        let primary = &outcomes[0].journal_id;
+        let auxiliary = &outcomes[1].journal_id;
+        assert!(set_export_hold(root, key.take_id(), primary, true).unwrap());
+        assert!(set_export_hold(root, key.take_id(), primary, false).unwrap());
+        assert_eq!(resume(root, &key).unwrap(), Progress::Waiting);
+
+        for id in [primary, auxiliary] {
+            assert!(set_export_hold(root, key.take_id(), id, true).unwrap());
+        }
+        confirm(root, &key, Confirmation::TextDelivered).unwrap();
+        assert!(set_export_hold(root, key.take_id(), primary, false).unwrap());
+        let reopened = pending(root).unwrap().pop().unwrap();
+        assert_eq!(resume(root, &reopened).unwrap(), Progress::Waiting);
+        for id in [primary, auxiliary] {
+            assert!(journal_path(root, id).is_file());
+        }
+        assert!(set_export_hold(root, reopened.take_id(), auxiliary, false).unwrap());
+        assert_eq!(resume(root, &reopened).unwrap(), Progress::Released);
+    }
+
+    #[test]
+    fn unreadable_hold_allows_saving_but_not_automatic_deletion() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (key, outcomes) = fixture(root, false, false);
+        let id = key.take_id();
+        seal(root, &key, &outcomes).unwrap();
+        confirm(root, &key, Confirmation::TextDelivered).unwrap();
+        fs::write(export_marker(root, id), b"incomplete").unwrap();
+        assert!(set_export_hold(root, id, id, true).unwrap());
+        recording::export_wav(root, id, &root.join("saved.wav")).unwrap();
+        assert!(set_export_hold(root, id, id, false).is_err());
+        assert_eq!(resume(root, &key).unwrap(), Progress::Waiting);
+        assert!(journal_path(root, id).is_file());
+    }
+
+    #[test]
+    fn non_file_export_hold_allows_saving_without_following_or_removing_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (key, outcomes) = fixture(root, false, false);
+        let id = key.take_id();
+        let marker = export_marker(root, id);
+        seal(root, &key, &outcomes).unwrap();
+        confirm(root, &key, Confirmation::TextDelivered).unwrap();
+        fs::create_dir(&marker).unwrap();
+
+        assert!(set_export_hold(root, id, id, true).unwrap());
+        recording::export_wav(root, id, &root.join("saved.wav")).unwrap();
+        assert!(set_export_hold(root, id, id, false).is_err());
+        assert_eq!(resume(root, &key).unwrap(), Progress::Waiting);
+        assert!(marker.is_dir());
+        assert!(journal_path(root, id).is_file());
+    }
+
+    #[test]
+    fn standalone_journal_sharing_a_group_suffix_does_not_veto_its_release() {
+        use crate::recording::PcmSink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (key, outcomes) = fixture(root, false, false);
+        seal(root, &key, &outcomes).unwrap();
+        let standalone = "aux-2-meeting-101"; // Only routes 0 and 1 belong to the sealed take.
+        let mut sink = PcmSink::new(root, standalone).unwrap();
+        sink.accept(InputFormat { sample_rate: 10, channels: 1 }, &[42]).unwrap();
+        sink.finish().unwrap();
+        set_export_hold(root, key.take_id(), standalone, true).unwrap();
+        confirm(root, &key, Confirmation::TextDelivered).unwrap();
+        assert_eq!(resume(root, &key).unwrap(), Progress::Released);
+        assert!(journal_path(root, standalone).is_file());
+        assert!(set_export_hold(root, key.take_id(), standalone, false).unwrap());
     }
 
     #[test]
