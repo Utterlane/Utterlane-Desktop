@@ -6,7 +6,7 @@ use utterlane_desktop::{
     transcription::{EngineSelection, JobStore},
 };
 
-/// Exercise the production controller in an isolated application directory. No microphone is opened, global shortcuts are not registered, and no external process is invoked.
+/// Exercise the production controller in an isolated directory with no microphone or global shortcuts. Only the opt-in speech fixture launches a local recognizer.
 struct Session {
     tx: mpsc::Sender<Request>,
     events: mpsc::Receiver<Update>,
@@ -231,6 +231,99 @@ fn retry_note_uses_start_snapshot_once_and_only_the_final_text() {
     assert!(
         !saved.contains("{date}") && !saved.contains("{time}") && !saved.contains("not corrected")
     );
+}
+
+#[test]
+#[ignore = "requires local CrispASR, a compatible GGUF and the public 16 kHz mono JFK fixture"]
+fn deferred_speech_becomes_one_corrected_note_after_relaunch() {
+    use std::{env, path::PathBuf, time::Instant};
+    use utterlane_desktop::notes::{self, Destination, NotesPreferences};
+    let fixture = |name| PathBuf::from(env::var_os(name).expect(name));
+    let wav = fs::read(fixture("UTTERLANE_TEST_JFK_WAV")).unwrap();
+    let data = wav.windows(4).position(|b| b == b"data").unwrap();
+    let size = u32::from_le_bytes(wav[data + 4..data + 8].try_into().unwrap()) as usize;
+    let samples: Vec<_> = wav[data + 8..data + 8 + size]
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let id = "notes-interrupted";
+    let job = format!("take-{id}");
+    let notebook = root.join("selected.md");
+    fs::write(&notebook, "Notebook").unwrap();
+    let prefs = NotesPreferences::selected(
+        Destination::Notebook(notebook.clone()),
+        String::new(),
+        "\n\n".into(),
+    )
+    .unwrap();
+    notes::prepare(root, id, std::time::SystemTime::now(), &prefs).unwrap();
+    Settings {
+        engine: Some(fixture("UTTERLANE_TEST_CRISPASR")),
+        model: Some(fixture("UTTERLANE_TEST_GGUF")),
+        vocabulary: vec![("fellow Americans".into(), "FELLOW AMERICANS".into())],
+        ..Settings::default()
+    }
+    .save(root)
+    .unwrap();
+    let mut sink = PcmSink::new(root, id).unwrap();
+    sink.accept(
+        InputFormat {
+            channels: 1,
+            sample_rate: 16_000,
+        },
+        &samples,
+    )
+    .unwrap();
+    sink.commit_segment(0, 16_000, "Earlier caption").unwrap();
+    drop(sink);
+    let journal = root.join(format!("capture-{id}.ulc"));
+    let original = fs::read(&journal).unwrap();
+    {
+        let s = Session::open(root);
+        s.until(|u| matches!(u, Update::Recovery { id: shown, text, .. } if shown == id && text == "Earlier caption"));
+        s.tx.send(Request::Defer(id.into())).unwrap();
+        s.until(|u| matches!(u, Update::Recovery { deferred: 1, .. }));
+    }
+    {
+        let s = Session::open(root);
+        s.until(|u| matches!(u, Update::Ready));
+        assert!(JobStore::open(root).unwrap().list().unwrap().is_empty());
+        assert_eq!(fs::read_to_string(&notebook).unwrap(), "Notebook");
+        s.tx.send(Request::Review).unwrap();
+        s.until(|u| matches!(u, Update::Recovery { id: shown, can_transcribe: true, .. } if shown == id));
+        s.tx.send(Request::Transcribe(id.into())).unwrap();
+        // Inference legitimately emits no update for longer than the fixture's ordinary UI-event timeout.
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            match s
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("recovery did not finish")
+            {
+                Update::Notice(msg) if msg.starts_with("Note delivered to ") => break,
+                Update::Notice(msg)
+                    if msg.contains("not confirmed") || msg.contains("Source retained") =>
+                {
+                    panic!("{msg}")
+                }
+                _ => (),
+            }
+        }
+    }
+    let delivered = fs::read_to_string(&notebook).unwrap();
+    assert!(
+        delivered.contains("FELLOW AMERICANS") && !delivered.contains("Earlier caption"),
+        "{delivered}"
+    );
+    let s = Session::open(root);
+    s.until(|u| matches!(u, Update::Ready));
+    s.tx.send(Request::DeliverNote(job)).unwrap();
+    s.until(|u| matches!(u, Update::Notice(msg) if msg.starts_with("Note delivered to ")));
+    assert_eq!(fs::read_to_string(&notebook).unwrap(), delivered);
+    assert_eq!(fs::read(&journal).unwrap(), original);
+    assert_eq!(JobStore::open(root).unwrap().list().unwrap().len(), 1);
 }
 
 #[test]
