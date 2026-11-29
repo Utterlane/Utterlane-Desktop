@@ -182,7 +182,7 @@ impl CrispAsr {
 
     /// Transcribe one finalized RIFF/WAVE file. The source is opened read-only and never handed to the engine by pathname.
     pub fn transcribe_wav(&self, path: impl AsRef<Path>) -> Result<String, AsrError> {
-        self.transcribe_wav_file(open_wav(path.as_ref())?)
+        self.transcribe(Input::Wav(open_wav(path.as_ref())?))
     }
 
     /// Decode the already opened local file (e.g. an expiry-checked archive) without reopening its pathname or making a temporary audio copy.
@@ -233,7 +233,8 @@ fn open_wav(path: &Path) -> Result<File, AsrError> {
     {
         return Err(AsrError::InvalidAudio("Select a regular WAV file."));
     }
-    File::open(path).map_err(|e| AsrError::Io("Open WAV", e))
+    let file = File::open(path).map_err(|e| AsrError::Io("Open WAV", e))?;
+    validate_wav(file)
 }
 
 fn validate_wav(mut file: File) -> Result<File, AsrError> {
