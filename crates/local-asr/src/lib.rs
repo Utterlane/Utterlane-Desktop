@@ -10,6 +10,11 @@ use std::{
     thread,
 };
 
+mod catalog;
+mod speaker;
+pub use catalog::{MODEL_CATALOG, ModelArtifact, ModelKind};
+pub use speaker::SpeakerSegment;
+
 #[derive(Debug)]
 pub enum AsrError {
     InvalidSelection(&'static str),
@@ -107,30 +112,7 @@ impl CrispAsr {
 
     /// Transcribe one finalized RIFF/WAVE file. The source is opened read-only and never handed to the engine by pathname.
     pub fn transcribe_wav(&self, path: impl AsRef<Path>) -> Result<String, AsrError> {
-        let path = path.as_ref();
-        reject_remote_path(path)?;
-        if !fs::metadata(path)
-            .map_err(|e| AsrError::Io("Inspect WAV", e))?
-            .is_file()
-        {
-            return Err(AsrError::InvalidAudio("Select a regular WAV file."));
-        }
-        let mut file = File::open(path).map_err(|e| AsrError::Io("Open WAV", e))?;
-        let len = file
-            .metadata()
-            .map_err(|e| AsrError::Io("Inspect WAV", e))?
-            .len();
-        let mut header = [0; 12];
-        file.read_exact(&mut header)
-            .map_err(|e| AsrError::Io("Read WAV header", e))?;
-        let declared = u64::from(u32::from_le_bytes(header[4..8].try_into().unwrap())) + 8;
-        if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" || declared < 12 || declared > len {
-            return Err(AsrError::InvalidAudio(
-                "Expected a finalized, untruncated RIFF/WAVE file.",
-            ));
-        }
-        file.rewind().map_err(|e| AsrError::Io("Rewind WAV", e))?;
-        self.transcribe(Input::Wav(file))
+        self.transcribe(Input::Wav(open_wav(path.as_ref())?))
     }
 
     /// Transcribe interleaved signed PCM16. Pass the decoded sample rate (Hz) and channel count; CrispASR handles mixing and resampling. No intermediate audio file is written.
@@ -147,27 +129,51 @@ impl CrispAsr {
     fn transcribe(&self, input: Input<'_>) -> Result<String, AsrError> {
         // Recheck after settings selection: a removed model must never turn into a registry lookup or cached substitute. Windows also holds a read-sharing handle throughout inference.
         let _selected_model = open_gguf(&self.model)?;
+        let mut command = self.inference_command();
+        command.args(["--no-prints", "--no-timestamps"]);
+        let (stdout, _) = run(command, input, "transcription")?;
+        transcript(&stdout)
+    }
+
+    fn inference_command(&self) -> Command {
         let mut command = command(&self.executable);
         command
             .arg("--model")
             .arg(&self.model)
             .arg("--backend")
             .arg(&self.backend)
-            .args([
-                "--lid-backend",
-                "off",
-                "--no-auto-aligner",
-                "--no-prints",
-                "--no-timestamps",
-                "--file",
-                "-",
-            ]);
+            .args(["--lid-backend", "off", "--no-auto-aligner", "--file", "-"]);
         if let Some(language) = &self.language {
             command.arg("--language").arg(language);
         }
-        let (stdout, _) = run(command, input, "transcription")?;
-        transcript(&stdout)
+        command
     }
+}
+
+fn open_wav(path: &Path) -> Result<File, AsrError> {
+    reject_remote_path(path)?;
+    if !fs::metadata(path)
+        .map_err(|e| AsrError::Io("Inspect WAV", e))?
+        .is_file()
+    {
+        return Err(AsrError::InvalidAudio("Select a regular WAV file."));
+    }
+    let mut file = File::open(path).map_err(|e| AsrError::Io("Open WAV", e))?;
+    let len = file
+        .metadata()
+        .map_err(|e| AsrError::Io("Inspect WAV", e))?
+        .len();
+    let mut header = [0; 12];
+    file.read_exact(&mut header)
+        .map_err(|e| AsrError::Io("Read WAV header", e))?;
+    let declared = u64::from(u32::from_le_bytes(header[4..8].try_into().unwrap())) + 8;
+    if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" || declared < 12 || declared > len {
+        return Err(AsrError::InvalidAudio(
+            "Expected a finalized, untruncated RIFF/WAVE file.",
+        ));
+    }
+    file.rewind().map_err(|e| AsrError::Io("Rewind WAV", e))?;
+    Ok(file)
 }
 
 fn local_selection(path: &Path) -> Result<PathBuf, AsrError> {

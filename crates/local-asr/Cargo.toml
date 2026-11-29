@@ -5,3 +5,6 @@ edition = "2024"
 rust-version = "1.89"
 publish = false
 description = "Offline CrispASR CLI adapter for Utterlane Desktop"
+
+[dependencies]
+sha2 = "0.10.9"

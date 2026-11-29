@@ -40,3 +40,45 @@ fn recognizes_public_speech_from_wav_and_pcm_and_preserves_input() {
     assert_eq!(from_pcm, text);
     assert_eq!(fs::read(fixture).unwrap(), original);
 }
+
+#[test]
+#[ignore = "requires explicit local engine, speech GGUF, and public JFK fixture paths"]
+fn speaker_absence_and_wrong_model_leave_recognized_speech_and_audio_intact() {
+    let fixture = setting("UTTERLANE_TEST_JFK_WAV");
+    let speech_model = setting("UTTERLANE_TEST_GGUF");
+    let original = fs::read(&fixture).unwrap();
+    let engine = CrispAsr::new(setting("UTTERLANE_TEST_CRISPASR"), &speech_model)
+        .unwrap()
+        .with_language("en")
+        .unwrap();
+    let plain = engine.transcribe_wav(&fixture).unwrap();
+    assert!(plain.to_lowercase().contains("fellow americans"));
+    let missing = fixture.with_file_name("absent-sortformer-for-test.gguf");
+    assert!(!missing.exists());
+    for invalid in [missing.as_path(), speech_model.as_path()] {
+        assert!(engine.label_wav(&fixture, invalid, &plain).is_err());
+    }
+    assert!(plain.to_lowercase().contains("your country"));
+    assert_eq!(fs::read(&fixture).unwrap(), original);
+}
+
+#[test]
+#[ignore = "requires explicit local engine, speech and speaker GGUFs, and public multispeaker fixture"]
+fn recognizes_multiple_recording_local_speakers_on_the_public_conversation() {
+    let fixture = setting("UTTERLANE_TEST_MULTISPEAKER_WAV");
+    let engine = CrispAsr::new(
+        setting("UTTERLANE_TEST_CRISPASR"),
+        setting("UTTERLANE_TEST_GGUF"),
+    )
+    .unwrap()
+    .with_language("en")
+    .unwrap();
+    let plain = engine.transcribe_wav(&fixture).unwrap();
+    let segments = engine
+        .label_wav(&fixture, setting("UTTERLANE_TEST_SPEAKER_GGUF"), &plain)
+        .unwrap();
+    let speakers: std::collections::BTreeSet<_> =
+        segments.iter().filter_map(|s| s.speaker).collect();
+    assert!(speakers.len() >= 2, "{segments:?}");
+    assert!(segments.iter().all(|s| s.start_ms < s.end_ms));
+}
