@@ -1,4 +1,5 @@
-//! Local workspace controller for capture, recovery, transcription jobs and Notes. This crate has no graphical entry point.
+//! The same local workspace controller used by the graphical entry point, independent of the window backend.
+mod history;
 mod recovery;
 pub mod service;
 #[cfg(test)]

@@ -56,6 +56,8 @@ pub struct Job {
     pub source: JobSource,
     pub selection: EngineSelection,
     pub status: JobStatus,
+    /// Effective History policy in the durable job manifest; legacy jobs may have no snapshot.
+    pub retention: Option<RetentionPolicy>,
     /// Duration of the verified primary journal prefix used for recognition. Absent for imports and older jobs without timing evidence.
     pub recorded_duration: Option<std::time::Duration>,
 }
@@ -207,7 +209,7 @@ fn invalid(why: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, why)
 }
 
-fn is_link(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -454,17 +456,27 @@ impl JobStore {
         }
         let id = format!("take-{take_id}");
         let dir = self.directory(&id)?;
-        private_directory(&dir)?;
+        // A pre-existing job owns its snapshot; a newly submitted live take gets its policy from registration, even through the old enqueue API.
         match self.get(&id) {
             Ok(existing) => return Ok(existing),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
         validate_selection(selection)?;
+        let mut selection = selection.clone();
+        let retention = if let Some((policy, language)) =
+            crate::recording::capture_consent::snapshot(&self.root, take_id)?
+        {
+            selection.language = language;
+            Some(policy)
+        } else {
+            retention
+        };
+        private_directory(&dir)?;
         let manifest = Manifest {
             primary_timing: None,
             source: JobSource::Take(take_id.to_owned()),
-            selection: selection.clone(),
+            selection,
             retention,
             import_version: None,
         };
@@ -537,6 +549,7 @@ impl JobStore {
                 source: manifest.source,
                 selection: manifest.selection,
                 status,
+                retention: manifest.retention,
                 recorded_duration: manifest.primary_timing.and_then(|t| t.duration()),
             },
             result,
@@ -1242,8 +1255,19 @@ pub fn run_command(
     command: &str,
     args: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if matches!(command, "transcribe" | "import") {
-        settings.require_history()?;
+    if matches!(command, "transcribe" | "import") && !settings.keep_history {
+        // Never create a job namespace for a new or legacy history-off command. Only the original, verifiable audio-only take can authorize this explicit recovery.
+        let audio_only_recovery = match (command, args) {
+            ("transcribe", [id]) => {
+                crate::recording::capture_consent::read(root, id)?
+                    .is_some_and(|policy| policy.text.is_none() && policy.audio.is_some())
+                    && crate::recording::inspect(root, id)?.can_export()
+            }
+            _ => false,
+        };
+        if !audio_only_recovery {
+            settings.require_history()?;
+        }
     }
     let jobs = JobStore::open(root)?;
     let selection = || -> io::Result<EngineSelection> {
@@ -1260,6 +1284,7 @@ pub fn run_command(
         })
     };
     let mut pending = Vec::new();
+    let mut take_retry_policy = None;
     let mut failed = false;
     match (command, args) {
         ("jobs", []) => {
@@ -1292,7 +1317,21 @@ pub fn run_command(
         ("transcribe", [id]) => {
             // Resuming a previously enqueued take uses its durable selection, even when current settings are unavailable.
             match jobs.get(&format!("take-{id}")) {
-                Ok(job) => pending.push(current_selection_for_retry(&jobs, job, settings)?),
+                Ok(job) => {
+                    if job.source != JobSource::Take(id.clone()) {
+                        return Err(invalid("Recovery job does not belong to this take.").into());
+                    }
+                    if !settings.keep_history
+                        && !job.retention.is_some_and(|policy| policy.text.is_none())
+                    {
+                        settings.require_history()?;
+                    }
+                    if job.retention.is_some() {
+                        take_retry_policy =
+                            Some(settings.retention_policy(id.starts_with("lecture-")));
+                    }
+                    pending.push(current_selection_for_retry(&jobs, job, settings)?);
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     pending.push(jobs.enqueue_take_with_retention(
                         id,
@@ -1355,7 +1394,11 @@ pub fn run_command(
     let vocabulary = Vocabulary::new(&settings.vocabulary)?;
     // The explicit CLI command is itself the foreground worker. GUI callers use spawn or their own background queue.
     for job in pending {
-        match jobs.run(&job.id, &vocabulary) {
+        let outcome = match take_retry_policy {
+            Some(policy) => jobs.run_with_retention(&job.id, &vocabulary, policy),
+            None => jobs.run(&job.id, &vocabulary),
+        };
+        match outcome {
             Ok(result) => {
                 if let Some(warning) = result.recovery_warning {
                     eprintln!("{warning}");

@@ -1,0 +1,608 @@
+//! Preferences are edited on the controller thread. A start consumes an owned route/model snapshot; edits made during a recording affect future starts only.
+
+use super::{Service, Update};
+use std::{collections::BTreeMap, io};
+pub use utterlane_desktop::settings::AudioRoute;
+use utterlane_desktop::{
+    recording::{
+        CaptureSource, RunningTake,
+        tracks::{MAX_LABEL, MAX_ROUTES},
+    },
+    retention::RetentionPolicy,
+    settings::Settings,
+    transcription::EngineSelection,
+};
+
+pub const MODES: [&str; 5] = ["Dictation", "Notes", "Meeting", "Lecture", "Agentic"];
+
+#[derive(Clone, Debug)]
+pub enum CapturePreference {
+    Route {
+        mode: String,
+        source: AudioRoute,
+        enabled: bool,
+    },
+    Language(Option<String>),
+    LectureTranscript(bool),
+    LectureAudioTracks(bool),
+    MeetingSpeakerLabels(bool),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CapturePreferences {
+    pub routes: BTreeMap<String, Vec<AudioRoute>>,
+    pub devices: RouteDevices,
+    pub language: Option<String>,
+    pub lecture_keep_transcript: bool,
+    pub lecture_keep_audio_tracks: bool,
+    pub meeting_speaker_labels: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RouteDevices {
+    // Friendly names can collide within either native endpoint namespace. Collisions must not select an arbitrary endpoint.
+    pub inputs: BTreeMap<String, usize>,
+    pub playback: BTreeMap<String, usize>,
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+pub(super) fn list_playback() -> io::Result<Vec<String>> {
+    utterlane_audio_input::list_playback_devices().map_err(io::Error::other)
+}
+
+fn selected(settings: &Settings, mode: &str) -> Vec<AudioRoute> {
+    settings
+        .capture_routes
+        .get(mode)
+        .cloned()
+        .unwrap_or_else(|| {
+            vec![if mode == "Lecture" {
+                AudioRoute::Playback(None)
+            } else {
+                AudioRoute::Input(settings.microphone.clone())
+            }]
+        })
+}
+
+pub fn route_label(route: &AudioRoute) -> &str {
+    match route {
+        AudioRoute::Input(None) => "System default microphone",
+        AudioRoute::Playback(None) => "Computer playback",
+        AudioRoute::Input(Some(name)) | AudioRoute::Playback(Some(name)) => name,
+    }
+}
+
+impl RouteDevices {
+    fn from_names(inputs: &[String], playback: &[String]) -> Self {
+        fn counts(names: &[String]) -> BTreeMap<String, usize> {
+            let mut counts = BTreeMap::new();
+            for name in names.iter().filter(|n| !n.trim().is_empty()) {
+                *counts.entry(name.clone()).or_default() += 1;
+            }
+            counts
+        }
+        let playback = counts(playback);
+        let mut inputs = counts(inputs);
+        if cfg!(target_os = "linux") {
+            // Linux loopback endpoints are monitor *inputs*. Do not offer one as a microphone to bypass Lecture's playback-only permission.
+            inputs.retain(|name, _| !playback.contains_key(name));
+        }
+        Self { inputs, playback }
+    }
+
+    /// Resolve the desired route against the last inventory; opening the stream still rechecks the actual endpoint and format.
+    fn resolve(&self, route: &AudioRoute) -> io::Result<AudioRoute> {
+        let (name, inventory) = match route {
+            AudioRoute::Input(name) => (name, &self.inputs),
+            AudioRoute::Playback(name) => (name, &self.playback),
+        };
+        match name {
+            Some(name) => match inventory.get(name).copied().unwrap_or(0) {
+                1 => Ok(route.clone()),
+                0 => Err(invalid(format!(
+                    "{name} is unavailable. Refresh audio routes or select a replacement."
+                ))),
+                _ => Err(invalid(format!(
+                    "Multiple endpoints are named {name}. Choose a uniquely named device or the system default."
+                ))),
+            },
+            None if inventory.is_empty() => Err(invalid(format!(
+                "{} is unavailable. Refresh audio routes or select a replacement.",
+                route_label(route)
+            ))),
+            // CPAL/WASAPI accepts the default render endpoint. Linux only accepts an explicitly named monitor; infer it only if there is exactly one.
+            None if cfg!(target_os = "linux") && matches!(route, AudioRoute::Playback(None)) => {
+                match inventory.first_key_value() {
+                    Some((name, 1)) if inventory.len() == 1 => {
+                        Ok(AudioRoute::Playback(Some(name.clone())))
+                    }
+                    _ => Err(invalid("Choose a playback monitor in Audio routes.")),
+                }
+            }
+            None => Ok(route.clone()),
+        }
+    }
+
+    pub fn available(&self, route: &AudioRoute) -> bool {
+        self.resolve(route).is_ok()
+    }
+}
+
+fn allowed(mode: &str, route: &AudioRoute) -> io::Result<()> {
+    if !MODES.contains(&mode) {
+        Err(invalid("Choose a listed capture mode."))
+    } else if mode != "Lecture" && matches!(route, AudioRoute::Playback(_)) {
+        Err(invalid("Computer playback is available only in Lecture."))
+    } else if matches!(route, AudioRoute::Input(Some(name)) | AudioRoute::Playback(Some(name)) if name.trim().is_empty() || name.len() > MAX_LABEL)
+    {
+        Err(invalid(
+            "This device name cannot be stored in the recording receipt.",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn overlaps_default(left: &AudioRoute, right: &AudioRoute) -> bool {
+    match (left, right) {
+        (AudioRoute::Input(a), AudioRoute::Input(b))
+        | (AudioRoute::Playback(a), AudioRoute::Playback(b)) => a.is_none() || b.is_none(),
+        _ => false,
+    }
+}
+
+fn toggle(
+    settings: &mut Settings,
+    devices: &RouteDevices,
+    mode: &str,
+    source: AudioRoute,
+    enabled: bool,
+) -> io::Result<()> {
+    if !MODES.contains(&mode) {
+        return Err(invalid("Choose a listed capture mode."));
+    }
+    let mut routes = selected(settings, mode);
+    if enabled {
+        allowed(mode, &source)?;
+        devices.resolve(&source)?;
+        if !routes.contains(&source) {
+            // The default is an alias for a real device, not another independent track. Choosing a named input replaces its default placeholder and vice versa.
+            routes.retain(|route| !overlaps_default(route, &source));
+            if routes.len() >= MAX_ROUTES {
+                return Err(invalid(format!(
+                    "Select at most {MAX_ROUTES} capture sources."
+                )));
+            }
+            routes.push(source);
+        }
+    } else {
+        // Allow users to remove disconnected devices even though native discovery can no longer resolve them.
+        routes.retain(|route| route != &source);
+        if routes.is_empty() {
+            return Err(invalid(
+                "Keep at least one source selected. Select the replacement first.",
+            ));
+        }
+    }
+    settings.capture_routes.insert(mode.to_owned(), routes);
+    Ok(())
+}
+
+fn language_code(value: Option<String>) -> io::Result<Option<String>> {
+    match value {
+        None => Ok(None),
+        Some(code) if code.eq_ignore_ascii_case("auto") => Ok(None),
+        Some(code)
+            if (2..=3).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphabetic()) =>
+        {
+            Ok(Some(code.to_ascii_lowercase()))
+        }
+        _ => Err(invalid(
+            "Choose automatic detection or a two- or three-letter language code.",
+        )),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TakePreferences {
+    pub mode: String,
+    /// Resolved in user selection order. Named outputs and inputs keep distinct namespaces even when their display names match.
+    pub routes: Vec<AudioRoute>,
+    pub selection: Option<EngineSelection>,
+    pub language: Option<String>,
+    pub retention: RetentionPolicy,
+    pub keep_transcript: bool,
+    pub keep_audio_tracks: bool,
+    pub speaker_labels: bool,
+}
+
+impl TakePreferences {
+    fn from_settings(settings: &Settings, mode: &str, devices: &RouteDevices) -> io::Result<Self> {
+        let wanted = selected(settings, mode);
+        if wanted.is_empty() {
+            return Err(invalid(
+                "Select at least one capture source in Audio routes.",
+            ));
+        }
+        if wanted.len() > MAX_ROUTES {
+            return Err(invalid(format!(
+                "Select at most {MAX_ROUTES} capture sources."
+            )));
+        }
+        let mut routes = Vec::with_capacity(wanted.len());
+        let mut available = false;
+        let mut unavailable = None;
+        for requested in &wanted {
+            allowed(mode, requested)?;
+            if cfg!(target_os = "linux")
+                && let AudioRoute::Input(Some(name)) = requested
+                && devices.playback.contains_key(name)
+            {
+                return Err(invalid(
+                    "Select a playback monitor as a Lecture output, not as a microphone.",
+                ));
+            }
+            let resolved = match devices.resolve(requested) {
+                Ok(source) => {
+                    available = true;
+                    source
+                }
+                Err(error) => {
+                    // Preserve unavailable tracks at their original ordinal. The native opener checks them independently; losing one device need not lose every healthy track.
+                    unavailable.get_or_insert(error);
+                    requested.clone()
+                }
+            };
+            if routes
+                .iter()
+                .any(|other| other == &resolved || overlaps_default(other, &resolved))
+            {
+                return Err(invalid(
+                    "A capture source was selected more than once. Check Audio routes.",
+                ));
+            }
+            routes.push(resolved);
+        }
+        if !available && let Some(error) = unavailable {
+            return Err(error);
+        }
+        let language = settings.recognition_language.clone();
+        // Paths are inert metadata here. Only the recognition worker may probe a model, and only after independent capture has been requested.
+        let selection =
+            settings
+                .engine
+                .as_ref()
+                .zip(settings.model.as_ref())
+                .map(|(engine, model)| EngineSelection {
+                    executable: engine.clone(),
+                    model: model.clone(),
+                    language: language.clone(),
+                });
+        let lecture = mode == "Lecture";
+        let retention = settings.retention_policy(lecture);
+        Ok(Self {
+            mode: mode.into(),
+            routes,
+            selection,
+            language,
+            retention,
+            keep_transcript: retention.text.is_some(),
+            keep_audio_tracks: retention.audio.is_some(),
+            speaker_labels: mode == "Meeting" && settings.meeting_speaker_labels,
+        })
+    }
+
+    pub fn native_sources(&self) -> Vec<CaptureSource> {
+        self.routes
+            .iter()
+            .map(|route| match route {
+                AudioRoute::Input(name) => CaptureSource::Input(name.clone()),
+                AudioRoute::Playback(name) => CaptureSource::Playback(name.clone()),
+            })
+            .collect()
+    }
+
+    pub fn start_single(&self, root: &std::path::Path, id: &str) -> io::Result<RunningTake> {
+        let sources = self.native_sources();
+        let [source] = sources.as_slice() else {
+            return Err(invalid(
+                "This recorder opens one source at a time. Select one source in Audio routes before starting.",
+            ));
+        };
+        RunningTake::start_source(root, id, source.clone(), self.selection.clone())
+    }
+}
+
+impl Service {
+    fn route_devices(&self) -> RouteDevices {
+        RouteDevices::from_names(&self.inputs, &self.playback)
+    }
+
+    pub(super) fn publish_capture_preferences(&self) {
+        self.send(Update::CapturePreferences(CapturePreferences {
+            routes: MODES
+                .into_iter()
+                .map(|mode| (mode.into(), selected(&self.settings, mode)))
+                .collect(),
+            devices: self.route_devices(),
+            language: self.settings.recognition_language.clone(),
+            lecture_keep_transcript: self.settings.lecture_keep_transcript,
+            lecture_keep_audio_tracks: self.settings.lecture_keep_audio_tracks,
+            meeting_speaker_labels: self.settings.meeting_speaker_labels,
+        }));
+    }
+
+    pub(super) fn set_capture_preference(&mut self, change: CapturePreference) -> io::Result<()> {
+        let mut next = self.settings.clone();
+        match change {
+            CapturePreference::Route {
+                mode,
+                source,
+                enabled,
+            } => toggle(&mut next, &self.route_devices(), &mode, source, enabled)?,
+            CapturePreference::Language(code) => next.recognition_language = language_code(code)?,
+            CapturePreference::LectureTranscript(enabled) => next.lecture_keep_transcript = enabled,
+            CapturePreference::LectureAudioTracks(enabled) => {
+                next.lecture_keep_audio_tracks = enabled
+            }
+            CapturePreference::MeetingSpeakerLabels(enabled) => {
+                next.meeting_speaker_labels = enabled
+            }
+        }
+        self.save(next)
+    }
+
+    pub(super) fn take_preferences(&self) -> io::Result<TakePreferences> {
+        TakePreferences::from_settings(&self.settings, &self.mode, &self.route_devices())
+    }
+
+    pub(super) fn route_status(&self) -> String {
+        if self.capture.is_some() && !self.capture_ready {
+            return "Opening sources; awaiting first saved audio block".into();
+        }
+        let idle;
+        let snapshot = if let Some(snapshot) = &self.active_preferences {
+            snapshot
+        } else {
+            idle = match self.take_preferences() {
+                Ok(snapshot) => snapshot,
+                Err(error) => return error.to_string(),
+            };
+            &idle
+        };
+        let labels = snapshot
+            .routes
+            .iter()
+            .map(route_label)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if self.capture_ready {
+            format!("Recording · selected sources: {labels}")
+        } else {
+            format!("Ready to start · {labels}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn named(input: &str) -> AudioRoute {
+        AudioRoute::Input(Some(input.to_owned()))
+    }
+
+    fn devices() -> RouteDevices {
+        RouteDevices::from_names(
+            &["Desk".into(), "Room".into(), "Twin".into(), "Twin".into()],
+            &["Headphones".into(), "Speakers".into()],
+        )
+    }
+
+    #[test]
+    fn legacy_microphone_survives_without_becoming_lecture_playback() {
+        let settings: Settings = serde_json::from_str(r#"{"microphone":"Desk"}"#).unwrap();
+        for mode in ["Notes", "Dictation", "Agentic", "Meeting"] {
+            assert_eq!(selected(&settings, mode), [named("Desk")]);
+        }
+        assert_eq!(selected(&settings, "Lecture"), [AudioRoute::Playback(None)]);
+    }
+
+    #[test]
+    fn changes_are_per_mode_durable_and_cannot_drop_the_last_source() {
+        let root = tempfile::tempdir().unwrap();
+        let mut settings = Settings::default();
+        let devices = devices();
+        for mode in MODES {
+            let first = named("Desk");
+            let second = named("Room");
+            toggle(&mut settings, &devices, mode, first.clone(), true).unwrap();
+            toggle(&mut settings, &devices, mode, second.clone(), true).unwrap();
+            if mode == "Lecture" {
+                toggle(
+                    &mut settings,
+                    &devices,
+                    mode,
+                    AudioRoute::Playback(None),
+                    false,
+                )
+                .unwrap();
+            }
+            assert_eq!(selected(&settings, mode), [first.clone(), second.clone()]);
+            toggle(&mut settings, &devices, mode, first, false).unwrap();
+            assert!(toggle(&mut settings, &devices, mode, second.clone(), false).is_err());
+            assert_eq!(selected(&settings, mode), [second]);
+        }
+        toggle(&mut settings, &devices, "Meeting", named("Desk"), true).unwrap();
+        settings.save(root.path()).unwrap();
+        let reloaded = Settings::load(root.path()).unwrap();
+        assert_eq!(
+            selected(&reloaded, "Meeting"),
+            [named("Room"), named("Desk")]
+        );
+        assert_eq!(selected(&reloaded, "Notes"), [named("Room")]);
+    }
+
+    #[test]
+    fn reject_ambiguous_absent_and_nonlecture_playback_and_allow_removing_a_missing_device() {
+        let devices = devices();
+        let mut settings = Settings::default();
+        for route in [
+            named("Twin"),
+            named("Unplugged"),
+            AudioRoute::Playback(Some("Desk".into())),
+        ] {
+            assert!(toggle(&mut settings, &devices, "Lecture", route, true).is_err());
+        }
+        for mode in ["Notes", "Dictation", "Agentic", "Meeting"] {
+            assert!(
+                toggle(
+                    &mut settings,
+                    &devices,
+                    mode,
+                    AudioRoute::Playback(Some("Speakers".into())),
+                    true
+                )
+                .is_err()
+            );
+        }
+        settings
+            .capture_routes
+            .insert("Notes".into(), vec![named("Unplugged"), named("Desk")]);
+        let degraded = TakePreferences::from_settings(&settings, "Notes", &devices).unwrap();
+        // A disconnected first input must remain the failed primary, not relabel the surviving second input as its substitute.
+        assert_eq!(degraded.routes, [named("Unplugged"), named("Desk")]);
+        assert!(
+            TakePreferences::from_settings(&settings, "Notes", &RouteDevices::default()).is_err()
+        );
+        toggle(&mut settings, &devices, "Notes", named("Unplugged"), false).unwrap();
+        assert!(TakePreferences::from_settings(&settings, "Notes", &devices).is_ok());
+    }
+
+    #[test]
+    fn take_freezes_routes_model_language_and_retention_without_probing_the_model() {
+        let devices = devices();
+        let mut settings = Settings {
+            engine: Some("nonexistent-crispasr".into()),
+            model: Some("not-installed.gguf".into()),
+            recognition_language: Some("fr".into()),
+            meeting_speaker_labels: true,
+            keep_audio: true,
+            lecture_keep_transcript: false,
+            lecture_keep_audio_tracks: true,
+            ..Default::default()
+        };
+        for output in ["Speakers", "Headphones"] {
+            toggle(
+                &mut settings,
+                &devices,
+                "Lecture",
+                AudioRoute::Playback(Some(output.into())),
+                true,
+            )
+            .unwrap();
+        }
+        let take = TakePreferences::from_settings(&settings, "Lecture", &devices).unwrap();
+        settings.recognition_language = Some("en".into());
+        settings.model = None;
+        settings.lecture_keep_audio_tracks = false;
+        settings.capture_routes.clear();
+        let cfg = take.selection.as_ref().unwrap();
+        assert_eq!(cfg.model, PathBuf::from("not-installed.gguf"));
+        assert_eq!(cfg.language.as_deref(), Some("fr"));
+        assert_eq!(
+            take.native_sources(),
+            [
+                CaptureSource::Playback(Some("Speakers".into())),
+                CaptureSource::Playback(Some("Headphones".into())),
+            ]
+        );
+        assert!(take.retention.text.is_none() && take.retention.audio.is_some());
+        assert!(!take.speaker_labels);
+        let meeting = TakePreferences::from_settings(&settings, "Meeting", &devices).unwrap();
+        assert!(meeting.selection.is_none() && meeting.speaker_labels);
+        assert_eq!(meeting.language.as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn controller_saves_only_valid_changes_and_offers_lecture_after_microphone_discovery_fails() {
+        use super::super::{Request, run_with_platform};
+        use std::sync::mpsc;
+        use utterlane_desktop::app_data::AppData;
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = AppData::open(root.path()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (ui, events) = mpsc::channel();
+        let output = AudioRoute::Playback(Some("Headphones".into()));
+        let changes = [
+            CapturePreference::Language(Some("FR".into())),
+            CapturePreference::Language(Some("--bad".into())),
+            CapturePreference::LectureTranscript(true),
+            CapturePreference::LectureAudioTracks(false),
+            CapturePreference::MeetingSpeakerLabels(true),
+            CapturePreference::Route {
+                mode: "Lecture".into(),
+                source: output.clone(),
+                enabled: true,
+            },
+            CapturePreference::Route {
+                mode: "Meeting".into(),
+                source: output.clone(),
+                enabled: true,
+            },
+        ];
+        for change in changes {
+            tx.send(Request::CapturePreference(change)).unwrap();
+        }
+        tx.send(Request::Mode("Lecture".into())).unwrap();
+        tx.send(Request::Quit).unwrap();
+        run_with_platform(
+            workspace,
+            rx,
+            tx,
+            ui,
+            || Err(io::Error::other("synthetic microphone discovery failure")),
+            || Ok(vec!["Headphones".into()]),
+            |_| panic!("no clipboard action requested"),
+        );
+        let saved = Settings::load(root.path()).unwrap();
+        assert_eq!(selected(&saved, "Lecture"), [output]);
+        assert_eq!(selected(&saved, "Meeting"), [AudioRoute::Input(None)]);
+        assert_eq!(saved.recognition_language.as_deref(), Some("fr"));
+        assert!(
+            saved.lecture_keep_transcript
+                && !saved.lecture_keep_audio_tracks
+                && saved.meeting_speaker_labels
+        );
+        assert!(events.try_iter().any(|update| matches!(update, Update::Capture { mode, can_start: true, .. } if mode == "Lecture")));
+    }
+
+    #[test]
+    fn preferences_refuse_more_tracks_or_longer_names_than_the_native_receipt_can_open() {
+        let mut names: Vec<_> = (0..=MAX_ROUTES).map(|i| format!("Input {i}")).collect();
+        let too_long = "x".repeat(MAX_LABEL + 1);
+        names.push(too_long.clone());
+        let devices = RouteDevices::from_names(&names, &[]);
+        let mut settings = Settings::default();
+        assert!(toggle(&mut settings, &devices, "Meeting", named(&too_long), true).is_err());
+        for name in &names[..MAX_ROUTES] {
+            toggle(&mut settings, &devices, "Meeting", named(name), true).unwrap();
+        }
+        assert!(
+            toggle(
+                &mut settings,
+                &devices,
+                "Meeting",
+                named(&names[MAX_ROUTES]),
+                true
+            )
+            .is_err()
+        );
+        assert_eq!(selected(&settings, "Meeting").len(), MAX_ROUTES);
+    }
+}
