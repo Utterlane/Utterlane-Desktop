@@ -3,10 +3,50 @@
 use std::io;
 use std::sync::mpsc::Sender;
 
+mod bindings;
+mod pointer;
+pub use bindings::{Bindings, Chord};
+pub use pointer::PointerAnchor;
+
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-pub use win::{PlatformActions, capture_target, copy_text, insert_text};
+pub use win::{
+    PlatformActions, capture_target, copy_text, insert_text, place_picker, pointer_anchor,
+};
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+pub use mac::{PlatformActions, copy_text, pointer_anchor};
+#[cfg(any(target_os = "linux", all(test, windows)))]
+#[cfg_attr(all(windows, test), allow(dead_code))]
+// Compile the actual X11 queries but run only the in-process routing tests on this host.
+mod x11;
+#[cfg(target_os = "linux")]
+pub use x11::{copy_text, pointer_anchor};
+
+#[cfg(any(windows, target_os = "macos"))]
+enum EventSink {
+    Legacy(Sender<Intent>),
+    Contextual(Sender<PlatformEvent>),
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl EventSink {
+    fn send(&self, event: PlatformEvent) {
+        match self {
+            Self::Legacy(sender) => {
+                let _ = sender.send(match event {
+                    PlatformEvent::Action(intent) => intent,
+                    PlatformEvent::HistoryPicker { .. } => Intent::Recents,
+                });
+            }
+            Self::Contextual(sender) => {
+                let _ = sender.send(event);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Options {
@@ -34,6 +74,16 @@ pub enum Intent {
     TrayUnavailable,
 }
 
+/// Extended receiver for the contextual history picker. The original focus ticket is never reconstructed from the foreground window after the picker opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlatformEvent {
+    Action(Intent),
+    HistoryPicker {
+        target: Option<Target>,
+        pointer: Option<PointerAnchor>,
+    },
+}
+
 /// An ephemeral snapshot; never persist it or use it after app restart. Contains no window titles or field contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
@@ -43,6 +93,7 @@ pub struct Target {
     process: u32,
     birth: u64,
     caret: [i32; 4],
+    selection: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,43 +126,17 @@ fn route(
     submit(original)
 }
 
-#[cfg(any(windows, test))]
-#[derive(Default)]
-struct Registrations {
-    active: Vec<Shortcut>,
-    failures: Vec<(Shortcut, String)>,
-}
-
-#[cfg(any(windows, test))]
-fn register_each(mut register: impl FnMut(Shortcut) -> Result<(), String>) -> Registrations {
-    let mut registrations = Registrations::default();
-    for shortcut in [Shortcut::Record, Shortcut::Notes, Shortcut::Recents] {
-        match register(shortcut) {
-            Ok(()) => registrations.active.push(shortcut),
-            Err(error) => registrations.failures.push((shortcut, error)),
-        }
-    }
-    registrations
-}
-
-#[cfg(any(windows, test))]
-impl Registrations {
-    fn release(self, unregister: impl FnMut(Shortcut)) {
-        self.active.into_iter().for_each(unregister);
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct Availability {
     pub shortcut_failures: Vec<(Shortcut, String)>,
     pub tray_available: bool,
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub struct PlatformActions {
     pub availability: Availability,
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl PlatformActions {
     pub fn start(_: Options, _: Sender<Intent>) -> io::Result<Self> {
         Err(unsupported())
@@ -119,12 +144,37 @@ impl PlatformActions {
     pub fn stop(self) -> io::Result<()> {
         Err(unsupported())
     }
+    pub fn start_with_bindings(
+        _: Options,
+        _: Bindings,
+        _: Sender<PlatformEvent>,
+    ) -> io::Result<Self> {
+        Err(unsupported())
+    }
+    pub fn rebind(&mut self, _: Shortcut, _: Chord) -> io::Result<()> {
+        Err(unsupported())
+    }
+}
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub fn pointer_anchor() -> io::Result<PointerAnchor> {
+    Err(unsupported())
+}
+
+/// Windows currently supplies checked native placement. Other desktops may provide pointer geometry independently; leave the toolkit responsible for its normal fallback position.
+#[cfg(not(windows))]
+pub fn place_picker(
+    _: &(impl raw_window_handle::HasWindowHandle + ?Sized),
+    _: PointerAnchor,
+    _: u32,
+    _: u32,
+) -> io::Result<()> {
+    Err(unsupported())
 }
 #[cfg(not(windows))]
 fn unsupported() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
-        "Desktop platform actions are not implemented on this platform",
+        "This native desktop action is unavailable on this platform",
     )
 }
 #[cfg(not(windows))]
@@ -135,7 +185,7 @@ pub fn capture_target() -> io::Result<Option<Target>> {
 pub fn insert_text(_: &Target, _: &str) -> Insertion {
     Insertion::Fallback(Fallback::UnsupportedPlatform)
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn copy_text(_: &str) -> io::Result<()> {
     Err(unsupported())
 }

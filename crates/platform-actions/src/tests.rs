@@ -1,30 +1,6 @@
 use super::*;
 
-#[test]
-fn bindings_are_independent_and_only_successes_are_released() {
-    let mut tried = Vec::new();
-    let registrations = register_each(|binding| {
-        tried.push(binding);
-        if binding == Shortcut::Notes {
-            Err("already in use".into())
-        } else {
-            Ok(())
-        }
-    });
-    assert_eq!(
-        tried,
-        [Shortcut::Record, Shortcut::Notes, Shortcut::Recents]
-    );
-    assert_eq!(
-        registrations.failures,
-        [(Shortcut::Notes, "already in use".to_string())]
-    );
-    let mut freed = Vec::new();
-    registrations.release(|shortcut| freed.push(shortcut));
-    assert_eq!(freed, [Shortcut::Record, Shortcut::Recents]);
-}
-
-fn target() -> Target {
+pub(super) fn target() -> Target {
     Target {
         window: 100,
         focus: 101,
@@ -32,6 +8,7 @@ fn target() -> Target {
         process: 33,
         birth: 44,
         caret: [1, 2, 3, 4],
+        selection: 23,
     }
 }
 
@@ -64,6 +41,10 @@ fn wrong_window_process_control_or_caret_never_receives_text() {
             caret: [1, 2, 3, 5],
             ..target()
         }),
+        Some(Target {
+            selection: 24,
+            ..target()
+        }),
     ] {
         let result = route(&original, current.as_ref(), |_| {
             panic!("wrong destination received text")
@@ -73,6 +54,67 @@ fn wrong_window_process_control_or_caret_never_receives_text() {
     assert_eq!(
         route(&original, Some(&target()), |_| Insertion::Submitted),
         Insertion::Submitted
+    );
+}
+
+#[test]
+fn editable_bindings_detect_conflicts_by_command_without_overwriting_the_previous_chord() {
+    let mut bindings = Bindings::default();
+    assert_eq!(bindings.get(Shortcut::Recents).to_string(), "Alt+Shift+V");
+    let error = bindings
+        .set(Shortcut::Notes, "shift+alt+v".parse().unwrap())
+        .unwrap_err();
+    assert!(error.to_string().contains("Transcript history"));
+    assert_eq!(bindings.get(Shortcut::Notes).to_string(), "Alt+Shift+F9");
+    for text in [
+        "Ctrl+ArrowLeft",
+        "F24",
+        "Meta+Delete",
+        "Ctrl+Alt+7",
+        "Shift+F1",
+    ] {
+        let chord: Chord = text.parse().unwrap();
+        bindings.set(Shortcut::Record, chord).unwrap();
+        assert_eq!(bindings.get(Shortcut::Record).to_string(), text);
+    }
+    for invalid in [
+        "V",
+        "Shift+V",
+        "Ctrl+Ctrl+A",
+        "AltGraph+E",
+        "F25",
+        "F0",
+        "Ctrl+KeyV",
+        "Shift+",
+        "F+1",
+    ] {
+        assert!(invalid.parse::<Chord>().is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn pointer_placement_respects_negative_origins_taskbar_and_small_work_areas() {
+    let anchor = PointerAnchor {
+        x: -24,
+        y: 890,
+        left: -1280,
+        top: 40,
+        right: 0,
+        bottom: 900,
+    };
+    assert_eq!(anchor.placement(460, 320), Some((-460, 580, 460, 320)));
+    assert_eq!(
+        anchor.placement(u32::MAX, 2000),
+        Some((-1280, 40, 1280, 860))
+    );
+    assert_eq!(anchor.placement(0, 40), None);
+    assert_eq!(
+        PointerAnchor {
+            right: -1281,
+            ..anchor
+        }
+        .placement(100, 100),
+        None
     );
 }
 

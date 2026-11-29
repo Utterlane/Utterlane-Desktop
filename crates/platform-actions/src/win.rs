@@ -1,18 +1,23 @@
 use super::*;
 use arboard::SetExtWindows;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::RefCell;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Controls::{
     EM_GETLIMITTEXT, EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL,
 };
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -52,10 +57,122 @@ fn process_birth(pid: u32) -> Option<u64> {
 
 /// Snapshot only the foreign foreground control; never activate a window, inspect field text, or attach input queues.
 pub fn capture_target() -> io::Result<Option<Target>> {
-    Ok(snapshot())
+    Ok(snapshot(""))
 }
 
-fn snapshot() -> Option<Target> {
+pub fn pointer_anchor() -> io::Result<PointerAnchor> {
+    unsafe {
+        let mut point = POINT::default();
+        if GetCursorPos(&mut point) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(anchor_at(point)?.0)
+    }
+}
+
+fn anchor_at(
+    point: POINT,
+) -> io::Result<(PointerAnchor, windows_sys::Win32::Graphics::Gdi::HMONITOR)> {
+    unsafe {
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONULL);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+            return Err(io::Error::other("Pointer monitor or work area unavailable"));
+        }
+        let area = info.rcWork;
+        Ok((
+            PointerAnchor {
+                x: point.x,
+                y: point.y,
+                left: area.left,
+                top: area.top,
+                right: area.right,
+                bottom: area.bottom,
+            },
+            monitor,
+        ))
+    }
+}
+
+/// Call from Iced's `window::run` with the popup's borrowed window and its desired outer size in logical units. Moves only this process's UI-thread window without activating it. This avoids scaling absolute desktop coordinates with the old monitor's DPI.
+pub fn place_picker(
+    window: &(impl HasWindowHandle + ?Sized),
+    anchor: PointerAnchor,
+    width: u32,
+    height: u32,
+) -> io::Result<()> {
+    let handle = window.window_handle().map_err(io::Error::other)?;
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected a Win32 popup",
+        ));
+    };
+    let hwnd = handle.hwnd.get() as HWND;
+    unsafe {
+        let mut process = 0;
+        if GetWindowThreadProcessId(hwnd, &mut process) != GetCurrentThreadId()
+            || process != GetCurrentProcessId()
+            || GetAncestor(hwnd, GA_ROOT) != hwnd
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected an owned top-level window on its event thread",
+            ));
+        }
+        let (current, monitor) = anchor_at(POINT {
+            x: anchor.x,
+            y: anchor.y,
+        })?;
+        let (mut dpi_x, mut dpi_y) = (0, 0);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) < 0
+            || dpi_x == 0
+            || dpi_y == 0
+        {
+            return Err(io::Error::other("Pointer monitor DPI unavailable"));
+        }
+        let pixels =
+            |size: u32, dpi: u32| u32::try_from((u64::from(size) * u64::from(dpi) + 48) / 96).ok();
+        let rect = pixels(width, dpi_x)
+            .zip(pixels(height, dpi_y))
+            .and_then(|(w, h)| current.placement(w, h));
+        let (x, y, w, h) = rect.ok_or_else(|| io::Error::other("Invalid popup dimensions"))?;
+        let (w, h) = (
+            i32::try_from(w).map_err(io::Error::other)?,
+            i32::try_from(h).map_err(io::Error::other)?,
+        );
+        // A DPI-change handler can resize during the first move onto a different display. Reapply at most once at the destination scale.
+        for _ in 0..2 {
+            if SetWindowPos(
+                hwnd,
+                null_mut(),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let mut actual = RECT::default();
+            if GetWindowRect(hwnd, &mut actual) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if (actual.left, actual.top, actual.right, actual.bottom) == (x, y, x + w, y + h) {
+                return Ok(());
+            }
+        }
+        Err(io::Error::other(
+            "Window constraints prevented pointer placement",
+        ))
+    }
+}
+
+fn snapshot(text: &str) -> Option<Target> {
     unsafe {
         let window = GetForegroundWindow();
         let mut process = 0;
@@ -70,6 +187,7 @@ fn snapshot() -> Option<Target> {
         if GetGUIThreadInfo(thread, &mut info) == 0
             || info.hwndActive != window
             || info.hwndFocus.is_null()
+            || info.hwndCaret != info.hwndFocus
             || info.flags & !GUI_CARETBLINKING != 0
             || GetAncestor(info.hwndFocus, GA_ROOT) != window
         {
@@ -82,10 +200,32 @@ fn snapshot() -> Option<Target> {
             return None;
         }
         let birth = process_birth(process)?;
-        if GetForegroundWindow() != window {
+        // A caret can have identical screen coordinates at different offsets in a scrolled field. Only the original collapsed selection is an insertion destination.
+        if !accepts_text(info.hwndFocus, text) {
             return None;
         }
+        let selection = collapsed_offset(send(info.hwndFocus, EM_GETSEL, 0, 0)?)?;
         let rect = info.rcCaret;
+        let mut after = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // A slow Edit message may coincide with a focus change within the same window. Recheck the actual focused control and caret after all cross-process probes.
+        if GetGUIThreadInfo(thread, &mut after) == 0
+            || after.hwndActive != window
+            || after.hwndFocus != info.hwndFocus
+            || after.hwndCaret != info.hwndFocus
+            || after.flags & !GUI_CARETBLINKING != 0
+            || [
+                after.rcCaret.left,
+                after.rcCaret.top,
+                after.rcCaret.right,
+                after.rcCaret.bottom,
+            ] != [rect.left, rect.top, rect.right, rect.bottom]
+            || GetForegroundWindow() != window
+        {
+            return None;
+        }
         Some(Target {
             window: window as usize,
             focus: info.hwndFocus as usize,
@@ -93,6 +233,7 @@ fn snapshot() -> Option<Target> {
             process,
             birth,
             caret: [rect.left, rect.top, rect.right, rect.bottom],
+            selection,
         })
     }
 }
@@ -124,33 +265,33 @@ fn eligible_edit(class: &[u16], style: i32, enabled: bool, text: &str) -> bool {
         && (style & ES_MULTILINE != 0 || !text.contains(['\r', '\n']))
 }
 
+fn accepts_text(hwnd: HWND, text: &str) -> bool {
+    unsafe {
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        let enabled =
+            IsWindowVisible(hwnd) != 0 && IsWindowEnabled(hwnd) != 0 && IsWindowUnicode(hwnd) != 0;
+        style != 0
+            && eligible_edit(&class[..len as usize], style, enabled, text)
+            && send(hwnd, EM_GETPASSWORDCHAR, 0, 0) == Some(0)
+    }
+}
+
+fn collapsed_offset(selection: usize) -> Option<u32> {
+    let selection = selection as u32;
+    (selection != u32::MAX && (selection & 0xffff) == (selection >> 16))
+        .then_some(selection & 0xffff)
+}
+
 /// Conservative native insertion for an unchanged, editable Unicode Win32 `Edit` control at a collapsed selection. Browsers, rich editors, protected fields, and ambiguous destinations fall back to an explicit Copy. Run off the UI thread.
 pub fn insert_text(target: &Target, text: &str) -> Insertion {
     if text.is_empty() || text.contains('\0') {
         return Insertion::Fallback(Fallback::InvalidText);
     }
-    route(target, snapshot().as_ref(), |original| {
+    route(target, snapshot(text).as_ref(), |original| {
         let hwnd = original.focus as HWND;
-        let mut class = [0u16; 64];
-        let (len, style, enabled) = unsafe {
-            (
-                GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32),
-                GetWindowLongW(hwnd, GWL_STYLE),
-                IsWindowEnabled(hwnd) != 0 && IsWindowUnicode(hwnd) != 0,
-            )
-        };
         let denied = Insertion::Fallback(Fallback::UnsupportedControl);
-        if !eligible_edit(&class[..len as usize], style, enabled, text)
-            || send(hwnd, EM_GETPASSWORDCHAR, 0, 0) != Some(0)
-        {
-            return denied;
-        }
-        let Some(selection) = send(hwnd, EM_GETSEL, 0, 0) else {
-            return denied;
-        };
-        if selection as u32 == u32::MAX || (selection & 0xffff) != ((selection >> 16) & 0xffff) {
-            return denied;
-        }
         let normalized = text
             .replace("\r\n", "\n")
             .replace('\r', "\n")
@@ -166,7 +307,7 @@ pub fn insert_text(target: &Target, text: &str) -> Insertion {
             return denied;
         }
         // Perform all potentially slow probes first, then recheck identity immediately before the addressed message. No SendInput, focus restoration, WM_PASTE or clipboard writes.
-        route(original, snapshot().as_ref(), |_| {
+        route(original, snapshot(text).as_ref(), |_| {
             if send(hwnd, EM_REPLACESEL, 1, encoded.as_ptr() as isize).is_some() {
                 Insertion::Submitted
             } else {
@@ -178,42 +319,139 @@ pub fn insert_text(target: &Target, text: &str) -> Insertion {
 
 const TRAY_MESSAGE: u32 = WM_APP + 37;
 const EXIT_MESSAGE: u32 = WM_APP + 38;
-const MODIFIERS: u32 = MOD_ALT | MOD_SHIFT;
+const REBIND_MESSAGE: u32 = WM_APP + 39;
 
-fn key(shortcut: Shortcut) -> u16 {
-    match shortcut {
-        Shortcut::Record => VK_F8,
-        Shortcut::Notes => VK_F9,
-        Shortcut::Recents => VK_F10,
+// Reserve the replacement before releasing the old shortcut. Two IDs per command let both coexist during that transaction.
+struct Hotkeys {
+    bindings: Bindings,
+    ids: [Option<i32>; 3],
+}
+
+impl Hotkeys {
+    fn new(bindings: Bindings) -> Self {
+        Self {
+            bindings,
+            ids: [None; 3],
+        }
+    }
+
+    fn replace(
+        &mut self,
+        shortcut: Shortcut,
+        chord: Chord,
+        mut reserve: impl FnMut(i32, Chord) -> io::Result<()>,
+        mut release: impl FnMut(i32) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut next = self.bindings;
+        next.set(shortcut, chord)?;
+        let slot = shortcut as usize;
+        let old = self.ids[slot];
+        if old.is_some() && self.bindings.get(shortcut) == chord {
+            return Ok(());
+        }
+        let first = 1 + slot as i32;
+        let id = if old == Some(first) { first + 3 } else { first };
+        reserve(id, chord)?;
+        if let Some(old) = old
+            && let Err(error) = release(old)
+        {
+            release(id)?;
+            return Err(error);
+        }
+        self.ids[slot] = Some(id);
+        self.bindings = next;
+        Ok(())
+    }
+
+    fn resolve(&self, wp: usize, lp: isize) -> Option<Shortcut> {
+        Shortcut::ALL.into_iter().find(|&shortcut| {
+            let chord = self.bindings.get(shortcut);
+            self.ids[shortcut as usize].is_some_and(|id| id as usize == wp)
+                && (lp as u32 & 0xffff) == chord.modifiers
+                && lp as u32 >> 16 == u32::from(chord.key)
+        })
+    }
+
+    fn register_all(
+        &mut self,
+        mut register: impl FnMut(&mut Self, Shortcut, Chord) -> io::Result<()>,
+    ) -> Vec<(Shortcut, String)> {
+        Shortcut::ALL
+            .into_iter()
+            .filter_map(|s| {
+                register(self, s, self.bindings.get(s))
+                    .err()
+                    .map(|error| (s, error.to_string()))
+            })
+            .collect()
     }
 }
 
-fn hotkey_intent(
-    wp: usize,
-    lp: isize,
-    active: &[Shortcut],
+fn rebind_native(
+    keys: &mut Hotkeys,
+    hwnd: HWND,
+    shortcut: Shortcut,
+    chord: Chord,
+) -> io::Result<()> {
+    keys.replace(
+        shortcut,
+        chord,
+        |id, chord| {
+            if unsafe {
+                RegisterHotKey(
+                    hwnd,
+                    id,
+                    chord.modifiers | MOD_NOREPEAT,
+                    u32::from(chord.key),
+                )
+            } == 0
+            {
+                let error = io::Error::last_os_error();
+                Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{}: {chord} could not be registered: {error}",
+                        shortcut.label()
+                    ),
+                ))
+            } else {
+                Ok(())
+            }
+        },
+        |id| {
+            if unsafe { UnregisterHotKey(hwnd, id) } == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        },
+    )
+}
+
+fn shortcut_event(
+    shortcut: Shortcut,
     capture: impl FnOnce() -> Option<Target>,
-) -> Option<Intent> {
-    let shortcut = active.iter().find(|&&s| usize::from(key(s)) == wp)?;
-    if (lp as u32 & 0xffff) != MODIFIERS || lp as u32 >> 16 != u32::from(key(*shortcut)) {
-        return None;
+    pointer: impl FnOnce() -> Option<PointerAnchor>,
+) -> PlatformEvent {
+    match shortcut {
+        Shortcut::Record => PlatformEvent::Action(Intent::ToggleRecording(capture())),
+        Shortcut::Notes => PlatformEvent::Action(Intent::Notes),
+        Shortcut::Recents => PlatformEvent::HistoryPicker {
+            target: capture(),
+            pointer: pointer(),
+        },
     }
-    Some(match shortcut {
-        Shortcut::Record => Intent::ToggleRecording(capture()),
-        Shortcut::Notes => Intent::Notes,
-        Shortcut::Recents => Intent::Recents,
-    })
 }
 
 fn fresh_trigger(trigger: u32, last_input: u32, now: u32) -> bool {
-    // Windows message/input clocks are 32-bit millisecond ticks. Compare signed differences across wrap; a late F8 still toggles capture, just without an insertion ticket.
+    // Windows message/input clocks are 32-bit millisecond ticks. A delayed trigger still opens the picker or toggles recording, but cannot acquire an insertion ticket.
     now.wrapping_sub(trigger) <= 200 && (last_input.wrapping_sub(trigger) as i32) <= 0
 }
 
 fn shortcut_target() -> Option<Target> {
     unsafe {
         let time = GetMessageTime() as u32;
-        let target = snapshot()?;
+        let target = snapshot("")?;
         let mut input = LASTINPUTINFO {
             cbSize: size_of::<LASTINPUTINFO>() as u32,
             dwTime: 0,
@@ -232,38 +470,87 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_registered_exact_chords_dispatch_and_only_record_inspects_focus() {
-        let active = [Shortcut::Record, Shortcut::Notes, Shortcut::Recents];
-        let packed = |vk: u16| ((u32::from(vk) << 16) | (MOD_ALT | MOD_SHIFT)) as isize;
-        let no_capture = || -> Option<Target> { panic!("unexpected target capture") };
+    fn record_default_is_control_space_not_a_layout_specific_character() {
+        let chord = Bindings::default().get(Shortcut::Record);
+        assert_eq!((chord.key, chord.modifiers), (VK_SPACE, MOD_CONTROL));
+    }
+
+    #[test]
+    fn startup_conflicts_only_remove_the_failed_registration_from_dispatch_and_cleanup() {
+        let mut keys = Hotkeys::new(Bindings::default());
+        let failures = keys.register_all(|keys, shortcut, chord| {
+            keys.replace(
+                shortcut,
+                chord,
+                |_, _| {
+                    if shortcut == Shortcut::Notes {
+                        Err(io::Error::other("already taken"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_| panic!("released before registering"),
+            )
+        });
+        assert_eq!(failures, [(Shortcut::Notes, "already taken".to_string())]);
+        assert_eq!(keys.ids.into_iter().flatten().collect::<Vec<_>>(), [1, 3]);
+    }
+
+    #[test]
+    fn only_registered_exact_chords_dispatch_including_after_rebinding() {
+        let mut keys = Hotkeys::new(Bindings::default());
+        let packed = |vk: u16, mods: u32| ((u32::from(vk) << 16) | mods) as isize;
+        let ctrl_space = packed(VK_SPACE, MOD_CONTROL);
+        let record = Shortcut::Record;
+        assert_eq!(keys.resolve(1, ctrl_space), None);
+        keys.replace(
+            record,
+            keys.bindings.get(record),
+            |_, _| Ok(()),
+            |_| panic!(),
+        )
+        .unwrap();
+        assert_eq!(keys.resolve(1, ctrl_space), Some(record));
+        assert_eq!(keys.resolve(1, packed(VK_SPACE, MOD_ALT)), None);
+        assert_eq!(keys.resolve(2, ctrl_space), None);
+        let new_chord = "Alt+F7".parse().unwrap();
+        assert!(
+            keys.replace(
+                record,
+                new_chord,
+                |_, _| Err(io::Error::other("in use")),
+                |_| panic!("released working binding")
+            )
+            .is_err()
+        );
+        assert_eq!(keys.resolve(1, ctrl_space), Some(record));
+        keys.replace(record, new_chord, |_, _| Ok(()), |_| Ok(()))
+            .unwrap();
+        assert_eq!(keys.resolve(1, ctrl_space), None);
+        assert_eq!(keys.resolve(4, packed(VK_F7, MOD_ALT)), Some(record));
+    }
+
+    #[test]
+    fn history_carries_the_trigger_target_and_pointer_in_a_single_event() {
+        let ticket = crate::tests::target();
+        let pointer = PointerAnchor {
+            x: 91,
+            y: 92,
+            left: 0,
+            top: 10,
+            right: 500,
+            bottom: 300,
+        };
         assert_eq!(
-            hotkey_intent(VK_F8.into(), packed(VK_F8), &active, || None),
-            Some(Intent::ToggleRecording(None))
+            shortcut_event(Shortcut::Recents, || Some(ticket.clone()), || Some(pointer)),
+            PlatformEvent::HistoryPicker {
+                target: Some(ticket),
+                pointer: Some(pointer)
+            }
         );
         assert_eq!(
-            hotkey_intent(VK_F9.into(), packed(VK_F9), &active, no_capture),
-            Some(Intent::Notes)
-        );
-        assert_eq!(
-            hotkey_intent(VK_F10.into(), packed(VK_F10), &active, no_capture),
-            Some(Intent::Recents)
-        );
-        assert_eq!(
-            hotkey_intent(VK_F9.into(), packed(VK_F9), &active[..1], no_capture),
-            None
-        );
-        assert_eq!(
-            hotkey_intent(VK_F8.into(), packed(VK_F9), &active, no_capture),
-            None
-        );
-        assert_eq!(
-            hotkey_intent(
-                VK_F8.into(),
-                packed(VK_F8) ^ MOD_ALT as isize,
-                &active,
-                no_capture
-            ),
-            None
+            shortcut_event(Shortcut::Notes, || panic!(), || panic!()),
+            PlatformEvent::Action(Intent::Notes)
         );
     }
 
@@ -303,10 +590,23 @@ mod tests {
 }
 
 struct Dispatch {
-    sender: Sender<Intent>,
-    active: Vec<Shortcut>,
+    sender: EventSink,
+    keys: Hotkeys,
+    pending: Arc<Mutex<Mailbox>>,
     taskbar_created: u32,
     tray_enabled: bool,
+}
+
+struct Rebind {
+    shortcut: Shortcut,
+    chord: Chord,
+    reply: Sender<io::Result<()>>,
+}
+
+#[derive(Default)]
+struct Mailbox {
+    request: Option<Rebind>,
+    closed: bool,
 }
 
 // RegisterHotKey targets our own hidden window. The receiver only queues discrete configured shortcuts/tray commands; there is no keyboard hook.
@@ -315,7 +615,7 @@ thread_local! { static DISPATCH: RefCell<Option<Dispatch>> = const { RefCell::ne
 fn emit(intent: Intent) {
     DISPATCH.with_borrow(|s| {
         if let Some(s) = s {
-            let _ = s.sender.send(intent);
+            s.sender.send(PlatformEvent::Action(intent));
         }
     });
 }
@@ -383,14 +683,31 @@ fn tray_menu(hwnd: HWND) {
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY => {
-            let intent = DISPATCH.with_borrow(|s| {
-                s.as_ref()
-                    .and_then(|s| hotkey_intent(wp, lp, &s.active, shortcut_target))
-            });
-            if let Some(intent) = intent {
-                emit(intent);
+            let shortcut =
+                DISPATCH.with_borrow(|s| s.as_ref().and_then(|s| s.keys.resolve(wp, lp)));
+            if let Some(shortcut) = shortcut {
+                let event = shortcut_event(shortcut, shortcut_target, || pointer_anchor().ok());
+                DISPATCH.with_borrow(|s| {
+                    if let Some(s) = s {
+                        s.sender.send(event)
+                    }
+                });
             }
         }
+        REBIND_MESSAGE => DISPATCH.with_borrow_mut(|s| {
+            if let Some(s) = s {
+                let request = s
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .request
+                    .take();
+                if let Some(request) = request {
+                    let result = rebind_native(&mut s.keys, hwnd, request.shortcut, request.chord);
+                    let _ = request.reply.send(result);
+                }
+            }
+        }),
         TRAY_MESSAGE if wp == 1 => match lp as u32 {
             WM_LBUTTONUP => emit(Intent::Restore),
             WM_RBUTTONUP => tray_menu(hwnd),
@@ -423,11 +740,25 @@ pub struct PlatformActions {
     window: usize,
     shutdown: Arc<OwnedHandle>,
     worker: Option<JoinHandle<io::Result<()>>>,
+    shortcuts_enabled: bool,
+    pending: Arc<Mutex<Mailbox>>,
 }
 
 impl PlatformActions {
     /// Initial availability is returned after registration. A collision disables only that binding. Dispatch is asynchronous via an unbounded std channel carrying small, user-triggered intents.
     pub fn start(options: Options, sender: Sender<Intent>) -> io::Result<Self> {
+        Self::launch(options, Bindings::default(), EventSink::Legacy(sender))
+    }
+
+    pub fn start_with_bindings(
+        options: Options,
+        bindings: Bindings,
+        sender: Sender<PlatformEvent>,
+    ) -> io::Result<Self> {
+        Self::launch(options, bindings, EventSink::Contextual(sender))
+    }
+
+    fn launch(options: Options, bindings: Bindings, sender: EventSink) -> io::Result<Self> {
         let event = unsafe { CreateEventW(null(), 1, 0, null()) };
         if event.is_null() {
             return Err(io::Error::last_os_error());
@@ -435,15 +766,28 @@ impl PlatformActions {
         let shutdown = Arc::new(unsafe { OwnedHandle::from_raw_handle(event) });
         let worker_event = shutdown.clone();
         let (ready, startup) = mpsc::channel();
+        let pending = Arc::new(Mutex::new(Mailbox::default()));
+        let worker_pending = pending.clone();
         let worker = thread::Builder::new()
             .name("platform-actions".into())
-            .spawn(move || run(options, sender, ready, worker_event))?;
+            .spawn(move || {
+                run(
+                    options,
+                    bindings,
+                    sender,
+                    ready,
+                    worker_event,
+                    worker_pending,
+                )
+            })?;
         match startup.recv() {
             Ok((window, availability)) => Ok(Self {
                 availability,
                 window,
                 shutdown,
                 worker: Some(worker),
+                shortcuts_enabled: options.shortcuts,
+                pending,
             }),
             Err(_) => Err(worker
                 .join()
@@ -451,6 +795,40 @@ impl PlatformActions {
                 .err()
                 .unwrap_or_else(|| io::Error::other("platform actions did not start"))),
         }
+    }
+
+    /// A failed edit leaves the existing registration active. Serialize settings requests on a controller worker; never use unacknowledged edits to refresh the displayed shortcut.
+    pub fn rebind(&mut self, shortcut: Shortcut, chord: Chord) -> io::Result<()> {
+        if !self.shortcuts_enabled {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Global shortcuts are disabled",
+            ));
+        }
+        let (reply, response) = mpsc::channel();
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
+            if pending.closed {
+                return Err(io::Error::other("Shortcut service stopped"));
+            }
+            pending.request = Some(Rebind {
+                shortcut,
+                chord,
+                reply,
+            });
+            if unsafe { PostMessageW(self.window as HWND, REBIND_MESSAGE, 0, 0) } == 0 {
+                let error = io::Error::last_os_error();
+                pending.request.take();
+                return Err(error);
+            }
+        }
+        response
+            .recv()
+            .map_err(|_| io::Error::other("Shortcut service stopped"))??;
+        self.availability
+            .shortcut_failures
+            .retain(|(failed, _)| *failed != shortcut);
+        Ok(())
     }
 
     pub fn stop(mut self) -> io::Result<()> {
@@ -481,9 +859,11 @@ impl Drop for PlatformActions {
 
 fn run(
     options: Options,
-    sender: Sender<Intent>,
+    bindings: Bindings,
+    sender: EventSink,
     ready: Sender<(usize, Availability)>,
     shutdown: Arc<OwnedHandle>,
+    pending: Arc<Mutex<Mailbox>>,
 ) -> io::Result<()> {
     unsafe {
         let instance = GetModuleHandleW(null());
@@ -519,28 +899,27 @@ fn run(
             UnregisterClassW(class_name.as_ptr(), instance);
             return Err(error);
         }
-        let registered = if options.shortcuts {
-            register_each(|s| {
-                let vk = key(s);
-                if RegisterHotKey(hwnd, i32::from(vk), MODIFIERS | MOD_NOREPEAT, u32::from(vk)) != 0
-                {
-                    Ok(())
-                } else {
-                    Err(io::Error::last_os_error().to_string())
-                }
-            })
+        let mut keys = Hotkeys::new(bindings);
+        let shortcut_failures = if options.shortcuts {
+            keys.register_all(|keys, s, chord| rebind_native(keys, hwnd, s, chord))
         } else {
-            Registrations::default()
+            Vec::new()
+        };
+        let taskbar_created = if options.tray {
+            RegisterWindowMessageW(w!("TaskbarCreated"))
+        } else {
+            0
         };
         DISPATCH.set(Some(Dispatch {
             sender,
-            active: registered.active.clone(),
+            keys,
+            pending: pending.clone(),
             tray_enabled: options.tray,
-            taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            taskbar_created,
         }));
-        let tray_available = options.tray && tray_icon(hwnd, NIM_ADD);
+        let tray_available = taskbar_created != 0 && tray_icon(hwnd, NIM_ADD);
         let report = Availability {
-            shortcut_failures: registered.failures.clone(),
+            shortcut_failures,
             tray_available,
         };
         let mut result = Ok(());
@@ -570,8 +949,20 @@ fn run(
                 }
             }
         }
-        registered.release(|s| {
-            UnregisterHotKey(hwnd, i32::from(key(s)));
+        {
+            let mut pending = pending.lock().unwrap_or_else(|err| err.into_inner());
+            pending.closed = true;
+            pending.request.take();
+        }
+        if tray_available && WaitForSingleObject(shutdown.as_raw_handle(), 0) != WAIT_OBJECT_0 {
+            emit(Intent::TrayUnavailable);
+        }
+        DISPATCH.with_borrow(|s| {
+            if let Some(s) = s {
+                for id in s.keys.ids.iter().flatten() {
+                    UnregisterHotKey(hwnd, *id);
+                }
+            }
         });
         if options.tray {
             tray_icon(hwnd, NIM_DELETE);
