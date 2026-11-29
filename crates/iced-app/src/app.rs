@@ -16,6 +16,7 @@ pub(crate) mod hud;
 #[cfg(target_os = "macos")]
 mod mac_hud;
 mod reminders;
+mod original;
 #[cfg(test)]
 mod manual_label_tests;
 
@@ -140,6 +141,7 @@ pub enum Message {
     DismissReminder,
     StopReminder,
     CompletedImports,
+    SkippedImportPage(usize),
     CopyText(String),
     Retry(String),
     RecoveryReview,
@@ -165,6 +167,8 @@ pub enum Message {
     HudShown(window::Id, Result<(), String>),
     SaveTrack(String, u16),
     OpenQueued(String),
+    OpenOriginal(String),
+    OriginalOpened(String, Result<(), String>),
     SessionResults(bool),
     CopyDetail,
     SaveDetail,
@@ -256,6 +260,8 @@ pub struct Detail {
     pub text: String,
     queued: bool,
     pub can_retry_archive: bool,
+    pub original: Option<service::OriginalFile>,
+    pub session_only: bool,
 }
 
 enum ModelAction {
@@ -298,6 +304,8 @@ pub struct App {
     pub recovery: Recovery,
     pub detail: Option<Detail>,
     pub queue: Vec<Row>,
+    pub skipped_imports: Vec<String>,
+    pub skipped_import_page: usize,
     pub session_results: Vec<(String, String)>,
     pub viewing_session: bool,
     pub history: Search,
@@ -384,6 +392,8 @@ impl App {
                 recovery: Recovery::default(),
                 detail: None,
                 queue: vec![],
+                skipped_imports: vec![],
+                skipped_import_page: 0,
                 session_results: vec![],
                 viewing_session: false,
                 history: Search::default(),
@@ -781,6 +791,10 @@ impl App {
                 }
             }
             Update::Notice(text) => self.workspace.notice = text,
+            Update::SkippedImports(reasons) => {
+                self.skipped_imports = reasons;
+                self.skipped_import_page = 0;
+            }
             Update::TrackExportError(text) => {
                 // Closing can deliver the error and Quit in one UI tick. Keep the explanation visible until dismissed.
                 if self.quitting {
@@ -884,6 +898,7 @@ impl App {
                 }
             }
             Update::Detail {
+                original,
                 id,
                 title,
                 info,
@@ -892,11 +907,13 @@ impl App {
                 self.speaker_labels.clear();
                 self.audio_tracks.clear();
                 self.detail = Some(Detail {
+                    original,
                     id: id.clone(),
                     title,
                     info,
                     text,
                     queued: false,
+                    session_only: false,
                     can_retry_archive: false,
                 });
                 // The History worker sends saved Meeting labels after the independently usable plain text.
@@ -905,6 +922,8 @@ impl App {
                 }
             }
             Update::QueuedDetail {
+                original,
+                session_only,
                 id,
                 title,
                 info,
@@ -913,11 +932,13 @@ impl App {
                 self.speaker_labels.clear();
                 self.audio_tracks.clear();
                 self.detail = Some(Detail {
+                    original,
                     id,
                     title,
                     info,
                     text,
                     queued: true,
+                    session_only,
                     can_retry_archive: false,
                 });
             }
@@ -1089,8 +1110,8 @@ impl App {
                 let request = match kind {
                     Pick::Files => Request::Import(
                         dialog
-                            .set_title("Add WAV files")
-                            .add_filter("WAV", &["wav"])
+                            .set_title("Add audio files")
+                            .add_filter("Audio recordings", local_asr::media::IMPORT_EXTENSIONS)
                             .pick_files()
                             .await?
                             .into_iter()
@@ -1099,7 +1120,7 @@ impl App {
                     ),
                     Pick::ImportFolder => Request::Import(vec![
                         dialog
-                            .set_title("Add folder of WAV files")
+                            .set_title("Add folder of recordings")
                             .pick_folder()
                             .await?
                             .path()
@@ -1126,6 +1147,8 @@ impl App {
                         id,
                         dialog
                             .set_file_name("recovered.wav")
+                            .add_filter("WAV", &["wav"])
+                            .add_filter("M4A (AAC)", &["m4a"])
                             .save_file()
                             .await?
                             .path()
@@ -1136,6 +1159,7 @@ impl App {
                         track,
                         destination: dialog
                             .set_file_name(format!("track-{}.wav", u32::from(track) + 1))
+                            .add_filter("WAV", &["wav"])
                             .save_file()
                             .await?
                             .path()
@@ -1324,8 +1348,10 @@ impl App {
                     platform_actions::Insertion::Fallback(_) => "The original field could not be verified. Choose Copy to deliver the transcript.",
                 }.into();
                 self.detail = Some(Detail {
-                    id,
+                    original: None,
+                    id: id.clone(),
                     title: "Recent transcript".into(),
+                    session_only: false,
                     info: "Local transcript".into(),
                     text,
                     queued: false,
@@ -1333,6 +1359,9 @@ impl App {
                 });
                 self.speaker_labels.clear();
                 self.audio_tracks.clear();
+                if id.starts_with("file-") {
+                    self.send(Request::Open(id));
+                }
                 return self.restore();
             }
             Message::SpeakerRestored(result) => {
@@ -1489,6 +1518,7 @@ impl App {
                 if self.reminder.is_some() && self.workspace.active { self.send(Request::Stop); }
             }
             Message::ImportFolder => return self.pick(Pick::ImportFolder),
+            Message::SkippedImportPage(page) => self.skipped_import_page = page,
             Message::Recent(in_picker, id) => {
                 if in_picker {
                     let Some(picker) = self.picker else {
@@ -1588,6 +1618,20 @@ impl App {
             Message::HudShown(..) => {}
             Message::SaveTrack(id, track) => return self.pick(Pick::Track(id, track)),
             Message::OpenQueued(id) => self.send(Request::OpenQueued(id)),
+            Message::OpenOriginal(id) => {
+                if !self.quitting
+                    && let Some(source) = self.detail.as_ref().filter(|d| d.id == id).and_then(|d| d.original.as_ref())
+                    && source.available
+                {
+                    return Task::perform(original::open(source.reference.clone()), move |result| Message::OriginalOpened(id.clone(), result));
+                }
+            }
+            Message::OriginalOpened(id, Err(reason)) => {
+                if self.detail.as_ref().is_some_and(|detail| detail.id == id) {
+                    self.workspace.notice = reason;
+                }
+            }
+            Message::OriginalOpened(_, Ok(())) => {}
             Message::SessionResults(open) => self.viewing_session = open,
             Message::CopyDetail => {
                 if let Some(d) = &self.detail {
@@ -1615,7 +1659,7 @@ impl App {
                 self.workspace.notice = error;
             }
             Message::LabelSpeakers(id) => {
-                if !self.quitting && self.detail.as_ref().is_some_and(|d| d.id == id)
+                if !self.quitting && self.detail.as_ref().is_some_and(|d| d.id == id && !d.session_only)
                     && self.labeling.is_none()
                     && self.speaker_model.is_some()
                 {

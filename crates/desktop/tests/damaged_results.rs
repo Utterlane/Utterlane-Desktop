@@ -157,7 +157,7 @@ fn malformed_managed_text_is_visible_as_damage_only_while_eligible_and_is_never_
 }
 
 #[test]
-fn archive_uses_only_the_submitted_import_version_and_refuses_an_unverifiable_legacy_source() {
+fn imported_results_restore_the_source_path_without_trusting_a_substitute_or_unverified_legacy_file() {
     let sandbox = tempfile::tempdir().unwrap();
     let root = sandbox.path().canonicalize().unwrap();
     let captures = Store::open(&root).unwrap();
@@ -213,11 +213,15 @@ fn archive_uses_only_the_submitted_import_version_and_refuses_an_unverifiable_le
         serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
     old.as_object_mut().unwrap().remove("import_version");
     fs::write(manifest_path, serde_json::to_vec(&old).unwrap()).unwrap();
-    assert!(jobs.archive_import_audio(&legacy.id, now).is_err());
-    assert_eq!(
-        jobs.archive_import_audio(&stable.id, now).unwrap(),
-        retention::ArchiveOutcome::Stored
-    );
+    let reopened = JobStore::open(&root).unwrap();
+    let reference = |id| reopened.import_reference(id).unwrap().unwrap();
+    assert_eq!(reference(&legacy.id).path(), wav);
+    assert!(reference(&legacy.id).with_file(|_| Ok(())).is_err());
+    reference(&stable.id).with_file(|_| Ok(())).unwrap();
+    let moved = root.join("moved.wav");
+    fs::rename(&wav, &moved).unwrap();
+    assert_eq!(reference(&stable.id).path(), wav);
+    assert!(reference(&stable.id).with_file(|_| Ok(())).is_err());
     let mut replaced = original.clone();
     replaced[44] = 99;
     fs::write(&wav, &replaced).unwrap();
@@ -228,7 +232,8 @@ fn archive_uses_only_the_submitted_import_version_and_refuses_an_unverifiable_le
         .unwrap()
         .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100000))
         .unwrap();
-    assert!(jobs.archive_import_audio(&changed.id, now).is_err());
+    assert!(reference(&changed.id).with_file(|_| Ok(())).is_err());
+    assert_eq!(jobs.archive_import_audio(&changed.id, now).unwrap(), retention::ArchiveOutcome::NotRetained);
     assert!(
         retention::open_audio(&root, &changed.id, 0, now)
             .unwrap()
@@ -236,14 +241,9 @@ fn archive_uses_only_the_submitted_import_version_and_refuses_an_unverifiable_le
     );
     assert_eq!(jobs.result(&changed.id).unwrap(), Some(plain));
     assert_eq!(fs::read(&wav).unwrap(), replaced);
-    let mut saved = Vec::new();
-    use std::io::Read;
-    retention::open_audio(&root, &stable.id, 0, now)
-        .unwrap()
-        .unwrap()
-        .read_to_end(&mut saved)
-        .unwrap();
-    assert_eq!(saved, original);
+    retention::expire(&root, &stable.id, u64::MAX).unwrap();
+    assert_eq!(fs::read(moved).unwrap(), original);
+    assert_eq!(fs::read(wav).unwrap(), replaced);
 }
 
 #[test]

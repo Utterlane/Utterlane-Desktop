@@ -694,13 +694,9 @@ impl Preferences {
             card("History retention", column![
                 hint(format!("Saved policy · Text: {} · Audio: {}", summarize(saved.text), summarize(saved.audio))),
                 history_asset("Keep transcripts in History", editor.text, editor.text_window, writable, RetentionMessage::Text, RetentionMessage::TextWindow),
-                history_asset("Keep audio copies in History", editor.audio, editor.audio_window, writable, RetentionMessage::Audio, RetentionMessage::AudioWindow),
+                history_asset("Keep audio from live recordings", editor.audio, editor.audio_window, writable, RetentionMessage::Audio, RetentionMessage::AudioWindow),
+                hint("Imported files stay in their original location. Only their transcripts can be added to History."),
                 hint("Each retention window starts when a result enters History. Expiry of one asset does not remove the other. Saving these choices does not delete existing History entries.")
-            ]),
-            card("Imported audio limits", column![
-                hint("Skip the History audio copy if either limit is exceeded. Limits do not block transcription, affect live audio, or change the original file. Leave a field blank for no limit."),
-                field("Maximum imported duration (seconds)", &editor.seconds, |s| Message::Retention(RetentionMessage::Seconds(s)), writable, "No limit"),
-                field("Maximum imported size (MB)", &editor.megabytes, |s| Message::Retention(RetentionMessage::Megabytes(s)), writable, "No limit")
             ]),
             row![
                 action("Save retention settings", Message::Retention(RetentionMessage::Save), writable && editor.dirty),

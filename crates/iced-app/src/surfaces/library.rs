@@ -488,7 +488,7 @@ pub fn imports(app: &App) -> Element<'_, Message> {
     .wrap();
     let setup = card(column![
         row![column![eyebrow("AUDIO TO TEXT"), strong("Import recordings", 19.)].width(Fill), icon!("upload", 20)].align_y(Center),
-        muted("Choose local WAV files or a folder. Folders are scanned recursively. Open each result here as soon as it is ready."),
+        muted("Choose local recordings or a folder. For 3GP phone videos, only the audio is transcribed. Folders are scanned recursively."),
         tools,
     ].spacing(12));
     let mut jobs = Column::new().width(Fill).spacing(8);
@@ -550,20 +550,36 @@ pub fn imports(app: &App) -> Element<'_, Message> {
         ]
         .spacing(12),
     );
+    let mut sections = column![
+        page("Imports", "Transcribe files and folders while you keep recording."),
+        setup,
+        queue,
+    ];
+    // A mixed folder may contain thousands of unrelated files. Show every reason without constructing a widget for every path on each UI update.
+    const PER_PAGE: usize = 10;
+    let mut pages = app.skipped_imports.chunks(PER_PAGE);
+    if !app.skipped_imports.is_empty() {
+        let last = pages.len() - 1;
+        let current = app.skipped_import_page.min(last);
+        let mut skipped = column![strong(format!("Skipped files ({})", app.skipped_imports.len()), 18.)].spacing(8);
+        for reason in pages.nth(current).unwrap_or_default() {
+            skipped = skipped.push(muted(reason.as_str()).wrapping(text::Wrapping::WordOrGlyph));
+        }
+        if last > 0 {
+            skipped = skipped.push(row![
+                command("Previous", Look::Secondary, current.checked_sub(1).map(Message::SkippedImportPage)),
+                muted(format!("Page {} of {}", current + 1, last + 1)),
+                command("Next", Look::Secondary, (current < last).then_some(Message::SkippedImportPage(current + 1))),
+            ].align_y(Center).spacing(8));
+        }
+        sections = sections.push(card(skipped));
+    }
     document(
         "import-jobs",
-        column![
-            page(
-                "Imports",
-                "Transcribe files and folders while you keep recording."
-            ),
-            setup,
-            queue,
-            muted(
-                "History keeps text and audio independently, according to your storage settings."
+        sections.push(muted(
+                "Imports read the original file in place. History keeps the transcript only when text retention is on."
             )
-            .size(12)
-        ],
+            .size(12)),
     )
 }
 
@@ -668,7 +684,17 @@ pub fn detail(app: &App) -> Element<'_, Message> {
         ));
     }
 
-    let mut audio = column![strong("Audio", 18.)].spacing(8);
+    let mut audio = column![strong(if d.original.is_some() { "Original audio file" } else { "Audio" }, 18.)].spacing(8);
+    if let Some(original) = &d.original {
+        if let Some(path) = original.reference.path().to_str() {
+            audio = audio.push(crate::workspace::original_path(path, app.dark()).map(Message::Workspace));
+        }
+        audio = if original.available {
+            audio.push(command("Open original", Look::Secondary, Some(Message::OpenOriginal(d.id.clone()))))
+        } else {
+            audio.push(muted("The original file is missing, changed, or cannot be verified. This is its last known path."))
+        };
+    }
     if has_audio {
         let mut tracks = row![].spacing(8);
         for &track in &app.audio_tracks {
@@ -679,12 +705,12 @@ pub fn detail(app: &App) -> Element<'_, Message> {
             ));
         }
         audio = audio.push(tracks.wrap());
-    } else {
+    } else if d.original.is_none() {
         // Track metadata arrives independently, and a session-only transcript says nothing about whether a History audio copy exists.
         audio = audio.push(muted("No audio tracks are available to export here."));
     }
     let busy = app.labeling.as_ref() == Some(&d.id);
-    let temporary = has_text && app.session_results.iter().any(|(id, _)| id == &d.id);
+    let temporary = d.session_only;
     let can_label = has_text && !temporary && app.has_speaker_model() && app.labeling.is_none();
     let mut speakers = column![
         strong("Speaker estimates", 18.),

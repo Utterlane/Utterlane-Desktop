@@ -9,6 +9,7 @@ use capture_store::{State, Store, Tail};
 use local_asr::{Cancellation, CrispAsr, MODEL_CATALOG, ModelArtifact, ModelKind, SpeakerSegment};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -103,7 +104,7 @@ impl RecordedTiming {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub(crate) struct ImportVersion {
     len: u64,
     modified_ns: i128,
@@ -113,6 +114,9 @@ pub(crate) struct ImportVersion {
     #[cfg(windows)]
     #[serde(default)]
     created: u64,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_id: Option<(u64, u128)>,
 }
 
 impl ImportVersion {
@@ -142,7 +146,90 @@ impl ImportVersion {
             inode: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
             #[cfg(windows)]
             created: meta.creation_time(),
+            #[cfg(windows)]
+            file_id: None,
         })
+    }
+
+    fn imported(file: &File) -> io::Result<Self> {
+        let version = Self::from_metadata(&file.metadata()?)?;
+        #[cfg(windows)]
+        let version = Self {
+            file_id: Some(crate::recording::tracks::release::windows_file_id(file)?),
+            ..version
+        };
+        Ok(version)
+    }
+}
+
+/// The displayed pathname is historical metadata. Authority to read it comes from a separate, verified submission-time stamp.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ImportReference {
+    path: PathBuf,
+    version: Option<ImportVersion>,
+}
+
+impl ImportReference {
+    fn inspect(path: PathBuf) -> io::Result<Self> {
+        let mut file = open_import(&path)?;
+        let original = Self {
+            version: Some(ImportVersion::imported(&file)?),
+            path,
+        };
+        inspect_import(&original.path, &mut file)?;
+        original.verify(&file)?;
+        Ok(original)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn verify(&self, file: &File) -> io::Result<()> {
+        let expected = self
+            .version
+            .as_ref()
+            .ok_or_else(|| invalid("No verified identity was recorded for this original."))?;
+        if &ImportVersion::imported(file)? != expected {
+            return Err(invalid(
+                "The original audio changed or its identity could not be verified.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A result can test availability without scanning WAV chunks. The returned descriptor still names the submitted object.
+    pub fn open_verified(&self) -> io::Result<File> {
+        if !self.path.is_absolute() {
+            return Err(invalid("No absolute import path was recorded."));
+        }
+        let file = open_import(&checked_path(&self.path)?)?;
+        self.verify(&file)?;
+        Ok(file)
+    }
+
+    /// Keep the descriptor through consumption. On Unix the second check also rejects a simultaneous in-place edit before the result can be published.
+    pub fn with_file<T>(&self, read: impl FnOnce(File) -> io::Result<T>) -> io::Result<T> {
+        let mut file = self.open_verified()?;
+        if is_riff_wave(&mut file)? {
+            inspect_wav(&mut file)?;
+        }
+        file.rewind()?;
+        let value = read(file.try_clone()?)?;
+        self.verify(&file)?;
+        Ok(value)
+    }
+}
+
+impl Manifest {
+    fn import_reference(&self) -> Option<ImportReference> {
+        match &self.source {
+            JobSource::File(path) => Some(ImportReference {
+                path: path.clone(),
+                version: self.import_version.clone(),
+            }),
+            JobSource::Take(_) => None,
+        }
     }
 }
 
@@ -203,8 +290,8 @@ impl SpeakerReceipt {
 }
 
 #[derive(Debug, Default)]
-pub struct Discovery {
-    pub files: Vec<PathBuf>,
+pub struct Discovery<T = PathBuf> {
+    pub files: Vec<T>,
     /// Each skipped item has its own reason; an unreadable subfolder does not discard its siblings.
     pub skipped: Vec<(PathBuf, String)>,
 }
@@ -254,9 +341,21 @@ fn checked_path(path: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Discover finalized, nonempty PCM or IEEE-float WAVs recursively without following filesystem links. Other file types and unsupported WAV encodings are reported.
+/// Path-only listing for existing clients. Use `discover_imports` when submitting the selection to a queue.
 pub fn discover(path: &Path) -> io::Result<Discovery> {
-    let mut found = Discovery::default();
+    let found = discover_imports(path)?;
+    Ok(Discovery {
+        files: found.files.into_iter().map(|file| file.path).collect(),
+        skipped: found.skipped,
+    })
+}
+
+/// Probe each local file once and keep its identity, without holding a descriptor per file in a large folder.
+pub fn discover_imports(path: &Path) -> io::Result<Discovery<ImportReference>> {
+    let mut found = Discovery {
+        files: Vec::new(),
+        skipped: Vec::new(),
+    };
     let mut todo = vec![std::path::absolute(path)?];
     while let Some(path) = todo.pop() {
         let result = (|| -> io::Result<()> {
@@ -269,8 +368,7 @@ pub fn discover(path: &Path) -> io::Result<Discovery> {
                     }
                 }
             } else {
-                check_wav(&checked)?;
-                found.files.push(checked);
+                found.files.push(ImportReference::inspect(checked)?);
             }
             Ok(())
         })();
@@ -278,20 +376,53 @@ pub fn discover(path: &Path) -> io::Result<Discovery> {
             found.skipped.push((path, e.to_string()));
         }
     }
-    found.files.sort_unstable();
+    found.files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     found.skipped.sort_unstable();
     Ok(found)
 }
 
-fn check_wav(path: &Path) -> io::Result<fs::Metadata> {
-    if !path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-        || !fs::symlink_metadata(path)?.is_file()
-    {
-        return Err(invalid("Only regular .wav files are supported."));
+fn is_wav(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+}
+
+fn is_riff_wave(file: &mut File) -> io::Result<bool> {
+    let mut prefix = [0; 12];
+    file.rewind()?;
+    let header = file.read_exact(&mut prefix);
+    file.rewind()?;
+    match header {
+        Ok(()) => Ok(&prefix[..4] == b"RIFF" && &prefix[8..] == b"WAVE"),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
     }
-    inspect_wav(&mut File::open(path)?)
+}
+
+fn inspect_import(path: &Path, file: &mut File) -> io::Result<()> {
+    let worker = local_asr::media::worker_available()?;
+    if is_riff_wave(file)? || (!worker && is_wav(path)) {
+        // Keep the strict integrity checks, including rejection of a truncated WAV even if the decoder tolerates it.
+        inspect_wav(file)?;
+        if !worker {
+            return Ok(());
+        }
+    }
+    file.rewind()?;
+    local_asr::media::probe_file(file.try_clone()?)
+}
+
+fn open_import(path: &Path) -> io::Result<File> {
+    if !path.extension().is_some_and(|ext| local_asr::media::IMPORT_EXTENSIONS.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)))
+        || !fs::symlink_metadata(path)?.is_file() {
+        return Err(invalid("Select a regular file with a supported audio extension."));
+    }
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1); // Deny writes and replacement for the lifetime of this reader.
+    }
+    options.open(path)
 }
 
 fn inspect_wav(file: &mut File) -> io::Result<fs::Metadata> {
@@ -391,7 +522,8 @@ impl JobStore {
     }
 
     pub fn enqueue_file(&self, path: &Path, selection: &EngineSelection) -> io::Result<Job> {
-        self.enqueue_file_inner(path, selection, None)
+        let original = ImportReference::inspect(checked_path(path)?)?;
+        self.enqueue_file_inner(original, selection, None)
     }
 
     pub fn enqueue_file_with_retention(
@@ -401,41 +533,66 @@ impl JobStore {
         policy: RetentionPolicy,
     ) -> io::Result<Job> {
         policy.validate()?;
-        self.enqueue_file_inner(path, selection, Some(policy))
+        let original = ImportReference::inspect(checked_path(path)?)?;
+        self.enqueue_file_inner(original, selection, Some(policy.for_import()))
     }
 
-    /// Archive only this job's original import. An external path is never accepted from a controller row; both checks run against the descriptor actually being copied, before publication.
-    pub fn archive_import_audio(
+    /// A later open can confirm the probe's identity, but may never nominate a new original.
+    pub fn enqueue_discovered_with_retention(
         &self,
-        id: &str,
-        now: u64,
-    ) -> io::Result<retention::ArchiveOutcome> {
+        original: &ImportReference,
+        selection: &EngineSelection,
+        policy: RetentionPolicy,
+    ) -> io::Result<Job> {
+        policy.validate()?;
+        let _verified = original.open_verified()?;
+        self.enqueue_file_inner(original.clone(), selection, Some(policy.for_import()))
+    }
+
+    /// Explicit selection may resume a verified pending import, including a repairable legacy result. Damaged managed text is immutable: selecting its file starts a separate job.
+    pub fn pending_imports(&self) -> io::Result<HashMap<ImportReference, Job>> {
+        let mut pending = HashMap::new();
+        for job in self.list()? {
+            if !matches!(job.source, JobSource::File(_)) || job.status == JobStatus::Completed {
+                continue;
+            }
+            if job.status == JobStatus::DamagedResult
+                && retention::status(&self.root, &job.id, unix_now()?)?.is_some()
+            {
+                continue;
+            }
+            if let Some(original) = self.import_reference(&job.id)?
+                && original.version.is_some()
+            {
+                pending.insert(original, job);
+            }
+        }
+        Ok(pending)
+    }
+
+    /// Older clients can still request archival; an external source never becomes an owned audio asset.
+    pub fn archive_import_audio(&self, id: &str, now: u64) -> io::Result<retention::ArchiveOutcome> {
         let dir = self.directory(id)?;
         let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
         let JobSource::File(path) = manifest.source else {
             return Err(invalid("Expected an imported file job."));
         };
-        retention::archive_import_checked(&self.root, id, now, &path, |input| {
-            let expected = manifest.import_version.as_ref().ok_or_else(|| {
-                invalid("No verified source identity was recorded for this import.")
-            })?;
-            if &ImportVersion::from_metadata(&input.metadata()?)? != expected {
-                return Err(invalid(
-                    "The submitted audio changed; no archive was published.",
-                ));
-            }
-            Ok(())
-        })
+        retention::archive_import(&self.root, id, now, &path)
+    }
+
+    /// Load the last known path even if the file has moved, or an older manifest has no identity evidence.
+    pub fn import_reference(&self, id: &str) -> io::Result<Option<ImportReference>> {
+        let dir = self.directory(id)?;
+        let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+        Ok(manifest.import_reference())
     }
 
     fn enqueue_file_inner(
         &self,
-        path: &Path,
+        original: ImportReference,
         selection: &EngineSelection,
         retention: Option<RetentionPolicy>,
     ) -> io::Result<Job> {
-        let path = checked_path(path)?;
-        let inspected = check_wav(&path)?;
         validate_selection(selection)?;
         let tmp = tempfile::Builder::new()
             .prefix("file-")
@@ -446,8 +603,8 @@ impl JobStore {
             &Manifest {
                 primary_timing: None,
                 live_coverage: None,
-                import_version: ImportVersion::from_metadata(&inspected).ok(),
-                source: JobSource::File(path),
+                import_version: original.version,
+                source: JobSource::File(original.path),
                 selection: selection.clone(),
                 retention,
             },
@@ -754,11 +911,17 @@ impl JobStore {
         }
         let mut primary_timing = None;
         let (raw, recovery_warning) = match &manifest.source {
-            JobSource::File(path) => {
-                let path = checked_path(path)?;
-                check_wav(&path)?;
-                let engine = manifest.selection.engine(&self.cancellation)?;
-                (engine.transcribe_wav(path).map_err(io::Error::other)?, None)
+            JobSource::File(_) => {
+                let original = manifest.import_reference().expect("file source");
+                let words = original.with_file(|file| {
+                    let engine = manifest.selection.engine(&self.cancellation)?;
+                    if is_wav(original.path()) && !local_asr::media::worker_available()? {
+                        engine.transcribe_wav_file(file).map_err(io::Error::other)
+                    } else {
+                        engine.transcribe_media_file(file).map_err(io::Error::other)
+                    }
+                })?;
+                (words, None)
             }
             JobSource::Take(_) if matches!(session_model, Some((_, SessionAudio::RetainedPrimary))) => {
                 // Only track zero belongs to the primary recognition route. Recheck the receipt and expiry at use, even if the detail view is stale.
@@ -980,38 +1143,25 @@ impl JobStore {
             .verify_local(&pinned.path)
             .map_err(io::Error::other)?;
         let engine = manifest.selection.engine(&self.cancellation)?;
-        let label = |wav: &Path| {
-            engine
-                .label_wav(wav, &model, &plain.raw)
-                .map_err(io::Error::other)
-        };
-        let segments = match manifest.source {
-            JobSource::Take(take_id) if id.strip_prefix("take-") == Some(&take_id) => {
-                let mut recovered = Store::open(&self.root)?.recover(&take_id)?;
+        let segments = match &manifest.source {
+            JobSource::Take(take_id) if id.strip_prefix("take-") == Some(take_id) => {
+                let mut recovered = Store::open(&self.root)?.recover(take_id)?;
                 check_take_size(recovered.summary())?;
                 let mut wav = speaker_temp(&work, ".wav")?;
                 recovered.write_wav(wav.as_file_mut())?;
                 drop(recovered);
-                let segments = label(wav.path())?;
+                let segments = engine.label_wav(wav.path(), &model, &plain.raw).map_err(io::Error::other)?;
                 wav.close()?;
                 segments
             }
-            JobSource::File(source) if id.starts_with("file-") => {
-                let wav = PinnedInput::open(&source, &work, ".wav", u64::from(u32::MAX) + 8)?;
-                let version = ImportVersion::from_metadata(&wav.original)?;
-                // Older jobs predate identity tracking. Reject a newer source and rely on the adapter's full transcript alignment for the remaining legacy cases.
-                let changed = match manifest.import_version {
-                    Some(expected) => expected != version,
-                    None => {
-                        version.modified_ns
-                            > ImportVersion::nanos(fs::metadata(dir.join("job.json"))?.modified()?)
+            JobSource::File(_) if id.starts_with("file-") => {
+                manifest.import_reference().expect("file source").with_file(|mut file| {
+                    if is_riff_wave(&mut file)? {
+                        engine.label_wav_file(file, &model, &plain.raw).map_err(io::Error::other)
+                    } else {
+                        engine.label_media_file(file, &model, &plain.raw).map_err(io::Error::other)
                     }
-                };
-                if changed {
-                    return Err(invalid("Imported audio changed since this job was queued."));
-                }
-                check_wav(&wav.path)?;
-                label(&wav.path)?
+                })?
             }
             _ => return Err(invalid("The job does not own this audio source.")),
         };
@@ -1242,7 +1392,6 @@ fn clear_speaker_scratch(dir: &Path) -> io::Result<()> {
 /// Keep pathname-based native inference tied to the verified bytes. Windows share modes prevent replacement or writes while the engine reopens the path; elsewhere use a bounded, private snapshot rather than trusting advisory locking by an external file's writer.
 struct PinnedInput {
     path: PathBuf,
-    original: fs::Metadata,
     #[cfg(windows)]
     _guard: File,
     #[cfg(not(windows))]
@@ -1274,7 +1423,6 @@ impl PinnedInput {
         {
             Ok(Self {
                 path,
-                original: meta,
                 _guard: file,
             })
         }
@@ -1289,7 +1437,6 @@ impl PinnedInput {
             }
             Ok(Self {
                 path: snapshot.path().to_owned(),
-                original: meta,
                 _guard: snapshot,
             })
         }
@@ -1426,7 +1573,7 @@ pub fn run_command(
         })
     };
     let mut pending = Vec::new();
-    let mut take_retry_policy = None;
+    let mut retry_policy = None;
     let mut failed = false;
     match (command, args) {
         ("jobs", []) => {
@@ -1478,7 +1625,7 @@ pub fn run_command(
                         settings.require_history()?;
                     }
                     // Pending legacy jobs have no snapshot. The same managed retry path consults their capture receipt or permits neither asset.
-                    take_retry_policy = Some(settings.retention_policy(id.starts_with("lecture-")));
+                    retry_policy = Some(settings.retention_policy(id.starts_with("lecture-")));
                     pending.push(current_selection_for_retry(&jobs, job, settings)?);
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -1500,32 +1647,20 @@ pub fn run_command(
             }
         }
         ("import", [path]) => {
-            let discovered = discover(Path::new(path))?;
+            retry_policy = Some(settings.retention_policy(false).for_import());
+            let discovered = discover_imports(Path::new(path))?;
             for (path, why) in discovered.skipped {
                 eprintln!("Skipped {}: {why}", path.display());
             }
             if discovered.files.is_empty() {
-                return Err(invalid("No supported WAV files found.").into());
+                return Err(invalid("No supported audio files found.").into());
             }
-            // Re-importing an unfinished file retries its durable job; completed files can be deliberately transcribed again.
-            let mut existing: std::collections::HashMap<_, _> = jobs
-                .list()?
-                .into_iter()
-                .filter_map(|job| {
-                    if job.status != JobStatus::Completed
-                        && let JobSource::File(path) = &job.source
-                    {
-                        Some((path.clone(), job))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let mut existing = jobs.pending_imports()?;
             for file in discovered.files {
                 let queued = match existing.remove(&file) {
                     Some(job) => current_selection_for_retry(&jobs, job, settings),
                     None => selection().and_then(|config| {
-                        jobs.enqueue_file_with_retention(
+                        jobs.enqueue_discovered_with_retention(
                             &file,
                             &config,
                             settings.retention_policy(false),
@@ -1536,7 +1671,7 @@ pub fn run_command(
                     Ok(job) => pending.push(job),
                     Err(e) => {
                         failed = true;
-                        eprintln!("Could not enqueue {}: {e}", file.display());
+                        eprintln!("Could not enqueue {}: {e}", file.path().display());
                     }
                 }
             }
@@ -1551,7 +1686,7 @@ pub fn run_command(
     let vocabulary = Vocabulary::new(&settings.vocabulary)?;
     // The explicit CLI command is itself the foreground worker. GUI callers use spawn or their own background queue.
     for job in pending {
-        let outcome = match take_retry_policy {
+        let outcome = match retry_policy {
             Some(policy) => jobs.run_with_retention(&job.id, &vocabulary, policy),
             None => jobs.run(&job.id, &vocabulary),
         };

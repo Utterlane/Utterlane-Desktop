@@ -159,6 +159,23 @@ impl Drop for Session {
 }
 
 #[test]
+fn import_feedback_reports_every_skipped_file_and_replaces_previous_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::open(root.path());
+    session.until(|e| matches!(e, Update::Ready));
+    for reasons in [vec!["first.3gp: no audio".to_owned(), "second.wav: truncated".to_owned()], vec![]] {
+        session.tx.send(Request::Imported(Ok((vec![], reasons.clone())))).unwrap();
+        let mut feedback = None;
+        session.until(|event| match event {
+            Update::SkippedImports(items) => { feedback = Some(items); false }
+            Update::Notice(text) => text.contains("files queued"),
+            _ => false,
+        });
+        assert_eq!(feedback, Some(reasons));
+    }
+}
+
+#[test]
 fn relaunch_clears_confirmed_notes_retry_payloads_but_keeps_unconfirmed_text() {
     use utterlane_desktop::notes::{self, Destination, NotesPreferences};
     let dir = tempfile::tempdir().unwrap();
@@ -775,9 +792,28 @@ fn reimport_retries_pending_file_once_and_preserves_audio_after_engine_failure()
         s.until(|event|matches!(event,Update::Catalog{queue,..} if queue.iter().any(|row|row.2=="Transcribing locally")));
         s.until(|event|matches!(event,Update::Catalog{completed,queue} if completed.is_empty() && queue.len()==1 && queue[0].2.contains("Pending retry")));
     }
+    let jobs = JobStore::open(root).unwrap();
+    let old = jobs.list().unwrap().pop().unwrap();
+    let moved = root.join("original.wav");
+    fs::rename(&wav, &moved).unwrap();
+    let mut replacement = original.clone();
+    *replacement.last_mut().unwrap() ^= 1;
+    fs::write(&wav, &replacement).unwrap();
+    s.tx.send(Request::RetryJob(old.id.clone())).unwrap();
+    s.until(|u| matches!(u, Update::Catalog { queue, .. } if queue.iter().any(|row| row.0 == old.id && row.2.contains("changed"))));
+    s.tx.send(Request::Import(vec![wav.clone(), wav.clone()])).unwrap();
+    s.until(|u| match u {
+        Update::Catalog { queue, .. } if queue.iter().any(|row| row.2 == "Transcribing locally") => {
+            assert_eq!(queue.len(), 2, "explicit selection must enqueue the replacement");
+            assert!(queue.iter().any(|row| row.0 != old.id && row.2 == "Transcribing locally"));
+            true
+        }
+        _ => false,
+    });
     drop(s);
-    assert_eq!(JobStore::open(root).unwrap().list().unwrap().len(), 1);
-    assert_eq!(fs::read(wav).unwrap(), original);
+    assert_eq!(jobs.list().unwrap().len(), 2);
+    assert_eq!(fs::read(moved).unwrap(), original);
+    assert_eq!(fs::read(wav).unwrap(), replacement);
 }
 
 fn retained_take(root: &Path, take: &str, text: &str) -> String {
@@ -1166,6 +1202,140 @@ fn quit_drains_accepted_track_exports_behind_a_blocked_history_read() {
     assert_eq!((successes, failures), (1, 1));
 }
 
+fn interrupted_export_fixture(root: &Path) {
+    let mut sink = PcmSink::new(root, "interrupted").unwrap();
+    sink.accept(InputFormat { sample_rate: 16000, channels: 1 }, &[7, -2, 321]).unwrap();
+}
+
+fn pause_archive_worker(session: &Session) -> mpsc::Sender<()> {
+    let (entered, ready) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    session.tx.send(Request::FixtureArchiveGate(entered, release)).unwrap();
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    resume
+}
+
+#[test]
+fn recovery_export_does_not_require_a_transcription_job_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    interrupted_export_fixture(root);
+    fs::write(root.join("transcription-jobs"), b"unavailable").unwrap();
+    let session = Session::open(root);
+    session.until(|u| matches!(u, Update::Ready));
+    let dest = root.join("saved.wav");
+    session.tx.send(Request::ExportAudio("interrupted".into(), dest.clone())).unwrap();
+    drop(session); // Accepted exports drain on Quit.
+    assert_eq!(&fs::read(dest).expect("recovery must work without History")[44..], &[7, 0, 254, 255, 65, 1]);
+}
+
+#[test]
+fn recovery_export_cannot_be_overtaken_by_discard() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    interrupted_export_fixture(root);
+    let session = Session::open(root);
+    session.until(|u| matches!(u, Update::Ready));
+    let resume = pause_archive_worker(&session);
+    let dest = root.join("saved.wav");
+    session.tx.send(Request::ExportAudio("interrupted".into(), dest.clone())).unwrap();
+    session.tx.send(Request::Discard("interrupted".into())).unwrap();
+    session.until(|u| matches!(u, Update::Notice(msg) if msg.contains("busy")));
+    assert!(!dest.exists());
+    assert!(root.join("capture-interrupted.ulc").is_file());
+    session.tx.send(Request::Quit).unwrap();
+    session.until(|u| matches!(u, Update::Notice(msg) if msg.starts_with("Closing")));
+    drop(resume);
+    drop(session);
+    assert_eq!(&fs::read(dest).unwrap()[44..], &[7, 0, 254, 255, 65, 1]);
+}
+
+#[test]
+fn recovery_export_precedes_newly_eligible_group_release_on_quit() {
+    use utterlane_desktop::{recording::tracks::release, retention, transcription::JobResult};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let take = "dictation-v2-101";
+    let policy = Settings { keep_history: true, keep_audio: false, ..Default::default() }
+        .retention_policy(false);
+    release::synthetic_stopped_take(root, take, policy);
+    let store = JobStore::open(root).unwrap();
+    let selection = EngineSelection {
+        executable: root.join("unused"),
+        model: root.join("unused.gguf"),
+        language: None,
+    };
+    let job = store.enqueue_take_with_retention(take, &selection, policy).unwrap();
+    let result = JobResult { raw: "test".into(), corrected: "test".into(), recovery_warning: None };
+    retention::publish_result(root, &job.id, policy, crate::history::now(), &result).unwrap();
+    let session = Session::open(root);
+    session.until(|u| matches!(u, Update::Ready));
+    session.until(|u| matches!(u, Update::Recovery { id, busy: false, .. } if id == take));
+
+    // Present the completed text after export is accepted. This independently authorizes real group release under the take's no-retained-audio policy.
+    let resume = pause_archive_worker(&session);
+    let dest = root.join("explicit.wav");
+    session.tx.send(Request::ExportAudio(take.into(), dest.clone())).unwrap();
+    session.until(|u| matches!(u, Update::Recovery { id, busy: true, .. } if id == take));
+    session.tx.send(Request::FixtureQueueDestination(job.id.clone())).unwrap();
+    session.tx.send(Request::FixtureCompleted(job.id, result)).unwrap();
+    session.tx.send(Request::Quit).unwrap();
+    session.until(|u| matches!(u, Update::Notice(msg) if msg.starts_with("Closing")));
+    assert!(!dest.exists());
+    drop(resume);
+    drop(session);
+    assert_eq!(&fs::read(dest).unwrap()[44..], &[12, 0, 3, 0, 4, 0]);
+    assert!(!root.join(format!("capture-{take}.ulc")).exists());
+    assert!(release::pending(root).unwrap().is_empty());
+}
+
+#[test]
+fn recovery_export_failure_preserves_source_and_allows_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    interrupted_export_fixture(root);
+    let session = Session::open(root);
+    session.until(|u| matches!(u, Update::Ready));
+    let occupied = root.join("occupied.wav");
+    fs::write(&occupied, b"keep").unwrap();
+    session.tx.send(Request::ExportAudio("interrupted".into(), occupied.clone())).unwrap();
+    session.until(|u| match u {
+        Update::TrackExportError(msg) => { assert!(msg.contains("occupied.wav")); true }
+        Update::Notice(msg) => panic!("export failure needs a destination-specific error: {msg}"),
+        _ => false,
+    });
+    assert_eq!(fs::read(occupied).unwrap(), b"keep");
+    let dest = root.join("retry.wav");
+    session.tx.send(Request::ExportAudio("interrupted".into(), dest.clone())).unwrap();
+    drop(session);
+    assert_eq!(&fs::read(dest).unwrap()[44..], &[7, 0, 254, 255, 65, 1]);
+    assert_eq!(recording::inspect(root, "interrupted").unwrap().summary.unwrap().frames, 3);
+}
+
+#[test]
+fn recovery_export_reports_an_unwritable_m4a_destination_before_quit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    interrupted_export_fixture(root);
+    fs::write(root.join("transcription-jobs"), b"unavailable").unwrap();
+    let session = Session::open(root);
+    session.until(|u| matches!(u, Update::Ready));
+    let resume = pause_archive_worker(&session);
+    let destination = root.join("missing-directory").join("saved.m4a");
+    session.tx.send(Request::ExportAudio("interrupted".into(), destination.clone())).unwrap();
+    session.tx.send(Request::Quit).unwrap();
+    session.until(|u| matches!(u, Update::Notice(msg) if msg.starts_with("Closing")));
+    drop(resume);
+    session.until(|u| match u {
+        Update::TrackExportError(message) => message.contains(destination.to_str().unwrap()),
+        Update::Quit => panic!("Quit hid the accepted export failure"),
+        _ => false,
+    });
+    drop(session);
+    assert!(!destination.exists());
+    assert_eq!(recording::inspect(root, "interrupted").unwrap().summary.unwrap().frames, 3);
+}
+
 fn configure_synthetic_frame_counter(root: &Path) -> EngineSelection {
     let executable = root.join(format!("synthetic{}", std::env::consts::EXE_SUFFIX));
     assert!(std::process::Command::new("rustc").args(["--edition=2024", "-o"]).arg(&executable)
@@ -1175,6 +1345,136 @@ fn configure_synthetic_frame_counter(root: &Path) -> EngineSelection {
     let cfg = EngineSelection { executable: executable.clone(), model: model.clone(), language: None };
     Settings { engine: Some(executable), model: Some(model), keep_history: true, ..Default::default() }.save(root).unwrap();
     cfg
+}
+
+#[test]
+fn import_queue_keeps_words_without_an_owned_recording() {
+    let external = tempfile::tempdir().unwrap();
+    let mut sink = PcmSink::new(external.path(), "source").unwrap();
+    sink.accept(
+        InputFormat {
+            channels: 1,
+            sample_rate: 10,
+        },
+        &[2, 3, 4],
+    )
+    .unwrap();
+    sink.finish().unwrap();
+    let wav = external.path().join("source.wav");
+    recording::export_wav(external.path(), "source", &wav).unwrap();
+    let bytes = fs::read(&wav).unwrap();
+    let permissions = fs::metadata(&wav).unwrap().permissions();
+    let mut read_only = permissions.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(&wav, read_only).unwrap();
+    let cfg = configure_synthetic_frame_counter(external.path());
+    for keep_history in [true, false] {
+        let app = tempfile::tempdir().unwrap();
+        let root = app.path();
+        Settings {
+            keep_history,
+            keep_audio: true,
+            engine: Some(cfg.executable.clone()),
+            model: Some(cfg.model.clone()),
+            ..Default::default()
+        }
+        .save(root)
+        .unwrap();
+        let session = Session::open(root);
+        session.until(|u| matches!(u, Update::Ready));
+        session.tx.send(Request::Import(vec![wav.clone()])).unwrap();
+        let mut id = String::new();
+        session.until(|u| match u {
+            Update::Catalog { queue, .. }
+                if queue.len() == 1 && queue[0].2.starts_with("Completed") =>
+            {
+                id = queue[0].0.clone();
+                true
+            }
+            _ => false,
+        });
+        session.tx.send(Request::OpenQueued(id.clone())).unwrap();
+        session.until(|u| matches!(u, Update::QueuedDetail { text, original: Some(original), session_only, .. }
+            if text == "3 frames ending in 4" && session_only != keep_history && original.reference.path() == wav && original.available));
+        session
+            .tx
+            .send(Request::SearchLibrary {
+                request_id: 11,
+                query: String::new(),
+                offset: 0,
+                limit: 5,
+                imports_only: true,
+            })
+            .unwrap();
+        session.until(|u| match u {
+            Update::HistoryPage {
+                request_id: 11,
+                rows,
+                ..
+            } => {
+                assert_eq!(
+                    rows.iter().map(|row| &row.0).collect::<Vec<_>>(),
+                    if keep_history { vec![&id] } else { vec![] }
+                );
+                true
+            }
+            _ => false,
+        });
+        drop(session); // Drain any scheduled archive before checking the filesystem.
+        let assets = utterlane_desktop::retention::status(root, &id, crate::history::now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(assets.has_text, keep_history);
+        assert!(
+            assets.audio_tracks.is_empty(),
+            "import unexpectedly owns audio"
+        );
+        let mut directories = vec![root.to_owned()];
+        while let Some(dir) = directories.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    directories.push(entry.path());
+                } else {
+                    let path = entry.path();
+                    assert_ne!(path.file_name().unwrap(), "audio.part");
+                    assert!(
+                        !path
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+                    );
+                    assert!(!fs::read(&path).unwrap().starts_with(b"RIFF"), "{path:?}");
+                }
+            }
+        }
+        assert_eq!(fs::read(&wav).unwrap(), bytes);
+        if keep_history {
+            let damaged = root.join("transcription-jobs").join(&id).join("retention-v1/text.json");
+            fs::write(&damaged, b"{").unwrap();
+            let reopened = Session::open(root);
+            reopened.until(|u| match u {
+                Update::Catalog { queue, .. } => {
+                    let stage = &queue.iter().find(|row| row.0 == id).unwrap().2;
+                    assert!(stage.contains("Add audio files"), "{stage}");
+                    true
+                }
+                _ => false,
+            });
+            reopened.until(|u| matches!(u, Update::Ready));
+            reopened.tx.send(Request::Import(vec![wav.clone()])).unwrap();
+            reopened.until(|u| match u {
+                Update::Catalog { queue, .. } if queue.iter().any(|row| row.2 == "Transcribing locally") => {
+                    assert!(queue.iter().any(|row| row.0 != id && row.2 == "Transcribing locally"),
+                        "a fresh selection must not try to overwrite damaged retained text");
+                    true
+                }
+                _ => false,
+            });
+            reopened.until(|u| matches!(u, Update::Catalog { completed, .. } if completed.iter().any(|row| row.0 != id)));
+            assert_eq!(fs::read(damaged).unwrap(), b"{");
+        }
+    }
+    fs::set_permissions(&wav, permissions).unwrap();
 }
 
 #[test]
@@ -1322,7 +1622,7 @@ fn audio_only_history_opens_and_exports_the_original_without_appearing_in_recent
         },
     )
     .unwrap();
-    let report = crate::history::archive_audio(root, &store, &job);
+    let report = crate::history::archive_audio(root, &job.id, "meeting-16");
     assert!(report.warnings.is_empty());
     assert_eq!(report.stored, [0]);
     use std::sync::atomic::{AtomicUsize, Ordering};

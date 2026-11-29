@@ -26,45 +26,28 @@ pub(crate) struct ArchiveReport {
 }
 
 /// Optional archival happens after the plain result. A failed auxiliary route cannot prevent archival of the remaining verified tracks or withhold the transcript.
-pub(crate) fn archive_audio(root: &Path, store: &JobStore, job: &Job) -> ArchiveReport {
+pub(crate) fn archive_audio(root: &Path, job: &str, take: &str) -> ArchiveReport {
     let mut report = ArchiveReport::default();
-    let mut observe = |track: usize, outcome: io::Result<ArchiveOutcome>| match outcome {
-        Ok(ArchiveOutcome::Stored | ArchiveOutcome::AlreadyStored) => report.stored.push(track),
-        Ok(ArchiveOutcome::NotRetained) => (),
-        Ok(ArchiveOutcome::DurationLimit) => report
-            .warnings
-            .push("Imported audio exceeds its duration limit; the original is unchanged.".into()),
-        Ok(ArchiveOutcome::SizeLimit) => report
-            .warnings
-            .push("Imported audio exceeds its size limit; the original is unchanged.".into()),
-        Err(e) => report.warnings.push(format!(
-            "Audio archive unavailable for {} track {}: {e}. Source unchanged.",
-            job.id,
-            track + 1
-        )),
+    let journals = match tracks::load_receipt(root, take) {
+        Ok(group) => group.tracks.into_iter().map(|t| t.journal_id).collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => vec![take.to_owned()],
+        Err(e) => {
+            report.warnings.push(format!(
+                "Audio route receipt unavailable for {job}: {e}. Sources retained."
+            ));
+            return report;
+        }
     };
-    match &job.source {
-        JobSource::File(_) => observe(0, store.archive_import_audio(&job.id, now())),
-        JobSource::Take(id) => {
-            let journals = match tracks::load_receipt(root, id) {
-                Ok(group) => group.tracks.into_iter().map(|t| t.journal_id).collect(),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => vec![id.clone()],
-                Err(e) => {
-                    report.warnings.push(format!(
-                        "Audio route receipt unavailable for {}: {e}. Sources retained.",
-                        job.id
-                    ));
-                    return report;
-                }
-            };
-            for (track, journal) in journals.into_iter().enumerate() {
-                observe(
-                    track,
-                    retention::archive_live_track(root, &job.id, track as u16, now(), |out| {
-                        recording::write_wav(root, &journal, out)
-                    }),
-                );
-            }
+    for (track, journal) in journals.into_iter().enumerate() {
+        match retention::archive_live_track(root, job, track as u16, now(), |out| {
+            recording::write_wav(root, &journal, out)
+        }) {
+            Ok(ArchiveOutcome::Stored | ArchiveOutcome::AlreadyStored) => report.stored.push(track),
+            Ok(_) => (),
+            Err(e) => report.warnings.push(format!(
+                "Audio archive unavailable for {job} track {}: {e}. Source unchanged.",
+                track + 1
+            )),
         }
     }
     report
@@ -211,6 +194,7 @@ pub(crate) enum ReadRequest {
         id: String,
         title: String,
         queued: bool,
+        session_text: Option<String>,
     },
     Copy(String),
     ExportTrack {
@@ -397,28 +381,36 @@ impl ReadRequest {
                 let _ = session;
                 Ok(Update::Statistics(totals))
             }
-            Self::Open { id, title, queued } => {
-                let result = store.result(&id)?;
-                let (info, text) = match result {
-                    Some(result) => (
-                        result
-                            .recovery_warning
-                            .unwrap_or_else(|| "Completed local transcription".into()),
-                        result.corrected,
-                    ),
-                    None if retention::status(root, &id, now())?
-                        .is_some_and(|s| !s.audio_tracks.is_empty()) =>
-                    {
-                        ("Audio only · no retained text".into(), String::new())
-                    }
-                    None => {
-                        return Err(io::Error::other(
-                            "The result was not retained or has expired.",
-                        ));
+            Self::Open { id, title, queued, session_text } => {
+                #[cfg(any(test, feature = "workspace-ui"))]
+                let session_only = session_text.is_some();
+                let (info, text) = if let Some(text) = session_text {
+                    ("Immediate transcript · available only in this session".into(), text)
+                } else {
+                    match store.result(&id)? {
+                        Some(result) => (
+                            result.recovery_warning.unwrap_or_else(|| "Completed local transcription".into()),
+                            result.corrected,
+                        ),
+                        None if retention::status(root, &id, now())?.is_some_and(|s| !s.audio_tracks.is_empty()) => {
+                            ("Audio only · no retained text".into(), String::new())
+                        }
+                        None => return Err(io::Error::other("The result was not retained or has expired.")),
                     }
                 };
+                #[cfg(any(test, feature = "workspace-ui"))]
+                let original = if id.starts_with("file-") {
+                    store.import_reference(&id).ok().flatten().map(|reference| {
+                        let available = reference.open_verified().is_ok();
+                        crate::service::OriginalFile { reference, available }
+                    })
+                } else { None };
                 if queued {
                     Ok(Update::QueuedDetail {
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        session_only,
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        original,
                         id,
                         title,
                         info,
@@ -426,6 +418,8 @@ impl ReadRequest {
                     })
                 } else {
                     Ok(Update::Detail {
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        original,
                         id,
                         title,
                         info,
@@ -468,6 +462,9 @@ fn delivery_text(store: &JobStore, id: &str) -> io::Result<String> {
 }
 
 fn export_track(root: &Path, id: &str, track: u16, destination: &Path) -> io::Result<()> {
+    if !recording::wav_destination(destination) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Save this retained WAV track with a .wav extension."));
+    }
     let mut source = retention::open_audio(root, id, track, now())?
         .ok_or_else(|| io::Error::other("Audio was not retained or has expired."))?;
     let parent = destination

@@ -1,5 +1,5 @@
-use super::{AsrError, CrispAsr, Input, local_selection, open_gguf, open_wav, run};
-use std::path::Path;
+use super::{AsrError, CrispAsr, Input, local_selection, open_gguf, open_wav, run, validate_wav};
+use std::{fs::File, path::Path};
 
 /// An anonymous, recording-local estimate, with times relative to the beginning of the supplied WAV. An unattributed interval remains in the result with `speaker: None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,13 +19,33 @@ impl CrispAsr {
         speaker_model: impl AsRef<Path>,
         plain: &str,
     ) -> Result<Vec<SpeakerSegment>, AsrError> {
+        let wav = open_wav(&local_selection(wav.as_ref())?)?;
+        self.label_wav_file(wav, speaker_model, plain)
+    }
+
+    /// Stream the verified input handle into the optional speaker pass, without reopening the user's pathname or staging a WAV.
+    pub fn label_wav_file(
+        &self,
+        wav: File,
+        speaker_model: impl AsRef<Path>,
+        plain: &str,
+    ) -> Result<Vec<SpeakerSegment>, AsrError> {
+        let wav = validate_wav(wav)?;
+        self.label_input(Input::Wav(wav), speaker_model.as_ref(), plain)
+    }
+
+    pub(super) fn label_input(
+        &self,
+        input: Input<'_>,
+        speaker_model: &Path,
+        plain: &str,
+    ) -> Result<Vec<SpeakerSegment>, AsrError> {
         if plain.trim().is_empty() {
             return Err(AsrError::NoTranscript);
         }
-        let speaker_model = local_selection(speaker_model.as_ref())?;
+        let speaker_model = local_selection(speaker_model)?;
         let _speaker = open_gguf(&speaker_model)?;
         let _speech = open_gguf(&self.model)?;
-        let wav = open_wav(&local_selection(wav.as_ref())?)?;
         let mut command = self.inference_command();
         // Never use `auto`: it would download the speaker GGUF. Do not use `--diarize-speakers`, which selects the separate pyannote/embedding pipeline.
         command
@@ -43,7 +63,7 @@ impl CrispAsr {
         ]);
         let (stdout, diagnostic) = run(
             command,
-            Input::Wav(wav),
+            input,
             "speaker labeling",
             &self.cancellation,
         )

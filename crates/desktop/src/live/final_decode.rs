@@ -1,4 +1,5 @@
 use super::{LiveMonitor, LivePhase};
+use crate::recording::tracks::release::{Stamp, part_stamps};
 use crate::transcription::{EngineSelection, ImportVersion};
 use capture_store::{Record, Recovered, State, Summary, Tail};
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,8 @@ pub struct StoppedLiveCoverage {
     take_id: String,
     selection: EngineSelection,
     version: ImportVersion,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<Stamp>,
     frames: u64,
     segments: u64,
     decoded_end: u64,
@@ -46,6 +49,7 @@ impl StoppedLiveCoverage {
             take_id: id.to_owned(),
             selection: selection.clone(),
             version: ImportVersion::capture(root, id).ok()?,
+            parts: part_stamps(root, id).ok()?,
             frames: journal.frames,
             segments: journal.segments,
             decoded_end: end,
@@ -56,6 +60,7 @@ impl StoppedLiveCoverage {
         self.take_id == id
             && &self.selection == selection
             && ImportVersion::capture(root, id).is_ok_and(|version| version == self.version)
+            && part_stamps(root, id).is_ok_and(|parts| parts == self.parts)
     }
 
     /// Read only the locked, sealed journal. A stop commonly leaves a partial window: only exact digital zero in *every channel* proves that such a suffix contains no words. A single nonzero sample requires full decoding, however quiet it is.

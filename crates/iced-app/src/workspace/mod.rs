@@ -23,7 +23,11 @@ use style::Colors;
 use utterlane_controller::service::WritingStatistics;
 
 pub(crate) fn result_transcript(value: &str, dark: bool) -> Element<'_, Action> {
-    transcript::result(value, Colors::new(dark))
+    transcript::result(value, Colors::new(dark), 200.)
+}
+
+pub(crate) fn original_path(value: &str, dark: bool) -> Element<'_, Action> {
+    transcript::result(value, Colors::new(dark), 56.)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

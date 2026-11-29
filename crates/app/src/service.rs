@@ -46,6 +46,14 @@ use retention::RetainedStatus as ManagedStatus;
 
 pub type Row = (String, String, String);
 
+#[cfg(any(test, feature = "workspace-ui"))]
+#[derive(Clone, Debug)]
+pub struct OriginalFile {
+    pub reference: transcription::ImportReference,
+    /// A display hint only. The native Open action checks the reference again at use.
+    pub available: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureOrigin {
     Home,
@@ -58,6 +66,8 @@ pub enum Request {
     FixtureRoute(Sender<()>, Receiver<()>),
     #[cfg(test)]
     FixtureLabelGate(Sender<()>, Receiver<()>),
+    #[cfg(test)]
+    FixtureArchiveGate(Sender<()>, Receiver<()>),
     #[cfg(test)]
     FixtureCompleted(String, transcription::JobResult),
     #[cfg(test)]
@@ -172,6 +182,10 @@ pub enum Update {
         session_retry: bool,
     },
     QueuedDetail {
+        #[cfg(any(test, feature = "workspace-ui"))]
+        original: Option<OriginalFile>,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        session_only: bool,
         id: String,
         title: String,
         info: String,
@@ -193,6 +207,9 @@ pub enum Update {
     },
     NotesSettings(Option<NotesPreferences>),
     Notice(String),
+    /// The current import selection only. Keep local filenames on the Imports page rather than in diagnostics or persistent History.
+    #[cfg(any(test, feature = "workspace-ui"))]
+    SkippedImports(Vec<String>),
     #[cfg(any(test, feature = "workspace-ui"))]
     TrackExportError(String),
     Options {
@@ -222,6 +239,8 @@ pub enum Update {
         queue: Vec<Row>,
     },
     Detail {
+        #[cfg(any(test, feature = "workspace-ui"))]
+        original: Option<OriginalFile>,
         id: String,
         title: String,
         info: String,
@@ -399,9 +418,13 @@ pub(crate) fn run_with_platform(
         thread::spawn(move || {
             for work in archive_rx {
                 let event = match work {
-                    ArchiveWork::Publish(store, job) => {
-                        let report = history::archive_audio(&root, &store, &job);
-                        WorkerCompletion::Archive(job.id, report)
+                    ArchiveWork::ExportRecovery { id, destination } => {
+                        let result = recording::export_audio(&root, &id, &destination);
+                        WorkerCompletion::RecoveryExport(id, destination, result)
+                    }
+                    ArchiveWork::Publish { job, take } => {
+                        let report = history::archive_audio(&root, &job, &take);
+                        WorkerCompletion::Archive(job, report)
                     }
                     ArchiveWork::Release(store, key, confirmations) => {
                         let result = (|| {
@@ -430,6 +453,12 @@ pub(crate) fn run_with_platform(
                     }
                     ArchiveWork::Flush(done) => {
                         let _ = done.send(());
+                        continue;
+                    }
+                    #[cfg(test)]
+                    ArchiveWork::FixtureGate(entered, release) => {
+                        let _ = entered.send(());
+                        let _ = release.recv();
                         continue;
                     }
                 };
@@ -485,6 +514,7 @@ pub(crate) fn run_with_platform(
         reader: read_tx,
         archiver: Some(archive_tx),
         archiving: BTreeSet::new(),
+        recovery_exports: BTreeSet::new(),
         release_keys: BTreeMap::new(),
         discarded_tracks: BTreeSet::new(),
         live_destinations: BTreeMap::new(),
@@ -550,6 +580,11 @@ pub(crate) fn run_with_platform(
     drop(service.archiver.take());
     let _ = archiver.join();
     service.worker_completions();
+    if !service.recovery_exports.is_empty() {
+        service.send(Update::track_export_error(
+            "Recovery export stopped before reporting completion. Check the requested destination before trying again.".into(),
+        ));
+    }
     drop(service.reader);
     if reader.join().is_err() {
         let _ = service.ui.send(Update::track_export_error(
@@ -608,6 +643,7 @@ struct Service {
     reader: Sender<(JobStore, ReadRequest)>,
     archiver: Option<Sender<ArchiveWork>>,
     archiving: BTreeSet<String>,
+    recovery_exports: BTreeSet<String>,
     // Keys only come from an owned live handle or verified enrollment. A recovered pathname is never sufficient authority.
     release_keys: BTreeMap<String, ReleaseKey>,
     discarded_tracks: BTreeSet<String>,
@@ -727,13 +763,17 @@ impl StopWork {
 enum WorkerCompletion {
     Stopped(Stopped),
     RecoveryText(Take, Result<String, String>),
+    RecoveryExport(String, PathBuf, io::Result<()>),
     Archive(String, history::ArchiveReport),
     Speakers(String, io::Result<Vec<(u64, u64, Option<u8>, String)>>),
     Release(ReleaseKey, io::Result<Progress>),
 }
 
 enum ArchiveWork {
-    Publish(JobStore, Job),
+    #[cfg(test)]
+    FixtureGate(Sender<()>, Receiver<()>),
+    ExportRecovery { id: String, destination: PathBuf },
+    Publish { job: String, take: String },
     Release(JobStore, ReleaseKey, Vec<Confirmation>),
     Flush(Sender<()>),
 }
@@ -939,9 +979,15 @@ impl Service {
             }
             Err(e) => self.notice(format!("Transcription queue unavailable: {e}")),
         }
-        match release::pending(self.root()) {
-            Ok(keys) => {
-                for key in keys {
+        match release::scan_pending(self.root()) {
+            Ok(pending) => {
+                if pending.unavailable != 0 {
+                    self.notice(format!(
+                        "Could not verify pending journal releases: {} unavailable. Their recovery data was retained.",
+                        pending.unavailable
+                    ));
+                }
+                for key in pending.keys {
                     let job = format!("take-{}", key.take_id());
                     self.release_keys.insert(job.clone(), key);
                     // Resume only previously persisted confirmations. Startup never synthesizes a delivery from a job's existence.
@@ -1092,7 +1138,8 @@ impl Service {
     }
 
     fn journal_busy(&self, id: &str) -> bool {
-        self.recovery_reading.as_deref() == Some(id)
+        self.recovery_exports.contains(id)
+            || self.recovery_reading.as_deref() == Some(id)
             || self.busy(&format!("take-{id}"))
             || self.busy(&format!("take-{}", possible_group(id)))
     }
@@ -1101,7 +1148,9 @@ impl Service {
             self.submission_order
                 .insert((history::submission_nanos(self.root(), &job), job.id.clone()));
         }
-        if job.status == JobStatus::Completed {
+        if job.status == JobStatus::Completed
+            || (job.status == JobStatus::DamagedResult && matches!(job.source, JobSource::File(_)))
+        {
             self.refresh_assets(&job.id, history::now());
         }
         self.history_entries = None;
@@ -1165,12 +1214,12 @@ impl Service {
     }
 
     fn archive_completed(&mut self, id: &str) {
-        if let (Some(store), Some(job), Some(sender)) =
-            (&self.jobs, self.catalog.get(id), &self.archiver)
+        if let (Some(job), Some(sender)) = (self.catalog.get(id), &self.archiver)
+            && let JobSource::Take(take) = &job.source
             && self.archiving.insert(id.to_owned())
         {
             if sender
-                .send(ArchiveWork::Publish(store.clone(), job.clone()))
+                .send(ArchiveWork::Publish { job: id.to_owned(), take: take.clone() })
                 .is_err()
             {
                 self.archiving.remove(id);
@@ -1212,6 +1261,17 @@ impl Service {
                     self.recovery_reading = None;
                     if self.takes.get(&take.id) == Some(&take) {
                         self.text_cache = Some((take.id, result));
+                    }
+                }
+                WorkerCompletion::RecoveryExport(id, destination, result) => {
+                    self.recovery_exports.remove(&id);
+                    match result {
+                        Ok(()) => self.notice(format!(
+                            "Verified audio exported to {}", destination.display()
+                        )),
+                        Err(error) => self.send(Update::track_export_error(format!(
+                            "Could not export audio to {}: {error}", destination.display()
+                        ))),
                     }
                 }
                 WorkerCompletion::Archive(id, report) => {
@@ -1376,12 +1436,21 @@ impl Service {
                         (false, false) => "Completed · no retained result".into(),
                     },
                 }
+            } else if job.status == JobStatus::DamagedResult
+                && matches!(job.source, JobSource::File(_))
+                && self.managed.contains_key(id)
+            {
+                "Damaged result · use Add audio files to transcribe again".into()
             } else if let Some(reason) = self.failures.get(&job.id) {
                 format!("Pending retry · {reason}")
             } else if self.running.as_ref().is_some_and(|(id, _)| id == &job.id) {
                 "Transcribing locally".into()
             } else if self.waiting.contains(&job.id) {
                 "Queued".into()
+            } else if job.status == JobStatus::DamagedResult
+                && matches!(job.source, JobSource::File(_))
+            {
+                "Pending retry · damaged transcript".into()
             } else if job.status == JobStatus::DamagedResult {
                 "Damaged result · source available for explicit retry".into()
             } else {
@@ -2087,6 +2156,11 @@ impl Service {
                 self.live_destinations.insert(id, TextDestination::Queue);
             }
             #[cfg(test)]
+            Request::FixtureArchiveGate(entered, release) => {
+                self.archiver.as_ref().unwrap()
+                    .send(ArchiveWork::FixtureGate(entered, release)).unwrap();
+            }
+            #[cfg(test)]
             Request::FixtureCompleted(id, result) => {
                 self.finish_transcription(id, result, true);
                 self.publish_catalog();
@@ -2319,7 +2393,7 @@ impl Service {
                 }
                 let cfg = self.selection().ok_or_else(|| {
                     problem(
-                        "Configure the local speech model and engine before importing WAV audio.",
+                        "Configure the local speech model and engine before importing audio.",
                     )
                 })?;
                 let store = self.store()?.clone();
@@ -2330,25 +2404,16 @@ impl Service {
                 self.helpers.push(thread::spawn(move || {
                     let mut queued = vec![];
                     let mut skipped = vec![];
-                    let mut seen = BTreeSet::new();
-                    // A user explicitly picking the same file again after a failed or interrupted import retries its pending job rather than creating another transcript.
-                    let pending: BTreeMap<_, _> = match store.list() {
-                        Ok(jobs) => jobs
-                            .into_iter()
-                            .filter_map(|job| match &job.source {
-                                JobSource::File(file) if job.status != JobStatus::Completed => {
-                                    Some((file.clone(), job))
-                                }
-                                _ => None,
-                            })
-                            .collect(),
+                    let mut seen = std::collections::HashSet::new();
+                    let pending = match store.pending_imports() {
+                        Ok(jobs) => jobs,
                         Err(e) => {
                             let _ = tx.send(Request::Imported(Err(e)));
                             return;
                         }
                     };
                     for path in paths {
-                        match transcription::discover(&path) {
+                        match transcription::discover_imports(&path) {
                             Ok(discovery) => {
                                 skipped.extend(
                                     discovery.skipped.into_iter().map(|(file, reason)| {
@@ -2362,14 +2427,15 @@ impl Service {
                                                 store.reselect(&job.id, &cfg)
                                             }
                                             Some(job) => Ok(job.clone()),
-                                            None => store
-                                                .enqueue_file_with_retention(&file, &cfg, policy),
+                                            None => store.enqueue_discovered_with_retention(
+                                                &file, &cfg, policy,
+                                            ),
                                         };
                                         match job {
                                             Ok(job) => queued.push(job),
-                                            Err(e) => {
-                                                skipped.push(format!("{}: {e}", file.display()))
-                                            }
+                                            Err(e) => skipped.push(format!(
+                                                "{}: {e}", file.path().display()
+                                            )),
                                         }
                                     }
                                 }
@@ -2394,33 +2460,28 @@ impl Service {
                     self.queue(job, &cfg)?;
                 }
                 self.publish_catalog();
-                self.notice(format!(
-                    "{count} WAV files queued; {} skipped. {}",
-                    skipped.len(),
-                    skipped.first().map(String::as_str).unwrap_or("")
-                ));
+                let notice = format!("{count} audio files queued; {} skipped.", skipped.len());
+                #[cfg(any(test, feature = "workspace-ui"))]
+                self.send(Update::SkippedImports(skipped));
+                #[cfg(not(any(test, feature = "workspace-ui")))]
+                let notice = if skipped.is_empty() { notice } else { format!("{notice}\n{}", skipped.join("\n")) };
+                self.notice(notice);
             }
             Request::Open(id) | Request::OpenQueued(id) => {
                 if queued_result && self.delivery.fallback_groups.contains_key(&id) {
                     let text = self.text_for_action(&id, true)?;
-                    self.send(Update::QueuedDetail { id, title: "Joined takes".into(), info: "Joined delivery · available only in this session".into(), text });
+                    self.send(Update::QueuedDetail {
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        original: None,
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        session_only: true,
+                        id, title: "Joined takes".into(), info: "Joined delivery · available only in this session".into(), text
+                    });
                     return Ok(());
                 }
                 let title = source_title(self.completed_job(&id)?);
-                if queued_result && let Some(text) = self.immediate.get(&id) {
-                    self.send(Update::QueuedDetail {
-                        id,
-                        title,
-                        info: "Immediate transcript · available only in this session".into(),
-                        text: text.clone(),
-                    });
-                } else {
-                    self.read(ReadRequest::Open {
-                        id,
-                        title,
-                        queued: queued_result,
-                    })?;
-                }
+                let session_text = if queued_result { self.immediate.get(&id).cloned() } else { None };
+                self.read(ReadRequest::Open { id, title, queued: queued_result, session_text })?;
             }
             Request::PickTranscript { request_id, id } => {
                 // Even a missing result must release this particular pending picker action, not a later one for the same job.
@@ -2617,10 +2678,16 @@ impl Service {
                 self.publish_recovery();
                 self.notice(format!("Discarded the confirmed journal: {id}"));
             }
-            Request::ExportAudio(id, dest) => {
+            Request::ExportAudio(id, destination) => {
                 self.check_recovery(&id)?;
-                recording::export_wav(self.root(), &id, &dest)?;
-                self.notice(format!("Verified audio exported to {}", dest.display()));
+                // Discard checks this reservation. Group release runs on the same FIFO worker, so it cannot pass an accepted export, including during shutdown.
+                let worker = self.archiver.as_ref()
+                    .ok_or_else(|| problem("Recovery export unavailable."))?;
+                worker
+                    .send(ArchiveWork::ExportRecovery { id: id.clone(), destination })
+                    .map_err(|_| problem("Recovery export unavailable."))?;
+                self.recovery_exports.insert(id);
+                self.publish_recovery();
             }
             Request::Quit => unreachable!(),
         }

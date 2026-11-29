@@ -1,20 +1,54 @@
 //! Explicit opt-in recovery-spool release for new live groups in a trusted private desktop workspace. Run on a worker under the normal AppData instance lease. A missing delivery acknowledgement always preserves the source.
 
 use super::{
-    EndReceipt, MultiTrackTake, Prepared, TrackEnd, TrackOutcome, group_dir, load_receipt,
-    namespace_lock, publish, read_end, read_json,
+    EndReceipt, MAX_ROUTES, MultiTrackTake, Prepared, TrackEnd, TrackOutcome, group_dir, load_receipt,
+    namespace_lock, publish, read_end,
 };
 use crate::{recording::Evidence, retention};
 use capture_store::{State, Store, Tail};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 const PREFIX: &str = "capture-release-";
+// Release evidence grows with WAV rotations across all routes. Allow 65,536 part identities per group; the wire budget leaves room for their widest numeric fields and later archive confirmations.
+const MAX_PLAN_PARTS: usize = 65_536;
+const MAX_PLAN_BYTES: u64 = 16 << 20;
+
+// Reject oversized arrays while decoding, especially an archives array of cheap JSON nulls that would expand into many Option<Stamp>s in RAM.
+fn bounded_vec<'de, D, T, const LIMIT: usize>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct List<T, const LIMIT: usize>(Vec<T>);
+    impl<'de, T: Deserialize<'de>, const LIMIT: usize> serde::de::Visitor<'de> for List<T, LIMIT> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {LIMIT} release evidence entries")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            mut self,
+            mut seq: A,
+        ) -> Result<Vec<T>, A::Error> {
+            while self.0.len() < LIMIT {
+                match seq.next_element()? {
+                    Some(value) => self.0.push(value),
+                    None => return Ok(self.0),
+                }
+            }
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::invalid_length(LIMIT + 1, &self));
+            }
+            Ok(self.0)
+        }
+    }
+    deserializer.deserialize_seq(List::<T, LIMIT>(Vec::new()))
+}
 
 fn invalid() -> io::Error {
     io::Error::new(
@@ -85,7 +119,7 @@ fn present(path: &Path, directory: bool) -> io::Result<bool> {
 /// A name or PCM length is not file identity. Check the OS file ID as well as the version observed at explicit Stop.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Stamp {
+pub(crate) struct Stamp {
     volume: u64,
     file: u128,
     length: u64,
@@ -122,7 +156,7 @@ impl Stamp {
 }
 
 #[cfg(windows)]
-fn windows_file_id(file: &File) -> io::Result<(u64, u128)> {
+pub(crate) fn windows_file_id(file: &File) -> io::Result<(u64, u128)> {
     use std::{ffi::c_void, os::windows::io::AsRawHandle};
     // FILE_ID_INFO from winbase.h (the stable std MetadataExt still lacks the volume + file index). Unsupported filesystems retain their recovery data.
     #[repr(C)]
@@ -162,6 +196,12 @@ fn windows_file_id(file: &File) -> io::Result<(u64, u128)> {
 #[serde(deny_unknown_fields)]
 struct Sealed {
     journal: Stamp,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "bounded_vec::<_, _, MAX_PLAN_PARTS>"
+    )]
+    parts: Vec<Stamp>,
     timing: Stamp,
     end: EndReceipt,
 }
@@ -177,13 +217,23 @@ struct Plan {
     speakers_requested: bool,
     text_delivered: bool,
     speakers_done: bool,
+    #[serde(deserialize_with = "bounded_vec::<_, _, MAX_ROUTES>")]
     archives: Vec<Option<Stamp>>,
+    #[serde(default, deserialize_with = "sealed_routes")]
     sealed: Option<Vec<Sealed>>,
     /// next is the number of confirmed removals. Only an explicitly armed ordinal can be missing across a crash.
     next: usize,
     armed: bool,
     purging: bool,
     detached: bool,
+}
+
+fn sealed_routes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<Sealed>>, D::Error> {
+    #[derive(Deserialize)]
+    struct Routes(#[serde(deserialize_with = "bounded_vec::<_, _, MAX_ROUTES>")] Vec<Sealed>);
+    Ok(Option::<Routes>::deserialize(deserializer)?.map(|routes| routes.0))
 }
 
 impl Plan {
@@ -197,9 +247,12 @@ impl Plan {
     fn validate(&self, key: &ReleaseKey) -> io::Result<()> {
         if self.version != 1
             || &self.key != key
-            || !(1..=super::MAX_ROUTES).contains(&self.count)
+            || !(1..=MAX_ROUTES).contains(&self.count)
             || self.archives.len() != self.count
-            || self.sealed.as_ref().is_some_and(|s| s.len() != self.count)
+            || self.sealed.as_ref().is_some_and(|s| {
+                s.len() != self.count
+                    || s.iter().map(|track| track.parts.len()).sum::<usize>() > MAX_PLAN_PARTS
+            })
             || self.next > self.count
             || (self.armed && self.next == self.count)
             || (self.purging && self.next != self.count)
@@ -232,12 +285,26 @@ struct Envelope<T> {
 
 // Adler-32 over this version's canonical struct encoding detects accidental damage which still parses as valid JSON. This is not authentication against writers outside the private-workspace contract.
 fn checksum(plan: &Plan) -> io::Result<u32> {
-    let (mut a, mut b) = (1u32, 0u32);
-    for byte in serde_json::to_vec(plan)? {
-        a = (a + u32::from(byte)) % 65521;
-        b = (b + a) % 65521;
+    struct Adler32 {
+        a: u32,
+        b: u32,
     }
-    Ok((b << 16) | a)
+    impl Write for Adler32 {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            for &byte in bytes {
+                self.a = (self.a + u32::from(byte)) % 65521;
+                self.b = (self.b + self.a) % 65521;
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sum = Adler32 { a: 1, b: 0 };
+    serde_json::to_writer(&mut sum, plan)?;
+    Ok((sum.b << 16) | sum.a)
 }
 
 fn envelope(plan: &Plan) -> io::Result<Envelope<&Plan>> {
@@ -251,11 +318,19 @@ fn verified_plan(path: &Path) -> io::Result<Plan> {
     if !present(path, false)? {
         return Err(io::ErrorKind::NotFound.into());
     }
-    let record: Envelope<Plan> = read_json(path)?;
-    if checksum(&record.plan)? != record.checksum {
+    let file = File::open(path)?;
+    if file.metadata()?.len() > MAX_PLAN_BYTES {
+        return Err(invalid());
+    }
+    let mut input = BufReader::new(file).take(MAX_PLAN_BYTES + 1);
+    let record: Envelope<Plan> = serde_json::from_reader(&mut input)?;
+    if input.limit() == 0 {
         return Err(invalid());
     }
     record.plan.validate(&record.plan.key)?;
+    if checksum(&record.plan)? != record.checksum {
+        return Err(invalid());
+    }
     Ok(record.plan)
 }
 
@@ -263,7 +338,13 @@ fn save(path: &Path, plan: &Plan) -> io::Result<()> {
     plan.validate(&plan.key)?;
     let root = path.parent().ok_or_else(invalid)?;
     let tmp = tempfile::NamedTempFile::new_in(root)?;
-    serde_json::to_writer(tmp.as_file(), &envelope(plan)?)?;
+    let mut out = BufWriter::new(tmp.as_file());
+    serde_json::to_writer(&mut out, &envelope(plan)?)?;
+    out.flush()?;
+    drop(out);
+    if tmp.as_file().metadata()?.len() > MAX_PLAN_BYTES {
+        return Err(invalid());
+    }
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
     sync_dir(root)
@@ -363,10 +444,22 @@ fn journal_path(root: &Path, id: &str) -> PathBuf {
     root.join(format!("capture-{id}.ulc"))
 }
 
+pub(crate) fn part_stamps(root: &Path, id: &str) -> io::Result<Vec<Stamp>> {
+    part_stamps_bounded(root, id, usize::MAX)
+}
+
+fn part_stamps_bounded(root: &Path, id: &str, limit: usize) -> io::Result<Vec<Stamp>> {
+    capture_store::part_files_bounded(root, id, limit)?
+        .iter()
+        .map(|path| Stamp::read(path))
+        .collect()
+}
+
 fn evidence(
     root: &Path,
     group: &super::TrackReceipt,
     i: usize,
+    part_limit: usize,
 ) -> io::Result<(Sealed, capture_store::Recovered)> {
     let id = &group.tracks[i].journal_id;
     let capture = Store::open(root)?.recover(id)?;
@@ -385,6 +478,7 @@ fn evidence(
     Ok((
         Sealed {
             journal: Stamp::read(&journal_path(root, id))?,
+            parts: part_stamps_bounded(root, id, part_limit)?,
             timing,
             end,
         },
@@ -417,9 +511,11 @@ pub fn seal(root: &Path, key: &ReleaseKey, outcomes: &[TrackOutcome]) -> io::Res
         return Err(invalid());
     }
     let mut stamps = Vec::new();
+    let mut remaining_parts = MAX_PLAN_PARTS;
     for (i, outcome) in outcomes.iter().enumerate() {
         let take = outcome.result.as_ref().map_err(|_| invalid())?;
-        let (stamp, source) = evidence(root, &group, i)?;
+        let (stamp, source) = evidence(root, &group, i, remaining_parts)?;
+        remaining_parts -= stamp.parts.len();
         let summary = source.summary();
         let mut first = None;
         let mut last = None;
@@ -548,7 +644,7 @@ pub fn confirm(root: &Path, key: &ReleaseKey, event: Confirmation) -> io::Result
                     Err(invalid())
                 };
             }
-            let (stamp, mut source) = evidence(root, &group, ordinal)?;
+            let (stamp, mut source) = evidence(root, &group, ordinal, sealed[ordinal].parts.len())?;
             if stamp != sealed[ordinal] {
                 return Err(invalid());
             }
@@ -567,27 +663,43 @@ pub fn confirm(root: &Path, key: &ReleaseKey, event: Confirmation) -> io::Result
     save(&path, &plan)
 }
 
-/// Enumerate only explicitly enrolled groups. Corrupt enrollment is an error; it never grants deletion authority.
+/// Enumerate only verified enrollments. A bad plan never grants deletion authority or hides its neighbors.
 pub fn pending(root: &Path) -> io::Result<Vec<ReleaseKey>> {
+    Ok(scan_pending(root)?.keys)
+}
+
+pub struct PendingReleases {
+    pub keys: Vec<ReleaseKey>,
+    pub unavailable: usize,
+}
+
+/// Let startup report unreadable entries while resuming independently verified groups.
+pub fn scan_pending(root: &Path) -> io::Result<PendingReleases> {
     let _namespace = namespace_lock(root)?;
     let mut keys = Vec::new();
+    let mut unavailable = 0;
     for item in fs::read_dir(root)? {
-        let entry = item?;
+        let Ok(entry) = item else {
+            unavailable += 1;
+            continue;
+        };
         let name = entry.file_name();
         if let Some(id) = name
             .to_str()
             .and_then(|s| s.strip_prefix(PREFIX))
             .and_then(|s| s.strip_suffix(".json"))
         {
-            let plan = verified_plan(&entry.path())?;
-            if plan.key.id != id || plan.key.paths(root)?.0 != entry.path() {
-                return Err(invalid());
+            let path = entry.path();
+            match verified_plan(&path) {
+                Ok(plan) if plan.key.id == id && plan.key.paths(root).is_ok_and(|p| p.0 == path) => {
+                    keys.push(plan.key);
+                }
+                _ => unavailable += 1,
             }
-            keys.push(plan.key);
         }
     }
     keys.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(keys)
+    Ok(PendingReleases { keys, unavailable })
 }
 
 fn metadata_names(count: usize) -> Vec<String> {
@@ -632,6 +744,7 @@ pub fn resume(root: &Path, key: &ReleaseKey) -> io::Result<Progress> {
         plan = read_plan(&path, key)?;
         let group = plan.group(root, &dir)?;
         check_entries(&dir, &names)?;
+        let sealed = plan.sealed.as_ref().ok_or_else(invalid)?;
         for (i, route) in group.tracks.iter().enumerate() {
             if let Some(expected) = &plan.archives[i]
                 && Stamp::from_file(&archive(root, key, i)?)? != *expected
@@ -644,7 +757,7 @@ pub fn resume(root: &Path, key: &ReleaseKey) -> io::Result<Progress> {
             }
             if !exists
                 || i < plan.next
-                || evidence(root, &group, i)?.0 != plan.sealed.as_ref().ok_or_else(invalid)?[i]
+                || evidence(root, &group, i, sealed[i].parts.len())?.0 != sealed[i]
             {
                 return Err(invalid());
             }
@@ -656,21 +769,25 @@ pub fn resume(root: &Path, key: &ReleaseKey) -> io::Result<Progress> {
             let id = &group.tracks[plan.next].journal_id;
             let journal = journal_path(root, id);
             let exists = present(&journal, false)?;
-            if exists {
-                if Stamp::read(&journal)?
-                    != plan.sealed.as_ref().ok_or_else(invalid)?[plan.next].journal
-                {
-                    return Err(invalid());
-                }
-            } else if !plan.armed {
+            if !exists && !plan.armed {
                 return Err(invalid());
             }
             if !plan.armed {
                 plan.armed = true;
                 save(&path, &plan)?;
             }
-            if exists {
-                store.discard(id)?;
+            if exists || present(&journal.with_extension("parts"), true)? {
+                let expected = &plan.sealed.as_ref().ok_or_else(invalid)?[plan.next];
+                store.discard_checked_bounded(id, expected.parts.len(), |part, path| {
+                    let stamp = match part {
+                        Some(n) => expected.parts.get(n as usize).ok_or_else(invalid)?,
+                        None => &expected.journal,
+                    };
+                    if Stamp::read(path)? != *stamp {
+                        return Err(invalid());
+                    }
+                    Ok(())
+                })?;
             }
             plan.next += 1;
             plan.armed = false;
@@ -753,7 +870,7 @@ mod tests {
     };
 
     fn fixture(root: &Path, audio: bool, speakers: bool) -> (ReleaseKey, Vec<TrackOutcome>) {
-        fixture_blocks(root, audio, speakers, 1, 32)
+        fixture_blocks(root, audio, speakers, 1, 32, 16_000)
     }
 
     fn fixture_blocks(
@@ -762,6 +879,7 @@ mod tests {
         speakers: bool,
         blocks: u64,
         frames: usize,
+        sample_rate: u32,
     ) -> (ReleaseKey, Vec<TrackOutcome>) {
         let group = Prepared::new(
             root,
@@ -774,7 +892,7 @@ mod tests {
         let results = group.open(|i, _, mut timeline| {
             let mut sink = group.sink(root, i, None).unwrap();
             let format = InputFormat {
-                sample_rate: 16_000,
+                sample_rate,
                 channels: 1,
             };
             let pcm = vec![i as i16 + 5; frames];
@@ -794,11 +912,79 @@ mod tests {
     }
 
     #[test]
+    fn long_multitrack_seal_survives_reopen_and_requires_delivery() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        // One minute per tiny block rotates real WAV parts without writing hours of high-rate PCM.
+        let (key, outcomes) = fixture_blocks(root, false, false, 1600, 60, 1);
+        seal(root, &key, &outcomes).unwrap();
+        let (path, _, _) = key.paths(root).unwrap();
+        assert!(fs::metadata(&path).unwrap().len() > 256 * 1024);
+        let reopened = pending(root).unwrap();
+        assert_eq!(reopened, [key.clone()]);
+        assert_eq!(resume(root, &reopened[0]).unwrap(), Progress::Waiting);
+        confirm(root, &key, Confirmation::TextDelivered).unwrap();
+        assert_eq!(resume(root, &key).unwrap(), Progress::Released);
+        assert!(Store::open(root).unwrap().discover().unwrap().is_empty());
+    }
+
+    #[test]
+    fn oversized_seal_cannot_replace_the_last_readable_plan() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (key, outcomes) = fixture(root, false, false);
+        seal(root, &key, &outcomes).unwrap();
+        let (path, _, _) = key.paths(root).unwrap();
+        let original = fs::read(&path).unwrap();
+        let mut plan = read_plan(&path, &key).unwrap();
+        let routes = plan.sealed.as_mut().unwrap();
+        for route in routes {
+            route.parts.resize(32_769, route.parts[0].clone());
+        }
+        assert!(save(&path, &plan).is_err());
+        assert_eq!(fs::read(path).unwrap(), original);
+        assert_eq!(resume(root, &key).unwrap(), Progress::Waiting);
+    }
+
+    #[test]
+    fn invalid_neighbors_cannot_hide_or_authorize_other_releases() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (healthy, outcomes) = fixture(root, false, false);
+        seal(root, &healthy, &outcomes).unwrap();
+        confirm(root, &healthy, Confirmation::TextDelivered).unwrap();
+
+        let damaged = Prepared::new(root, "damaged", &[CaptureSource::Input(None)], None).unwrap();
+        let key = enroll(root, &damaged, false, false).unwrap();
+        let mut sink = damaged.sink(root, 0, None).unwrap();
+        sink.accept(InputFormat { sample_rate: 10, channels: 1 }, &[42]).unwrap();
+        sink.finish().unwrap();
+        drop(damaged);
+        let (bad_path, _, _) = key.paths(root).unwrap();
+        fs::write(&bad_path, b"{").unwrap();
+        let misnamed = root.join("capture-release-swapped.json");
+        fs::copy(healthy.paths(root).unwrap().0, &misnamed).unwrap();
+        let oversized = root.join("capture-release-oversized.json");
+        File::create(&oversized).unwrap().set_len(64 << 20).unwrap();
+
+        let listing = scan_pending(root).unwrap();
+        assert_eq!(listing.unavailable, 3);
+        assert_eq!(listing.keys, [healthy.clone()]);
+        assert_eq!(pending(root).unwrap(), listing.keys);
+        assert_eq!(resume(root, &healthy).unwrap(), Progress::Released);
+        assert!(resume(root, &key).is_err());
+        assert!(pending(root).unwrap().is_empty());
+        assert_eq!(fs::read(bad_path).unwrap(), b"{");
+        assert!(misnamed.is_file() && oversized.is_file());
+        assert_eq!(Store::open(root).unwrap().recover("damaged").unwrap().summary().frames, 1);
+    }
+
+    #[test]
     #[ignore = "local Stop seal scaling measurement"]
     fn measure_two_route_seal() {
         for seconds in [1, 300] {
             let temp = tempfile::tempdir().unwrap();
-            let (key, outcomes) = fixture_blocks(temp.path(), false, false, seconds, 16000);
+            let (key, outcomes) = fixture_blocks(temp.path(), false, false, seconds, 16000, 16_000);
             let mut samples = [0; 3];
             for sample in &mut samples {
                 let begin = std::time::Instant::now();
@@ -935,6 +1121,50 @@ mod tests {
     fn archive_must_match_each_ordinal_and_remain_intact_until_release() {
         verify_archives(true);
         verify_archives(false);
+    }
+
+    #[test]
+    fn replacing_a_sealed_wav_part_with_an_identical_copy_blocks_release() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (key, outcomes) = fixture(root, false, false);
+        seal(root, &key, &outcomes).unwrap();
+        confirm(root, &key, Confirmation::TextDelivered).unwrap();
+        let part = root.join(format!("capture-{}.parts/part-0.wav", outcomes[1].journal_id));
+        let copy = root.join("replacement.wav");
+        fs::copy(&part, &copy).unwrap();
+        fs::rename(copy, &part).unwrap();
+        assert!(resume(root, &key).is_err(), "a different file must not inherit release permission");
+        assert_eq!(Store::open(root).unwrap().discover().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn interrupted_part_cleanup_checks_each_surviving_file_before_retry() {
+        for replace in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let (key, outcomes) = fixture(root, false, false);
+            seal(root, &key, &outcomes).unwrap();
+            confirm(root, &key, Confirmation::TextDelivered).unwrap();
+            let (path, _, _) = key.paths(root).unwrap();
+            let mut plan = read_plan(&path, &key).unwrap();
+            plan.armed = true;
+            save(&path, &plan).unwrap();
+            let index = journal_path(root, &outcomes[0].journal_id);
+            let dir = index.with_extension("parts");
+            fs::rename(index, dir.join("discarded-index.ulc")).unwrap();
+            let part = dir.join("part-0.wav");
+            if replace {
+                let copy = root.join("replacement.wav");
+                fs::copy(&part, &copy).unwrap();
+                fs::rename(copy, &part).unwrap();
+                assert!(resume(root, &key).is_err());
+                assert!(part.exists());
+            } else {
+                assert_eq!(resume(root, &key).unwrap(), Progress::Released);
+                assert!(!dir.exists());
+            }
+        }
     }
 
     #[test]

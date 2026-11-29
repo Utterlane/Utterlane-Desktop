@@ -3649,8 +3649,9 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "utterlane"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
+ "ashpd",
  "iced",
  "image",
  "local-asr",
@@ -3661,6 +3662,7 @@ dependencies = [
  "tempfile",
  "utterlane-app-controller-tests",
  "utterlane-desktop",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -133,8 +133,39 @@ pub fn visit_segments(
     })
 }
 
+/// Destination type for audio exports. A missing suffix preserves the original WAV-only CLI behavior.
+pub fn wav_destination(destination: &Path) -> bool {
+    destination.extension().is_none_or(|ext| ext.eq_ignore_ascii_case("wav"))
+}
+
+pub fn export_audio(root: &Path, id: &str, destination: &Path) -> io::Result<()> {
+    if wav_destination(destination) {
+        return export_wav(root, id, destination);
+    }
+    if !destination.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("m4a")) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Save as WAV or M4A/AAC. 3GP is import-only."));
+    }
+    let mut capture = Store::open(root)?.recover(id)?;
+    let summary = capture.summary();
+    if summary.frames == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "No recoverable audio frames to export."));
+    }
+    publish_new(destination, |out| {
+        local_asr::media::encode_m4a(out, summary.format.sample_rate, summary.format.channels, |sink| {
+            use std::io::Write;
+            capture.visit(|record| match record {
+                Record::Pcm(bytes) => sink.write_all(bytes),
+                Record::Segment { .. } => Ok(()),
+            })
+        })
+    })
+}
+
 /// Export only verified frames. Publish once in the destination directory after a successful write and file sync; never overwrite another file, including one created by a racing export.
 pub fn export_wav(root: &Path, id: &str, destination: &Path) -> io::Result<()> {
+    if !wav_destination(destination) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Use a .wav destination for WAV audio."));
+    }
     match fs::symlink_metadata(destination) {
         Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
