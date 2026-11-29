@@ -1,5 +1,7 @@
 # Utterlane Desktop — agent guide
 
+This repository builds and tests Utterlane Desktop for Windows, Linux and macOS. The Android app is a separate project with its own test plan.
+
 ## Mandatory: Read and Apply the Core Values
 
 Before starting any task, agents **must read [CORE_VALUES.md](CORE_VALUES.md) in full and apply it** when planning, implementing, reviewing, and verifying changes. It is the shared guide for human contributors and AI agents to Utterlane's future direction, covering product decisions, architecture, UI/UX, and optimization.
