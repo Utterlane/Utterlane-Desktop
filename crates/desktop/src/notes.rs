@@ -1,4 +1,5 @@
 use crate::transcription::is_link;
+mod direct_cleanup;
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -53,7 +54,7 @@ pub fn deliver(
     let receipt = receipt_dir.join("markdown-verified.json");
     match load::<VerifiedAppend>(receipt) {
         Ok(saved) => {
-            remove_retry_file(receipt_dir, "markdown-delivery.json")?;
+            direct_cleanup::finish(receipt_dir, &saved)?;
             if destination.canonicalize()? != saved.destination {
                 return Err(conflict());
             }
@@ -85,7 +86,7 @@ pub fn deliver(
             #[cfg(unix)]
             File::open(saved.destination.parent().ok_or_else(conflict)?)?.sync_all()?;
             publish(receipt_dir, "markdown-verified.json", &saved)?;
-            remove_retry_file(receipt_dir, "markdown-delivery.json")?;
+            direct_cleanup::remove_just_verified(receipt_dir)?;
         }
         Err(e) => return Err(e),
     }
@@ -216,12 +217,16 @@ fn stamp(file: &mut File, len: u64) -> io::Result<Stamp> {
     while remaining > 0 {
         let n = remaining.min(buf.len() as u64) as usize;
         file.read_exact(&mut buf[..n])?;
-        for &b in &buf[..n] {
-            hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
-        }
+        hash = extend_stamp(hash, &buf[..n]);
         remaining -= n as u64;
     }
     Ok(Stamp { len, hash })
+}
+
+fn extend_stamp(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, &b| {
+        (hash ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -634,6 +639,12 @@ pub fn cleanup_confirmed(root: &Path, id: &str) -> io::Result<bool> {
 
 /// Resume the gap between writing a terminal receipt and removing retry text, also present in workspaces created before those were separate steps. Do not open the external Markdown or change a pending delivery.
 pub fn resume_retry_cleanup(root: &Path) -> io::Result<()> {
+    let managed = resume_managed_cleanup(root);
+    let direct = direct_cleanup::resume(root);
+    managed.and(direct)
+}
+
+fn resume_managed_cleanup(root: &Path) -> io::Result<()> {
     let notes = root.join("notes");
     match check_directory(&notes) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),

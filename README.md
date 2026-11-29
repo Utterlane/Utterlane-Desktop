@@ -49,6 +49,8 @@ The [controller checkpoint](TODO.md#production-headless-controller-checkpoint) r
 
 In the graphical workspace, **Session results** lists eligible current-session text by take. Opening a result does not copy it or add it to History. Copy or export it explicitly before quitting if it was not retained. The Iced host selects the controller's `workspace-ui` feature for those events, Stop availability and expanded statistics. Standalone headless clients keep the original request/update shapes with default features.
 
+If a completed take still has a recoverable journal and its receipt explicitly disabled text retention, Recovery can transcribe it again for this session only. This action neither inserts text nor adds it to History. An expired or damaged transcript is not evidence that text retention was disabled. Manual speaker labeling is a separate operation; quitting cancels the label worker without removing the plain result.
+
 ## Verification and limits
 
 The [milestone ledger](TODO.md) distinguishes the tested source from outstanding native acceptance. On Windows, synthetic tests exercise bounded PCM delivery, interrupted-process recovery, Notes retry and measured level/word timing. The accelerated one-hour journal test verifies all 57,600,000 frames and the committed segment after killing its writer. This is process-death evidence; physical device buffers, power loss, speech accuracy, GUI behavior and other operating systems need their own checks. Final transcription currently accepts a single RIFF/WAVE input and cannot transcribe an arbitrarily long recoverable journal in one job.

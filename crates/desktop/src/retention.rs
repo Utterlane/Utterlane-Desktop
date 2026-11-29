@@ -377,14 +377,31 @@ fn tracks(dir: &Path) -> io::Result<Vec<u16>> {
     Ok(tracks)
 }
 
+/// Additional receipt evidence for recovery without changing the public asset status returned by `status`.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct RecoveryStatus {
+    pub assets: RetainedStatus,
+    /// Set only by an explicit text-off receipt, never by a missing or expired payload.
+    pub text_was_disabled: bool,
+}
+
+impl std::ops::Deref for RecoveryStatus {
+    type Target = RetainedStatus;
+    fn deref(&self) -> &RetainedStatus { &self.assets }
+}
+
 pub fn status(root: &Path, id: &str, now: u64) -> io::Result<Option<RetainedStatus>> {
+    Ok(recovery_status(root, id, now)?.map(|status| status.assets))
+}
+
+pub fn recovery_status(root: &Path, id: &str, now: u64) -> io::Result<Option<RecoveryStatus>> {
     let dir = managed_dir(root, id)?;
     if !exists(&dir, true)? {
         return Ok(None);
     }
     let completed = exists(&dir.join("completed"), false)?;
     let r = read_receipt(&dir, id)?.ok_or_else(|| invalid("Missing retention receipt."))?;
-    Ok(Some(RetainedStatus {
+    let assets = RetainedStatus {
         completed,
         has_text: completed && r.has_text(&dir, now)?,
         audio_tracks: if completed && r.allows_audio(&dir, now)? {
@@ -397,7 +414,8 @@ pub fn status(root: &Path, id: &str, now: u64) -> io::Result<Option<RetainedStat
             .flatten()
             .filter(|end| *end > now)
             .min(),
-    }))
+    };
+    Ok(Some(RecoveryStatus { assets, text_was_disabled: r.policy.text.is_none() }))
 }
 
 pub fn read_text(root: &Path, id: &str, now: u64) -> io::Result<Option<JobResult>> {

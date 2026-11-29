@@ -1010,6 +1010,8 @@ fn expired_managed_job_stays_completed_but_cannot_reappear_as_a_legacy_result() 
         recovery_warning: None,
     };
     retention::publish_result(root, &job.id, policy, 1, &result).unwrap();
+    let denied = store.recover_for_session(&job.id, &utterlane_desktop::vocabulary::Vocabulary::new(&[]).unwrap(), &job.selection).unwrap_err();
+    assert!(denied.to_string().contains("explicit text-off receipt"));
     publish_fixture_result(root, &job.id, "not an eligible legacy result");
     let session = Session::open(root);
     session.until(|update| match update {
@@ -1162,6 +1164,47 @@ fn quit_drains_accepted_track_exports_behind_a_blocked_history_read() {
     assert_eq!(fs::read(&fresh).unwrap(), AUDIO);
     assert_eq!(fs::read(&occupied).unwrap(), b"existing contents");
     assert_eq!((successes, failures), (1, 1));
+}
+
+#[test]
+fn completed_text_off_journal_reopens_for_explicit_session_only_recovery() {
+    use utterlane_desktop::{retention, transcription::JobResult, vocabulary::Vocabulary};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let id = "dictation-session-retry";
+    let mut sink = PcmSink::new(root, id).unwrap();
+    sink.accept(InputFormat { sample_rate: 10, channels: 1 }, &[12, 3, 4]).unwrap();
+    sink.finish().unwrap();
+    let journal = root.join(format!("capture-{id}.ulc"));
+    let before = fs::read(&journal).unwrap();
+    let executable = root.join(format!("synthetic{}", std::env::consts::EXE_SUFFIX));
+    assert!(std::process::Command::new("rustc").args(["--edition=2024", "-o"]).arg(&executable)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../desktop/tests/recording/volatile_cli.rs")).status().unwrap().success());
+    let model = root.join("count-frames.gguf");
+    fs::write(&model, b"GGUF").unwrap();
+    let cfg = EngineSelection { executable: executable.clone(), model: model.clone(), language: None };
+    Settings { engine: Some(executable), model: Some(model), keep_history: true, ..Default::default() }.save(root).unwrap();
+    let policy = Settings { keep_history: false, keep_audio: true, ..Default::default() }.retention_policy(false);
+    let store = JobStore::open(root).unwrap();
+    let job = store.enqueue_take_with_retention(id, &cfg, policy).unwrap();
+    // Equivalent durable boundary to the worker finishing after Quit: the completion exists, but the process never offered its RAM result.
+    retention::publish_result(root, &job.id, policy, crate::history::now(), &JobResult {
+        raw: "not persisted".into(), corrected: "not persisted".into(), recovery_warning: None
+    }).unwrap();
+    let session = Session::open(root); // Any automatic clipboard access panics.
+    session.until(|e| matches!(e, Update::Recovery { id: shown, session_retry: true, can_transcribe: true, .. } if shown == id));
+    session.tx.send(Request::RecoverSession(id.into())).unwrap();
+    session.tx.send(Request::RecoverSession(id.into())).unwrap();
+    session.until(|e| matches!(e, Update::SessionResults(rows) if rows.len() == 1 && rows[0].0 == job.id));
+    session.tx.send(Request::OpenQueued(job.id.clone())).unwrap();
+    session.until(|e| matches!(e, Update::QueuedDetail { text, .. } if text == "3 frames ending in 4"));
+    drop(session);
+    assert_eq!(fs::read(journal).unwrap(), before);
+    assert!(store.result(&job.id).unwrap().is_none());
+    assert_eq!(store.get(&job.id).unwrap().retention, Some(policy));
+    assert_eq!(store.run(&job.id, &Vocabulary::new(&[]).unwrap()).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+    recording::discard(root, id).unwrap();
+    assert!(store.recover_for_session(&job.id, &Vocabulary::new(&[]).unwrap(), &cfg).is_err());
 }
 
 #[test]

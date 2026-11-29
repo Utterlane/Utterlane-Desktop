@@ -16,6 +16,8 @@ pub(crate) mod hud;
 #[cfg(target_os = "macos")]
 mod mac_hud;
 mod reminders;
+#[cfg(test)]
+mod manual_label_tests;
 
 #[cfg(test)]
 mod shutdown_tests {
@@ -63,7 +65,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
         .run()?;
-
     Ok(())
 }
 
@@ -106,14 +107,12 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-
         let _ = self.tx.send(Request::Quit);
         if let Some(platform) = self.platform.take() {
             let _ = platform.stop();
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
-
         }
     }
 }
@@ -145,6 +144,7 @@ pub enum Message {
     Retry(String),
     RecoveryReview,
     RecoveryTranscribe(String),
+    RecoverSession(String),
     RecoveryDefer(String),
     RecoveryConfirm(String),
     RecoveryKeep,
@@ -172,7 +172,7 @@ pub enum Message {
     Restore,
     Error(String),
     LabelSpeakers(String),
-    LabelsReady(String, bool, Result<Vec<local_asr::SpeakerSegment>, String>),
+    LabelsReady(String, Result<Vec<local_asr::SpeakerSegment>, String>),
     ModelProgress(models::Progress),
     ModelDone(bool, Result<Option<PathBuf>, String>),
 }
@@ -185,6 +185,7 @@ pub struct Recovery {
     pub text: String,
     pub loss: String,
     pub can_transcribe: bool,
+    pub session_retry: bool,
     pub busy: bool,
     pub deferred: usize,
     pub confirming: Option<String>,
@@ -681,7 +682,6 @@ impl App {
             .chain(window::gain_focus(self.main))
     }
     fn quit(&mut self) -> Task<Message> {
-
         if self.quitting {
             return Task::none();
         }
@@ -691,7 +691,6 @@ impl App {
             .is_some_and(|r| r.tx.send(Request::Quit).is_ok())
         {
             self.quitting = true;
-
             self.workspace.notice = "Closing · preserving audio and finishing active work".into();
             self.restore()
         } else {
@@ -899,7 +898,7 @@ impl App {
                 });
                 // The History worker sends saved Meeting labels after the independently usable plain text.
                 if !id.starts_with("take-meeting-") {
-                    return self.labels_task(id, None);
+                    return self.read_labels(id);
                 }
             }
             Update::QueuedDetail {
@@ -933,6 +932,15 @@ impl App {
                         .collect();
                 }
             }
+            Update::SpeakerLabelingFinished { id, error } => {
+                if self.labeling.as_ref() == Some(&id) {
+                    self.labeling = None;
+                }
+                if let Some(reason) = error {
+                    self.prefs.record_failure(preferences::DiagnosticFailure::SpeakerLabeling);
+                    self.workspace.notice = reason;
+                }
+            }
             Update::HistoryAudio { id, tracks } => {
                 if self.detail.as_ref().is_some_and(|d| d.id == id) {
                     self.audio_tracks = tracks;
@@ -964,6 +972,7 @@ impl App {
                 text,
                 loss,
                 can_transcribe,
+                session_retry,
                 busy,
                 deferred,
             } => {
@@ -979,16 +988,14 @@ impl App {
                     text,
                     loss,
                     can_transcribe,
+                    session_retry,
                     busy,
                     deferred,
                     confirming,
                 };
             }
             Update::ShowHud => return self.open_hud(),
-            Update::Quit => {
-
-                return iced::exit();
-            }
+            Update::Quit => return iced::exit(),
             _ => {}
         }
         Task::none()
@@ -1045,7 +1052,6 @@ impl App {
         if finished && updates.is_empty() {
             // The worker may unwind after accepting Quit. First drain its existing messages, including the outcome of any explicit export.
             if self.quitting {
-
                 return iced::exit();
             }
             if self.workspace.active {
@@ -1168,27 +1174,22 @@ impl App {
         self.speaker_model.is_some()
     }
 
-    fn labels_task(&self, id: String, model: Option<PathBuf>) -> Task<Message> {
+    fn read_labels(&self, id: String) -> Task<Message> {
         use utterlane_desktop::transcription::JobStore;
         let root = self.root.clone();
         Task::perform(
             async move {
-                let requested = model.is_some();
                 let result = (|| -> io::Result<_> {
                     let store = JobStore::open(&root)?;
                     let Some(plain) = store.result(&id)? else {
                         return Ok(vec![]);
                     };
-                    if let Some(model) = model {
-                        store.run_speaker_labels(&id, &model, &plain)
-                    } else {
-                        Ok(store.speaker_labels(&id, &plain)?.unwrap_or_default())
-                    }
+                    Ok(store.speaker_labels(&id, &plain)?.unwrap_or_default())
                 })()
                 .map_err(|e| e.to_string());
-                (id, requested, result)
+                (id, result)
             },
-            |(id, requested, result)| Message::LabelsReady(id, requested, result),
+            |(id, result)| Message::LabelsReady(id, result),
         )
     }
 
@@ -1516,6 +1517,7 @@ impl App {
             Message::Retry(id) => self.send(Request::RetryJob(id)),
             Message::RecoveryReview => self.send(Request::Review),
             Message::RecoveryTranscribe(id) => self.send(Request::Transcribe(id)),
+            Message::RecoverSession(id) => self.send(Request::RecoverSession(id)),
             Message::RecoveryDefer(id) => self.send(Request::Defer(id)),
             Message::RecoveryConfirm(id) => {
                 if self.recovery.id == id && !self.recovery.busy {
@@ -1606,21 +1608,21 @@ impl App {
                 self.workspace.notice = error;
             }
             Message::LabelSpeakers(id) => {
-                if self.detail.as_ref().is_some_and(|d| d.id == id)
+                if !self.quitting && self.detail.as_ref().is_some_and(|d| d.id == id)
                     && self.labeling.is_none()
                     && self.speaker_model.is_some()
                 {
-                    self.labeling = Some(id.clone());
-                    return self.labels_task(id, self.speaker_model.clone());
+                    if self.runtime.as_ref().is_some_and(|r| r.tx.send(Request::LabelSpeakers(id.clone())).is_ok()) {
+                        self.labeling = Some(id);
+                    } else {
+                        self.workspace.notice = "Workspace service unavailable. Close and reopen Utterlane.".into();
+                    }
                 }
             }
-            Message::LabelsReady(id, requested, result) => {
-                if requested && self.labeling.as_ref() == Some(&id) {
-                    self.labeling = None;
-                }
+            Message::LabelsReady(id, result) => {
                 if self.detail.as_ref().is_some_and(|d| d.id == id) {
                     match result {
-                        Ok(segments) if requested || !segments.is_empty() => {
+                        Ok(segments) if !segments.is_empty() => {
                             self.speaker_labels = segments
                         }
                         Err(reason) => {

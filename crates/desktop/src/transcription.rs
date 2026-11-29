@@ -648,7 +648,7 @@ impl JobStore {
 
     /// Blocking worker entry point. A duplicate concurrent run gets WouldBlock. A retry after publication simply reads the original result.
     pub fn run(&self, id: &str, vocabulary: &Vocabulary) -> io::Result<JobResult> {
-        self.run_inner(id, vocabulary, None)
+        self.run_inner(id, vocabulary, None, None)
     }
 
     pub fn run_with_retention(
@@ -658,7 +658,7 @@ impl JobStore {
         policy: RetentionPolicy,
     ) -> io::Result<JobResult> {
         policy.validate()?;
-        self.run_inner(id, vocabulary, Some(policy))
+        self.run_inner(id, vocabulary, Some(policy), None)
     }
 
     fn run_inner(
@@ -666,13 +666,24 @@ impl JobStore {
         id: &str,
         vocabulary: &Vocabulary,
         requested: Option<RetentionPolicy>,
+        session_model: Option<&EngineSelection>,
     ) -> io::Result<JobResult> {
         self.cancellation.check()?;
         let dir = self.directory(id)?;
         let _lock = lock_job(&dir)?;
         let mut manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
         let now = unix_now()?;
-        let managed = retention::status(&self.root, id, now)?;
+        let managed = retention::recovery_status(&self.root, id, now)?;
+        if let Some(selection) = session_model {
+            if !managed.as_ref().is_some_and(|s| s.completed && s.text_was_disabled)
+                || !matches!(&manifest.source, JobSource::Take(take) if format!("take-{take}") == id)
+            {
+                return Err(invalid("Session recovery requires a completed take with an explicit text-off receipt."));
+            }
+            // In-memory selection only. Preserve the take's language and never change its manifest, receipt, or journal.
+            manifest.selection.executable.clone_from(&selection.executable);
+            manifest.selection.model.clone_from(&selection.model);
+        }
         let payload = if managed.is_some() {
             read_valid_result(retention::read_text(&self.root, id, now))
         } else if manifest.retention.is_some() {
@@ -700,27 +711,37 @@ impl JobStore {
             }
             Err(e) => return Err(e),
         };
-        if managed.as_ref().is_some_and(|s| s.completed) {
+        if session_model.is_none() && managed.as_ref().is_some_and(|s| s.completed) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "Transcription already completed; its text was not retained or has expired.",
             ));
         }
-        // Repairing an existing legacy result must not move it or its evidence into an expiring namespace, even if the caller supplies its new-job policy.
+        if manifest.retention.is_none() && managed.is_some() {
+            return Err(invalid(
+                "An interrupted managed job requires its retention policy to resume.",
+            ));
+        }
+        // Repairing a legacy result preserves its immutable-result contract. For a pending migration, current preferences are only an upper bound; the original capture receipt, if any, is the evidence for keeping assets.
         if let Some(policy) = requested
             && damaged.is_none()
         {
-            let mut snapshot = manifest.retention.unwrap_or(policy);
+            let original = match (&manifest.retention, &manifest.source) {
+                (Some(snapshot), _) => Some(*snapshot),
+                (None, JobSource::Take(take)) => crate::recording::capture_consent::read(&self.root, take)?,
+                (None, JobSource::File(_)) => None,
+            };
+            let mut snapshot = original.unwrap_or(RetentionPolicy {
+                text: None,
+                audio: None,
+                import_max_seconds: None,
+                import_max_mb: None,
+            });
             snapshot.restrict(policy);
             if manifest.retention != Some(snapshot) {
                 manifest.retention = Some(snapshot);
                 publish(&dir, "job.json", &manifest, true)?;
             }
-        }
-        if manifest.retention.is_none() && managed.is_some() {
-            return Err(invalid(
-                "An interrupted managed job requires its retention policy to resume.",
-            ));
         }
         let mut primary_timing = None;
         let (raw, recovery_warning) = match &manifest.source {
@@ -787,6 +808,7 @@ impl JobStore {
             corrected,
             recovery_warning,
         };
+        if session_model.is_some() { return Ok(result); }
         if let Some(version) = damaged {
             replace_damaged_result(&dir, version, &result)?;
         } else if let Some(policy) = manifest.retention {
@@ -806,6 +828,11 @@ impl JobStore {
             publish(&dir, "result.json", &result, false)?;
         }
         Ok(result)
+    }
+
+    /// Explicit, read-only recovery from the original journal. A timed-out History window is not permission to recreate its former text.
+    pub fn recover_for_session(&self, id: &str, vocabulary: &Vocabulary, selection: &EngineSelection) -> io::Result<JobResult> {
+        self.run_inner(id, vocabulary, None, Some(selection))
     }
 
     /// Explicitly start a detached-from-capture worker. Retain the handle to receive its result or error; dropping a handle does not cancel a job.
@@ -837,7 +864,7 @@ impl JobStore {
         let id = id.to_owned();
         thread::Builder::new()
             .name("utterlane-transcription".into())
-            .spawn(move || store.run_inner(&id, &vocabulary, policy))
+            .spawn(move || store.run_inner(&id, &vocabulary, policy, None))
     }
 
     /// Read optional labels for this job's retained raw result, without scanning, repairing, or starting a worker. An error here does not invalidate the separately readable plain result.
@@ -1256,7 +1283,7 @@ fn validate_take_id(id: &str) -> io::Result<()> {
     }
 }
 
-fn valid_job_id(id: &str) -> bool {
+pub(crate) fn valid_job_id(id: &str) -> bool {
     (id.starts_with("take-") || id.starts_with("file-"))
         && (6..=105).contains(&id.len())
         && id
@@ -1425,10 +1452,8 @@ pub fn run_command(
                     {
                         settings.require_history()?;
                     }
-                    if job.retention.is_some() {
-                        take_retry_policy =
-                            Some(settings.retention_policy(id.starts_with("lecture-")));
-                    }
+                    // Pending legacy jobs have no snapshot. The same managed retry path consults their capture receipt or permits neither asset.
+                    take_retry_policy = Some(settings.retention_policy(id.starts_with("lecture-")));
                     pending.push(current_selection_for_retry(&jobs, job, settings)?);
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {

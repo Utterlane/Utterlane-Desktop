@@ -247,7 +247,7 @@ fn legacy_first_recovery_never_inherits_present_history_settings() {
     }
     .save(&root)
     .unwrap();
-    for (id, grouped) in [("meeting-old", false), ("lecture-old", true)] {
+    for (id, grouped) in [("meeting-old", false), ("lecture-old", true), ("meeting-old-pending", false)] {
         if grouped {
             write_receipt(&root, id, &receipt(id, 1));
         }
@@ -265,6 +265,16 @@ fn legacy_first_recovery_never_inherits_present_history_settings() {
         drop(take);
         let journal = root.join(format!("capture-{id}.ulc"));
         let before = fs::read(&journal).unwrap();
+        if id == "meeting-old-pending" {
+            let settings = Settings::load(&root).unwrap();
+            let cfg = utterlane_desktop::transcription::EngineSelection {
+                executable: settings.engine.unwrap(),
+                model: settings.model.unwrap(),
+                language: None,
+            };
+            let old_job = JobStore::open(&root).unwrap().enqueue_take(id, &cfg).unwrap();
+            assert_eq!(old_job.retention, None);
+        }
         let out = cli(&root, id);
         assert!(
             out.status.success(),
@@ -359,4 +369,134 @@ fn a_manifestless_legacy_notes_result_is_not_hidden_by_first_recovery() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("Previous note."));
     assert_eq!(fs::read(dir.join("result.json")).unwrap(), result);
     assert!(!dir.join("retention-v1").exists());
+}
+
+#[test]
+fn pending_legacy_take_retry_does_not_adopt_a_new_modes_text_or_audio_preferences() {
+    use utterlane_desktop::{
+        retention::{self, ArchiveOutcome},
+        transcription::{EngineSelection, JobStatus},
+        vocabulary::Vocabulary,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let id = "lecture-old-pending";
+    let engine = root.join(format!("fixture{}", std::env::consts::EXE_SUFFIX));
+    let model = root.join("fixture.gguf");
+    assert!(
+        Command::new("rustc")
+            .args(["--edition=2024", "--crate-name", "legacy_retry_fixture"])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/speaker/fixture_cli.rs"))
+            .arg("-o")
+            .arg(&engine)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(&model, b"GGUF").unwrap();
+    let cfg = EngineSelection {
+        executable: engine,
+        model,
+        language: None,
+    };
+    let mut take = Store::open(&root)
+        .unwrap()
+        .start(
+            id,
+            PcmFormat {
+                sample_rate: 16000,
+                channels: 1,
+            },
+        )
+        .unwrap();
+    take.append_pcm(&[1, 2, 3]).unwrap();
+    drop(take);
+    let journal = root.join(format!("capture-{id}.ulc"));
+    let before = fs::read(&journal).unwrap();
+    Settings {
+        keep_history: false,
+        keep_audio: true,
+        lecture_keep_audio_tracks: true,
+        ..Settings::default()
+    }
+    .save(&root)
+    .unwrap();
+    let job = JobStore::open(&root)
+        .unwrap()
+        .enqueue_take(id, &cfg)
+        .unwrap();
+    assert_eq!(job.retention, None);
+    let changed = Settings {
+        keep_history: true,
+        keep_audio: true,
+        lecture_keep_transcript: true,
+        lecture_keep_audio_tracks: true,
+        ..Settings::default()
+    };
+    changed.save(&root).unwrap();
+    let jobs = JobStore::open(&root).unwrap();
+    let result = jobs
+        .spawn_with_retention(
+            &job.id,
+            Vocabulary::new(&[]).unwrap(),
+            Settings::load(&root).unwrap().retention_policy(true),
+        )
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap();
+    assert!(result.corrected.contains("Bonjour."));
+    assert_eq!(jobs.get(&job.id).unwrap().status, JobStatus::Completed);
+    assert!(jobs.result(&job.id).unwrap().is_none());
+    assert_eq!(
+        retention::archive_live_track(&root, &job.id, 0, 0, |_| panic!("audio must not be copied"))
+            .unwrap(),
+        ArchiveOutcome::NotRetained
+    );
+    let policy = manifest(&root, id);
+    assert_eq!((policy.text, policy.audio), (None, None));
+    assert_eq!(fs::read(journal).unwrap(), before);
+}
+
+#[test]
+fn missing_job_policy_can_only_use_the_verified_capture_receipt_on_managed_retry() {
+    use utterlane_desktop::{transcription::EngineSelection, vocabulary::Vocabulary};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let id = "meeting-v2-12345";
+    let mut doc = receipt(id, 2);
+    doc["retention"] =
+        json!({"audio":"SixHours","text":null,"import_max_mb":null,"import_max_seconds":null});
+    write_receipt(root, id, &doc);
+    let jobs = JobStore::open(root).unwrap();
+    let job = jobs
+        .enqueue_take(
+            id,
+            &EngineSelection {
+                executable: root.join("absent.exe"),
+                model: root.join("absent.gguf"),
+                language: None,
+            },
+        )
+        .unwrap();
+    let path = root
+        .join("transcription-jobs")
+        .join(&job.id)
+        .join("job.json");
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("retention");
+    fs::write(path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let requested = Settings {
+        keep_history: true,
+        keep_audio: true,
+        audio_retention: OneHour,
+        ..Settings::default()
+    }
+    .retention_policy(false);
+    assert!(
+        jobs.run_with_retention(&job.id, &Vocabulary::new(&[]).unwrap(), requested)
+            .is_err()
+    );
+    let saved = manifest(root, id);
+    assert_eq!((saved.text, saved.audio), (None, Some(OneHour)));
 }
