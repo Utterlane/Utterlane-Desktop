@@ -4,7 +4,7 @@ use crate::transcription::JobResult;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -46,6 +46,11 @@ pub struct RetentionPolicy {
 }
 
 impl RetentionPolicy {
+    /// Import preferences control only the lifetime of the text. Leave already-published receipts and their independently owned legacy tracks alone.
+    pub(crate) fn for_import(self) -> Self {
+        Self { audio: None, import_max_seconds: None, import_max_mb: None, ..self }
+    }
+
     /// Intersect a pending job's snapshot with subsequent settings; a more permissive setting cannot grant retention retroactively.
     pub fn restrict(&mut self, next: Self) {
         fn cap(a: Option<f64>, b: Option<f64>) -> Option<f64> {
@@ -319,6 +324,7 @@ pub fn publish_result(
 ) -> io::Result<()> {
     let dir = managed_dir(root, id)?;
     policy.validate()?;
+    let policy = if id.starts_with("file-") { policy.for_import() } else { policy };
     initialize(&dir, id, policy, now)?;
     let _guard = writer(&dir, "text.lock")?;
     if exists(&dir.join("completed"), false)? {
@@ -502,178 +508,17 @@ pub fn archive_live_track(
     })
 }
 
-/// For the finalized PCM/float RIFF files accepted by import. Use frame count and sample rate, not the advisory byte-rate header; skip metadata chunks without reading them into memory.
-fn wav_seconds(file: &mut File) -> io::Result<f64> {
-    file.rewind()?;
-    let mut header = [0; 12];
-    file.read_exact(&mut header)?;
-    let end = 8 + u64::from(u32::from_le_bytes(header[4..8].try_into().unwrap()));
-    if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" || end > file.metadata()?.len() {
-        return Err(invalid("Cannot determine imported WAV duration."));
-    }
-    let mut pos = 12;
-    let (mut format, mut data) = (None, None);
-    while pos + 8 <= end {
-        file.seek(SeekFrom::Start(pos))?;
-        let mut chunk = [0; 8];
-        file.read_exact(&mut chunk)?;
-        let size = u64::from(u32::from_le_bytes(chunk[4..].try_into().unwrap()));
-        pos += 8 + size;
-        if pos > end {
-            return Err(invalid("Truncated WAV chunk."));
-        }
-        match &chunk[..4] {
-            b"fmt " if size >= 16 && format.is_none() => {
-                let mut fmt = [0; 16];
-                file.read_exact(&mut fmt)?;
-                format = Some((
-                    u32::from_le_bytes(fmt[4..8].try_into().unwrap()),
-                    u16::from_le_bytes(fmt[12..14].try_into().unwrap()),
-                ));
-            }
-            b"data" if data.is_none() => data = Some(size),
-            b"data" | b"fmt " => return Err(invalid("Ambiguous WAV duration.")),
-            _ => (),
-        }
-        pos += size % 2;
-    }
-    match (format, data) {
-        (Some((rate, align)), Some(size))
-            if rate > 0 && align > 0 && size > 0 && size.is_multiple_of(u64::from(align)) =>
-        {
-            Ok((size / u64::from(align)) as f64 / f64::from(rate))
-        }
-        _ => Err(invalid("Unknown WAV duration.")),
-    }
-}
-
-/// Copy the caller's validated import read-only. Size is measured in decimal MB and duration in seconds. The original path is never persisted in the receipt or used by expiry.
+/// Compatibility entry point for older clients. Imported recordings belong to their external source, including when a legacy receipt still allows audio.
 pub fn archive_import(
-    root: &Path,
+    _root: &Path,
     id: &str,
-    now: u64,
-    source: &Path,
-) -> io::Result<ArchiveOutcome> {
-    archive_import_checked(root, id, now, source, |_| Ok(()))
-}
-
-/// `check` compares the opened source to its submitted identity. Both checks surround the actual copy and run before `archive` can publish the staged file.
-pub(crate) fn archive_import_checked(
-    root: &Path,
-    id: &str,
-    now: u64,
-    source: &Path,
-    check: impl Fn(&File) -> io::Result<()>,
+    _now: u64,
+    _source: &Path,
 ) -> io::Result<ArchiveOutcome> {
     if !id.starts_with("file-") {
         return Err(invalid("Expected an imported file job."));
     }
-    archive(root, id, 0, now, |out, p| {
-        // The input was checked at discovery, but a parent can have been replaced by a junction while transcription was pending.
-        let source = std::path::absolute(source)?;
-        #[cfg(windows)]
-        if let Some(std::path::Component::Prefix(prefix)) = source.components().next()
-            && !matches!(
-                prefix.kind(),
-                std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
-            )
-        {
-            return Err(invalid("A local imported file is required."));
-        }
-        for parent in source
-            .ancestors()
-            .skip(1)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-        {
-            if !exists(parent, true)? {
-                return Err(io::ErrorKind::NotFound.into());
-            }
-        }
-        if !exists(&source, false)? {
-            return Err(io::ErrorKind::NotFound.into());
-        }
-        let mut options = File::options();
-        options.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.share_mode(1); // FILE_SHARE_READ: deny writes and replacements while copying.
-        }
-        let mut input = options.open(source)?;
-        check(&input)?;
-        let len = input.metadata()?.len();
-        if p.import_max_mb
-            .is_some_and(|mb| (len as f64 / 1_000_000.0) > mb)
-        {
-            return Ok(ArchiveOutcome::SizeLimit);
-        }
-        if let Some(seconds) = p.import_max_seconds {
-            if wav_seconds(&mut input)? > seconds {
-                return Ok(ArchiveOutcome::DurationLimit);
-            }
-            input.rewind()?;
-        }
-        let copied = io::copy(&mut (&mut input).take(len), out)?;
-        if copied == 0 || copied != len || len != input.metadata()?.len() {
-            return Err(invalid("Imported audio changed while archiving."));
-        }
-        if let Some(seconds) = p.import_max_seconds
-            && wav_seconds(out)? > seconds
-        {
-            return Ok(ArchiveOutcome::DurationLimit);
-        }
-        check(&input)?;
-        Ok(ArchiveOutcome::Stored)
-    })
-}
-
-#[cfg(test)]
-mod archive_tests {
-    use super::*;
-    use crate::settings::Settings;
-    use std::cell::Cell;
-
-    #[test]
-    fn a_failed_identity_check_after_the_copy_never_publishes_the_staged_audio() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let id = "file-staged";
-        let job = root.join("transcription-jobs").join(id);
-        fs::create_dir_all(&job).unwrap();
-        let source = root.join("import.wav");
-        let bytes = b"synthetic archive input without a duration limit";
-        fs::write(&source, bytes).unwrap();
-        let policy = Settings {
-            keep_audio: true,
-            ..Settings::default()
-        }
-        .retention_policy(false);
-        let plain = JobResult {
-            raw: "words".into(),
-            corrected: "words".into(),
-            recovery_warning: None,
-        };
-        publish_result(root, id, policy, 100, &plain).unwrap();
-        let checks = Cell::new(0);
-        let result = archive_import_checked(root, id, 100, &source, |mut input| {
-            assert!(open_audio(root, id, 0, 100)?.is_none());
-            let n = checks.replace(checks.get() + 1);
-            if n == 0 {
-                assert_eq!(input.stream_position()?, 0);
-                return Ok(());
-            }
-            assert_eq!(input.stream_position()?, bytes.len() as u64);
-            Err(invalid("Changed during copy"))
-        });
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
-        assert_eq!(checks.get(), 2);
-        assert!(!job.join("retention-v1/audio.part").exists());
-        assert!(open_audio(root, id, 0, 100).unwrap().is_none());
-        assert_eq!(read_text(root, id, 100).unwrap(), Some(plain));
-        assert_eq!(fs::read(&source).unwrap(), bytes);
-    }
+    Ok(ArchiveOutcome::NotRetained)
 }
 
 /// Publish only ranges/timing while the caller holds this job's speaker.lock. The worker's lock order is speaker.lock then text.lock; this function never reacquires the speaker lock.

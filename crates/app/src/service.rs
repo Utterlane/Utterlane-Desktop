@@ -399,9 +399,9 @@ pub(crate) fn run_with_platform(
         thread::spawn(move || {
             for work in archive_rx {
                 let event = match work {
-                    ArchiveWork::Publish(store, job) => {
-                        let report = history::archive_audio(&root, &store, &job);
-                        WorkerCompletion::Archive(job.id, report)
+                    ArchiveWork::Publish { job, take } => {
+                        let report = history::archive_audio(&root, &job, &take);
+                        WorkerCompletion::Archive(job, report)
                     }
                     ArchiveWork::Release(store, key, confirmations) => {
                         let result = (|| {
@@ -733,7 +733,7 @@ enum WorkerCompletion {
 }
 
 enum ArchiveWork {
-    Publish(JobStore, Job),
+    Publish { job: String, take: String },
     Release(JobStore, ReleaseKey, Vec<Confirmation>),
     Flush(Sender<()>),
 }
@@ -1165,12 +1165,12 @@ impl Service {
     }
 
     fn archive_completed(&mut self, id: &str) {
-        if let (Some(store), Some(job), Some(sender)) =
-            (&self.jobs, self.catalog.get(id), &self.archiver)
+        if let (Some(job), Some(sender)) = (self.catalog.get(id), &self.archiver)
+            && let JobSource::Take(take) = &job.source
             && self.archiving.insert(id.to_owned())
         {
             if sender
-                .send(ArchiveWork::Publish(store.clone(), job.clone()))
+                .send(ArchiveWork::Publish { job: id.to_owned(), take: take.clone() })
                 .is_err()
             {
                 self.archiving.remove(id);

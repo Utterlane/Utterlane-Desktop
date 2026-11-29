@@ -26,45 +26,21 @@ pub(crate) struct ArchiveReport {
 }
 
 /// Optional archival happens after the plain result. A failed auxiliary route cannot prevent archival of the remaining verified tracks or withhold the transcript.
-pub(crate) fn archive_audio(root: &Path, store: &JobStore, job: &Job) -> ArchiveReport {
+pub(crate) fn archive_audio(root: &Path, job: &str, take: &str) -> ArchiveReport {
     let mut report = ArchiveReport::default();
-    let mut observe = |track: usize, outcome: io::Result<ArchiveOutcome>| match outcome {
-        Ok(ArchiveOutcome::Stored | ArchiveOutcome::AlreadyStored) => report.stored.push(track),
-        Ok(ArchiveOutcome::NotRetained) => (),
-        Ok(ArchiveOutcome::DurationLimit) => report
-            .warnings
-            .push("Imported audio exceeds its duration limit; the original is unchanged.".into()),
-        Ok(ArchiveOutcome::SizeLimit) => report
-            .warnings
-            .push("Imported audio exceeds its size limit; the original is unchanged.".into()),
-        Err(e) => report.warnings.push(format!(
-            "Audio archive unavailable for {} track {}: {e}. Source unchanged.",
-            job.id,
-            track + 1
-        )),
+    let journals = match tracks::load_receipt(root, take) {
+        Ok(group) => group.tracks.into_iter().map(|t| t.journal_id).collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => vec![take.to_owned()],
+        Err(e) => {
+            report.warnings.push(format!("Audio route receipt unavailable for {job}: {e}. Sources retained."));
+            return report;
+        }
     };
-    match &job.source {
-        JobSource::File(_) => observe(0, store.archive_import_audio(&job.id, now())),
-        JobSource::Take(id) => {
-            let journals = match tracks::load_receipt(root, id) {
-                Ok(group) => group.tracks.into_iter().map(|t| t.journal_id).collect(),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => vec![id.clone()],
-                Err(e) => {
-                    report.warnings.push(format!(
-                        "Audio route receipt unavailable for {}: {e}. Sources retained.",
-                        job.id
-                    ));
-                    return report;
-                }
-            };
-            for (track, journal) in journals.into_iter().enumerate() {
-                observe(
-                    track,
-                    retention::archive_live_track(root, &job.id, track as u16, now(), |out| {
-                        recording::write_wav(root, &journal, out)
-                    }),
-                );
-            }
+    for (track, journal) in journals.into_iter().enumerate() {
+        match retention::archive_live_track(root, job, track as u16, now(), |out| recording::write_wav(root, &journal, out)) {
+            Ok(ArchiveOutcome::Stored | ArchiveOutcome::AlreadyStored) => report.stored.push(track),
+            Ok(_) => (),
+            Err(e) => report.warnings.push(format!("Audio archive unavailable for {job} track {}: {e}. Source unchanged.", track + 1)),
         }
     }
     report

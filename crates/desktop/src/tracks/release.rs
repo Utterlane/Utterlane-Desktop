@@ -122,7 +122,7 @@ impl Stamp {
 }
 
 #[cfg(windows)]
-fn windows_file_id(file: &File) -> io::Result<(u64, u128)> {
+pub(crate) fn windows_file_id(file: &File) -> io::Result<(u64, u128)> {
     use std::{ffi::c_void, os::windows::io::AsRawHandle};
     // FILE_ID_INFO from winbase.h (the stable std MetadataExt still lacks the volume + file index). Unsupported filesystems retain their recovery data.
     #[repr(C)]

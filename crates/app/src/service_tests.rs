@@ -1178,6 +1178,45 @@ fn configure_synthetic_frame_counter(root: &Path) -> EngineSelection {
 }
 
 #[test]
+fn import_queue_keeps_words_without_an_owned_recording() {
+    let external = tempfile::tempdir().unwrap();
+    let mut sink = PcmSink::new(external.path(), "source").unwrap();
+    sink.accept(InputFormat { channels: 1, sample_rate: 10 }, &[2, 3, 4]).unwrap();
+    sink.finish().unwrap();
+    let wav = external.path().join("source.wav");
+    recording::export_wav(external.path(), "source", &wav).unwrap();
+    let bytes = fs::read(&wav).unwrap();
+    let cfg = configure_synthetic_frame_counter(external.path());
+    for keep_history in [true, false] {
+        let app = tempfile::tempdir().unwrap();
+        let root = app.path();
+        Settings { keep_history, keep_audio: true, engine: Some(cfg.executable.clone()), model: Some(cfg.model.clone()), ..Default::default() }.save(root).unwrap();
+        let session = Session::open(root);
+        session.until(|u| matches!(u, Update::Ready));
+        session.tx.send(Request::Import(vec![wav.clone()])).unwrap();
+        let mut id = String::new();
+        session.until(|u| match u {
+            Update::Catalog { queue, .. } if queue.len() == 1 && queue[0].2.starts_with("Completed") => {
+                id = queue[0].0.clone();
+                true
+            }
+            _ => false,
+        });
+        session.tx.send(Request::OpenQueued(id.clone())).unwrap();
+        session.until(|u| matches!(u, Update::QueuedDetail { text, .. } if text == "3 frames ending in 4"));
+        drop(session); // Drain any scheduled archive before checking the filesystem.
+        let assets = utterlane_desktop::retention::status(root, &id, crate::history::now()).unwrap().unwrap();
+        assert_eq!(assets.has_text, keep_history);
+        assert!(assets.audio_tracks.is_empty(), "import unexpectedly owns audio");
+        let retained = root.join("transcription-jobs").join(id).join("retention-v1");
+        for name in ["audio.part", "track-0.wav", "working.wav"] {
+            assert!(!retained.join(name).exists(), "{name}");
+        }
+        assert_eq!(fs::read(&wav).unwrap(), bytes);
+    }
+}
+
+#[test]
 fn quit_before_private_queue_presentation_can_retry_after_verified_archive_release() {
     use utterlane_desktop::{recording::tracks::release, vocabulary::Vocabulary};
     let dir = tempfile::tempdir().unwrap();
@@ -1322,7 +1361,7 @@ fn audio_only_history_opens_and_exports_the_original_without_appearing_in_recent
         },
     )
     .unwrap();
-    let report = crate::history::archive_audio(root, &store, &job);
+    let report = crate::history::archive_audio(root, &job.id, "meeting-16");
     assert!(report.warnings.is_empty());
     assert_eq!(report.stored, [0]);
     use std::sync::atomic::{AtomicUsize, Ordering};
