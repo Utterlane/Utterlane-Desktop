@@ -34,4 +34,8 @@ The [milestone ledger](TODO.md) distinguishes the tested source from outstanding
 
 Run `cargo test --locked --offline --manifest-path crates/desktop/Cargo.toml` with dependencies already cached. For the controller use `crates/app/headless/Cargo.toml`; the audio input, capture store and local ASR have separate manifests and tests. To repeat the hour case, run `cargo test --locked --offline --manifest-path crates/capture-store/Cargo.toml --test recovery recover_every_sample_of_one_hour_after_process_death -- --exact --ignored`. Real-engine speech tests are opt-in and require a separately supplied engine, compatible model and speech fixture.
 
-The first-party Rust source published under `crates/` uses the [Apache License 2.0](crates/LICENSE-APACHE). Dependencies retain their own terms. No engine, model weights or test recordings are distributed here. Attribution for the [Mobile-derived artwork](docs/mockup-design/README.md) is unchanged.
+## Source and distribution licenses
+
+The first native recorder and headless controller checkpoint excluded the platform adapter. Its [source is now available separately](crates/platform-actions/Cargo.toml) under its original [GPL-3.0-only](licenses/GPL-3.0-only.txt) grant. The CLI and headless controller do not link it. Other original production sources retain their [Apache-2.0](crates/LICENSE-APACHE) grant.
+
+Distribute an Utterlane application that links this adapter under GPL-3.0-only, with the corresponding source for that build and the applicable license and attribution notices. Dependencies, CrispASR, models and [Mobile-derived artwork](docs/mockup-design/README.md) retain their own terms. No engine, model weights or test recordings are distributed here.
