@@ -724,6 +724,18 @@ impl MultiTrackTake {
         }
     }
 
+    /// Close every native route before awaiting any one of them. Ownership of the stopped group's writers stays with this handle until `stop` drains and finalizes it on a worker.
+    pub fn release_devices(&self) -> io::Result<()> {
+        self.signal_stop();
+        for handle in self.handles.iter().filter_map(|h| h.as_ref().ok()) {
+            handle
+                .input
+                .wait_for_device_release()
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
     /// Stop all devices before joining any slow storage drain. Failed rows retain their journal prefix; inspect that exact journal ID. No route substitutes for the primary recognition input.
     pub fn stop(mut self) -> Vec<TrackOutcome> {
         self.signal_stop();
@@ -788,6 +800,8 @@ pub fn discard_receipt(root: &Path, id: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recording::{self, InputFormat, PcmSink};
+    use std::sync::Barrier;
 
     #[test]
     fn versioned_registration_freezes_consent_before_the_first_frame() {
@@ -838,8 +852,6 @@ mod tests {
             Some(policy)
         );
     }
-    use crate::recording::{self, InputFormat, PcmSink};
-    use std::sync::Barrier;
 
     #[test]
     fn concurrent_sources_keep_independent_samples_formats_times_and_a_failed_route() {

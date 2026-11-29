@@ -12,7 +12,7 @@ The mockup is a design reference. Its recording, model, import, clipboard and op
 
 ## Run the native graphical workspace
 
-For a source checkout containing `crates/iced-app/Cargo.toml`, run this from the repository root:
+From the repository root, run:
 
 ```sh
 cargo run --locked --manifest-path crates/iced-app/Cargo.toml
@@ -29,15 +29,15 @@ Run `cargo run --locked --manifest-path crates/desktop/Cargo.toml -- --help` for
 | Select a trusted, separately installed CrispASR executable and compatible local speech GGUF | `configure "PATH/TO/crispasr" "PATH/TO/model.gguf"` (use `.exe` on Windows) |
 | Record without a model, then stop | `record` (press Enter); `microphones` lists available inputs |
 | Inspect an interrupted take or defer it | `list`, then `segments TAKE_ID`; leaving without asking for transcription keeps the source |
-| Transcribe or export saved audio | `transcribe TAKE_ID` or `export TAKE_ID NEW.wav`; export never replaces an existing file |
+| Transcribe or export saved audio | `transcribe TAKE_ID` prints the result. For first submission of a legacy take without recorded consent, add `--keep-text-one-hour` to retrieve the result later or deliver a prepared Note. `export TAKE_ID NEW.wav` never replaces an existing file. |
 | Import supported PCM or float WAVs and read text | `import FILE_OR_FOLDER`, `jobs`, `result JOB_ID` |
 | Deliver a Markdown note | `notes configure notebook EXISTING.md` or `notes configure folder EXISTING_DIR`, then `notes record`; use `notes text TAKE_ID` to read prepared text after a delivery conflict |
 
-**Storage and retention:** Captures are unencrypted progressive journals. Choose a directory private to your OS account. New CLI imports and legacy take jobs use the configured retention policy: by default text is readable for one hour after publication and no audio copy is requested. For a take registered by the current controller, first recovery uses the original text and audio choices and recognition language, even if no model or job existed at capture time. A later managed retry can shorten retention or disable an asset; it cannot expand the original consent.
+**Storage and retention:** Captures are unencrypted progressive journals. Choose a directory private to your OS account. New CLI imports use the configured retention policy. A legacy take without a job or verifiable Start receipt does not inherit today's choices: first CLI recovery prints the text without archiving audio or retaining the result unless the one-hour text option is explicit. For a registered take, first recovery uses its original text and audio choices and recognition language even when there was no model or job at Start. A later managed retry can shorten retention or disable an asset; it cannot expand the original consent.
 
 Once text expires, `result` cannot return it; `jobs` still reports completion. The CLI does not run a physical expiry sweep, create the optional audio archive or automatically remove recovery journals. With `keep_history` off, it refuses new recording, Notes recording, imports and ordinary transcription. Explicit `transcribe TAKE_ID` can recover a verified audio-only controller take without saving its text. A missing or damaged current-format receipt does not grant permission to use today's settings; the journal remains available for explicit export.
 
-`discard TAKE_ID --confirm` removes that capture journal and its committed segments only. Separate job transcripts, damaged-result backups, Notes receipts, external notebooks, exports and original imports are not removed. A Notes receipt can contain the delivered text, destination and up to 4 KiB preceding the append in the selected notebook. An imported WAV must remain available until transcription succeeds.
+`discard TAKE_ID --confirm` removes that capture journal and its committed segments only. Separate job transcripts, damaged-result backups, external notebooks, exports and original imports are not removed. While Notes delivery is unconfirmed, `notes text TAKE_ID` reads staged text; `notes skip TAKE_ID --confirm` releases notebook order but keeps staged text for manual recovery. `notes discard TAKE_ID --confirm` explicitly abandons the delivery and deletes its private retry copies without altering Markdown. An imported WAV must remain available until transcription succeeds.
 
 A damaged transcript is identified separately from a completed result. Inspecting it does not repair it or hide its recoverable take. For a damaged legacy result, explicit transcription or re-import retries from the source. Failed recognition leaves the damaged bytes in place; successful replacement preserves them under a unique `result.damaged-*.json` name in the private job directory. A damaged managed transcript is reported while eligible and is not overwritten by retry. See the [storage and jobs checkpoint](TODO.md#managed-storage-and-jobs-checkpoint) for how library callers can archive audio, expire payloads and release sealed tracks after delivery.
 
@@ -46,6 +46,8 @@ A damaged transcript is identified separately from a completed result. Inspectin
 The [controller library](crates/app/headless/Cargo.toml) exposes the workspace through requests and updates. A host can defer and recover a take, search full retained text, export audio-only History entries, and deliver a corrected note to its original notebook. The controller schedules managed expiry and optional archival. After restart, it can finish releasing an enrolled group only when the job and its persisted release evidence allow it. The standalone recorder CLI has its own storage behavior, described above.
 
 The [controller checkpoint](TODO.md#production-headless-controller-checkpoint) records the offline Windows tests, including real speech recovery through both the controller and the CLI. Those tests run without a window.
+
+In the graphical workspace, **Session results** lists eligible current-session text by take. Opening a result does not copy it or add it to History. Copy or export it explicitly before quitting if it was not retained. The Iced host selects the controller's `workspace-ui` feature for those events, Stop availability and expanded statistics. Standalone headless clients keep the original request/update shapes with default features.
 
 ## Verification and limits
 

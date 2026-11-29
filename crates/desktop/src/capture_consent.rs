@@ -82,7 +82,10 @@ pub fn read(root: &Path, take_id: &str) -> io::Result<Option<RetentionPolicy>> {
     Ok(snapshot(root, take_id)?.map(|(policy, _)| policy))
 }
 
-pub(crate) fn snapshot(root: &Path, take_id: &str) -> io::Result<Option<(RetentionPolicy, Option<String>)>> {
+pub(crate) fn snapshot(
+    root: &Path,
+    take_id: &str,
+) -> io::Result<Option<(RetentionPolicy, Option<String>)>> {
     if !(1..=100).contains(&take_id.len())
         || !take_id
             .bytes()
@@ -121,7 +124,9 @@ pub(crate) fn snapshot(root: &Path, take_id: &str) -> io::Result<Option<(Retenti
     let receipt = super::tracks::load_receipt(root, group)?;
     match (evidence.version, evidence.retention) {
         (1, None) if !versioned_id(group) => Ok(None),
-        (2, Some(policy)) if group == take_id && versioned_id(group) => Ok(Some((policy, receipt.language))),
+        (2, Some(policy)) if group == take_id && versioned_id(group) => {
+            Ok(Some((policy, receipt.language)))
+        }
         _ => Err(damaged()),
     }
 }

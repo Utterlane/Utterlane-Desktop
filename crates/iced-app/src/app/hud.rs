@@ -1,0 +1,500 @@
+//! HUD geometry uses desktop logical units. Iced widget units are additionally divided by the user's HUD zoom; monitor DPI is handled by the window backend.
+use super::{App, Message};
+use iced::{Element, Point, Rectangle, Size, Task, Vector, keyboard, mouse, window};
+use std::time::{Duration, Instant};
+
+mod view;
+pub(crate) use view::view;
+#[cfg(test)]
+mod tests;
+
+const GRIP: &str = "floating-controls-grip";
+const GRACE: Duration = Duration::from_millis(350);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Event {
+    Hover(bool),
+    Keyboard(bool),
+    Reveal,
+    Show,
+    Ready,
+    Moved(Point),
+    Rescaled,
+    Release,
+    StartMove,
+    StartResize(window::Direction),
+    DotPress,
+    DotMotion(Point),
+    Nudge(Vector, bool),
+    Output(f32),
+    ToggleModes,
+    Mode(&'static str),
+    Area(Option<Rectangle>),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Gesture {
+    Move,
+    Resize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Frame {
+    rect: Rectangle,
+    scale: f32,
+    bar: f32,
+    collapsed: bool,
+}
+
+pub(super) struct State {
+    bars: [Size; 2],
+    area: Option<Rectangle>,
+    anchor: Option<Point>,
+    current: Option<Frame>,
+    ready: bool,
+    hover_since: Option<Instant>,
+    keyboard: bool,
+    gesture: Option<Gesture>,
+    gesture_last: Instant,
+    dot_press: bool,
+    dot_origin: Option<Point>,
+    linger_until: Instant,
+    next_area: Instant,
+    querying: bool,
+    output: f32,
+    modes: bool,
+    finishing: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            bars: [Size::new(400., 40.), Size::new(540., 40.)],
+            area: None,
+            anchor: None,
+            current: None,
+            ready: false,
+            hover_since: None,
+            keyboard: false,
+            gesture: None,
+            gesture_last: now,
+            dot_press: false,
+            dot_origin: None,
+            linger_until: now,
+            next_area: now,
+            querying: false,
+            output: 0.,
+            modes: false,
+            finishing: false,
+        }
+    }
+}
+
+impl State {
+    pub(super) fn reopen(&mut self) {
+        // Retain only the user's placement and mode-specific sizes across window lifetimes.
+        let (anchor, bars, finishing) = (self.anchor, self.bars, self.finishing);
+        *self = Self {
+            anchor,
+            bars,
+            finishing,
+            linger_until: Instant::now() + Duration::from_millis(1800),
+            ..Self::default()
+        };
+    }
+    pub(super) fn catalog(&mut self, queue: &[super::Row]) {
+        self.finishing = queue.iter().any(|(id, _, stage)| {
+            id.starts_with("take-") && matches!(stage.as_str(), "Transcribing locally" | "Queued")
+        });
+    }
+    pub(super) fn initial_window(&self, lecture: bool, scale: f32) -> (Size, window::Position) {
+        let f = self.frame(lecture, scale, 0., false);
+        let position = if self.area.is_some() && self.anchor.is_some() {
+            window::Position::Specific(f.rect.position())
+        } else {
+            window::Position::Default
+        };
+        (f.rect.size(), position)
+    }
+    fn should_collapse(&self, now: Instant, enabled: bool, busy: bool) -> bool {
+        enabled
+            && !busy
+            && !self.keyboard
+            && self.gesture.is_none()
+            && !self.dot_press
+            && self.hover_since.is_none()
+            && now >= self.linger_until
+    }
+    fn frame(&self, lecture: bool, preferred: f32, output: f32, collapsed: bool) -> Frame {
+        let mut scale = preferred;
+        let mut size = self.bars[usize::from(lecture)];
+        if let Some(work) = self.area {
+            scale = scale.min(work.width / 260.).min(work.height / 200.);
+            size.width = size.width.min(work.width / scale);
+            size.height = size.height.min((work.height / scale - output).max(40.));
+        }
+        let bar = size.height;
+        let line = size.height * scale;
+        size.width *= scale;
+        size.height = if collapsed {
+            line
+        } else {
+            (bar + output) * scale
+        };
+        let mut center = self.anchor.unwrap_or_else(|| {
+            self.area.map_or(Point::ORIGIN, |w| {
+                Point::new(w.center_x(), w.y + (w.height - 80.).max(w.height * 0.5))
+            })
+        });
+        if let Some(w) = self.area {
+            size.height = size.height.min(w.height);
+            center.x = center.x.clamp(
+                w.x + size.width / 2.,
+                (w.x + w.width - size.width / 2.).max(w.x + size.width / 2.),
+            );
+            let min = w.y + line / 2.;
+            center.y = center
+                .y
+                .clamp(min, (w.y + w.height - size.height + line / 2.).max(min));
+        }
+        let rect = if collapsed {
+            let side = 28. * scale;
+            Rectangle {
+                x: center.x - side / 2.,
+                y: center.y - side / 2.,
+                width: side,
+                height: side,
+            }
+        } else {
+            Rectangle {
+                x: center.x - size.width / 2.,
+                y: center.y - line / 2.,
+                width: size.width,
+                height: size.height,
+            }
+        };
+        Frame {
+            rect,
+            scale,
+            bar,
+            collapsed,
+        }
+    }
+    fn scale(&self) -> f32 {
+        self.current.map_or(1., |f| f.scale)
+    }
+    fn center_at(&mut self, pos: Point) {
+        if let Some(f) = self.current {
+            let half = if f.collapsed {
+                f.rect.height / 2.
+            } else {
+                f.bar * f.scale / 2.
+            };
+            self.anchor = Some(Point::new(pos.x + f.rect.width / 2., pos.y + half));
+        }
+    }
+}
+
+pub(super) fn theme(dark: bool) -> iced::Theme {
+    use std::sync::LazyLock;
+    fn make(dark: bool) -> iced::Theme {
+        let base = crate::workspace::theme(dark);
+        iced::Theme::custom_with_fn(
+            if dark { "HUD dark" } else { "HUD light" },
+            base.palette(),
+            |_| {
+                let mut palette = *base.extended_palette();
+                palette.background.base.color = iced::Color::TRANSPARENT;
+                palette
+            },
+        )
+    }
+    static LIGHT: LazyLock<iced::Theme> = LazyLock::new(|| make(false));
+    static DARK: LazyLock<iced::Theme> = LazyLock::new(|| make(true));
+    if dark { DARK.clone() } else { LIGHT.clone() }
+}
+
+impl App {
+    pub(super) fn hud_scale(&self) -> f32 {
+        self.hud_state
+            .current
+            .map_or_else(|| self.prefs.hud_scale(), |f| f.scale)
+    }
+
+    fn hud_has_output(&self) -> bool {
+        (self.workspace.active && !self.caption.trim().is_empty())
+            || self.warning.is_some()
+            || self.reminder.is_some()
+            || !self.overlaps.is_empty()
+            || self.hud_state.modes
+    }
+
+    pub(super) fn sync_hud(&mut self) -> Task<Message> {
+        let Some(id) = self.hud else {
+            return Task::none();
+        };
+        if !self.hud_state.ready {
+            return Task::none();
+        }
+        let output = if self.hud_has_output() {
+            self.hud_state.output.max(24.)
+        } else {
+            0.
+        };
+        let now = Instant::now();
+        let pref = self.prefs.hud_scale();
+        if self.workspace.can_stop {
+            self.hud_state.modes = false;
+        }
+        let busy = self.workspace.can_stop
+            || self.hud_state.finishing
+            || self.reminder.is_some()
+            || !self.overlaps.is_empty()
+            || self.hud_state.modes;
+        let s = &mut self.hud_state;
+        let mut tasks = Vec::new();
+        if s.gesture.is_some() {
+            if now.duration_since(s.gesture_last) < Duration::from_millis(500) {
+                return Task::none();
+            }
+            s.gesture = None;
+            s.dot_press = false;
+            s.linger_until = now + GRACE;
+            // Re-query before clamping: the drag may have crossed a monitor seam.
+            s.next_area = now;
+        }
+        if !s.querying && now >= s.next_area {
+            s.querying = true;
+            s.next_area = now + Duration::from_secs(3);
+            tasks.push(
+                window::run(id, |w| {
+                    platform_actions::hud_work_area(w)
+                        .ok()
+                        .filter(|a| a.iter().all(|n| n.is_finite()) && a[2] > 0. && a[3] > 0.)
+                        .map(|[x, y, width, height]| Rectangle {
+                            x,
+                            y,
+                            width,
+                            height,
+                        })
+                })
+                .map(move |area| Message::HudEvent(id, Event::Area(area))),
+            );
+        }
+        if s.querying {
+            return Task::batch(tasks);
+        }
+        let hover_delay = now >= s.linger_until
+            && s.current.is_some_and(|f| f.collapsed)
+            && s.hover_since
+                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(230));
+        let collapsed = s.should_collapse(now, self.prefs.collapse_hud(), busy)
+            || (self.prefs.collapse_hud()
+                && !busy
+                && !s.keyboard
+                && s.current.is_some_and(|f| f.collapsed)
+                && (hover_delay || s.dot_press));
+        let new = s.frame(self.workspace.mode == "Lecture", pref, output, collapsed);
+        let old = s.current;
+        if old != Some(new) {
+            s.current = Some(new);
+            if old.is_none_or(|f| f.scale != new.scale || f.collapsed != collapsed) {
+                let min = if collapsed {
+                    Size::new(28., 28.)
+                } else {
+                    Size::new(260., 40.)
+                };
+                tasks.push(window::set_min_size(id, Some(min)).chain(window::resize(
+                    id,
+                    Size::new(new.rect.width / new.scale, new.rect.height / new.scale),
+                )));
+            } else if old.is_none_or(|f| f.rect.size() != new.rect.size()) {
+                tasks.push(window::resize(
+                    id,
+                    Size::new(new.rect.width / new.scale, new.rect.height / new.scale),
+                ));
+            }
+            if s.area.is_some() && old.is_none_or(|f| f.rect.position() != new.rect.position()) {
+                tasks.push(window::move_to(id, new.rect.position()));
+            }
+            if s.area.is_some() && s.anchor.is_none() {
+                s.center_at(new.rect.position());
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    pub(super) fn hud_event(&mut self, id: window::Id, event: Event) -> Task<Message> {
+        if self.hud != Some(id) {
+            return Task::none();
+        }
+        let now = Instant::now();
+        let s = &mut self.hud_state;
+        match event {
+            Event::Ready => {
+                s.ready = true;
+            }
+            Event::Show => {
+                s.linger_until = now + Duration::from_millis(1800);
+                s.hover_since = None;
+            }
+            Event::Hover(inside) => {
+                s.hover_since = inside.then_some(now);
+                if !inside {
+                    s.linger_until = now + GRACE;
+                }
+            }
+            Event::Keyboard(focused) => {
+                s.keyboard = focused;
+                s.linger_until = now + GRACE;
+            }
+            Event::Reveal => {
+                s.dot_press = false;
+                s.linger_until = now + Duration::from_millis(1800);
+                s.hover_since = None;
+                if s.current.is_some_and(|f| f.collapsed) {
+                    s.keyboard = true;
+                }
+                return self.sync_hud().chain(iced::widget::operation::focus(GRIP));
+            }
+            Event::Area(area) => {
+                s.querying = false;
+                s.area = area;
+            }
+            Event::Moved(pos) => {
+                if s.gesture.is_some() {
+                    s.gesture_last = now;
+                    let actual = Point::new(pos.x * s.scale(), pos.y * s.scale());
+                    s.center_at(actual);
+                    if let Some(f) = &mut s.current {
+                        f.rect.x = actual.x;
+                        f.rect.y = actual.y;
+                    }
+                    s.next_area = now;
+                }
+            }
+            Event::Rescaled => {
+                s.next_area = now;
+            }
+            Event::DotPress => {
+                s.dot_press = true;
+                s.keyboard = false;
+            }
+            Event::DotMotion(point) => {
+                let start = *s.dot_origin.get_or_insert(point);
+                if !s.dot_press {
+                    s.dot_origin = Some(point);
+                } else if point.distance(start) >= 3. {
+                    s.dot_press = false;
+                    return self.hud_event(id, Event::StartMove);
+                }
+            }
+            Event::Release => {
+                if s.dot_press {
+                    s.dot_press = false;
+                    s.linger_until = now + Duration::from_millis(1800);
+                } else {
+                    s.linger_until = s.linger_until.max(now + GRACE);
+                }
+                // Allow terminal native Moved/Resized notifications to arrive after the button release.
+            }
+            Event::StartMove | Event::StartResize(_) => {
+                s.keyboard = false;
+                s.gesture_last = now;
+                if let Event::StartResize(dir) = event {
+                    s.gesture = Some(Gesture::Resize);
+                    return window::drag_resize(id, dir);
+                }
+                s.gesture = Some(Gesture::Move);
+                return window::drag(id);
+            }
+            Event::Nudge(step, resize) => {
+                s.keyboard = true;
+                if resize {
+                    let bar = &mut s.bars[usize::from(self.workspace.mode == "Lecture")];
+                    *bar = Size::new(
+                        (bar.width + step.x).max(260.),
+                        (bar.height + step.y).max(40.),
+                    );
+                } else if let Some(center) = &mut s.anchor {
+                    *center = *center + step;
+                }
+            }
+            Event::Output(h) => {
+                if h.is_finite() {
+                    s.output = h.ceil();
+                }
+            }
+            Event::ToggleModes => {
+                if !self.workspace.can_stop {
+                    s.modes = !s.modes;
+                }
+            }
+            Event::Mode(mode) => {
+                s.modes = false;
+                if !self.workspace.can_stop {
+                    return self.workspace_action(super::Action::Mode(mode.into()));
+                }
+            }
+        }
+        self.sync_hud()
+    }
+
+    pub(super) fn hud_resized(&mut self, size: Size) {
+        let s = &mut self.hud_state;
+        if let Some(f) = &mut s.current
+            && matches!(s.gesture, Some(Gesture::Resize))
+            && !f.collapsed
+        {
+            let output = f.rect.height / f.scale - f.bar;
+            let bar = Size::new(size.width.max(260.), (size.height - output).max(40.));
+            s.bars[usize::from(self.workspace.mode == "Lecture")] = bar;
+            f.bar = bar.height;
+            f.rect.width = size.width * f.scale;
+            f.rect.height = size.height * f.scale;
+            let pos = f.rect.position();
+            s.center_at(pos);
+            s.gesture_last = Instant::now();
+        }
+    }
+    pub(super) fn hud_key(
+        &mut self,
+        id: window::Id,
+        key: &keyboard::Key,
+        mods: keyboard::Modifiers,
+    ) -> Option<Task<Message>> {
+        use keyboard::key::Named;
+        if self.hud != Some(id) {
+            return None;
+        }
+        let keyboard::Key::Named(key) = key else {
+            return None;
+        };
+        self.hud_state.keyboard = true;
+        if self.hud_state.current.is_some_and(|f| f.collapsed)
+            && matches!(key, Named::Tab | Named::Enter | Named::Space)
+        {
+            return Some(self.hud_event(id, Event::Reveal));
+        }
+        if mods.control() || mods.alt() || mods.logo() {
+            return None;
+        }
+        let step = match key {
+            Named::ArrowUp => Vector::new(0., -12.),
+            Named::ArrowDown => Vector::new(0., 12.),
+            Named::ArrowLeft => Vector::new(-12., 0.),
+            Named::ArrowRight => Vector::new(12., 0.),
+            _ => return None,
+        };
+        Some(
+            iced::widget::operation::is_focused(GRIP).then(move |focused| {
+                if focused {
+                    Task::done(Message::HudEvent(id, Event::Nudge(step, mods.shift())))
+                } else {
+                    Task::none()
+                }
+            }),
+        )
+    }
+}

@@ -1,0 +1,392 @@
+//! Route editing is independent of the active take and its mode. Show only the settings acknowledged by the service after its atomic save.
+
+use super::{
+    Effect, Message, Preferences, Request, Section, invalid,
+    view::{action, card, heading, hint},
+};
+use iced::{
+    Element,
+    widget::{Column, checkbox, column, pick_list},
+};
+use std::{collections::BTreeSet, fmt, io};
+use utterlane_controller::service::capture_preferences::{
+    AudioRoute, CapturePreference, CapturePreferences, MODES, route_label,
+};
+
+#[derive(Clone, Debug)]
+pub enum RouteMessage {
+    EditMode(String),
+    Change(CapturePreference),
+}
+
+#[derive(Default)]
+pub(super) struct RouteEditor {
+    confirmed: Option<CapturePreferences>,
+    mode: Option<String>,
+}
+
+impl RouteEditor {
+    pub(super) fn observe(&mut self, value: &CapturePreferences) {
+        self.confirmed = Some(value.clone());
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Language(&'static str, &'static str);
+
+impl fmt::Display for Language {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.1)
+    }
+}
+
+const LANGUAGES: [Language; 15] = [
+    Language("", "Detect automatically"),
+    Language("en", "English"),
+    Language("fr", "French"),
+    Language("de", "German"),
+    Language("es", "Spanish"),
+    Language("it", "Italian"),
+    Language("pt", "Portuguese"),
+    Language("nl", "Dutch"),
+    Language("pl", "Polish"),
+    Language("ja", "Japanese"),
+    Language("ko", "Korean"),
+    Language("zh", "Chinese"),
+    Language("ar", "Arabic"),
+    Language("hi", "Hindi"),
+    Language("uk", "Ukrainian"),
+];
+
+fn change(value: CapturePreference) -> Message {
+    Message::Routes(RouteMessage::Change(value))
+}
+
+impl Preferences {
+    pub fn selected_route_label(&self, mode: &str) -> Option<String> {
+        let routes = self.routes.confirmed.as_ref()?.routes.get(mode)?;
+        Some(
+            routes
+                .iter()
+                .map(route_label)
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    }
+
+    fn route_mode(&self) -> &str {
+        self.routes.mode.as_deref().unwrap_or_else(|| {
+            if self.mode.is_empty() {
+                "Dictation"
+            } else {
+                &self.mode
+            }
+        })
+    }
+
+    pub(super) fn apply_routes(&mut self, msg: RouteMessage) -> io::Result<Effect> {
+        match msg {
+            RouteMessage::EditMode(mode) => {
+                if !MODES.contains(&mode.as_str()) {
+                    return Err(invalid("Choose a listed capture mode."));
+                }
+                self.routes.mode = Some(mode);
+                Ok(Effect::None)
+            }
+            RouteMessage::Change(change) => {
+                self.require_write()?;
+                if self.routes.confirmed.is_none() {
+                    return Err(invalid("Waiting for capture preferences."));
+                }
+                if let CapturePreference::Route { mode, .. } = &change
+                    && mode != self.route_mode()
+                {
+                    return Err(invalid(
+                        "The selected route editor has changed. Review the current mode.",
+                    ));
+                }
+                Ok(Effect::Request(Request::CapturePreference(change)))
+            }
+        }
+    }
+
+    pub(super) fn routes_view(&self) -> Element<'_, Message> {
+        let mode = self.route_mode();
+        let discovery_unavailable = self.device_discovery_unavailable();
+        let mut body = column![
+            hint("Choose sources for each mode. Changes apply to its next recording."),
+            heading("Configure routes for", 14),
+            pick_list(
+                MODES,
+                MODES.iter().copied().find(|name| *name == mode),
+                |name| Message::Routes(RouteMessage::EditMode(name.into()))
+            ),
+            action(
+                "Refresh audio devices",
+                Message::RefreshInputs,
+                discovery_unavailable.is_none()
+            ),
+        ];
+        if let Some(reason) = discovery_unavailable {
+            body = body.push(hint(reason));
+        }
+        let Some(confirmed) = &self.routes.confirmed else {
+            return card(
+                "Capture sources",
+                body.push(hint("Waiting for capture preferences…")),
+            );
+        };
+        let selected = confirmed
+            .routes
+            .get(mode)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if let Some(primary) = selected.first() {
+            body = body.push(hint(format!(
+                "Speech recognition uses {}. Additional sources are separate audio tracks.",
+                route_label(primary)
+            )));
+        }
+        let groups = if mode == "Lecture" { 2 } else { 1 };
+        for group in 0..groups {
+            let playback = group == 1;
+            let (title, devices, default) = if playback {
+                (
+                    "Audio outputs · loopback",
+                    &confirmed.devices.playback,
+                    AudioRoute::Playback(None),
+                )
+            } else {
+                (
+                    "Audio inputs",
+                    &confirmed.devices.inputs,
+                    AudioRoute::Input(None),
+                )
+            };
+            body = body.push(heading(title, 15));
+            let mut options = BTreeSet::from([default]);
+            options.extend(devices.keys().cloned().map(|name| {
+                if playback {
+                    AudioRoute::Playback(Some(name))
+                } else {
+                    AudioRoute::Input(Some(name))
+                }
+            }));
+            // Keep selected, disconnected endpoints visible and removable. Never quietly substitute another microphone.
+            options.extend(
+                selected
+                    .iter()
+                    .filter(|route| matches!(route, AudioRoute::Playback(_)) == playback)
+                    .cloned(),
+            );
+            for source in options {
+                let checked = selected.contains(&source);
+                let available = confirmed.devices.available(&source);
+                let enabled = self.writable == Some(true) && (available || checked);
+                let label = if available {
+                    route_label(&source).to_owned()
+                } else {
+                    format!("{} · unavailable or ambiguous", route_label(&source))
+                };
+                let control = checkbox(checked).label(label);
+                let mode = mode.to_owned();
+                body = body.push(if enabled {
+                    control.on_toggle(move |enabled| {
+                        change(CapturePreference::Route {
+                            mode: mode.clone(),
+                            source: source.clone(),
+                            enabled,
+                        })
+                    })
+                } else {
+                    control
+                });
+            }
+            if devices.is_empty() {
+                body = body.push(hint(if playback {
+                    "No native playback capture endpoints reported."
+                } else {
+                    "No microphone inputs reported."
+                }));
+            }
+        }
+        if mode != "Lecture" {
+            body = body.push(hint("Computer playback is available in Lecture."));
+        }
+        card("Capture sources", body.push(hint("Keep at least one source selected. Select named devices to use multiple sources. A system default replaces named devices of the same kind.")))
+    }
+
+    pub(super) fn language_view(&self) -> Element<'_, Message> {
+        let mut body = column![heading("Recognition language", 14)].spacing(5);
+        let Some(state) = &self.routes.confirmed else {
+            return body.push(hint("Waiting for language settings…")).into();
+        };
+        let code = state.language.as_deref().unwrap_or("");
+        let current = LANGUAGES.into_iter().find(|language| language.0 == code);
+        if self.writable == Some(true) {
+            body = body.push(
+                pick_list(LANGUAGES, current, |language| {
+                    change(CapturePreference::Language(
+                        (!language.0.is_empty()).then(|| language.0.to_owned()),
+                    ))
+                })
+                .placeholder(code),
+            );
+        } else {
+            body = body.push(hint(current.map_or(code, |language| language.1)));
+        }
+        body.push(hint(
+            "Applies to future recordings. Language support depends on the selected speech model.",
+        ))
+        .into()
+    }
+
+    pub(super) fn final_decode_view(&self) -> Element<'_, Message> {
+        let Some(state) = &self.routes.confirmed else {
+            return hint("Waiting for final decoding settings…");
+        };
+        checkbox(state.final_decode)
+            .label("Run a full final decode after Stop")
+            .on_toggle_maybe(
+                (self.writable == Some(true))
+                    .then_some(|on| change(CapturePreference::FinalDecode(on))),
+            )
+            .into()
+    }
+
+    pub(super) fn mode_options_view(&self) -> Element<'_, Message> {
+        let Some(state) = &self.routes.confirmed else {
+            return hint("Waiting for mode preferences…");
+        };
+        let writable = self.writable == Some(true);
+        let option = |value, label: &'static str, update: fn(bool) -> CapturePreference| {
+            let widget = checkbox(value).label(label);
+            if writable {
+                widget.on_toggle(move |enabled| change(update(enabled)))
+            } else {
+                widget
+            }
+        };
+        match self.mode.as_str() {
+            "Lecture" => card(
+                "Lecture",
+                column![
+                    option(
+                        state.lecture_keep_transcript,
+                        "Keep transcript",
+                        CapturePreference::LectureTranscript
+                    ),
+                    option(
+                        state.lecture_keep_audio_tracks,
+                        "Keep separate audio tracks",
+                        CapturePreference::LectureAudioTracks
+                    ),
+                    hint(
+                        "Each asset is kept in History only when also enabled in Storage & privacy."
+                    ),
+                    action(
+                        "Storage & privacy",
+                        Message::Navigate(Section::Storage),
+                        true
+                    ),
+                ],
+            ),
+            "Meeting" => card(
+                "Meeting",
+                column![
+                    option(
+                        state.meeting_speaker_labels,
+                        "Label speakers when a speaker model is available",
+                        CapturePreference::MeetingSpeakerLabels
+                    ),
+                    hint(
+                        "Speaker labeling is optional. Plain transcription and capture continue if labeling is unavailable."
+                    ),
+                    action(
+                        "Choose a speaker model…",
+                        Message::Navigate(Section::Models),
+                        true
+                    ),
+                ],
+            ),
+            _ => Column::new().into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn changing_edited_mode_does_not_change_recording_mode_or_forward_a_stale_toggle() {
+        let mut prefs = Preferences {
+            writable: Some(true),
+            mode: "Meeting".into(),
+            ..Default::default()
+        };
+        prefs.routes.observe(&CapturePreferences {
+            routes: BTreeMap::from([
+                ("Meeting".into(), vec![AudioRoute::Input(None)]),
+                ("Lecture".into(), vec![AudioRoute::Playback(None)]),
+            ]),
+            ..Default::default()
+        });
+        assert!(matches!(
+            prefs
+                .apply_routes(RouteMessage::EditMode("Lecture".into()))
+                .unwrap(),
+            Effect::None
+        ));
+        assert_eq!(prefs.mode, "Meeting");
+        assert_eq!(prefs.route_mode(), "Lecture");
+        assert!(
+            prefs
+                .apply_routes(RouteMessage::Change(CapturePreference::Route {
+                    mode: "Meeting".into(),
+                    source: AudioRoute::Input(None),
+                    enabled: false,
+                }))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn changing_future_language_does_not_depend_on_idle_recorder_or_model() {
+        let mut prefs = Preferences {
+            writable: Some(true),
+            editable_capture: false,
+            ..Default::default()
+        };
+        prefs.routes.observe(&CapturePreferences::default());
+        assert!(matches!(
+            prefs.apply_routes(RouteMessage::Change(CapturePreference::Language(Some("fr".into())))).unwrap(),
+            Effect::Request(Request::CapturePreference(CapturePreference::Language(Some(lang)))) if lang == "fr"
+        ));
+        assert!(prefs.routes.confirmed.as_ref().unwrap().language.is_none());
+    }
+
+    #[test]
+    fn final_decode_changes_wait_for_a_confirmed_service_save() {
+        let mut prefs = Preferences {
+            writable: Some(true),
+            ..Default::default()
+        };
+        let change = || RouteMessage::Change(CapturePreference::FinalDecode(true));
+        assert!(prefs.apply_routes(change()).is_err());
+        prefs.routes.observe(&CapturePreferences::default());
+        assert!(matches!(
+            prefs.apply_routes(change()).unwrap(),
+            Effect::Request(Request::CapturePreference(CapturePreference::FinalDecode(
+                true
+            )))
+        ));
+        assert!(!prefs.routes.confirmed.as_ref().unwrap().final_decode);
+        prefs.routes.observe(&CapturePreferences {
+            final_decode: true,
+            ..Default::default()
+        });
+        assert!(prefs.routes.confirmed.as_ref().unwrap().final_decode);
+    }
+}

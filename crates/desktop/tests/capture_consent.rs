@@ -220,3 +220,143 @@ fn existing_managed_job_keeps_its_snapshot_and_cannot_be_widened_on_retry() {
     assert_eq!(manifest(root, id).text, None);
     assert_eq!(manifest(root, id).audio, None);
 }
+
+#[test]
+fn legacy_first_recovery_never_inherits_present_history_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let exe = root.join(format!("fixture{}", std::env::consts::EXE_SUFFIX));
+    let model = root.join("fixture.gguf");
+    assert!(
+        Command::new("rustc")
+            .args(["--edition=2024", "--crate-name", "legacy_fixture"])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/speaker/fixture_cli.rs"))
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(&model, b"GGUF").unwrap();
+    Settings {
+        engine: Some(exe),
+        model: Some(model),
+        keep_history: true,
+        keep_audio: true,
+        ..Settings::default()
+    }
+    .save(&root)
+    .unwrap();
+    for (id, grouped) in [("meeting-old", false), ("lecture-old", true)] {
+        if grouped {
+            write_receipt(&root, id, &receipt(id, 1));
+        }
+        let mut take = Store::open(&root)
+            .unwrap()
+            .start(
+                id,
+                PcmFormat {
+                    sample_rate: 16000,
+                    channels: 1,
+                },
+            )
+            .unwrap();
+        take.append_pcm(&[1, 2, 3]).unwrap();
+        drop(take);
+        let journal = root.join(format!("capture-{id}.ulc"));
+        let before = fs::read(&journal).unwrap();
+        let out = cli(&root, id);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Bonjour."));
+        let policy = manifest(&root, id);
+        assert_eq!((policy.text, policy.audio), (None, None));
+        let jobs = JobStore::open(&root).unwrap();
+        assert!(jobs.result(&format!("take-{id}")).unwrap().is_none());
+        assert_eq!(fs::read(journal).unwrap(), before);
+    }
+
+    use utterlane_desktop::notes::{self, Destination, NotesPreferences};
+    let id = "take-100";
+    let prefs = NotesPreferences::selected(
+        Destination::Folder(root.clone()),
+        String::new(),
+        String::new(),
+    )
+    .unwrap();
+    notes::prepare(&root, id, std::time::SystemTime::now(), &prefs).unwrap();
+    let mut take = Store::open(&root)
+        .unwrap()
+        .start(
+            id,
+            PcmFormat {
+                sample_rate: 16000,
+                channels: 1,
+            },
+        )
+        .unwrap();
+    take.append_pcm(&[1, 2, 3]).unwrap();
+    drop(take);
+    assert!(String::from_utf8_lossy(&cli(&root, id).stderr).contains("--keep-text-one-hour"));
+    assert!(
+        !root
+            .join(format!("transcription-jobs/take-{id}/job.json"))
+            .exists()
+    );
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_utterlane-desktop"))
+            .arg("--data-dir")
+            .arg(&root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["transcribe", id, "--keep-text-one-hour"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let policy = manifest(&root, id);
+    assert_eq!((policy.text, policy.audio), (Some(OneHour), None));
+    for _ in 0..2 {
+        assert!(run(&["notes", "deliver", id]).status.success());
+    }
+    assert_eq!(
+        fs::read_to_string(root.join(format!("{id}.md")))
+            .unwrap()
+            .matches("Bonjour.")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_manifestless_legacy_notes_result_is_not_hidden_by_first_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let id = "take-100";
+    let dir = root.join(format!("transcription-jobs/take-{id}"));
+    fs::create_dir_all(&dir).unwrap();
+    let result = br#"{"raw":"previous","corrected":"Previous note.","recovery_warning":null}"#;
+    fs::write(dir.join("result.json"), result).unwrap();
+    Settings {
+        engine: Some(root.join("missing.exe")),
+        model: Some(root.join("missing.gguf")),
+        ..Settings::default()
+    }
+    .save(root)
+    .unwrap();
+    let out = cli(root, id);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Previous note."));
+    assert_eq!(fs::read(dir.join("result.json")).unwrap(), result);
+    assert!(!dir.join("retention-v1").exists());
+}

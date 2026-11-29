@@ -46,6 +46,9 @@ fn group_stop_signals_both_actual_input_workers_before_waiting_for_a_stalled_dra
     writing.recv_timeout(Duration::from_secs(5)).unwrap();
     first.request_stop();
     second.request_stop();
+    // A queued consumer still owns the first block. Native release must be observable without waiting for its drain.
+    first.wait_for_device_release().unwrap();
+    second.wait_for_device_release().unwrap();
     assert_eq!(
         completion.recv_timeout(Duration::from_secs(5)).unwrap(),
         (2, 2, None)

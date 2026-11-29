@@ -26,17 +26,11 @@ pub struct PlatformActions {
 }
 
 impl PlatformActions {
-    pub fn start(options: Options, sender: Sender<Intent>) -> io::Result<Self> {
-        Self::launch(options, Bindings::default(), EventSink::Legacy(sender))
-    }
-    pub fn start_with_bindings(
+    pub(crate) fn launch(
         options: Options,
         bindings: Bindings,
-        sender: Sender<PlatformEvent>,
+        sink: EventSink,
     ) -> io::Result<Self> {
-        Self::launch(options, bindings, EventSink::Contextual(sender))
-    }
-    fn launch(options: Options, bindings: Bindings, sink: EventSink) -> io::Result<Self> {
         if !options.shortcuts {
             return Ok(Self {
                 availability: Availability::default(),

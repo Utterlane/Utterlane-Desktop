@@ -31,6 +31,7 @@ fn reports_failed_process_status_even_if_the_child_closes_the_pcm_pipe() {
             samples: &samples,
         },
         "transcription",
+        &Cancellation::default(),
     )
     .unwrap_err();
     match error {

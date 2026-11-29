@@ -1,0 +1,248 @@
+"""Windows: python -B crates/iced-app/tests/windows_iced_smoke.py (--self-test | PATH_TO_ICED_EXE).
+
+Requires Python 3.11+, pywin32, Pillow and local Tesseract with English data on PATH. The probe also uses inbox Windows PowerShell/WinForms.
+Launches the ordinary binary, never switches the input desktop, and retains each run's isolated workspace, application log, client PNGs and OCR TSVs in the printed scratch directory.
+"""
+
+import argparse
+import base64
+from contextlib import contextmanager
+import hashlib
+import json
+import msvcrt
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import uuid
+import zlib
+
+import win32con as wc
+import win32event
+import win32gui
+import win32process
+import win32service
+
+from owned_window import Driver, assert_private, desktop_name, until
+
+
+HOME = "Utterlane · Home"
+SETTINGS = "Utterlane · Settings"
+TAKE = "gui-recovery"
+WORDS = "Amber river meets silver lake"
+PROBE_TITLE = "Utterlane Iced harness probe"
+PROBE = """
+Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object Windows.Forms.Form
+$form.Text = 'Utterlane Iced harness probe'
+$form.ClientSize = New-Object Drawing.Size(460,180)
+$form.BackColor = [Drawing.ColorTranslator]::FromHtml('#F1F5FB')
+$form.Tag = 'Private probe'
+$form.Font = New-Object Drawing.Font('Segoe UI',18)
+$form.Add_Paint({param($sender,$e)
+  $ink = if ($sender.Tag -eq 'Click received') { [Drawing.Brushes]::White } else { [Drawing.Brushes]::Black }
+  $e.Graphics.DrawString($sender.Tag, $sender.Font, $ink, 50, 50)
+})
+$form.Add_MouseClick({param($sender,$e)
+  if ($e.X -ge 45 -and $e.X -lt 220 -and $e.Y -ge 45 -and $e.Y -lt 90) {
+    $sender.Tag = 'Click received'
+    $sender.BackColor = [Drawing.ColorTranslator]::FromHtml('#0E1727')
+    $sender.Refresh()
+  }
+})
+$form.Add_KeyDown({param($sender,$e)
+  if ($e.KeyCode -eq 'Escape' -and $sender.Tag -eq 'Click received') {
+    $sender.Tag = 'Escape received'
+    $sender.BackColor = [Drawing.ColorTranslator]::FromHtml('#F1F5FB')
+    $sender.Refresh()
+  }
+})
+[Windows.Forms.Application]::Run($form)
+"""
+
+
+def fixture():
+    """Durable capture-store v1 prefix: 20,000 mono samples, a committed text segment, no Stop record."""
+    def checked(data):
+        return data + struct.pack("<I", zlib.crc32(data))
+
+    def record(kind, data):
+        return checked(struct.pack("<BI", kind, len(data)) + data)
+
+    return (checked(struct.pack("<8sIH", b"ULCS16L1", 16000, 1))
+            + record(1, b"\x01\x00" * 20000)
+            + record(2, struct.pack("<QQ", 0, 16000) + WORDS.encode()))
+
+
+@contextmanager
+def child(args, desktop, directory, log_name):
+    assert_private(desktop)
+    startup = win32process.STARTUPINFO()
+    startup.lpDesktop = desktop
+    startup.dwFlags = wc.STARTF_USESTDHANDLES
+    with (directory / log_name).open("wb") as log, open(os.devnull, "rb") as null:
+        os.set_inheritable(null.fileno(), True)
+        os.set_inheritable(log.fileno(), True)
+        startup.hStdInput = msvcrt.get_osfhandle(null.fileno())
+        startup.hStdOutput = startup.hStdError = msvcrt.get_osfhandle(log.fileno())
+        env = dict(os.environ, TEMP=str(directory), TMP=str(directory),
+                   PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+        process, thread, pid, _ = win32process.CreateProcess(
+            str(args[0]), subprocess.list2cmdline(args), None, None, True,
+            subprocess.CREATE_NO_WINDOW, env, str(directory), startup)
+        thread.Close()
+    try:
+        yield process, pid
+    finally:
+        try:
+            if win32event.WaitForSingleObject(process, 0) == win32event.WAIT_TIMEOUT:
+                print(f"CLEANUP terminating owned pid={pid}", flush=True)
+                win32process.TerminateProcess(process, 2)
+                if win32event.WaitForSingleObject(process, 5000) != win32event.WAIT_OBJECT_0:
+                    raise RuntimeError(f"Owned process {pid} did not exit")
+        finally:
+            process.Close()
+
+
+def drive(name, pid, phase, directory, ocr):
+    d = Driver(name, pid, directory, ocr)
+    probe = phase == "probe"
+    title = PROBE_TITLE if probe else HOME
+    hwnd = d.window(title)
+    try:
+        if probe:
+            seen = d.observe(hwnd, title, "probe-before", "light", ["Private probe"])
+            d.click(hwnd, title, seen["Private probe"])
+            d.observe(hwnd, title, "probe-click", "dark", ["Click received"])
+            d.escape(hwnd, title)
+            d.observe(hwnd, title, "probe-key", "light", ["Escape received"])
+            return
+
+        # Only the displayed committed sentence and frame count witness recognition of this particular journal.
+        evidence = ["Home", "Interrupted take", "20000 frames", "16000 Hz", "local engine", WORDS, "Keep for later"]
+        seen = d.observe(hwnd, HOME, "home-recovery", phase, evidence)
+        d.keyboard_activate(hwnd, HOME, seen["Keep for later"], phase, "keep-for-later")
+        seen = d.observe(hwnd, HOME, "home-deferred", phase, ["Review saved recordings"])
+        deferred = (directory / "workspace/deferred-takes.json").read_bytes()
+        if json.loads(deferred) != [TAKE]:
+            raise RuntimeError("UI deferred the notice without persisting the synthetic take ID")
+        (directory / "deferred-at-keep.json").write_bytes(deferred)
+        print(f"DEFERRED {TAKE} verified in isolated workspace", flush=True)
+        d.keyboard_activate(hwnd, HOME, seen["Review saved recordings"], phase, "review-saved")
+        seen = d.observe(hwnd, HOME, "home-review", phase, [*evidence, "Discard"])
+        # Open the prompt only after Keep/Review has proved persistence. Never traverse the destructive prompt: press Enter only on the visibly pre-focused Keep take.
+        d.keyboard_activate(hwnd, HOME, seen["Discard"], phase, "discard-prompt")
+        seen = d.observe(hwnd, HOME, "discard-confirmation", phase, ["Keep take", "Discard this take", WORDS])
+        d.keyboard_activate(hwnd, HOME, seen["Keep take"], phase, "keep-take", default_focus=True)
+        seen = d.observe(hwnd, HOME, "home-after-keep", phase, [*evidence, "Settings"])
+        d.keyboard_activate(hwnd, HOME, seen["Settings"], phase, "settings")
+        settings = d.window(SETTINGS)
+        d.observe(settings, SETTINGS, "settings", phase, ["Appearance", "Theme", phase.capitalize(), "Voice input"])
+        d.escape(settings, SETTINGS)
+        until("Escape did not close Settings", lambda: not win32gui.IsWindow(settings))
+        d.observe(hwnd, HOME, "home-return", phase, evidence)
+    finally:
+        d.post(hwnd, title, wc.WM_CLOSE)
+        print(f"POST WM_CLOSE pid={pid} hwnd={hwnd}", flush=True)
+        try:
+            # Destruction can clear the title before invalidating the handle. Observe the original handle passively; identity checks still precede every input and capture.
+            until("Owned main window did not close within eight seconds", lambda: not win32gui.IsWindow(hwnd), timeout=8)
+        except TimeoutError:
+            try:
+                d.capture(hwnd, title).save(directory / "close-pending.png")
+            except (RuntimeError, OSError) as exc:
+                print(f"Close-time screenshot unavailable: {exc}", flush=True)
+            raise
+
+
+def run_phase(exe, ocr, desktop, scratch, phase):
+    directory = scratch / phase
+    directory.mkdir()
+    if phase == "probe":
+        shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        encoded = base64.b64encode(PROBE.encode("utf-16le")).decode()
+        command = [shell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+    else:
+        data = directory / "workspace"
+        data.mkdir()
+        journal = data / f"capture-{TAKE}.ulc"
+        original = fixture()
+        journal.write_bytes(original)
+        # No engine or model; keep_history=false also disables the controller's device scan and capture path.
+        (data / "settings.json").write_text(json.dumps({
+            "onboarding_complete": True, "keep_history": False, "keep_audio": False, "auto_hud": False, "start_cue": False,
+        }), encoding="utf-8")
+        (data / "ui-preferences.json").write_text(json.dumps({"appearance": phase}), encoding="utf-8")
+        command = [exe, "--data-dir", data, "--no-shortcuts", "--no-tray"]
+    with child(command, desktop, directory, "application.log") as (app, pid):
+        actual = win32process.GetModuleFileNameEx(app, 0)
+        if not os.path.samefile(actual, command[0]):
+            raise RuntimeError(f"Unexpected process image: {actual}")
+        driver = [sys.executable, "-B", Path(__file__).resolve(), "--drive", desktop, str(pid), phase, directory, ocr]
+        with child(driver, desktop, directory, "driver.log") as (process, _):
+            # PrintWindow is synchronous; bound the driver from a separate process even if the renderer hangs.
+            # At 200% DPI, OCR and traversal alone exceeded 100 s before reaching Settings. The outer watchdog covers the whole journey; the individual focus, activation and ordinary-close deadlines remain unchanged.
+            result = win32event.WaitForSingleObject(process, 30000 if phase == "probe" else 240000)
+            print((directory / "driver.log").read_text(encoding="utf-8", errors="replace"), end="", flush=True)
+            driver_ok = result == win32event.WAIT_OBJECT_0 and win32process.GetExitCodeProcess(process) == 0
+        if win32event.WaitForSingleObject(app, 8000) != win32event.WAIT_OBJECT_0 or win32process.GetExitCodeProcess(app) != 0:
+            raise RuntimeError(f"{phase}: no clean application exit; inspect {directory}")
+        print(f"CLOSE pid={pid} exit=0", flush=True)
+        if not driver_ok:
+            raise RuntimeError(f"{phase}: driver failed; inspect {directory}")
+    if phase != "probe":
+        # Reviewing an item may take it out of the deferred set. Check persistence immediately after the defer action (in the driver) and check source integrity after ordinary close here.
+        if journal.read_bytes() != original:
+            raise RuntimeError(f"{phase}: interrupted PCM or committed transcript changed")
+        print(f"JOURNAL {journal.name} sha256={hashlib.sha256(original).hexdigest()} unchanged", flush=True)
+    print(f"PASS {phase}", flush=True)
+
+
+def main():
+    if sys.argv[1:2] == ["--drive"]:
+        _, _, name, pid, phase, directory, ocr = sys.argv
+        return drive(name, int(pid), phase, Path(directory), ocr)
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--self-test", action="store_true", help="exercise isolation, pixel capture, OCR, targeted click and close on an owned WinForms probe")
+    mode.add_argument("exe", nargs="?", type=Path)
+    args = parser.parse_args()
+    exe = args.exe.resolve() if args.exe else None
+    if exe and not exe.is_file():
+        parser.error(f"missing Iced executable: {exe}")
+    ocr = shutil.which("tesseract")
+    if not ocr:
+        parser.error("Tesseract with English data is required on PATH for pixel evidence")
+    preferred = Path(os.environ["LOCALAPPDATA"]) / "Temp/opencode"
+    scratch = Path(tempfile.mkdtemp(prefix="utterlane-iced-", dir=preferred if preferred.is_dir() else None))
+    name = "UtterlaneIcedQA-" + uuid.uuid4().hex
+    if exe:
+        with exe.open("rb") as candidate:
+            digest = hashlib.file_digest(candidate, "sha256").hexdigest()
+        provenance = {"exe": str(exe), "sha256": digest, "desktop": name, "ocr": ocr}
+        (scratch / "candidate.json").write_text(json.dumps(provenance, indent=2), encoding="utf-8")
+        print(f"CANDIDATE {exe} sha256={digest}", flush=True)
+    rights = wc.DESKTOP_CREATEWINDOW | wc.DESKTOP_ENUMERATE | wc.DESKTOP_READOBJECTS | wc.DESKTOP_WRITEOBJECTS
+    desktop = win32service.CreateDesktop(name, 0, rights, None)
+    try:
+        if desktop_name(desktop) != name:
+            raise RuntimeError("Private desktop identity mismatch")
+        assert_private(name)
+        print(f"PRIVATE desktop={name} scratch={scratch}", flush=True)
+        failures = []
+        for phase in (["probe"] if args.self_test else ["light", "dark"]):
+            try:
+                run_phase(exe, ocr, name, scratch, phase)
+            except RuntimeError as exc:
+                failures.append(str(exc))
+        if failures:
+            raise RuntimeError("\n".join(failures))
+    finally:
+        desktop.CloseDesktop()
+
+
+if __name__ == "__main__":
+    main()

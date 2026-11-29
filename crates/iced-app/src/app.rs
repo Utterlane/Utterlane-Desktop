@@ -1,0 +1,1683 @@
+use crate::{launch, models, preferences, surfaces, workspace};
+use iced::{Element, Size, Subscription, Task, Theme, keyboard, window};
+use platform_actions::{Intent, PlatformActions, PlatformEvent, PointerAnchor, Shortcut, Target};
+use std::{
+    io,
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, Sender},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+use utterlane_controller::service::{self, CaptureOrigin, Request, Row, Update};
+use utterlane_desktop::{app_data::AppData, notes::Destination};
+use workspace::{Action, Page};
+
+pub(crate) mod hud;
+#[cfg(target_os = "macos")]
+mod mac_hud;
+mod reminders;
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn quit_exits_even_if_the_service_ends_without_its_final_event() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, help: false,
+        });
+        assert!(app.runtime.is_none());
+        let (tx, requests) = mpsc::channel();
+        let worker = thread::spawn(move || assert!(matches!(requests.recv(), Ok(Request::Quit))));
+        app.runtime = Some(Runtime {
+            tx, updates: mpsc::channel().1, intents: mpsc::channel().1,
+            registration: None, platform: None, worker: Some(worker),
+        });
+        let _ = app.quit();
+        let worker = app.runtime.as_ref().unwrap().worker.as_ref().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !worker.is_finished() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(app.tick().units() > 0, "Quit must still dispatch an Iced exit task");
+    }
+}
+
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let options = launch::Options::parse(std::env::args_os().skip(1))?;
+    if options.help {
+        println!("utterlane [--data-dir DIR] [--no-tray] [--no-shortcuts]");
+        return Ok(());
+    }
+    iced::daemon(move || App::boot(&options), App::update, App::view)
+        .title(App::title)
+        .subscription(App::subscriptions)
+        .theme(|app: &App, id| if app.hud == Some(id) { hud::theme(app.dark()) } else { app.theme() })
+        .scale_factor(|app, id| {
+            if app.hud == Some(id) {
+                app.hud_scale()
+            } else {
+                1.0
+            }
+        })
+        .run()?;
+
+    Ok(())
+}
+
+/// The controller owns the sole workspace lock. A second launch that cannot acquire it must not register shortcuts or touch the microphone.
+struct Runtime {
+    tx: Sender<Request>,
+    updates: Receiver<Update>,
+    intents: Receiver<PlatformEvent>,
+    registration: Option<(platform_actions::Options, Sender<PlatformEvent>)>,
+    platform: Option<PlatformActions>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Runtime {
+    fn open(data: AppData, options: &launch::Options) -> io::Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        let (out, updates) = mpsc::channel();
+        let (send_intent, intents) = mpsc::channel();
+        let sender = tx.clone();
+        let worker = thread::Builder::new()
+            .name("utterlane-workspace".into())
+            .spawn(move || service::run(data, rx, sender, out))?;
+        let registration = (options.tray || options.shortcuts).then_some((
+            platform_actions::Options {
+                tray: options.tray,
+                shortcuts: options.shortcuts,
+            },
+            send_intent,
+        ));
+        Ok(Self {
+            tx,
+            updates,
+            intents,
+            registration,
+            platform: None,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+
+        let _ = self.tx.send(Request::Quit);
+        if let Some(platform) = self.platform.take() {
+            let _ = platform.stop();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Message {
+    Tick,
+    MainOpened,
+    InsertionFinished(String, String, platform_actions::Insertion),
+    SpeakerRestored(Result<Option<PathBuf>, String>),
+    Idle,
+    Theme(iced::theme::Mode),
+    Resize(window::Id, Size),
+    Close(window::Id),
+    Escape(window::Id),
+    Key(window::Id, keyboard::Key, keyboard::Modifiers),
+    Workspace(Action),
+    Preferences(preferences::Message),
+    ImportFolder,
+    Search(bool, String),
+    More(bool),
+    Filter(bool),
+    Recent(bool, String),
+    Closed(window::Id),
+    DismissReminder,
+    StopReminder,
+    CompletedImports,
+    CopyText(String),
+    Retry(String),
+    RecoveryReview,
+    RecoveryTranscribe(String),
+    RecoveryDefer(String),
+    RecoveryConfirm(String),
+    RecoveryKeep,
+    RecoveryDiscard(String),
+    ExportAudio(String),
+    ChooseOverlap {
+        earlier: String,
+        later: String,
+        append: bool,
+    },
+    HomeCopied(Result<(), String>),
+    DiagnosticResult(Result<Option<&'static str>, String>),
+    CloseDetail,
+    PickRecents,
+    HudEvent(window::Id, hud::Event),
+    HideHud,
+    HudShown(window::Id, Result<(), String>),
+    SaveTrack(String, u16),
+    OpenQueued(String),
+    SessionResults(bool),
+    CopyDetail,
+    SaveDetail,
+    HudStart,
+    HudStop,
+    Restore,
+    Error(String),
+    LabelSpeakers(String),
+    LabelsReady(String, bool, Result<Vec<local_asr::SpeakerSegment>, String>),
+    ModelProgress(models::Progress),
+    ModelDone(bool, Result<Option<PathBuf>, String>),
+}
+
+#[derive(Default)]
+pub struct Recovery {
+    pub id: String,
+    pub title: String,
+    pub info: String,
+    pub text: String,
+    pub loss: String,
+    pub can_transcribe: bool,
+    pub busy: bool,
+    pub deferred: usize,
+    pub confirming: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Search {
+    pub query: String,
+    pub rows: Vec<Row>,
+    pub imports_only: bool,
+    pub has_more: bool,
+    pub unavailable: usize,
+    pub first_older: Option<usize>,
+    pending: Option<u64>,
+    append: bool,
+}
+
+impl Search {
+    pub fn loading(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Only move keyboard focus for a page the user explicitly requested. A newer search can replace a request while its worker is reading an old result.
+    fn finish_page(&mut self, request: u64, rows: Vec<Row>, has_more: bool, unavailable: usize) -> bool {
+        if self.pending != Some(request) {
+            return false;
+        }
+        self.pending = None;
+        if !self.append {
+            self.rows.clear();
+        }
+        self.first_older = (self.append && !rows.is_empty()).then_some(self.rows.len());
+        self.rows.extend(rows);
+        self.has_more = has_more;
+        self.unavailable = unavailable;
+        self.first_older.is_some()
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_explicit_page_request_reveals_the_first_new_match() {
+        let row = |id: &str| (id.to_owned(), id.to_owned(), "A full result".to_owned());
+        let mut search = Search::default();
+        search.pending = Some(11);
+        assert!(!search.finish_page(11, vec![row("latest"), row("second")], true, 1));
+        search.pending = Some(13);
+        search.append = true;
+        assert!(!search.finish_page(12, vec![row("stale")], false, 5));
+        assert_eq!(search.rows.len(), 2);
+        assert!(search.finish_page(13, vec![row("older")], false, 1));
+        assert_eq!(search.first_older, Some(2));
+        assert_eq!(search.rows[2].0, "older");
+        assert!(!search.has_more);
+        assert!(!search.finish_page(13, vec![row("duplicate")], false, 0));
+        assert_eq!(search.rows.len(), 3);
+    }
+}
+
+pub struct Detail {
+    pub id: String,
+    pub title: String,
+    pub info: String,
+    pub text: String,
+    queued: bool,
+}
+
+enum ModelAction {
+    Download(String),
+    Import(String),
+    SelectSpeaker,
+}
+
+#[derive(Clone, Debug)]
+enum Pick {
+    Model,
+    Notebook,
+    NotesFolder,
+    Files,
+    ImportFolder,
+    Audio(String),
+    Text { id: String, queued: bool },
+    Track(String, u16),
+}
+
+pub struct App {
+    runtime: Option<Runtime>,
+    root: PathBuf,
+    main: window::Id,
+    hud: Option<window::Id>,
+    hud_state: hud::State,
+    #[cfg(target_os = "macos")]
+    mac_hud: Option<mac_hud::FloatingPanel>,
+    settings: Option<window::Id>,
+    picker: Option<window::Id>,
+    picker_target: Option<Target>,
+    picker_global: bool,
+    after_close: Option<(window::Id, String, Option<Target>)>,
+    deliver_result: Option<(u64, String, Option<Target>)>,
+    inserting: bool,
+    home_result: Option<String>,
+    pub overlaps: Vec<(String, String)>,
+    pub workspace: workspace::ViewState,
+    prefs: preferences::Preferences,
+    pub recovery: Recovery,
+    pub detail: Option<Detail>,
+    pub queue: Vec<Row>,
+    pub session_results: Vec<(String, String)>,
+    pub viewing_session: bool,
+    pub history: Search,
+    pub recents: Search,
+    sequence: u64,
+    pub caption: String,
+    pub caption_status: String,
+    pub levels: Vec<u8>,
+    pub warning: Option<String>,
+    pub reminder: Option<u64>,
+    reminder_client: Option<platform_actions::reminders::Client>,
+    pub platform_notice: String,
+    pub shortcut_notice: String,
+    transfer: Option<Receiver<models::Progress>>,
+    speaker_model: Option<PathBuf>,
+    pub speaker_labels: Vec<local_asr::SpeakerSegment>,
+    pub audio_tracks: Vec<u16>,
+    pub labeling: Option<String>,
+    system_dark: bool,
+    quitting: bool,
+}
+
+impl App {
+    fn boot(options: &launch::Options) -> (Self, Task<Message>) {
+        let (main, open) = window::open(window::Settings {
+            size: Size::new(1150.0, 760.0),
+            min_size: Some(Size::new(340.0, 320.0)),
+            exit_on_close_request: false,
+            position: window::Position::Centered,
+            ..Default::default()
+        });
+        let mut workspace = workspace::ViewState::default();
+        let mut prefs = preferences::Preferences::default();
+        let mut runtime = None;
+        let mut root = PathBuf::new();
+        let result: io::Result<()> = (|| {
+            root = match &options.root {
+                Some(p) => p.clone(),
+                None => AppData::default_location()?,
+            };
+            let data = AppData::open(&root)?;
+            let load = preferences::Preferences::load(&root);
+            let load_err = load.as_ref().err().map(ToString::to_string);
+            prefs = load.unwrap_or_default();
+            runtime = Some(Runtime::open(data, options)?);
+            if let Some(reason) = load_err {
+                return Err(io::Error::other(reason));
+            }
+            Ok(())
+        })();
+        if let Err(err) = result {
+            workspace.notice = format!("Could not open the local workspace settings: {err}");
+        }
+        prefs.set_model_catalog(models::catalog());
+        let load_speaker = if runtime.is_some() {
+            let dir = root.clone();
+            Task::perform(
+                async move { models::selected_speaker(&dir).map_err(|e| e.to_string()) },
+                Message::SpeakerRestored,
+            )
+        } else {
+            Task::none()
+        };
+        (
+            Self {
+                runtime,
+                root,
+                main,
+                hud: None,
+                hud_state: hud::State::default(),
+                #[cfg(target_os = "macos")]
+                mac_hud: None,
+                settings: None,
+                picker: None,
+                picker_target: None,
+                picker_global: false,
+                after_close: None,
+                deliver_result: None,
+                inserting: false,
+                home_result: None,
+                overlaps: vec![],
+                workspace,
+                prefs,
+                recovery: Recovery::default(),
+                detail: None,
+                queue: vec![],
+                session_results: vec![],
+                viewing_session: false,
+                history: Search::default(),
+                recents: Search::default(),
+                sequence: 0,
+                caption: String::new(),
+                caption_status: String::new(),
+                levels: vec![],
+                warning: None,
+                reminder: None,
+                reminder_client: None,
+                platform_notice: String::new(),
+                shortcut_notice: String::new(),
+                transfer: None,
+                speaker_model: None,
+                speaker_labels: vec![],
+                audio_tracks: vec![],
+                labeling: None,
+                system_dark: false,
+                quitting: false,
+            },
+            Task::batch([
+                open.map(|_| Message::MainOpened),
+                iced::system::theme().map(Message::Theme),
+                load_speaker,
+            ]),
+        )
+    }
+
+    /// AppKit menu registration needs a running application on its main thread. The first window-open event supplies that boundary on every platform.
+    fn register_platform(&mut self) {
+        let Some(runtime) = self.runtime.as_mut() else {
+            return;
+        };
+        let Some((options, sender)) = runtime.registration.take() else {
+            return;
+        };
+        let bindings = self.prefs.bindings();
+        match PlatformActions::start_with_bindings(options, bindings, sender) {
+            Ok(actions) => {
+                self.workspace.can_tray = actions.availability.tray_available;
+                if options.tray && !self.workspace.can_tray {
+                    self.platform_notice = "No system tray; use the workspace or HUD.".to_owned();
+                }
+                let failures = actions.availability.shortcut_failures.clone();
+                self.prefs.set_rebinding_available(options.shortcuts);
+                runtime.platform = Some(actions);
+                if options.shortcuts {
+                    self.update_shortcut_status(&failures);
+                }
+            }
+            Err(e) => {
+                self.platform_notice = format!("Desktop integration unavailable: {e}");
+                self.prefs.set_shortcut_status(self.platform_notice.clone());
+            }
+        }
+    }
+
+    fn update_shortcut_status(&mut self, failures: &[(Shortcut, String)]) {
+        self.workspace.shortcut = if failures.iter().any(|(key, _)| *key == Shortcut::Record) {
+            String::new()
+        } else {
+            self.prefs.bindings().get(Shortcut::Record).to_string()
+        };
+        self.shortcut_notice = failures
+            .iter()
+            .map(|(key, reason)| format!("{key:?} shortcut unavailable: {reason}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.prefs.set_shortcut_status(if failures.is_empty() {
+            "All configured shortcuts are registered.".into()
+        } else {
+            self.shortcut_notice.clone()
+        });
+    }
+
+    pub(crate) fn dark(&self) -> bool {
+        self.prefs.appearance().unwrap_or(self.system_dark)
+    }
+    fn theme(&self) -> Theme {
+        workspace::theme(self.dark())
+    }
+    fn title(&self, id: window::Id) -> String {
+        if self.hud == Some(id) {
+            "Utterlane · Floating controls".into()
+        } else if self.settings == Some(id) {
+            "Utterlane · Settings".into()
+        } else if self.picker == Some(id) {
+            "Utterlane · Recent transcripts".into()
+        } else {
+            format!("Utterlane · {:?}", self.workspace.page)
+        }
+    }
+    fn send(&mut self, request: Request) {
+        if self.quitting {
+            return;
+        }
+        if !self
+            .runtime
+            .as_ref()
+            .is_some_and(|r| r.tx.send(request).is_ok())
+        {
+            self.workspace.notice =
+                "Workspace service unavailable. Close and reopen Utterlane.".into();
+        }
+    }
+    fn subscriptions(&self) -> Subscription<Message> {
+        Subscription::batch([
+            iced::time::every(Duration::from_millis(120)).map(|_| Message::Tick),
+            window::close_requests().map(Message::Close),
+            window::close_events().map(Message::Closed),
+            window::resize_events().map(|(id, size)| Message::Resize(id, size)),
+            iced::system::theme_changes().map(Message::Theme),
+            iced::event::listen_with(|event, _, id| match event {
+                iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                    ..
+                }) => Some(Message::Escape(id)),
+                iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key,
+                    modifiers,
+                    repeat: false,
+                    ..
+                }) => Some(Message::Key(id, key, modifiers)),
+                iced::Event::Window(window::Event::Moved(p)) => Some(Message::HudEvent(id,hud::Event::Moved(p))),
+                iced::Event::Window(window::Event::Rescaled(_)) => Some(Message::HudEvent(id,hud::Event::Rescaled)),
+                iced::Event::Window(window::Event::Focused) => Some(Message::HudEvent(id,hud::Event::Keyboard(true))),
+                iced::Event::Window(window::Event::Unfocused) => Some(Message::HudEvent(id,hud::Event::Keyboard(false))),
+                iced::Event::Mouse(iced::mouse::Event::CursorEntered) => Some(Message::HudEvent(id,hud::Event::Hover(true))),
+                iced::Event::Mouse(iced::mouse::Event::CursorLeft) => Some(Message::HudEvent(id,hud::Event::Hover(false))),
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Message::HudEvent(id,hud::Event::Release)),
+                _ => None,
+            }),
+        ])
+    }
+    fn view(&self, id: window::Id) -> Element<'_, Message> {
+        if Some(id) == self.settings {
+            return self.prefs.view().map(Message::Preferences);
+        }
+        if Some(id) == self.picker {
+            return surfaces::search(&self.recents, true);
+        }
+        if Some(id) == self.hud {
+            return surfaces::hud(self);
+        }
+        let body = if self.detail.is_some() {
+            surfaces::detail(self)
+        } else if self.viewing_session {
+            surfaces::session_results(&self.session_results)
+        } else {
+            match self.workspace.page {
+                Page::History => surfaces::search(&self.history, false),
+                Page::Imports => surfaces::imports(self),
+                _ => workspace::page(&self.workspace, self.dark()).map(Message::Workspace),
+            }
+        };
+        workspace::shell(
+            &self.workspace,
+            surfaces::main_body(self, body),
+            Message::Workspace,
+            self.dark(),
+        )
+    }
+    fn refresh_search(&mut self, picker: bool, more: bool) {
+        let existing = if picker {
+            self.recents.pending
+        } else {
+            self.history.pending
+        };
+        if let Some(id) = existing {
+            self.send(Request::CancelSearch(id));
+        }
+        let search = if picker {
+            &mut self.recents
+        } else {
+            &mut self.history
+        };
+        self.sequence += 1;
+        search.pending = Some(self.sequence);
+        search.append = more;
+        if !more {
+            search.rows.clear();
+            search.first_older = None;
+            search.has_more = false;
+        }
+        let request_id = self.sequence;
+        let query = search.query.clone();
+        let offset = search.rows.len();
+        let imports_only = search.imports_only;
+        let request = if picker {
+            Request::SearchHistory {
+                request_id,
+                query,
+                offset,
+                limit: 8,
+                imports_only,
+            }
+        } else {
+            Request::SearchLibrary {
+                request_id,
+                query,
+                offset,
+                limit: 40,
+                imports_only,
+            }
+        };
+        self.send(request);
+    }
+    #[cfg(not(target_os = "macos"))]
+    fn open_hud(&mut self) -> Task<Message> {
+        if let Some(id) = self.hud {
+            return self.hud_event(id,hud::Event::Show);
+        }
+        let scale = self.prefs.hud_scale();
+        let (size,position) = self.hud_state.initial_window(self.workspace.mode == "Lecture",scale);
+        self.hud_state.reopen();
+        let (id, open) = window::open(window::Settings {
+            size,
+            visible: false,
+            transparent: true,
+            position,
+            min_size: Some(Size::new(28.0 * scale, 28.0 * scale)),
+            decorations: false,
+            level: window::Level::AlwaysOnTop,
+            exit_on_close_request: false,
+            ..Default::default()
+        });
+        self.hud = Some(id);
+        open.then(move |_| {
+            window::run(id, |w| {
+                platform_actions::configure_hud(w)?;
+                platform_actions::show_hud(w)
+            })
+            .map(move |result| Message::HudShown(id, result.map_err(|e| e.to_string())))
+        })
+    }
+    fn open_settings(&mut self) -> Task<Message> {
+        if self.runtime.is_none() {
+            return Task::none();
+        }
+        if let Some(id) = self.settings {
+            return window::gain_focus(id);
+        }
+        let (id, open) = window::open(window::Settings {
+            size: Size::new(880.0, 650.0),
+            min_size: Some(Size::new(360.0, 300.0)),
+            position: window::Position::Centered,
+            exit_on_close_request: false,
+            ..Default::default()
+        });
+        self.settings = Some(id);
+        open.discard()
+    }
+    fn open_picker(
+        &mut self,
+        global: bool,
+        target: Option<Target>,
+        pointer: Option<PointerAnchor>,
+    ) -> Task<Message> {
+        if self.picker.is_some()
+            || self.after_close.is_some()
+            || self.deliver_result.is_some()
+            || self.inserting
+        {
+            return Task::none();
+        }
+        self.picker_global = global;
+        self.picker_target = target;
+        self.recents = Search::default();
+        self.refresh_search(true, false);
+        let (id, open) = window::open(window::Settings {
+            size: Size::new(440.0, 360.0),
+            decorations: false,
+            position: window::Position::Centered,
+            level: window::Level::AlwaysOnTop,
+            exit_on_close_request: false,
+            ..Default::default()
+        });
+        self.picker = Some(id);
+        open.then(move |_| {
+            let placement = if let Some(anchor) = pointer {
+                window::run(id, move |w| {
+                    platform_actions::place_picker(w, anchor, 440, 360)
+                })
+                .map(|result| match result {
+                    Ok(()) => Message::Idle,
+                    Err(e) => Message::Error(format!("Picker opened at its default position: {e}")),
+                })
+            } else {
+                Task::none()
+            };
+            Task::batch([placement, iced::widget::operation::focus("recent-search")])
+        })
+    }
+    fn restore(&self) -> Task<Message> {
+        window::set_mode(self.main, window::Mode::Windowed)
+            .chain(window::minimize(self.main, false))
+            .chain(window::gain_focus(self.main))
+    }
+    fn quit(&mut self) -> Task<Message> {
+
+        if self.quitting {
+            return Task::none();
+        }
+        if self
+            .runtime
+            .as_ref()
+            .is_some_and(|r| r.tx.send(Request::Quit).is_ok())
+        {
+            self.quitting = true;
+
+            self.workspace.notice = "Closing · preserving audio and finishing active work".into();
+            self.restore()
+        } else {
+            iced::exit()
+        }
+    }
+    fn close(&mut self, id: window::Id) -> Task<Message> {
+        if self.settings == Some(id) {
+            self.settings = None;
+        } else if self.picker == Some(id) {
+            self.picker = None;
+            self.picker_target = None;
+            if let Some(serial) = self.recents.pending.take() {
+                self.send(Request::CancelSearch(serial));
+            }
+        } else if self.hud == Some(id) {
+            self.hud = None;
+        } else if id == self.main {
+            return self.quit();
+        }
+        window::close(id)
+    }
+    fn service_event(&mut self, event: Update) -> Task<Message> {
+        self.prefs.observe(&event);
+        match event {
+            Update::Ready => self.send(Request::HourlyReminders(self.prefs.hourly_reminders())),
+            Update::Guide => self.workspace.navigate(Page::Guide),
+            Update::OverlapChoices(pairs) => self.overlaps = pairs,
+            Update::Options {
+                engine, model, mic, ..
+            } => {
+                self.workspace.model_name = model
+                    .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+                    .unwrap_or_default();
+                self.workspace.route_name = self
+                    .prefs
+                    .selected_route_label(&self.workspace.mode)
+                    .or(mic)
+                    .unwrap_or_else(|| "System default microphone".into());
+                self.workspace.recognition_status =
+                    if engine.is_some() && !self.workspace.model_name.is_empty() {
+                        "Configured locally".into()
+                    } else {
+                        "Model not configured".into()
+                    };
+            }
+            Update::Live(text, status) => {
+                self.home_result = None;
+                self.workspace.home_finished = false;
+                self.workspace.home_status = status;
+                self.workspace.home_text = text;
+            }
+            Update::HudLive(text, status) => {
+                self.caption = text;
+                self.caption_status = status;
+            }
+            Update::HomeFinal { id, text, copied } => {
+                self.home_result = Some(id);
+                self.workspace.home_finished = true;
+                self.workspace.home_text = text;
+                self.workspace.home_status = if copied {
+                    "Copied to clipboard"
+                } else {
+                    "Transcript ready · select Copy to retry"
+                }
+                .into();
+            }
+            Update::Statistics(stats) => self.workspace.set_statistics(&stats),
+            Update::CapturePreferences(prefs) => {
+                self.workspace.language = prefs.language.unwrap_or_else(|| "Automatic".into());
+                if let Some(routes) = self.prefs.selected_route_label(&self.workspace.mode) {
+                    self.workspace.route_name = routes;
+                }
+            }
+            Update::Meter { levels, warning } => {
+                self.levels = levels;
+                self.warning = warning;
+            }
+            Update::HourlyReminder(hour) => {
+                if let Some((hour, desktop)) = self.prefs.recording_reminder(hour) {
+                    // An OS submission acknowledgment cannot establish that the user saw it. Keep Stop reachable without showing or focusing any window.
+                    self.reminder = Some(hour);
+                    if let Some(preferences::Effect::Notify(sequence, command)) = desktop {
+                        self.notify_reminder(sequence, command);
+                    }
+                }
+            }
+            Update::Notice(text) => self.workspace.notice = text,
+            Update::TrackExportError(text) => {
+                // Closing can deliver the error and Quit in one UI tick. Keep the explanation visible until dismissed.
+                if self.quitting {
+                    rfd::MessageDialog::new()
+                        .set_level(rfd::MessageLevel::Error)
+                        .set_title("Audio export")
+                        .set_description(&text)
+                        .show();
+                }
+                self.workspace.notice = text;
+            }
+            Update::SessionResults(rows) => {
+                if self.detail.as_ref().is_some_and(|d| d.id.starts_with("joined-") && !rows.iter().any(|(id, _)| id == &d.id)) {
+                    self.detail = None;
+                    self.workspace.notice = "A source transcript is no longer available. Reopen the remaining takes individually.".into();
+                }
+                self.session_results = rows;
+            }
+            Update::Capture {
+                mode,
+                active,
+                can_stop,
+                can_start,
+                status,
+                ..
+            } => {
+                if !active && self.workspace.active {
+                    self.clear_reminder();
+                }
+                self.prefs.reminder_capture(active);
+                if let Some(routes) = self.prefs.selected_route_label(&mode) {
+                    self.workspace.route_name = routes;
+                }
+                self.workspace.mode = mode;
+                self.workspace.active = active;
+                self.workspace.can_stop = can_stop;
+                self.workspace.can_start = can_start;
+                self.workspace.capture_status = status;
+            }
+            Update::Catalog { completed, queue } => {
+                self.hud_state.catalog(&queue);
+                if self.workspace.page == Page::Statistics {
+                    self.send(Request::Statistics);
+                }
+                self.workspace.history = completed;
+                self.workspace.history_loaded = true;
+                self.queue = queue;
+                if self.workspace.page == Page::History {
+                    self.refresh_search(false, false);
+                }
+                if self.picker.is_some() {
+                    self.refresh_search(true, false);
+                }
+            }
+            Update::HistoryPage {
+                request_id,
+                rows,
+                has_more,
+                unavailable,
+            } => {
+                let picker = self.recents.pending == Some(request_id);
+                let search = if picker { &mut self.recents } else { &mut self.history };
+                if search.finish_page(request_id, rows, has_more, unavailable)
+                    && (picker && self.picker.is_some() || !picker && self.workspace.page == Page::History)
+                {
+                    let id = if picker { "recents-first-older" } else { "history-first-older" };
+                    return iced::widget::operation::focus(id).chain(workspace::reveal_focus());
+                }
+            }
+            Update::PickedTranscript {
+                request_id,
+                id,
+                result,
+            } => {
+                if self
+                    .deliver_result
+                    .as_ref()
+                    .is_some_and(|(serial, job, _)| *serial == request_id && job == &id)
+                {
+                    let target = self.deliver_result.take().and_then(|(_, _, t)| t);
+                    let text = match result {
+                        Ok(text) => text,
+                        Err(err) => {
+                            self.workspace.notice = err;
+                            return self.restore();
+                        }
+                    };
+                    self.inserting = true;
+                    return Task::perform(
+                        async move {
+                            let result = target.map_or(
+                                platform_actions::Insertion::Fallback(
+                                    platform_actions::Fallback::UnsupportedControl,
+                                ),
+                                |ticket| platform_actions::insert_text(&ticket, &text),
+                            );
+                            (id, text, result)
+                        },
+                        |(id, text, result)| Message::InsertionFinished(id, text, result),
+                    );
+                }
+            }
+            Update::Detail {
+                id,
+                title,
+                info,
+                text,
+            } => {
+                self.speaker_labels.clear();
+                self.audio_tracks.clear();
+                self.detail = Some(Detail {
+                    id: id.clone(),
+                    title,
+                    info,
+                    text,
+                    queued: false,
+                });
+                // The History worker sends saved Meeting labels after the independently usable plain text.
+                if !id.starts_with("take-meeting-") {
+                    return self.labels_task(id, None);
+                }
+            }
+            Update::QueuedDetail {
+                id,
+                title,
+                info,
+                text,
+            } => {
+                self.speaker_labels.clear();
+                self.audio_tracks.clear();
+                self.detail = Some(Detail {
+                    id,
+                    title,
+                    info,
+                    text,
+                    queued: true,
+                });
+            }
+            Update::SpeakerLabels { id, segments } => {
+                if self.detail.as_ref().is_some_and(|d| d.id == id) {
+                    self.speaker_labels = segments
+                        .into_iter()
+                        .map(
+                            |(start_ms, end_ms, speaker, text)| local_asr::SpeakerSegment {
+                                start_ms,
+                                end_ms,
+                                speaker,
+                                text,
+                            },
+                        )
+                        .collect();
+                }
+            }
+            Update::HistoryAudio { id, tracks } => {
+                if self.detail.as_ref().is_some_and(|d| d.id == id) {
+                    self.audio_tracks = tracks;
+                }
+            }
+            Update::HistoryChanged { id } => {
+                if self.detail.as_ref().is_some_and(|d| d.id == id) {
+                    self.detail = None;
+                    self.speaker_labels.clear();
+                    self.audio_tracks.clear();
+                    self.workspace.notice =
+                        "Retention changed for this entry. Reopen it to see what remains.".into();
+                }
+                // A joined Home result has no single History ID. Do not keep its words on screen after one of its possible sources expires.
+                if self
+                    .home_result
+                    .as_ref()
+                    .is_some_and(|job| job == &id || job.is_empty())
+                {
+                    self.home_result = None;
+                    self.workspace.home_text.clear();
+                    self.workspace.home_finished = false;
+                }
+            }
+            Update::Recovery {
+                id,
+                title,
+                info,
+                text,
+                loss,
+                can_transcribe,
+                busy,
+                deferred,
+            } => {
+                let confirming = self
+                    .recovery
+                    .confirming
+                    .take()
+                    .filter(|old| *old == id && !busy);
+                self.recovery = Recovery {
+                    id,
+                    title,
+                    info,
+                    text,
+                    loss,
+                    can_transcribe,
+                    busy,
+                    deferred,
+                    confirming,
+                };
+            }
+            Update::ShowHud => return self.open_hud(),
+            Update::Quit => {
+
+                return iced::exit();
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+    fn platform_event(&mut self, event: PlatformEvent) -> Task<Message> {
+        if self.quitting {
+            return Task::none();
+        }
+        let event = match event {
+            #[cfg(target_os = "linux")]
+            PlatformEvent::TrayAvailable => {
+                self.workspace.can_tray = true;
+                return Task::none();
+            }
+            PlatformEvent::HistoryPicker { target, pointer } => {
+                return self.open_picker(true, target, pointer);
+            }
+            PlatformEvent::ShortcutStatus(failures) => {
+                self.update_shortcut_status(&failures);
+                return Task::none();
+            }
+            PlatformEvent::Action(action) => action,
+        };
+        match event {
+            Intent::Restore => return self.restore(),
+            Intent::ShowHud => return self.open_hud(),
+            Intent::ToggleRecording(target) => self.send(Request::Toggle(target)),
+            Intent::Notes => self.send(Request::Notes),
+            Intent::Recents => return self.open_picker(true, None, None),
+            Intent::TrayUnavailable => {
+                self.workspace.can_tray = false;
+                self.platform_notice = "Tray unavailable. Use the workspace controls.".into();
+                return self.restore();
+            }
+            Intent::Quit => return self.quit(),
+        }
+        Task::none()
+    }
+    fn tick(&mut self) -> Task<Message> {
+        if let Some(client) = &self.reminder_client {
+            for (sequence, outcome) in client.results() {
+                self.prefs.reminder_result(sequence, outcome);
+            }
+        }
+        let progress = self.transfer.as_ref().and_then(|rx| rx.try_iter().last());
+        if let Some(p) = progress {
+            let _ = self.update(Message::ModelProgress(p));
+        }
+        let Some(runtime) = &self.runtime else {
+            return self.sync_hud();
+        };
+        let finished = runtime.worker.as_ref().is_some_and(|w| w.is_finished());
+        let updates: Vec<_> = runtime.updates.try_iter().take(64).collect();
+        if finished && updates.is_empty() {
+            // The worker may unwind after accepting Quit. First drain its existing messages, including the outcome of any explicit export.
+            if self.quitting {
+
+                return iced::exit();
+            }
+            if self.workspace.active {
+                self.clear_reminder();
+                self.prefs.reminder_capture(false);
+            }
+            self.workspace.can_start = false;
+            self.workspace.can_stop = false;
+            self.workspace.active = false;
+            self.workspace.notice =
+                "Workspace service stopped. Reopen to inspect saved audio.".into();
+            return self.sync_hud();
+        }
+        let intents: Vec<_> = runtime.intents.try_iter().take(16).collect();
+        let mut tasks: Vec<_> = updates.into_iter().map(|u| self.service_event(u)).collect();
+        tasks.extend(intents.into_iter().map(|i| self.platform_event(i)));
+        #[cfg(target_os = "macos")]
+        tasks.extend(self.mac_panel_updates());
+        tasks.push(self.sync_hud());
+        Task::batch(tasks)
+    }
+    fn pick(&self, kind: Pick) -> Task<Message> {
+        let Some(runtime) = &self.runtime else {
+            return Task::none();
+        };
+        let tx = runtime.tx.clone();
+        Task::perform(
+            async move {
+                let dialog = rfd::AsyncFileDialog::new();
+                let request = match kind {
+                    Pick::Files => Request::Import(
+                        dialog
+                            .set_title("Add WAV files")
+                            .add_filter("WAV", &["wav"])
+                            .pick_files()
+                            .await?
+                            .into_iter()
+                            .map(|f| f.path().to_owned())
+                            .collect(),
+                    ),
+                    Pick::ImportFolder => Request::Import(vec![
+                        dialog
+                            .set_title("Add folder of WAV files")
+                            .pick_folder()
+                            .await?
+                            .path()
+                            .into(),
+                    ]),
+                    Pick::Notebook => Request::NoteDestination(Destination::Notebook(
+                        dialog
+                            .set_title("Choose existing notebook")
+                            .add_filter("Markdown", &["md"])
+                            .pick_file()
+                            .await?
+                            .path()
+                            .into(),
+                    )),
+                    Pick::NotesFolder => Request::NoteDestination(Destination::Folder(
+                        dialog
+                            .set_title("Choose Notes folder")
+                            .pick_folder()
+                            .await?
+                            .path()
+                            .into(),
+                    )),
+                    Pick::Audio(id) => Request::ExportAudio(
+                        id,
+                        dialog
+                            .set_file_name("recovered.wav")
+                            .save_file()
+                            .await?
+                            .path()
+                            .into(),
+                    ),
+                    Pick::Track(id, track) => Request::ExportTrack {
+                        id,
+                        track,
+                        destination: dialog
+                            .set_file_name(format!("track-{}.wav", u32::from(track) + 1))
+                            .save_file()
+                            .await?
+                            .path()
+                            .into(),
+                    },
+                    Pick::Text { id, queued } => {
+                        let path = dialog
+                            .set_file_name("transcript.txt")
+                            .save_file()
+                            .await?
+                            .path()
+                            .into();
+                        if queued {
+                            Request::ExportQueued(id, path)
+                        } else {
+                            Request::Export(id, path)
+                        }
+                    }
+                    Pick::Model => {
+                        let model = dialog
+                            .set_title("Choose local speech model")
+                            .add_filter("GGUF", &["gguf"])
+                            .pick_file()
+                            .await?;
+                        let engine = rfd::AsyncFileDialog::new()
+                            .set_title("Choose trusted local CrispASR executable")
+                            .pick_file()
+                            .await?;
+                        Request::Configure(engine.path().into(), model.path().into())
+                    }
+                };
+                tx.send(request).err().map(|_| {
+                    "Workspace service stopped before the selection could be used.".to_owned()
+                })
+            },
+            |error| error.map_or(Message::Idle, Message::Error),
+        )
+    }
+
+    pub fn has_speaker_model(&self) -> bool {
+        self.speaker_model.is_some()
+    }
+
+    fn labels_task(&self, id: String, model: Option<PathBuf>) -> Task<Message> {
+        use utterlane_desktop::transcription::JobStore;
+        let root = self.root.clone();
+        Task::perform(
+            async move {
+                let requested = model.is_some();
+                let result = (|| -> io::Result<_> {
+                    let store = JobStore::open(&root)?;
+                    let Some(plain) = store.result(&id)? else {
+                        return Ok(vec![]);
+                    };
+                    if let Some(model) = model {
+                        store.run_speaker_labels(&id, &model, &plain)
+                    } else {
+                        Ok(store.speaker_labels(&id, &plain)?.unwrap_or_default())
+                    }
+                })()
+                .map_err(|e| e.to_string());
+                (id, requested, result)
+            },
+            |(id, requested, result)| Message::LabelsReady(id, requested, result),
+        )
+    }
+
+    fn model_task(&mut self, action: ModelAction) -> Task<Message> {
+        if self.runtime.is_none() || self.transfer.is_some() {
+            return Task::none();
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.transfer = Some(rx);
+        self.prefs
+            .record_transfer(preferences::TransferStage::Started);
+        let dir = self.root.clone();
+        self.prefs
+            .observe(&Update::Notice("Waiting for local model setup…".into()));
+        let speaker = matches!(action, ModelAction::SelectSpeaker);
+        Task::perform(
+            async move {
+                let progress = |p| {
+                    let _ = tx.try_send(p);
+                };
+                match action {
+                    ModelAction::Download(id) => {
+                        models::install(&dir, &id, None, progress).map(Some)
+                    }
+                    ModelAction::Import(id) => {
+                        let Some(file) = rfd::AsyncFileDialog::new()
+                            .set_title("Import verified catalog model")
+                            .add_filter("GGUF", &["gguf"])
+                            .pick_file()
+                            .await
+                        else {
+                            return Ok(None);
+                        };
+                        models::install(&dir, &id, Some(file.path()), progress).map(Some)
+                    }
+                    ModelAction::SelectSpeaker => {
+                        let Some(file) = rfd::AsyncFileDialog::new()
+                            .set_title("Select optional speaker model")
+                            .add_filter("GGUF", &["gguf"])
+                            .pick_file()
+                            .await
+                        else {
+                            return Ok(None);
+                        };
+                        models::select_speaker(&dir, file.path(), progress).map(Some)
+                    }
+                }
+            },
+            move |r| Message::ModelDone(speaker, r.map_err(|e| e.to_string())),
+        )
+    }
+
+    fn workspace_action(&mut self, action: Action) -> Task<Message> {
+        match action {
+            Action::Navigate(page) => {
+                self.detail = None;
+                self.viewing_session = false;
+                self.workspace.navigate(page);
+                if page == Page::History {
+                    self.refresh_search(false, false);
+                }
+                if page == Page::Statistics {
+                    self.send(Request::Statistics);
+                }
+            }
+            Action::ToggleRail => self.workspace.expanded = !self.workspace.expanded,
+            Action::Settings => return self.open_settings(),
+            Action::Hud => return self.open_hud(),
+            Action::Tray => {
+                let has_tray = self.workspace.can_tray;
+                return if has_tray {
+                    window::set_mode(self.main, window::Mode::Hidden)
+                } else {
+                    window::minimize(self.main, true)
+                };
+            }
+            Action::Start => self.send(Request::StartFrom(CaptureOrigin::Home)),
+            Action::Stop => self.send(Request::Stop),
+            Action::Mode(mode) => self.send(Request::Mode(mode)),
+            Action::Open(id) => self.send(Request::Open(id)),
+            Action::ImportFiles => return self.pick(Pick::Files),
+            Action::GuideComplete => {
+                self.send(Request::Onboard);
+                self.workspace.navigate(Page::Home);
+            }
+            Action::SettingsSection(section) => {
+                use preferences::Section::*;
+                self.prefs.show(match section {
+                    "Models" => Models,
+                    "Audio routes" => Audio,
+                    "Engine" => Engine,
+                    "Vocabulary" => Vocabulary,
+                    "Hotkeys" => Hotkeys,
+                    "Capture modes" => Capture,
+                    "Floating controls" => Floating,
+                    "Storage & privacy" => Storage,
+                    _ => General,
+                });
+                return self.open_settings();
+            }
+            Action::CopyHome => {
+                if self.workspace.can_copy_home() {
+                    // Session-only and appended transcripts may have no matching History record. Copy exactly the text offered by Home.
+                    let text = self.workspace.home_text.clone();
+                    return Task::perform(
+                        async move { platform_actions::copy_text(&text).map_err(|e| e.to_string()) },
+                        Message::HomeCopied,
+                    );
+                }
+            }
+            Action::GuideTo(step) => self.workspace.guide.go_to(step),
+            Action::GuideBack => self.workspace.guide.back(),
+            Action::StatisticsFilter(filters) => self.workspace.statistics_filters = filters,
+        }
+        Task::none()
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Idle => {}
+            Message::MainOpened => self.register_platform(),
+            Message::InsertionFinished(id, text, result) => {
+                self.inserting = false;
+                self.workspace.notice=match result {
+                    platform_actions::Insertion::Submitted => return Task::none(),
+                    platform_actions::Insertion::Unconfirmed => "Insertion was attempted but not confirmed. Check the original field before copying.",
+                    platform_actions::Insertion::Fallback(_) => "The original field could not be verified. Choose Copy to deliver the transcript.",
+                }.into();
+                self.detail = Some(Detail {
+                    id,
+                    title: "Recent transcript".into(),
+                    info: "Local transcript".into(),
+                    text,
+                    queued: false,
+                });
+                self.speaker_labels.clear();
+                self.audio_tracks.clear();
+                return self.restore();
+            }
+            Message::SpeakerRestored(result) => {
+                if self.speaker_model.is_none() {
+                    match result {
+                        Ok(path) => {
+                            self.prefs.set_speaker_model(path.clone());
+                            self.send(Request::SpeakerModel(path.clone()));
+                            self.speaker_model = path;
+                        }
+                        Err(reason) => self.prefs.observe(&Update::Notice(reason)),
+                    }
+                }
+            }
+            Message::Tick => return self.tick(),
+            Message::Theme(mode) => self.system_dark = mode == iced::theme::Mode::Dark,
+            Message::Resize(id, size) => {
+                if self.hud == Some(id) { self.hud_resized(size); }
+                if id == self.main {
+                    self.workspace.width = size.width;
+                }
+            }
+            Message::Close(id) => return self.close(id),
+            Message::Key(id, key, mods) => {
+                if let Some(task) = self.hud_key(id,&key,mods) { return task; }
+                if key == keyboard::Key::Named(keyboard::key::Named::Tab) {
+                    let focus = if mods.shift() {
+                        iced::widget::operation::focus_previous()
+                    } else {
+                        iced::widget::operation::focus_next()
+                    };
+                    return focus.chain(workspace::reveal_focus());
+                }
+                if self.settings == Some(id) && self.prefs.recording_hotkey() {
+                    return self.update(Message::Preferences(preferences::Message::HotkeyPressed(
+                        key, mods,
+                    )));
+                }
+            }
+            Message::Escape(id) => {
+                if self.settings == Some(id) && self.prefs.cancel_hotkey() {
+                } else if id != self.main {
+                    return self.close(id);
+                } else {
+                    if self.recovery.confirming.take().is_none() && !self.workspace.close_drawer() {
+                        if self.detail.take().is_none() { self.viewing_session = false; }
+                    }
+                }
+            }
+            Message::Workspace(action) => return self.workspace_action(action),
+            Message::Preferences(msg) => match self.prefs.update(msg, &self.root) {
+                Ok(preferences::Effect::None) => {}
+                Ok(preferences::Effect::Close) => {
+                    if let Some(id) = self.settings {
+                        return self.close(id);
+                    }
+                }
+                Ok(preferences::Effect::Notify(sequence, command)) => self.notify_reminder(sequence, command),
+                Ok(preferences::Effect::ClearTestReminder) => {
+                    if self.reminder.is_none() {
+                        self.clear_reminder();
+                    }
+                }
+                Ok(preferences::Effect::ClearDesktopReminder) => {
+                    if let Some(client) = &self.reminder_client { client.clear(); }
+                }
+                Ok(preferences::Effect::Request(req)) => {
+                    if matches!(req, Request::HourlyReminders(false)) {
+                        self.clear_reminder();
+                    }
+                    self.send(req);
+                }
+                Ok(preferences::Effect::PickModel) => return self.pick(Pick::Model),
+                Ok(preferences::Effect::PickSpeakerModel) => {
+                    return self.model_task(ModelAction::SelectSpeaker);
+                }
+                Ok(preferences::Effect::DownloadModel(id)) => {
+                    return self.model_task(ModelAction::Download(id));
+                }
+                Ok(preferences::Effect::ImportModel(id)) => {
+                    return self.model_task(ModelAction::Import(id));
+                }
+                Ok(preferences::Effect::CopyDiagnostics(report)) => {
+                    return Task::perform(
+                        async move {
+                            platform_actions::copy_text(&report)
+                                .map(|()| Some("Diagnostic report copied."))
+                                .map_err(|e| e.to_string())
+                        },
+                        Message::DiagnosticResult,
+                    );
+                }
+                Ok(preferences::Effect::ExportDiagnostics(report)) => {
+                    return Task::perform(
+                        async move {
+                            use std::io::Write;
+                            let Some(file) = rfd::AsyncFileDialog::new()
+                                .set_file_name("utterlane-diagnostics.txt")
+                                .save_file()
+                                .await
+                            else {
+                                return Ok(None);
+                            };
+                            let dest = file.path();
+                            let parent =
+                                dest.parent().ok_or("No destination directory selected.")?;
+                            let mut staged = tempfile::NamedTempFile::new_in(parent)
+                                .map_err(|e| e.to_string())?;
+                            staged
+                                .write_all(report.as_bytes())
+                                .and_then(|_| staged.as_file().sync_all())
+                                .map_err(|e| e.to_string())?;
+                            staged.persist_noclobber(dest).map_err(|e| e.to_string())?;
+                            Ok(Some("Diagnostic report exported."))
+                        },
+                        Message::DiagnosticResult,
+                    );
+                }
+                Ok(preferences::Effect::PickNotebook) => return self.pick(Pick::Notebook),
+                Ok(preferences::Effect::PickFolder) => return self.pick(Pick::NotesFolder),
+                Ok(preferences::Effect::Rebind(s, c)) => {
+                    if let Some(platform) = self.runtime.as_mut().and_then(|r| r.platform.as_mut())
+                    {
+                        if let Err(e) = self.prefs.commit_rebind(s, c, &self.root, |key, chord| {
+                            platform.rebind(key, chord)
+                        }) {
+                            self.workspace.notice = e.to_string();
+                        } else if s == Shortcut::Record {
+                            self.workspace.shortcut = c.to_string();
+                        }
+                    }
+                }
+                Err(e) => self.workspace.notice = e.to_string(),
+            },
+            Message::Search(picker, query) => {
+                if picker {
+                    self.recents.query = query;
+                } else {
+                    self.history.query = query;
+                }
+                self.refresh_search(picker, false);
+            }
+            Message::Filter(only) => {
+                self.history.imports_only = only;
+                self.refresh_search(false, false);
+            }
+            Message::More(picker) => self.refresh_search(picker, true),
+            Message::CompletedImports => {
+                self.history.imports_only = true;
+                return self.workspace_action(Action::Navigate(Page::History));
+            }
+            Message::DismissReminder => self.clear_reminder(),
+            Message::StopReminder => {
+                if self.reminder.is_some() && self.workspace.active { self.send(Request::Stop); }
+            }
+            Message::ImportFolder => return self.pick(Pick::ImportFolder),
+            Message::Recent(in_picker, id) => {
+                if in_picker {
+                    let Some(picker) = self.picker else {
+                        return Task::none();
+                    };
+                    if self.picker_global {
+                        self.after_close = Some((picker, id, self.picker_target.take()));
+                    } else {
+                        self.send(Request::Copy(id));
+                    }
+                    return self.close(picker);
+                }
+                self.send(Request::Open(id));
+            }
+            Message::Closed(id) => {
+                if self
+                    .after_close
+                    .as_ref()
+                    .is_some_and(|(closed, _, _)| *closed == id)
+                {
+                    if let Some((_, job, target)) = self.after_close.take() {
+                        self.sequence += 1;
+                        self.deliver_result = Some((self.sequence, job.clone(), target));
+                        self.send(Request::PickTranscript {
+                            request_id: self.sequence,
+                            id: job,
+                        });
+                    }
+                }
+            }
+            Message::CopyText(text) => return iced::clipboard::write(text),
+            Message::Retry(id) => self.send(Request::RetryJob(id)),
+            Message::RecoveryReview => self.send(Request::Review),
+            Message::RecoveryTranscribe(id) => self.send(Request::Transcribe(id)),
+            Message::RecoveryDefer(id) => self.send(Request::Defer(id)),
+            Message::RecoveryConfirm(id) => {
+                if self.recovery.id == id && !self.recovery.busy {
+                    self.recovery.confirming = Some(id);
+                    return iced::widget::operation::focus(surfaces::RECOVERY_KEEP_ID);
+                }
+            }
+            Message::RecoveryKeep => self.recovery.confirming = None,
+            Message::RecoveryDiscard(id) => {
+                if self.recovery.confirming.take().as_ref() == Some(&id)
+                    && self.recovery.id == id
+                    && !self.recovery.busy
+                {
+                    self.send(Request::Discard(id));
+                }
+            }
+            Message::ExportAudio(id) => return self.pick(Pick::Audio(id)),
+            Message::ChooseOverlap {
+                earlier,
+                later,
+                append,
+            } => self.send(Request::ChooseOverlap {
+                earlier,
+                later,
+                append,
+            }),
+            Message::HomeCopied(result) => {
+                self.workspace.notice = match result {
+                    Ok(()) => "Transcript copied.".into(),
+                    Err(reason) => format!(
+                        "Could not copy the transcript: {reason}. The text is still available on Home."
+                    ),
+                }
+            }
+            Message::DiagnosticResult(result) => match result {
+                Ok(Some(notice)) => self.prefs.observe(&Update::Notice(notice.to_owned())),
+                Ok(None) => {}
+                Err(e) => {
+                    self.prefs
+                        .record_failure(preferences::DiagnosticFailure::ReportExport);
+                    self.prefs.observe(&Update::Notice(format!(
+                        "Could not deliver the diagnostic report: {e}"
+                    )));
+                }
+            },
+            Message::CloseDetail => self.detail = None,
+            Message::PickRecents => return self.open_picker(false, None, None),
+            Message::HudEvent(id,event) => return self.hud_event(id,event),
+            Message::HideHud => {
+                if let Some(id) = self.hud {
+                    return self.close(id);
+                }
+            }
+            Message::HudShown(id, Err(reason)) if self.hud == Some(id) => {
+                self.workspace.notice = format!(
+                    "Floating controls are unavailable: {reason}. Recording controls remain in the workspace."
+                );
+                return self.close(id);
+            }
+            Message::HudShown(id,Ok(())) if self.hud==Some(id) => return self.hud_event(id,hud::Event::Ready),
+            Message::HudShown(..) => {}
+            Message::SaveTrack(id, track) => return self.pick(Pick::Track(id, track)),
+            Message::OpenQueued(id) => self.send(Request::OpenQueued(id)),
+            Message::SessionResults(open) => self.viewing_session = open,
+            Message::CopyDetail => {
+                if let Some(d) = &self.detail {
+                    self.send(if d.queued {
+                        Request::CopyQueued(d.id.clone())
+                    } else {
+                        Request::Copy(d.id.clone())
+                    });
+                }
+            }
+            Message::SaveDetail => {
+                if let Some(d) = &self.detail {
+                    return self.pick(Pick::Text {
+                        id: d.id.clone(),
+                        queued: d.queued,
+                    });
+                }
+            }
+            Message::HudStart => self.send(Request::StartFrom(CaptureOrigin::Hud)),
+            Message::HudStop => self.send(Request::Stop),
+            Message::Restore => return self.restore(),
+            Message::Error(error) => {
+                self.prefs
+                    .record_failure(preferences::DiagnosticFailure::Application);
+                self.workspace.notice = error;
+            }
+            Message::LabelSpeakers(id) => {
+                if self.detail.as_ref().is_some_and(|d| d.id == id)
+                    && self.labeling.is_none()
+                    && self.speaker_model.is_some()
+                {
+                    self.labeling = Some(id.clone());
+                    return self.labels_task(id, self.speaker_model.clone());
+                }
+            }
+            Message::LabelsReady(id, requested, result) => {
+                if requested && self.labeling.as_ref() == Some(&id) {
+                    self.labeling = None;
+                }
+                if self.detail.as_ref().is_some_and(|d| d.id == id) {
+                    match result {
+                        Ok(segments) if requested || !segments.is_empty() => {
+                            self.speaker_labels = segments
+                        }
+                        Err(reason) => {
+                            self.prefs
+                                .record_failure(preferences::DiagnosticFailure::SpeakerLabeling);
+                            self.workspace.notice = format!(
+                                "Speaker labels unavailable: {reason}. The plain transcript is still available."
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Message::ModelProgress(p) => {
+                self.prefs.record_transfer(match p {
+                    models::Progress::Transferring { .. } => {
+                        preferences::TransferStage::Transferring
+                    }
+                    models::Progress::Verifying => preferences::TransferStage::Verifying,
+                });
+                let notice = match p {
+                    models::Progress::Transferring { bytes, total } => {
+                        format!("Model setup · {bytes} of {total} bytes")
+                    }
+                    models::Progress::Verifying => "Checking model integrity…".into(),
+                };
+                self.prefs.observe(&Update::Notice(notice));
+            }
+            Message::ModelDone(speaker, result) => {
+                self.transfer = None;
+                self.prefs.record_transfer(match &result {
+                    Ok(Some(_)) => preferences::TransferStage::Completed,
+                    Ok(None) => preferences::TransferStage::Canceled,
+                    Err(_) => preferences::TransferStage::Failed,
+                });
+                match result {
+                    Ok(Some(path)) if speaker => {
+                        self.prefs.set_speaker_model(Some(path.clone()));
+                        self.send(Request::SpeakerModel(Some(path.clone())));
+                        self.speaker_model = Some(path);
+                        self.prefs
+                            .observe(&Update::Notice("Verified speaker model selected.".into()));
+                    }
+                    Ok(Some(path)) => self.prefs.observe(&Update::Notice(format!(
+                        "Model saved at {}. Select it when ready.",
+                        path.display()
+                    ))),
+                    Ok(None) => self
+                        .prefs
+                        .observe(&Update::Notice("Model selection canceled.".into())),
+                    Err(reason) => {
+                        self.workspace.notice = reason.clone();
+                        self.prefs.observe(&Update::Notice(reason));
+                    }
+                }
+            }
+        }
+        Task::none()
+    }
+}

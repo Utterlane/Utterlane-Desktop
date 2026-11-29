@@ -3,6 +3,82 @@ use std::{fs, process::Command};
 use utterlane_desktop::transcription::{EngineSelection, JobStore};
 
 #[test]
+fn both_record_commands_refuse_before_the_workspace_lock_or_any_capture_write() {
+    use utterlane_desktop::settings::Settings;
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path();
+    let settings = Settings {
+        keep_history: false,
+        microphone: Some(" ".into()),
+        ..Settings::default()
+    };
+    settings.save(root).unwrap();
+    let original = fs::read(root.join("settings.json")).unwrap();
+    for args in [&["record", " "][..], &["notes", "record", " "][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_utterlane-desktop"))
+            .arg("--data-dir")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("History is off"));
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+        assert_eq!(fs::read(root.join("settings.json")).unwrap(), original);
+    }
+}
+
+#[test]
+fn cli_capture_validates_selected_route_and_saved_language_before_opening_any_device() {
+    use utterlane_desktop::{
+        notes::{Destination, NotesPreferences},
+        settings::Settings,
+    };
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path();
+    let settings = Settings {
+        microphone: Some(" ".into()),
+        keep_audio: false,
+        notes: Some(
+            NotesPreferences::selected(
+                Destination::Folder(root.to_owned()),
+                String::new(),
+                String::new(),
+            )
+            .unwrap(),
+        ),
+        ..Settings::default()
+    };
+    settings.save(root).unwrap();
+    for verb in [&["record"][..], &["notes", "record"][..]] {
+        let run = |mic: Option<&str>| {
+            Command::new(env!("CARGO_BIN_EXE_utterlane-desktop"))
+                .arg("--data-dir")
+                .arg(root)
+                .args(verb)
+                .args(mic)
+                .output()
+                .unwrap()
+        };
+        let output = run(None);
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("invalid or duplicate track route")
+        );
+        let invalid_language = Settings {
+            recognition_language: Some("x".repeat(1025)),
+            ..settings.clone()
+        };
+        invalid_language.save(root).unwrap();
+        let output = run(Some("synthetic named microphone"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("invalid track receipt header"));
+        settings.save(root).unwrap();
+    }
+    assert!(!root.join("notes").exists());
+    assert!(!root.join("transcription-jobs").exists());
+    assert!(!root.join(".track-names.lock").exists());
+}
+
+#[test]
 fn history_off_refuses_new_work_without_retaining_an_import_or_starting_notes() {
     use utterlane_desktop::settings::Settings;
 
@@ -118,7 +194,7 @@ fn killing_recovery_then_retrying_from_the_cli_commits_one_result() {
         String::from_utf8_lossy(&config.stderr)
     );
     let mut child = cli()
-        .args(["transcribe", "speech"])
+        .args(["transcribe", "speech", "--keep-text-one-hour"])
         .stdout(Stdio::null())
         .spawn()
         .unwrap();

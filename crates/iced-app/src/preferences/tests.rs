@@ -1,0 +1,518 @@
+use super::*;
+use std::fs;
+use tempfile::tempdir;
+
+#[test]
+fn diagnostics_report_excludes_private_event_payloads_and_keeps_the_reviewed_snapshot() {
+    let mut prefs = Preferences::default();
+    let private = r"C:\Private\spoken words and clipboard".to_owned();
+    prefs.observe(&Update::Ready);
+    prefs.observe(&Update::Notice(private.clone()));
+    prefs.observe(&Update::Catalog {
+        completed: vec![],
+        queue: vec![(
+            format!("file-{private}"),
+            private.clone(),
+            format!("Pending retry · {private}"),
+        )],
+    });
+    prefs.show(Section::Engine);
+    prefs
+        .update(Message::ReviewDiagnostics, Path::new("."))
+        .unwrap();
+    let Ok(Effect::CopyDiagnostics(first)) = prefs.update(Message::CopyDiagnostics, Path::new("."))
+    else {
+        panic!("expected a reviewed report")
+    };
+    assert!(first.contains("Import #1") && first.contains("ERROR") && !first.contains("Private"));
+    prefs.record_transfer(TransferStage::Transferring);
+    prefs.record_transfer(TransferStage::Transferring);
+    prefs.record_transfer(TransferStage::Verifying);
+    prefs.record_transfer(TransferStage::Completed);
+    prefs
+        .update(
+            Message::ReadDiagnostics(text_editor::Action::Edit(text_editor::Edit::Paste(
+                std::sync::Arc::new(private.clone()),
+            ))),
+            Path::new("."),
+        )
+        .unwrap();
+    prefs
+        .update(
+            Message::ReadDiagnostics(text_editor::Action::SelectAll),
+            Path::new("."),
+        )
+        .unwrap();
+    let Ok(Effect::CopyDiagnostics(selected)) =
+        prefs.update(Message::CopyDiagnosticSelection, Path::new("."))
+    else {
+        panic!("expected Copy from a selection")
+    };
+    assert_eq!(selected.trim_end(), first.trim_end());
+    let Ok(Effect::ExportDiagnostics(exported)) =
+        prefs.update(Message::ExportDiagnostics, Path::new("."))
+    else {
+        panic!("expected an explicit export")
+    };
+    assert_eq!(exported, first);
+    prefs
+        .update(Message::ReviewDiagnostics, Path::new("."))
+        .unwrap();
+    let Ok(Effect::CopyDiagnostics(latest)) =
+        prefs.update(Message::CopyDiagnostics, Path::new("."))
+    else {
+        panic!("expected refreshed report")
+    };
+    assert_eq!(latest.matches("Transferring model").count(), 1);
+    assert!(latest.contains("Verifying model") && latest.contains("Model setup completed"));
+    prefs.show(Section::General);
+    assert!(
+        prefs
+            .update(Message::CopyDiagnostics, Path::new("."))
+            .is_err()
+    );
+}
+
+fn options(writable: bool, words: &[(&str, &str)]) -> Update {
+    Update::Options {
+        writable,
+        history: true,
+        job_store: true,
+        engine: None,
+        model: None,
+        mic: None,
+        vocabulary: words
+            .iter()
+            .map(|(h, w)| (h.to_string(), w.to_string()))
+            .collect(),
+    }
+}
+
+#[test]
+fn appearance_and_hud_size_survive_restart_without_touching_controller_settings() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let service = root.join("settings.json");
+    fs::write(&service, b"service owns this file").unwrap();
+    let mut prefs = Preferences::load(root).unwrap();
+    assert_eq!(prefs.appearance(), None);
+    assert_eq!(prefs.hud_scale(), 1.0);
+    assert!(prefs.collapse_hud());
+    prefs
+        .update(Message::Theme(ThemeChoice::Dark), root)
+        .unwrap();
+    prefs.update(Message::HudScale(175), root).unwrap();
+    prefs.update(Message::CollapseHud(false), root).unwrap();
+    let reopened = Preferences::load(root).unwrap();
+    assert_eq!(reopened.appearance(), Some(true));
+    assert_eq!(reopened.hud_scale(), 1.75);
+    assert!(!reopened.collapse_hud());
+    assert_eq!(fs::read(service).unwrap(), b"service owns this file");
+}
+
+#[test]
+fn fallback_after_bad_load_never_replaces_unrecognized_or_broken_preferences() {
+    for contents in [
+        "{",
+        r#"{"appearance":"dark","hud_percent":9999}"#,
+        r#"{"appearance":"light","hud_percent":100,"future_option":true}"#,
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(storage::FILE);
+        fs::write(&path, contents).unwrap();
+        assert!(Preferences::load(dir.path()).is_err());
+        let mut prefs = Preferences::default();
+        assert!(
+            prefs
+                .update(Message::Theme(ThemeChoice::Dark), dir.path())
+                .is_err()
+        );
+        assert_eq!(prefs.appearance(), None);
+        assert_eq!(fs::read_to_string(path).unwrap(), contents);
+    }
+}
+
+#[test]
+fn stale_ui_instance_cannot_overwrite_newer_preferences() {
+    let dir = tempdir().unwrap();
+    let mut a = Preferences::load(dir.path()).unwrap();
+    let mut b = Preferences::load(dir.path()).unwrap();
+    a.update(Message::HudScale(55), dir.path()).unwrap();
+    assert!(
+        b.update(Message::Theme(ThemeChoice::Light), dir.path())
+            .is_err()
+    );
+    assert_eq!(Preferences::load(dir.path()).unwrap().hud_scale(), 0.55);
+}
+
+#[test]
+fn duplicate_correction_stays_in_editor_and_late_ack_never_clears_newer_typing() {
+    let root = Path::new(".");
+    let mut prefs = Preferences::default();
+    prefs.observe(&options(true, &[("utter lane", "Utterlane")]));
+    prefs
+        .update(Message::Heard("Utter Lane".into()), root)
+        .unwrap();
+    prefs
+        .update(Message::Written("Something else".into()), root)
+        .unwrap();
+    assert!(prefs.update(Message::SaveCorrection, root).is_err());
+    assert_eq!(prefs.heard, "Utter Lane");
+    prefs
+        .update(Message::Heard("new phrase".into()), root)
+        .unwrap();
+    assert!(matches!(
+        prefs.update(Message::SaveCorrection, root).unwrap(),
+        Effect::Request(Request::Vocabulary(_, _))
+    ));
+    prefs
+        .update(Message::Written("Newer typing".into()), root)
+        .unwrap();
+    prefs.observe(&Update::ClearDraft(
+        "new phrase".into(),
+        "Something else".into(),
+    ));
+    assert_eq!(prefs.written, "Newer typing");
+    prefs.update(Message::SaveCorrection, root).unwrap();
+    prefs.observe(&Update::ClearDraft(
+        "new phrase".into(),
+        "Newer typing".into(),
+    ));
+    assert!(prefs.heard.is_empty() && prefs.written.is_empty());
+}
+
+#[test]
+fn device_refresh_uses_confirmed_audio_or_text_and_ignores_unsaved_consent() {
+    use utterlane_desktop::retention::{RetentionPolicy, RetentionWindow::OneHour};
+
+    let root = Path::new(".");
+    let mut prefs = Preferences::default();
+    let mut service_options = options(true, &[]);
+    if let Update::Options { history, .. } = &mut service_options {
+        *history = false;
+    }
+    prefs.observe(&service_options);
+    assert!(
+        prefs.update(Message::RefreshInputs, root).is_err(),
+        "No policy confirmed yet"
+    );
+    let off = RetentionPolicy {
+        text: None,
+        audio: None,
+        import_max_seconds: None,
+        import_max_mb: None,
+    };
+    prefs.observe(&Update::RetentionPolicy(off));
+    prefs
+        .update(Message::Retention(RetentionMessage::Audio(true)), root)
+        .unwrap();
+    assert!(
+        prefs.update(Message::RefreshInputs, root).is_err(),
+        "An unsaved edit cannot enable device discovery"
+    );
+    for policy in [
+        RetentionPolicy {
+            audio: Some(OneHour),
+            ..off
+        },
+        RetentionPolicy {
+            text: Some(OneHour),
+            ..off
+        },
+    ] {
+        prefs.observe(&Update::RetentionPolicy(policy));
+        assert!(matches!(
+            prefs.update(Message::RefreshInputs, root),
+            Ok(Effect::Request(Request::RefreshInputs))
+        ));
+    }
+    prefs.observe(&Update::RetentionPolicy(off));
+    assert!(
+        prefs.update(Message::RefreshInputs, root).is_err(),
+        "A previously allowed refresh must stop after opt-out"
+    );
+    for (mode, allowed) in [("Lecture", true), ("Dictation", false)] {
+        prefs.observe(&Update::Capture {
+            mode: mode.into(),
+            active: false,
+            can_start: false,
+            can_stop: false,
+            can_edit_notes: false,
+            status: String::new(),
+        });
+        assert_eq!(
+            matches!(
+                prefs.update(Message::RefreshInputs, root),
+                Ok(Effect::Request(Request::RefreshInputs))
+            ),
+            allowed,
+            "Device discovery must follow the active capture mode, including captions-only Lecture"
+        );
+    }
+}
+
+#[test]
+fn microphone_picker_uses_confirmed_unambiguous_sources_and_guards_capture() {
+    let root = Path::new(".");
+    let mut prefs = Preferences::default();
+    prefs.observe(&options(true, &[]));
+    prefs.observe(&Update::Inputs(vec![
+        "USB".into(),
+        "Twin".into(),
+        "Twin".into(),
+    ]));
+    let capture = |editable| Update::Capture {
+        mode: "Dictation".into(),
+        active: false,
+        can_start: editable,
+        can_stop: !editable,
+        can_edit_notes: editable,
+        status: String::new(),
+    };
+    prefs.observe(&capture(true));
+    assert!(
+        prefs
+            .update(Message::Microphone(Some("Twin".into())), root)
+            .is_err()
+    );
+    assert!(
+        matches!(prefs.update(Message::Microphone(Some("USB".into())), root).unwrap(),
+        Effect::Request(Request::Microphone(id)) if id == "device:USB")
+    );
+    prefs.observe(&capture(false)); // The service is opening the microphone; active is still false.
+    assert!(prefs.update(Message::Microphone(None), root).is_err());
+    assert!(prefs.update(Message::PickNotebook, root).is_err());
+}
+
+#[test]
+fn note_format_round_trips_literal_backslashes_and_line_breaks() {
+    let root = Path::new(".");
+    let mut prefs = Preferences::default();
+    prefs.observe(&options(true, &[]));
+    prefs.observe(&Update::Capture {
+        mode: "Notes".into(),
+        active: false,
+        can_start: true,
+        can_stop: false,
+        can_edit_notes: true,
+        status: String::new(),
+    });
+    let notes = NotesPreferences {
+        destination: Destination::Notebook("notes.md".into()),
+        prefix: String::from("{date}\n"),
+        separator: String::from("\\n\r\n"),
+    };
+    prefs.observe(&Update::NotesSettings(Some(notes.clone())));
+    prefs
+        .update(Message::Prefix(String::from("{time}\\n")), root)
+        .unwrap();
+    prefs.observe(&Update::NotesSettings(Some(notes)));
+    assert!(
+        matches!(prefs.update(Message::SaveFormat, root).unwrap(), Effect::Request(Request::NoteFormat(p, s)) if p == "{time}\n" && s == "\\n\r\n")
+    );
+}
+
+#[test]
+fn hourly_reminders_are_durable_and_emit_the_matching_service_request() {
+    let dir = tempdir().unwrap();
+    let mut prefs = Preferences::load(dir.path()).unwrap();
+    assert!(prefs.hourly_reminders());
+    assert!(matches!(
+        prefs
+            .update(Message::HourlyReminders(false), dir.path())
+            .unwrap(),
+        Effect::Request(Request::HourlyReminders(false))
+    ));
+    assert!(!Preferences::load(dir.path()).unwrap().hourly_reminders());
+}
+
+#[test]
+fn hotkey_failure_preserves_draft_and_does_not_publish_an_unregistered_chord() {
+    use iced::keyboard::{Key, Modifiers};
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut prefs = Preferences::load(root).unwrap();
+    prefs.set_rebinding_available(true);
+    prefs
+        .update(Message::EditHotkey(Shortcut::Notes), root)
+        .unwrap();
+    prefs
+        .update(
+            Message::HotkeyPressed(Key::Character("k".into()), Modifiers::CTRL),
+            root,
+        )
+        .unwrap();
+    let Effect::Rebind(shortcut, chord) = prefs.update(Message::SaveHotkey, root).unwrap() else {
+        panic!("expected rebind")
+    };
+    assert_eq!(chord.to_string(), "Ctrl+K");
+    assert!(
+        prefs
+            .commit_rebind(shortcut, chord, root, |_, _| Err(io::Error::other(
+                "reserved"
+            )))
+            .is_err()
+    );
+    assert_eq!(prefs.bindings().get(shortcut).to_string(), "Alt+Shift+F9");
+    assert!(matches!(
+        prefs.update(Message::SaveHotkey, root).unwrap(),
+        Effect::Rebind(_, _)
+    ));
+    prefs
+        .commit_rebind(shortcut, chord, root, |_, _| Ok(()))
+        .unwrap();
+    assert_eq!(
+        Preferences::load(root).unwrap().bindings().get(shortcut),
+        chord
+    );
+}
+
+#[test]
+fn failed_persistence_restores_the_previously_registered_chord() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut prefs = Preferences::load(root).unwrap();
+    prefs.set_rebinding_available(true);
+    let replacement: Chord = "Ctrl+F4".parse().unwrap();
+    prefs
+        .update(Message::EditHotkey(Shortcut::Recents), root)
+        .unwrap();
+    prefs
+        .update(Message::CapturedChord(replacement), root)
+        .unwrap();
+    let mut attempts = Vec::new();
+    let result = prefs.commit_rebind(Shortcut::Recents, replacement, root, |_, chord| {
+        attempts.push(chord.to_string());
+        if attempts.len() == 1 {
+            // Simulate a conflicting change after successful OS registration, but before publication.
+            fs::write(root.join(storage::FILE), b"future settings")?;
+        }
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(attempts, ["Ctrl+F4", "Alt+Shift+V"]);
+    assert_eq!(
+        fs::read(root.join(storage::FILE)).unwrap(),
+        b"future settings"
+    );
+}
+
+#[test]
+fn hotkey_conflict_names_its_owner_and_escape_keeps_the_original() {
+    let root = Path::new(".");
+    let mut prefs = Preferences::default();
+    prefs.set_rebinding_available(true);
+    prefs
+        .update(Message::EditHotkey(Shortcut::Notes), root)
+        .unwrap();
+    let err = prefs
+        .update(Message::CapturedChord("Ctrl+Space".parse().unwrap()), root)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("Record or stop"));
+    assert!(prefs.cancel_hotkey());
+    assert!(!prefs.recording_hotkey());
+    assert_eq!(
+        prefs.bindings().get(Shortcut::Notes).to_string(),
+        "Alt+Shift+F9"
+    );
+}
+
+#[test]
+fn only_explicit_catalog_actions_request_a_transfer_and_speaker_selection_is_separate() {
+    let root = Path::new(".");
+    let mut prefs = Preferences::default();
+    prefs.observe(&options(true, &[]));
+    prefs.set_model_catalog(vec![CatalogEntry {
+        id: "speaker-q8".into(),
+        label: "Test speaker model".into(),
+        speaker: true,
+        filename: "speaker.gguf".into(),
+        bytes: 100,
+        source: "test catalog".into(),
+    }]);
+    assert!(matches!(
+        prefs
+            .update(Message::Navigate(Section::Models), root)
+            .unwrap(),
+        Effect::None
+    ));
+    assert!(matches!(
+        prefs.update(Message::PickSpeakerModel, root).unwrap(),
+        Effect::PickSpeakerModel
+    ));
+    assert!(
+        prefs
+            .update(Message::DownloadModel("removed-id".into()), root)
+            .is_err()
+    );
+    assert!(
+        matches!(prefs.update(Message::DownloadModel("speaker-q8".into()), root).unwrap(), Effect::DownloadModel(id) if id == "speaker-q8")
+    );
+    assert!(
+        prefs
+            .update(Message::ImportModel("removed-id".into()), root)
+            .is_err()
+    );
+    assert!(
+        matches!(prefs.update(Message::ImportModel("speaker-q8".into()), root).unwrap(), Effect::ImportModel(id) if id == "speaker-q8")
+    );
+    assert!(prefs.speaker.is_none() && prefs.model.is_none());
+}
+
+#[test]
+fn retention_form_waits_for_confirmed_consent_and_emits_only_one_policy_request() {
+    use utterlane_desktop::retention::{RetentionPolicy, RetentionWindow::*};
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("original.wav");
+    fs::write(&source, b"fixture original").unwrap();
+    let mut prefs = Preferences::default();
+    let initial = RetentionPolicy {
+        text: Some(OneDay),
+        audio: None,
+        import_max_seconds: None,
+        import_max_mb: None,
+    };
+    let edit = |change| Message::Retention(change);
+    prefs.observe(&options(false, &[]));
+    prefs.observe(&Update::RetentionPolicy(initial));
+    assert!(prefs.retention.confirmed.is_none());
+    prefs.observe(&options(true, &[]));
+    assert!(
+        prefs
+            .update(edit(RetentionMessage::Audio(true)), dir.path())
+            .is_err()
+    );
+    prefs.observe(&Update::RetentionPolicy(initial));
+    assert!(matches!(
+        prefs
+            .update(edit(RetentionMessage::Audio(true)), dir.path())
+            .unwrap(),
+        Effect::None
+    ));
+    prefs
+        .update(edit(RetentionMessage::AudioWindow(SixHours)), dir.path())
+        .unwrap();
+    prefs
+        .update(edit(RetentionMessage::Megabytes("0.5".into())), dir.path())
+        .unwrap();
+    let Effect::Request(Request::RetentionPolicy(sent)) = prefs
+        .update(edit(RetentionMessage::Save), dir.path())
+        .unwrap()
+    else {
+        panic!("expected retention policy request")
+    };
+    assert_eq!(
+        sent,
+        RetentionPolicy {
+            audio: Some(SixHours),
+            import_max_mb: Some(0.5),
+            ..initial
+        }
+    );
+    prefs.observe(&Update::Notice("Storage unavailable".into()));
+    assert_eq!(prefs.retention.confirmed, Some(initial));
+    assert_eq!(prefs.retention.megabytes, "0.5");
+    assert_eq!(fs::read(source).unwrap(), b"fixture original");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
