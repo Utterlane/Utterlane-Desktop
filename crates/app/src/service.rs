@@ -67,6 +67,8 @@ pub enum Request {
     #[cfg(test)]
     FixtureLabelGate(Sender<()>, Receiver<()>),
     #[cfg(test)]
+    FixtureArchiveGate(Sender<()>, Receiver<()>),
+    #[cfg(test)]
     FixtureCompleted(String, transcription::JobResult),
     #[cfg(test)]
     FixtureQueueDestination(String),
@@ -416,6 +418,10 @@ pub(crate) fn run_with_platform(
         thread::spawn(move || {
             for work in archive_rx {
                 let event = match work {
+                    ArchiveWork::ExportRecovery { id, destination } => {
+                        let result = recording::export_audio(&root, &id, &destination);
+                        WorkerCompletion::RecoveryExport(id, destination, result)
+                    }
                     ArchiveWork::Publish { job, take } => {
                         let report = history::archive_audio(&root, &job, &take);
                         WorkerCompletion::Archive(job, report)
@@ -447,6 +453,12 @@ pub(crate) fn run_with_platform(
                     }
                     ArchiveWork::Flush(done) => {
                         let _ = done.send(());
+                        continue;
+                    }
+                    #[cfg(test)]
+                    ArchiveWork::FixtureGate(entered, release) => {
+                        let _ = entered.send(());
+                        let _ = release.recv();
                         continue;
                     }
                 };
@@ -502,6 +514,7 @@ pub(crate) fn run_with_platform(
         reader: read_tx,
         archiver: Some(archive_tx),
         archiving: BTreeSet::new(),
+        recovery_exports: BTreeSet::new(),
         release_keys: BTreeMap::new(),
         discarded_tracks: BTreeSet::new(),
         live_destinations: BTreeMap::new(),
@@ -567,6 +580,11 @@ pub(crate) fn run_with_platform(
     drop(service.archiver.take());
     let _ = archiver.join();
     service.worker_completions();
+    if !service.recovery_exports.is_empty() {
+        service.send(Update::track_export_error(
+            "Recovery export stopped before reporting completion. Check the requested destination before trying again.".into(),
+        ));
+    }
     drop(service.reader);
     if reader.join().is_err() {
         let _ = service.ui.send(Update::track_export_error(
@@ -625,6 +643,7 @@ struct Service {
     reader: Sender<(JobStore, ReadRequest)>,
     archiver: Option<Sender<ArchiveWork>>,
     archiving: BTreeSet<String>,
+    recovery_exports: BTreeSet<String>,
     // Keys only come from an owned live handle or verified enrollment. A recovered pathname is never sufficient authority.
     release_keys: BTreeMap<String, ReleaseKey>,
     discarded_tracks: BTreeSet<String>,
@@ -744,12 +763,16 @@ impl StopWork {
 enum WorkerCompletion {
     Stopped(Stopped),
     RecoveryText(Take, Result<String, String>),
+    RecoveryExport(String, PathBuf, io::Result<()>),
     Archive(String, history::ArchiveReport),
     Speakers(String, io::Result<Vec<(u64, u64, Option<u8>, String)>>),
     Release(ReleaseKey, io::Result<Progress>),
 }
 
 enum ArchiveWork {
+    #[cfg(test)]
+    FixtureGate(Sender<()>, Receiver<()>),
+    ExportRecovery { id: String, destination: PathBuf },
     Publish { job: String, take: String },
     Release(JobStore, ReleaseKey, Vec<Confirmation>),
     Flush(Sender<()>),
@@ -1109,7 +1132,8 @@ impl Service {
     }
 
     fn journal_busy(&self, id: &str) -> bool {
-        self.recovery_reading.as_deref() == Some(id)
+        self.recovery_exports.contains(id)
+            || self.recovery_reading.as_deref() == Some(id)
             || self.busy(&format!("take-{id}"))
             || self.busy(&format!("take-{}", possible_group(id)))
     }
@@ -1229,6 +1253,17 @@ impl Service {
                     self.recovery_reading = None;
                     if self.takes.get(&take.id) == Some(&take) {
                         self.text_cache = Some((take.id, result));
+                    }
+                }
+                WorkerCompletion::RecoveryExport(id, destination, result) => {
+                    self.recovery_exports.remove(&id);
+                    match result {
+                        Ok(()) => self.notice(format!(
+                            "Verified audio exported to {}", destination.display()
+                        )),
+                        Err(error) => self.send(Update::track_export_error(format!(
+                            "Could not export audio to {}: {error}", destination.display()
+                        ))),
                     }
                 }
                 WorkerCompletion::Archive(id, report) => {
@@ -2104,6 +2139,11 @@ impl Service {
                 self.live_destinations.insert(id, TextDestination::Queue);
             }
             #[cfg(test)]
+            Request::FixtureArchiveGate(entered, release) => {
+                self.archiver.as_ref().unwrap()
+                    .send(ArchiveWork::FixtureGate(entered, release)).unwrap();
+            }
+            #[cfg(test)]
             Request::FixtureCompleted(id, result) => {
                 self.finish_transcription(id, result, true);
                 self.publish_catalog();
@@ -2629,9 +2669,16 @@ impl Service {
                 self.publish_recovery();
                 self.notice(format!("Discarded the confirmed journal: {id}"));
             }
-            Request::ExportAudio(id, dest) => {
+            Request::ExportAudio(id, destination) => {
                 self.check_recovery(&id)?;
-                self.read(ReadRequest::ExportRecovery { id, destination: dest })?;
+                // Discard checks this reservation. Group release runs on the same FIFO worker, so it cannot pass an accepted export, including during shutdown.
+                let worker = self.archiver.as_ref()
+                    .ok_or_else(|| problem("Recovery export unavailable."))?;
+                worker
+                    .send(ArchiveWork::ExportRecovery { id: id.clone(), destination })
+                    .map_err(|_| problem("Recovery export unavailable."))?;
+                self.recovery_exports.insert(id);
+                self.publish_recovery();
             }
             Request::Quit => unreachable!(),
         }
