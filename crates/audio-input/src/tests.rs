@@ -8,6 +8,58 @@ const STEREO: InputFormat = InputFormat {
 };
 
 #[test]
+fn group_stop_signals_both_actual_input_workers_before_waiting_for_a_stalled_drain() {
+    let (hold, held) = mpsc::channel();
+    let (entered, writing) = mpsc::channel();
+    let (finished, completion) = mpsc::channel();
+    let ends = finished.clone();
+    let first = launch_timed(
+        |mut producer| {
+            producer
+                .state
+                .endpoint_name
+                .set("Synthetic primary".into())
+                .unwrap();
+            producer.push(STEREO, &[12i16, -12]);
+            Ok(producer)
+        },
+        move |format, data, at, name| {
+            assert_eq!(name, Some("Synthetic primary"));
+            assert!(at <= Instant::now());
+            assert_eq!((format, data), (STEREO, &[12i16, -12][..]));
+            entered.send(()).unwrap();
+            held.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        },
+        move |frames, error| ends.send((1, frames, error.cloned())).unwrap(),
+    )
+    .unwrap();
+    let second = launch_timed(
+        |mut producer| {
+            producer.push(STEREO, &[45i16, -45, 8, 9]);
+            Ok(producer)
+        },
+        |_, _, _, _| Ok(()),
+        move |frames, error| finished.send((2, frames, error.cloned())).unwrap(),
+    )
+    .unwrap();
+    writing.recv_timeout(Duration::from_secs(5)).unwrap();
+    first.request_stop();
+    second.request_stop();
+    assert_eq!(
+        completion.recv_timeout(Duration::from_secs(5)).unwrap(),
+        (2, 2, None)
+    );
+    hold.send(()).unwrap();
+    assert_eq!(first.stop(), Ok(1));
+    assert_eq!(second.stop(), Ok(2));
+    assert_eq!(
+        completion.recv_timeout(Duration::from_secs(5)).unwrap(),
+        (1, 1, None)
+    );
+}
+
+#[test]
 fn hud_measures_accepted_pcm_in_fixed_time_windows_across_callbacks_and_channels() {
     // Four stereo frames per 25 ms. Opposite signs must not cancel, and callback boundaries are not meter boundaries.
     let format = InputFormat {

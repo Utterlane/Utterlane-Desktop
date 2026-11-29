@@ -55,6 +55,8 @@ Support independently selected routes per mode, at least one source, and multipl
 
 Lecture live captions, keeping a transcript and keeping distinct audio tracks are separate choices; the latter two also respect global retention. A caption-only take must be useful with both retention choices off. Use real level and word-arrival events for the kit's warnings in every mode. Default-on hourly reminders count elapsed live capture, including while hidden, never imports or post-Stop work. Ask separately for notification permission, provide a test action and a persistent Stop/Dismiss fallback, avoid backlog after suspension, and clear the reminder on Stop.
 
+**Capture API boundary:** In the retained path, the first selected route feeds recognition; every route has its own frame count, format and recoverable journal once samples arrive. Timing records describe host callback arrivals, not hardware synchronization or an exact amount of missing audio. In the explicit no-retention Lecture path, the caller supplies neither a data directory nor a take ID. The primary route can supply a caption in memory; a failed route or decoder does not authorize switching sources or writing a journal. A live PCM response over 8 KiB, including CLI framing, fails the whole window. That limit does not apply to whole-file recognition. See the [capture checkpoint](TODO.md#capture-checkpoint--m2-and-m6) for verification and remaining integration.
+
 ## M7 · Platform qualification
 
 | Target | Limits the product must expose | Required native evidence |

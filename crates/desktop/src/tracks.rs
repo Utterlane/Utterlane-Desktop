@@ -1,0 +1,1003 @@
+//! Independent live routes. Journals use the ordinary capture store and are recoverable even if the group metadata is lost. Only the first selected route feeds live recognition.
+
+use super::{
+    CaptureSource, EngineSelection, HourlyReminder, InputError, InputFormat, InputStatus, PcmSink,
+    RecordingAwareness, RunningTake, Take, publish_new,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, OnceLock,
+        mpsc::{self, SyncSender},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const FOLDER_PREFIX: &str = "trackset-";
+pub const MAX_ROUTES: usize = 16;
+pub const MAX_LABEL: usize = 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "CaptureSource")]
+enum SourceRecord {
+    Input(Option<String>),
+    Playback(Option<String>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TrackRoute {
+    pub journal_id: String,
+    #[serde(with = "SourceRecord")]
+    pub source: CaptureSource,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TrackReceipt {
+    version: u8,
+    pub take_id: String,
+    pub started_unix_ms: u64,
+    pub language: Option<String>,
+    /// Order is the user's Start snapshot; ordinal zero is the sole recognition route.
+    pub tracks: Vec<TrackRoute>,
+}
+
+fn invalid(detail: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, detail)
+}
+
+fn group_dir(root: &Path, id: &str) -> io::Result<PathBuf> {
+    // Reserve room within the store's 100-byte limit for the generated auxiliary IDs. A group ID cannot impersonate another group's auxiliary journal.
+    if id.is_empty()
+        || id.len() > 90
+        || id.starts_with("aux-")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err(invalid("invalid track group ID"));
+    }
+    Ok(root.join(format!("{FOLDER_PREFIX}{id}")))
+}
+
+fn journal_id(id: &str, index: usize) -> String {
+    if index == 0 {
+        id.to_owned()
+    } else {
+        format!("aux-{index}-{id}")
+    }
+}
+
+fn validate(receipt: &TrackReceipt, id: &str) -> io::Result<()> {
+    if receipt.version != 1
+        || receipt.take_id != id
+        || !(1..=MAX_ROUTES).contains(&receipt.tracks.len())
+        || receipt
+            .language
+            .as_ref()
+            .is_some_and(|s| s.len() > MAX_LABEL)
+    {
+        return Err(invalid("invalid track receipt header or route count"));
+    }
+    for (i, track) in receipt.tracks.iter().enumerate() {
+        let name = match &track.source {
+            CaptureSource::Input(n) | CaptureSource::Playback(n) => n,
+        };
+        if track.journal_id != journal_id(id, i)
+            || name
+                .as_ref()
+                .is_some_and(|s| s.trim().is_empty() || s.len() > MAX_LABEL)
+            || receipt.tracks[..i].iter().any(|t| t.source == track.source)
+        {
+            return Err(invalid("invalid or duplicate track route"));
+        }
+    }
+    Ok(())
+}
+
+fn check_dir(dir: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(invalid("invalid track group directory"));
+    }
+    Ok(())
+}
+
+// The capture store separately protects create_new and append ownership. This lock closes the earlier gap between freezing route names and creating their journals on the first real blocks.
+fn namespace_lock(root: &Path) -> io::Result<File> {
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(".track-names.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+pub(super) fn guard_standalone(root: &Path, id: &str) -> io::Result<File> {
+    let lock = namespace_lock(root)?;
+    let group_id = id
+        .strip_prefix("aux-")
+        .and_then(|rest| rest.split_once('-'))
+        .map_or(id, |(_, group)| group);
+    if let Ok(dir) = group_dir(root, group_id)
+        && dir.try_exists()?
+    {
+        let receipt = load_receipt(root, group_id)?;
+        if receipt.tracks.iter().any(|t| t.journal_id == id) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "journal ID is reserved for an existing track group",
+            ));
+        }
+    }
+    Ok(lock)
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+    let info = fs::symlink_metadata(path)?;
+    if !info.is_file() || info.len() > 256 * 1024 {
+        return Err(invalid("invalid track receipt file"));
+    }
+    Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
+}
+
+fn publish(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    publish_new(path, |file| Ok(serde_json::to_writer(file, value)?))
+}
+
+pub fn load_receipt(root: &Path, id: &str) -> io::Result<TrackReceipt> {
+    let dir = group_dir(root, id)?;
+    check_dir(&dir)?;
+    let receipt = read_json(&dir.join("routes.json"))?;
+    validate(&receipt, id)?;
+    Ok(receipt)
+}
+
+/// Return IDs independently of the readability of each group's metadata. `recording::discover` remains the independent source of verified journal evidence.
+pub fn discover_receipts(root: &Path) -> io::Result<Vec<String>> {
+    let mut ids = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(id) = name.to_str().and_then(|s| s.strip_prefix(FOLDER_PREFIX))
+            && group_dir(root, id).is_ok()
+            && entry.file_type()?.is_dir()
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+fn micros(elapsed: Duration) -> u64 {
+    elapsed.as_micros().try_into().unwrap_or(u64::MAX)
+}
+
+/// These are host delivery observations, never hardware alignment points or evidence of the duration of missing audio.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TimingEvent {
+    FirstBlock {
+        callback_us: u64,
+        frames: u64,
+        sample_rate: u32,
+        channels: u16,
+        endpoint: Option<String>,
+    },
+    DeliveryGap {
+        after_frames: u64,
+        previous_callback_us: u64,
+        callback_us: u64,
+    },
+    LastBlock {
+        callback_us: u64,
+        accepted_frames: u64,
+    },
+    Incomplete,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TrackEnd {
+    Drained,
+    OpenFailed,
+    NoFrames,
+    InputFailed,
+    StorageFailed,
+    Overrun,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EndReceipt {
+    pub observed_us: u64,
+    pub accepted_frames: u64,
+    pub cause: TrackEnd,
+}
+
+fn checked_track_dir(root: &Path, id: &str, index: usize) -> io::Result<PathBuf> {
+    if index >= load_receipt(root, id)?.tracks.len() {
+        return Err(invalid("unknown track"));
+    }
+    group_dir(root, id)
+}
+
+/// Absence means no durable end observation (including a crash), not zero audio. `Drained` alone is not an explicit Stop journal marker.
+pub fn read_end(root: &Path, id: &str, index: usize) -> io::Result<Option<EndReceipt>> {
+    let path = checked_track_dir(root, id, index)?.join(format!("end-{index}.json"));
+    match read_json(&path) {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Replay the valid timing prefix in bounded memory. Returns false for a torn final entry. Missing timing does not invalidate a single audio frame.
+pub fn visit_timing(
+    root: &Path,
+    id: &str,
+    index: usize,
+    mut visit: impl FnMut(TimingEvent) -> io::Result<()>,
+) -> io::Result<bool> {
+    let path = checked_track_dir(root, id, index)?.join(format!("timing-{index}.jsonl"));
+    let info = match fs::symlink_metadata(&path) {
+        Ok(info) => info,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    if !info.is_file() {
+        return Err(invalid("invalid timing file"));
+    }
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = (&mut reader).take(16 * 1024).read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        if line.last() != Some(&b'\n') {
+            if n == 16 * 1024 {
+                return Err(invalid("oversized timing entry"));
+            }
+            return Ok(false);
+        }
+        visit(serde_json::from_slice(&line)?)?;
+    }
+}
+
+type TimedObservation = (usize, TimingEvent);
+
+struct Timeline {
+    epoch: Instant,
+    index: usize,
+    sender: SyncSender<TimedObservation>,
+    issue: Arc<OnceLock<String>>,
+    last: Option<Instant>,
+    frames: u64,
+}
+
+impl Timeline {
+    fn send(&self, event: TimingEvent) {
+        if self.sender.try_send((self.index, event)).is_err() {
+            let _ = self
+                .issue
+                .set("Timing observations incomplete; audio capture continued.".into());
+        }
+    }
+
+    fn block(&mut self, format: InputFormat, frames: u64, at: Instant, endpoint: Option<&str>) {
+        if self.issue.get().is_some() {
+            return;
+        }
+        let offset = |at: Instant| micros(at.saturating_duration_since(self.epoch));
+        let event = match self.last {
+            None => Some(TimingEvent::FirstBlock {
+                callback_us: offset(at),
+                frames,
+                sample_rate: format.sample_rate,
+                channels: format.channels,
+                endpoint: endpoint.filter(|s| s.len() <= MAX_LABEL).map(str::to_owned),
+            }),
+            // Do not report normal packet duration or small scheduling jitter as a discontinuity. A delivery hiatus can include buffering; never synthesize silence for it.
+            Some(last)
+                if at.saturating_duration_since(last)
+                    > Duration::from_millis(250)
+                        + Duration::from_secs_f64(
+                            frames as f64 / f64::from(format.sample_rate),
+                        ) =>
+            {
+                Some(TimingEvent::DeliveryGap {
+                    after_frames: self.frames,
+                    previous_callback_us: offset(last),
+                    callback_us: offset(at),
+                })
+            }
+            Some(_) => None,
+        };
+        if let Some(event) = event {
+            self.send(event);
+        }
+        self.last = Some(at);
+        self.frames += frames;
+    }
+}
+
+impl Drop for Timeline {
+    fn drop(&mut self) {
+        if self.issue.get().is_none()
+            && let Some(last) = self.last
+        {
+            self.send(TimingEvent::LastBlock {
+                callback_us: micros(last.saturating_duration_since(self.epoch)),
+                accepted_frames: self.frames,
+            });
+        }
+    }
+}
+
+fn write_observation(dir: &Path, index: usize, event: &TimingEvent) -> io::Result<()> {
+    let path = dir.join(format!("timing-{index}.jsonl"));
+    let first = matches!(event, TimingEvent::FirstBlock { .. });
+    let mut options = File::options();
+    options.append(true).create_new(first);
+    if matches!(event, TimingEvent::Incomplete) {
+        options.create(true);
+    }
+    let mut file = options.open(path)?;
+    let mut line = serde_json::to_vec(event)?;
+    line.push(b'\n');
+    file.write_all(&line)?;
+    file.sync_data()?;
+    #[cfg(unix)]
+    if first {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+struct Prepared {
+    dir: PathBuf,
+    _owner: File,
+    epoch: Instant,
+    wall: SystemTime,
+    receipt: TrackReceipt,
+    issues: Vec<Arc<OnceLock<String>>>,
+    observations: Option<SyncSender<TimedObservation>>,
+    timing_worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Prepared {
+    fn new(
+        root: &Path,
+        id: &str,
+        sources: &[CaptureSource],
+        language: Option<&str>,
+    ) -> io::Result<Self> {
+        let dir = group_dir(root, id)?;
+        if !(1..=MAX_ROUTES).contains(&sources.len()) {
+            return Err(invalid("a group requires 1–16 distinct routes"));
+        }
+        let wall = SystemTime::now();
+        let epoch = Instant::now();
+        let receipt = TrackReceipt {
+            version: 1,
+            take_id: id.to_owned(),
+            started_unix_ms: wall
+                .duration_since(UNIX_EPOCH)
+                .map_err(io::Error::other)?
+                .as_millis()
+                .try_into()
+                .map_err(io::Error::other)?,
+            language: language.map(str::to_owned),
+            tracks: sources
+                .iter()
+                .enumerate()
+                .map(|(i, s)| TrackRoute {
+                    journal_id: journal_id(id, i),
+                    source: s.clone(),
+                })
+                .collect(),
+        };
+        validate(&receipt, id)?;
+        let _namespace = namespace_lock(root)?;
+        for track in &receipt.tracks {
+            match fs::symlink_metadata(root.join(format!("capture-{}.ulc", track.journal_id))) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "track journal already exists",
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        fs::create_dir(&dir)?;
+        #[cfg(unix)]
+        File::open(root)?.sync_all()?;
+        let owner = File::create_new(dir.join("owner.lock"))?;
+        owner.try_lock()?;
+        publish(&dir.join("routes.json"), &receipt)?;
+        // One bounded metadata queue for the whole group. Even a stalled timing filesystem cannot block a device callback or a journal writer. Mapping is already durable before opening a device.
+        let issues: Vec<_> = sources
+            .iter()
+            .map(|_| Arc::new(OnceLock::<String>::new()))
+            .collect();
+        let (sender, pending) = mpsc::sync_channel::<TimedObservation>(MAX_ROUTES * 4);
+        let output = dir.clone();
+        let problems = issues.clone();
+        let timing_worker = thread::Builder::new()
+            .name("track-timing".into())
+            .spawn(move || {
+                let mut damaged = vec![false; problems.len()];
+                for (index, event) in pending {
+                    if !damaged[index]
+                        && let Err(e) = write_observation(&output, index, &event)
+                    {
+                        damaged[index] = true;
+                        let _ = problems[index].set(e.to_string());
+                    }
+                }
+                for (index, issue) in problems.iter().enumerate() {
+                    if issue.get().is_some() && !damaged[index] {
+                        let _ = write_observation(&output, index, &TimingEvent::Incomplete);
+                    }
+                }
+            })
+            .ok();
+        Ok(Self {
+            dir,
+            _owner: owner,
+            epoch,
+            wall,
+            receipt,
+            issues,
+            observations: Some(sender),
+            timing_worker,
+        })
+    }
+
+    fn finish_timing(&mut self) {
+        drop(self.observations.take());
+        if let Some(worker) = self.timing_worker.take()
+            && worker.join().is_err()
+        {
+            for issue in &self.issues {
+                let _ = issue.set("Timing writer stopped unexpectedly.".into());
+            }
+        }
+    }
+
+    fn sink(
+        &self,
+        root: &Path,
+        index: usize,
+        selection: Option<EngineSelection>,
+    ) -> io::Result<PcmSink> {
+        let mut sink =
+            PcmSink::with_selection(root, &self.receipt.tracks[index].journal_id, selection)?;
+        sink.standalone_root = None;
+        Ok(sink)
+    }
+
+    fn end_observer(&self, index: usize) -> impl FnOnce(u64, TrackEnd) + Send + 'static {
+        let path = self.dir.join(format!("end-{index}.json"));
+        let issue = self.issues[index].clone();
+        let epoch = self.epoch;
+        move |accepted_frames, cause| {
+            let end = EndReceipt {
+                observed_us: micros(epoch.elapsed()),
+                accepted_frames,
+                cause,
+            };
+            if let Err(e) = publish(&path, &end)
+                && e.kind() != io::ErrorKind::AlreadyExists
+            {
+                let _ = issue.set(e.to_string());
+            }
+        }
+    }
+
+    /// Open devices concurrently, retaining the requested ordinal even if another opener finishes first or fails.
+    fn open<H: Send>(
+        &self,
+        open: impl Fn(usize, &TrackRoute, Timeline) -> io::Result<H> + Sync,
+    ) -> Vec<io::Result<H>> {
+        thread::scope(|scope| {
+            let workers: Vec<_> = self
+                .receipt
+                .tracks
+                .iter()
+                .enumerate()
+                .map(|(index, route)| {
+                    let timeline = Timeline {
+                        epoch: self.epoch,
+                        index,
+                        sender: self.observations.as_ref().unwrap().clone(),
+                        issue: self.issues[index].clone(),
+                        last: None,
+                        frames: 0,
+                    };
+                    let open = &open;
+                    thread::Builder::new()
+                        .name(format!("track-open-{index}"))
+                        .spawn_scoped(scope, move || open(index, route, timeline))
+                })
+                .collect();
+            workers
+                .into_iter()
+                .enumerate()
+                .map(|(index, worker)| {
+                    let result = worker.and_then(|w| {
+                        w.join()
+                            .map_err(|_| io::Error::other("track opener panicked"))?
+                    });
+                    if result.is_err() {
+                        self.end_observer(index)(0, TrackEnd::OpenFailed);
+                    }
+                    result
+                })
+                .collect()
+        })
+    }
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        self.finish_timing();
+    }
+}
+
+pub struct TrackStatus {
+    pub journal_id: String,
+    pub source: CaptureSource,
+    pub status: InputStatus,
+    pub accepted_frames: u64,
+    pub metadata_error: Option<String>,
+}
+
+pub struct TrackOutcome {
+    pub journal_id: String,
+    pub result: io::Result<Take>,
+    pub metadata_error: Option<String>,
+}
+
+#[must_use = "dropping the group ends all capture; call stop to seal and inspect each track"]
+pub struct MultiTrackTake {
+    handles: Vec<io::Result<RunningTake>>,
+    group: Prepared,
+    reminder: HourlyReminder,
+}
+
+impl MultiTrackTake {
+    /// Call off the GUI thread. Startup joins device setup, not first samples. A valid group returns all per-route results, even when no requested device could open.
+    pub fn start(
+        root: &Path,
+        id: &str,
+        sources: Vec<CaptureSource>,
+        selection: Option<EngineSelection>,
+    ) -> io::Result<Self> {
+        let group = Prepared::new(
+            root,
+            id,
+            &sources,
+            selection.as_ref().and_then(|s| s.language.as_deref()),
+        )?;
+        let handles = group.open(|index, route, mut timeline| {
+            let ended = group.end_observer(index);
+            let selection = if index == 0 { selection.clone() } else { None };
+            RunningTake::start_observed(
+                group.sink(root, index, selection)?,
+                route.source.clone(),
+                move |format, frames, at, endpoint| timeline.block(format, frames, at, endpoint),
+                move |frames, error| {
+                    ended(
+                        frames,
+                        match error {
+                            None => TrackEnd::Drained,
+                            Some(InputError::Overrun) => TrackEnd::Overrun,
+                            Some(InputError::Consumer(_)) => TrackEnd::StorageFailed,
+                            Some(InputError::NoFrames) => TrackEnd::NoFrames,
+                            Some(InputError::Input(_)) => TrackEnd::InputFailed,
+                        },
+                    )
+                },
+            )
+        });
+        Ok(Self {
+            group,
+            handles,
+            reminder: HourlyReminder::default(),
+        })
+    }
+
+    pub fn receipt(&self) -> &TrackReceipt {
+        &self.group.receipt
+    }
+
+    pub fn primary(&self) -> Option<&RunningTake> {
+        self.handles.first()?.as_ref().ok()
+    }
+
+    pub fn statuses(&self) -> Vec<TrackStatus> {
+        self.handles
+            .iter()
+            .enumerate()
+            .map(|(index, handle)| {
+                let route = &self.group.receipt.tracks[index];
+                let (status, accepted_frames) = match handle {
+                    Ok(h) => (h.status(), h.accepted_frames()),
+                    Err(e) => (InputStatus::Failed(InputError::Input(e.to_string())), 0),
+                };
+                TrackStatus {
+                    journal_id: route.journal_id.clone(),
+                    source: route.source.clone(),
+                    status,
+                    accepted_frames,
+                    metadata_error: self.group.issues[index].get().cloned(),
+                }
+            })
+            .collect()
+    }
+
+    pub fn status(&self) -> InputStatus {
+        let mut starting = false;
+        for handle in self.handles.iter().filter_map(|h| h.as_ref().ok()) {
+            match handle.status() {
+                InputStatus::Ready => return InputStatus::Ready,
+                InputStatus::Starting => starting = true,
+                InputStatus::Failed(_) => (),
+            }
+        }
+        if starting {
+            InputStatus::Starting
+        } else {
+            InputStatus::Failed(InputError::Input("no selected track is recording".into()))
+        }
+    }
+
+    /// Meter and word warnings always describe the recognition route, never samples from a substitute source.
+    pub fn awareness(&self) -> RecordingAwareness {
+        self.primary()
+            .map(RunningTake::awareness)
+            .unwrap_or_default()
+    }
+
+    pub fn take_hourly_reminder(&mut self, enabled: bool) -> Option<u64> {
+        if self.status() != InputStatus::Ready {
+            return None;
+        }
+        self.reminder.poll(
+            self.group
+                .epoch
+                .elapsed()
+                .max(self.group.wall.elapsed().unwrap_or_default()),
+            enabled,
+        )
+    }
+
+    fn signal_stop(&self) {
+        for handle in self.handles.iter().filter_map(|h| h.as_ref().ok()) {
+            handle.input.request_stop();
+        }
+    }
+
+    /// Stop all devices before joining any slow storage drain. Failed rows retain their journal prefix; inspect that exact journal ID. No route substitutes for the primary recognition input.
+    pub fn stop(mut self) -> Vec<TrackOutcome> {
+        self.signal_stop();
+        let results: Vec<_> = std::mem::take(&mut self.handles)
+            .into_iter()
+            .map(|handle| handle.and_then(RunningTake::stop))
+            .collect();
+        self.group.finish_timing();
+        results
+            .into_iter()
+            .enumerate()
+            .map(|(index, result)| TrackOutcome {
+                journal_id: self.group.receipt.tracks[index].journal_id.clone(),
+                result,
+                metadata_error: self.group.issues[index].get().cloned(),
+            })
+            .collect()
+    }
+}
+
+impl Drop for MultiTrackTake {
+    fn drop(&mut self) {
+        self.signal_stop();
+    }
+}
+
+/// Delete only private route/timing metadata after every associated journal has independently expired or been explicitly discarded. This never deletes audio and cannot run while a group owns the receipt.
+pub fn discard_receipt(root: &Path, id: &str) -> io::Result<()> {
+    let _namespace = namespace_lock(root)?;
+    let dir = group_dir(root, id)?;
+    check_dir(&dir)?;
+    let owner = File::open(dir.join("owner.lock"))?;
+    owner.try_lock()?;
+    let receipt = load_receipt(root, id)?;
+    for track in &receipt.tracks {
+        if root
+            .join(format!("capture-{}.ulc", track.journal_id))
+            .try_exists()?
+        {
+            return Err(io::Error::other(
+                "retain the route receipt while track journals remain",
+            ));
+        }
+    }
+    for index in 0..receipt.tracks.len() {
+        for name in [format!("end-{index}.json"), format!("timing-{index}.jsonl")] {
+            match fs::remove_file(dir.join(name)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                result => result?,
+            }
+        }
+    }
+    fs::remove_file(dir.join("routes.json"))?;
+    fs::remove_file(dir.join("owner.lock"))?;
+    drop(owner);
+    fs::remove_dir(dir)?;
+    #[cfg(unix)]
+    File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recording::{self, InputFormat, PcmSink};
+    use std::sync::Barrier;
+
+    #[test]
+    fn concurrent_sources_keep_independent_samples_formats_times_and_a_failed_route() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = vec![
+            CaptureSource::Input(Some("A".into())),
+            CaptureSource::Playback(Some("B".into())),
+            CaptureSource::Input(Some("C".into())),
+        ];
+        let group = Prepared::new(root.path(), "meeting-123", &sources, Some("fr")).unwrap();
+        let epoch = group.epoch;
+        let barrier = Barrier::new(3);
+        let handles = group.open(|index, _track, mut timeline| {
+            barrier.wait(); // Sequential opens cannot pass this point.
+            if index == 2 {
+                return Err(io::Error::other("unavailable"));
+            }
+            let rate = if index == 0 { 16_000 } else { 48_000 };
+            let format = InputFormat {
+                sample_rate: rate,
+                channels: 1,
+            };
+            let mut sink = group.sink(root.path(), index, None)?;
+            let sample = if index == 0 { 1234 } else { -300 };
+            let start = epoch + Duration::from_millis(10 + 40 * index as u64);
+            sink.accept(format, &[sample; 4])?;
+            timeline.block(format, 4, start, Some(if index == 0 { "A" } else { "B" }));
+            sink.accept(format, &[sample; 8])?;
+            timeline.block(format, 8, start + Duration::from_secs(2), None);
+            Ok(sink)
+        });
+        assert_eq!(handles.len(), 3);
+        for (index, result) in handles.into_iter().enumerate() {
+            if index == 0 {
+                result.unwrap().finish().unwrap();
+            } else if index == 2 {
+                assert!(result.is_err());
+            }
+            // Drop secondary unsealed, as after interruption; it still has its own verified prefix.
+        }
+        drop(group);
+        let receipt = load_receipt(root.path(), "meeting-123").unwrap();
+        assert_eq!(receipt.language.as_deref(), Some("fr"));
+        assert_eq!(receipt.tracks[0].journal_id, "meeting-123");
+        assert_eq!(receipt.tracks[1].source, sources[1]);
+        assert_eq!(discover_receipts(root.path()).unwrap(), ["meeting-123"]);
+        assert_eq!(
+            read_end(root.path(), "meeting-123", 2)
+                .unwrap()
+                .unwrap()
+                .cause,
+            TrackEnd::OpenFailed
+        );
+        assert!(discard_receipt(root.path(), "meeting-123").is_err());
+        let recovered = recording::discover(root.path()).unwrap();
+        assert_eq!(recovered.len(), 2);
+        for (index, track) in receipt.tracks[..2].iter().enumerate() {
+            let take = recording::inspect(root.path(), &track.journal_id).unwrap();
+            assert_eq!(take.summary.unwrap().frames, 12);
+            assert_eq!(
+                take.evidence,
+                if index == 0 {
+                    recording::Evidence::Completed
+                } else {
+                    recording::Evidence::Interrupted
+                }
+            );
+            let dest = root.path().join(format!("{index}.wav"));
+            recording::export_wav(root.path(), &track.journal_id, &dest).unwrap();
+            let sample: i16 = if index == 0 { 1234 } else { -300 };
+            assert_eq!(
+                &fs::read(dest).unwrap()[44..],
+                sample.to_le_bytes().repeat(12)
+            );
+            let mut observed = Vec::new();
+            visit_timing(root.path(), "meeting-123", index, |e| {
+                observed.push(e);
+                Ok(())
+            })
+            .unwrap();
+            assert!(
+                matches!(&observed[0], TimingEvent::FirstBlock { callback_us, .. } if *callback_us == 10_000 + 40_000 * index as u64)
+            );
+            assert!(matches!(
+                &observed[1],
+                TimingEvent::DeliveryGap {
+                    after_frames: 4,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                observed[2],
+                TimingEvent::LastBlock {
+                    accepted_frames: 12,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture, invoked by abrupt_exit_leaves_every_confirmed_track_discoverable"]
+    fn abrupt_group_fixture() {
+        let root = PathBuf::from(std::env::var_os("UTTERLANE_TRACK_TEST_ROOT").unwrap());
+        let group = Prepared::new(
+            &root,
+            "lecture-123",
+            &[
+                CaptureSource::Playback(None),
+                CaptureSource::Input(Some("Synthetic mic".into())),
+            ],
+            None,
+        )
+        .unwrap();
+        let handles = group.open(|index, _, mut timing| {
+            let mut sink = group.sink(&root, index, None)?;
+            let format = InputFormat {
+                sample_rate: 16_000,
+                channels: 1,
+            };
+            let pcm = [index as i16 + 7; 256];
+            sink.accept(format, &pcm)?;
+            timing.block(format, 256, Instant::now(), Some("Synthetic"));
+            Ok((sink, timing))
+        });
+        assert!(handles.iter().all(Result::is_ok));
+        std::process::exit(37); // No Drop, no group Stop, no final receipt and no waiting for timing I/O.
+    }
+
+    #[test]
+    fn abrupt_exit_leaves_every_confirmed_track_discoverable() {
+        let root = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "recording::tracks::tests::abrupt_group_fixture",
+            ])
+            .env("UTTERLANE_TRACK_TEST_ROOT", root.path())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(37));
+        let receipt = load_receipt(root.path(), "lecture-123").unwrap();
+        assert_eq!(receipt.tracks.len(), 2);
+        for (index, track) in receipt.tracks.iter().enumerate() {
+            let take = recording::inspect(root.path(), &track.journal_id).unwrap();
+            assert_eq!(take.evidence, recording::Evidence::Interrupted);
+            assert_eq!(take.summary.unwrap().frames, 256);
+            let wav = root.path().join(format!("recovered-{index}.wav"));
+            recording::export_wav(root.path(), &track.journal_id, &wav).unwrap();
+            assert_eq!(
+                &fs::read(wav).unwrap()[44..],
+                (7 + index as i16).to_le_bytes().repeat(256)
+            );
+            assert_eq!(read_end(root.path(), "lecture-123", index).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn damaged_optional_timing_never_hides_the_journal_or_claims_a_complete_timeline() {
+        let root = tempfile::tempdir().unwrap();
+        let mut group =
+            Prepared::new(root.path(), "torn", &[CaptureSource::Input(None)], None).unwrap();
+        let handles = group.open(|index, _, mut timing| {
+            let mut sink = group.sink(root.path(), index, None)?;
+            let format = InputFormat {
+                sample_rate: 48_000,
+                channels: 1,
+            };
+            sink.accept(format, &[9; 24])?;
+            timing.block(format, 24, Instant::now(), None);
+            sink.finish()
+        });
+        assert_eq!(
+            handles
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap()
+                .summary
+                .unwrap()
+                .frames,
+            24
+        );
+        group.finish_timing();
+        File::options()
+            .append(true)
+            .open(group.dir.join("timing-0.jsonl"))
+            .unwrap()
+            .write_all(b"{\"torn\"")
+            .unwrap();
+        let mut events = Vec::new();
+        assert!(
+            !visit_timing(root.path(), "torn", 0, |e| {
+                events.push(e);
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert_eq!(events.len(), 2);
+        fs::write(group.dir.join("routes.json"), b"{").unwrap();
+        assert!(load_receipt(root.path(), "torn").is_err());
+        assert_eq!(discover_receipts(root.path()).unwrap(), ["torn"]);
+        assert_eq!(
+            recording::discover(root.path()).unwrap()[0]
+                .summary
+                .unwrap()
+                .frames,
+            24
+        );
+    }
+
+    #[test]
+    fn routes_are_frozen_once_and_conflicts_do_not_start_devices_or_overwrite_audio() {
+        let root = tempfile::tempdir().unwrap();
+        let a = CaptureSource::Playback(None);
+        assert!(Prepared::new(root.path(), "../escape", &[a.clone()], None).is_err());
+        assert!(Prepared::new(root.path(), "bad", &[a.clone(), a.clone()], None).is_err());
+        let mut earlier = PcmSink::new(root.path(), "old").unwrap();
+        earlier
+            .accept(
+                InputFormat {
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+                &[42],
+            )
+            .unwrap();
+        assert!(Prepared::new(root.path(), "old", &[a.clone()], None).is_err());
+        let prepared = Prepared::new(root.path(), "new", &[a], None).unwrap();
+        // A standalone writer constructed earlier or later must not claim a group member whose first block has not arrived yet.
+        let mut intruder = PcmSink::new(root.path(), "new").unwrap();
+        assert!(
+            intruder
+                .accept(
+                    InputFormat {
+                        sample_rate: 16_000,
+                        channels: 1
+                    },
+                    &[999]
+                )
+                .is_err()
+        );
+        assert!(Prepared::new(root.path(), "new", &[CaptureSource::Input(None)], None).is_err());
+        assert!(discard_receipt(root.path(), "new").is_err());
+        drop(prepared);
+        discard_receipt(root.path(), "new").unwrap();
+        assert!(discover_receipts(root.path()).unwrap().is_empty());
+    }
+}

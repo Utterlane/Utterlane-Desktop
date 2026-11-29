@@ -2,7 +2,9 @@
 
 mod meter;
 mod native;
-pub use native::{list_input_devices, list_playback_devices, start_input, start_source};
+pub use native::{
+    list_input_devices, list_playback_devices, start_input, start_source, start_source_timed,
+};
 
 use cpal::{FromSample, Sample};
 use std::fmt;
@@ -66,6 +68,7 @@ pub enum InputStatus {
 
 struct State {
     accepted: AtomicU64,
+    endpoint_name: OnceLock<String>,
     levels: Mutex<meter::History>,
     source_error: OnceLock<InputError>,
     consumer_error: OnceLock<InputError>,
@@ -146,9 +149,14 @@ impl InputSession {
         self.finish()
     }
 
+    /// Signal release without waiting for disk or another source. A group can signal all streams first, then call `stop` on each to join and inspect its drain.
+    pub fn request_stop(&self) {
+        let _ = self.state.shutdown.try_send(Shutdown::Requested);
+    }
+
     fn finish(&mut self) -> Result<u64, InputError> {
         if let Some(owner) = self.owner.take() {
-            let _ = self.state.shutdown.try_send(Shutdown::Requested);
+            self.request_stop();
             owner
                 .join()
                 .map_err(|_| InputError::Input("capture thread panicked".into()))?
@@ -242,13 +250,18 @@ fn consume_blocks(
     queue: Receiver<Block>,
     recycle: SyncSender<Vec<i16>>,
     state: Arc<State>,
-    mut consumer: impl FnMut(InputFormat, &[i16]) -> Result<(), String>,
+    mut consumer: impl FnMut(InputFormat, &[i16], Instant, Option<&str>) -> Result<(), String>,
 ) {
     let mut meter = meter::Meter::default();
     for block in queue {
         let frames = block.samples.len() / usize::from(block.format.channels);
         let write = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            consumer(block.format, &block.samples)
+            consumer(
+                block.format,
+                &block.samples,
+                block.captured,
+                state.endpoint_name.get().map(String::as_str),
+            )
         }))
         .unwrap_or_else(|_| Err("consumer panicked".into()));
         if let Err(message) = write {
@@ -273,14 +286,34 @@ fn guard_native<T>(operation: impl FnOnce() -> Result<T, InputError>) -> Result<
         .unwrap_or_else(|_| Err(InputError::Input("native audio backend panicked".into())))
 }
 
-fn launch<S, Open, Consumer>(open: Open, consumer: Consumer) -> Result<InputSession, InputError>
+#[cfg(test)]
+fn launch<S, Open, Consumer>(open: Open, mut consumer: Consumer) -> Result<InputSession, InputError>
 where
     Open: FnOnce(Producer) -> Result<S, InputError> + Send + 'static,
     Consumer: FnMut(InputFormat, &[i16]) -> Result<(), String> + Send + 'static,
 {
+    launch_timed(
+        open,
+        move |format, samples, _, _| consumer(format, samples),
+        |_, _| {},
+    )
+}
+
+fn launch_timed<S, Open, Consumer, Ended>(
+    open: Open,
+    consumer: Consumer,
+    ended: Ended,
+) -> Result<InputSession, InputError>
+where
+    Open: FnOnce(Producer) -> Result<S, InputError> + Send + 'static,
+    Consumer:
+        FnMut(InputFormat, &[i16], Instant, Option<&str>) -> Result<(), String> + Send + 'static,
+    Ended: FnOnce(u64, Option<&InputError>) + Send + 'static,
+{
     let (shutdown, stop) = mpsc::sync_channel(1);
     let state = Arc::new(State {
         accepted: AtomicU64::new(0),
+        endpoint_name: OnceLock::new(),
         levels: Mutex::new(meter::History::default()),
         source_error: OnceLock::new(),
         consumer_error: OnceLock::new(),
@@ -327,7 +360,12 @@ where
             writer
                 .join()
                 .map_err(|_| InputError::Consumer("consumer thread panicked".into()))?;
-            owner_state.result()
+            let result = owner_state.result();
+            ended(
+                owner_state.accepted.load(Ordering::Acquire),
+                result.as_ref().err(),
+            );
+            result
         })
         .map_err(|e| InputError::Input(e.to_string()))?;
     let session = InputSession {
