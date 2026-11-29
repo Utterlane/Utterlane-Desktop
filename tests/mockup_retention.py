@@ -28,13 +28,24 @@ class RetentionTest(unittest.TestCase):
         self.page.clock.pause_at("2026-01-01T12:01:00Z")
         self.page.goto(URL)
         self.main = self.page.get_by_role("main")
-        self.dialog = self.page.get_by_role("dialog")
+        self.dialog = self.page.locator("#modal")
 
     def tearDown(self):
         self.assertEqual(self.errors, [])
 
     def go(self, name):
-        self.page.locator(".navitem").get_by_text(name, exact=True).click()
+        section = {"Settings": "Storage & privacy", "Capture modes": "Capture modes", "Audio routes": "Audio routes"}.get(name)
+        settings = self.page.get_by_role("dialog", name="Settings", exact=True)
+        if section:
+            if not settings.is_visible():
+                self.page.locator('.navitem[data-go="Settings"]').click()
+            settings.locator(f'[data-settings-section="{section}"]').click()
+            self.main = settings
+        else:
+            if settings.is_visible():
+                self.page.keyboard.press("Escape")
+            self.page.locator(f'.navitem[data-go="{name}"]').click()
+            self.main = self.page.get_by_role("main")
 
     def retention(self, text, audio):
         self.go("Settings")
@@ -88,9 +99,9 @@ class RetentionTest(unittest.TestCase):
     def take(self, mode):
         self.go("Capture modes")
         self.main.get_by_role("button", name=mode, exact=True).click()
-        self.page.keyboard.press("Alt+Shift+F8")
+        self.page.keyboard.press("Control+Space")
         self.page.clock.fast_forward(1500)
-        self.page.keyboard.press("Alt+Shift+F8")
+        self.page.keyboard.press("Control+Space")
 
     def test_file_and_folder_history_default(self):
         self.queue()
@@ -122,7 +133,7 @@ class RetentionTest(unittest.TestCase):
         self.main.get_by_role("searchbox").fill(ORCHARD_TEXT)
         expect(self.rows()).to_have_count(0)
         self.recents()
-        expect(self.dialog).not_to_contain_text("Orchard walk")
+        expect(self.dialog.locator("[data-recents]")).not_to_contain_text("Orchard walk")
         self.close()
         self.go("Home")
         expect(self.main).not_to_contain_text(ORCHARD_TEXT)
@@ -175,9 +186,9 @@ class RetentionTest(unittest.TestCase):
         self.retention(True, True)
         self.limits(60, 1)
         self.go("Capture modes")
-        self.page.keyboard.press("Alt+Shift+F8")
+        self.page.keyboard.press("Control+Space")
         self.page.clock.fast_forward(65000)
-        self.page.keyboard.press("Alt+Shift+F8")
+        self.page.keyboard.press("Control+Space")
         self.finish()
         self.go("History")
         self.rows().first.click()
@@ -245,7 +256,7 @@ class RetentionTest(unittest.TestCase):
         self.go("Home")
         expect(self.main).not_to_contain_text("Orchard walk")
         self.recents()
-        expect(self.dialog).not_to_contain_text("Orchard walk")
+        expect(self.dialog.locator("[data-recents]")).not_to_contain_text("Orchard walk")
         self.close()
         self.import_history()
         self.rows().first.click()
@@ -333,7 +344,9 @@ class RetentionTest(unittest.TestCase):
         expect(self.rows()).to_have_count(4)
         self.go("Capture modes")
         self.main.locator('[data-key="audio"]').click()
-        self.main.locator('[data-key="extraMic"]').click()
+        self.go("Audio routes")
+        self.main.get_by_label("Configure routes for").select_option(label="Lecture")
+        self.main.get_by_label("Room microphone").check()
         self.take("Lecture")
         self.finish()
         self.go("History")
@@ -342,9 +355,9 @@ class RetentionTest(unittest.TestCase):
         self.playable(2)
         self.close()
         self.take("Dictation")
-        self.page.keyboard.press("Alt+Shift+F8")
+        self.page.keyboard.press("Control+Space")
         self.main.get_by_role("button", name="Append to take", exact=False).click()
-        self.page.keyboard.press("Alt+Shift+F8")
+        self.page.keyboard.press("Control+Space")
         self.finish()
         self.go("History")
         expect(self.rows()).to_have_count(6)

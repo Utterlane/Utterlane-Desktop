@@ -7,6 +7,7 @@ from playwright.sync_api import expect, sync_playwright
 
 
 WARNING = "No sound detected, please check your microphone or audio capture settings."
+QUALITY = "Microphone or captured audio volume is low or silent, please increase volume or get closer to improve transcription quality."
 URL = (Path(__file__).resolve().parents[1] / "docs/mockup-design/index.html").as_uri()
 
 
@@ -26,10 +27,13 @@ def check(browser, url, permission, *, check_signal=True):
     page.get_by_role("heading", name="Home", exact=True).wait_for()
     page.clock.install(time=1_800_000_000_000)
     page.clock.pause_at(1_800_000_010_000)
+    if check_signal:
+        check_shortcuts(page)
     page.locator(".navitem[data-go=Settings]").click()
+    page.locator("[data-settings-section='Recording reminders']").click()
     option = page.get_by_role("checkbox", name="Remind me every hour while recording")
     expect(option).to_be_checked(timeout=1500)
-    page.locator(".navitem[data-go=Home]").click()
+    page.keyboard.press("Escape")
     if check_signal:
         check_silence(page)
     check_reminders(page, option, permission)
@@ -37,41 +41,84 @@ def check(browser, url, permission, *, check_signal=True):
     page.close()
 
 
+def check_shortcuts(page):
+    page.evaluate("window.addEventListener('keydown', event => { window.shortcutConsumed = event.defaultPrevented; })")
+    for chord in ("Alt+Shift+F8", "Control+Shift+Space", "Control+Alt+Space", "Meta+Control+Space", "Space"):
+        page.keyboard.press(chord)
+        assert not page.evaluate("shortcutConsumed"), chord
+        assert not page.evaluate("studio.live"), chord
+    page.keyboard.down("Control")
+    page.keyboard.down("Space")
+    assert page.evaluate("studio.live"), "Ctrl+Space did not start the take"
+    page.keyboard.down("Space")  # A held key produces another keydown with repeat=true.
+    assert page.evaluate("studio.live"), "Holding the shortcut stopped the take"
+    page.keyboard.up("Space")
+    page.keyboard.up("Control")
+    page.keyboard.press("Control+Space")
+    assert not page.evaluate("studio.live")
+    page.clock.run_for(4200)
+    page.keyboard.press("Alt+Shift+F10")
+    expect(page.get_by_role("dialog")).to_contain_text("Recent transcripts")
+    page.keyboard.press("Escape")
+
+
 def check_silence(page):
+    hud = page.locator("#studio-hud")
+    warning = hud.locator(".hud-warning")
+    caption = hud.locator(".hudcaption")
     for mode in ("Dictation", "Notes", "Meeting", "Lecture", "Agentic"):
         page.locator(f".modeitem[data-mode={mode}]").click()
-        page.keyboard.press("Alt+Shift+F8")
-        hud = page.locator("#studio-hud")
-        warning = hud.get_by_text(WARNING, exact=True)
-        page.clock.run_for(10_999)  # Six seconds of sample sound, then 4.999 seconds silent.
-        assert not warning.is_visible(), mode
+        page.keyboard.press("Control+Space")
+        hud.get_by_role("button", name="Settings", exact=True).click()
+        page.locator("[data-settings-section='Capture modes']").click()
+        volume = page.get_by_role("combobox", name="Sample volume", exact=True)
+        decoding = page.get_by_role("combobox", name="Sample decoding", exact=True)
+        decoding.select_option(label="Pause phrases")
+        volume.select_option(label="Normal")
+        page.clock.run_for(4999)
+        expect(warning).to_be_hidden()
         page.clock.run_for(1)
+        expect(warning).to_have_text(WARNING)
         expect(warning).to_be_visible()
-        page.clock.run_for(3000)  # Input returns at t=14; no new ASR words are needed to clear it.
-        assert not warning.is_visible(), mode
-        page.keyboard.press("Alt+Shift+F8")
-        page.clock.run_for(4200)
-
-    # Move the silence independently of the scripted pause. A moment of sound restarts the five-second clock.
-    page.locator(".navitem[data-go='Capture modes']").click()
-    page.keyboard.press("Alt+Shift+F8")
-    page.get_by_role("button", name="Silence sample input").click()
-    page.clock.run_for(4900)
-    page.get_by_role("button", name="Restore sample sound").click()
-    page.clock.run_for(300)
-    page.get_by_role("button", name="Silence sample input").click()
-    page.clock.run_for(4999)
-    assert not warning.is_visible()
-    page.clock.run_for(1)
-    expect(warning).to_be_visible()
-    page.get_by_role("button", name="Restore sample sound").click()
-    assert not warning.is_visible()
-    page.keyboard.press("Alt+Shift+F8")
-    page.clock.run_for(4200)
+        volume.select_option(label="Low")
+        expect(warning).to_have_text(WARNING)
+        decoding.select_option(label="Deliver phrases")
+        page.clock.run_for(800)
+        page.keyboard.press("Escape")
+        expect(hud.get_by_role("button", name="Stop recording")).to_be_visible()
+        expect(warning).to_have_text(QUALITY)
+        expect(warning).to_be_visible()
+        expect(caption).to_be_visible()
+        first = caption.inner_text()
+        assert first.strip(), mode
+        page.clock.run_for(1200)
+        assert caption.inner_text() != first, mode
+        hud.get_by_role("button", name="Settings", exact=True).click()
+        page.locator("[data-settings-section='Capture modes']").click()
+        decoding.select_option(label="Pause phrases")
+        page.clock.run_for(3000)
+        volume.select_option(label="Normal")
+        expect(warning).to_be_hidden()
+        page.clock.run_for(1999)  # Last decoded phrase, not the start of the take or the change in volume.
+        expect(warning).to_be_hidden()
+        page.clock.run_for(1)
+        expect(warning).to_have_text(WARNING)
+        expect(warning).to_be_visible()
+        volume.select_option(label="Silent")
+        volume.select_option(label="Normal")
+        expect(warning).to_be_visible()
+        expect(warning).to_have_text(WARNING)
+        page.keyboard.press("Escape")
+        expect(hud.get_by_role("button", name="Stop recording", exact=True)).to_be_visible()
+        page.keyboard.press("Control+Space")
+        expect(warning).to_be_hidden()
+        page.mouse.move(0, 0)
+        page.locator("#content").focus()
+        page.clock.run_for(4500)
 
 
 def check_reminders(page, option, permission):
-    page.keyboard.press("Alt+Shift+F8")
+    page.keyboard.press("Control+Space")
     page.locator("#studio-hud").get_by_role("button", name="Hide controls").click()
     page.locator("[data-act=tray]").click()
     page.clock.fast_forward(3_599_999)
@@ -89,6 +136,7 @@ def check_reminders(page, option, permission):
         assert "2 hours" in page.evaluate("notices[1].body")
     page.locator("[data-act=restore]").click()
     page.locator(".navitem[data-go=Settings]").click()
+    page.locator("[data-settings-section='Recording reminders']").click()
     option.uncheck()
     page.clock.fast_forward(3_600_000)
     count = 2 if permission == "granted" else 0
@@ -103,7 +151,7 @@ def check_reminders(page, option, permission):
         assert "5 hours" in page.evaluate("notices.at(-1).body")
     else:
         expect(page.locator("#recording-reminder")).to_contain_text("5 hours")
-    page.keyboard.press("Alt+Shift+F8")
+    page.keyboard.press("Control+Space")
     page.clock.fast_forward(7_200_000)
     assert page.evaluate("notices.length") == count
     expect(page.locator("#recording-reminder")).to_be_hidden()
@@ -112,6 +160,7 @@ def check_reminders(page, option, permission):
         assert "test" in page.evaluate("notices.at(-1).body")
     else:
         panel = page.locator("#recording-reminder")
+        page.keyboard.press("Escape")
         expect(panel).to_contain_text("test")
         expect(panel.get_by_role("button", name="Stop recording")).to_be_hidden()
         panel.get_by_role("button", name="Dismiss").click()
@@ -124,5 +173,5 @@ if __name__ == "__main__":
         for state in ("granted", "denied"):
             check(browser, argv[1] if len(argv) > 1 else URL, state, check_signal=state == "granted")
             print(f"PASS {state}: hourly reminders, sleep, disable and stop")
-        print("PASS all five capture modes: silence boundary, sound returning, and interrupted quiet periods")
+        print("PASS focused shortcuts and all five modes: first/last word deadlines, independent sample volume, and visible low-volume captions")
         browser.close()

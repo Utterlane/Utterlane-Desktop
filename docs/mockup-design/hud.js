@@ -1,6 +1,10 @@
 /* The shell owns capture; this view only presents its state. All audio levels here are illustrative. */
 window.FloatingHUD = class FloatingHUD {
   static minWidth = 260;
+  static warnings = {
+    'no-words': 'No sound detected, please check your microphone or audio capture settings.',
+    'low-volume': 'Microphone or captured audio volume is low or silent, please increase volume or get closer to improve transcription quality.'
+  };
 
   constructor(icon, placement) {
     this.sizes = placement?.sizes ?? { compact: { width: 400, height: 0 }, lecture: { width: 540, height: 0 } };
@@ -16,8 +20,8 @@ window.FloatingHUD = class FloatingHUD {
         <button class="hud-record iconbtn" data-act="studio-toggle"></button></div>
         <div class="hud-wave" title="Sample waveform"><svg aria-hidden="true" viewBox="0 0 252 30" preserveAspectRatio="none"><path></path></svg>
           <button class="hud-mode" data-act="studio-hud-menu"><span></span>${icon('chevron')}</button></div>
-        <div class="hud-tools">${utility('recents', 'Recent transcripts', 'history')}${utility('hide', 'Hide controls', 'x')}</div></div>
-        <div class="hud-output"><p class="hudcaption"></p><p class="hud-warning" role="status" hidden>No sound detected, please check your microphone or audio capture settings.</p></div>
+        <div class="hud-tools">${utility('recents', 'Recent transcripts', 'history')}<button class="iconbtn" data-go="Settings" aria-label="Settings" title="Settings">${icon('settings')}</button>${utility('hide', 'Hide controls', 'x')}</div></div>
+        <div class="hud-output"><p class="hudcaption"></p><p class="hud-warning" role="status" hidden></p></div>
         <div class="hud-extra"></div>
         <small id="hud-detail" class="hud-detail" role="status"></small></div>
       ${['n','e','s','w','ne','nw','se','sw'].map(edge => `<span class="hud-edge" aria-hidden="true" data-edge="${edge}"></span>`).join('')}`;
@@ -39,10 +43,12 @@ window.FloatingHUD = class FloatingHUD {
   get size() { return this.sizes[this.state.mode === 'Lecture' ? 'lecture' : 'compact']; }
 
   bounds() {
-    const region = document.querySelector('#desk:not([hidden])') || document.querySelector('.bodypane');
+    const tray = document.querySelector('#desk:not([hidden])');
+    const region = tray || document.querySelector('.bodypane');
     const rect = region.getBoundingClientRect();
     const left = Math.max(0, rect.left), top = Math.max(0, rect.top);
-    return { left, top, width: Math.max(1, Math.min(innerWidth, rect.right) - left), height: Math.max(1, Math.min(innerHeight, rect.bottom) - top) };
+    const bottom = tray ? tray.querySelector('footer').getBoundingClientRect().top : rect.bottom;
+    return { left, top, width: Math.max(1, Math.min(innerWidth, rect.right) - left), height: Math.max(1, Math.min(innerHeight, bottom) - top) };
   }
 
   position(origin) {
@@ -51,8 +57,8 @@ window.FloatingHUD = class FloatingHUD {
     // Keep dimensions in logical pixels; only pointer coordinates and monitor bounds are in viewport pixels.
     const minLineHeight = 40, dotSize = 28;
     const preferredScale = Math.min(300, Math.max(50, Number(this.state.scale) || 100)) / 100;
-    // At the minimum width the warning can wrap to three lines. Keep it readable even in a short work area, without reserving a blank caption panel.
-    const minUsableHeight = 108;
+    // At minimum width allow room for the two caption lines and the longer quality warning without reserving blank output space.
+    const minUsableHeight = 200;
     this.scale = Math.min(preferredScale, b.width / FloatingHUD.minWidth, b.height / minUsableHeight);
     const width = Math.min(this.size.width, b.width / this.scale);
     const lineHeight = Math.min(Math.max(minLineHeight, this.size.height), b.height / this.scale);
@@ -184,13 +190,14 @@ window.FloatingHUD = class FloatingHUD {
 
   updateMeter() {
     clearInterval(this.waveTimer);
-    if (!this.state?.recording || this.state.silent) { this.meter.setAttribute('d', 'M2 15H250'); return; }
+    if (!this.state?.recording || this.state.volume === 'silent') { this.meter.setAttribute('d', 'M2 15H250'); return; }
     // Match mobile's latest 64 rounded peaks. Feed a bounded sample envelope, never a device microphone.
     const draw = () => {
       const frame = Math.floor((Date.now() - this.state.started) / 90);
+      const range = this.state.volume === 'low' ? 2 : 12;
       const bars = Array.from({length: 64}, (_, index) => {
         const t = frame + index;
-        const amplitude = 1 + 12 * Math.abs(Math.sin(t * .15) * Math.sin(t * 1.97) * Math.cos(t * .057));
+        const amplitude = 1 + range * Math.abs(Math.sin(t * .15) * Math.sin(t * 1.97) * Math.cos(t * .057));
         return `M${2 + index * 3.94} ${15 - amplitude}v${2 * amplitude}`;
       });
       this.meter.setAttribute('d', bars.join(''));
@@ -214,9 +221,13 @@ window.FloatingHUD = class FloatingHUD {
     mode.querySelector('svg').toggleAttribute('hidden', state.recording);
     const caption = this.find('.hudcaption');
     caption.classList.toggle('lecture-caption', state.mode === 'Lecture');
-    caption.hidden = state.warning || !state.caption;
+    caption.hidden = !state.caption;
     if (caption.textContent !== state.caption) caption.textContent = state.caption;
-    this.find('.hud-warning').hidden = !state.warning;
+    const warning = this.find('.hud-warning');
+    if (prev?.warning !== state.warning) {
+      warning.textContent = FloatingHUD.warnings[state.warning] || '';
+      warning.hidden = !state.warning;
+    }
     const detail = this.find('.hud-detail');
     if (detail.textContent !== state.detail) detail.textContent = state.detail;
     this.find('.hud-wave').title = state.detail ? `Sample waveform · ${state.detail}` : 'Sample waveform';
@@ -224,7 +235,7 @@ window.FloatingHUD = class FloatingHUD {
     if (state.busy || !state.autoCollapse) this.reveal();
     else if (!prev) this.setCollapsed(true);
     else { this.scheduleCollapse(); this.position(); }
-    if (!prev || prev.started !== state.started || prev.silent !== state.silent || prev.recording !== state.recording) this.updateMeter();
+    if (!prev || prev.started !== state.started || prev.volume !== state.volume || prev.recording !== state.recording) this.updateMeter();
   }
 
   remove() {
