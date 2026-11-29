@@ -2,7 +2,7 @@
 
 Utterlane turns speech into text people can use where they are already working. A writer can dictate into an editor, a note-taker can add to a Markdown notebook, and a listener can read captions without having to keep the recording. Someone with an existing audio file can start there, without setting up a microphone. All four journeys should work locally after model setup, without an account, subscription, per-minute charge or service quota.
 
-**Publication status:** The approved [Blue Harmony workspace](docs/mockup-design/index.html) runs in a browser; its [run instructions](docs/mockup-design/README.md#run-the-mockup) explain which interactions use sample data. This first milestone publishes the contract for the native product. It does not deliver a native executable or qualify Windows, Linux or macOS. All three are delivery targets. Later milestones require evidence from a published candidate, not a demonstration or a private branch.
+**Publication status:** The approved [Blue Harmony workspace](docs/mockup-design/index.html) runs in a browser; its [run instructions](docs/mockup-design/README.md#run-the-mockup) explain which interactions use sample data. The native source now includes the recorder CLI, a headless controller, and capture APIs for retaining separate tracks or following a Lecture without saving it. The [milestone ledger](TODO.md) records which paths have synthetic evidence. The Lecture choices are not yet exposed through the CLI or an Iced workspace. Windows, Linux and macOS remain delivery targets; no installed application is qualified.
 
 ## What must a user be able to do?
 

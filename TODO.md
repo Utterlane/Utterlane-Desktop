@@ -30,6 +30,16 @@ Use this ledger to decide what may ship. [PRD](PRD.md) defines why each journey 
 
 Callers keep the plain transcript before requesting a separate Sortformer pass. Synthetic tests accept recording-local labels and unattributed intervals only with confirmed turns and matching transcript text; they reject changed or missing text, malformed timing and an unconfirmed pass. The [real-engine checks](crates/local-asr/tests/local_engine.rs) remain opt-in and were not run for this milestone. Model qualification, speaker accuracy, and integration into the CLI, controller and Meeting workspace remain open.
 
+## Capture checkpoint · M2 and M6
+
+**Source versions:** `utterlane-desktop` 0.2.0, `utterlane-audio-input` 0.2.0 and `local-asr` 0.2.1. The recorder exposes measured input levels and decoded-word timing, [retained tracks](crates/desktop/src/tracks.rs) and [volatile Lecture captions](crates/desktop/src/transient.rs). These are library entry points. The existing CLI and controller still refuse durable recording and transcription with History off.
+
+- **Retained tracks:** Windows synthetic tests feed distinct signals at 16 and 48 kHz to two concurrent routes while a third fails, then check the exported samples and callback-gap records. In a separate test, a child exits with code 37 without Stop or destructor cleanup. The parent reopens two interrupted journals, verifies all 256 sample frames in each, and finds no clean-end receipt. A damaged timing record does not prevent audio recovery.
+- **Volatile Lecture:** Four separate children reach a known caption state (success, model missing, decoding disabled, or oversized response), accept more input and exit without cleanup. Each sandbox remains empty and captured logs contain neither the synthetic caption nor private route labels.
+- **Bounded output:** A [synthetic native child](crates/local-asr/tests/bounded_output.rs) fills both output pipes. An 8,192-byte live result passes; an 8,193-byte result fails without a partial caption. File recognition returns the complete result, including text after the first MiB.
+
+**Still open:** physical microphone and playback capture, cross-device synchronization, real-model recognition, and routing these library choices through the workspace. This checkpoint neither qualifies an OS nor changes the retention policy for ordinary recording.
+
 ## Publishing each milestone
 
 1. Name the outcome, intended paths, accountable integration writer and tested candidate. Work on an isolated branch based on a freshly verified `origin/main`. Review an existing component before reuse; bring only the intended changes. Preserve the approved mockup and upstream notices.
