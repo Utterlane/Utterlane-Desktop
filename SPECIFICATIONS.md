@@ -32,6 +32,10 @@ Correlate real audio level, decoded-word arrival, committed segments, pending wo
 
 ## M4 · Workspace, delivery and working outside the window
 
+**Session-only recovery:** Offer the action for a completed primary take whose receipt explicitly disabled text retention. Recovery reads a surviving journal; History can use unexpired retained track zero after journal release. Recheck eligibility when recognition finishes. An auxiliary track, missing transcript or expired text is insufficient. Keep recognized text in the session until the person opens or exports it; leave the audio, retention policy, notebook, clipboard and external insertion target unchanged.
+
+**Legacy Markdown delivery:** While the destination is locked, verify the append and stamp the prefix omitted from a legacy retry record. On restart, remove the retry copy only if its destination, offset, saved boundary and appended bytes agree with the verified receipt. Do not reopen the notebook to finish cleanup. Insufficient or conflicting evidence preserves the retry copy.
+
 | Entry point | Required behavior |
 | --- | --- |
 | Main workspace | Home, History, Imports and Statistics share a responsive shell. Settings is one dialog reached from the sidebar and HUD, not a new take. Include General, Hotkeys, Floating controls, Recording reminders, Capture modes, Models, Vocabulary, Audio routes, Engine, and Storage & privacy. Persist preferences; changes do not retarget active takes. The optional first-run/reopenable guide covers discovery, setup and practice, including a file-only route. |

@@ -21,4 +21,4 @@ The interaction baseline is [the whole-app mockup](mockup-design/index.html); it
 | Imports, meetings and lecture | Import files or folders in the background while live dictation remains available. Plain text survives diarization failure. For Lecture, capture system playback plus optional microphone tracks separately; live captions and retention remain independent. Agentic remains plain dictation until its distinct integration is approved. |
 | Platform acceptance | Verify input selection, actual insertion, hotkeys, tray/overlay, DPI, system theme, accessibility, storage/privacy lifecycle, install and removal on each claimed OS. Preserve functioning paths when a platform capability is unavailable. |
 
-The Desktop implementation is separate from Android. Share the durability contract and compare the two implementations using the same interruption scenarios; do not copy OS-specific lifecycle or microphone code between them.
+Use the shared durability contract to check each supported Desktop target. The mobile app is a separate project with its own lifecycle, capture implementation and tests.

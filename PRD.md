@@ -6,6 +6,8 @@ Utterlane turns speech into text people can use where they are already working. 
 
 ## What must a user be able to do?
 
+In the M4 source milestone, a writer who kept primary audio but explicitly disabled text retention can reopen the audio-only take, request recognition, and read or export the result without restoring transcript History. A note-taker returning after interruption must be able to distinguish an already delivered entry from one still awaiting delivery, even for notebooks created by older versions.
+
 The storage and jobs checkpoint supplies independent text and audio lifetimes for managed jobs. A person can receive the plain result before optional speaker labeling, and a completed job stays completed after its text expires. The headless controller schedules expiry, optional archival and journal release. M5 and M6 still require verification of those behaviors through the ordinary workspace.
 
 | Milestone | Person and journey | Outcome that matters |

@@ -49,7 +49,7 @@ The [controller checkpoint](TODO.md#production-headless-controller-checkpoint) r
 
 In the graphical workspace, **Session results** lists eligible current-session text by take. Opening a result does not copy it or add it to History. Copy or export it explicitly before quitting if it was not retained. The Iced host selects the controller's `workspace-ui` feature for those events, Stop availability and expanded statistics. Standalone headless clients keep the original request/update shapes with default features.
 
-If a completed take still has a recoverable journal and its receipt explicitly disabled text retention, Recovery can transcribe it again for this session only. This action neither inserts text nor adds it to History. An expired or damaged transcript is not evidence that text retention was disabled. Manual speaker labeling is a separate operation; quitting cancels the label worker without removing the plain result.
+If you kept the audio of a take but turned off text retention, you can still read its words on demand. In **History**, open the audio-only take, choose **Transcribe retained audio for this session**, then **Open session transcript**. This uses the retained primary track even after the original journal has been released. If the journal still exists, you can also transcribe it from Recovery. Neither action inserts text, copies it to the clipboard, or adds it to History. An expired transcript or an auxiliary track alone does not enable this action. Manual speaker labeling is separate; quitting cancels the label worker without removing the plain result.
 
 ## Verification and limits
 
