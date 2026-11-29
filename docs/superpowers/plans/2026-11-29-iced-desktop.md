@@ -2,7 +2,9 @@
 
 **Goal:** Make the approved [workspace](../../mockup-design/index.html) and its [interaction specification](../../design-kit/README.md) usable with real local audio and transcripts on Windows, Linux and macOS.
 
-**Architecture:** A new `crates/iced-app` binary owns native windows and consumes the existing controller in `crates/app/src/lib.rs`. Preserve private capture journals, keep each take's destination independent of its presentation, and use only CrispASR for speech recognition. Never use presentation timers or example transcripts as evidence that audio arrived or recognition succeeded. Keep the approved mockup intact.
+**Architecture:** Plan a Rust `crates/iced-app` binary that owns native windows and consumes one capture/delivery controller. The documentation baseline contains no Rust crates. If the controller proposed at `crates/app/src/lib.rs` becomes available through a separately reviewed contribution, test and reuse it; otherwise implement the same boundary on the published base. Preserve private capture journals, keep each take's destination independent of its presentation, and use only CrispASR for speech recognition, including Parakeet Ultra. Never use presentation timers or example transcripts as evidence that audio arrived or recognition succeeded. Keep the approved mockup intact.
+
+**Handoff:** The [product requirements](../../../PRD.md) define the journeys, the [behavioral contracts](../../../SPECIFICATIONS.md) define the boundaries and failure cases, and the [milestone ledger](../../../TODO.md) identifies dependencies, accountable roles and evidence needed for publication. Exact UI values belong to the design kit above. The [first recovery journey](../../implementation.md) is the first native acceptance test.
 
 **Constraints:** Start capture independently of model availability. No automatic downloads, live-service tests or access to a user's microphone in automated tests. An unavailable platform capability must never make Stop, recovery or the main workspace inaccessible. A successful build does not establish screen-reader, global shortcut, loopback, or focus support on another OS.
 
