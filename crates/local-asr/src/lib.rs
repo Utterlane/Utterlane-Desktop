@@ -115,7 +115,7 @@ impl CrispAsr {
         self.transcribe(Input::Wav(open_wav(path.as_ref())?))
     }
 
-    /// Transcribe interleaved signed PCM16. Pass the decoded sample rate (Hz) and channel count; CrispASR handles mixing and resampling. No intermediate audio file is written.
+    /// Transcribe one window of interleaved signed PCM16. Pass the decoded sample rate (Hz) and channel count; CrispASR handles mixing and resampling. No intermediate audio file is written. A response exceeding 8 KiB (including CLI framing) fails the window without returning a partial caption. Use `transcribe_wav` for complete files.
     pub fn transcribe_pcm16(
         &self,
         samples: &[i16],
@@ -291,24 +291,29 @@ fn run(
     input: Input<'_>,
     stage: &'static str,
 ) -> Result<(Vec<u8>, String), AsrError> {
+    let probing = matches!(input, Input::None);
     let (stdin, pcm) = match input {
         Input::None => (Stdio::null(), None),
         Input::Wav(file) => (Stdio::from(file), None),
         Input::Pcm { header, samples } => (Stdio::piped(), Some((header, samples))),
     };
+    if probing {
+        // Resolution is reported on stderr. Do not buffer an unrelated stdout stream while preparing a live capture.
+        command.stdout(Stdio::null());
+    }
     let mut child = command
         .stdin(stdin)
         .spawn()
         .map_err(|e| AsrError::Io("Start CrispASR", e))?;
-    let mut stdout = child.stdout.take().expect("configured piped stdout");
+    let stdout = child.stdout.take();
     let stderr = child.stderr.take().expect("configured piped stderr");
     thread::scope(|scope| {
         // Drain both pipes while sending PCM: a backend can log more than the OS pipe capacity before it ever reads audio.
         let diagnostic = scope.spawn(move || diagnostic_tail(stderr));
-        let output = scope.spawn(move || {
-            let mut output = Vec::new();
-            stdout.read_to_end(&mut output)?;
-            io::Result::Ok(output)
+        let live_pcm = pcm.is_some();
+        let output = scope.spawn(move || match stdout {
+            None => Ok(Vec::new()),
+            Some(stdout) => read_transcript_output(stdout, live_pcm),
         });
         let sent = match pcm {
             Some((header, samples)) => write_pcm(
@@ -335,11 +340,30 @@ fn run(
             });
         }
         sent.map_err(|e| AsrError::Io("Send PCM to CrispASR", e))?;
-        Ok((
-            output.map_err(|e| AsrError::Io("Read CrispASR output", e))?,
-            diagnostic,
-        ))
+        Ok((output?, diagnostic))
     })
+}
+
+fn read_transcript_output(mut stdout: impl Read, live_pcm: bool) -> Result<Vec<u8>, AsrError> {
+    const PCM_OUTPUT_LIMIT: u64 = 8 * 1024;
+    let read_error = |error| AsrError::Io("Read CrispASR output", error);
+    let mut output = Vec::new();
+    if live_pcm {
+        // Continue consuming to EOF even if the response is invalid: the child may be waiting to finish its writes before it reads our PCM from the other pipe.
+        (&mut stdout)
+            .take(PCM_OUTPUT_LIMIT)
+            .read_to_end(&mut output)
+            .map_err(read_error)?;
+        if io::copy(&mut stdout, &mut io::sink()).map_err(read_error)? != 0 {
+            return Err(AsrError::InvalidOutput(
+                "CrispASR exceeded the 8 KiB response limit for one PCM window.",
+            ));
+        }
+    } else {
+        // Whole-file recognition and speaker labeling must retain every segment regardless of recording length.
+        stdout.read_to_end(&mut output).map_err(read_error)?;
+    }
+    Ok(output)
 }
 
 fn diagnostic_tail(mut source: impl Read) -> io::Result<String> {
