@@ -1,8 +1,14 @@
-# Utterlane Desktop mockup · Blue Harmony revision
+# Utterlane Desktop mockup · Approved Blue Harmony design
 
-Open [index.html](index.html) from a local checkout in a browser. All scripts, styles and images are included. No web server, package install, account, model or microphone permission is needed. GitHub's file viewer shows source; clone or download the repository to use the interactive version.
+## Run the mockup
 
-**Review status:** The [previously approved eight-screen desktop baseline at `9385589`](https://github.com/lrq3000/Utterlane-Desktop/tree/9385589346a40778bac7388b50d7c4eb708b4c3c/docs/mockup-design) remains the comparison point. The sidebar now opens a [Settings dialog](index.html#Settings), also available from the HUD gear. Use its left navigation for capture modes, audio routes, models and language, engine status, vocabulary, and the remaining preferences. The [design kit](../design-kit/README.md) documents the Blue Harmony layout and colors.
+1. Clone the repository, or use **Code → Download ZIP** on GitHub and extract it. GitHub’s file viewer displays the HTML source.
+2. Open **`docs/mockup-design/index.html`** in Edge, Chrome or another modern desktop browser. Keep the neighboring scripts, stylesheets and images in the same folder. The mockup runs offline without a build, a server, a speech model or microphone permission.
+3. On Home, start a sample recording. Press **Alt+Shift+V** while the page has focus to search transcript history, or open **Settings → Hotkeys** to change that shortcut. The optional model download is a real network transfer and starts only when selected.
+
+If your browser restricts local files, run `python -m http.server 8000 --bind 127.0.0.1 --directory docs` from the repository root, then visit [the workspace](http://127.0.0.1:8000/mockup-design/) or [the design specimen](http://127.0.0.1:8000/design-kit/specimen.html). Stop the server with **Ctrl+C**.
+
+The [design kit](../design-kit/README.md) records the approved layout and interaction rules. The [earlier eight-screen baseline (`9385589`)](https://github.com/lrq3000/Utterlane-Desktop/tree/9385589346a40778bac7388b50d7c4eb708b4c3c/docs/mockup-design) is preserved for comparison.
 
 ## Review the recording flow
 
