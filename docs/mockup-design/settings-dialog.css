@@ -12,23 +12,16 @@
 }
 
 .settings-head {
-  position: relative;
-  padding: 12px 52px 14px;
-  text-align: center;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 16px;
   border-bottom: 1px solid var(--line);
   color: var(--on-container);
   background: var(--header-gradient);
 }
 
-.settings-head::before {
-  content: "";
-  display: block;
-  height: 46px;
-  margin: 0 auto 4px;
-  background: var(--wordmark) center / min(180px, calc(100% - 80px)) auto no-repeat, url("utterlane-icon.png") right center / 34px auto no-repeat;
-}
-
-#settings-close { position: absolute; top: 10px; right: 10px; }
 .settings-layout { display: grid; grid-template-columns: clamp(106px, 24%, 200px) minmax(0, 1fr); min-height: 0; }
 #settings-nav, #settings-pane { overflow: auto; overscroll-behavior: contain; }
 #settings-nav { padding: 12px 8px; border-right: 1px solid var(--line); }
@@ -69,8 +62,7 @@
 }
 
 @media (max-width: 560px) {
-  .settings-head { padding: 8px 44px; }
-  .settings-head::before { height: 33px; background-size: min(144px, calc(100% - 60px)) auto, 24px auto; }
+  .settings-head { padding-inline: 10px; }
   #settings-nav { padding: 8px 5px; }
   .settings-section { padding: 9px 7px; font-size: 0.86rem; }
   .settings-section .ico { display: none; }

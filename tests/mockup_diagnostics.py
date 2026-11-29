@@ -24,7 +24,7 @@ class DiagnosticsTest(unittest.TestCase):
           async writeText(text) { if (window.denyClipboard) throw new DOMException('private-reason','NotAllowedError');
             window.copied = text; }
         }});""")
-        self.page.goto(URL)
+        self.page.goto(URL, wait_until="commit")
         self.page.get_by_role("heading", name="Home", exact=True).wait_for()
         self.page.clock.install()
         self.page.clock.pause_at(self.page.evaluate("Date.now()+1000"))

@@ -1,4 +1,4 @@
-/* Secondary screens for the desktop study. All state belongs to this page instance. */
+/* Secondary screens for the desktop study. Only appearance persists across reloads. */
 (() => {
   'use strict';
 
@@ -188,6 +188,8 @@
 
   function generalPage() {
     return `<div class="stack">
+      ${panel('Appearance', `${selectField('theme', 'Theme', window.appearance.choices, window.appearance.choice)}
+        <small class="muted">System follows your device’s light or dark appearance.</small>`)}
       ${panel('Voice input &amp; shortcuts', `${checkbox('startCue', 'Play a short cue when capture starts', prefs.startCue)}
         <details><summary>Keyboard shortcuts</summary>${shortcutRows()}<small class="muted">Preview bindings only. No system shortcuts are registered.</small></details>`)}
       ${panel('Getting started', `<p class="muted">Revisit the introduction, adjust the optional setup, or try a sample recording.</p>
@@ -464,6 +466,7 @@
     change(key, element) {
       if (captureText(element, key)) return true;
       switch (key) {
+        case 'pref-theme': return window.appearance.select(element.value);
         case 'pref-model': setModel(element.value); return true;
         case 'pref-idleUnload':
           if (!idleDurations.includes(element.value)) return false;
