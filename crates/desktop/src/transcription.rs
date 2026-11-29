@@ -706,21 +706,31 @@ impl JobStore {
                 "Transcription already completed; its text was not retained or has expired.",
             ));
         }
-        // Repairing an existing legacy result must not move it or its evidence into an expiring namespace, even if the caller supplies its new-job policy.
+        if manifest.retention.is_none() && managed.is_some() {
+            return Err(invalid(
+                "An interrupted managed job requires its retention policy to resume.",
+            ));
+        }
+        // Repairing a legacy result preserves its immutable-result contract. For a pending migration, current preferences are only an upper bound; the original capture receipt, if any, is the evidence for keeping assets.
         if let Some(policy) = requested
             && damaged.is_none()
         {
-            let mut snapshot = manifest.retention.unwrap_or(policy);
+            let original = match (&manifest.retention, &manifest.source) {
+                (Some(snapshot), _) => Some(*snapshot),
+                (None, JobSource::Take(take)) => crate::recording::capture_consent::read(&self.root, take)?,
+                (None, JobSource::File(_)) => None,
+            };
+            let mut snapshot = original.unwrap_or(RetentionPolicy {
+                text: None,
+                audio: None,
+                import_max_seconds: None,
+                import_max_mb: None,
+            });
             snapshot.restrict(policy);
             if manifest.retention != Some(snapshot) {
                 manifest.retention = Some(snapshot);
                 publish(&dir, "job.json", &manifest, true)?;
             }
-        }
-        if manifest.retention.is_none() && managed.is_some() {
-            return Err(invalid(
-                "An interrupted managed job requires its retention policy to resume.",
-            ));
         }
         let mut primary_timing = None;
         let (raw, recovery_warning) = match &manifest.source {
