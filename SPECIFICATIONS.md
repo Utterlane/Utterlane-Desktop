@@ -47,6 +47,8 @@ Correlate real audio level, decoded-word arrival, committed segments, pending wo
 
 ## M5 · Imports, retention, statistics and diagnostics
 
+Use FFmpeg software codecs consistently across all Desktop targets. An imported 3GP may contain AMR or AAC and video: read the supported audio stream, ignore video, and report no usable audio when appropriate. Never save, export or transcode to 3GP. Live audio output formats are WAV and M4A/AAC-LC. See the [audio design](docs/superpowers/specs/2026-11-29-desktop-audio-formats-design.md) and [deliberate differences](deliberate-differences.md).
+
 Accept supported local files and folders through the ordinary UI, including opening supplied audio. Optional folder monitoring must be explicitly enabled for a chosen location and avoid requeueing unchanged files or the application's own outputs. Show per-item source, progress, cancel/retry, failure and a direct route to each result; malformed or missing inputs do not block siblings or live dictation. Finish progressively without buffering a whole long file. Report formats actually qualified by the decoder.
 
 History distinguishes live takes from imports. A completed import appears immediately in the Imports filter if text or audio was kept. Otherwise the immediate result remains in the queue without an empty History entry. Index only eligible full text; when text expires, remove it from search, Recents, snippets and derived entry views while allowing unexpired audio playback. Audio expiry removes the copy without erasing retained text. Apply imported duration and size maxima only to retention of the imported audio copy; neither limit rejects transcription or applies to live audio. Do not expose a whole external notebook through an audio-only History entry.

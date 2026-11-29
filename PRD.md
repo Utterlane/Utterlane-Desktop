@@ -22,6 +22,8 @@ The storage and jobs checkpoint supplies independent text and audio lifetimes fo
 
 ## Product decisions
 
+- **Read phone recordings without requiring a media player.** Desktop imports the audio track from 3GP alongside the other [supported-format targets](docs/superpowers/specs/2026-11-29-desktop-audio-formats-design.md). FFmpeg handles codecs locally across all Desktop targets. Save new live recordings as WAV or M4A/AAC; 3GP is input only.
+
 - **Preserve speech before optimizing speed.** Start capture independently of model loading. Save audio and committed text progressively, measure rather than guess the vulnerable tail, and never trade away input to keep meters or speculative previews moving. Capture failure, recognition failure and delivery failure have different remedies.
 - **Let the person leave as soon as their part is done.** Imports, final decoding, optional speaker labeling and archival should not tie up the microphone or require watching a spinner. Report measured progress where possible; link each completed or interrupted take to a next action.
 - **Fit the desktop rather than forcing one workflow.** Home, tray, HUD and keyboard commands address the same recorder. Onboarding is optional and reopenable; the file-only path does not require mic access. Support keyboard-only operation, system appearance, larger text, assistive technology and localized labels.

@@ -16,6 +16,8 @@ Use this ledger to decide what may ship. [PRD](PRD.md) defines why each journey 
 
 ## First native checkpoint
 
+- [ ] Qualify the packaged FFmpeg libraries per Desktop target: import 3GP/AMR and 3GP with a video track by reference, isolate a video-only failure in a mixed batch, and verify that 3GP is absent from recording and export, while WAV and M4A/AAC remain the output choices.
+
 **Source checkpoint — partial evidence for M2–M6.** The [recorder and CLI](crates/desktop/Cargo.toml) and [headless controller](crates/app/headless/Cargo.toml) are available. Windows synthetic tests verify process-death recovery of PCM and committed segments, including 57,600,000 frames in the accelerated hour test; bounded capture backlog and level/word timing; retry-safe Notes delivery; and recovery of a raw take when its result is damaged. CLI History-off refusal is tested. The source includes a local CrispASR adapter; this checkpoint does not qualify a model or real speech. See [commands and retention limits](README.md#native-recorder-and-recovery-cli).
 
 **Still open:** the ordinary Iced launch and physical input journey, cross-platform integration, OS delivery, long-input final recognition, workspace integration of retention and speaker labels, and installed-package acceptance. These source checks do not close any of the acceptance journeys below.
