@@ -1,0 +1,589 @@
+//! Explicit model acquisition. All operations except catalog display belong on the host's single transfer worker.
+
+use crate::preferences::CatalogEntry;
+use local_asr::{AsrError, MODEL_CATALOG, ModelArtifact, ModelKind};
+use std::{
+    fs::{self, File, Metadata},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+use tempfile::NamedTempFile;
+
+const SPEAKER_SELECTION: &str = "selected-speaker";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Transferring { bytes: u64, total: u64 },
+    Verifying,
+}
+
+pub fn catalog() -> Vec<CatalogEntry> {
+    MODEL_CATALOG
+        .iter()
+        .map(|entry| CatalogEntry {
+            id: entry.id.into(),
+            label: entry.name.into(),
+            filename: entry.filename.into(),
+            bytes: entry.bytes,
+            source: entry.url.into(),
+            speaker: entry.kind == ModelKind::Speaker,
+        })
+        .collect()
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// `root` is the opened AppData root. Neither the view nor a picked filename supplies the destination or download URL.
+pub fn install(
+    root: &Path,
+    id: &str,
+    source: Option<&Path>,
+    progress: impl FnMut(Progress),
+) -> io::Result<PathBuf> {
+    let entry = MODEL_CATALOG
+        .iter()
+        .find(|entry| entry.id == id)
+        .ok_or_else(|| invalid("This model is not in the pinned catalog."))?;
+    install_artifact(root, entry, source, progress, download)
+}
+
+fn install_artifact(
+    root: &Path,
+    entry: &ModelArtifact,
+    source: Option<&Path>,
+    mut progress: impl FnMut(Progress),
+    fetch: impl FnOnce(&ModelArtifact, &mut File, &mut dyn FnMut(Progress)) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    let dir = models_directory(root)?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(false); // The host must already have opened the app-data root.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    check_directory(&dir)?;
+    let destination = dir.join(entry.filename);
+    let source = source.map(local_file).transpose()?;
+    if regular_file_exists(&destination)? {
+        let installed = destination.canonicalize()?;
+        if source.as_ref() == Some(&installed) {
+            progress(Progress::Verifying);
+            return verify(entry, &installed);
+        }
+        // A retry needs no network when the installed bytes still match. An explicit import always validates the actual file the user picked.
+        if source.is_none() {
+            progress(Progress::Verifying);
+            match verify(entry, &installed) {
+                Ok(path) => return Ok(path),
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    let mut staged = temporary_file(&dir)?;
+    match source {
+        Some(source) => {
+            let file = File::open(source)?;
+            if file.metadata()?.len() != entry.bytes {
+                return Err(invalid(
+                    "File size does not match the selected catalog model.",
+                ));
+            }
+            copy_bytes(file, staged.as_file_mut(), entry.bytes, &mut progress)?;
+        }
+        None => fetch(entry, staged.as_file_mut(), &mut progress)?,
+    }
+    staged.as_file().sync_all()?;
+    // Close the writer before verify_local reopens with read-only sharing on Windows. TempPath still owns cleanup on every error path.
+    let staged = staged.into_temp_path();
+    progress(Progress::Verifying);
+    verify(entry, &staged)?;
+    staged.persist(&destination).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    File::open(&dir)?.sync_all()?;
+    destination.canonicalize()
+}
+
+fn verify(entry: &ModelArtifact, path: &Path) -> io::Result<PathBuf> {
+    entry.verify_local(path).map_err(|e| {
+        let kind = match &e {
+            AsrError::Io(_, cause) if cause.kind() != io::ErrorKind::UnexpectedEof => cause.kind(),
+            _ => io::ErrorKind::InvalidData,
+        };
+        io::Error::new(kind, e)
+    })
+}
+
+fn temporary_file(dir: &Path) -> io::Result<NamedTempFile> {
+    // tempfile adds the user's private directory to its error chain. Surface the cause category, without exporting that path to diagnostics.
+    NamedTempFile::new_in(dir).map_err(|error| {
+        let kind = error.kind();
+        io::Error::new(kind, format!("Cannot create a private model file: {kind}."))
+    })
+}
+
+fn check_directory(dir: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || is_link(&meta) {
+        return Err(invalid("Expected a private local models directory."));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(invalid(
+                "The models directory must be private to your account.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_link(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true; // Includes directory junctions.
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+fn regular_file_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !is_link(&meta) => Ok(true),
+        Ok(_) => Err(invalid(
+            "Expected a regular file in the private model store.",
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn check_local_path(path: &Path) -> io::Result<()> {
+    if !path.is_absolute() || path.to_string_lossy().chars().any(char::is_control) {
+        return Err(invalid("Choose a local absolute path."));
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        {
+            return Err(invalid("Network and device paths are not supported."));
+        }
+    }
+    Ok(())
+}
+
+fn models_directory(root: &Path) -> io::Result<PathBuf> {
+    // --data-dir also accepts relative roots. Reject remote/device prefixes before resolving them or accessing their contents.
+    let root = std::path::absolute(root)?;
+    check_local_path(&root)?;
+    let root = root.canonicalize()?;
+    check_local_path(&root)?;
+    Ok(root.join("models"))
+}
+
+fn local_file(path: &Path) -> io::Result<PathBuf> {
+    check_local_path(path)?;
+    let path = path.canonicalize()?;
+    check_local_path(&path)?;
+    if !path.metadata()?.is_file() {
+        return Err(invalid("Choose a regular local GGUF file."));
+    }
+    Ok(path)
+}
+
+fn copy_bytes(
+    mut input: impl Read,
+    output: &mut File,
+    total: u64,
+    progress: &mut dyn FnMut(Progress),
+) -> io::Result<()> {
+    let mut buffer = [0u8; 64 * 1024];
+    let mut bytes = 0;
+    let mut last_update = Instant::now();
+    progress(Progress::Transferring { bytes, total });
+    loop {
+        let count = match input.read(&mut buffer) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            break;
+        }
+        if count as u64 > total - bytes {
+            return Err(invalid("Transfer exceeds the catalog size."));
+        }
+        output.write_all(&buffer[..count])?;
+        bytes += count as u64;
+        if bytes == total || last_update.elapsed() >= Duration::from_millis(125) {
+            progress(Progress::Transferring { bytes, total });
+            last_update = Instant::now();
+        }
+    }
+    if bytes != total {
+        return Err(invalid(
+            "Transfer ended before the catalog size was reached.",
+        ));
+    }
+    Ok(())
+}
+
+fn download(
+    entry: &ModelArtifact,
+    output: &mut File,
+    progress: &mut dyn FnMut(Progress),
+) -> io::Result<()> {
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        let windows = std::env::var_os("SystemRoot")
+            .ok_or_else(|| io::Error::other("Windows system directory unavailable."))?;
+        let mut command = Command::new(PathBuf::from(windows).join("System32/curl.exe"));
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = Command::new("curl");
+
+    // Disable user curl configuration before every other option. Only the pinned public URL is passed to curl; model paths stay in the parent.
+    let mut child = command
+        .args([
+            "--disable",
+            "--silent",
+            "--fail",
+            "--globoff",
+            "--location",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-redirs",
+            "8",
+            "--connect-timeout",
+            "30",
+            "--speed-limit",
+            "1",
+            "--speed-time",
+            "60",
+            "--",
+        ])
+        .arg(entry.url)
+        .env_remove("SSLKEYLOGFILE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| {
+            io::Error::other("Cannot start system curl. Import the local catalog file instead.")
+        })?;
+    let stdout = child.stdout.take().expect("curl stdout was piped");
+    let result = copy_bytes(stdout, output, entry.bytes, progress);
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    result?;
+    if !status.success() {
+        return Err(io::Error::other(
+            "Model download failed. Retry or import the local catalog file.",
+        ));
+    }
+    Ok(())
+}
+
+/// A download is never a selection. A separate explicit choice verifies a speaker artifact and saves its catalog ID, not an arbitrary caller-supplied path.
+pub fn select_speaker(
+    root: &Path,
+    source: &Path,
+    progress: impl FnMut(Progress),
+) -> io::Result<PathBuf> {
+    select_speaker_from(MODEL_CATALOG, root, source, progress)
+}
+
+fn select_speaker_from(
+    entries: &[ModelArtifact],
+    root: &Path,
+    source: &Path,
+    mut progress: impl FnMut(Progress),
+) -> io::Result<PathBuf> {
+    let source = local_file(source)?;
+    let size = source.metadata()?.len();
+    let mut candidates = entries
+        .iter()
+        .filter(|e| e.kind == ModelKind::Speaker && e.bytes == size);
+    let mut entry = candidates
+        .next()
+        .ok_or_else(|| invalid("Choose the speaker GGUF listed in the model catalog."))?;
+    if let Some(second) = candidates.next() {
+        progress(Progress::Verifying);
+        entry = [entry, second]
+            .into_iter()
+            .chain(candidates)
+            .find(|e| verify(e, &source).is_ok())
+            .ok_or_else(|| invalid("File does not match a catalog speaker model."))?;
+    }
+    let installed = install_artifact(root, entry, Some(&source), progress, download)?;
+    let dir = installed.parent().expect("installed model has a directory");
+    let mut reference = temporary_file(dir)?;
+    reference.as_file_mut().write_all(entry.id.as_bytes())?;
+    reference.as_file().sync_all()?;
+    reference
+        .persist(dir.join(SPEAKER_SELECTION))
+        .map_err(|e| e.error)?;
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    Ok(installed)
+}
+
+/// Worker-only restore: even a previously selected file may have been changed or removed. Never trust a path from the selection file.
+pub fn selected_speaker(root: &Path) -> io::Result<Option<PathBuf>> {
+    restore_speaker_from(MODEL_CATALOG, root)
+}
+
+fn restore_speaker_from(entries: &[ModelArtifact], root: &Path) -> io::Result<Option<PathBuf>> {
+    let dir = models_directory(root)?;
+    if let Err(e) = check_directory(&dir) {
+        return if e.kind() == io::ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(e)
+        };
+    }
+    let marker = dir.join(SPEAKER_SELECTION);
+    if !regular_file_exists(&marker)? {
+        return Ok(None);
+    }
+    let mut id = String::new();
+    File::open(marker)?.take(256).read_to_string(&mut id)?;
+    let entry = entries
+        .iter()
+        .find(|e| e.kind == ModelKind::Speaker && e.id == id)
+        .ok_or_else(|| invalid("Saved speaker selection is not in the pinned catalog."))?;
+    let file = dir.join(entry.filename);
+    if !regular_file_exists(&file)? {
+        return Err(invalid(
+            "Selected speaker model is missing. Choose it again.",
+        ));
+    }
+    verify(entry, &file).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE: ModelArtifact = ModelArtifact {
+        id: "fixture-speaker",
+        name: "Fixture",
+        kind: ModelKind::Speaker,
+        filename: "catalog.gguf",
+        url: "https://model.invalid/pinned/catalog.gguf",
+        bytes: 130004,
+        sha256: "e68ad29d28d4403db22913f19409be91d5adec2d13943cd892be5f05cbf093c5",
+    };
+
+    fn fixture() -> Vec<u8> {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.resize(130004, b'a');
+        bytes
+    }
+
+    fn no_download(_: &ModelArtifact, _: &mut File, _: &mut dyn FnMut(Progress)) -> io::Result<()> {
+        panic!("Import or verified cache hit attempted a download")
+    }
+
+    #[test]
+    fn imports_verified_bytes_under_the_catalog_filename_and_reports_progress() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("renamed file.gguf");
+        fs::write(&source, fixture()).unwrap();
+        let mut events = Vec::new();
+        let installed = install_artifact(
+            root.path(),
+            &FIXTURE,
+            Some(&source),
+            |p| events.push(p),
+            no_download,
+        )
+        .unwrap();
+        assert_eq!(
+            installed,
+            root.path()
+                .join("models/catalog.gguf")
+                .canonicalize()
+                .unwrap()
+        );
+        assert_eq!(fs::read(installed).unwrap(), fs::read(source).unwrap());
+        assert!(events.contains(&Progress::Transferring {
+            bytes: 130004,
+            total: 130004
+        }));
+        assert_eq!(events.last(), Some(&Progress::Verifying));
+        assert_eq!(fs::read_dir(root.path().join("models")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn bad_digest_short_or_long_import_preserves_previous_install() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("user.gguf");
+        let original = fixture();
+        fs::write(&source, &original).unwrap();
+        let installed =
+            install_artifact(root.path(), &FIXTURE, Some(&source), |_| {}, no_download).unwrap();
+        let mut bad_digest = original.clone();
+        *bad_digest.last_mut().unwrap() = b'b';
+        for input in [
+            bad_digest,
+            b"GGUF".to_vec(),
+            [original.as_slice(), b"!"].concat(),
+        ] {
+            fs::write(&source, &input).unwrap();
+            assert!(
+                install_artifact(root.path(), &FIXTURE, Some(&source), |_| {}, no_download)
+                    .is_err()
+            );
+            assert_eq!(fs::read(&installed).unwrap(), original);
+            assert_eq!(fs::read(&source).unwrap(), input);
+            assert_eq!(fs::read_dir(root.path().join("models")).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn verified_download_can_be_reused_offline_without_selecting_it() {
+        let root = tempfile::tempdir().unwrap();
+        let fetch = |entry: &ModelArtifact, out: &mut File, report: &mut dyn FnMut(Progress)| {
+            copy_bytes(fixture().as_slice(), out, entry.bytes, report)
+        };
+        let path = install_artifact(root.path(), &FIXTURE, None, |_| {}, fetch).unwrap();
+        let reused = install_artifact(root.path(), &FIXTURE, None, |_| {}, no_download).unwrap();
+        assert_eq!(path, reused);
+        assert_eq!(fs::read(path).unwrap(), fixture());
+        assert_eq!(selected_speaker(root.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn failed_transfer_never_publishes_even_if_the_bytes_match() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.gguf");
+        fs::write(&source, fixture()).unwrap();
+        let path =
+            install_artifact(root.path(), &FIXTURE, Some(&source), |_| {}, no_download).unwrap();
+        fs::write(&path, b"previous install").unwrap();
+        let transfer = |entry: &ModelArtifact, out: &mut File, report: &mut dyn FnMut(Progress)| {
+            copy_bytes(fixture().as_slice(), out, entry.bytes, report)?;
+            Err(io::Error::other("transport failed"))
+        };
+        assert!(install_artifact(root.path(), &FIXTURE, None, |_| {}, transfer).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"previous install");
+        assert_eq!(fs::read_dir(root.path().join("models")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn restore_requires_explicit_choice_and_still_matching_speaker_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("renamed.gguf");
+        fs::write(&source, fixture()).unwrap();
+        let entries = [
+            ModelArtifact {
+                kind: ModelKind::Speech,
+                id: "speech",
+                ..FIXTURE
+            },
+            FIXTURE,
+        ];
+        assert!(select_speaker_from(&entries[..1], root.path(), &source, |_| {}).is_err());
+        let installed = select_speaker_from(&entries, root.path(), &source, |_| {}).unwrap();
+        assert_eq!(
+            restore_speaker_from(&entries, root.path()).unwrap(),
+            Some(installed.clone())
+        );
+        let mut wrong = fixture();
+        *wrong.last_mut().unwrap() = 0;
+        fs::write(&source, &wrong).unwrap();
+        assert!(select_speaker_from(&entries, root.path(), &source, |_| {}).is_err());
+        assert_eq!(
+            restore_speaker_from(&entries, root.path()).unwrap(),
+            Some(installed.clone())
+        );
+        fs::write(&installed, wrong).unwrap();
+        assert!(restore_speaker_from(&entries, root.path()).is_err());
+        fs::write(&installed, fixture()).unwrap();
+        fs::write(root.path().join("models").join(SPEAKER_SELECTION), "speech").unwrap();
+        assert!(restore_speaker_from(&entries, root.path()).is_err());
+    }
+
+    #[test]
+    fn unknown_id_is_rejected_before_any_transfer_or_directory_creation() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(install(root.path(), "../unlisted.gguf", None, |_| {}).is_err());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn downloaded_stream_cannot_publish_wrong_digest_or_exceed_disk_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let full = fixture();
+        let mut corrupt = full.clone();
+        corrupt[64 * 1024] ^= 1;
+        for payload in [
+            corrupt,
+            b"GGUF".to_vec(),
+            [full.as_slice(), &[0; 10]].concat(),
+        ] {
+            let fetch =
+                |entry: &ModelArtifact, out: &mut File, report: &mut dyn FnMut(Progress)| {
+                    let result = copy_bytes(payload.as_slice(), out, entry.bytes, report);
+                    assert!(out.metadata()?.len() <= entry.bytes);
+                    result
+                };
+            assert!(install_artifact(root.path(), &FIXTURE, None, |_| {}, fetch).is_err());
+            assert_eq!(fs::read_dir(root.path().join("models")).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn catalog_distinguishes_speech_and_speaker_and_discloses_the_pinned_source() {
+        let rows = catalog();
+        assert_eq!(rows.len(), MODEL_CATALOG.len());
+        for entry in MODEL_CATALOG {
+            let row = rows.iter().find(|row| row.id == entry.id).unwrap();
+            assert_eq!(row.speaker, entry.kind == ModelKind::Speaker);
+            assert_eq!(row.source, entry.url);
+            assert_eq!(row.filename, entry.filename);
+            assert_eq!(row.bytes, entry.bytes);
+        }
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("unknown.gguf");
+        fs::write(&source, fixture()).unwrap();
+        assert!(select_speaker(root.path(), &source, |_| {}).is_err());
+        assert_eq!(selected_speaker(root.path()).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_store_cannot_escape_the_private_root() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), root.path().join("models")).unwrap();
+        let source = root.path().join("local.gguf");
+        fs::write(&source, fixture()).unwrap();
+        assert!(
+            install_artifact(root.path(), &FIXTURE, Some(&source), |_| {}, no_download).is_err()
+        );
+        assert!(selected_speaker(root.path()).is_err());
+        assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    }
+}

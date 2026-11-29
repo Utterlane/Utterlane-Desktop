@@ -1,0 +1,26 @@
+[package]
+name = "utterlane"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "x11", "wayland", "thread-pool", "svg", "image-without-codecs", "tokio", "advanced"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = "0.16"
+utterlane-controller = { package = "utterlane-app-controller-tests", path = "../app/headless" }
+utterlane-desktop = { path = "../desktop" }
+platform-actions = { path = "../platform-actions" }
+local-asr = { path = "../local-asr" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false

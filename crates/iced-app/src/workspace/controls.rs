@@ -1,0 +1,359 @@
+use super::Action;
+use super::artwork::Glyph;
+use super::style::{Colors, Look, border, semibold, surface};
+use iced::advanced::Renderer as _;
+use iced::advanced::{
+    Clipboard, Layout, Shell, Widget, layout, mouse, renderer,
+    widget::{Operation, Tree, operation::Focusable, tree},
+};
+use iced::keyboard::{Key, key::Named};
+use iced::widget::{Button, Text, button, container, row, text, tooltip};
+use iced::{Center, Color, Element, Event, Fill, Length, Rectangle, Renderer, Size, Theme};
+use std::borrow::Cow;
+
+/// Keep the covered page painted and its scroll/selection state intact, but omit it from pointer, keyboard, clipboard and focus operations while the navigation drawer is open.
+pub(super) fn covered<'a, M: 'a>(body: Element<'a, M>) -> Element<'a, M> {
+    struct Covered<'a, M>(Element<'a, M>);
+    impl<M> Widget<M, Theme, Renderer> for Covered<'_, M> {
+        fn tag(&self) -> tree::Tag {
+            self.0.as_widget().tag()
+        }
+        fn state(&self) -> tree::State {
+            self.0.as_widget().state()
+        }
+        fn children(&self) -> Vec<Tree> {
+            self.0.as_widget().children()
+        }
+        fn diff(&self, tree: &mut Tree) {
+            self.0.as_widget().diff(tree);
+        }
+        fn size(&self) -> Size<Length> {
+            self.0.as_widget().size()
+        }
+        fn layout(
+            &mut self,
+            tree: &mut Tree,
+            renderer: &Renderer,
+            limits: &layout::Limits,
+        ) -> layout::Node {
+            self.0.as_widget_mut().layout(tree, renderer, limits)
+        }
+        fn draw(
+            &self,
+            tree: &Tree,
+            renderer: &mut Renderer,
+            theme: &Theme,
+            style: &renderer::Style,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            viewport: &Rectangle,
+        ) {
+            self.0
+                .as_widget()
+                .draw(tree, renderer, theme, style, layout, cursor, viewport);
+        }
+    }
+    Element::new(Covered(body))
+}
+
+pub(super) fn heading<'a>(
+    label: impl Into<Cow<'a, str>>,
+    size: impl Into<iced::Pixels>,
+    color: Color,
+) -> Text<'a> {
+    text(label.into()).size(size).font(semibold()).color(color)
+}
+
+pub(super) fn body<'a>(value: impl Into<Cow<'a, str>>, color: Color) -> Text<'a> {
+    text(value.into()).size(14).color(color)
+}
+
+pub(super) fn panel<'a>(
+    content: impl Into<Element<'a, Action>>,
+    padding: f32,
+    c: Colors,
+) -> Element<'a, Action> {
+    container(content)
+        .width(Fill)
+        .padding(padding)
+        .style(surface(c.paper, c.ink, c.line, 14., 1.))
+        .into()
+}
+
+pub(super) fn line(c: Colors) -> Element<'static, Action> {
+    container(iced::widget::space())
+        .width(Fill)
+        .height(1)
+        .style(surface(c.line, c.ink, c.line, 0., 0.))
+        .into()
+}
+
+pub(super) fn hint<'a>(
+    control: Element<'a, Action>,
+    label: &'a str,
+    position: tooltip::Position,
+    c: Colors,
+) -> Element<'a, Action> {
+    tooltip(control, text(label).size(12), position)
+        .gap(5)
+        .padding(6)
+        .snap_within_viewport(true)
+        .style(surface(c.paper, c.ink, c.outline, 6., 1.))
+        .into()
+}
+
+pub(super) fn command<'a>(
+    label: &'a str,
+    glyph: Glyph,
+    action: Option<Action>,
+    c: Colors,
+) -> Element<'a, Action> {
+    let icon_color = if action.is_some() {
+        c.blue
+    } else {
+        Color { a: 0.55, ..c.blue }
+    };
+    let btn = button(
+        row![
+            glyph.icon(16., icon_color),
+            text(label).size(13).font(semibold())
+        ]
+        .align_y(Center)
+        .spacing(8),
+    )
+    .padding([8, 12])
+    .style(Look::Command.style(c));
+    activate(btn, action, c.blue)
+}
+
+pub(super) fn link<'a>(label: &'a str, action: Action, c: Colors) -> Element<'a, Action> {
+    let btn = button(
+        row![
+            text(label).size(12).font(semibold()),
+            Glyph::Arrow.icon(14., c.blue)
+        ]
+        .spacing(5)
+        .align_y(Center),
+    )
+    .padding([5, 3])
+    .style(Look::Link.style(c));
+    activate(btn, Some(action), c.blue)
+}
+
+#[derive(Default)]
+struct Focus(bool);
+
+impl Focusable for Focus {
+    fn is_focused(&self) -> bool {
+        self.0
+    }
+    fn focus(&mut self) {
+        self.0 = true;
+    }
+    fn unfocus(&mut self) {
+        self.0 = false;
+    }
+}
+
+/// Iced 0.14's Button is pointer-only. Participate in the toolkit's normal focus traversal, preserve its mouse/touch behavior, and show focus even on the permanent dark hero.
+struct KeyButton<'a, M> {
+    inner: Element<'a, M>,
+    action: Option<M>,
+    ring: Option<Color>,
+    id: Option<iced::widget::Id>,
+}
+
+pub(super) fn activate<'a, M: Clone + 'a>(
+    button: Button<'a, M>,
+    action: Option<M>,
+    ring: Color,
+) -> Element<'a, M> {
+    key_button(button, action, Some(ring), None)
+}
+
+/// Use one intention for pointer and keyboard. `None` disables the button and removes its tab stop.
+pub(crate) fn action_button<'a, M: Clone + 'a>(
+    button: Button<'a, M>,
+    action: Option<M>,
+) -> Element<'a, M> {
+    key_button(button, action, None, None)
+}
+
+/// Support explicit focus placement without implicitly activating the action.
+pub(crate) fn named_action_button<'a, M: Clone + 'a>(
+    id: &'static str,
+    button: Button<'a, M>,
+    action: Option<M>,
+) -> Element<'a, M> {
+    key_button(button, action, None, Some(id.into()))
+}
+
+fn key_button<'a, M: Clone + 'a>(
+    button: Button<'a, M>,
+    action: Option<M>,
+    ring: Option<Color>,
+    id: Option<iced::widget::Id>,
+) -> Element<'a, M> {
+    Element::new(KeyButton {
+        inner: button.on_press_maybe(action.clone()).into(),
+        action,
+        ring,
+        id,
+    })
+}
+
+impl<M: Clone> Widget<M, Theme, Renderer> for KeyButton<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Focus>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(Focus::default())
+    }
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(self.inner.as_widget())]
+    }
+    fn diff(&self, tree: &mut Tree) {
+        if self.action.is_none() {
+            tree.state.downcast_mut::<Focus>().unfocus();
+        }
+        tree.children[0].diff(self.inner.as_widget());
+    }
+    fn size(&self) -> Size<Length> {
+        self.inner.as_widget().size()
+    }
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.inner
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        op: &mut dyn Operation,
+    ) {
+        if self.action.is_some() {
+            op.focusable(
+                self.id.as_ref(),
+                layout.bounds(),
+                tree.state.downcast_mut::<Focus>(),
+            );
+        }
+        self.inner
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, op);
+    }
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        let focus = tree.state.downcast_mut::<Focus>();
+        if let Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            repeat,
+            ..
+        }) = event
+            && (matches!(key, Key::Named(Named::Enter | Named::Space))
+                || matches!(key, Key::Character(ch) if ch.as_str() == " "))
+            && modifiers.is_empty()
+            && focus.is_focused()
+            && let Some(action) = &self.action
+        {
+            if !repeat {
+                shell.publish(action.clone());
+            }
+            shell.capture_event();
+            return;
+        }
+        if focus.is_focused()
+            && matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(_))
+                    | Event::Touch(iced::touch::Event::FingerPressed { .. })
+            )
+        {
+            focus.unfocus();
+            shell.request_redraw();
+        }
+        self.inner.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.inner.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+        if tree.state.downcast_ref::<Focus>().is_focused() {
+            let primary = theme.extended_palette().primary.base;
+            // A contrasting inner stroke keeps the ring visible even on a primary-filled button whose fill matches the accent.
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: layout.bounds(),
+                    border: border(self.ring.unwrap_or(primary.color), 8., 3.),
+                    ..Default::default()
+                },
+                Color::TRANSPARENT,
+            );
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: layout.bounds().shrink(2.),
+                    border: border(primary.text, 6., 1.),
+                    ..Default::default()
+                },
+                Color::TRANSPARENT,
+            );
+        }
+    }
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.inner.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+}

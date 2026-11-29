@@ -16,3 +16,9 @@
 - [ ] **Release acceptance:** Build on all three targets and verify the design-kit journeys, keyboard and assistive technology, both themes, privacy and crash recovery on each supported desktop. Record unresolved capabilities explicitly instead of substituting browser checks.
 
 **First checkpoint:** Start, stop and recover one take from the ordinary native entry point, with the model unavailable. The supervising implementer checks the data path on each integration or at 30 minutes, whichever comes first; independent checks use isolated synthetic workspaces.
+
+## Native recovery checkpoint
+
+The ordinary Windows Iced application, launched on a private desktop with a synthetic interrupted journal, displayed the exact committed sentence and 20,000 mono frames at 16,000 Hz in both themes. This was recovery of preexisting input, not a test of physical recording. Addressed Win32 mouse messages did not establish a usable cursor for Iced on the non-input desktop. The settings window was reachable by keyboard; the recovery panel needed focusable actions before defer and review could be tested the same way. Acceptance requires the deferred ID on disk, unchanged source bytes, visible recovery after Review, and clean exit, not just a screenshot.
+
+Separate locked Windows checks cover the capture library, no-retention Lecture, managed History, duration from validated frames, and optional labeling. Linux X11 tests used synthetic protocol replies. The available WSL registration pointed to a missing filesystem, and no native macOS runtime was exercised. Neither a successful Windows build nor these protocol tests qualify another desktop. Recheck the first native recovery journey after changes to event dispatch or keyboard traversal; qualify actual capture and target-bound delivery separately on each platform.

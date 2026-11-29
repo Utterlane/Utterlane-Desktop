@@ -1,0 +1,248 @@
+//! Native Blue Harmony workspace. Views emit intentions; the host owns capture, delivery, storage and window lifetimes.
+
+mod artwork;
+mod chrome;
+mod controls;
+mod focus;
+mod guide;
+mod home;
+mod statistics;
+mod style;
+mod transcript;
+
+pub use chrome::shell;
+pub(crate) use controls::{action_button, named_action_button};
+pub(crate) use focus::reveal_focus;
+#[cfg(test)]
+pub(crate) use focus::reveal_operation;
+pub use guide::Guide;
+pub use style::theme;
+
+use iced::Element;
+use style::Colors;
+use utterlane_controller::service::WritingStatistics;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Page {
+    #[default]
+    Home,
+    History,
+    Imports,
+    Statistics,
+    Guide,
+}
+
+impl Page {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::History => "History",
+            Self::Imports => "Imports",
+            Self::Statistics => "Statistics",
+            Self::Guide => "Getting started",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Home => "Your recording workspace.",
+            Self::History => "Find a transcript and pick up where you left off.",
+            Self::Imports => "Transcribe files and folders while you keep recording.",
+            Self::Statistics => "Review usage in this local workspace.",
+            Self::Guide => "Set up the parts of Utterlane you want to use.",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Action {
+    Navigate(Page),
+    ToggleRail,
+    Settings,
+    Hud,
+    Tray,
+    StartStop,
+    Mode(String),
+    /// A retained result's stable ID, never the displayed title or a list index.
+    Open(String),
+    ImportFiles,
+    GuideComplete,
+    SettingsSection(&'static str),
+    CopyHome,
+    GuideTo(usize),
+    GuideBack,
+}
+
+pub struct ViewState {
+    pub page: Page,
+    /// Available width of the main window in logical units, not physical screen pixels.
+    pub width: f32,
+    /// Manual toggle relative to the responsive default: opens the narrow rail/drawer or collapses the wide sidebar.
+    pub expanded: bool,
+    pub mode: String,
+    pub active: bool,
+    pub can_start: bool,
+    pub capture_status: String,
+    /// Only a Home-originating take belongs in this field.
+    pub home_text: String,
+    /// Set only when a Home transcript finishes. Other capture origins do not change this flag.
+    pub home_finished: bool,
+    /// Newest first: (stable result ID, title, short detail).
+    pub history: Vec<(String, String, String)>,
+    pub notice: String,
+    /// False until the first successful catalog snapshot, so startup does not claim an empty History.
+    pub history_loaded: bool,
+    pub can_tray: bool,
+    pub model_name: String,
+    pub route_name: String,
+    pub language: String,
+    pub recognition_status: String,
+    /// Set only for a registered shortcut; rebindings replace this hint immediately.
+    pub shortcut: String,
+    pub home_status: String,
+    pub guide: Guide,
+    /// `None` means the retained-results reader has not supplied a snapshot.
+    pub statistics: Option<WritingStatistics>,
+}
+
+impl Default for ViewState {
+    fn default() -> Self {
+        Self {
+            page: Page::Home,
+            width: 1200.,
+            expanded: false,
+            mode: "Dictation".into(),
+            active: false,
+            can_start: false,
+            capture_status: String::new(),
+            home_text: String::new(),
+            home_finished: false,
+            history: Vec::new(),
+            notice: String::new(),
+            history_loaded: false,
+            can_tray: false,
+            model_name: String::new(),
+            route_name: String::new(),
+            language: String::new(),
+            recognition_status: String::new(),
+            shortcut: String::new(),
+            home_status: String::new(),
+            guide: Guide::default(),
+            statistics: None,
+        }
+    }
+}
+
+impl ViewState {
+    pub fn set_statistics(&mut self, stats: &WritingStatistics) {
+        self.statistics = Some(stats.clone());
+    }
+
+    pub fn navigate(&mut self, page: Page) {
+        self.page = page;
+        if self.width <= 880. {
+            self.expanded = false;
+        }
+    }
+
+    /// Let Escape dismiss the narrow drawer before handling workspace-level commands.
+    pub fn close_drawer(&mut self) -> bool {
+        if self.width <= 880. && self.expanded {
+            self.expanded = false;
+            return true;
+        }
+        false
+    }
+
+    fn record_enabled(&self) -> bool {
+        self.active || self.can_start
+    }
+
+    fn mode_enabled(&self) -> bool {
+        !self.active
+    }
+
+    pub fn can_copy_home(&self) -> bool {
+        self.home_finished && !self.home_text.is_empty()
+    }
+
+    fn layout(&self) -> Layout {
+        Layout::new(self.width, self.expanded)
+    }
+}
+
+#[derive(Debug, Copy, Clone)]
+struct Layout {
+    sidebar: f32,
+    drawer: bool,
+    narrow: bool,
+    mode_columns: usize,
+    stack_dashboard: bool,
+    inset: f32,
+    panel_padding: f32,
+}
+
+impl Layout {
+    fn new(width: f32, toggled: bool) -> Self {
+        let narrow = width <= 640.;
+        let compact = width <= 880.;
+        let drawer = narrow && toggled;
+        let stack_dashboard = narrow || (compact && toggled);
+        let sidebar = match (narrow, compact, toggled) {
+            (true, _, true) => 205.,
+            (true, _, false) => 0.,
+            (_, true, true) => 195.,
+            (_, true, false) | (_, false, true) => 66.,
+            _ if width <= 1100. => 190.,
+            _ => 222.,
+        };
+        Self {
+            sidebar,
+            drawer,
+            narrow,
+            mode_columns: if stack_dashboard { 3 } else { 5 },
+            stack_dashboard,
+            inset: if narrow {
+                14.
+            } else if width <= 1100. {
+                24.
+            } else {
+                (width * 0.034).clamp(18., 50.)
+            },
+            panel_padding: if width <= 1100. { 16. } else { 20. },
+        }
+    }
+}
+
+/// Body only. `shell` owns the page heading, navigation, global notice and vertical scrolling.
+pub fn page(s: &ViewState, dark: bool) -> Element<'_, Action> {
+    let c = Colors::new(dark);
+    match s.page {
+        Page::Home => home::home(s, c),
+        Page::Statistics => statistics::page(s, c),
+        Page::Guide => guide::page(s, c),
+        Page::History => home::recent(s, c, false),
+        Page::Imports => controls::command(
+            "Choose audio files…",
+            artwork::Glyph::Upload,
+            Some(Action::ImportFiles),
+            c,
+        ),
+    }
+}
+
+pub fn view<'a>(
+    s: &'a ViewState,
+    content: Option<Element<'a, Action>>,
+    dark: bool,
+) -> Element<'a, Action> {
+    shell(
+        s,
+        content.unwrap_or_else(|| page(s, dark)),
+        std::convert::identity,
+        dark,
+    )
+}
+
+#[cfg(test)]
+mod tests;

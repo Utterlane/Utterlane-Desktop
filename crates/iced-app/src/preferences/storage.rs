@@ -1,0 +1,118 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    fmt,
+    fs::File,
+    io::{self, Write},
+    path::Path,
+};
+
+// The controller owns settings.json and its in-memory copy. UI choices must never race a controller save or rewrite its vocabulary.
+pub(super) const FILE: &str = "ui-preferences.json";
+pub(super) const SCALES: [u16; 13] = [50, 55, 60, 70, 80, 90, 100, 120, 150, 175, 200, 250, 300];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl fmt::Display for ThemeChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct UiSettings {
+    pub appearance: ThemeChoice,
+    pub hud_percent: u16,
+    pub hourly_reminders: bool,
+    #[serde(with = "hotkeys")]
+    pub bindings: platform_actions::Bindings,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            appearance: ThemeChoice::System,
+            hud_percent: 100,
+            hourly_reminders: true,
+            bindings: platform_actions::Bindings::default(),
+        }
+    }
+}
+
+// Persist logical chord spellings, not platform virtual-key codes. Parse the complete triple together so valid permutations of the defaults round-trip.
+mod hotkeys {
+    use platform_actions::{Bindings, Shortcut};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(bindings: &Bindings, writer: S) -> Result<S::Ok, S::Error> {
+        Shortcut::ALL
+            .map(|s| bindings.get(s).to_string())
+            .serialize(writer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(reader: D) -> Result<Bindings, D::Error> {
+        let [record, notes, recents] = <[String; 3]>::deserialize(reader)?;
+        let chord = |value: String| value.parse().map_err(D::Error::custom);
+        Bindings::new(chord(record)?, chord(notes)?, chord(recents)?).map_err(D::Error::custom)
+    }
+}
+
+impl UiSettings {
+    pub fn read(root: &Path) -> io::Result<Option<Self>> {
+        let file = match File::open(root.join(FILE)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let settings: Self = serde_json::from_reader(file).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Cannot read {FILE}: {e}"),
+            )
+        })?;
+        if !SCALES.contains(&settings.hud_percent) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Unsupported HUD scale in UI preferences.",
+            ));
+        }
+        Ok(Some(settings))
+    }
+
+    /// Err means the new preferences were not published. Once renamed, a directory sync warning cannot undo publication or justify rolling back a registered shortcut.
+    pub fn save(self, root: &Path, previous: Option<Self>) -> io::Result<Option<io::Error>> {
+        // AppData provides the workspace's single-writer lock. Re-read before replacement: a fallback Default after a failed load must never destroy the original.
+        if Self::read(root)? != previous {
+            return Err(io::Error::other(
+                "UI preferences changed on disk. Reopen the workspace before saving.",
+            ));
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(root)?;
+        serde_json::to_writer_pretty(temp.as_file_mut(), &self)?;
+        temp.write_all(b"\n")?;
+        temp.as_file().sync_all()?;
+        if previous.is_some() {
+            temp.persist(root.join(FILE))?;
+        } else {
+            temp.persist_noclobber(root.join(FILE))?;
+        }
+        #[cfg(unix)]
+        let warning = File::open(root)
+            .and_then(|directory| directory.sync_all())
+            .err();
+        #[cfg(not(unix))]
+        let warning = None;
+        Ok(warning)
+    }
+}
