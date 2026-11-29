@@ -115,6 +115,36 @@ fn original_v1_inline_pcm_and_explicit_stop_still_open_without_conversion() {
 }
 
 #[test]
+fn unknown_entry_preserves_verified_export_but_blocks_discard() {
+    let root = Sandbox::new();
+    let store = Store::open(&root.0).unwrap();
+    capture(&store).finish().unwrap();
+    let dir = root.0.join("capture-meeting-1.parts");
+    let unknown = dir.join(".DS_Store");
+    fs::write(&unknown, b"not a capture part").unwrap();
+
+    assert_content(&mut store.recover("meeting-1").unwrap());
+    assert!(store.discard("meeting-1").is_err());
+    assert_eq!(fs::read(unknown).unwrap(), b"not a capture part");
+    assert!(dir.join("part-0.wav").is_file());
+    assert!(root.0.join("capture-meeting-1.ulc").is_file());
+    assert_content(&mut store.recover("meeting-1").unwrap());
+}
+
+#[test]
+fn extra_numbered_part_does_not_inherit_the_stop_or_enter_the_export() {
+    let root = Sandbox::new();
+    let store = Store::open(&root.0).unwrap();
+    capture(&store).finish().unwrap();
+    let dir = root.0.join("capture-meeting-1.parts");
+    fs::copy(dir.join("part-0.wav"), dir.join("part-9.wav")).unwrap();
+    let mut recovered = store.recover("meeting-1").unwrap();
+    assert_eq!(recovered.summary().state, State::Interrupted);
+    assert!(matches!(recovered.summary().tail, Tail::Damaged(_)));
+    assert_content(&mut recovered);
+}
+
+#[test]
 fn extra_audio_after_an_otherwise_clean_stop_is_not_a_complete_recording() {
     let root = Sandbox::new();
     let store = Store::open(&root.0).unwrap();

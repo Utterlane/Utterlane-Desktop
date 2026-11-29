@@ -20,6 +20,16 @@ fn part_name(number: u32) -> String {
     format!("part-{number}.wav")
 }
 
+fn part_number(name: &std::ffi::OsStr) -> Option<u32> {
+    let name = name.to_str()?;
+    let number = name
+        .strip_prefix("part-")?
+        .strip_suffix(".wav")?
+        .parse()
+        .ok()?;
+    (name == part_name(number)).then_some(number)
+}
+
 /// Only canonical numbered WAV names belong to the capture. Do not follow links or remove unrecognized contents even after explicit discard.
 pub(super) fn files(dir: &Path, discarding: bool) -> io::Result<Vec<(u32, PathBuf)>> {
     if !directory_exists(dir)? {
@@ -33,18 +43,8 @@ pub(super) fn files(dir: &Path, discarding: bool) -> io::Result<Vec<(u32, PathBu
         if discarding && name == DISCARD_MARK {
             continue;
         }
-        let number = name
-            .to_str()
-            .and_then(|s| {
-                s.strip_prefix("part-")?
-                    .strip_suffix(".wav")?
-                    .parse::<u32>()
-                    .ok()
-            })
+        let number = part_number(&name)
             .ok_or_else(|| invalid("unrecognized entry in capture part directory"))?;
-        if name.to_str() != Some(&part_name(number)) {
-            return Err(invalid("noncanonical capture part name"));
-        }
         parts.push((number, entry.path()));
     }
     parts.sort_unstable_by_key(|(n, _)| *n);
@@ -142,9 +142,22 @@ impl<'a> Reader<'a> {
 
     pub(super) fn fully_accounted(&mut self) -> io::Result<bool> {
         let count = self.current.as_ref().map_or(0, |(n, _)| u64::from(*n) + 1);
-        Ok(!self.leftover
-            && self.current_exhausted()?
-            && files(self.dir, false)?.len() as u64 == count)
+        if self.leftover || !self.current_exhausted()? {
+            return Ok(false);
+        }
+        if !directory_exists(self.dir)? {
+            return Ok(count == 0);
+        }
+        // An unexplained entry prevents certifying Stop, but cannot invalidate PCM and text already checked against the index. Do not open it. Discard still preflights the strict inventory.
+        let mut seen = 0u64;
+        for entry in fs::read_dir(self.dir)? {
+            let entry = entry?;
+            if !part_number(&entry.file_name()).is_some_and(|n| u64::from(n) < count) {
+                return Ok(false);
+            }
+            seen += 1;
+        }
+        Ok(seen == count)
     }
 
     /// Missing or torn sample bytes mark the end of the verified prefix. Other OS errors (such as permissions or media removal) propagate rather than presenting them as permanent data loss.
