@@ -21,6 +21,8 @@ With Rust and Cargo installed, run `cargo run --manifest-path crates/desktop/Car
 | Transcribe or keep the recording | `transcribe TAKE_ID` starts local recognition; closing the command keeps the recording and does not start a job |
 | Save recoverable audio elsewhere | `export TAKE_ID "NEW.wav"` (never overwrites an existing file) |
 | Import WAV files and read committed text | `import "FILE_OR_FOLDER"`, `jobs`, `result JOB_ID` |
+| Set the Markdown Notes destination | `notes configure notebook "EXISTING.md" [PREFIX [SEPARATOR]]` or `notes configure folder "DIR" [PREFIX]`; `{date}` and `{time}` refer to capture start |
+| Record a Markdown note | `notes record`; `notes text TAKE_ID` reads the prepared note if the destination rejects delivery |
 
 The source journal remains in the private workspace until explicitly discarded. `discard TAKE_ID --confirm` removes that journal, including its committed segments; it does not remove previously exported files or a separate transcription result. An imported file must remain available until its job succeeds. A retry of the same saved take reuses its job and any committed result.
 
