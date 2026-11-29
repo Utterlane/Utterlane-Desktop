@@ -2,7 +2,7 @@
 
 Utterlane is a local-first desktop transcription application under development. Its accepted interaction design covers Dictation, Markdown Notes, speaker-labelled Meetings, Lecture captions from computer audio and optional microphones, and a reserved Agentic mode that currently follows the Dictation path.
 
-- [Open the approved mockup](docs/mockup-design/README.md). Run it locally to explore the whole workspace with synthetic audio and transcripts.
+- [Open the revised desktop mockup](docs/mockup-design/README.md). Explore the Blue Harmony HUD with sample audio and transcripts, or compare it with the linked approved baseline.
 - [Desktop design kit](docs/design-kit/README.md). Use this reference when building a screen, a dialog or an overlay.
 - [Core values](CORE_VALUES.md). These are requirements, including preserving recoverable audio and text after interruption.
 - [Utterlane for Android](https://github.com/lrq3000/Utterlane) is a separate implementation with shared product values.
