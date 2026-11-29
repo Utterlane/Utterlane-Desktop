@@ -26,6 +26,10 @@ tempfile = "3"
 debug = 0
 incremental = false
 
+# Home paints its SVG artwork and gradients in software. Keep that pixel loop optimized on high-DPI displays even when debugging application code.
+[profile.dev.package.tiny-skia]
+opt-level = 2
+
 [profile.test]
 debug = 0
 incremental = false
