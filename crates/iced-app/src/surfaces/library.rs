@@ -654,6 +654,20 @@ pub fn detail(app: &App) -> Element<'_, Message> {
         .wrap(),
     );
 
+    if !has_text && d.can_retry_archive {
+        let ready = app.session_results.iter().any(|(id, _)| id == &d.id);
+        let (label, action) = if ready {
+            ("Open session transcript", Message::OpenQueued(d.id.clone()))
+        } else {
+            ("Transcribe retained audio for this session", Message::RecoverArchived(d.id.clone()))
+        };
+        transcript = transcript.push(command(
+            label,
+            Look::Secondary,
+            Some(action),
+        ));
+    }
+
     let mut audio = column![strong("Audio", 18.)].spacing(8);
     if has_audio {
         let mut tracks = row![].spacing(8);

@@ -94,6 +94,12 @@ pub struct RetainedStatus {
     pub next_expiry: Option<u64>,
 }
 
+impl RetainedStatus {
+    pub fn can_retry_archived_take(&self) -> bool {
+        self.completed && self.text_was_disabled && self.audio_tracks.contains(&0)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {

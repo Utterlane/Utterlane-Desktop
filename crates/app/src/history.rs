@@ -523,14 +523,14 @@ pub(crate) fn run_reader(
         if let Some(id) = detail
             && !stopped.load(Ordering::Relaxed)
         {
-            let tracks = retention::status(root, &id, now())
+            let assets = retention::status(root, &id, now())
                 .ok()
                 .flatten()
-                .map(|s| s.audio_tracks)
                 .unwrap_or_default();
             let _ = ui.send(Update::HistoryAudio {
                 id: id.clone(),
-                tracks,
+                session_retry: id.starts_with("take-") && assets.can_retry_archived_take(),
+                tracks: assets.audio_tracks,
             });
             // Existing annotations are optional and are never a reason to withhold the already-delivered plain detail.
             if id.starts_with("take-meeting-")

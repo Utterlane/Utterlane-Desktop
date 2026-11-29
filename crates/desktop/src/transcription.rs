@@ -291,7 +291,10 @@ fn check_wav(path: &Path) -> io::Result<fs::Metadata> {
     {
         return Err(invalid("Only regular .wav files are supported."));
     }
-    let mut file = File::open(path)?;
+    inspect_wav(&mut File::open(path)?)
+}
+
+fn inspect_wav(file: &mut File) -> io::Result<fs::Metadata> {
     let metadata = file.metadata()?;
     let mut riff = [0; 12];
     file.read_exact(&mut riff)?;
@@ -356,6 +359,12 @@ pub struct JobStore {
     root: PathBuf,
     jobs: PathBuf,
     cancellation: Cancellation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SessionAudio {
+    Journal,
+    RetainedPrimary,
 }
 
 impl JobStore {
@@ -666,7 +675,7 @@ impl JobStore {
         id: &str,
         vocabulary: &Vocabulary,
         requested: Option<RetentionPolicy>,
-        session_model: Option<&EngineSelection>,
+        session_model: Option<(&EngineSelection, SessionAudio)>,
     ) -> io::Result<JobResult> {
         self.cancellation.check()?;
         let dir = self.directory(id)?;
@@ -674,7 +683,7 @@ impl JobStore {
         let mut manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
         let now = unix_now()?;
         let managed = retention::status(&self.root, id, now)?;
-        if let Some(selection) = session_model {
+        if let Some((selection, _)) = session_model {
             if !managed.as_ref().is_some_and(|s| s.completed && s.text_was_disabled)
                 || !matches!(&manifest.source, JobSource::Take(take) if format!("take-{take}") == id)
             {
@@ -751,6 +760,18 @@ impl JobStore {
                 let engine = manifest.selection.engine(&self.cancellation)?;
                 (engine.transcribe_wav(path).map_err(io::Error::other)?, None)
             }
+            JobSource::Take(_) if matches!(session_model, Some((_, SessionAudio::RetainedPrimary))) => {
+                // Only track zero belongs to the primary recognition route. Recheck the receipt and expiry at use, even if the detail view is stale.
+                let mut audio = retention::open_audio(&self.root, id, 0, unix_now()?)?
+                    .ok_or_else(|| invalid("The retained primary audio is unavailable or has expired."))?;
+                inspect_wav(&mut audio)?;
+                let engine = manifest.selection.engine(&self.cancellation)?;
+                let words = engine.transcribe_wav_file(audio).map_err(io::Error::other)?;
+                if !retention::status(&self.root, id, unix_now()?)?.is_some_and(|s| s.can_retry_archived_take()) {
+                    return Err(invalid("The retained primary audio expired or was removed during transcription."));
+                }
+                (words, None)
+            }
             JobSource::Take(take_id) => {
                 let mut recovered = Store::open(&self.root)?.recover(take_id)?;
                 let summary = recovered.summary();
@@ -823,7 +844,11 @@ impl JobStore {
 
     /// Explicit, read-only recovery from the original journal. A timed-out History window is not permission to recreate its former text.
     pub fn recover_for_session(&self, id: &str, vocabulary: &Vocabulary, selection: &EngineSelection) -> io::Result<JobResult> {
-        self.run_inner(id, vocabulary, None, Some(selection))
+        self.recover_session_audio(id, vocabulary, selection, SessionAudio::Journal)
+    }
+
+    pub fn recover_session_audio(&self, id: &str, vocabulary: &Vocabulary, selection: &EngineSelection, source: SessionAudio) -> io::Result<JobResult> {
+        self.run_inner(id, vocabulary, None, Some((selection, source)))
     }
 
     /// Explicitly start a detached-from-capture worker. Retain the handle to receive its result or error; dropping a handle does not cancel a job.

@@ -182,7 +182,12 @@ impl CrispAsr {
 
     /// Transcribe one finalized RIFF/WAVE file. The source is opened read-only and never handed to the engine by pathname.
     pub fn transcribe_wav(&self, path: impl AsRef<Path>) -> Result<String, AsrError> {
-        self.transcribe(Input::Wav(open_wav(path.as_ref())?))
+        self.transcribe_wav_file(open_wav(path.as_ref())?)
+    }
+
+    /// Decode the already opened local file (e.g. an expiry-checked archive) without reopening its pathname or making a temporary audio copy.
+    pub fn transcribe_wav_file(&self, file: File) -> Result<String, AsrError> {
+        self.transcribe(Input::Wav(validate_wav(file)?))
     }
 
     /// Transcribe one window of interleaved signed PCM16. Pass the decoded sample rate (Hz) and channel count; CrispASR handles mixing and resampling. No intermediate audio file is written. A response exceeding 8 KiB (including CLI framing) fails the window without returning a partial caption. Use `transcribe_wav` for complete files.
@@ -228,7 +233,11 @@ fn open_wav(path: &Path) -> Result<File, AsrError> {
     {
         return Err(AsrError::InvalidAudio("Select a regular WAV file."));
     }
-    let mut file = File::open(path).map_err(|e| AsrError::Io("Open WAV", e))?;
+    File::open(path).map_err(|e| AsrError::Io("Open WAV", e))
+}
+
+fn validate_wav(mut file: File) -> Result<File, AsrError> {
+    file.rewind().map_err(|e| AsrError::Io("Rewind WAV", e))?;
     let len = file
         .metadata()
         .map_err(|e| AsrError::Io("Inspect WAV", e))?
