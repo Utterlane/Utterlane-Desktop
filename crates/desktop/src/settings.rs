@@ -18,6 +18,8 @@ pub struct Settings {
     pub idle_unload_minutes: Option<u32>,
     pub final_decode: bool,
     pub vocabulary: Vec<(String, String)>,
+    /// None until the user explicitly chooses an existing external notebook or folder.
+    pub notes: Option<crate::notes::NotesPreferences>,
 }
 
 impl Default for Settings {
@@ -33,6 +35,7 @@ impl Default for Settings {
             idle_unload_minutes: Some(20),
             final_decode: false,
             vocabulary: Vec::new(),
+            notes: None,
         }
     }
 }

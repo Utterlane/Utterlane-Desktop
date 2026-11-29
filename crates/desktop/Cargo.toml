@@ -9,6 +9,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 regex = "1"
+chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 capture-store = { path = "../capture-store" }
 utterlane-audio-input = { path = "../audio-input" }
 local-asr = { path = "../local-asr" }
