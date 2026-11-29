@@ -88,6 +88,58 @@ fn overflow_is_terminal_and_queued_prefix_is_still_delivered() {
 }
 
 #[test]
+fn stalled_writer_measures_the_unacknowledged_pcm_tail() {
+    // A real device may have additional unseen samples. This measures only the PCM supplied to our callback and accepted into its queue, with storage deliberately stalled.
+    let (release, wait) = mpsc::channel();
+    let (sent, received) = mpsc::channel();
+    let (report, drained) = mpsc::channel();
+    let format = InputFormat {
+        sample_rate: 48_000,
+        channels: 2,
+    };
+    let mut blocked = Some(wait);
+    let session = launch(
+        move |mut input| {
+            let block = [1_i16; BLOCK_SAMPLES];
+            let mut pending_frames: u64 = 0;
+            for _ in 0..=BLOCK_COUNT {
+                input.push(format, &block);
+                if input.state.error().is_some() {
+                    break;
+                }
+                pending_frames += (block.len() / usize::from(format.channels)) as u64;
+            }
+            sent.send(pending_frames).unwrap();
+            Ok(input)
+        },
+        move |format, pcm| {
+            if let Some(wait) = blocked.take() {
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            report
+                .send(pcm.len() / usize::from(format.channels))
+                .unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+    let pending = received.recv().unwrap();
+    assert_eq!(session.accepted_frames(), 0);
+    assert_eq!(session.status(), InputStatus::Failed(InputError::Overrun));
+    release.send(()).unwrap();
+    assert_eq!(session.stop(), Err(InputError::Overrun));
+    assert_eq!(
+        pending,
+        drained.into_iter().map(|frames| frames as u64).sum::<u64>()
+    );
+    assert!(pending > 0 && pending * 4 <= 512 * 1024);
+    println!(
+        "Stalled storage: {pending} unacknowledged frames, {:.3} s at 48 kHz stereo; device buffers excluded.",
+        pending as f64 / 48_000.0
+    );
+}
+
+#[test]
 fn incomplete_native_frame_preserves_all_complete_frames_and_fails() {
     let (out, received) = mpsc::channel();
     let session = launch(
