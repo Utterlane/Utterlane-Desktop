@@ -10,6 +10,12 @@ Before starting any task, agents **must read [CORE_VALUES.md](CORE_VALUES.md) in
 - Evaluate changes against the complete user workflow and the relevant values. Protect user input, correctness, privacy, and recoverability when values compete; prefer removing redundant work to removing information.
 - Explain material trade-offs or conflicts with these values when proposing or reviewing a change, and seek an approach that preserves them. Existing behavior is not a reason to perpetuate a conflict with the intended direction.
 
+## Mandatory: Read and maintain deliberate differences
+
+Before starting any task, read [deliberate-differences.md](deliberate-differences.md) in full alongside the core values. Apply the recorded decisions when planning, implementing and reviewing Desktop behavior.
+
+Whenever a human maintainer explicitly makes or approves a strategic decision that introduces, changes or retires a Desktop–Mobile difference, update the list in the same change. State the behavior on each platform and the reason for the difference, when known. At each relevant milestone review, check that the list still reflects those decisions. A proposal, bug or temporary implementation gap is not a deliberate difference; if human approval is unclear, seek confirmation before recording it as policy.
+
 ## Interface changes
 
 The production desktop application uses Rust and Iced on Windows, Linux and macOS. Use CrispASR for local speech recognition and retain the independent optional speaker-labeling stage. Do not add an alternative transcription runtime for individual Parakeet variants. Select features by the loaded model's capabilities; the approved browser mockup remains a design reference.

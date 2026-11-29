@@ -14,7 +14,7 @@ Mobile captures signed PCM16, normally at 16 kHz mono. Its [ordinary recording w
 
 - **Selected: lossless working audio, optional compressed live History.** Include both Mobile compressed formats when a working encoder is available. Never make a lossy speech codec the only input to initial recognition: encoder delay, unsupported hardware or failed finalization must not cost the user speech. Keep compression off by default, independent of audio retention.
 - **WAV/M4A only** is simpler, but misses the requested smaller AMR option. **Encode directly into the final compressed file** avoids some disk use, but couples capture and crash recovery to encoder and container finalization. **Keep the existing `.ulc` format for all new audio** would preserve checksums but would not meet the requested on-disk format. Keep checksum and commit metadata alongside WAV instead of duplicating audio.
-- **Always reference imported files.** Do not copy an import to make it durable, cache a decoded WAV, or transcode it into a History asset. This explicitly supersedes older Desktop import-copy limits in the prototype/design kit. Leave the approved browser mockup identifiable as the previous reference. See [known differences](../../../known%20differences.md).
+- **Always reference imported files.** Do not copy an import to make it durable, cache a decoded WAV, or transcode it into a History asset. This explicitly supersedes older Desktop import-copy limits in the prototype/design kit. Leave the approved browser mockup identifiable as the previous reference. See [deliberate differences](../../../deliberate-differences.md).
 
 ## Implementation and acceptance boundaries
 

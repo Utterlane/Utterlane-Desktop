@@ -21,7 +21,7 @@ Protect against five cases: an external file replaced at the same path; expiry d
 - [ ] In `crates/desktop/tests/retention.rs` and the controller, demonstrate that a PCM WAV queued with audio retention on produces text or a session result, but no `track-0.wav`, staged audio, or owned audio entry. Add moved/replaced original and external-file-survives-deletion checks. Run the focused tests before changing code.
 - [ ] In `crates/desktop/src/transcription.rs` and `crates/app/src/service.rs`, preserve `JobSource::File(PathBuf)` and the submitted file identity. Remove import-archive scheduling, including on retry. Keep the `Take` path independent. Preserve existing authorized legacy assets until their normal deletion or expiry.
 - [ ] In the controller History detail and `crates/iced-app/src/surfaces/library.rs`, render the selectable absolute source path for imported text, including missing files. Gate **Open original** on the verified reference. Retain the path in an immediate session result when text retention is off. Live tracks retain their own controls. Remove import-copy settings from the active native UI.
-- [ ] Run locked/offline Desktop, controller and Iced checks. Verify the actual result surface, no audio files under app data, and unchanged source bytes. Commit the behavior with the regression and the known-differences entry.
+- [ ] Run locked/offline Desktop, controller and Iced checks. Verify the actual result surface, no audio files under app data, and unchanged source bytes. Check the behavior against [the approved import decision](../../../deliberate-differences.md).
 
 ### Task 2: Live working audio as recoverable WAV parts
 
