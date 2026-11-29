@@ -43,7 +43,7 @@ def check(browser, url, permission, *, check_signal=True):
 
 def check_shortcuts(page):
     page.evaluate("window.addEventListener('keydown', event => { window.shortcutConsumed = event.defaultPrevented; })")
-    for chord in ("Alt+Shift+F8", "Control+Shift+Space", "Control+Alt+Space", "Meta+Control+Space", "Space"):
+    for chord in ("Alt+Shift+F8", "Alt+Shift+F10", "Control+Shift+Space", "Control+Alt+Space", "Meta+Control+Space", "Space"):
         page.keyboard.press(chord)
         assert not page.evaluate("shortcutConsumed"), chord
         assert not page.evaluate("studio.live"), chord
@@ -57,7 +57,7 @@ def check_shortcuts(page):
     page.keyboard.press("Control+Space")
     assert not page.evaluate("studio.live")
     page.clock.run_for(4200)
-    page.keyboard.press("Alt+Shift+F10")
+    page.keyboard.press("Alt+Shift+v")
     expect(page.get_by_role("dialog")).to_contain_text("Recent transcripts")
     page.keyboard.press("Escape")
 

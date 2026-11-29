@@ -80,7 +80,7 @@ class RetentionTest(unittest.TestCase):
         return self.main.locator("#studio-record-list button")
 
     def recents(self):
-        self.page.keyboard.press("Alt+Shift+F10")
+        self.page.keyboard.press("Alt+Shift+v")
         expect(self.dialog.get_by_role("heading", name="Recent transcripts")).to_be_visible()
 
     def playable(self, count=1):
@@ -117,7 +117,7 @@ class RetentionTest(unittest.TestCase):
         expect(self.dialog.locator("audio")).to_have_count(0)
         self.close()
         self.recents()
-        self.dialog.get_by_role("button").filter(has_text="Rain on glass").click()
+        self.dialog.get_by_role("button", name="From inside the greenhouse", exact=False).click()
         expect(self.dialog).to_contain_text("From inside the greenhouse")
 
     def test_audio_only_history_and_temporary_transcript_with_same_id(self):
@@ -133,7 +133,7 @@ class RetentionTest(unittest.TestCase):
         self.main.get_by_role("searchbox").fill(ORCHARD_TEXT)
         expect(self.rows()).to_have_count(0)
         self.recents()
-        expect(self.dialog.locator("[data-recents]")).not_to_contain_text("Orchard walk")
+        expect(self.dialog.locator("[data-recents]")).not_to_contain_text(ORCHARD_TEXT)
         self.close()
         self.go("Home")
         expect(self.main).not_to_contain_text(ORCHARD_TEXT)
@@ -221,7 +221,7 @@ class RetentionTest(unittest.TestCase):
         self.take("Dictation")
         self.finish()
         self.recents()
-        self.dialog.get_by_role("button").filter(has_text="A quick follow-up").click()
+        self.dialog.get_by_role("button", name="I have added the revised map", exact=False).click()
         expect(self.dialog).to_contain_text("I have added the revised map")
         expect(self.dialog).not_to_contain_text("Let us meet")
         self.close()
@@ -256,7 +256,7 @@ class RetentionTest(unittest.TestCase):
         self.go("Home")
         expect(self.main).not_to_contain_text("Orchard walk")
         self.recents()
-        expect(self.dialog.locator("[data-recents]")).not_to_contain_text("Orchard walk")
+        expect(self.dialog.locator("[data-recents]")).not_to_contain_text(ORCHARD_TEXT)
         self.close()
         self.import_history()
         self.rows().first.click()
@@ -309,9 +309,15 @@ class RetentionTest(unittest.TestCase):
         self.finish()
         self.recents()
         expect(self.dialog).to_contain_text(ORCHARD_TEXT)
+        search = self.dialog.get_by_role("searchbox")
+        search.fill("footbridge")
         self.page.clock.fast_forward(3_600_000)
         expect(self.dialog).not_to_contain_text(ORCHARD_TEXT)
-        expect(self.dialog).to_contain_text("The listening garden")
+        expect(search).to_have_value("footbridge")
+        expect(search).to_be_focused()
+        expect(self.dialog).to_contain_text("No matching transcripts")
+        search.fill("")
+        expect(self.dialog).to_contain_text("The garden sounds different")
 
     def test_pending_windows_only_shorten_and_long_windows_keep_their_deadline(self):
         self.retention(True, True)

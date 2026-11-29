@@ -24,6 +24,7 @@
     search:'<circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/>',monitor:'<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v3m-5 1h10"/>',
     overlay:'<rect x="2" y="4" width="20" height="15" rx="2"/><rect x="11" y="11" width="8" height="5" rx="1"/>',
     window:'<rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M3 9h18"/>',
+    keyboard:'<rect x="2" y="6" width="20" height="13" rx="2"/><path d="M5 10h1m3 0h1m3 0h1m3 0h1M6 14h1m3 0h7"/>',
     rail:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
     book:'<path d="M12 6q-5-4-10-2v14q6-2 10 2 4-4 10-2V4q-5-2-10 2zm0 0v14"/>',
     shield:'<path d="m12 2 8 3v7q0 6-8 10-8-4-8-10V5z"/><path d="m8 11 3 3 5-5"/>',
@@ -80,7 +81,7 @@
   settingsEntry.setAttribute('aria-haspopup','dialog');
   settingsEntry.setAttribute('aria-controls',settings.id);
   $('settings-close').innerHTML=icon('x');
-  const sections = { General:'settings', 'Floating controls':'overlay', 'Recording reminders':'clock', 'Capture modes':'audio', Models:'layers', Vocabulary:'book', 'Audio routes':'headphones', Engine:'monitor', 'Storage & privacy':'shield' };
+  const sections = { General:'settings', Hotkeys:'keyboard', 'Floating controls':'overlay', 'Recording reminders':'clock', 'Capture modes':'audio', Models:'layers', Vocabulary:'book', 'Audio routes':'headphones', Engine:'monitor', 'Storage & privacy':'shield' };
   $('settings-nav').innerHTML = Object.entries(sections).map(([name,glyph]) => `<button class="settings-section" data-settings-section="${esc(name)}">${icon(glyph)}${esc(name)}</button>`).join('');
   let settingsSection=null, invoker=null, lastSettingsHTML=null, lastWorkspaceHTML=null;
   let page='Home',toastTimer;
@@ -107,7 +108,7 @@
     return `<section class="capture ${s.live?'live':''}" aria-label="Capture">${art}<div class="capturebody">
       <div class="readiness"><i class="dot"></i>${s.live?'Sample capture active':s.pending?'Finalizing in background':'Ready on this device'}</div>
       <h2>${s.live?'Listening…':style[3]}</h2><p>${s.live||s.pending?esc(s.homeCaption()):style[4]}</p>
-      <div class="captureactions"><button class="record" data-act="record">${icon(s.live?'stop':'mic')}${s.live?'Stop recording':'Start recording'}</button><span class="keys" aria-label="Control Space"><kbd>Ctrl</kbd><kbd>Space</kbd></span></div>
+      <div class="captureactions"><button class="record" data-act="record">${icon(s.live?'stop':'mic')}${s.live?'Stop recording':'Start recording'}</button><span class="keys" aria-label="${esc(hotkeys.label('record'))}">${hotkeys.keys('record')}</span></div>
       </div></section>
       <section class="modearea"><div class="sectionhead"><h2>Capture mode</h2><button class="linkbtn" data-go="Capture modes">Configure modes ${icon('arrow')}</button></div><div class="modestrip">${modeButtons}</div></section>
       ${window.homeDemo.render()}
