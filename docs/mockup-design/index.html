@@ -26,6 +26,11 @@
   <section id="desk" aria-label="Simulated desktop" hidden><div class="deskmessage"><strong>Utterlane is in the tray.</strong><p>The main window is tucked away. Try the floating HUD or restore the workspace.</p><button class="btn" data-act="hud">Show HUD</button></div><footer><span>Desktop preview</span><button class="btn" data-act="restore"><img src="utterlane-icon.png" alt=""> Restore Utterlane</button></footer></section>
   <dialog id="modal" aria-labelledby="modal-title"><div class="dialoghead"><h2 id="modal-title"></h2><button class="iconbtn" data-act="close" aria-label="Close dialog"></button></div><div id="modal-content"></div></dialog>
   <div id="toast" role="status" aria-live="polite" hidden></div>
+  <section id="recording-reminder" class="panel" aria-label="Recording reminder" hidden>
+    <strong>Recording reminder</strong>
+    <p role="status"></p>
+    <div class="toolrow"><button class="btn slim" data-act="studio-reminder-stop">Stop recording</button><button class="btn slim" data-act="studio-reminder-dismiss">Dismiss</button></div>
+  </section>
   <script src="hud.js"></script>
   <script src="studio.js"></script>
   <script src="settings.js"></script>

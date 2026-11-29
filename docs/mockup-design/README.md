@@ -8,10 +8,13 @@ Open [index.html](index.html) from a local checkout in a browser. All scripts, s
 
 - On Home choose **Notes**, start and stop a sample, then open its recent transcript to view the in-memory Markdown note. In **Dictation**, start a second take while the first is finishing to try appending or keeping it separate. **Getting started** opens the guided first-run experience.
 - On launch, the idle HUD is a movable green dot. Hover, focus or click it to reveal the controls, or start recording from the workspace or shortcut. After finishing, the HUD returns to the dot once pointer and keyboard interaction ends. In Settings, turn off **Collapse idle HUD to a green dot** to keep the idle controls expanded.
-- While recording, look for the red Record control to show a stop square, a centered gradient waveform with 64 rounded white bars, and two rolling lines of sample captions. Recents and Hide stay at the top right. Hiding the HUD does not stop the take; **Show HUD** brings it back.
+- The expanded HUD fits on one line: the mode name sits inside the gradient waveform. Only decoded words add one or two caption lines during ordinary recording. The green dot returns to the center of the single-line bar. In Settings, **HUD scale** enlarges or reduces text, icons and waveform together in fixed steps from 50% to 300%; the default is 100%.
+- Leave a take running for eleven seconds to see the silence warning: the sample goes quiet at 0:06 and resumes at 0:14. Alternatively, use **Capture modes → Silence sample input**. Hiding the HUD does not stop the take. Settings also offers a test of the default-on hourly reminder; desktop delivery requires browser permission, with an in-app fallback.
 - Drag the grip to move or any edge or corner to resize. With the move grip focused, arrows move and Shift+arrows resize. Compact and Lecture start at 400 and 540 CSS px respectively; the 260 px minimum yields to a narrower available workspace.
 
-The waveform animation, transcripts and destinations are samples. Settings and takes live only in this page; reloading resets the demonstration. The prototype does not perform recognition, save audio, or exercise native crash recovery.
+The waveform, transcripts, playback clips and destinations are samples. Settings and takes live only in this page; reloading resets the demonstration. The prototype does not capture microphone audio, perform recognition or exercise native crash recovery.
+
+**Try import retention:** In **Settings → Storage & privacy**, leave transcript retention on and enable audio retention. Choose independent time windows and optional maximum imported duration or size. Queue a sample folder in **Imports**, then visit **History → Imports**. Eligible entries offer sample playback; over-limit audio does not prevent a transcript from appearing. Live recordings ignore both import limits. Playback uses short, labeled synthetic clips.
 
 ## Artwork
 

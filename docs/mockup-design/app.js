@@ -86,7 +86,7 @@
   }
   function home(){
     const s=window.studio,p=window.prefs,m=s.mode,style=modeStyles[m];
-    const row=r=>`<button class="recordrow" data-record="${esc(r.id)}">${mark(r.mode)}<span class="recordline"><span class="recordname">${esc(r.title)}</span><span class="recordmeta">${esc(r.text||r.mode)}</span></span><span class="rowtime">${esc(r.time)}<small>${esc(r.duration)}</small></span>${icon('chevron')}</button>`;
+    const row=r=>`<button class="recordrow" data-record="${esc(r.id)}">${mark(r.mode)}<span class="recordline"><span class="recordname">${esc(r.title)}</span><span class="recordmeta">${r.mode==='Import'?'Import · ':''}${esc(r.text)}</span></span><span class="rowtime">${esc(r.time)}<small>${esc(r.duration)}</small></span>${icon('chevron')}</button>`;
     const setup=(glyph,label,value,where)=>`<button class="setuprow" data-go="${where}">${icon(glyph)}<span><small>${label}</small><b>${esc(value)}</b></span>${icon('chevron')}</button>`;
     const modeButtons=s.modes.map(name=>`<button class="modeitem" data-mode="${name}" aria-pressed="${m===name}" ${s.live?'disabled':''}>${mark(name)}${name}</button>`).join('');
     return `<section class="capture ${s.live?'live':''}" aria-label="Capture">${art}<div class="capturebody">
@@ -95,7 +95,7 @@
       <div class="captureactions"><button class="record" data-act="record">${icon(s.live?'stop':'mic')}${s.live?'Stop recording':'Start recording'}</button><span class="keys" aria-label="Alt Shift F8"><kbd>Alt</kbd><kbd>Shift</kbd><kbd>F8</kbd></span></div>
       </div></section>
       <section class="modearea"><div class="sectionhead"><h2>Capture mode</h2><button class="linkbtn" data-go="Capture modes">Configure modes ${icon('arrow')}</button></div><div class="modestrip">${modeButtons}</div></section>
-      <div class="dashboard"><section class="panel recent"><div class="sectionhead"><h2>Recent transcripts</h2><button class="linkbtn" data-go="History">View history ${icon('arrow')}</button></div>${s.records.slice(0,4).map(row).join('')||'<p class="muted">No transcripts yet. Start a sample recording above.</p>'}</section>
+      <div class="dashboard"><section class="panel recent"><div class="sectionhead"><h2>Recent transcripts</h2><button class="linkbtn" data-go="History">View history ${icon('arrow')}</button></div>${s.records.filter(r=>r.text).slice(0,4).map(row).join('')||'<p class="muted">No retained transcripts yet.</p>'}</section>
       <section class="panel"><div class="sectionhead"><h2>Recording setup</h2></div><div class="setuplist">${setup('mic','Microphone',p.mic,'Settings')}${setup('layers','Speech model',p.model,'Models')}${setup('shield','Processing','On this device','Settings')}</div></section></div>
       <p class="homehint">${icon('shield')} Demo audio and sample transcripts. No microphone access required.</p>`;
   }

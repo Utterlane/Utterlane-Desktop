@@ -9,6 +9,7 @@
   // Same idle intervals and default as Mobile's ModelIdlePolicy. No model is loaded by this study.
   const idleDurations = ['Immediately', '5 minutes', '20 minutes', '1 hour', '3 hours', '24 hours', 'Never'];
   const microphones = ['Laptop microphone', 'USB microphone', 'Bluetooth microphone'];
+  const hudScales = [50, 55, 60, 70, 80, 90, 100, 120, 150, 175, 200, 250, 300];
   const shortcuts = [
     ['F8', 'Record or stop', 'Use the current capture mode.'],
     ['F9', 'Record a note', 'Start or stop a Notes take.'],
@@ -113,6 +114,10 @@
   }
 
   function captureText(element, key = element?.dataset?.change) {
+    if (element.dataset?.importLimit) {
+      limitDraft[element.dataset.importLimit] = element.value;
+      return true;
+    }
     if (key === 'pref-practice-text' && !guide.voiceActive) {
       guide.text = element.value;
       return true;
@@ -163,13 +168,36 @@
       <span class="chip" aria-label="Alt Shift ${key}"><kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>${key}</kbd></span></div>`).join('');
   }
 
+  const limitDraft = {};
+  const retentionWindows = [[1, '1 hour'], [6, '6 hours'], [24, '1 day'], [168, '7 days'], [720, '30 days'], [2160, '90 days'], [Infinity, 'Forever']];
+  function retentionWindow(key, label) {
+    const options = retentionWindows.map(([hours, name]) => `<option value="${hours}"${prefs[key] === hours ? ' selected' : ''}>${name}</option>`);
+    return `<label class="field">${label}<select data-change="pref-${key}">${options.join('')}</select></label>`;
+  }
+
+  function limitField(key, label) {
+    return `<label class="field">${label}<input type="number" min="0" step="any" placeholder="No limit" data-import-limit="${key}" value="${esc(limitDraft[key] ?? prefs[key] ?? '')}"></label>`;
+  }
+
   function settingsPage() {
+    bindTextInput();
+    const permission = window.isSecureContext && window.Notification ? Notification.permission : 'unavailable';
+    const notificationHelp = {
+      granted: 'Desktop notification permission is granted.',
+      denied: 'Desktop notifications are blocked. Allow them in site settings, or use in-app reminders.',
+      default: 'Allow desktop notifications to receive reminders outside this tab.',
+      unavailable: 'This browser cannot send desktop notifications here. Reminders appear in the preview.'
+    };
     return `<div class="dashboard"><div class="stack">
       ${panel('Voice input &amp; shortcuts', `${selectField('mic', 'Default microphone', microphones, prefs.mic)}
         <small class="muted">Sample inputs only. The browser does not request microphone access.</small>
         ${checkbox('startCue', 'Play a short cue when capture starts', prefs.startCue)}
         ${checkbox('hud', 'Show the HUD when a recording starts', prefs.hud)}
         ${checkbox('collapseHUD', 'Collapse idle HUD to a green dot', prefs.collapseHUD)}
+        ${selectField('hudScale', 'HUD scale', hudScales.map(value => `${value}%`), `${prefs.hudScale}%`)}
+        ${checkbox('hourlyReminder', 'Remind me every hour while recording', prefs.hourlyReminder)}
+        ${prefs.hourlyReminder ? `<small class="muted">${notificationHelp[permission]} The mockup labels reminders as sample recordings.</small>
+          <div class="toolrow">${permission === 'default' ? button('allow-notifications', 'Allow desktop notifications') : ''}${button('preview-reminder', 'Test recording reminder')}</div>` : ''}
         <div class="rowline"><span class="muted">During a sample take</span>${prefs.hud ? `<span class="chip">${icon('mic')} Dictation · Recording</span>` : '<span class="muted">HUD hidden</span>'}</div>
         <details><summary>Keyboard shortcuts</summary>${shortcutRows()}<small class="muted">Preview bindings only. No system shortcuts are registered.</small></details>`)}
       ${panel('Speech recognition', `<div class="rowline"><div><strong>${esc(prefs.model)}</strong><p class="muted">CrispASR · Language: ${esc(prefs.language)}</p></div>${destination('Models', 'Choose model')}</div>
@@ -180,8 +208,16 @@
         <div class="rowline"><span>Word corrections</span>${destination('Vocabulary', 'Edit vocabulary')}</div>`)}
       </div><div class="stack">
       ${panel('Storage &amp; privacy', `${checkbox('retain', 'Keep new sample transcripts in History', prefs.retain)}
-        <div class="rowline"><span class="muted">History preference</span><span class="chip">${prefs.retain ? 'Keep new text' : 'Skip new text'}</span></div>
-        <p class="muted">Only retained transcripts can be revisited in History or Recents. Changing this preference does not erase existing entries. All settings reset on refresh.</p>`)}
+        ${retentionWindow('textHours', 'Text retention window')}
+        ${checkbox('retainAudio', 'Keep sample audio in History', prefs.retainAudio)}
+        ${retentionWindow('audioHours', 'Audio retention window')}
+        <small class="muted">Each window starts when the result enters History. Recents lists only unexpired text. Lecture also uses its own capture options. The four built-in History examples do not expire.</small>
+        <strong>Imported audio limits</strong>
+        <small class="muted">Limits apply only to archiving imported audio. Sample transcripts, live takes and original files are unaffected. Leave either field blank for no limit.</small>
+        ${limitField('importMaxSeconds', 'Maximum imported duration (seconds)')}
+        ${limitField('importMaxMB', 'Maximum imported size (MB)')}
+        <div>${button('apply-limits', 'Apply import limits')}</div>
+        <small class="muted">Tighter settings also apply to unfinished work. More permissive choices apply only to new work. Existing History entries keep their original expiry times. Everything resets on refresh.</small>`)}
       ${panel('Audio files &amp; speakers', `<div class="rowline"><span>File and folder queue</span>${destination('Imports', 'Open imports')}</div>
         <div class="rowline"><span>Meeting speaker labels</span>${destination('Capture modes', 'Configure modes')}</div>`)}
       ${panel('Getting started', `<p class="muted">Revisit the introduction, adjust the optional setup, or try a sample recording.</p>
@@ -311,8 +347,15 @@
     startCue: true,
     mic: microphones[0],
     retain: true,
+    retainAudio: false,
+    textHours: 1,
+    audioHours: 1,
+    importMaxSeconds: null,
+    importMaxMB: null,
     hud: true,
     collapseHUD: true,
+    hudScale: 100,
+    hourlyReminder: true,
     render(page) {
       switch (String(page).trim().toLowerCase()) {
         case 'models': return modelPage();
@@ -327,11 +370,27 @@
     handle(action, element) {
       const value = element?.dataset?.value;
       switch (action) {
+        case 'pref-allow-notifications':
+          // Ask only from this explicit user gesture, never from the capture hotkey or an hourly timer.
+          if (window.Notification?.permission === 'default') {
+            Notification.requestPermission().then(() => { if (app.page === 'Settings') app.paint(); })
+              .catch(() => app.toast('Desktop notifications are unavailable. In-app reminders remain on.'));
+          }
+          break;
+        case 'pref-preview-reminder': window.studio.testReminder(); break;
         case 'pref-model': setModel(value); break;
         case 'pref-import-info':
           app.dialog('Local model import preview', `<div class="stack"><p>In the desktop design, you choose compatible model files from disk, check their format against CrispASR, then select the model for a future take.</p><p class="muted">This prototype does not read local files, check compatibility, or add a model.</p><div>${button('close-preview', 'Back to models')}</div></div>`);
           break;
         case 'pref-close-preview': app.close(); break;
+        case 'pref-apply-limits': {
+          const fields = [...document.querySelectorAll('[data-import-limit]')];
+          if (!fields.every(field => field.reportValidity())) return true;
+          for (const field of fields) prefs[field.dataset.importLimit] = field.value === '' ? null : field.valueAsNumber;
+          window.studio.restrictPendingRetention();
+          app.toast('Import audio limits applied.');
+          break;
+        }
         case 'pref-add-rule':
         case 'pref-edit-rule': {
           const rule = action === 'pref-edit-rule' ? rules.find(item => item.id === Number(value)) : { id: null, heard: '', written: '' };
@@ -398,6 +457,17 @@
           break;
         case 'pref-fullFinalDecode': prefs.fullFinalDecode = element.checked; break;
         case 'pref-startCue': prefs.startCue = element.checked; break;
+        case 'pref-hudScale': {
+          const scale = Number.parseInt(element.value, 10);
+          if (!hudScales.includes(scale)) return false;
+          prefs.hudScale = scale;
+          window.studio.refreshHUD();
+          return true; // The select already shows the new value; keep focus for the next size step.
+        }
+        case 'pref-hourlyReminder':
+          prefs.hourlyReminder = element.checked;
+          window.studio.remindersChanged();
+          break;
         case 'pref-guide-folder': guide.folder = element.checked; break;
         case 'pref-guide-labels': guide.labels = element.checked; break;
         case 'pref-hud': prefs.hud = element.checked; break;
@@ -405,7 +475,19 @@
           prefs.collapseHUD = element.checked;
           window.studio.refreshHUD();
           break;
-        case 'pref-retain': prefs.retain = element.checked; break;
+        case 'pref-retain':
+        case 'pref-retainAudio':
+          prefs[key.slice(5)] = element.checked;
+          window.studio.restrictPendingRetention();
+          break;
+        case 'pref-textHours':
+        case 'pref-audioHours': {
+          const hours = Number(element.value);
+          if (!retentionWindows.some(([value]) => value === hours)) return false;
+          prefs[key.slice(5)] = hours;
+          window.studio.restrictPendingRetention();
+          break;
+        }
         default: return false;
       }
       app.paint();
