@@ -20,7 +20,8 @@ window.FloatingHUD = class FloatingHUD {
         <button class="hud-record iconbtn" data-act="studio-toggle"></button></div>
         <div class="hud-wave" title="Sample waveform"><svg aria-hidden="true" viewBox="0 0 252 30" preserveAspectRatio="none"><path></path></svg>
           <button class="hud-mode" data-act="studio-hud-menu"><span></span>${icon('chevron')}</button></div>
-        <div class="hud-tools">${utility('recents', 'Recent transcripts', 'history')}<button class="iconbtn" data-go="Settings" aria-label="Settings" title="Settings">${icon('settings')}</button>${utility('hide', 'Hide controls', 'x')}</div></div>
+        <div class="hud-tools">${utility('recents', 'Recent transcripts', 'history')}<button class="iconbtn" data-go="Settings" aria-label="Settings" title="Settings">${icon('settings')}</button>
+          <button class="iconbtn" data-act="restore" aria-label="Show main window" title="Show main window">${icon('window')}</button>${utility('hide', 'Hide controls', 'x')}</div></div>
         <div class="hud-output"><p class="hudcaption"></p><p class="hud-warning" role="status" hidden></p></div>
         <div class="hud-extra"></div>
         <small id="hud-detail" class="hud-detail" role="status"></small></div>

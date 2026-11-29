@@ -23,6 +23,7 @@
     headphones:'<path d="M4 14v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="12" width="4" height="8" rx="2"/><rect x="17" y="12" width="4" height="8" rx="2"/>',
     search:'<circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/>',monitor:'<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v3m-5 1h10"/>',
     overlay:'<rect x="2" y="4" width="20" height="15" rx="2"/><rect x="11" y="11" width="8" height="5" rx="1"/>',
+    window:'<rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M3 9h18"/>',
     rail:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
     book:'<path d="M12 6q-5-4-10-2v14q6-2 10 2 4-4 10-2V4q-5-2-10 2zm0 0v14"/>',
     shield:'<path d="m12 2 8 3v7q0 6-8 10-8-4-8-10V5z"/><path d="m8 11 3 3 5-5"/>',
@@ -280,7 +281,7 @@
       $('desk').querySelector('[data-act=restore]').focus();
     }
     if(action==='restore'){
-      window.diagnostics?.write('Workspace','Restored from the preview tray.');
+      if(!$('desk').hidden)window.diagnostics?.write('Workspace','Restored from the preview tray.');
       $('desk').hidden=true;document.querySelector('.window').hidden=false;studio.positionHUD();
       $('content').focus({preventScroll:true});
     }
