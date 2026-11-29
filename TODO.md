@@ -24,6 +24,12 @@ Use this ledger to decide what may ship. [PRD](PRD.md) defines why each journey 
 - [ ] Repeat after a committed segment, during finalization and during recovery. Reopen with History disabled; explain which temporary material was allowed. Confirm discard affects only the chosen take. Do not turn process-death evidence into a power-loss guarantee.
 - [ ] On an hour-long case, record memory and spool growth separately, persisted prefix and maximum uncommitted tail. For recognition, add cold/warm capture start, first useful text and Stop-to-finish latency (median/p95), missing words/accuracy and resource use under concurrent import. Record conditions and regressions; establish baselines before setting numerical promises.
 
+## Standalone local ASR checkpoint · M3 and M6
+
+[local-asr 0.2.0](crates/local-asr/Cargo.toml) exposes local verification for three speech models and one optional speaker model. The four catalog pins match publisher revision metadata. A [synthetic file test](crates/local-asr/src/tests.rs) verifies the complete SHA-256, including a changed last byte beyond the first buffer; it also rejects a short file. Verification does not install a model or establish that CrispASR can run it.
+
+Callers keep the plain transcript before requesting a separate Sortformer pass. Synthetic tests accept recording-local labels and unattributed intervals only with confirmed turns and matching transcript text; they reject changed or missing text, malformed timing and an unconfirmed pass. The [real-engine checks](crates/local-asr/tests/local_engine.rs) remain opt-in and were not run for this milestone. Model qualification, speaker accuracy, and integration into the CLI, controller and Meeting workspace remain open.
+
 ## Publishing each milestone
 
 1. Name the outcome, intended paths, accountable integration writer and tested candidate. Work on an isolated branch based on a freshly verified `origin/main`. Review an existing component before reuse; bring only the intended changes. Preserve the approved mockup and upstream notices.
