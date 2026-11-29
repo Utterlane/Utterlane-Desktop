@@ -12,26 +12,27 @@ pub use pointer::PointerAnchor;
 mod win;
 #[cfg(windows)]
 pub use win::{
-    PlatformActions, capture_target, copy_text, insert_text, place_picker, pointer_anchor,
+    PlatformActions, capture_target, configure_hud, copy_text, insert_text, place_picker,
+    pointer_anchor, show_hud,
 };
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
-pub use mac::{PlatformActions, copy_text, pointer_anchor};
+pub use mac::{PlatformActions, copy_text, place_picker, pointer_anchor};
 #[cfg(any(target_os = "linux", all(test, windows)))]
 #[cfg_attr(all(windows, test), allow(dead_code))]
 // Compile the actual X11 queries but run only the in-process routing tests on this host.
 mod x11;
 #[cfg(target_os = "linux")]
-pub use x11::{copy_text, pointer_anchor};
+pub use x11::{PlatformActions, copy_text, pointer_anchor};
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 enum EventSink {
     Legacy(Sender<Intent>),
     Contextual(Sender<PlatformEvent>),
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl EventSink {
     fn send(&self, event: PlatformEvent) {
         match self {
@@ -39,6 +40,7 @@ impl EventSink {
                 let _ = sender.send(match event {
                     PlatformEvent::Action(intent) => intent,
                     PlatformEvent::HistoryPicker { .. } => Intent::Recents,
+                    PlatformEvent::ShortcutStatus(_) => return,
                 });
             }
             Self::Contextual(sender) => {
@@ -82,6 +84,8 @@ pub enum PlatformEvent {
         target: Option<Target>,
         pointer: Option<PointerAnchor>,
     },
+    /// Replaces the failure list after a keyboard-layout change or loss of the native shortcut service.
+    ShortcutStatus(Vec<(Shortcut, String)>),
 }
 
 /// An ephemeral snapshot; never persist it or use it after app restart. Contains no window titles or field contents.
@@ -132,11 +136,32 @@ pub struct Availability {
     pub tray_available: bool,
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(windows))]
+fn hud_unavailable() -> io::Error {
+    #[cfg(target_os = "macos")]
+    let reason = "Interactive nonactivating floating controls require a nonactivating NSPanel created as such; the supplied Iced NSWindow can become key.";
+    #[cfg(target_os = "linux")]
+    let reason = "This desktop has no verified nonactivating surface for the supplied Iced window. The floating controls remain hidden.";
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let reason = "Nonactivating floating controls are unavailable on this desktop.";
+    io::Error::new(io::ErrorKind::Unsupported, reason)
+}
+
+#[cfg(not(windows))]
+pub fn configure_hud(_: &(impl raw_window_handle::HasWindowHandle + ?Sized)) -> io::Result<()> {
+    Err(hud_unavailable())
+}
+
+#[cfg(not(windows))]
+pub fn show_hud(_: &(impl raw_window_handle::HasWindowHandle + ?Sized)) -> io::Result<()> {
+    Err(hud_unavailable())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub struct PlatformActions {
     pub availability: Availability,
 }
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 impl PlatformActions {
     pub fn start(_: Options, _: Sender<Intent>) -> io::Result<Self> {
         Err(unsupported())
@@ -160,8 +185,8 @@ pub fn pointer_anchor() -> io::Result<PointerAnchor> {
     Err(unsupported())
 }
 
-/// Windows currently supplies checked native placement. Other desktops may provide pointer geometry independently; leave the toolkit responsible for its normal fallback position.
-#[cfg(not(windows))]
+/// A desktop may provide pointer geometry independently of safe native placement; leave the toolkit responsible for its normal fallback position.
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn place_picker(
     _: &(impl raw_window_handle::HasWindowHandle + ?Sized),
     _: PointerAnchor,

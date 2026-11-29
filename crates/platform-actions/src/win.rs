@@ -23,6 +23,9 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
+mod hud;
+pub use hud::{configure_hud, show_hud};
+
 /// Replace the clipboard only when the user explicitly chooses Copy. Do not retrieve, back up, or restore unrelated clipboard data.
 pub fn copy_text(text: &str) -> io::Result<()> {
     if text.contains('\0') {
@@ -104,6 +107,11 @@ pub fn place_picker(
     width: u32,
     height: u32,
 ) -> io::Result<()> {
+    let hwnd = own_window(window)?;
+    position_popup(hwnd, anchor, width, height)
+}
+
+fn own_window(window: &(impl HasWindowHandle + ?Sized)) -> io::Result<HWND> {
     let handle = window.window_handle().map_err(io::Error::other)?;
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
         return Err(io::Error::new(
@@ -123,6 +131,12 @@ pub fn place_picker(
                 "Expected an owned top-level window on its event thread",
             ));
         }
+        Ok(hwnd)
+    }
+}
+
+fn position_popup(hwnd: HWND, anchor: PointerAnchor, width: u32, height: u32) -> io::Result<()> {
+    unsafe {
         let (current, monitor) = anchor_at(POINT {
             x: anchor.x,
             y: anchor.y,

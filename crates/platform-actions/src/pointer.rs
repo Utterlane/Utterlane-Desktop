@@ -10,6 +10,30 @@ pub struct PointerAnchor {
 }
 
 impl PointerAnchor {
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn appkit_frame(
+        &self,
+        scale: f64,
+        primary_top: f64,
+        width: u32,
+        height: u32,
+    ) -> Option<(f64, f64, f64, f64)> {
+        if !scale.is_finite() || scale <= 0.0 || !primary_top.is_finite() {
+            return None;
+        }
+        let (x, y, w, h) = self.placement(
+            (f64::from(width) * scale).ceil() as u32,
+            (f64::from(height) * scale).ceil() as u32,
+        )?;
+        // Native frame origins are bottom-left in points; the anchor and its exclusive bounds are top-left in backing pixels.
+        Some((
+            f64::from(x) / scale,
+            primary_top - (f64::from(y) + f64::from(h)) / scale,
+            f64::from(w) / scale,
+            f64::from(h) / scale,
+        ))
+    }
+
     /// Return (x, y, width, height), fitting an undecorated popup into the work area even when its requested size exceeds the monitor. Use the same units for both sizes.
     pub fn placement(self, width: u32, height: u32) -> Option<(i32, i32, u32, u32)> {
         fn fit(point: i32, lo: i32, hi: i32, size: u32) -> Option<(i32, u32)> {

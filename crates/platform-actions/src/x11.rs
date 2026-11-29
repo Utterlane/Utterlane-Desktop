@@ -10,6 +10,10 @@ use x11rb::{
 
 type Rect = (i32, i32, i32, i32);
 
+mod shortcuts;
+#[cfg(target_os = "linux")]
+pub use shortcuts::PlatformActions;
+
 fn local_x11_display(
     display: Option<&str>,
     session: Option<&str>,
@@ -24,6 +28,15 @@ fn local_x11_display(
 }
 
 fn display() -> io::Result<String> {
+    if ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Global desktop access is disabled over SSH",
+        ));
+    }
     local_x11_display(
         std::env::var("DISPLAY").ok().as_deref(),
         std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
@@ -113,61 +126,72 @@ fn cardinals(
 pub fn pointer_anchor() -> io::Result<PointerAnchor> {
     let display = display()?;
     let (conn, _) = x11rb::connect(Some(&display)).map_err(io::Error::other)?;
+    for screen in &conn.setup().roots {
+        let pointer = conn
+            .query_pointer(screen.root)
+            .map_err(io::Error::other)?
+            .reply()
+            .map_err(io::Error::other)?;
+        if pointer.same_screen {
+            return anchor_for(&conn, screen.root, (pointer.root_x, pointer.root_y));
+        }
+    }
+    Err(io::Error::other("Pointer screen unavailable"))
+}
+
+fn anchor_for(
+    conn: &impl Connection,
+    root: Window,
+    point: (i16, i16),
+) -> io::Result<PointerAnchor> {
     let unavailable = || {
         io::Error::new(
             io::ErrorKind::Unsupported,
             "The X11 window manager did not provide the pointer monitor's work area",
         )
     };
-    for screen in &conn.setup().roots {
-        let root = screen.root;
-        let pointer = conn
-            .query_pointer(root)
-            .map_err(io::Error::other)?
-            .reply()
-            .map_err(io::Error::other)?;
-        if !pointer.same_screen {
-            continue;
-        }
-        let reply = conn
-            .randr_get_monitors(root, true)
-            .map_err(io::Error::other)?
-            .reply()
-            .map_err(io::Error::other)?;
-        let monitors: Vec<_> = reply
-            .monitors
-            .iter()
-            .map(|m| {
-                let (x, y) = (i32::from(m.x), i32::from(m.y));
-                (x, y, x + i32::from(m.width), y + i32::from(m.height))
-            })
-            .collect();
-        let desktops = cardinals(&conn, root, b"_NET_CURRENT_DESKTOP", 0, 1)?;
-        let &[desktop] = desktops.as_slice() else {
-            return Err(unavailable());
-        };
-        let per_monitor = cardinals(
-            &conn,
+    let reply = conn
+        .randr_get_monitors(root, true)
+        .map_err(io::Error::other)?
+        .reply()
+        .map_err(io::Error::other)?;
+    let monitors: Vec<_> = reply
+        .monitors
+        .iter()
+        .map(|m| {
+            let (x, y) = (i32::from(m.x), i32::from(m.y));
+            (x, y, x + i32::from(m.width), y + i32::from(m.height))
+        })
+        .collect();
+    let desktops = cardinals(conn, root, b"_NET_CURRENT_DESKTOP", 0, 1)?;
+    let &[desktop] = desktops.as_slice() else {
+        return Err(unavailable());
+    };
+    let per_monitor = cardinals(
+        conn,
+        root,
+        format!("_GTK_WORKAREAS_D{desktop}").as_bytes(),
+        0,
+        1024,
+    )?;
+    let global = if monitors.len() == 1 {
+        work_rect(&cardinals(
+            conn,
             root,
-            format!("_GTK_WORKAREAS_D{desktop}").as_bytes(),
-            0,
-            1024,
-        )?;
-        let global = if monitors.len() == 1 {
-            work_rect(&cardinals(
-                &conn,
-                root,
-                b"_NET_WORKAREA",
-                desktop.checked_mul(4).ok_or_else(unavailable)?,
-                4,
-            )?)
-        } else {
-            None
-        };
-        let point = (i32::from(pointer.root_x), i32::from(pointer.root_y));
-        return select_anchor(point, &monitors, &per_monitor, global).ok_or_else(unavailable);
-    }
-    Err(unavailable())
+            b"_NET_WORKAREA",
+            desktop.checked_mul(4).ok_or_else(unavailable)?,
+            4,
+        )?)
+    } else {
+        None
+    };
+    select_anchor(
+        (i32::from(point.0), i32::from(point.1)),
+        &monitors,
+        &per_monitor,
+        global,
+    )
+    .ok_or_else(unavailable)
 }
 
 #[cfg(target_os = "linux")]
