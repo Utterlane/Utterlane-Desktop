@@ -20,6 +20,8 @@ cargo run --locked --manifest-path crates/iced-app/Cargo.toml
 
 This starts the `utterlane` Iced application. Add `--offline` before Cargo's `--manifest-path` when the pinned dependencies are already cached. To use a separate workspace, append `-- --data-dir "PATH/TO/PRIVATE-DIR"`. The recorder CLI below is a different executable. The [M4 ledger](TODO.md#m4-native-workspace-source-and-validation) records what has been verified through the graphical entry point. This is a source milestone; no downloadable application binary or installer is provided.
 
+For compressed media imports or explicit M4A recovery exports, [build the audio codec worker](native/audio-codec/README.md#build-and-exercise) and put it and its matching shared libraries beside the executable you run. The application does not search for a system installation of FFmpeg. Without the worker, supported PCM WAV imports and lossless recording remain available.
+
 ## Native recorder and recovery CLI
 
 Run `cargo run --locked --manifest-path crates/desktop/Cargo.toml -- --help` for recorder commands. With no command, the CLI lists saved takes and pending work without starting a microphone or speech model. Use `--data-dir DIR` before a command to select a private local directory; otherwise the CLI uses the current user's application data.
@@ -61,4 +63,4 @@ Run `cargo test --locked --offline --manifest-path crates/desktop/Cargo.toml` wi
 
 Original Iced application and controller sources are [Apache-2.0](crates/LICENSE-APACHE). The graphical application and the headless controller link [platform-actions](crates/platform-actions/Cargo.toml), which retains its [GPL-3.0-only](licenses/GPL-3.0-only.txt) grant. The standalone recorder CLI does not link this adapter.
 
-Distribute the linked `utterlane` executable, or a headless executable incorporating the controller and adapter, under GPL-3.0-only with the corresponding source for that build and the applicable license and attribution notices. Other original production sources retain their Apache-2.0 grant. Dependencies, CrispASR, models and [Mobile-derived artwork](docs/mockup-design/README.md#artwork) retain their own terms. No engine, model weights or test recordings are distributed here.
+Distribute the linked `utterlane` executable, or a headless executable incorporating the controller and adapter, under GPL-3.0-only with the corresponding source for that build and the applicable license and attribution notices. Other original production sources retain their Apache-2.0 grant. Dependencies, CrispASR, models and [Mobile-derived artwork](docs/mockup-design/README.md#artwork) retain their own terms. No engine, model weights or FFmpeg libraries are distributed here. The native worker tests include a [one-second JFK speech fixture and its provenance](native/audio-codec/README.md#build-and-exercise).
