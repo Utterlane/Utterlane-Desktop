@@ -102,6 +102,29 @@ fn engine_and_speech_model_controls_request_independent_actions() {
 }
 
 #[test]
+fn local_model_storage_cancel_never_submits_and_a_choice_submits_once() {
+    use crate::models::{LocalKind, LocalModel, Storage};
+
+    let mut prefs = Preferences::default();
+    prefs.observe(&options(true, &[]));
+    let root = Path::new(".");
+    let path = PathBuf::from("local.gguf");
+    let model = LocalModel { kind: LocalKind::CustomSpeech, path: path.clone() };
+    prefs.offer_model_storage(model.clone());
+    assert!(matches!(prefs.update(Message::CancelModelImport, root), Ok(Effect::None)));
+    assert!(matches!(prefs.update(Message::ModelStorage(Storage::Copy), root), Ok(Effect::None)));
+    assert!(prefs.model.is_none());
+
+    prefs.offer_model_storage(model);
+    assert!(matches!(
+        prefs.update(Message::ModelStorage(Storage::Reference), root),
+        Ok(Effect::ImportLocal(selected, Storage::Reference)) if selected.path == path
+    ));
+    assert!(matches!(prefs.update(Message::ModelStorage(Storage::Reference), root), Ok(Effect::None)));
+    assert!(prefs.model.is_none(), "selection must wait for the controller");
+}
+
+#[test]
 fn appearance_and_hud_size_survive_restart_without_touching_controller_settings() {
     let dir = tempdir().unwrap();
     let root = dir.path();

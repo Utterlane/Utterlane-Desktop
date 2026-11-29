@@ -1462,6 +1462,35 @@ fn speech_choices_update_only_the_selected_path_and_reject_invalid_replacement()
 }
 
 #[test]
+fn copied_speech_model_is_published_only_after_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let original = configure_synthetic_frame_counter(root);
+    let mut staged = tempfile::NamedTempFile::new_in(root).unwrap();
+    std::io::Write::write_all(&mut staged, b"not GGUF").unwrap();
+    let staged = staged.into_temp_path();
+    let temporary = staged.to_path_buf();
+    let destination = root.join("custom.gguf");
+    let session = Session::open(root);
+    session.until(|event| matches!(event, Update::Ready));
+    session.tx.send(Request::SelectCopiedSpeechModel(staged, destination.clone())).unwrap();
+    session.until(|event| matches!(event, Update::Notice(message) if message.contains("GGUF")));
+    assert!(!temporary.exists());
+    assert!(!destination.exists());
+    assert_eq!(Settings::load(root).unwrap().model, Some(original.model));
+
+    let mut staged = tempfile::NamedTempFile::new_in(root).unwrap();
+    std::io::Write::write_all(&mut staged, b"GGUF").unwrap();
+    session.tx.send(Request::SelectCopiedSpeechModel(staged.into_temp_path(), destination.clone())).unwrap();
+    session.until(|event| matches!(event, Update::Options {
+        model: Some(path), ..
+    } if path == destination));
+    drop(session);
+    assert_eq!(fs::read(&destination).unwrap(), b"GGUF");
+    assert_eq!(Settings::load(root).unwrap().model, Some(destination));
+}
+
+#[test]
 fn import_queue_keeps_words_without_an_owned_recording() {
     let external = tempfile::tempdir().unwrap();
     let mut sink = PcmSink::new(external.path(), "source").unwrap();

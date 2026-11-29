@@ -40,13 +40,44 @@ impl CrispAsr {
         speaker_model: &Path,
         plain: &str,
     ) -> Result<Vec<SpeakerSegment>, AsrError> {
+        let speaker_model = local_selection(speaker_model)?;
+        let file = open_gguf(&speaker_model)?;
+        self.label_opened_input(input, &speaker_model, &file, plain)
+    }
+
+    /// Use the speaker model already opened and verified by the caller.
+    pub fn label_verified_wav_file(
+        &self,
+        wav: File,
+        speaker_path: &Path,
+        speaker_file: &File,
+        plain: &str,
+    ) -> Result<Vec<SpeakerSegment>, AsrError> {
+        self.label_opened_input(Input::Wav(validate_wav(wav)?), speaker_path, speaker_file, plain)
+    }
+
+    pub(super) fn label_opened_input(
+        &self,
+        input: Input<'_>,
+        speaker_path: &Path,
+        speaker_file: &File,
+        plain: &str,
+    ) -> Result<Vec<SpeakerSegment>, AsrError> {
         if plain.trim().is_empty() {
             return Err(AsrError::NoTranscript);
         }
-        let speaker_model = local_selection(speaker_model)?;
-        let _speaker = open_gguf(&speaker_model)?;
         let _speech = open_gguf(&self.model)?;
         let mut command = self.inference_command();
+        #[cfg(unix)]
+        let (model, _inherited) = {
+            let _ = speaker_path;
+            inherit_speaker(&mut command, speaker_file)?
+        };
+        #[cfg(not(unix))]
+        let model = {
+            let _ = speaker_file; // The caller's open Windows reader denies write and delete sharing.
+            speaker_path
+        };
         // Never use `auto`: it would download the speaker GGUF. Do not use `--diarize-speakers`, which selects the separate pyannote/embedding pipeline.
         command
             .args([
@@ -55,7 +86,7 @@ impl CrispAsr {
                 "sortformer",
                 "--diarize-model",
             ])
-            .arg(speaker_model);
+            .arg(model);
         // CrispASR's Tiron marker detection examines decoded *text*, even for other speech backends. With --diarize it would resolve an automatic embedder if that text happened to contain a Tiron marker. An explicit null-device path with a forward slash bypasses registry resolution; a successful Sortformer pass never needs an embedder.
         command.args([
             "--diarize-embedder",
@@ -80,6 +111,47 @@ impl CrispAsr {
         })?;
         confirmed_segments(&stdout, &diagnostic, plain)
     }
+}
+
+#[cfg(unix)]
+fn inherit_speaker(
+    command: &mut std::process::Command,
+    file: &File,
+) -> Result<(std::path::PathBuf, File), AsrError> {
+    use std::{io, io::Seek, os::{fd::{AsRawFd, FromRawFd}, unix::process::CommandExt}};
+    // Keep the model descriptor away from the stdin/stdout/stderr slots reassigned by Command.
+    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if fd == -1 {
+        return Err(AsrError::Io("Duplicate speaker model handle", io::Error::last_os_error()));
+    }
+    // fcntl returned a new descriptor; this guard owns it until the child has finished.
+    let mut inherited = unsafe { File::from_raw_fd(fd) };
+    inherited.rewind().map_err(|error| AsrError::Io("Rewind speaker model", error))?;
+    // Clear close-on-exec only inside this worker's child. The parent and other concurrent children retain the normal close-on-exec behavior.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok((format!("/dev/fd/{fd}").into(), inherited))
+}
+
+#[cfg(unix)]
+#[test]
+fn inherited_speaker_descriptor_is_seekable_in_the_child() {
+    use std::io::{Seek, SeekFrom};
+
+    let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    let mut file = File::open(manifest).unwrap();
+    file.seek(SeekFrom::End(0)).unwrap();
+    let mut child = std::process::Command::new("/bin/cat");
+    let (argument, _inherited) = inherit_speaker(&mut child, &file).unwrap();
+    let output = child.arg(argument).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, std::fs::read(manifest).unwrap());
 }
 
 pub(super) fn confirmed_segments(

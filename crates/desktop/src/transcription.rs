@@ -1137,12 +1137,14 @@ impl JobStore {
         let work = dir.join("speaker-work");
         private_directory(&work)?;
         clear_speaker_scratch(&work)?;
-        let pinned = PinnedInput::open(speaker_model, &work, ".gguf", artifact.bytes)?;
+        let pinned = PinnedSpeaker::open(speaker_model, artifact.bytes)?;
         self.cancellation.check()?;
-        let model = artifact
-            .verify_local(&pinned.path)
+        artifact
+            .verify_file(&pinned.file)
             .map_err(io::Error::other)?;
+        let model = &pinned.path;
         let engine = manifest.selection.engine(&self.cancellation)?;
+        pinned.check_unchanged()?;
         let segments = match &manifest.source {
             JobSource::Take(take_id) if id.strip_prefix("take-") == Some(take_id) => {
                 let mut recovered = Store::open(&self.root)?.recover(take_id)?;
@@ -1150,22 +1152,24 @@ impl JobStore {
                 let mut wav = speaker_temp(&work, ".wav")?;
                 recovered.write_wav(wav.as_file_mut())?;
                 drop(recovered);
-                let segments = engine.label_wav(wav.path(), &model, &plain.raw).map_err(io::Error::other)?;
+                let segments = engine.label_verified_wav_file(
+                    File::open(wav.path())?, model, &pinned.file, &plain.raw,
+                ).map_err(io::Error::other)?;
                 wav.close()?;
                 segments
             }
             JobSource::File(_) if id.starts_with("file-") => {
                 manifest.import_reference().expect("file source").with_file(|mut file| {
                     if is_riff_wave(&mut file)? {
-                        engine.label_wav_file(file, &model, &plain.raw).map_err(io::Error::other)
+                        engine.label_verified_wav_file(file, model, &pinned.file, &plain.raw).map_err(io::Error::other)
                     } else {
-                        engine.label_media_file(file, &model, &plain.raw).map_err(io::Error::other)
+                        engine.label_verified_media_file(file, model, &pinned.file, &plain.raw).map_err(io::Error::other)
                     }
                 })?
             }
             _ => return Err(invalid("The job does not own this audio source.")),
         };
-        drop(pinned);
+        pinned.check_unchanged()?;
         self.cancellation.check()?;
         // Text may have expired while inference ran. No new annotations may be published against an unavailable result.
         self.check_plain(id, plain)?;
@@ -1390,16 +1394,14 @@ fn clear_speaker_scratch(dir: &Path) -> io::Result<()> {
 }
 
 /// Keep pathname-based native inference tied to the verified bytes. Windows share modes prevent replacement or writes while the engine reopens the path; elsewhere use a bounded, private snapshot rather than trusting advisory locking by an external file's writer.
-struct PinnedInput {
+struct PinnedSpeaker {
     path: PathBuf,
-    #[cfg(windows)]
-    _guard: File,
-    #[cfg(not(windows))]
-    _guard: tempfile::NamedTempFile,
+    file: File,
+    version: ImportVersion,
 }
 
-impl PinnedInput {
-    fn open(path: &Path, _work: &Path, _suffix: &str, limit: u64) -> io::Result<Self> {
+impl PinnedSpeaker {
+    fn open(path: &Path, limit: u64) -> io::Result<Self> {
         if !path.is_absolute() {
             return Err(invalid("Select an absolute local file."));
         }
@@ -1419,27 +1421,18 @@ impl PinnedInput {
         if !meta.is_file() || meta.len() > limit {
             return Err(invalid("Input exceeds the speaker pass file limit."));
         }
-        #[cfg(windows)]
+        let version = ImportVersion::from_metadata(&meta)?;
+        Ok(Self { path, file, version })
+    }
+
+    // On Unix a reader cannot deny writes. Keep the verified file open and reject results if the file or the name changed instead of staging a second model.
+    fn check_unchanged(&self) -> io::Result<()> {
+        if ImportVersion::from_metadata(&self.file.metadata()?)? != self.version
+            || ImportVersion::from_metadata(&fs::symlink_metadata(&self.path)?)? != self.version
         {
-            Ok(Self {
-                path,
-                _guard: file,
-            })
+            return Err(invalid("The speaker model changed during processing. Choose it again."));
         }
-        #[cfg(not(windows))]
-        {
-            let mut snapshot = speaker_temp(_work, _suffix)?;
-            if io::copy(&mut (&file).take(meta.len() + 1), snapshot.as_file_mut())? != meta.len()
-                || ImportVersion::from_metadata(&file.metadata()?)?
-                    != ImportVersion::from_metadata(&meta)?
-            {
-                return Err(invalid("The selected input changed while reading it."));
-            }
-            Ok(Self {
-                path: snapshot.path().to_owned(),
-                _guard: snapshot,
-            })
-        }
+        Ok(())
     }
 }
 

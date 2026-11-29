@@ -100,6 +100,7 @@ pub enum Request {
     Configured(io::Result<EngineSelection>),
     SelectEngine(Option<PathBuf>),
     SelectSpeechModel(PathBuf),
+    SelectCopiedSpeechModel(tempfile::TempPath, PathBuf),
     SpeechConfigured(io::Result<SpeechPaths>),
     Vocabulary(String, String),
     RemoveWord(String),
@@ -153,6 +154,7 @@ pub enum Request {
 pub struct SpeechPaths {
     engine: Option<PathBuf>,
     model: Option<PathBuf>,
+    staged_model: Option<tempfile::TempPath>,
 }
 
 pub enum Update {
@@ -1050,7 +1052,8 @@ impl Service {
         let cancellation = self.recognition.clone();
         self.helpers.push(thread::spawn(move || {
             let engine = paths.engine.clone().or_else(local_asr::bundled_executable);
-            let result = match (engine, &paths.model) {
+            let model = paths.staged_model.as_deref().or(paths.model.as_deref());
+            let result = match (engine, model) {
                 (Some(executable), Some(model)) => {
                     local_asr::CrispAsr::new_with_cancellation(executable, model, cancellation).map(drop)
                 }
@@ -1064,10 +1067,25 @@ impl Service {
     }
 
     fn save_speech(&mut self, paths: SpeechPaths) -> io::Result<()> {
+        let installed = if let Some(staged) = paths.staged_model {
+            let destination = paths.model.as_ref().ok_or_else(|| problem("Missing copied model destination."))?;
+            staged.persist_noclobber(destination).map_err(|error| error.error)?;
+            Some(destination.clone())
+        } else {
+            None
+        };
         let mut next = self.settings.clone();
         next.engine = paths.engine;
         next.model = paths.model;
-        self.save(next)?;
+        if let Err(error) = self.save(next) {
+            // On Unix the settings rename can succeed before the directory sync fails. Do not remove a model the file may already reference.
+            if let Some(path) = installed
+                && Settings::load(self.root()).is_ok_and(|saved| saved.model.as_ref() != Some(&path))
+            {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(error);
+        }
         self.notice(match (self.settings.speech_engine().is_some(), self.settings.model.is_some()) {
             (true, true) => "Speech engine and model selected for future recognition.",
             (true, false) => "Speech engine selected. Choose a speech model in Models.",
@@ -2381,6 +2399,7 @@ impl Service {
             Request::Configure(executable, model) => self.configure_speech(SpeechPaths {
                 engine: Some(executable),
                 model: Some(model),
+                staged_model: None,
             })?,
             Request::Configured(result) => {
                 self.configuring = false;
@@ -2388,17 +2407,28 @@ impl Service {
                 self.save_speech(SpeechPaths {
                     engine: Some(cfg.executable),
                     model: Some(cfg.model),
+                    staged_model: None,
                 })?;
             }
             Request::SelectEngine(engine) => {
                 if engine.is_none() && local_asr::bundled_executable().is_none() {
                     return Err(problem("Bundled CrispASR is unavailable. The current engine selection was kept."));
                 }
-                self.configure_speech(SpeechPaths { engine, model: self.settings.model.clone() })?;
+                self.configure_speech(SpeechPaths {
+                    engine,
+                    model: self.settings.model.clone(),
+                    staged_model: None,
+                })?;
             }
             Request::SelectSpeechModel(model) => self.configure_speech(SpeechPaths {
                 engine: self.settings.engine.clone(),
                 model: Some(model),
+                staged_model: None,
+            })?,
+            Request::SelectCopiedSpeechModel(staged, destination) => self.configure_speech(SpeechPaths {
+                engine: self.settings.engine.clone(),
+                model: Some(destination),
+                staged_model: Some(staged),
             })?,
             Request::SpeechConfigured(result) => {
                 self.configuring = false;

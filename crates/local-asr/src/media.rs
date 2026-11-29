@@ -1,6 +1,7 @@
 //! Desktop imports use the packaged FFmpeg worker. Its stdin is the already verified, seekable file, not a pathname or a URL. Its stdout contains only mono PCM16LE at 16 kHz.
 use super::{
-    AsrError, Cancellation, CrispAsr, Input, OwnedChild, SpeakerSegment, command, pcm_header,
+    AsrError, Cancellation, CrispAsr, Input, OwnedChild, SpeakerSegment, command, local_selection,
+    open_gguf, pcm_header,
 };
 use std::{
     fs::File,
@@ -185,6 +186,19 @@ impl CrispAsr {
         model: &Path,
         plain: &str,
     ) -> Result<Vec<SpeakerSegment>, AsrError> {
+        let path = local_selection(model)?;
+        let model = open_gguf(&path)?;
+        self.label_verified_media_file(file, &path, &model, plain)
+    }
+
+    /// Use the speaker model already opened and verified by the caller.
+    pub fn label_verified_media_file(
+        &self,
+        file: File,
+        speaker_path: &Path,
+        speaker_file: &File,
+        plain: &str,
+    ) -> Result<Vec<SpeakerSegment>, AsrError> {
         const MAX_FRAMES: usize = 5 * 60 * RATE;
         let mut samples = Vec::new();
         decode(file, &self.cancellation, |window| {
@@ -197,12 +211,13 @@ impl CrispAsr {
             Ok(())
         })?;
         let header = pcm_header(samples.len(), RATE as u32, 1)?;
-        self.label_input(
+        self.label_opened_input(
             Input::Pcm {
                 header,
                 samples: &samples,
             },
-            model,
+            speaker_path,
+            speaker_file,
             plain,
         )
     }

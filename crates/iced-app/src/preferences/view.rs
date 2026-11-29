@@ -392,6 +392,20 @@ impl Preferences {
     }
 
     fn models(&self) -> Pane<'_> {
+        if let Some(model) = &self.pending_model {
+            return card(
+                "Where should Utterlane keep this model?",
+                column![
+                    text(model.path.display().to_string()).size(14),
+                    hint("Use in place saves no extra copy. If you move the file, select it again. Copy into Utterlane keeps a private copy and leaves the original untouched."),
+                    row![
+                        action("Use in place", Message::ModelStorage(crate::models::Storage::Reference), true),
+                        action("Copy into Utterlane", Message::ModelStorage(crate::models::Storage::Copy), true),
+                        action("Cancel", Message::CancelModelImport, true),
+                    ].spacing(8).wrap(),
+                ],
+            );
+        }
         let current = match (self.writable, self.model.as_deref()) {
             (None, _) => "Waiting for model settings…".into(),
             (Some(false), _) => "Model selection could not be read.".into(),

@@ -1,6 +1,9 @@
 use super::{AsrError, local_selection, open_gguf};
 use sha2::{Digest, Sha256};
-use std::io::{self, BufReader, Seek};
+use std::{
+    fs::File,
+    io::{self, BufReader, Read, Seek},
+};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,7 +72,12 @@ impl ModelArtifact {
     /// Verify an explicitly selected local file in bounded memory on a worker. A match returns the canonical path for selection; it attests only to the bytes read now. The file may be renamed, and this never copies, installs, or downloads it.
     pub fn verify_local(&self, path: impl AsRef<Path>) -> Result<PathBuf, AsrError> {
         let path = local_selection(path.as_ref())?;
-        let mut file = open_gguf(&path)?;
+        self.verify_file(&open_gguf(&path)?)?;
+        Ok(path)
+    }
+
+    /// Verify an already opened model without reopening its pathname or copying the weights.
+    pub fn verify_file(&self, mut file: &File) -> Result<(), AsrError> {
         let metadata = file
             .metadata()
             .map_err(|e| AsrError::Io("Inspect catalog GGUF", e))?;
@@ -80,15 +88,21 @@ impl ModelArtifact {
         }
         file.rewind()
             .map_err(|e| AsrError::Io("Rewind catalog GGUF", e))?;
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut reader = BufReader::with_capacity(64 * 1024, file.take(self.bytes.saturating_add(1)));
+        let mut magic = [0; 4];
+        reader.read_exact(&mut magic).map_err(|e| AsrError::Io("Read GGUF header", e))?;
+        if &magic != b"GGUF" {
+            return Err(AsrError::InvalidSelection("The selected model is not a GGUF file."));
+        }
         let mut hash = Sha256::new();
+        hash.update(magic);
         let read =
             io::copy(&mut reader, &mut hash).map_err(|e| AsrError::Io("Verify catalog GGUF", e))?;
-        if read != self.bytes || format!("{:x}", hash.finalize()) != self.sha256 {
+        if read + magic.len() as u64 != self.bytes || format!("{:x}", hash.finalize()) != self.sha256 {
             return Err(AsrError::InvalidSelection(
                 "SHA-256 does not match the selected catalog model.",
             ));
         }
-        Ok(path)
+        Ok(())
     }
 }

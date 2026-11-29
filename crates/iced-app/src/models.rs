@@ -9,7 +9,7 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
-use tempfile::NamedTempFile;
+use tempfile::{Builder, NamedTempFile, TempPath};
 
 const SPEAKER_SELECTION: &str = "selected-speaker";
 
@@ -17,6 +17,31 @@ const SPEAKER_SELECTION: &str = "selected-speaker";
 pub enum Progress {
     Transferring { bytes: u64, total: u64 },
     Verifying,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Storage {
+    Reference,
+    Copy,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum LocalKind {
+    CustomSpeech,
+    Catalog(String),
+    Speaker,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LocalModel {
+    pub kind: LocalKind,
+    pub path: PathBuf,
+}
+
+pub(crate) enum ImportedModel {
+    Speech(PathBuf),
+    CopiedSpeech(TempPath, PathBuf),
+    Speaker(PathBuf),
 }
 
 pub fn catalog() -> Vec<CatalogEntry> {
@@ -51,6 +76,91 @@ pub fn install(
     install_artifact(root, entry, source, progress, download)
 }
 
+pub(crate) fn import_local(
+    root: &Path,
+    model: &LocalModel,
+    storage: Storage,
+    progress: impl FnMut(Progress),
+) -> io::Result<ImportedModel> {
+    match &model.kind {
+        LocalKind::CustomSpeech => import_custom(root, &model.path, storage, progress),
+        LocalKind::Catalog(id) => {
+            let entry = MODEL_CATALOG.iter().find(|entry| entry.id == id)
+                .ok_or_else(|| invalid("This model is not in the pinned catalog."))?;
+            let path = import_artifact(root, entry, &model.path, storage, progress)?;
+            if entry.kind == ModelKind::Speaker {
+                save_speaker_selection(root, entry, &path, storage)?;
+                Ok(ImportedModel::Speaker(path))
+            } else {
+                Ok(ImportedModel::Speech(path))
+            }
+        }
+        LocalKind::Speaker => select_speaker_with_storage(
+            MODEL_CATALOG, root, &model.path, storage, progress,
+        ).map(ImportedModel::Speaker),
+    }
+}
+
+fn import_artifact(
+    root: &Path,
+    entry: &ModelArtifact,
+    source: &Path,
+    storage: Storage,
+    mut progress: impl FnMut(Progress),
+) -> io::Result<PathBuf> {
+    match storage {
+        Storage::Reference => {
+            progress(Progress::Verifying);
+            verify(entry, &local_file(source)?)
+        }
+        Storage::Copy => install_artifact(root, entry, Some(source), progress, download),
+    }
+}
+
+fn import_custom(
+    root: &Path,
+    source: &Path,
+    storage: Storage,
+    mut progress: impl FnMut(Progress),
+) -> io::Result<ImportedModel> {
+    let source = local_file(source)?;
+    progress(Progress::Verifying);
+    local_asr::validate_model_file(&source).map_err(io::Error::other)?;
+    if matches!(storage, Storage::Reference) {
+        return Ok(ImportedModel::Speech(source));
+    }
+    let dir = ensure_model_dir(root)?;
+    if source.parent() == Some(dir.as_path()) {
+        return Ok(ImportedModel::Speech(source));
+    }
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1); // Keep the selected source stable while copying.
+    }
+    let file = options.open(&source)?;
+    let metadata = file.metadata()?;
+    let total = metadata.len();
+    let mut staged = Builder::new().prefix(".custom-").suffix(".gguf").tempfile_in(&dir)
+        .map_err(|error| io::Error::new(error.kind(), "Cannot create a private model file."))?;
+    copy_bytes(&file, staged.as_file_mut(), total, &mut progress)?;
+    let after = file.metadata()?;
+    if after.len() != total || after.modified()? != metadata.modified()? {
+        return Err(invalid("The selected model changed while copying it."));
+    }
+    staged.as_file().sync_all()?;
+    let staged = staged.into_temp_path();
+    progress(Progress::Verifying);
+    local_asr::validate_model_file(&staged).map_err(io::Error::other)?;
+    let name = staged.file_name().and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix('.')).expect("generated model filename");
+    let destination = dir.join(name);
+    // Keep ownership of this file until the controller validates it against the active engine.
+    Ok(ImportedModel::CopiedSpeech(staged, destination))
+}
+
 fn install_artifact(
     root: &Path,
     entry: &ModelArtifact,
@@ -58,20 +168,7 @@ fn install_artifact(
     mut progress: impl FnMut(Progress),
     fetch: impl FnOnce(&ModelArtifact, &mut File, &mut dyn FnMut(Progress)) -> io::Result<()>,
 ) -> io::Result<PathBuf> {
-    let dir = models_directory(root)?;
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(false); // The host must already have opened the app-data root.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    match builder.create(&dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
-    check_directory(&dir)?;
+    let dir = ensure_model_dir(root)?;
     let destination = dir.join(entry.filename);
     let source = source.map(local_file).transpose()?;
     if regular_file_exists(&destination)? {
@@ -195,6 +292,26 @@ fn models_directory(root: &Path) -> io::Result<PathBuf> {
     Ok(root.join("models"))
 }
 
+fn ensure_model_dir(root: &Path) -> io::Result<PathBuf> {
+    let dir = models_directory(root)?;
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
+    match builder.create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    check_directory(&dir)?;
+    Ok(dir)
+}
+
 fn local_file(path: &Path) -> io::Result<PathBuf> {
     check_local_path(path)?;
     let path = path.canonicalize()?;
@@ -304,19 +421,11 @@ fn download(
     Ok(())
 }
 
-/// A download is never a selection. A separate explicit choice verifies a speaker artifact and saves its catalog ID, not an arbitrary caller-supplied path.
-pub fn select_speaker(
-    root: &Path,
-    source: &Path,
-    progress: impl FnMut(Progress),
-) -> io::Result<PathBuf> {
-    select_speaker_from(MODEL_CATALOG, root, source, progress)
-}
-
-fn select_speaker_from(
+fn select_speaker_with_storage(
     entries: &[ModelArtifact],
     root: &Path,
     source: &Path,
+    storage: Storage,
     mut progress: impl FnMut(Progress),
 ) -> io::Result<PathBuf> {
     let source = local_file(source)?;
@@ -335,20 +444,43 @@ fn select_speaker_from(
             .find(|e| verify(e, &source).is_ok())
             .ok_or_else(|| invalid("File does not match a catalog speaker model."))?;
     }
-    let installed = install_artifact(root, entry, Some(&source), progress, download)?;
-    let dir = installed.parent().expect("installed model has a directory");
-    let mut reference = temporary_file(dir)?;
-    reference.as_file_mut().write_all(entry.id.as_bytes())?;
+    let selected = import_artifact(root, entry, &source, storage, progress)?;
+    save_speaker_selection(root, entry, &selected, storage)?;
+    Ok(selected)
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct SpeakerReference {
+    id: String,
+    path: PathBuf,
+}
+
+fn save_speaker_selection(
+    root: &Path,
+    entry: &ModelArtifact,
+    path: &Path,
+    storage: Storage,
+) -> io::Result<()> {
+    let dir = ensure_model_dir(root)?;
+    let mut reference = temporary_file(&dir)?;
+    match storage {
+        Storage::Copy => reference.as_file_mut().write_all(entry.id.as_bytes())?,
+        Storage::Reference => serde_json::to_writer(reference.as_file_mut(), &SpeakerReference {
+            id: entry.id.into(),
+            path: path.to_owned(),
+        })?,
+    }
     reference.as_file().sync_all()?;
     reference
         .persist(dir.join(SPEAKER_SELECTION))
         .map_err(|e| e.error)?;
     #[cfg(unix)]
-    File::open(dir)?.sync_all()?;
-    Ok(installed)
+    File::open(&dir)?.sync_all()?;
+    Ok(())
 }
 
-/// Worker-only restore: even a previously selected file may have been changed or removed. Never trust a path from the selection file.
+/// Worker-only restore: a saved path is only a reference, never evidence that its bytes still match.
 pub fn selected_speaker(root: &Path) -> io::Result<Option<PathBuf>> {
     restore_speaker_from(MODEL_CATALOG, root)
 }
@@ -366,12 +498,25 @@ fn restore_speaker_from(entries: &[ModelArtifact], root: &Path) -> io::Result<Op
     if !regular_file_exists(&marker)? {
         return Ok(None);
     }
-    let mut id = String::new();
-    File::open(marker)?.take(256).read_to_string(&mut id)?;
+    const MAX_SELECTION_BYTES: u64 = 256 * 1024;
+    let mut record = String::new();
+    File::open(marker)?.take(MAX_SELECTION_BYTES + 1).read_to_string(&mut record)?;
+    if record.len() as u64 > MAX_SELECTION_BYTES {
+        return Err(invalid("The saved speaker selection is too large."));
+    }
+    let reference = if record.starts_with('{') {
+        Some(serde_json::from_str::<SpeakerReference>(&record)?)
+    } else {
+        None
+    };
+    let id = reference.as_ref().map_or(record.as_str(), |value| value.id.as_str());
     let entry = entries
         .iter()
         .find(|e| e.kind == ModelKind::Speaker && e.id == id)
         .ok_or_else(|| invalid("Saved speaker selection is not in the pinned catalog."))?;
+    if let Some(reference) = reference {
+        return verify(entry, &reference.path).map(Some);
+    }
     let file = dir.join(entry.filename);
     if !regular_file_exists(&file)? {
         return Err(invalid(
@@ -433,6 +578,63 @@ mod tests {
         }));
         assert_eq!(events.last(), Some(&Progress::Verifying));
         assert_eq!(fs::read_dir(root.path().join("models")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_referenced_catalog_model_is_verified_without_creating_a_model_store() {
+        let app = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let source = outside.path().join("catalog.gguf");
+        let mut bytes = fixture();
+        fs::write(&source, &bytes).unwrap();
+        let path = import_artifact(app.path(), &FIXTURE, &source, Storage::Reference, |_| {})
+            .unwrap();
+        assert_eq!(path, source.canonicalize().unwrap());
+        assert!(!app.path().join("models").exists());
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&source, &bytes).unwrap();
+        assert!(import_artifact(app.path(), &FIXTURE, &source, Storage::Reference, |_| {}).is_err());
+        assert!(!app.path().join("models").exists());
+    }
+
+    #[test]
+    fn referenced_speaker_is_restored_without_a_copy() {
+        let app = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let source = outside.path().join("speaker.gguf");
+        fs::write(&source, fixture()).unwrap();
+        let path = select_speaker_with_storage(&[FIXTURE], app.path(), &source, Storage::Reference, |_| {})
+            .unwrap();
+        assert_eq!(path, source.canonicalize().unwrap());
+        assert_eq!(fs::read_dir(app.path().join("models")).unwrap().count(), 1);
+        assert_eq!(restore_speaker_from(&[FIXTURE], app.path()).unwrap(), Some(path));
+        fs::rename(&source, outside.path().join("moved.gguf")).unwrap();
+        assert!(restore_speaker_from(&[FIXTURE], app.path()).is_err());
+    }
+
+    #[test]
+    fn custom_copy_is_distinct_and_reference_never_copies() {
+        let app = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let source = outside.path().join("custom.gguf");
+        let bytes = [b"GGUF".as_slice(), &3u32.to_le_bytes(), &1u64.to_le_bytes(), &1u64.to_le_bytes(), b"fixture"].concat();
+        fs::write(&source, &bytes).unwrap();
+        let ImportedModel::Speech(path) = import_custom(app.path(), &source, Storage::Reference, |_| {}).unwrap() else {
+            panic!("expected a reference");
+        };
+        assert_eq!(path, source.canonicalize().unwrap());
+        assert!(!app.path().join("models").exists());
+        let ImportedModel::CopiedSpeech(staged, copy) = import_custom(app.path(), &source, Storage::Copy, |_| {}).unwrap() else {
+            panic!("expected a staged model");
+        };
+        assert!(!copy.exists());
+        staged.persist_noclobber(&copy).unwrap();
+        assert_ne!(path, copy);
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        fs::rename(&source, outside.path().join("moved.gguf")).unwrap();
+        assert_eq!(fs::read(copy).unwrap(), bytes);
+        assert!(!path.exists());
     }
 
     #[test]
@@ -504,8 +706,8 @@ mod tests {
             },
             FIXTURE,
         ];
-        assert!(select_speaker_from(&entries[..1], root.path(), &source, |_| {}).is_err());
-        let installed = select_speaker_from(&entries, root.path(), &source, |_| {}).unwrap();
+        assert!(select_speaker_with_storage(&entries[..1], root.path(), &source, Storage::Copy, |_| {}).is_err());
+        let installed = select_speaker_with_storage(&entries, root.path(), &source, Storage::Copy, |_| {}).unwrap();
         assert_eq!(
             restore_speaker_from(&entries, root.path()).unwrap(),
             Some(installed.clone())
@@ -513,7 +715,7 @@ mod tests {
         let mut wrong = fixture();
         *wrong.last_mut().unwrap() = 0;
         fs::write(&source, &wrong).unwrap();
-        assert!(select_speaker_from(&entries, root.path(), &source, |_| {}).is_err());
+        assert!(select_speaker_with_storage(&entries, root.path(), &source, Storage::Copy, |_| {}).is_err());
         assert_eq!(
             restore_speaker_from(&entries, root.path()).unwrap(),
             Some(installed.clone())
@@ -568,7 +770,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("unknown.gguf");
         fs::write(&source, fixture()).unwrap();
-        assert!(select_speaker(root.path(), &source, |_| {}).is_err());
+        assert!(select_speaker_with_storage(MODEL_CATALOG, root.path(), &source, Storage::Copy, |_| {}).is_err());
         assert_eq!(selected_speaker(root.path()).unwrap(), None);
     }
 

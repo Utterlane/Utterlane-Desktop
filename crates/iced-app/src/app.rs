@@ -180,6 +180,7 @@ pub enum Message {
     LabelsReady(String, Result<Vec<local_asr::SpeakerSegment>, String>),
     ModelProgress(models::Progress),
     ModelDone(ModelTarget, Result<Option<PathBuf>, String>),
+    LocalModelPicked(window::Id, Option<models::LocalModel>),
 }
 
 #[derive(Default)]
@@ -266,20 +267,19 @@ pub struct Detail {
 
 enum ModelAction {
     Download(String),
-    Import(String),
-    SelectSpeaker,
+    Import(models::LocalModel, models::Storage),
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ModelTarget {
     Speech,
+    CheckingCopiedSpeech,
     Speaker,
     SaveOnly,
 }
 
 #[derive(Clone, Debug)]
 enum Pick {
-    Model,
     Engine,
     Notebook,
     NotesFolder,
@@ -328,6 +328,7 @@ pub struct App {
     pub platform_notice: String,
     pub shortcut_notice: String,
     transfer: Option<Receiver<models::Progress>>,
+    model_picker: Option<window::Id>,
     speaker_model: Option<PathBuf>,
     pub speaker_labels: Vec<local_asr::SpeakerSegment>,
     pub audio_tracks: Vec<u16>,
@@ -416,6 +417,7 @@ impl App {
                 platform_notice: String::new(),
                 shortcut_notice: String::new(),
                 transfer: None,
+                model_picker: None,
                 speaker_model: None,
                 speaker_labels: vec![],
                 audio_tracks: vec![],
@@ -719,6 +721,8 @@ impl App {
     }
     fn close(&mut self, id: window::Id) -> Task<Message> {
         if self.settings == Some(id) {
+            self.prefs.cancel_model_import();
+            self.model_picker = None;
             self.settings = None;
         } else if self.picker == Some(id) {
             self.picker = None;
@@ -1184,15 +1188,6 @@ impl App {
                             Request::Export(id, path)
                         }
                     }
-                    Pick::Model => Request::SelectSpeechModel(
-                        dialog
-                            .set_title("Choose local speech model")
-                            .add_filter("GGUF", &["gguf"])
-                            .pick_file()
-                            .await?
-                            .path()
-                            .into(),
-                    ),
                     Pick::Engine => {
                         let dialog = dialog.set_title("Choose trusted local CrispASR executable");
                         #[cfg(windows)]
@@ -1231,10 +1226,41 @@ impl App {
         )
     }
 
-    fn model_task(&mut self, action: ModelAction) -> Task<Message> {
-        if self.runtime.is_none() || self.transfer.is_some() {
+    fn pick_local_model(&mut self, kind: models::LocalKind) -> Task<Message> {
+        let Some(settings) = self.settings else {
+            return Task::none();
+        };
+        if self.transfer.is_some() || self.model_picker.is_some() || self.prefs.choosing_model_storage() {
             return Task::none();
         }
+        self.model_picker = Some(settings);
+        window::run(settings, move |parent| {
+                let title = match &kind {
+                    models::LocalKind::CustomSpeech => "Choose custom speech model",
+                    models::LocalKind::Catalog(_) => "Import matching local model",
+                    models::LocalKind::Speaker => "Choose optional speaker model",
+                };
+                let dialog = rfd::AsyncFileDialog::new()
+                    .set_title(title)
+                    .add_filter("GGUF", &["gguf"])
+                    .set_parent(parent);
+                (kind, dialog)
+            })
+            .then(move |(kind, dialog)| Task::perform(
+                async move {
+                    let file = dialog.pick_file().await?;
+                    Some(models::LocalModel { kind, path: file.path().to_owned() })
+                },
+                move |model| Message::LocalModelPicked(settings, model),
+            ))
+    }
+
+    fn model_task(&mut self, action: ModelAction) -> Task<Message> {
+        if self.transfer.is_some() || self.model_picker.is_some() || self.prefs.choosing_model_storage() {
+            return Task::none();
+        }
+        let Some(runtime) = &self.runtime else { return Task::none(); };
+        let service = runtime.tx.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         self.transfer = Some(rx);
         self.prefs
@@ -1242,52 +1268,39 @@ impl App {
         let dir = self.root.clone();
         self.prefs
             .observe(&Update::Notice("Waiting for local model setup…".into()));
-        let target = match &action {
-            ModelAction::SelectSpeaker => ModelTarget::Speaker,
-            ModelAction::Download(id) | ModelAction::Import(id) => {
-                if local_asr::MODEL_CATALOG.iter().any(|entry| {
-                    entry.id == id && entry.kind == local_asr::ModelKind::Speaker
-                }) {
-                    ModelTarget::SaveOnly
-                } else {
-                    ModelTarget::Speech
-                }
-            }
-        };
         Task::perform(
             async move {
                 let progress = |p| {
                     let _ = tx.try_send(p);
                 };
-                match action {
+                let (target, result) = match action {
                     ModelAction::Download(id) => {
-                        models::install(&dir, &id, None, progress).map(Some)
-                    }
-                    ModelAction::Import(id) => {
-                        let Some(file) = rfd::AsyncFileDialog::new()
-                            .set_title("Import verified catalog model")
-                            .add_filter("GGUF", &["gguf"])
-                            .pick_file()
-                            .await
-                        else {
-                            return Ok(None);
+                        let target = if local_asr::MODEL_CATALOG.iter().any(|entry| {
+                            entry.id == id && entry.kind == local_asr::ModelKind::Speaker
+                        }) {
+                            ModelTarget::SaveOnly
+                        } else {
+                            ModelTarget::Speech
                         };
-                        models::install(&dir, &id, Some(file.path()), progress).map(Some)
+                        (target, models::install(&dir, &id, None, progress).map(Some))
                     }
-                    ModelAction::SelectSpeaker => {
-                        let Some(file) = rfd::AsyncFileDialog::new()
-                            .set_title("Select optional speaker model")
-                            .add_filter("GGUF", &["gguf"])
-                            .pick_file()
-                            .await
-                        else {
-                            return Ok(None);
-                        };
-                        models::select_speaker(&dir, file.path(), progress).map(Some)
+                    ModelAction::Import(model, storage) => {
+                        match models::import_local(&dir, &model, storage, progress) {
+                            Ok(models::ImportedModel::Speech(path)) => (ModelTarget::Speech, Ok(Some(path))),
+                            Ok(models::ImportedModel::CopiedSpeech(staged, destination)) => {
+                                let result = service.send(Request::SelectCopiedSpeechModel(staged, destination.clone()))
+                                    .map(|()| Some(destination))
+                                    .map_err(|_| io::Error::other("Speech settings are unavailable."));
+                                (ModelTarget::CheckingCopiedSpeech, result)
+                            }
+                            Ok(models::ImportedModel::Speaker(path)) => (ModelTarget::Speaker, Ok(Some(path))),
+                            Err(error) => (ModelTarget::Speech, Err(error)),
+                        }
                     }
-                }
+                };
+                (target, result.map_err(|e| e.to_string()))
             },
-            move |r| Message::ModelDone(target, r.map_err(|e| e.to_string())),
+            |(target, result)| Message::ModelDone(target, result),
         )
     }
 
@@ -1422,7 +1435,7 @@ impl App {
                 }
             }
             Message::Escape(id) => {
-                if self.settings == Some(id) && self.prefs.cancel_hotkey() {
+                if self.settings == Some(id) && (self.prefs.cancel_model_import() || self.prefs.cancel_hotkey()) {
                 } else if id != self.main {
                     return self.close(id);
                 } else {
@@ -1454,21 +1467,21 @@ impl App {
                     }
                     self.send(req);
                 }
-                Ok(preferences::Effect::PickModel) if self.transfer.is_none() => {
-                    return self.pick(Pick::Model);
-                }
                 Ok(preferences::Effect::PickModel) => {
-                    self.prefs.observe(&Update::Notice("Wait for the current model transfer to finish.".into()));
+                    return self.pick_local_model(models::LocalKind::CustomSpeech);
                 }
                 Ok(preferences::Effect::PickEngine) => return self.pick(Pick::Engine),
                 Ok(preferences::Effect::PickSpeakerModel) => {
-                    return self.model_task(ModelAction::SelectSpeaker);
+                    return self.pick_local_model(models::LocalKind::Speaker);
                 }
                 Ok(preferences::Effect::DownloadModel(id)) => {
                     return self.model_task(ModelAction::Download(id));
                 }
                 Ok(preferences::Effect::ImportModel(id)) => {
-                    return self.model_task(ModelAction::Import(id));
+                    return self.pick_local_model(models::LocalKind::Catalog(id));
+                }
+                Ok(preferences::Effect::ImportLocal(model, storage)) => {
+                    return self.model_task(ModelAction::Import(model, storage));
                 }
                 Ok(preferences::Effect::CopyDiagnostics(report)) => {
                     return Task::perform(
@@ -1728,6 +1741,17 @@ impl App {
                 };
                 self.prefs.observe(&Update::Notice(notice));
             }
+            Message::LocalModelPicked(settings, model) => {
+                if self.model_picker != Some(settings) {
+                    return Task::none();
+                }
+                self.model_picker = None;
+                if self.settings == Some(settings) && !self.quitting && self.transfer.is_none()
+                    && let Some(model) = model
+                {
+                    self.prefs.offer_model_storage(model);
+                }
+            }
             Message::ModelDone(target, result) => {
                 self.transfer = None;
                 self.prefs.record_transfer(match &result {
@@ -1744,6 +1768,7 @@ impl App {
                             .observe(&Update::Notice("Verified speaker model selected.".into()));
                     }
                     (ModelTarget::Speech, Ok(Some(path))) => self.send(Request::SelectSpeechModel(path)),
+                    (ModelTarget::CheckingCopiedSpeech, Ok(Some(_))) => {}
                     (ModelTarget::SaveOnly, Ok(Some(_))) => self.prefs.observe(&Update::Notice(
                         "Speaker model saved. Choose it under Local speaker model when ready.".into(),
                     )),

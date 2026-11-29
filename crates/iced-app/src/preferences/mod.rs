@@ -73,6 +73,8 @@ pub enum Message {
     PickSpeakerModel,
     DownloadModel(String),
     ImportModel(String),
+    ModelStorage(crate::models::Storage),
+    CancelModelImport,
     PickNotebook,
     PickFolder,
     Mode(String),
@@ -104,6 +106,7 @@ pub enum Effect {
     PickSpeakerModel,
     DownloadModel(String),
     ImportModel(String),
+    ImportLocal(crate::models::LocalModel, crate::models::Storage),
     Rebind(Shortcut, Chord),
     PickNotebook,
     PickFolder,
@@ -157,6 +160,7 @@ pub struct Preferences {
     rebinding_available: bool,
     hotkey: Option<hotkeys::Edit>,
     catalog: Vec<CatalogEntry>,
+    pending_model: Option<crate::models::LocalModel>,
     speaker: Option<PathBuf>,
     notice: String,
     error: Option<String>,
@@ -195,6 +199,19 @@ impl Preferences {
         self.catalog = catalog;
     }
 
+    pub(crate) fn offer_model_storage(&mut self, model: crate::models::LocalModel) {
+        self.show(Section::Models);
+        self.pending_model = Some(model);
+    }
+
+    pub(crate) fn cancel_model_import(&mut self) -> bool {
+        self.pending_model.take().is_some()
+    }
+
+    pub(crate) fn choosing_model_storage(&self) -> bool {
+        self.pending_model.is_some()
+    }
+
     pub fn has_speech_engine(&self) -> bool {
         self.engine.as_deref().map_or(self.bundled_engine, Path::is_file)
     }
@@ -206,6 +223,7 @@ impl Preferences {
 
     pub fn show(&mut self, section: Section) {
         if self.section != section {
+            self.cancel_model_import();
             self.cancel_hotkey();
             self.reviewed_log = None;
         }
@@ -438,6 +456,15 @@ impl Preferences {
             Message::PickModel => {
                 self.require_write()?;
                 return Ok(Effect::PickModel);
+            }
+            Message::CancelModelImport => {
+                self.cancel_model_import();
+            }
+            Message::ModelStorage(storage) => {
+                self.require_write()?;
+                if let Some(model) = self.pending_model.take() {
+                    return Ok(Effect::ImportLocal(model, storage));
+                }
             }
             Message::PickEngine => {
                 self.require_write()?;
