@@ -169,6 +169,7 @@
         <small class="muted">Sample inputs only. The browser does not request microphone access.</small>
         ${checkbox('startCue', 'Play a short cue when capture starts', prefs.startCue)}
         ${checkbox('hud', 'Show the HUD when a recording starts', prefs.hud)}
+        ${checkbox('collapseHUD', 'Collapse idle HUD to a green dot', prefs.collapseHUD)}
         <div class="rowline"><span class="muted">During a sample take</span>${prefs.hud ? `<span class="chip">${icon('mic')} Dictation · Recording</span>` : '<span class="muted">HUD hidden</span>'}</div>
         <details><summary>Keyboard shortcuts</summary>${shortcutRows()}<small class="muted">Preview bindings only. No system shortcuts are registered.</small></details>`)}
       ${panel('Speech recognition', `<div class="rowline"><div><strong>${esc(prefs.model)}</strong><p class="muted">CrispASR · Language: ${esc(prefs.language)}</p></div>${destination('Models', 'Choose model')}</div>
@@ -311,6 +312,7 @@
     mic: microphones[0],
     retain: true,
     hud: true,
+    collapseHUD: true,
     render(page) {
       switch (String(page).trim().toLowerCase()) {
         case 'models': return modelPage();
@@ -399,6 +401,10 @@
         case 'pref-guide-folder': guide.folder = element.checked; break;
         case 'pref-guide-labels': guide.labels = element.checked; break;
         case 'pref-hud': prefs.hud = element.checked; break;
+        case 'pref-collapseHUD':
+          prefs.collapseHUD = element.checked;
+          window.studio.refreshHUD();
+          break;
         case 'pref-retain': prefs.retain = element.checked; break;
         default: return false;
       }

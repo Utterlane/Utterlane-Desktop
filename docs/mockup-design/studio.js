@@ -35,10 +35,8 @@
   let demoEditor = '';
   let recentAction = 'copy';
   let hud = null;
-  let hudPinned = false;
+  let hudPlacement;
   let hudMenu = false;
-  let hudPosition = { x: 0.5, y: 0.94 };
-  const hudWidths = { compact: 350, lecture: 510 };
   let cueContext;
 
   const app = () => window.app;
@@ -137,14 +135,20 @@
     hudMenu = false;
     if (window.prefs?.hud !== false) ensureHUD();
     paint();
-    // Only publish a change when a new sample segment arrives. No polling or microphone lifecycle to manage.
-    for (const [i, delay] of [800, 2300].entries()) {
-      setTimeout(() => {
-        if (active !== take) return;
-        take.lines = i + 1;
-        paint();
-      }, delay);
+    // Release short decoded phrases into the HUD. A stop or a newer take invalidates this preview.
+    const text = sampleText(take);
+    const phrases = text.match(/(?:\S+\s*){1,3}/g);
+    let next = 0;
+    take.preview = '';
+    function deliverPhrase() {
+      if (active !== take) return;
+      take.preview += phrases[next++];
+      const lines = next === phrases.length ? 2 : Number(take.preview.length >= sampleText(take, 1).length);
+      if (lines !== take.lines) { take.lines = lines; paint(); }
+      else if (hud) drawHUD();
+      if (next < phrases.length) setTimeout(deliverPhrase, 370);
     }
+    setTimeout(deliverPhrase, 800);
   }
 
   function stop() {
@@ -216,7 +220,6 @@
       message = finishGroup(take, parts);
       for (const part of parts) finishing.delete(part.order);
     }
-    if (!active && !finishing.size && !hudPinned) hideHUD();
     paint();
     if (message) app().toast(message);
   }
@@ -358,106 +361,34 @@
   }
 
   function hideHUD() {
-    if (hud) hud.remove();
+    if (hud) hudPlacement = hud.remove();
     hud = null;
-    hudPinned = false;
     hudMenu = false;
   }
 
-  function hudBounds() {
-    const region = document.querySelector('#desk:not([hidden])') || document.querySelector('.bodypane') || document.documentElement;
-    const rect = region.getBoundingClientRect();
-    const left = Math.max(0, Math.min(rect.left, window.innerWidth - 1));
-    const right = Math.min(window.innerWidth, rect.right);
-    const top = Math.max(0, Math.min(rect.top, window.innerHeight - 1));
-    const bottom = Math.min(window.innerHeight, rect.bottom);
-    return { left, top, width: Math.max(1, right - left), height: Math.max(1, bottom - top) };
-  }
-
-  const clamp = (value, max) => Math.max(0, Math.min(value, max));
   function positionHUD() {
-    if (!hud) return;
-    const b = hudBounds();
-    hud.style.width = `${Math.min(hudWidths[mode === 'Lecture' ? 'lecture' : 'compact'], b.width)}px`;
-    hud.style.maxHeight = `${b.height}px`;
-    hud.style.left = `${b.left + hudPosition.x * Math.max(0, b.width - hud.offsetWidth)}px`;
-    hud.style.top = `${b.top + hudPosition.y * Math.max(0, b.height - hud.offsetHeight)}px`;
-  }
-
-  function moveHUD(x, y) {
-    const b = hudBounds();
-    hudPosition = { x: clamp((x - b.left) / Math.max(1, b.width - hud.offsetWidth), 1), y: clamp((y - b.top) / Math.max(1, b.height - hud.offsetHeight), 1) };
-    positionHUD();
-  }
-
-  function resizeHUD(width, x, y) {
-    const max = hudBounds().width;
-    hudWidths[mode === 'Lecture' ? 'lecture' : 'compact'] = Math.min(max, Math.max(260, width));
-    positionHUD();
-    moveHUD(x, y);
+    hud?.position();
   }
 
   function ensureHUD() {
-    if (hud) return;
-    hud = document.createElement('section');
-    hud.id = 'studio-hud';
-    hud.setAttribute('aria-label', 'Floating recording controls');
-    hud.className = 'panel';
-    hud.style.cssText = 'position:fixed;box-sizing:border-box;z-index:25;padding:12px;overflow:auto;box-shadow:0 5px 28px #192d3a2e;';
-    document.body.appendChild(hud);
-    // Capture on the stable outer element so newly arrived captions do not interrupt a drag.
-    let drag;
-    hud.addEventListener('pointerdown', event => {
-      const grip = event.target.closest('[data-studio-grip]');
-      if (event.button !== 0 || !grip) return;
-      const rect = hud.getBoundingClientRect();
-      drag = { x: event.clientX - rect.left, y: event.clientY - rect.top, pointer: event.pointerId, resize: grip.dataset.studioGrip === 'resize', left: rect.left, top: rect.top, startX: event.clientX, width: hud.offsetWidth };
-      hud.setPointerCapture(event.pointerId);
-      event.preventDefault();
-    });
-    hud.addEventListener('pointermove', event => {
-      if (!drag || drag.pointer !== event.pointerId) return;
-      if (drag.resize) resizeHUD(drag.width + event.clientX - drag.startX, drag.left, drag.top);
-      else moveHUD(event.clientX - drag.x, event.clientY - drag.y);
-    });
-    hud.addEventListener('lostpointercapture', () => { drag = null; });
-    hud.addEventListener('keydown', event => {
-      const grip = event.target.closest('[data-studio-grip]');
-      if (!grip) return;
-      const step = { ArrowUp: [0, -12], ArrowDown: [0, 12], ArrowLeft: [-12, 0], ArrowRight: [12, 0] }[event.key];
-      if (!step) return;
-      event.preventDefault();
-      const rect = hud.getBoundingClientRect();
-      if (grip.dataset.studioGrip === 'resize') resizeHUD(hud.offsetWidth + step[0], rect.left, rect.top);
-      else moveHUD(rect.left + step[0], rect.top + step[1]);
-    });
+    hud ??= new FloatingHUD(icon, hudPlacement);
   }
 
   function drawHUD() {
-    if (!hud.isConnected) document.body.appendChild(hud);
-    const focus = hud.contains(document.activeElement) ? document.activeElement : null;
-    const caption = active && active.lines ? sampleText(active, active.lines).split('\n').pop() : homeCaption();
-    const wave = active ? ['▂▃▆▂▅▃▂', '▃▆▃▅▂▆▂', '▂▅▃▆▃▅▂'][active.lines] : '▁▁▁▁▁▁▁';
-    hud.innerHTML = `<div class="hudbar"><button class="iconbtn" type="button" data-studio-grip="move" title="Drag to move; arrow keys also move" aria-label="Move floating controls" style="cursor:grab;touch-action:none">${icon('grip')}</button>
-      ${button('toggle', active ? 'Stop' : 'Record', active ? 'stop' : 'mic', { cls: 'btn primary' })}
-      ${button('hud-menu', mode, 'chevron', { disabled: !!active, pressed: hudMenu })}
-      <span class="hudwave" aria-hidden="true" title="Simulated waveform">${wave}</span>
-      <button class="iconbtn" data-act="studio-recents" title="Recent transcripts" aria-label="Recent transcripts">${icon('history')}</button>
-      <button type="button" class="iconbtn" data-studio-grip="resize" aria-label="Resize controls; use left or right arrow" title="Drag to resize" style="cursor:ew-resize;touch-action:none">↔</button><button type="button" class="iconbtn" data-act="studio-hide" aria-label="Hide controls" title="Hide controls">${icon('x')}</button></div>
-      ${active ? `<p class="hudcaption ${mode === 'Lecture' ? 'lecture-caption' : ''}">${esc(caption)}</p><small class="muted">${esc(routeFor(active))} · ${esc(active.cue)}</small>` : finishing.size ? `<p class="hudcaption">${esc(caption)}</p>` : ''}
-      ${hudMenu ? `<div class="toolrow" aria-label="Choose capture mode" style="margin-top:8px">${modes.map(name => button('mode', name, profiles[name].icon, { data: { value: name }, pressed: name === mode })).join('')}</div>` : ''}${routing()}`;
-    positionHUD();
-    if (focus) {
-      const controls = [...hud.querySelectorAll('button:not([disabled])')];
-      const replacement = controls.find(control => control.dataset.act === focus.dataset.act && control.dataset.value === focus.dataset.value && control.textContent === focus.textContent) || controls.find(control => control.dataset.act === 'studio-toggle');
-      replacement?.focus({ preventScroll: true });
-    }
+    const menu = hudMenu ? `<div class="toolrow" aria-label="Choose capture mode">${modes.map(name => button('mode', name, profiles[name].icon, { data: { value: name }, pressed: name === mode })).join('')}</div>` : '';
+    hud.update({ mode, menu: hudMenu, recording: !!active, started: active?.started, caption: active?.preview?.trimEnd() || '',
+      busy: !!active || !!finishing.size || hudMenu, autoCollapse: window.prefs.collapseHUD,
+      detail: active ? `Recording sample · ${routeFor(active)} · ${active.cue}` : finishing.size ? homeCaption() : '',
+      extra: menu + routing() });
   }
 
-  function showHUD() {
-    hudPinned = true;
+  function showHUD(expand = true) {
     ensureHUD();
     drawHUD();
+    if (expand) {
+      hud.reveal(document.activeElement?.matches('[data-act="hud"]:focus-visible,[data-act="studio-hud"]:focus-visible'));
+      hud.scheduleCollapse(1800);
+    }
   }
 
   function handle(action, control) {
@@ -543,6 +474,7 @@
     get mode() { return mode; }, modes, records,
     get live() { return !!active; },
     get pending() { return finishing.size + jobs.filter(job => !job.record).length; },
-    setMode, toggle, homeCaption, renderHistory, renderImports, renderCapture, openRecord, handle, showHUD, positionHUD
+    setMode, toggle, homeCaption, renderHistory, renderImports, renderCapture, openRecord, handle, showHUD, positionHUD,
+    refreshHUD() { if (hud) drawHUD(); }
   };
 })();

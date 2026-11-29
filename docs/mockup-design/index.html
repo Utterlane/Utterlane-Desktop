@@ -3,10 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f6f7fa">
+  <meta name="theme-color" content="#F1F5FB" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0E1727" media="(prefers-color-scheme: dark)">
   <title>Utterlane Desktop · Home</title>
   <link rel="icon" href="utterlane-icon.png">
   <link rel="stylesheet" href="studio.css">
+  <link rel="stylesheet" href="hud.css">
 </head>
 <body>
   <a class="skip" href="#content">Skip to workspace</a>
@@ -24,6 +26,7 @@
   <section id="desk" aria-label="Simulated desktop" hidden><div class="deskmessage"><strong>Utterlane is in the tray.</strong><p>The main window is tucked away. Try the floating HUD or restore the workspace.</p><button class="btn" data-act="hud">Show HUD</button></div><footer><span>Desktop preview</span><button class="btn" data-act="restore"><img src="utterlane-icon.png" alt=""> Restore Utterlane</button></footer></section>
   <dialog id="modal" aria-labelledby="modal-title"><div class="dialoghead"><h2 id="modal-title"></h2><button class="iconbtn" data-act="close" aria-label="Close dialog"></button></div><div id="modal-content"></div></dialog>
   <div id="toast" role="status" aria-live="polite" hidden></div>
+  <script src="hud.js"></script>
   <script src="studio.js"></script>
   <script src="settings.js"></script>
   <script src="app.js"></script>

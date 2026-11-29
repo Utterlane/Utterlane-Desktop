@@ -7,7 +7,7 @@
   <link rel="icon" href="../mockup-design/utterlane-icon.png">
   <link rel="stylesheet" href="../mockup-design/studio.css">
   <style>
-    /* Only the specimen sheet's arrangement lives here. Components and both palettes come from studio.css. */
+    /* Use the workspace tokens directly so the role samples also switch with the system theme. */
     .sheet-intro, .study { margin-bottom: 23px; }
     .sheet-intro p { max-width: 70ch; }
     .study iframe { width: 100%; height: clamp(360px, 62vh, 690px); border: 1px solid var(--line); border-radius: 14px; background: var(--bg); }
@@ -16,6 +16,14 @@
     .example progress { width: 100%; accent-color: var(--blue); }
     .sample-actions a.btn { text-decoration: none; }
     .sample-actions a.btn:hover { text-decoration: underline; }
+    .color-pairs { display:flex; flex-wrap:wrap; gap:8px; list-style:none; padding:0; margin:0; }
+    .color-pairs li { padding:5px 10px; border-radius:8px; font-size:13px; }
+    .sample-primary { background:var(--blue); color:var(--on-primary); }
+    .sample-tonal { background:var(--blue-tint); color:var(--on-container); }
+    .sample-violet { background:var(--violet-container); color:var(--on-violet-container); }
+    .sample-recording { background:var(--recording); color:var(--on-recording); }
+    .btn.sample-recording { background:var(--recording); color:var(--on-recording); border-color:var(--recording); }
+    .btn.sample-recording:hover { text-decoration:underline; }
     @media (max-width: 640px) { .study iframe { height: clamp(350px, 60vh, 540px); } }
   </style>
 </head>
@@ -25,24 +33,28 @@
       <div><p class="eyebrow">Utterlane Desktop</p><h1>Design kit</h1></div>
       <p class="muted">Compare the native interface with the working reference, then inspect what a person sees when a take needs recovery. All examples use prepared data.</p>
       <nav class="toolrow" aria-label="Design kit sections">
-        <a class="linkbtn" href="#approved">Approved workspace</a>
+        <a class="linkbtn" href="#workspace">Workspace revision</a>
         <a class="linkbtn" href="#recovery">Recovery guidance</a>
         <a class="linkbtn" href="README.md">Native rules ↗</a>
       </nav>
     </header>
 
-    <section id="approved" class="study stack" aria-labelledby="workspace-title">
+    <section id="workspace" class="study stack" aria-labelledby="workspace-title">
       <div class="rowline">
-        <div><p class="eyebrow">01 · Approved working mockup</p><h2 id="workspace-title">Workspace and floating controls</h2></div>
+        <div><p class="eyebrow">01 · Blue Harmony revision for review</p><h2 id="workspace-title">Workspace and floating controls</h2></div>
         <a class="linkbtn" href="../mockup-design/index.html">Open full workspace ↗</a>
       </div>
-      <p class="muted">Choose Lecture, then Start recording to see the wider captions. Focus the HUD move grip and use arrow keys. Minimize to the demo tray and restore the same take. These controls exercise the original mockup below.</p>
-      <iframe title="Approved interactive Utterlane workspace" src="../mockup-design/index.html"></iframe>
+      <p class="muted" id="approved">The embedded workspace is the current revision. The <a class="linkbtn" href="https://github.com/lrq3000/Utterlane-Desktop/tree/9385589346a40778bac7388b50d7c4eb708b4c3c/docs/mockup-design">approved prior baseline (9385589)</a> remains available for comparison.</p>
+      <ul class="color-pairs" aria-label="Blue Harmony foreground and fill pairs in the current system theme">
+        <li class="sample-primary">Primary action</li><li class="sample-tonal">Tonal field</li><li class="sample-violet">Violet accent</li><li class="sample-recording">Recording</li>
+      </ul>
+      <p>In <a class="linkbtn" href="../mockup-design/index.html#Settings">Settings</a>, compare the header artwork and action colors in light and dark mode. Review the HUD from the green idle dot through Record, rolling sample captions and Stop. Try Lecture for the wider view, then resize from an edge or use Shift+arrows on the move grip.</p>
+      <iframe title="Interactive Utterlane workspace · Blue Harmony revision for review" src="../mockup-design/index.html"></iframe>
     </section>
 
     <section id="recovery" class="example stack" aria-labelledby="recovery-title">
       <div><p class="eyebrow">02 · Proposed native guidance</p><h2 id="recovery-title">When a take needs attention</h2></div>
-      <p class="muted">Select a snapshot or follow its actions. The examples below are proposed UI, separate from the approved mockup. Durations and retained text are illustrative; nothing is recorded, saved or discarded.</p>
+      <p class="muted">Select a snapshot or follow its actions. These are proposed native recovery states. Durations and retained text are illustrative; nothing is recorded, saved or discarded.</p>
       <label class="field" for="scenario">Specimen state
         <select id="scenario">
           <option value="loading">Active capture · model loading</option>
@@ -61,7 +73,7 @@
         <div class="rowline"><span class="eyebrow">Recorder · Meeting</span><span class="chip">Recording</span></div>
         <h3 tabindex="-1" id="loading-title">Recording with laptop microphone</h3>
         <p class="muted">Loading speech model. You can keep speaking.</p>
-        <div class="toolrow"><button class="btn primary" data-next="model">Stop recording</button></div>
+        <div class="toolrow"><button class="btn sample-recording" data-next="model">Stop recording</button></div>
       </article>
 
       <article id="model" class="panel stack" aria-labelledby="model-title" hidden>
@@ -72,7 +84,7 @@
           <a class="btn primary" href="../mockup-design/index.html#Models">Choose model</a>
           <button class="btn" data-next="finishing">Retry transcription</button>
         </div>
-        <small class="muted">“Choose model” opens the approved model selector. Return with the browser’s Back command.</small>
+        <small class="muted">“Choose model” opens Models in the workspace revision. Return with the browser’s Back command.</small>
       </article>
 
       <article id="interrupted" class="panel stack" aria-labelledby="interrupted-title">
@@ -100,7 +112,7 @@
         <div class="rowline"><span class="eyebrow">Meeting · 10:42</span><span class="chip">Recording</span></div>
         <h3 tabindex="-1" id="resumed-title">Recording resumed with laptop microphone</h3>
         <p>The first 2:14 is available. New audio starts in a separate segment after the interruption.</p>
-        <div class="toolrow"><button class="btn primary" data-next="finishing">Stop recording</button></div>
+        <div class="toolrow"><button class="btn sample-recording" data-next="finishing">Stop recording</button></div>
       </article>
 
       <article id="partial" class="panel stack" aria-labelledby="partial-title" hidden>

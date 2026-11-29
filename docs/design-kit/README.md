@@ -1,18 +1,18 @@
 # Utterlane Desktop design kit
 
-Open the [offline specimen](specimen.html) in a browser. Its first section is the **approved working mockup**, embedded unchanged; its second is a **proposed native recovery treatment** using the same stylesheet. Use the first for visual comparison and the second to review what a person can do when something fails. Neither captures audio, runs a model, or proves OS integration. Keep this directory beside `mockup-design` when using it offline.
+Open the [offline specimen](specimen.html) to review the **Blue Harmony workspace and HUD revision** alongside the proposed native recovery examples. The previously approved desktop baseline is [Git commit `9385589`](https://github.com/lrq3000/Utterlane-Desktop/tree/9385589346a40778bac7388b50d7c4eb708b4c3c/docs/mockup-design); the current revision is for review. Both use prepared data. Keep this directory beside `mockup-design` when opening the specimen offline.
 
 ## Where to look first
 
 | Question | Local source of truth |
 | --- | --- |
 | What does the workspace look like at this window size and system theme? | [Open Home at full window size](../mockup-design/index.html). The [shell](../mockup-design/index.html) supplies navigation, workspace, tray preview, modal and status regions; [studio.css](../mockup-design/studio.css) supplies their geometry and appearance. |
-| Which marks, colors and composition actually appear on Home? | [app.js](../mockup-design/app.js): `modeStyles`, `mark`, `icon`, `landscape`, `home`, `go`. Use `modeStyles` for mode badges: the `profiles` fallback colors in `studio.js` are not what the running shell paints. |
-| What happens to recording controls, captions, queued takes and results? | [studio.js](../mockup-design/studio.js): `start`, `stop`, `settle`, `routing`, `renderCapture`, `ensureHUD`, `drawHUD`, `positionHUD`. Durations, sample transcripts, waveform and destinations are simulated. |
+| Which marks, colors and composition appear on Home? | [app.js](../mockup-design/app.js) supplies the mode names, glyphs and decorative landscape. [studio.css](../mockup-design/studio.css) colors the workspace, navigation and mode glyphs with the system palette. |
+| What happens to recording controls, captions, queued takes and results? | [studio.js](../mockup-design/studio.js) coordinates sample takes and delivery. [hud.js](../mockup-design/hud.js) handles the floating view, gestures and sample meter; [hud.css](../mockup-design/hud.css) lays out the overlay. No microphone, system tray or global shortcut is required. |
 | How do inputs, settings and model selection work? | [Settings](../mockup-design/index.html#Settings), [Models](../mockup-design/index.html#Models) and [settings.js](../mockup-design/settings.js): `selectField`, `checkbox`, `editor`, `saveRule`, `modelPage`. |
 | What must survive an interruption? | [Core values](../../CORE_VALUES.md), especially §§1–5. They establish product requirements; the recovery copy and arrangements below are proposed implementations. |
 
-## Approved visual baseline
+## Workspace revision for review
 
 ### Window, navigation and spacing
 
@@ -31,38 +31,46 @@ The regular sidebar places Workspace (Home, History, Imports) above Configure (C
 
 Body: `Segoe UI Variable Text`, then `Segoe UI`, system sans; base 15. Headings: `Segoe UI Variable Display` with the same fallbacks. Page title 30–42/1.1, weight 640; section title 21/1.25, weight 620 (18 inside a panel); subhead 16/1.4, weight 650. Descriptions and field values are usually 14; regular buttons 13/600; metadata 11–12. Eyebrows are 10/700, uppercase, tracking `.15em`; do not put actionable status only in an eyebrow. Use the system font; no downloadable font is required.
 
-| CSS role | Light | System dark |
-| --- | --- | --- |
-| `--bg` / `--paper` — workspace / panel | `#f7f9fc` / `#fff` | `#151c27` / `#1d2836` |
-| `--ink` / `--muted` — text / supporting text | `#17263c` / `#526479` | `#e3ebf8` / `#adbbcc` |
-| `--line` — separators and panel outline | `#dbe3eb` | `#334458` |
-| `--blue` / `--blue-tint` — accent / soft selection | `#185dba` / `#e6f0ff` | `#3779d1` / `#263e5b` |
-| Primary button fill / link text (component overrides matter) | `#185dba` / `#185dba` | `#2465b6` / `#94c9ff` |
-| Sidebar / toolbar | `#edf1f6` / `#ffffffc7` | `#1a2432` / `#18212e` |
+The color source is Utterlane Mobile’s [Blue Harmony specification](https://github.com/lrq3000/Utterlane/blob/ac53f2da37714af3a418e7598e92cdc08616e2bc/docs/design/blue-harmony-spec.md) and [exported tokens](https://github.com/lrq3000/Utterlane/blob/ac53f2da37714af3a418e7598e92cdc08616e2bc/docs/design/blue-harmony-tokens.json). Map the semantic pairs together; dark primary actions need navy lettering on pale blue. Desktop retains the eight screens, sidebar, system type, capture modes and original artwork.
 
-Follow system light/dark changes live. The hero stays dark in both schemes: 105° gradient `#172d50` at 10%, `#16375f` at 53%, then `#176197`, with a light Record button. The sound landscape is decoration, not a live input meter. Mode icon foreground/background pairs in light mode: Dictation `#2369b6/#e3efff`, Notes `#95601b/#fbefd8`, Meeting `#7852a3/#f0e9fa`, Lecture `#207a72/#e0f2ec`, Agentic `#965071/#fae8f0`. In dark, `.symbol` mixes the tone with white (47%) for the glyph and with `#15202e` (40% tone) for the well. Keep the text label: mode color is identity, not severity. Use local wordmarks appropriate to theme or the short mark on the rail. `app.js:icon` draws rounded strokes of 1.65 on a 24-unit canvas; normal icons render at 18, nav icons 17, HUD icons 15.
+| Mobile role → Desktop CSS | Light | System dark |
+| --- | --- | --- |
+| Background / surface → `--bg` / `--paper` | `#F1F5FB` / `#FFFFFF` | `#0E1727` / `#182438` |
+| Text / muted → `--ink` / `--muted` | `#15263F` / `#617088` | `#E9EFFC` / `#ADBAD0` |
+| Primary / on-primary → `--blue` / `--on-primary` | `#155ECC` / `#FFFFFF` | `#A4C7FF` / `#082957` |
+| Container / on-container → `--blue-tint` / `--on-container` | `#EAF1FF` / `#233E61` | `#233954` / `#D6E5FF` |
+| Control outline / separator → `--outline` / `--line` | `#748198` / `#E5EAF3` | `#8393AA` / `#29374D` |
+| Violet / container / on-container → `--violet` / `--violet-container` / `--on-violet-container` | `#7750BC` / `#EDE9FC` / `#39265D` | `#D0B7FF` / `#33284C` / `#EBDDFF` |
+| Warning / recording → `--warning` / `--recording` | `#8A4B0B` / `#B3261E` | `#FFBF7A` / `#F2B8B5` |
+| Settings header, left → right | `#EDE9FC` → `#E4EFFF` → `#E3F6FF` | `#292043` → `#1C3051` → `#153349` |
+| Waveform, left → right | `#7750BC` → `#365ECD` → `#067BC9` | `#6542AA` → `#3459B4` → `#086FAC` |
+
+Follow system light/dark changes live. Place reading text on solid surfaces. The gradient stops are at 0%, 50% and 100%. Home keeps its dark capture hero in both schemes, using the dark header stops behind the static sound landscape. Give each mode its own glyph and visible name; use plain blue or pale-blue strokes instead of multicolored icon tiles. `app.js:icon` draws rounded strokes of 1.65 on a 24-unit canvas; normal icons render at 18, navigation icons at 17.
 
 ### Control recipes
 
 | Control | Appearance and behavior to carry over |
 | --- | --- |
-| Record and commands | `.record` is the strongest action on the dark hero (mic → stop square; Start recording → Stop recording). `.btn.primary` is the blue action on paper. `.btn` is secondary, 9×13 vertical/horizontal padding, 8 gap, 8 radius and a 1-unit border. `.slim` is 6×10. Use `.linkbtn` for navigation. Icons without visible labels need an accessible name and tooltip. |
+| Record and commands | Home’s light **Start recording** button becomes a red **Stop recording** button with a square glyph. `.btn.primary` uses the primary/on-primary pair. `.btn` is secondary, 9×13 vertical/horizontal padding, 8 gap, 8 radius and a 1-unit control outline. `.slim` is 6×10. Use `.linkbtn` for navigation. Icons without visible labels need an accessible name and tooltip. |
 | Selection and command states | Current nav has a filled, outlined surface and stronger type. Selected mode adds a dot and tinted outline; expose selected/current programmatically. Hover changes the surface/border; a pressed button shifts down 1. Disabled is 55% opacity and inoperable, not just dim. Disable mode changes during a take; Stop remains reachable. |
 | Fields | `.field` places a persistent label above the control. Text inputs, selects and textareas have 8×10 padding, 7 radius, 14 type; textarea minimum height 72. Checkboxes/radios use the accent. In the vocabulary editor a failed save retains the draft, explains the problem inline and focuses the invalid field. Preserve value, focus and caret as background status changes. |
 | Dialog and feedback | `dialog`: cap width at 580 or window width minus 30, height at 86% of viewport, scroll body; 22 padding, 17 radius, named title and Close. Use native modal focus containment and restore the invoking control on close. A polite toast (3.2 s in the mockup) suits a transient acknowledgment, never the only route to a recoverable take. |
-| Keyboard and accessibility | Baseline focus: 3-unit `#2c8de8` outline, offset 3. The shell provides Skip to workspace, named rail actions, focus on navigated content, and Escape for the drawer. Native guidance: preserve tab order through reflow, honor OS high-contrast focus/text and reduced motion, and expose status as text rather than color or animation alone. Announce changes of stage, not each meter update. |
+| Keyboard and accessibility | Use a 3-unit primary focus outline, offset 3; use white on the permanently dark Home hero. The shell provides Skip to workspace, named rail actions, focus on navigated content, and Escape for the drawer. Preserve tab order through reflow, honor OS high-contrast focus/text and reduced motion, and expose status as text independently of color or animation. Announce changes of stage, not each meter update. |
 
-**Settings and onboarding:** Use the same titled panels, stacked labeled controls, short descriptions and secondary navigation as [Settings](../mockup-design/index.html#Settings). The [Getting started guide](../mockup-design/index.html#Getting%20started) groups steps as Discover → Make it yours → Try it out, shows phase and step count, and offers Back, Leave guide and a file-only route. In native onboarding, request access when its feature is used; importing a file must not depend on microphone, global shortcut, speaker labels or folder monitoring setup.
+**Settings and onboarding:** In the [Settings header](../mockup-design/index.html#Settings), center the original theme-specific wordmark with equal 54-unit gutters and pin the 42-unit icon to the right. The desktop export is 230 px wide; let it shrink on narrow windows. The Settings heading remains real text under the identity row. Keep form controls on solid cards below the gradient. The [Getting started guide](../mockup-design/index.html#Getting%20started) groups steps as Discover → Make it yours → Try it out, shows phase and step count, and offers Back, Leave guide and a file-only route. In native onboarding, request access when its feature is used; importing a file must not depend on microphone, global shortcut, speaker labels or folder monitoring setup.
 
 ### Recording, HUD and tray
 
 Start from Home, the HUD or the recording shortcut; use the same take and state on each surface. The mockup bindings, **while the page is focused**, are Alt+Shift+F8 for Record/Stop, Alt+Shift+F9 for Notes and Alt+Shift+F10 for Recents. After Stop a take may finish in the background while the next starts. For overlapping dictation the mockup offers **Append to take N** or **Keep separate**; defer the choice without blocking capture or reversing spoken order. Completion leads to the specific result, in History only when retention permits.
 
-| Surface | Approved specimen | Native translation |
+HUD design target for this revision. Mobile’s [`WaveformButton.kt`](https://github.com/lrq3000/Utterlane/blob/ac53f2da37714af3a418e7598e92cdc08616e2bc/app/src/main/java/io/github/lrq3000/utterlane/ui/WaveformButton.kt) retains the latest 64 PCM levels and paints rounded white strokes. The browser uses sample animation; a production meter must represent actual capture. Desktop gives Stop its own control so moving or resizing the HUD cannot stop a take.
+
+| Surface | Revision for review | Native translation |
 | --- | --- | --- |
-| Compact HUD | Default 350 wide, `.panel` with 12 padding. Move grip → Record/Stop → mode → decorative wave → Recents → resize → Hide. Caption 13; route/cue 11. | Float without taking focus from the dictation target. Hiding controls is not Stop. Expose equivalent named, keyboard-operable move/resize actions. A cue or HUD failure must never gate capture. |
-| Lecture | Separate width, initially 510; live captions 18/1.4. Playback is the primary source; room mic, keeping transcript and keeping separate audio tracks are distinct options. Captions are useful with both retention options off. | Preserve readable line wrapping and the controls when captions grow; a wide overlay is not a larger main window. Do not imply that displayed captions or playback are being retained. |
-| Position and resize | Initial normalized position `(0.5, 0.94)` across available travel. Drag move/resize grips; arrow keys move in 12-unit steps, Left/Right resize. Each mode family keeps its own width; minimum 260 unless available width is smaller. Bounds are the visible workspace or simulated desktop. | Clamp to the current monitor work area after DPI, monitor, caption-height or mode changes; keep handles reachable. Keep the drag and keyboard focus stable as text updates. Respect OS restrictions if a floating surface cannot be provided. |
+| Idle | With **Collapse idle HUD to a green dot** enabled in Settings, show a movable green dot on launch. Return to the dot after finishing once hover, keyboard focus and dragging have ended. Expand on keyboard focus, hover, click or recording start. Turning the option off keeps the idle controls expanded. | Expose a named, reachable control. The dot means idle; it must not imply a live microphone. |
+| Expanded | Nominal compact width 400. The red Record circle becomes a stop square during capture. Keep Recents and Hide at the top right. Center the violet → indigo → blue waveform, flat when idle and showing 64 rounded white bars during sample capture. Show up to two rolling caption lines below it. | Float without taking focus from the dictation target. Hiding controls is distinct from Stop. Keep the complete eligible transcript available independently of the caption window. A cue or HUD failure must never gate capture. |
+| Lecture | Nominal width 540, with room for longer captions. Playback is the primary source; room mic, keeping transcript and keeping separate audio tracks are distinct options. Captions are useful with both retention options off. | Preserve readable wrapping. Showing playback captions does not imply they or the audio are retained. |
+| Position and resize | Drag the move grip, or drag any of the four edges or four corners to resize. On the move grip use arrow keys to move and Shift+arrow keys to resize. Minimum width 260, constrained by available space. | Clamp to the current monitor work area after DPI, monitor, caption-height or mode changes; keep handles reachable. Keep drag and keyboard focus stable as text updates. Respect OS restrictions if a floating surface cannot be provided. |
 | Tray | Toolbar tray action tucks the main window away; simulated desktop exposes **Show HUD** and **Restore Utterlane**. Restore focuses workspace. | Use platform tray facilities where available. Hide workspace, hide HUD, Stop and Quit are distinct intentions. Keep the same active take and a discoverable route to the workspace, current result or pending recovery. Do not ship the simulated desktop as native UI. |
 
 ## Proposed native interruption and recovery guidance
