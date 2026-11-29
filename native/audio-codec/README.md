@@ -24,9 +24,12 @@ Use matching headers, linker inputs and runtime binaries from the **same** FFmpe
 cmake -S native/audio-codec -B <build> -DFFMPEG_ROOT=<sdk> -DTEST_FFMPEG=<existing-test-ffmpeg>
 cmake --build <build> --config Release
 ctest --test-dir <build> -C Release --output-on-failure
+cmake --install <build> --config Release --prefix <private-staging-directory>
 ```
 
 `FFMPEG_ROOT` must have `include/libavformat/avformat.h`, sibling component headers, and `lib/` with matching link libraries. Without it CMake uses pkg-config. This project does not download FFmpeg. For packaging without tests use `-DBUILD_TESTING=OFF`; Python and the test-only CLI are not runtime dependencies. For shared builds, deploy the matching shared libraries and their transitive dependencies in the application's private loader location (including DLLs beside the helper on Windows); do not rely on an unrelated application's install directory.
+
+With a Windows shared SDK, the build copies its four versioned FFmpeg DLLs beside the worker for testing. Installation stages them in `bin/` alongside the worker; put the Utterlane executable(s) in the same directory. For an intentionally static link, set `-DSTAGE_FFMPEG_DLLS=OFF`. If a different SDK has additional runtime dependencies, supply and qualify those as well.
 
 With `TEST_FFMPEG`, tests additionally manufacture synthetic input in each container, including mixed video/AMR and video-only 3GP. The checked-in `tests/fixtures/jfk-amr.3gp` is one second of the approved public JFK speech sample, remuxed without an AMR encoder. The source `crispasr/samples/jfk.amr` has SHA-256 `da49da52f36740c385ec508c2c14a4dc42efd11cd53fb535d05fd853a8e9b915`. Reproduce it with `ffmpeg -nostdin -ss 1 -t 1 -i jfk.amr -map 0:a:0 -map_metadata -1 -c:a copy -f 3gp jfk-amr.3gp`. The suite does not require the original file or the generator to exercise this fixture.
 
