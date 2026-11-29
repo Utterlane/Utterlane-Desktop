@@ -1,0 +1,416 @@
+//! Blocking, offline adapter for the native CrispASR CLI. Run on a worker, independently of audio capture. The caller owns the source audio and any committed transcript.
+//!
+//! Supply a trusted executable and a local speech GGUF. Selection probes the CLI's non-downloading resolver; inference loads the selected model in a separate process per call. For long recordings, feed bounded, speech-aligned segments from the decoder or recovery store: the CLI buffers each WAV input.
+
+use std::{
+    fs::{self, File},
+    io::{self, Read, Seek, Write},
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus, Stdio},
+    thread,
+};
+
+#[derive(Debug)]
+pub enum AsrError {
+    InvalidSelection(&'static str),
+    InvalidAudio(&'static str),
+    Io(&'static str, io::Error),
+    Engine {
+        stage: &'static str,
+        status: ExitStatus,
+        diagnostic: String,
+    },
+    InvalidOutput(&'static str),
+    NoTranscript,
+}
+
+impl std::fmt::Display for AsrError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidSelection(message)
+            | Self::InvalidAudio(message)
+            | Self::InvalidOutput(message) => f.write_str(message),
+            Self::Io(operation, error) => write!(f, "{operation}: {error}"),
+            Self::Engine {
+                stage,
+                status,
+                diagnostic,
+            } => write!(f, "CrispASR {stage} failed ({status}): {diagnostic}"),
+            Self::NoTranscript => f.write_str("CrispASR returned no recognized text."),
+        }
+    }
+}
+
+impl std::error::Error for AsrError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        if let Self::Io(_, error) = self {
+            Some(error)
+        } else {
+            None
+        }
+    }
+}
+
+/// A checked engine/model selection. A successful probe is not evidence that the model weights will load or that speech will be recognized.
+#[derive(Clone, Debug)]
+pub struct CrispAsr {
+    executable: PathBuf,
+    model: PathBuf,
+    backend: String,
+    language: Option<String>,
+}
+
+impl CrispAsr {
+    /// Both paths must be absolute. Run this on a worker: it starts the selected CLI once, with stdin closed and no audio.
+    pub fn new(executable: impl AsRef<Path>, model: impl AsRef<Path>) -> Result<Self, AsrError> {
+        let executable = local_selection(executable.as_ref())?;
+        #[cfg(windows)]
+        if !executable
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+        {
+            return Err(AsrError::InvalidSelection(
+                "Select the native CrispASR .exe, not a command script.",
+            ));
+        }
+        let model = local_selection(model.as_ref())?;
+        let _selected_model = open_gguf(&model)?;
+        let mut command = command(&executable);
+        command
+            .args(["--no-prints", "--dry-run-resolve", "--model"])
+            .arg(&model);
+        let (_, diagnostic) = run(command, Input::None, "model probe")?;
+        let backend = speech_backend(&diagnostic, &model)?.to_owned();
+        Ok(Self {
+            executable,
+            model,
+            backend,
+            language: None,
+        })
+    }
+
+    /// Set a caller-selected spoken language (such as `en`, `fr`, or `auto`), without requesting translation. Some R2T2 quantizations return no text in automatic-language mode even for clear speech.
+    pub fn with_language(mut self, language: &str) -> Result<Self, AsrError> {
+        if language == "auto" {
+            self.language = None;
+        } else if (2..=3).contains(&language.len())
+            && language.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            self.language = Some(language.to_ascii_lowercase());
+        } else {
+            return Err(AsrError::InvalidSelection(
+                "Specify a two- or three-letter spoken language code, or auto.",
+            ));
+        }
+        Ok(self)
+    }
+
+    /// Transcribe one finalized RIFF/WAVE file. The source is opened read-only and never handed to the engine by pathname.
+    pub fn transcribe_wav(&self, path: impl AsRef<Path>) -> Result<String, AsrError> {
+        let path = path.as_ref();
+        reject_remote_path(path)?;
+        if !fs::metadata(path)
+            .map_err(|e| AsrError::Io("Inspect WAV", e))?
+            .is_file()
+        {
+            return Err(AsrError::InvalidAudio("Select a regular WAV file."));
+        }
+        let mut file = File::open(path).map_err(|e| AsrError::Io("Open WAV", e))?;
+        let len = file
+            .metadata()
+            .map_err(|e| AsrError::Io("Inspect WAV", e))?
+            .len();
+        let mut header = [0; 12];
+        file.read_exact(&mut header)
+            .map_err(|e| AsrError::Io("Read WAV header", e))?;
+        let declared = u64::from(u32::from_le_bytes(header[4..8].try_into().unwrap())) + 8;
+        if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" || declared < 12 || declared > len {
+            return Err(AsrError::InvalidAudio(
+                "Expected a finalized, untruncated RIFF/WAVE file.",
+            ));
+        }
+        file.rewind().map_err(|e| AsrError::Io("Rewind WAV", e))?;
+        self.transcribe(Input::Wav(file))
+    }
+
+    /// Transcribe interleaved signed PCM16. Pass the decoded sample rate (Hz) and channel count; CrispASR handles mixing and resampling. No intermediate audio file is written.
+    pub fn transcribe_pcm16(
+        &self,
+        samples: &[i16],
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<String, AsrError> {
+        let header = pcm_header(samples.len(), sample_rate, channels)?;
+        self.transcribe(Input::Pcm { header, samples })
+    }
+
+    fn transcribe(&self, input: Input<'_>) -> Result<String, AsrError> {
+        // Recheck after settings selection: a removed model must never turn into a registry lookup or cached substitute. Windows also holds a read-sharing handle throughout inference.
+        let _selected_model = open_gguf(&self.model)?;
+        let mut command = command(&self.executable);
+        command
+            .arg("--model")
+            .arg(&self.model)
+            .arg("--backend")
+            .arg(&self.backend)
+            .args([
+                "--lid-backend",
+                "off",
+                "--no-auto-aligner",
+                "--no-prints",
+                "--no-timestamps",
+                "--file",
+                "-",
+            ]);
+        if let Some(language) = &self.language {
+            command.arg("--language").arg(language);
+        }
+        let (stdout, _) = run(command, input, "transcription")?;
+        transcript(&stdout)
+    }
+}
+
+fn local_selection(path: &Path) -> Result<PathBuf, AsrError> {
+    if !path.is_absolute() || path.to_string_lossy().chars().any(char::is_control) {
+        return Err(AsrError::InvalidSelection(
+            "Select a local file by absolute path.",
+        ));
+    }
+    reject_remote_path(path)?;
+    let path = path
+        .canonicalize()
+        .map_err(|e| AsrError::Io("Locate selected file", e))?;
+    reject_remote_path(&path)?;
+    if !path.is_file() {
+        return Err(AsrError::InvalidSelection(
+            "Selected path is not a regular file.",
+        ));
+    }
+    Ok(path)
+}
+
+fn reject_remote_path(path: &Path) -> Result<(), AsrError> {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(p)) = path.components().next()
+            && !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        {
+            return Err(AsrError::InvalidSelection(
+                "Network and device paths are not supported.",
+            ));
+        }
+    }
+    let _ = path;
+    Ok(())
+}
+
+fn open_gguf(path: &Path) -> Result<File, AsrError> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1); // FILE_SHARE_READ, so resolution and inference see the selected file.
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| AsrError::Io("Open selected GGUF", e))?;
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic)
+        .map_err(|e| AsrError::Io("Read GGUF header", e))?;
+    if &magic != b"GGUF" {
+        return Err(AsrError::InvalidSelection(
+            "The selected file is not a GGUF model.",
+        ));
+    }
+    Ok(file)
+}
+
+fn speech_backend<'a>(probe: &'a str, selected: &Path) -> Result<&'a str, AsrError> {
+    // The same CLI dispatches speech synthesis and other operations. Only start a tested family of speech recognizers, with the exact backend returned by the engine's resolver.
+    let mut backend = None;
+    let mut local = false;
+    let mut exact_path = false;
+    for line in probe.lines().map(str::trim) {
+        if line == "companion:" {
+            return Err(AsrError::InvalidSelection(
+                "This model requires an additional component.",
+            ));
+        }
+        if let Some(name) = line.strip_prefix("backend:") {
+            backend = Some(name.trim());
+        }
+        if let Some(status) = line.strip_prefix("status:") {
+            local = status.trim() == "cached/local";
+        }
+        if let Some(path) = line.strip_prefix("path:") {
+            exact_path = Path::new(path.trim()) == selected;
+        }
+    }
+    match backend {
+        Some(name @ ("parakeet" | "qwen3" | "qwen3-1.7b" | "confucius4-r2t2" | "r2t2"))
+            if local && exact_path =>
+        {
+            Ok(name)
+        }
+        _ => Err(AsrError::InvalidSelection(
+            "CrispASR did not resolve a local Parakeet or Qwen3-ASR/R2T2 GGUF; check the model format and CLI version.",
+        )),
+    }
+}
+
+fn command(executable: &Path) -> Command {
+    let mut cmd = Command::new(executable);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW: model work should not steal focus from dictation.
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd
+}
+
+enum Input<'a> {
+    None,
+    Wav(File),
+    Pcm {
+        header: [u8; 44],
+        samples: &'a [i16],
+    },
+}
+
+fn run(
+    mut command: Command,
+    input: Input<'_>,
+    stage: &'static str,
+) -> Result<(Vec<u8>, String), AsrError> {
+    let (stdin, pcm) = match input {
+        Input::None => (Stdio::null(), None),
+        Input::Wav(file) => (Stdio::from(file), None),
+        Input::Pcm { header, samples } => (Stdio::piped(), Some((header, samples))),
+    };
+    let mut child = command
+        .stdin(stdin)
+        .spawn()
+        .map_err(|e| AsrError::Io("Start CrispASR", e))?;
+    let mut stdout = child.stdout.take().expect("configured piped stdout");
+    let stderr = child.stderr.take().expect("configured piped stderr");
+    thread::scope(|scope| {
+        // Drain both pipes while sending PCM: a backend can log more than the OS pipe capacity before it ever reads audio.
+        let diagnostic = scope.spawn(move || diagnostic_tail(stderr));
+        let output = scope.spawn(move || {
+            let mut output = Vec::new();
+            stdout.read_to_end(&mut output)?;
+            io::Result::Ok(output)
+        });
+        let sent = match pcm {
+            Some((header, samples)) => write_pcm(
+                child.stdin.take().expect("configured piped stdin"),
+                &header,
+                samples,
+            ),
+            None => Ok(()),
+        };
+        let status = child
+            .wait()
+            .map_err(|e| AsrError::Io("Wait for CrispASR", e))?;
+        let diagnostic = diagnostic
+            .join()
+            .expect("stderr reader panicked")
+            .map_err(|e| AsrError::Io("Read CrispASR diagnostics", e))?;
+        let output = output.join().expect("stdout reader panicked");
+        if !status.success() {
+            // A model load failure can also close stdin early. Report the actual engine failure instead of the resulting BrokenPipe.
+            return Err(AsrError::Engine {
+                stage,
+                status,
+                diagnostic,
+            });
+        }
+        sent.map_err(|e| AsrError::Io("Send PCM to CrispASR", e))?;
+        Ok((
+            output.map_err(|e| AsrError::Io("Read CrispASR output", e))?,
+            diagnostic,
+        ))
+    })
+}
+
+fn diagnostic_tail(mut source: impl Read) -> io::Result<String> {
+    const LIMIT: usize = 16 * 1024;
+    let mut tail = Vec::new();
+    let mut chunk = [0; 4096];
+    loop {
+        let n = match source.read(&mut chunk) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        if n == 0 {
+            break;
+        }
+        let excess = (tail.len() + n).saturating_sub(LIMIT);
+        tail.drain(..excess);
+        tail.extend_from_slice(&chunk[..n]);
+    }
+    Ok(String::from_utf8_lossy(&tail).trim().to_owned())
+}
+
+fn transcript(bytes: &[u8]) -> Result<String, AsrError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| AsrError::InvalidOutput("CrispASR returned invalid UTF-8."))?
+        .trim();
+    if text.is_empty() {
+        return Err(AsrError::NoTranscript);
+    }
+    Ok(text.to_owned())
+}
+
+fn pcm_header(count: usize, rate: u32, channels: u16) -> Result<[u8; 44], AsrError> {
+    if count == 0 || rate == 0 || channels == 0 || !count.is_multiple_of(usize::from(channels)) {
+        return Err(AsrError::InvalidAudio(
+            "PCM must contain complete, nonempty frames with a positive sample rate and channel count.",
+        ));
+    }
+    let overflow = || {
+        AsrError::InvalidAudio(
+            "PCM does not fit in one RIFF/WAVE input; check the format or submit smaller segments.",
+        )
+    };
+    let align = channels.checked_mul(2).ok_or_else(overflow)?;
+    let byte_rate = rate.checked_mul(u32::from(align)).ok_or_else(overflow)?;
+    let bytes = u32::try_from(count)
+        .ok()
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(overflow)?;
+    let riff_size = bytes.checked_add(36).ok_or_else(overflow)?;
+    let mut h = [0; 44];
+    h[..4].copy_from_slice(b"RIFF");
+    h[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    h[8..16].copy_from_slice(b"WAVEfmt ");
+    h[16..20].copy_from_slice(&16u32.to_le_bytes()); // size of the PCM format chunk
+    h[20..22].copy_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
+    h[22..24].copy_from_slice(&channels.to_le_bytes());
+    h[24..28].copy_from_slice(&rate.to_le_bytes());
+    h[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    h[32..34].copy_from_slice(&align.to_le_bytes());
+    h[34..36].copy_from_slice(&16u16.to_le_bytes());
+    h[36..40].copy_from_slice(b"data");
+    h[40..44].copy_from_slice(&bytes.to_le_bytes());
+    Ok(h)
+}
+
+fn write_pcm(mut sink: impl Write, header: &[u8; 44], samples: &[i16]) -> io::Result<()> {
+    sink.write_all(header)?;
+    let mut bytes = [0; 8192];
+    for chunk in samples.chunks(bytes.len() / 2) {
+        let used = &mut bytes[..chunk.len() * 2];
+        for (dst, sample) in used.chunks_exact_mut(2).zip(chunk) {
+            dst.copy_from_slice(&sample.to_le_bytes());
+        }
+        sink.write_all(used)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
