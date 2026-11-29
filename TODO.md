@@ -16,6 +16,10 @@ Use this ledger to decide what may ship. [PRD](PRD.md) defines why each journey 
 
 ## First native checkpoint
 
+**Source checkpoint — partial evidence for M2–M6.** The [recorder and CLI](crates/desktop/Cargo.toml) and [headless controller](crates/app/headless/Cargo.toml) are available. Windows synthetic tests verify process-death recovery of PCM and committed segments, including 57,600,000 frames in the accelerated hour test; bounded capture backlog and level/word timing; retry-safe Notes delivery; and recovery of a raw take when its result is damaged. CLI History-off refusal is tested. The source includes a local CrispASR adapter; this checkpoint does not qualify a model or real speech. See [commands and retention limits](README.md#native-recorder-and-recovery-cli).
+
+**Still open:** the ordinary Iced launch and physical input journey, cross-platform integration, OS delivery, separate audio/text retention and expiry, long-input final recognition, independent speaker labels, and installed-package acceptance. These source checks do not close any of the acceptance journeys below.
+
 - [ ] Capture owner and workspace owner agree on who can acknowledge persisted input. Drive **Start → hard kill before any model output → ordinary relaunch → recover or defer** through the native entry point. Use synthetic data for fault injection and compare the recovered frames, not merely file existence. The [first acceptance journey](docs/implementation.md) is the procedure.
 - [ ] Repeat after a committed segment, during finalization and during recovery. Reopen with History disabled; explain which temporary material was allowed. Confirm discard affects only the chosen take. Do not turn process-death evidence into a power-loss guarantee.
 - [ ] On an hour-long case, record memory and spool growth separately, persisted prefix and maximum uncommitted tail. For recognition, add cold/warm capture start, first useful text and Stop-to-finish latency (median/p95), missing words/accuracy and resource use under concurrent import. Record conditions and regressions; establish baselines before setting numerical promises.

@@ -8,3 +8,30 @@ Utterlane is a local-first desktop transcription application under development. 
 - [Utterlane for Android](https://github.com/lrq3000/Utterlane) is a separate implementation with shared product values.
 
 The mockup is a design reference. Its recording, model, import, clipboard and operating-system interactions are demonstrations; they do not establish native capability or crash durability.
+
+## Native recorder and recovery CLI
+
+The Rust source includes a command-line recorder and a headless workspace controller. There is no Iced executable or installer in this milestone. Run `cargo run --locked --manifest-path crates/desktop/Cargo.toml -- --help`. With no command, the CLI lists saved takes and pending work without starting a microphone or speech model. Use `--data-dir DIR` before a command to select a private local directory; otherwise the CLI uses the current user's application data.
+
+| Action | Command after Cargo's `--` |
+| --- | --- |
+| Select a trusted, separately installed CrispASR executable and compatible local speech GGUF | `configure "PATH/TO/crispasr" "PATH/TO/model.gguf"` (use `.exe` on Windows) |
+| Record without a model, then stop | `record` (press Enter); `microphones` lists available inputs |
+| Inspect an interrupted take or defer it | `list`, then `segments TAKE_ID`; leaving without asking for transcription keeps the source |
+| Transcribe or export saved audio | `transcribe TAKE_ID` or `export TAKE_ID NEW.wav`; export never replaces an existing file |
+| Import supported PCM or float WAVs and read text | `import FILE_OR_FOLDER`, `jobs`, `result JOB_ID` |
+| Deliver a Markdown note | `notes configure notebook EXISTING.md` or `notes configure folder EXISTING_DIR`, then `notes record`; use `notes text TAKE_ID` to read prepared text after a delivery conflict |
+
+**Storage and retention:** Captures are unencrypted progressive journals. Choose a directory private to your OS account. The build does not yet implement independent audio/text expiry, a no-retention recording path, or automatic cleanup of completed journals. When `keep_history` is explicitly `false` in `settings.json`, recording, Notes recording, imports and transcription are refused before opening input or creating new speech jobs. Previously saved material remains available for review, export or explicit discard.
+
+`discard TAKE_ID --confirm` removes that capture journal and its committed segments only. Separate job transcripts, damaged-result backups, Notes receipts, external notebooks, exports and original imports are not removed. A Notes receipt can contain the delivered text, destination and up to 4 KiB preceding the append in the selected notebook. An imported WAV must remain available until transcription succeeds.
+
+A damaged transcript is identified separately from a completed result. Inspecting it does not repair it or hide its recoverable take. An explicit `transcribe TAKE_ID` or re-import of a damaged file job retries from the source. Failed recognition leaves the damaged bytes in place; successful replacement preserves them under a unique `result.damaged-*.json` name in the private job directory. A valid completed take result is reused.
+
+## Verification and limits
+
+The [milestone ledger](TODO.md) distinguishes the tested source from outstanding native acceptance. On Windows, synthetic tests exercise bounded PCM delivery, interrupted-process recovery, Notes retry and measured level/word timing. The accelerated one-hour journal test verifies all 57,600,000 frames and the committed segment after killing its writer. This is process-death evidence; physical device buffers, power loss, speech accuracy, GUI behavior and other operating systems need their own checks. Final transcription currently accepts a single RIFF/WAVE input and cannot transcribe an arbitrarily long recoverable journal in one job.
+
+Run `cargo test --locked --offline --manifest-path crates/desktop/Cargo.toml` with dependencies already cached. For the controller use `crates/app/headless/Cargo.toml`; the audio input, capture store and local ASR have separate manifests and tests. To repeat the hour case, run `cargo test --locked --offline --manifest-path crates/capture-store/Cargo.toml --test recovery recover_every_sample_of_one_hour_after_process_death -- --exact --ignored`. Real-engine speech tests are opt-in and require a separately supplied engine, compatible model and speech fixture.
+
+The first-party Rust source published under `crates/` uses the [Apache License 2.0](crates/LICENSE-APACHE). Dependencies retain their own terms. No engine, model weights or test recordings are distributed here. Attribution for the [Mobile-derived artwork](docs/mockup-design/README.md) is unchanged.
