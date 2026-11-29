@@ -31,6 +31,9 @@ struct VerifiedAppend {
     destination: PathBuf,
     offset: u64,
     completed: Stamp,
+    // Old pending appends kept only the last bytes before the addition. Record the missing prefix stamp while the verified notebook is still locked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before_preceding: Option<Stamp>,
 }
 
 /// Deliver `body` exactly once to a selected Markdown destination. The private
@@ -199,6 +202,11 @@ fn append(
         destination: intent.destination,
         offset: intent.offset,
         completed: stamp(&mut file, intent.offset + expected.len() as u64)?,
+        before_preceding: if intent.original.is_none() && boundary != 0 {
+            Some(stamp(&mut file, boundary)?)
+        } else {
+            None
+        },
     })
 }
 
