@@ -1,5 +1,9 @@
 //! Desktop capture and recovery. `root` is the existing private directory for the capture store. Run device setup, Stop, journal discovery, transcript replay and export off the GUI thread.
 
+use crate::{
+    live::{Live, LiveMonitor},
+    transcription::EngineSelection,
+};
 use capture_store::{PcmFormat, Record, Recorder, State, Store, Summary, Tail};
 use std::{
     fs, io,
@@ -165,6 +169,7 @@ pub struct PcmSink {
     frames: u64,
     segments: u64,
     failed: bool,
+    live: Option<Live>,
 }
 
 impl PcmSink {
@@ -176,7 +181,26 @@ impl PcmSink {
             frames: 0,
             segments: 0,
             failed: false,
+            live: None,
         })
+    }
+
+    pub fn new_with_live(root: &Path, id: &str, selection: EngineSelection) -> io::Result<Self> {
+        let mut sink = Self::new(root, id)?;
+        sink.live = Some(Live::start(selection));
+        Ok(sink)
+    }
+
+    pub fn live_monitor(&self) -> Option<LiveMonitor> {
+        self.live.as_ref().map(|live| live.monitor.clone())
+    }
+
+    /// Apply already-computed live results on the sole journal writer. This may synchronize a segment to disk; it never waits for inference. Normal audio callbacks drive this automatically via the storage consumer.
+    pub fn poll_live(&mut self) {
+        if let Some(mut live) = self.live.take() {
+            live.drain(|s| self.commit_segment(s.start_frame, s.end_frame, &s.text));
+            self.live = Some(live);
+        }
     }
 
     /// Used directly by the bounded audio-input consumer worker. `Ok` means every sample in this block has been committed. An error terminates this sink; a later block cannot bridge missing audio.
@@ -185,6 +209,11 @@ impl PcmSink {
         let result = self.write_pcm(format, samples);
         if result.is_err() {
             self.failed = true;
+        } else if self.live.is_some() {
+            self.poll_live();
+            if let Some(live) = &mut self.live {
+                live.offer(format, self.frames, samples);
+            }
         }
         result
     }
@@ -235,7 +264,9 @@ impl PcmSink {
     }
 
     /// Called only after native input successfully stopped and drained. Does not rescan a long recording merely to report this writer's known committed counts.
-    pub fn finish(self) -> io::Result<Take> {
+    pub fn finish(mut self) -> io::Result<Take> {
+        self.poll_live();
+        drop(self.live.take());
         self.ensure_healthy()?;
         let (format, recorder) = self
             .active
@@ -259,6 +290,7 @@ impl PcmSink {
 pub struct RunningTake {
     input: InputSession,
     sink: Arc<Mutex<PcmSink>>,
+    live: Option<LiveMonitor>,
 }
 
 fn worker_failed() -> io::Error {
@@ -267,7 +299,26 @@ fn worker_failed() -> io::Error {
 
 impl RunningTake {
     pub fn start(root: &Path, id: &str, mic: Option<&str>) -> io::Result<Self> {
-        let sink = Arc::new(Mutex::new(PcmSink::new(root, id)?));
+        Self::start_sink(PcmSink::new(root, id)?, mic)
+    }
+
+    /// Explicit opt-in for dictation or a meeting. Missing/incompatible models disable captions only, and do not gate microphone startup.
+    pub fn start_with_live(
+        root: &Path,
+        id: &str,
+        mic: Option<&str>,
+        selection: EngineSelection,
+    ) -> io::Result<Self> {
+        Self::start_sink(PcmSink::new_with_live(root, id, selection)?, mic)
+    }
+
+    pub fn live_monitor(&self) -> Option<LiveMonitor> {
+        self.live.clone()
+    }
+
+    fn start_sink(sink: PcmSink, mic: Option<&str>) -> io::Result<Self> {
+        let live = sink.live_monitor();
+        let sink = Arc::new(Mutex::new(sink));
         let writer = Arc::clone(&sink);
         let input = start_input(mic, move |format, samples| {
             writer
@@ -277,7 +328,7 @@ impl RunningTake {
                 .map_err(|e| e.to_string())
         })
         .map_err(io::Error::other)?;
-        Ok(Self { input, sink })
+        Ok(Self { input, sink, live })
     }
 
     /// Nonblocking; `Ready` is reported by audio-input after the consumer has returned success.
