@@ -9,6 +9,7 @@ use capture_store::{State, Store, Tail};
 use local_asr::{Cancellation, CrispAsr, MODEL_CATALOG, ModelArtifact, ModelKind, SpeakerSegment};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -103,7 +104,7 @@ impl RecordedTiming {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub(crate) struct ImportVersion {
     len: u64,
     modified_ns: i128,
@@ -162,13 +163,24 @@ impl ImportVersion {
 }
 
 /// The displayed pathname is historical metadata. Authority to read it comes from a separate, verified submission-time stamp.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ImportReference {
     path: PathBuf,
     version: Option<ImportVersion>,
 }
 
 impl ImportReference {
+    fn inspect(path: PathBuf) -> io::Result<Self> {
+        let mut file = open_import(&path)?;
+        let original = Self {
+            version: Some(ImportVersion::imported(&file)?),
+            path,
+        };
+        inspect_import(&original.path, &mut file)?;
+        original.verify(&file)?;
+        Ok(original)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -278,8 +290,8 @@ impl SpeakerReceipt {
 }
 
 #[derive(Debug, Default)]
-pub struct Discovery {
-    pub files: Vec<PathBuf>,
+pub struct Discovery<T = PathBuf> {
+    pub files: Vec<T>,
     /// Each skipped item has its own reason; an unreadable subfolder does not discard its siblings.
     pub skipped: Vec<(PathBuf, String)>,
 }
@@ -329,9 +341,21 @@ fn checked_path(path: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Discover local audio recursively without following filesystem links. A candidate extension is not proof of a decodable stream.
+/// Path-only listing for existing clients. Use `discover_imports` when submitting the selection to a queue.
 pub fn discover(path: &Path) -> io::Result<Discovery> {
-    let mut found = Discovery::default();
+    let found = discover_imports(path)?;
+    Ok(Discovery {
+        files: found.files.into_iter().map(|file| file.path).collect(),
+        skipped: found.skipped,
+    })
+}
+
+/// Probe each local file once and keep its identity, without holding a descriptor per file in a large folder.
+pub fn discover_imports(path: &Path) -> io::Result<Discovery<ImportReference>> {
+    let mut found = Discovery {
+        files: Vec::new(),
+        skipped: Vec::new(),
+    };
     let mut todo = vec![std::path::absolute(path)?];
     while let Some(path) = todo.pop() {
         let result = (|| -> io::Result<()> {
@@ -344,8 +368,7 @@ pub fn discover(path: &Path) -> io::Result<Discovery> {
                     }
                 }
             } else {
-                inspect_import(&checked, &mut open_import(&checked)?)?;
-                found.files.push(checked);
+                found.files.push(ImportReference::inspect(checked)?);
             }
             Ok(())
         })();
@@ -353,7 +376,7 @@ pub fn discover(path: &Path) -> io::Result<Discovery> {
             found.skipped.push((path, e.to_string()));
         }
     }
-    found.files.sort_unstable();
+    found.files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     found.skipped.sort_unstable();
     Ok(found)
 }
@@ -499,7 +522,8 @@ impl JobStore {
     }
 
     pub fn enqueue_file(&self, path: &Path, selection: &EngineSelection) -> io::Result<Job> {
-        self.enqueue_file_inner(path, selection, None)
+        let original = ImportReference::inspect(checked_path(path)?)?;
+        self.enqueue_file_inner(original, selection, None)
     }
 
     pub fn enqueue_file_with_retention(
@@ -509,7 +533,41 @@ impl JobStore {
         policy: RetentionPolicy,
     ) -> io::Result<Job> {
         policy.validate()?;
-        self.enqueue_file_inner(path, selection, Some(policy.for_import()))
+        let original = ImportReference::inspect(checked_path(path)?)?;
+        self.enqueue_file_inner(original, selection, Some(policy.for_import()))
+    }
+
+    /// A later open can confirm the probe's identity, but may never nominate a new original.
+    pub fn enqueue_discovered_with_retention(
+        &self,
+        original: &ImportReference,
+        selection: &EngineSelection,
+        policy: RetentionPolicy,
+    ) -> io::Result<Job> {
+        policy.validate()?;
+        let _verified = original.open_verified()?;
+        self.enqueue_file_inner(original.clone(), selection, Some(policy.for_import()))
+    }
+
+    /// Explicit selection may resume a verified pending import, including a repairable legacy result. Damaged managed text is immutable: selecting its file starts a separate job.
+    pub fn pending_imports(&self) -> io::Result<HashMap<ImportReference, Job>> {
+        let mut pending = HashMap::new();
+        for job in self.list()? {
+            if !matches!(job.source, JobSource::File(_)) || job.status == JobStatus::Completed {
+                continue;
+            }
+            if job.status == JobStatus::DamagedResult
+                && retention::status(&self.root, &job.id, unix_now()?)?.is_some()
+            {
+                continue;
+            }
+            if let Some(original) = self.import_reference(&job.id)?
+                && original.version.is_some()
+            {
+                pending.insert(original, job);
+            }
+        }
+        Ok(pending)
     }
 
     /// Older clients can still request archival; an external source never becomes an owned audio asset.
@@ -531,14 +589,10 @@ impl JobStore {
 
     fn enqueue_file_inner(
         &self,
-        path: &Path,
+        original: ImportReference,
         selection: &EngineSelection,
         retention: Option<RetentionPolicy>,
     ) -> io::Result<Job> {
-        let path = checked_path(path)?;
-        let mut file = open_import(&path)?;
-        let version = ImportVersion::imported(&file)?;
-        inspect_import(&path, &mut file)?;
         validate_selection(selection)?;
         let tmp = tempfile::Builder::new()
             .prefix("file-")
@@ -549,8 +603,8 @@ impl JobStore {
             &Manifest {
                 primary_timing: None,
                 live_coverage: None,
-                import_version: Some(version),
-                source: JobSource::File(path),
+                import_version: original.version,
+                source: JobSource::File(original.path),
                 selection: selection.clone(),
                 retention,
             },
@@ -1594,32 +1648,19 @@ pub fn run_command(
         }
         ("import", [path]) => {
             retry_policy = Some(settings.retention_policy(false).for_import());
-            let discovered = discover(Path::new(path))?;
+            let discovered = discover_imports(Path::new(path))?;
             for (path, why) in discovered.skipped {
                 eprintln!("Skipped {}: {why}", path.display());
             }
             if discovered.files.is_empty() {
                 return Err(invalid("No supported audio files found.").into());
             }
-            // Re-importing an unfinished file retries its durable job; completed files can be deliberately transcribed again.
-            let mut existing: std::collections::HashMap<_, _> = jobs
-                .list()?
-                .into_iter()
-                .filter_map(|job| {
-                    if job.status != JobStatus::Completed
-                        && let JobSource::File(path) = &job.source
-                    {
-                        Some((path.clone(), job))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let mut existing = jobs.pending_imports()?;
             for file in discovered.files {
                 let queued = match existing.remove(&file) {
                     Some(job) => current_selection_for_retry(&jobs, job, settings),
                     None => selection().and_then(|config| {
-                        jobs.enqueue_file_with_retention(
+                        jobs.enqueue_discovered_with_retention(
                             &file,
                             &config,
                             settings.retention_policy(false),
@@ -1630,7 +1671,7 @@ pub fn run_command(
                     Ok(job) => pending.push(job),
                     Err(e) => {
                         failed = true;
-                        eprintln!("Could not enqueue {}: {e}", file.display());
+                        eprintln!("Could not enqueue {}: {e}", file.path().display());
                     }
                 }
             }

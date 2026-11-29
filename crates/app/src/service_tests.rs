@@ -792,9 +792,28 @@ fn reimport_retries_pending_file_once_and_preserves_audio_after_engine_failure()
         s.until(|event|matches!(event,Update::Catalog{queue,..} if queue.iter().any(|row|row.2=="Transcribing locally")));
         s.until(|event|matches!(event,Update::Catalog{completed,queue} if completed.is_empty() && queue.len()==1 && queue[0].2.contains("Pending retry")));
     }
+    let jobs = JobStore::open(root).unwrap();
+    let old = jobs.list().unwrap().pop().unwrap();
+    let moved = root.join("original.wav");
+    fs::rename(&wav, &moved).unwrap();
+    let mut replacement = original.clone();
+    *replacement.last_mut().unwrap() ^= 1;
+    fs::write(&wav, &replacement).unwrap();
+    s.tx.send(Request::RetryJob(old.id.clone())).unwrap();
+    s.until(|u| matches!(u, Update::Catalog { queue, .. } if queue.iter().any(|row| row.0 == old.id && row.2.contains("changed"))));
+    s.tx.send(Request::Import(vec![wav.clone(), wav.clone()])).unwrap();
+    s.until(|u| match u {
+        Update::Catalog { queue, .. } if queue.iter().any(|row| row.2 == "Transcribing locally") => {
+            assert_eq!(queue.len(), 2, "explicit selection must enqueue the replacement");
+            assert!(queue.iter().any(|row| row.0 != old.id && row.2 == "Transcribing locally"));
+            true
+        }
+        _ => false,
+    });
     drop(s);
-    assert_eq!(JobStore::open(root).unwrap().list().unwrap().len(), 1);
-    assert_eq!(fs::read(wav).unwrap(), original);
+    assert_eq!(jobs.list().unwrap().len(), 2);
+    assert_eq!(fs::read(moved).unwrap(), original);
+    assert_eq!(fs::read(wav).unwrap(), replacement);
 }
 
 fn retained_take(root: &Path, take: &str, text: &str) -> String {
@@ -1429,6 +1448,31 @@ fn import_queue_keeps_words_without_an_owned_recording() {
             }
         }
         assert_eq!(fs::read(&wav).unwrap(), bytes);
+        if keep_history {
+            let damaged = root.join("transcription-jobs").join(&id).join("retention-v1/text.json");
+            fs::write(&damaged, b"{").unwrap();
+            let reopened = Session::open(root);
+            reopened.until(|u| match u {
+                Update::Catalog { queue, .. } => {
+                    let stage = &queue.iter().find(|row| row.0 == id).unwrap().2;
+                    assert!(stage.contains("Add audio files"), "{stage}");
+                    true
+                }
+                _ => false,
+            });
+            reopened.until(|u| matches!(u, Update::Ready));
+            reopened.tx.send(Request::Import(vec![wav.clone()])).unwrap();
+            reopened.until(|u| match u {
+                Update::Catalog { queue, .. } if queue.iter().any(|row| row.2 == "Transcribing locally") => {
+                    assert!(queue.iter().any(|row| row.0 != id && row.2 == "Transcribing locally"),
+                        "a fresh selection must not try to overwrite damaged retained text");
+                    true
+                }
+                _ => false,
+            });
+            reopened.until(|u| matches!(u, Update::Catalog { completed, .. } if completed.iter().any(|row| row.0 != id)));
+            assert_eq!(fs::read(damaged).unwrap(), b"{");
+        }
     }
     fs::set_permissions(&wav, permissions).unwrap();
 }

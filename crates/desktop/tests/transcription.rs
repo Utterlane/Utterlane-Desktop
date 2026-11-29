@@ -6,7 +6,9 @@ use std::{
 use tempfile::tempdir;
 use utterlane_desktop::{
     settings::Settings,
-    transcription::{EngineSelection, JobStatus, JobStore, discover, run_command},
+    transcription::{
+        EngineSelection, JobStatus, JobStore, discover, discover_imports, run_command,
+    },
     vocabulary::Vocabulary,
 };
 
@@ -115,6 +117,104 @@ fn discovery_checks_contents_reports_skips_and_does_not_follow_links() {
         good.canonicalize().unwrap()
     );
     assert_eq!(found.skipped.len(), if cfg!(unix) { 3 } else { 2 });
+}
+
+#[test]
+fn discovery_does_not_authorize_a_replacement_at_enqueue() {
+    let sandbox = tempdir().unwrap();
+    let root = sandbox.path();
+    let path = root.join("voice.wav");
+    wav(root, &path);
+    let selected = discover_imports(&path).unwrap().files.pop().unwrap();
+    let moved = root.join("original.wav");
+    fs::rename(&path, &moved).unwrap();
+    fs::copy(moved, &path).unwrap();
+    let jobs = JobStore::open(root).unwrap();
+    let policy = Settings::default().retention_policy(false);
+    let result = jobs.enqueue_discovered_with_retention(&selected, &selection(root), policy);
+    assert!(
+        result.is_err(),
+        "discovery authorized a different file: {result:?}"
+    );
+    assert!(jobs.list().unwrap().is_empty());
+}
+
+#[test]
+fn cli_import_reuses_only_the_selected_version_of_a_pending_file() {
+    let sandbox = tempdir().unwrap();
+    let root = sandbox.path();
+    let path = root.join("voice.wav");
+    wav(root, &path);
+    let config = selection(root);
+    let settings = Settings {
+        engine: Some(config.executable),
+        model: Some(config.model),
+        ..Settings::default()
+    };
+    let import = || {
+        assert!(run_command(root, &settings, "import", &[path.to_str().unwrap().into()]).is_err());
+    };
+    let jobs = JobStore::open(root).unwrap();
+    import();
+    let old = jobs.list().unwrap().pop().unwrap();
+    let moved = root.join("original.wav");
+    fs::rename(&path, &moved).unwrap();
+    fs::copy(&moved, &path).unwrap();
+    import();
+    import();
+    let pending = jobs.list().unwrap();
+    assert_eq!(
+        pending.len(),
+        2,
+        "reimport must reuse only the replacement job"
+    );
+    let new = pending.iter().find(|j| j.id != old.id).unwrap();
+    jobs.import_reference(&new.id)
+        .unwrap()
+        .unwrap()
+        .open_verified()
+        .unwrap();
+    let error = jobs
+        .run(&old.id, &Vocabulary::new(&[]).unwrap())
+        .unwrap_err();
+    assert!(error.to_string().contains("changed"), "{error}");
+}
+
+#[test]
+fn reselecting_a_legacy_damaged_import_requires_a_recorded_identity_to_reuse_it() {
+    for has_identity in [true, false] {
+        let sandbox = tempdir().unwrap();
+        let root = sandbox.path();
+        let path = root.join("voice.wav");
+        wav(root, &path);
+        let jobs = JobStore::open(root).unwrap();
+        let cfg = selection(root);
+        let old = jobs.enqueue_file(&path, &cfg).unwrap();
+        let dir = root.join("transcription-jobs").join(&old.id);
+        if !has_identity {
+            let manifest = dir.join("job.json");
+            let mut legacy: serde_json::Value =
+                serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            legacy.as_object_mut().unwrap().remove("import_version");
+            fs::write(manifest, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        }
+        fs::write(dir.join("result.json"), b"{").unwrap();
+        let settings = Settings {
+            engine: Some(cfg.executable),
+            model: Some(cfg.model),
+            ..Settings::default()
+        };
+        assert!(run_command(root, &settings, "import", &[path.to_str().unwrap().into()]).is_err());
+        assert_eq!(jobs.list().unwrap().len(), if has_identity { 1 } else { 2 });
+        assert_eq!(fs::read(dir.join("result.json")).unwrap(), b"{");
+        if !has_identity {
+            let original = jobs.import_reference(&old.id).unwrap().unwrap();
+            assert!(
+                original.open_verified().is_err(),
+                "an unstamped job was rebound"
+            );
+        }
+    }
 }
 
 #[test]

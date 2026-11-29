@@ -1142,7 +1142,9 @@ impl Service {
             self.submission_order
                 .insert((history::submission_nanos(self.root(), &job), job.id.clone()));
         }
-        if job.status == JobStatus::Completed {
+        if job.status == JobStatus::Completed
+            || (job.status == JobStatus::DamagedResult && matches!(job.source, JobSource::File(_)))
+        {
             self.refresh_assets(&job.id, history::now());
         }
         self.history_entries = None;
@@ -1428,12 +1430,21 @@ impl Service {
                         (false, false) => "Completed · no retained result".into(),
                     },
                 }
+            } else if job.status == JobStatus::DamagedResult
+                && matches!(job.source, JobSource::File(_))
+                && self.managed.contains_key(id)
+            {
+                "Damaged result · use Add audio files to transcribe again".into()
             } else if let Some(reason) = self.failures.get(&job.id) {
                 format!("Pending retry · {reason}")
             } else if self.running.as_ref().is_some_and(|(id, _)| id == &job.id) {
                 "Transcribing locally".into()
             } else if self.waiting.contains(&job.id) {
                 "Queued".into()
+            } else if job.status == JobStatus::DamagedResult
+                && matches!(job.source, JobSource::File(_))
+            {
+                "Pending retry · damaged transcript".into()
             } else if job.status == JobStatus::DamagedResult {
                 "Damaged result · source available for explicit retry".into()
             } else {
@@ -2387,25 +2398,16 @@ impl Service {
                 self.helpers.push(thread::spawn(move || {
                     let mut queued = vec![];
                     let mut skipped = vec![];
-                    let mut seen = BTreeSet::new();
-                    // A user explicitly picking the same file again after a failed or interrupted import retries its pending job rather than creating another transcript.
-                    let pending: BTreeMap<_, _> = match store.list() {
-                        Ok(jobs) => jobs
-                            .into_iter()
-                            .filter_map(|job| match &job.source {
-                                JobSource::File(file) if job.status != JobStatus::Completed => {
-                                    Some((file.clone(), job))
-                                }
-                                _ => None,
-                            })
-                            .collect(),
+                    let mut seen = std::collections::HashSet::new();
+                    let pending = match store.pending_imports() {
+                        Ok(jobs) => jobs,
                         Err(e) => {
                             let _ = tx.send(Request::Imported(Err(e)));
                             return;
                         }
                     };
                     for path in paths {
-                        match transcription::discover(&path) {
+                        match transcription::discover_imports(&path) {
                             Ok(discovery) => {
                                 skipped.extend(
                                     discovery.skipped.into_iter().map(|(file, reason)| {
@@ -2419,14 +2421,15 @@ impl Service {
                                                 store.reselect(&job.id, &cfg)
                                             }
                                             Some(job) => Ok(job.clone()),
-                                            None => store
-                                                .enqueue_file_with_retention(&file, &cfg, policy),
+                                            None => store.enqueue_discovered_with_retention(
+                                                &file, &cfg, policy,
+                                            ),
                                         };
                                         match job {
                                             Ok(job) => queued.push(job),
-                                            Err(e) => {
-                                                skipped.push(format!("{}: {e}", file.display()))
-                                            }
+                                            Err(e) => skipped.push(format!(
+                                                "{}: {e}", file.path().display()
+                                            )),
                                         }
                                     }
                                 }
