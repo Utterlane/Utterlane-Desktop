@@ -1,0 +1,314 @@
+//! Local microphone capture. Opening a stream, accepting its first PCM block, and draining its last block are distinct events.
+
+mod native;
+pub use native::{list_input_devices, start_input};
+
+use cpal::{FromSample, Sample};
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::{Arc, OnceLock};
+use std::thread::{self, JoinHandle};
+
+// 512 KiB of reusable PCM space independent of session duration. Reserve it before opening the microphone.
+const BLOCK_COUNT: usize = 64;
+const BLOCK_SAMPLES: usize = 4096;
+
+/// Format of the delivered, interleaved signed PCM16 samples. No resampling or channel mixing is performed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputFormat {
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputError {
+    /// Discovery, device configuration, native stream, or thread startup failed.
+    Input(String),
+    /// The storage/consumer callback rejected a block; its message is preserved.
+    Consumer(String),
+    /// The consumer could not keep up. Capture stopped at the first missing block.
+    Overrun,
+    /// Stop completed without a single nonempty accepted block.
+    NoFrames,
+}
+
+impl fmt::Display for InputError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Input(message) => write!(f, "Audio input: {message}"),
+            Self::Consumer(message) => write!(f, "Audio consumer: {message}"),
+            Self::Overrun => f.write_str(
+                "Capture stopped: the audio consumer fell behind and the input buffer filled",
+            ),
+            Self::NoFrames => f.write_str("Capture stopped before any frames were accepted"),
+        }
+    }
+}
+
+impl std::error::Error for InputError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputStatus {
+    Starting,
+    Ready,
+    Failed(InputError),
+}
+
+struct State {
+    accepted: AtomicU64,
+    source_error: OnceLock<InputError>,
+    consumer_error: OnceLock<InputError>,
+    shutdown: SyncSender<Shutdown>,
+}
+
+enum Shutdown {
+    Requested,
+    CallbackEnded,
+}
+
+impl State {
+    fn error(&self) -> Option<&InputError> {
+        // A storage failure while draining an interrupted stream must still reach the caller.
+        self.consumer_error
+            .get()
+            .or_else(|| self.source_error.get())
+    }
+
+    fn fail(&self, error: InputError) {
+        let slot = match &error {
+            InputError::Consumer(_) => &self.consumer_error,
+            _ => &self.source_error,
+        };
+        let _ = slot.set(error);
+        let _ = self.shutdown.try_send(Shutdown::Requested);
+    }
+
+    fn result(&self) -> Result<u64, InputError> {
+        if let Some(error) = self.error() {
+            return Err(error.clone());
+        }
+        match self.accepted.load(Ordering::Acquire) {
+            0 => Err(InputError::NoFrames),
+            frames => Ok(frames),
+        }
+    }
+}
+
+/// Sendable controller. Its owner thread releases the native microphone on stop or terminal failure. Dropping the handle also stops and drains; use `stop` to observe the result.
+#[must_use = "dropping the session stops capture"]
+pub struct InputSession {
+    state: Arc<State>,
+    owner: Option<JoinHandle<Result<u64, InputError>>>,
+}
+
+impl InputSession {
+    /// Nonblocking snapshot. `Ready` requires at least one successful nonempty consumer call; terminal errors take precedence.
+    pub fn status(&self) -> InputStatus {
+        if let Some(error) = self.state.error() {
+            InputStatus::Failed(error.clone())
+        } else if self.accepted_frames() > 0 {
+            InputStatus::Ready
+        } else {
+            InputStatus::Starting
+        }
+    }
+
+    /// Frames acknowledged by the consumer, including an accepted prefix of a failed capture. Queued frames are excluded.
+    pub fn accepted_frames(&self) -> u64 {
+        self.state.accepted.load(Ordering::Acquire)
+    }
+
+    /// Stop native delivery, drain the queued prefix in order and join the consumer. Run off the UI thread: this waits for in-flight writes and cannot interrupt a stalled consumer.
+    pub fn stop(mut self) -> Result<u64, InputError> {
+        self.finish()
+    }
+
+    fn finish(&mut self) -> Result<u64, InputError> {
+        if let Some(owner) = self.owner.take() {
+            let _ = self.state.shutdown.try_send(Shutdown::Requested);
+            owner
+                .join()
+                .map_err(|_| InputError::Input("capture thread panicked".into()))?
+        } else {
+            self.state.result()
+        }
+    }
+}
+
+impl Drop for InputSession {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+struct Block {
+    format: InputFormat,
+    samples: Vec<i16>,
+}
+
+struct Producer {
+    state: Arc<State>,
+    free: Receiver<Vec<i16>>,
+    filled: SyncSender<Block>,
+}
+
+impl Drop for Producer {
+    fn drop(&mut self) {
+        // Some drivers tear down delivery without reporting an error. Only the owner knows whether shutdown was requested first.
+        let _ = self.state.shutdown.try_send(Shutdown::CallbackEnded);
+    }
+}
+
+impl Producer {
+    fn push<T: Sample>(&mut self, format: InputFormat, samples: &[T])
+    where
+        i16: FromSample<T>,
+    {
+        if samples.is_empty() || self.state.error().is_some() {
+            return;
+        }
+        let channels = usize::from(format.channels);
+        if channels == 0 || channels > BLOCK_SAMPLES || format.sample_rate == 0 {
+            self.state
+                .fail(InputError::Input("invalid input format".into()));
+            return;
+        }
+        let complete = samples.len() - samples.len() % channels;
+        // A callback may exceed one block. Never split a frame or wait on the storage worker from the device callback.
+        let limit = BLOCK_SAMPLES - BLOCK_SAMPLES % channels;
+        for part in samples[..complete].chunks(limit) {
+            let mut pcm = match self.free.try_recv() {
+                Ok(buffer) => buffer,
+                Err(TryRecvError::Empty) => {
+                    self.state.fail(InputError::Overrun);
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.state
+                        .fail(InputError::Consumer("consumer disconnected".into()));
+                    return;
+                }
+            };
+            pcm.clear();
+            pcm.extend(part.iter().copied().map(i16::from_sample));
+            // There are only BLOCK_COUNT buffers in existence, including this one, so the filled queue has a free slot.
+            if self
+                .filled
+                .try_send(Block {
+                    format,
+                    samples: pcm,
+                })
+                .is_err()
+            {
+                self.state
+                    .fail(InputError::Consumer("consumer disconnected".into()));
+                return;
+            }
+        }
+        if complete != samples.len() {
+            self.state
+                .fail(InputError::Input("incomplete interleaved frame".into()));
+        }
+    }
+}
+
+fn consume_blocks(
+    queue: Receiver<Block>,
+    recycle: SyncSender<Vec<i16>>,
+    state: Arc<State>,
+    mut consumer: impl FnMut(InputFormat, &[i16]) -> Result<(), String>,
+) {
+    for block in queue {
+        let frames = block.samples.len() / usize::from(block.format.channels);
+        let write = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            consumer(block.format, &block.samples)
+        }))
+        .unwrap_or_else(|_| Err("consumer panicked".into()));
+        if let Err(message) = write {
+            state.fail(InputError::Consumer(message));
+            break;
+        }
+        state.accepted.fetch_add(frames as u64, Ordering::Release);
+        // After stop the free-list receiver is gone. The filled queue must still be drained.
+        let _ = recycle.try_send(block.samples);
+    }
+}
+
+// CPAL's platform implementations can unwind during discovery or stream teardown. Convert those failures at the native boundary so the writer is still joined.
+fn guard_native<T>(operation: impl FnOnce() -> Result<T, InputError>) -> Result<T, InputError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation))
+        .unwrap_or_else(|_| Err(InputError::Input("native audio backend panicked".into())))
+}
+
+fn launch<S, Open, Consumer>(open: Open, consumer: Consumer) -> Result<InputSession, InputError>
+where
+    Open: FnOnce(Producer) -> Result<S, InputError> + Send + 'static,
+    Consumer: FnMut(InputFormat, &[i16]) -> Result<(), String> + Send + 'static,
+{
+    let (shutdown, stop) = mpsc::sync_channel(1);
+    let state = Arc::new(State {
+        accepted: AtomicU64::new(0),
+        source_error: OnceLock::new(),
+        consumer_error: OnceLock::new(),
+        shutdown,
+    });
+    let (started, startup) = mpsc::channel();
+    let owner_state = state.clone();
+    let owner = thread::Builder::new()
+        .name("audio-input".into())
+        .spawn(move || {
+            let (recycle, free) = mpsc::sync_channel(BLOCK_COUNT);
+            let (filled, queue) = mpsc::sync_channel::<Block>(BLOCK_COUNT);
+            for _ in 0..BLOCK_COUNT {
+                recycle
+                    .send(Vec::with_capacity(BLOCK_SAMPLES))
+                    .expect("pool receiver is local");
+            }
+            let writer_state = owner_state.clone();
+            let writer = thread::Builder::new()
+                .name("pcm-consumer".into())
+                .spawn(move || consume_blocks(queue, recycle, writer_state, consumer))
+                .map_err(|e| InputError::Input(e.to_string()))?;
+            let input = Producer {
+                state: owner_state.clone(),
+                free,
+                filled,
+            };
+            let result = guard_native(|| {
+                let stream = open(input)?;
+                let _ = started.send(());
+                let reason = stop.recv();
+                // The callback alone owns the filled sender. Dropping the stream first lets in-flight callbacks finish, then signals EOF to the writer.
+                drop(stream);
+                if let Ok(Shutdown::CallbackEnded) = reason {
+                    return Err(InputError::Input(
+                        "microphone delivery ended unexpectedly".into(),
+                    ));
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                owner_state.fail(error);
+            }
+            writer
+                .join()
+                .map_err(|_| InputError::Consumer("consumer thread panicked".into()))?;
+            owner_state.result()
+        })
+        .map_err(|e| InputError::Input(e.to_string()))?;
+    let session = InputSession {
+        state,
+        owner: Some(owner),
+    };
+    if startup.recv().is_err() {
+        return Err(session
+            .stop()
+            .err()
+            .unwrap_or_else(|| InputError::Input("stream did not start".into())));
+    }
+    Ok(session)
+}
+
+#[cfg(test)]
+mod tests;

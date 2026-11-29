@@ -1,0 +1,339 @@
+use super::*;
+use std::sync::mpsc;
+use std::time::Duration;
+
+const STEREO: InputFormat = InputFormat {
+    sample_rate: 44_100,
+    channels: 2,
+};
+
+#[test]
+fn stop_drains_converted_frames_with_the_stream_format() {
+    let (tx, rx) = mpsc::channel();
+    let session = launch(
+        |mut input| {
+            input.push(STEREO, &[0u16, 65_535, 32_768, 16_384]);
+            input.push(STEREO, &[0.5f32, -0.5, 2.0, -2.0]);
+            Ok(input)
+        },
+        move |format, data| tx.send((format, data.to_vec())).map_err(|e| e.to_string()),
+    )
+    .unwrap();
+    assert_eq!(session.stop().unwrap(), 4);
+    assert_eq!(
+        rx.into_iter().collect::<Vec<_>>(),
+        [
+            (STEREO, vec![-32_768, 32_767, 0, -16_384]),
+            (STEREO, vec![16_384, -16_384, 32_767, -32_768]),
+        ]
+    );
+}
+
+#[test]
+fn pending_write_is_not_ready_and_failed_write_is_not_acknowledged() {
+    let (entered, writing) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let session = launch(
+        |mut input| {
+            input.push(STEREO, &[1i16, 2]);
+            Ok(input)
+        },
+        move |_, _| {
+            entered.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+            Err("disk full".into())
+        },
+    )
+    .unwrap();
+    writing.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(session.status(), InputStatus::Starting);
+    assert_eq!(session.accepted_frames(), 0);
+    release.send(()).unwrap();
+    assert_eq!(
+        session.stop(),
+        Err(InputError::Consumer("disk full".into()))
+    );
+}
+
+#[test]
+fn overflow_is_terminal_and_queued_prefix_is_still_delivered() {
+    let (release, blocked) = mpsc::channel();
+    let (out, received) = mpsc::channel();
+    let mut first = true;
+    let session = launch(
+        |mut input| {
+            for n in 0..(BLOCK_COUNT + 2) {
+                input.push(STEREO, &[n as i16, -(n as i16)]);
+            }
+            Ok(input)
+        },
+        move |_, pcm| {
+            if first {
+                first = false;
+                blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            out.send(pcm.to_vec()).unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(session.status(), InputStatus::Failed(InputError::Overrun));
+    release.send(()).unwrap();
+    assert_eq!(session.stop(), Err(InputError::Overrun));
+    let prefix: Vec<_> = received.into_iter().collect();
+    assert_eq!(prefix.len(), BLOCK_COUNT);
+    for (n, frame) in prefix.iter().enumerate() {
+        assert_eq!(frame, &[n as i16, -(n as i16)]);
+    }
+}
+
+#[test]
+fn incomplete_native_frame_preserves_all_complete_frames_and_fails() {
+    let (out, received) = mpsc::channel();
+    let session = launch(
+        |mut input| {
+            input.push(STEREO, &[10i16, -10, 20, -20, 30]);
+            input.push(STEREO, &[90i16, -90]);
+            Ok(input)
+        },
+        move |_, samples| {
+            out.send(samples.to_vec()).unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(matches!(session.stop(), Err(InputError::Input(_))));
+    assert_eq!(
+        received.into_iter().collect::<Vec<_>>(),
+        [vec![10, -10, 20, -20]]
+    );
+}
+
+#[test]
+fn unexpected_end_of_native_delivery_cannot_finalize_as_success() {
+    let session = launch(
+        |mut input| {
+            input.push(STEREO, &[1i16, 2]);
+            drop(input); // Driver relinquished both the callback and its producer before a stop request.
+            Ok(())
+        },
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert!(matches!(session.stop(), Err(InputError::Input(_))));
+}
+
+#[test]
+fn stream_setup_error_and_zero_frames_are_distinct() {
+    let setup = launch::<(), _, _>(
+        |_| Err(InputError::Input("permission denied".into())),
+        |_, _| panic!("consumer must not run without input"),
+    );
+    assert_eq!(
+        setup.err(),
+        Some(InputError::Input("permission denied".into()))
+    );
+    let session = launch(
+        |mut input| {
+            input.push::<i16>(STEREO, &[]);
+            Ok(input)
+        },
+        |_, _| panic!("consumer must not receive empty callbacks"),
+    )
+    .unwrap();
+    assert_eq!(session.status(), InputStatus::Starting);
+    assert_eq!(session.stop(), Err(InputError::NoFrames));
+}
+
+#[test]
+fn ready_counts_only_accepted_frames_and_does_not_hide_a_later_storage_failure() {
+    let (entered, writing) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let session = launch(
+        |mut input| {
+            input.push(STEREO, &[1i16, -1, 2, -2]);
+            input.push(STEREO, &[3i16, -3]);
+            input.push(STEREO, &[4i16, -4]);
+            Ok(input)
+        },
+        move |_, samples| match samples {
+            [1, -1, 2, -2] => Ok(()),
+            [3, -3] => {
+                entered.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+                Err("storage disconnected".into())
+            }
+            _ => panic!("writes after storage failure are forbidden"),
+        },
+    )
+    .unwrap();
+    writing.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(session.status(), InputStatus::Ready);
+    assert_eq!(session.accepted_frames(), 2);
+    release.send(()).unwrap();
+    assert_eq!(
+        session.stop(),
+        Err(InputError::Consumer("storage disconnected".into()))
+    );
+}
+
+#[test]
+fn large_multichannel_callback_is_split_only_between_frames() {
+    let (out, received) = mpsc::channel();
+    let format = InputFormat {
+        sample_rate: 96_000,
+        channels: 3,
+    };
+    let input_samples: Vec<i16> = (0..9000).map(|sample| sample - 4500).collect();
+    let expected = input_samples.clone();
+    let session = launch(
+        move |mut input| {
+            input.push(format, &input_samples);
+            Ok(input)
+        },
+        move |actual, samples| {
+            assert_eq!(actual, format);
+            assert_eq!(samples.len() % 3, 0);
+            out.send(samples.to_vec()).unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(session.stop(), Ok(3000));
+    assert_eq!(received.into_iter().flatten().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn integer_and_float_native_depths_have_the_same_center_and_full_scale() {
+    let (out, received) = mpsc::channel();
+    let format = InputFormat {
+        sample_rate: 16_000,
+        channels: 1,
+    };
+    let session = launch(
+        move |mut input| {
+            input.push(format, &[i8::MIN, 0, i8::MAX]);
+            input.push(format, &[0u8, 128, u8::MAX]);
+            input.push(
+                format,
+                &[-8_388_608, 0, 8_388_607].map(|n| cpal::I24::new(n).unwrap()),
+            );
+            input.push(format, &[i32::MIN, 0, i32::MAX]);
+            input.push(format, &[0u32, 1 << 31, u32::MAX]);
+            input.push(format, &[i64::MIN, 0, i64::MAX]);
+            input.push(format, &[0u64, 1 << 63, u64::MAX]);
+            input.push(format, &[-1.0f64, 0.0, 1.0]);
+            Ok(input)
+        },
+        move |actual, samples| {
+            assert_eq!(actual, format);
+            out.send(samples.to_vec()).unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(session.stop(), Ok(24));
+    let mut depths = received.into_iter();
+    for _ in 0..2 {
+        assert_eq!(depths.next(), Some(vec![-32_768, 0, 32_512]));
+    }
+    assert_eq!(
+        depths.collect::<Vec<_>>(),
+        vec![vec![-32_768, 0, 32_767]; 6]
+    );
+}
+
+#[test]
+fn named_selection_never_substitutes_an_unrequested_microphone() {
+    let devices = |names: &[&str]| {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| Ok((name.to_string(), i)))
+            .collect::<Vec<_>>()
+            .into_iter()
+    };
+    assert_eq!(
+        native::unique_named("USB", devices(&["Headset", "USB", "Monitor"])),
+        Ok(1)
+    );
+    assert!(native::unique_named("USB", devices(&["Headset", "usb"])).is_err());
+    assert!(native::unique_named("USB", devices(&["USB", "USB"])).is_err());
+}
+
+#[test]
+fn one_unreadable_device_does_not_block_another_microphone() {
+    let devices = [
+        Err(InputError::Input("endpoint unplugged".into())),
+        Ok(("Desk microphone".into(), 42)),
+    ];
+    assert_eq!(
+        native::unique_named("Desk microphone", devices.into_iter()),
+        Ok(42)
+    );
+    let unavailable = Err::<(String, i32), _>(InputError::Input("access denied".into()));
+    assert_eq!(
+        native::unique_named("Desk microphone", [unavailable].into_iter()),
+        Err(InputError::Input("access denied".into()))
+    );
+}
+
+#[test]
+fn stop_releases_source_before_waiting_for_storage_and_includes_final_callback() {
+    struct Source {
+        input: Producer,
+        closed: mpsc::Sender<()>,
+    }
+    impl Drop for Source {
+        fn drop(&mut self) {
+            // A final in-flight callback completes while the backend is shutting down.
+            self.input.push(STEREO, &[2i16, -2]);
+            self.closed.send(()).unwrap();
+        }
+    }
+    let (closed, closed_rx) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let (written, writes) = mpsc::channel();
+    let session = launch(
+        move |mut input| {
+            input.push(STEREO, &[1i16, -1]);
+            Ok(Source { input, closed })
+        },
+        move |_, samples| {
+            if samples[0] == 1 {
+                blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            written.send(samples.to_vec()).unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+    let drain = std::thread::spawn(move || session.stop());
+    closed_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    release.send(()).unwrap();
+    assert_eq!(drain.join().unwrap(), Ok(2));
+    assert_eq!(
+        writes.into_iter().collect::<Vec<_>>(),
+        [vec![1, -1], vec![2, -2]]
+    );
+}
+
+#[test]
+fn native_teardown_panic_does_not_detach_the_writer_or_mask_its_error() {
+    struct BrokenSource(Producer);
+    impl Drop for BrokenSource {
+        fn drop(&mut self) {
+            self.0.push(STEREO, &[1i16, 2]);
+            panic!("simulated backend failure during shutdown");
+        }
+    }
+    let session = launch(
+        |input| Ok(BrokenSource(input)),
+        |_, _| Err("storage failed".into()),
+    )
+    .unwrap();
+    assert_eq!(
+        session.stop(),
+        Err(InputError::Consumer("storage failed".into()))
+    );
+}
