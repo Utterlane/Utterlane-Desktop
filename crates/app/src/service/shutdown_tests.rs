@@ -48,6 +48,103 @@ fn assert_child_terminated(witness: &fs::File, model: &Path) {
 }
 
 #[test]
+fn manual_labels_cancel_on_quit_preserve_plain_and_can_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = JobStore::open(root).unwrap();
+    let selection = EngineSelection {
+        executable: root.join("unused.exe"),
+        model: root.join("speech.gguf"),
+        language: None,
+    };
+    let plain = br#"{"raw":"hello","corrected":"Hello","recovery_warning":null}"#;
+    let job_dir = |id: &str| root.join("transcription-jobs").join(id);
+    for take in ["one", "two"] {
+        let job = store.enqueue_take(take, &selection).unwrap();
+        fs::write(job_dir(&job.id).join("result.json"), plain).unwrap();
+    }
+    let launch = || {
+        let (tx, rx) = mpsc::channel();
+        let (ui, events) = mpsc::channel();
+        let workspace = AppData::open(root).unwrap();
+        let sender = tx.clone();
+        let controller = thread::spawn(move || {
+            run_with_platform(
+                workspace,
+                rx,
+                sender,
+                ui,
+                || Ok(vec![]),
+                || Ok(vec![]),
+                |_| panic!("clipboard"),
+            )
+        });
+        tx.send(Request::SpeakerModel(Some(root.join("missing.gguf"))))
+            .unwrap();
+        (tx, events, controller)
+    };
+    let (tx, events, controller) = launch();
+    let (entered, entry) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    tx.send(Request::FixtureLabelGate(entered, gate)).unwrap();
+    tx.send(Request::LabelSpeakers("take-one".into())).unwrap();
+    entry
+        .recv_timeout(Duration::from_secs(3))
+        .expect("manual action must reach the owned worker");
+    tx.send(Request::LabelSpeakers("take-two".into())).unwrap();
+    tx.send(Request::Quit).unwrap();
+    while !matches!(events.recv_timeout(Duration::from_secs(3)).unwrap(), Update::Notice(reason) if reason.starts_with("Closing:"))
+    {
+    }
+    release.send(()).unwrap();
+    let mut cancelled = false;
+    loop {
+        match events.recv_timeout(Duration::from_secs(3)).unwrap() {
+            Update::SpeakerLabelingFinished {
+                id,
+                error: Some(reason),
+            } => {
+                assert_eq!(id, "take-one");
+                cancelled = reason.contains("cancelled");
+            }
+            Update::Quit => break,
+            _ => (),
+        }
+    }
+    controller.join().unwrap();
+    assert!(cancelled);
+    for id in ["take-one", "take-two"] {
+        assert_eq!(fs::read(job_dir(id).join("result.json")).unwrap(), plain);
+        assert!(!job_dir(id).join("speaker.lock").exists());
+    }
+    let (tx, events, controller) = launch();
+    tx.send(Request::LabelSpeakers("take-one".into())).unwrap();
+    while !matches!(events.recv_timeout(Duration::from_secs(3)).unwrap(), Update::SpeakerLabelingFinished { id, error: Some(_) } if id == "take-one")
+    {
+    }
+    // A verified existing receipt is a successful real storage path without needing the production model.
+    fs::write(job_dir("take-one").join("speaker-labels.json"), br#"{"job_id":"take-one","spans":[{"start_ms":0,"end_ms":100,"speaker":1,"text_bytes":5}]}"#).unwrap();
+    tx.send(Request::LabelSpeakers("take-one".into())).unwrap();
+    let mut refreshed = false;
+    loop {
+        match events.recv_timeout(Duration::from_secs(3)).unwrap() {
+            Update::SpeakerLabels { id, segments } if id == "take-one" => {
+                refreshed = segments == [(0, 100, Some(1), "hello".into())];
+            }
+            Update::SpeakerLabelingFinished { id, error: None } if id == "take-one" => break,
+            _ => (),
+        }
+    }
+    assert!(refreshed);
+    tx.send(Request::Quit).unwrap();
+    controller.join().unwrap();
+    assert_eq!(
+        fs::read(job_dir("take-one").join("result.json")).unwrap(),
+        plain
+    );
+}
+
+#[test]
 fn quit_reaps_delayed_engine_and_leaves_current_and_queued_journals_pending() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

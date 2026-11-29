@@ -52,6 +52,8 @@ pub enum Request {
     #[cfg(test)]
     FixtureRoute(Sender<()>, Receiver<()>),
     #[cfg(test)]
+    FixtureLabelGate(Sender<()>, Receiver<()>),
+    #[cfg(test)]
     FixtureCompleted(String, transcription::JobResult),
     ChooseOverlap {
         earlier: String,
@@ -65,6 +67,7 @@ pub enum Request {
     CapturePreference(capture_preferences::CapturePreference),
     RetentionPolicy(RetentionPolicy),
     SpeakerModel(Option<PathBuf>),
+    LabelSpeakers(String),
     Stop,
     Toggle(Option<platform_actions::Target>),
     Notes,
@@ -164,6 +167,7 @@ pub enum Update {
         id: String,
         segments: Vec<(u64, u64, Option<u8>, String)>,
     },
+    SpeakerLabelingFinished { id: String, error: Option<String> },
     HistoryChanged {
         id: String,
     },
@@ -424,6 +428,8 @@ pub(crate) fn run_with_platform(
         job_speakers: BTreeMap::new(),
         label_queue: VecDeque::new(),
         label_worker: None,
+        #[cfg(test)]
+        label_gate: None,
         copy,
         delivery: TakeDelivery::default(),
         meter: RecordingAwareness::default(),
@@ -544,6 +550,8 @@ struct Service {
     job_speakers: BTreeMap<String, PathBuf>,
     label_queue: VecDeque<(String, PathBuf)>,
     label_worker: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    label_gate: Option<(Sender<()>, Receiver<()>)>,
     copy: fn(&str) -> io::Result<()>,
     delivery: TakeDelivery,
     meter: RecordingAwareness,
@@ -1196,15 +1204,17 @@ impl Service {
                 }
                 WorkerCompletion::Speakers(id, result) => {
                     self.speakers_running.remove(&id);
-                    match result {
+                    let error = match result {
                         Ok(segments) => {
                             self.advance_release(&id, vec![Confirmation::SpeakersDone]);
-                            self.send(Update::SpeakerLabels { id, segments });
+                            self.send(Update::SpeakerLabels { id: id.clone(), segments });
+                            None
                         }
-                        Err(e) => self.notice(format!(
+                        Err(e) => Some(format!(
                             "Optional speaker labels unavailable for {id}: {e}. Plain transcription is independent."
                         )),
-                    }
+                    };
+                    self.send(Update::SpeakerLabelingFinished { id, error });
                 }
                 WorkerCompletion::Release(key, result) => {
                     let job = format!("take-{}", key.take_id());
@@ -1753,7 +1763,14 @@ impl Service {
             && let Some(store) = self.jobs.clone()
         {
             let tx = self.completed_tx.clone();
+            #[cfg(test)]
+            let gate = self.label_gate.take();
             self.label_worker = Some(thread::spawn(move || {
+                #[cfg(test)]
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                }
                 let result = (|| {
                     let plain = store
                         .result(&id)?
@@ -2073,6 +2090,24 @@ impl Service {
                 }
             }
             Request::SpeakerModel(model) => self.speaker_model = model,
+            #[cfg(test)]
+            Request::FixtureLabelGate(entered, release) => self.label_gate = Some((entered, release)),
+            Request::LabelSpeakers(id) => {
+                let error = match (self.completed_job(&id), self.speaker_model.clone()) {
+                    (Err(e), _) => Some(e.to_string()),
+                    (_, None) => Some("Select a local speaker model before labeling.".into()),
+                    (Ok(_), Some(model)) => {
+                        // A manual click may coincide with an opted-in Meeting pass. Both await the same job-scoped completion.
+                        if self.speakers_running.insert(id.clone()) {
+                            self.label_queue.push_back((id.clone(), model));
+                        }
+                        None
+                    }
+                };
+                if error.is_some() {
+                    self.send(Update::SpeakerLabelingFinished { id, error });
+                }
+            }
             Request::CapturePreference(change) => self.set_capture_preference(change)?,
             Request::RetentionPolicy(policy) => {
                 let mut next = self.settings.clone();
