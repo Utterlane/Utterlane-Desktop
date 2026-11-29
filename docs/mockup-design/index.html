@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f7fa">
+  <title>Utterlane Desktop · Home</title>
+  <link rel="icon" href="utterlane-icon.png">
+  <link rel="stylesheet" href="studio.css">
+</head>
+<body>
+  <a class="skip" href="#content">Skip to workspace</a>
+  <div class="window">
+    <aside id="sidebar" aria-label="Sidebar">
+      <button class="brand" data-go="Home" title="Utterlane Home" aria-label="Utterlane Home"><img class="brand-short" src="utterlane-icon.png" alt=""><picture><source media="(prefers-color-scheme: dark)" srcset="utterlane-wordmark-dark.png"><img class="brand-full" src="utterlane-wordmark.png" alt="Utterlane"></picture></button>
+      <nav id="mainnav" aria-label="Workspace navigation"></nav>
+      <div class="navfoot"><nav id="footnav" aria-label="Preferences and help"></nav><div class="local"><span class="localmark" aria-hidden="true"></span><span>Local workspace<small>Interactive preview</small></span></div></div>
+    </aside>
+    <div class="bodypane">
+      <header class="toolbar"><div class="trail"><button id="rail" class="iconbtn" title="Toggle sidebar" aria-label="Toggle sidebar" aria-controls="sidebar"></button><span class="trailrule"></span><span>Utterlane</span><span class="trailsep">/</span><strong id="crumb">Home</strong></div><div class="toolrow"><button class="btn slim" data-act="hud"></button><button class="iconbtn" data-act="tray" title="Minimize to demo tray" aria-label="Minimize to demo tray"></button></div></header>
+      <main id="content" tabindex="-1"></main>
+    </div>
+  </div>
+  <section id="desk" aria-label="Simulated desktop" hidden><div class="deskmessage"><strong>Utterlane is in the tray.</strong><p>The main window is tucked away. Try the floating HUD or restore the workspace.</p><button class="btn" data-act="hud">Show HUD</button></div><footer><span>Desktop preview</span><button class="btn" data-act="restore"><img src="utterlane-icon.png" alt=""> Restore Utterlane</button></footer></section>
+  <dialog id="modal" aria-labelledby="modal-title"><div class="dialoghead"><h2 id="modal-title"></h2><button class="iconbtn" data-act="close" aria-label="Close dialog"></button></div><div id="modal-content"></div></dialog>
+  <div id="toast" role="status" aria-live="polite" hidden></div>
+  <script src="studio.js"></script>
+  <script src="settings.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
