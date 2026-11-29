@@ -1,0 +1,11 @@
+[package]
+name = "utterlane-audio-input"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.89"
+publish = false
+description = "Native microphone capture with ordered PCM16 delivery for Utterlane Desktop"
+
+[dependencies]
+cpal = "=0.16.0"
