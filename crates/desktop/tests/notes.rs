@@ -87,6 +87,45 @@ fn startup_scrubs_only_matching_direct_retry_without_needing_the_notebook() {
 }
 
 #[test]
+fn restart_scrubs_verified_long_prefix_legacy_retry_after_notebook_edit() {
+    let root = tempdir().unwrap();
+    let external = tempdir().unwrap();
+    let book = external.path().join("notes.md");
+    let prefix = "a".repeat(5000);
+    fs::write(&book, format!("{prefix}\nSec")).unwrap();
+    let receipt = root.path().join("note-delivery/take-legacy");
+    fs::create_dir_all(&receipt).unwrap();
+    let pending = receipt.join("markdown-delivery.json");
+    let intent = serde_json::json!({
+        "destination": book.canonicalize().unwrap(), "offset": prefix.len(),
+        "preceding": &prefix.as_bytes()[prefix.len() - 4096..], "addition": "\nSecret"
+    });
+    fs::write(&pending, intent.to_string()).unwrap();
+    deliver(&receipt, &book, "\n", "Secret").unwrap();
+    assert_eq!(fs::read_to_string(&book).unwrap(), format!("{prefix}\nSecret"));
+
+    // Restore exactly the state between publishing the verification receipt and unlinking the intent.
+    fs::write(&book, "My replacement notebook").unwrap();
+    let mut mismatch = intent.clone();
+    mismatch["preceding"][0] = 98.into();
+    fs::write(&pending, mismatch.to_string()).unwrap();
+    assert!(notes::resume_retry_cleanup(root.path()).is_err());
+    assert!(pending.is_file());
+    fs::write(&pending, intent.to_string()).unwrap();
+    let verified = receipt.join("markdown-verified.json");
+    let saved = fs::read(&verified).unwrap();
+    let mut old_receipt: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    old_receipt.as_object_mut().unwrap().remove("before_preceding");
+    fs::write(&verified, old_receipt.to_string()).unwrap();
+    assert!(notes::resume_retry_cleanup(root.path()).is_err());
+    assert!(pending.is_file());
+    fs::write(verified, saved).unwrap();
+    notes::resume_retry_cleanup(root.path()).unwrap();
+    assert!(!pending.exists());
+    assert_eq!(fs::read_to_string(book).unwrap(), "My replacement notebook");
+}
+
+#[test]
 fn retry_after_interrupted_write_finishes_the_suffix_only() {
     let root = tempdir().unwrap();
     let path = root.path().join("inbox.md");

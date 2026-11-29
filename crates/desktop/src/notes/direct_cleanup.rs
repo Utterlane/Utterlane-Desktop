@@ -87,6 +87,13 @@ pub(super) fn finish(dir: &Path, saved: &VerifiedAppend) -> io::Result<()> {
         None if intent.preceding.len() as u64 == intent.offset => {
             extend_stamp(0xcbf29ce484222325, &intent.preceding)
         }
+        None => {
+            let prefix = saved.before_preceding.ok_or_else(conflict)?;
+            if prefix.len != intent.offset - intent.preceding.len() as u64 {
+                return Err(conflict());
+            }
+            extend_stamp(prefix.hash, &intent.preceding)
+        }
         _ => return Err(conflict()),
     };
     if extend_stamp(original_hash, intent.addition.as_bytes()) != saved.completed.hash {
