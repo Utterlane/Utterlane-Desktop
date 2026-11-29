@@ -101,11 +101,24 @@ fn importing_with_live_audio_retention_never_publishes_or_deletes_audio() {
     let bytes = fs::read(&original).unwrap();
     let id = "file-reference";
     let dir = job(root, id);
-    let policy = Settings { keep_audio: true, ..Default::default() }.retention_policy(false);
+    let policy = Settings {
+        keep_audio: true,
+        ..Default::default()
+    }
+    .retention_policy(false);
     retention::publish_result(root, id, policy, 10, &result()).unwrap();
-    assert_eq!(retention::archive_import(root, id, 10, &original).unwrap(), ArchiveOutcome::NotRetained);
+    assert_eq!(
+        retention::archive_import(root, id, 10, &original).unwrap(),
+        ArchiveOutcome::NotRetained
+    );
     assert_eq!(retention::read_text(root, id, 11).unwrap(), Some(result()));
-    assert!(retention::status(root, id, 11).unwrap().unwrap().audio_tracks.is_empty());
+    assert!(
+        retention::status(root, id, 11)
+            .unwrap()
+            .unwrap()
+            .audio_tracks
+            .is_empty()
+    );
     assert!(!dir.join("retention-v1/track-0.wav").exists());
     assert!(!dir.join("retention-v1/audio.part").exists());
     retention::expire(root, id, u64::MAX).unwrap();
@@ -130,7 +143,11 @@ fn preexisting_import_tracks_remain_readable_until_their_original_deadline() {
     }
     fs::write(dir.join("track-0.wav"), &bytes).unwrap();
     let mut retained = Vec::new();
-    retention::open_audio(root, id, 0, 3609).unwrap().unwrap().read_to_end(&mut retained).unwrap();
+    retention::open_audio(root, id, 0, 3609)
+        .unwrap()
+        .unwrap()
+        .read_to_end(&mut retained)
+        .unwrap();
     assert_eq!(retained, bytes);
     retention::expire(root, id, 3610).unwrap();
     assert!(!dir.join("track-0.wav").exists());
@@ -139,22 +156,80 @@ fn preexisting_import_tracks_remain_readable_until_their_original_deadline() {
 
 #[test]
 fn retry_rejects_a_replacement_before_starting_recognition() {
-    use utterlane_desktop::{transcription::{JobStore, EngineSelection}, vocabulary::Vocabulary};
+    use utterlane_desktop::{
+        transcription::{EngineSelection, JobStore},
+        vocabulary::Vocabulary,
+    };
     let root = tempfile::tempdir().unwrap();
     let external = tempfile::tempdir().unwrap();
     let original = wave(external.path());
     let jobs = JobStore::open(root.path()).unwrap();
-    let job = jobs.enqueue_file(&original, &EngineSelection {
-        executable: root.path().join("absent.exe"), model: root.path().join("absent.gguf"), language: None
-    }).unwrap();
+    let job = jobs
+        .enqueue_file(
+            &original,
+            &EngineSelection {
+                executable: root.path().join("absent.exe"),
+                model: root.path().join("absent.gguf"),
+                language: None,
+            },
+        )
+        .unwrap();
     fs::rename(&original, external.path().join("moved.wav")).unwrap();
     let voc = Vocabulary::new(&[]).unwrap();
     assert!(jobs.run(&job.id, &voc).is_err());
     wave(external.path());
-    fs::OpenOptions::new().append(true).open(&original).unwrap().write_all(b"other").unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&original)
+        .unwrap()
+        .write_all(b"other")
+        .unwrap();
     let err = jobs.run(&job.id, &voc).unwrap_err();
     assert!(err.to_string().contains("changed"), "{err}");
     assert!(jobs.result(&job.id).unwrap().is_none());
+}
+
+#[test]
+fn cli_import_retry_honors_the_shorter_text_window_without_archiving_audio() {
+    use std::process::Command;
+    use utterlane_desktop::recording::{self, InputFormat, PcmSink};
+    use utterlane_desktop::transcription::JobStore;
+
+    let app = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let mut sink = PcmSink::new(external.path(), "fixture").unwrap();
+    sink.accept(InputFormat { sample_rate: 16000, channels: 1 }, &[1, 2, 3]).unwrap();
+    sink.finish().unwrap();
+    let original = external.path().join("voice.wav");
+    recording::export_wav(external.path(), "fixture", &original).unwrap();
+    let bytes = fs::read(&original).unwrap();
+    let fixture = external.path().join(format!("fixture{}", std::env::consts::EXE_SUFFIX));
+    let model = external.path().join("fixture.gguf");
+    fs::write(&model, b"GGUF").unwrap();
+    let mut settings = Settings {
+        engine: Some(fixture.clone()), model: Some(model), keep_audio: true,
+        text_retention: RetentionWindow::Forever, ..Settings::default()
+    };
+    settings.save(app.path()).unwrap();
+    let import = || Command::new(env!("CARGO_BIN_EXE_utterlane-desktop"))
+        .arg("--data-dir").arg(app.path()).arg("import").arg(&original).output().unwrap();
+    assert!(!import().status.success());
+    settings.text_retention = RetentionWindow::OneHour;
+    settings.save(app.path()).unwrap();
+    assert!(Command::new("rustc").args(["--edition=2024", "-o"]).arg(fixture)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/speaker/fixture_cli.rs"))
+        .status().unwrap().success());
+    let retry = import();
+    assert!(retry.status.success(), "{}", String::from_utf8_lossy(&retry.stderr));
+    assert!(String::from_utf8(retry.stdout).unwrap().contains("Bonjour."));
+    let store = JobStore::open(app.path()).unwrap();
+    let jobs = store.list().unwrap();
+    assert_eq!(jobs.len(), 1);
+    let job = &jobs[0];
+    assert_eq!(job.retention.unwrap().text, Some(RetentionWindow::OneHour));
+    assert_eq!(job.retention.unwrap().audio, None);
+    assert!(retention::status(app.path(), &job.id, 0).unwrap().unwrap().audio_tracks.is_empty());
+    assert_eq!(fs::read(original).unwrap(), bytes);
 }
 
 #[test]

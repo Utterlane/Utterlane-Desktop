@@ -174,20 +174,31 @@ impl ImportReference {
     }
 
     fn verify(&self, file: &File) -> io::Result<()> {
-        let expected = self.version.as_ref().ok_or_else(|| invalid("No verified identity was recorded for this original."))?;
+        let expected = self
+            .version
+            .as_ref()
+            .ok_or_else(|| invalid("No verified identity was recorded for this original."))?;
         if &ImportVersion::imported(file)? != expected {
-            return Err(invalid("The original audio changed or its identity could not be verified."));
+            return Err(invalid(
+                "The original audio changed or its identity could not be verified.",
+            ));
         }
         Ok(())
     }
 
-    /// Keep the descriptor through consumption. On Unix the second check also rejects a simultaneous in-place edit before the result can be published.
-    pub fn with_file<T>(&self, read: impl FnOnce(File) -> io::Result<T>) -> io::Result<T> {
+    /// A result can test availability without scanning WAV chunks. The returned descriptor still names the submitted object.
+    pub fn open_verified(&self) -> io::Result<File> {
         if !self.path.is_absolute() {
             return Err(invalid("No absolute import path was recorded."));
         }
-        let mut file = open_wav(&checked_path(&self.path)?)?;
+        let file = open_wav(&checked_path(&self.path)?)?;
         self.verify(&file)?;
+        Ok(file)
+    }
+
+    /// Keep the descriptor through consumption. On Unix the second check also rejects a simultaneous in-place edit before the result can be published.
+    pub fn with_file<T>(&self, read: impl FnOnce(File) -> io::Result<T>) -> io::Result<T> {
+        let mut file = self.open_verified()?;
         inspect_wav(&mut file)?;
         file.rewind()?;
         let value = read(file.try_clone()?)?;
@@ -199,7 +210,10 @@ impl ImportReference {
 impl Manifest {
     fn import_reference(&self) -> Option<ImportReference> {
         match &self.source {
-            JobSource::File(path) => Some(ImportReference { path: path.clone(), version: self.import_version.clone() }),
+            JobSource::File(path) => Some(ImportReference {
+                path: path.clone(),
+                version: self.import_version.clone(),
+            }),
             JobSource::Take(_) => None,
         }
     }
@@ -1473,7 +1487,7 @@ pub fn run_command(
         })
     };
     let mut pending = Vec::new();
-    let mut take_retry_policy = None;
+    let mut retry_policy = None;
     let mut failed = false;
     match (command, args) {
         ("jobs", []) => {
@@ -1525,7 +1539,7 @@ pub fn run_command(
                         settings.require_history()?;
                     }
                     // Pending legacy jobs have no snapshot. The same managed retry path consults their capture receipt or permits neither asset.
-                    take_retry_policy = Some(settings.retention_policy(id.starts_with("lecture-")));
+                    retry_policy = Some(settings.retention_policy(id.starts_with("lecture-")));
                     pending.push(current_selection_for_retry(&jobs, job, settings)?);
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -1547,6 +1561,7 @@ pub fn run_command(
             }
         }
         ("import", [path]) => {
+            retry_policy = Some(settings.retention_policy(false).for_import());
             let discovered = discover(Path::new(path))?;
             for (path, why) in discovered.skipped {
                 eprintln!("Skipped {}: {why}", path.display());
@@ -1598,7 +1613,7 @@ pub fn run_command(
     let vocabulary = Vocabulary::new(&settings.vocabulary)?;
     // The explicit CLI command is itself the foreground worker. GUI callers use spawn or their own background queue.
     for job in pending {
-        let outcome = match take_retry_policy {
+        let outcome = match retry_policy {
             Some(policy) => jobs.run_with_retention(&job.id, &vocabulary, policy),
             None => jobs.run(&job.id, &vocabulary),
         };

@@ -6,6 +6,8 @@ pub use library::{detail, imports, search, session_results};
 
 #[cfg(test)]
 mod keyboard_tests;
+#[cfg(test)]
+pub(crate) use keyboard_tests::{check_selectable_path, surface_words};
 
 pub(crate) const RECOVERY_KEEP_ID: &str = "recovery-keep-take";
 

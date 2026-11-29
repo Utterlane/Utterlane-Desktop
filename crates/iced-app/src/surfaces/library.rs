@@ -560,7 +560,7 @@ pub fn imports(app: &App) -> Element<'_, Message> {
             setup,
             queue,
             muted(
-                "History keeps text and audio independently, according to your storage settings."
+                "Imports read the original file in place. History keeps the transcript only when text retention is on."
             )
             .size(12)
         ],
@@ -668,7 +668,17 @@ pub fn detail(app: &App) -> Element<'_, Message> {
         ));
     }
 
-    let mut audio = column![strong("Audio", 18.)].spacing(8);
+    let mut audio = column![strong(if d.original.is_some() { "Original audio file" } else { "Audio" }, 18.)].spacing(8);
+    if let Some(original) = &d.original {
+        if let Some(path) = original.reference.path().to_str() {
+            audio = audio.push(crate::workspace::original_path(path, app.dark()).map(Message::Workspace));
+        }
+        audio = if original.available {
+            audio.push(command("Open original", Look::Secondary, Some(Message::OpenOriginal(d.id.clone()))))
+        } else {
+            audio.push(muted("The original file is missing, changed, or cannot be verified. This is its last known path."))
+        };
+    }
     if has_audio {
         let mut tracks = row![].spacing(8);
         for &track in &app.audio_tracks {
@@ -679,12 +689,12 @@ pub fn detail(app: &App) -> Element<'_, Message> {
             ));
         }
         audio = audio.push(tracks.wrap());
-    } else {
+    } else if d.original.is_none() {
         // Track metadata arrives independently, and a session-only transcript says nothing about whether a History audio copy exists.
         audio = audio.push(muted("No audio tracks are available to export here."));
     }
     let busy = app.labeling.as_ref() == Some(&d.id);
-    let temporary = has_text && app.session_results.iter().any(|(id, _)| id == &d.id);
+    let temporary = d.session_only;
     let can_label = has_text && !temporary && app.has_speaker_model() && app.labeling.is_none();
     let mut speakers = column![
         strong("Speaker estimates", 18.),

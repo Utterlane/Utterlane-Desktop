@@ -1181,39 +1181,105 @@ fn configure_synthetic_frame_counter(root: &Path) -> EngineSelection {
 fn import_queue_keeps_words_without_an_owned_recording() {
     let external = tempfile::tempdir().unwrap();
     let mut sink = PcmSink::new(external.path(), "source").unwrap();
-    sink.accept(InputFormat { channels: 1, sample_rate: 10 }, &[2, 3, 4]).unwrap();
+    sink.accept(
+        InputFormat {
+            channels: 1,
+            sample_rate: 10,
+        },
+        &[2, 3, 4],
+    )
+    .unwrap();
     sink.finish().unwrap();
     let wav = external.path().join("source.wav");
     recording::export_wav(external.path(), "source", &wav).unwrap();
     let bytes = fs::read(&wav).unwrap();
+    let permissions = fs::metadata(&wav).unwrap().permissions();
+    let mut read_only = permissions.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(&wav, read_only).unwrap();
     let cfg = configure_synthetic_frame_counter(external.path());
     for keep_history in [true, false] {
         let app = tempfile::tempdir().unwrap();
         let root = app.path();
-        Settings { keep_history, keep_audio: true, engine: Some(cfg.executable.clone()), model: Some(cfg.model.clone()), ..Default::default() }.save(root).unwrap();
+        Settings {
+            keep_history,
+            keep_audio: true,
+            engine: Some(cfg.executable.clone()),
+            model: Some(cfg.model.clone()),
+            ..Default::default()
+        }
+        .save(root)
+        .unwrap();
         let session = Session::open(root);
         session.until(|u| matches!(u, Update::Ready));
         session.tx.send(Request::Import(vec![wav.clone()])).unwrap();
         let mut id = String::new();
         session.until(|u| match u {
-            Update::Catalog { queue, .. } if queue.len() == 1 && queue[0].2.starts_with("Completed") => {
+            Update::Catalog { queue, .. }
+                if queue.len() == 1 && queue[0].2.starts_with("Completed") =>
+            {
                 id = queue[0].0.clone();
                 true
             }
             _ => false,
         });
         session.tx.send(Request::OpenQueued(id.clone())).unwrap();
-        session.until(|u| matches!(u, Update::QueuedDetail { text, .. } if text == "3 frames ending in 4"));
+        session.until(|u| matches!(u, Update::QueuedDetail { text, original: Some(original), session_only, .. }
+            if text == "3 frames ending in 4" && session_only != keep_history && original.reference.path() == wav && original.available));
+        session
+            .tx
+            .send(Request::SearchLibrary {
+                request_id: 11,
+                query: String::new(),
+                offset: 0,
+                limit: 5,
+                imports_only: true,
+            })
+            .unwrap();
+        session.until(|u| match u {
+            Update::HistoryPage {
+                request_id: 11,
+                rows,
+                ..
+            } => {
+                assert_eq!(
+                    rows.iter().map(|row| &row.0).collect::<Vec<_>>(),
+                    if keep_history { vec![&id] } else { vec![] }
+                );
+                true
+            }
+            _ => false,
+        });
         drop(session); // Drain any scheduled archive before checking the filesystem.
-        let assets = utterlane_desktop::retention::status(root, &id, crate::history::now()).unwrap().unwrap();
+        let assets = utterlane_desktop::retention::status(root, &id, crate::history::now())
+            .unwrap()
+            .unwrap();
         assert_eq!(assets.has_text, keep_history);
-        assert!(assets.audio_tracks.is_empty(), "import unexpectedly owns audio");
-        let retained = root.join("transcription-jobs").join(id).join("retention-v1");
-        for name in ["audio.part", "track-0.wav", "working.wav"] {
-            assert!(!retained.join(name).exists(), "{name}");
+        assert!(
+            assets.audio_tracks.is_empty(),
+            "import unexpectedly owns audio"
+        );
+        let mut directories = vec![root.to_owned()];
+        while let Some(dir) = directories.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    directories.push(entry.path());
+                } else {
+                    let path = entry.path();
+                    assert_ne!(path.file_name().unwrap(), "audio.part");
+                    assert!(
+                        !path
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+                    );
+                    assert!(!fs::read(&path).unwrap().starts_with(b"RIFF"), "{path:?}");
+                }
+            }
         }
         assert_eq!(fs::read(&wav).unwrap(), bytes);
     }
+    fs::set_permissions(&wav, permissions).unwrap();
 }
 
 #[test]

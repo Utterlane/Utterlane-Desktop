@@ -32,15 +32,22 @@ pub(crate) fn archive_audio(root: &Path, job: &str, take: &str) -> ArchiveReport
         Ok(group) => group.tracks.into_iter().map(|t| t.journal_id).collect(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => vec![take.to_owned()],
         Err(e) => {
-            report.warnings.push(format!("Audio route receipt unavailable for {job}: {e}. Sources retained."));
+            report.warnings.push(format!(
+                "Audio route receipt unavailable for {job}: {e}. Sources retained."
+            ));
             return report;
         }
     };
     for (track, journal) in journals.into_iter().enumerate() {
-        match retention::archive_live_track(root, job, track as u16, now(), |out| recording::write_wav(root, &journal, out)) {
+        match retention::archive_live_track(root, job, track as u16, now(), |out| {
+            recording::write_wav(root, &journal, out)
+        }) {
             Ok(ArchiveOutcome::Stored | ArchiveOutcome::AlreadyStored) => report.stored.push(track),
             Ok(_) => (),
-            Err(e) => report.warnings.push(format!("Audio archive unavailable for {job} track {}: {e}. Source unchanged.", track + 1)),
+            Err(e) => report.warnings.push(format!(
+                "Audio archive unavailable for {job} track {}: {e}. Source unchanged.",
+                track + 1
+            )),
         }
     }
     report
@@ -187,6 +194,7 @@ pub(crate) enum ReadRequest {
         id: String,
         title: String,
         queued: bool,
+        session_text: Option<String>,
     },
     Copy(String),
     ExportTrack {
@@ -373,28 +381,36 @@ impl ReadRequest {
                 let _ = session;
                 Ok(Update::Statistics(totals))
             }
-            Self::Open { id, title, queued } => {
-                let result = store.result(&id)?;
-                let (info, text) = match result {
-                    Some(result) => (
-                        result
-                            .recovery_warning
-                            .unwrap_or_else(|| "Completed local transcription".into()),
-                        result.corrected,
-                    ),
-                    None if retention::status(root, &id, now())?
-                        .is_some_and(|s| !s.audio_tracks.is_empty()) =>
-                    {
-                        ("Audio only · no retained text".into(), String::new())
-                    }
-                    None => {
-                        return Err(io::Error::other(
-                            "The result was not retained or has expired.",
-                        ));
+            Self::Open { id, title, queued, session_text } => {
+                #[cfg(any(test, feature = "workspace-ui"))]
+                let session_only = session_text.is_some();
+                let (info, text) = if let Some(text) = session_text {
+                    ("Immediate transcript · available only in this session".into(), text)
+                } else {
+                    match store.result(&id)? {
+                        Some(result) => (
+                            result.recovery_warning.unwrap_or_else(|| "Completed local transcription".into()),
+                            result.corrected,
+                        ),
+                        None if retention::status(root, &id, now())?.is_some_and(|s| !s.audio_tracks.is_empty()) => {
+                            ("Audio only · no retained text".into(), String::new())
+                        }
+                        None => return Err(io::Error::other("The result was not retained or has expired.")),
                     }
                 };
+                #[cfg(any(test, feature = "workspace-ui"))]
+                let original = if id.starts_with("file-") {
+                    store.import_reference(&id).ok().flatten().map(|reference| {
+                        let available = reference.open_verified().is_ok();
+                        crate::service::OriginalFile { reference, available }
+                    })
+                } else { None };
                 if queued {
                     Ok(Update::QueuedDetail {
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        session_only,
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        original,
                         id,
                         title,
                         info,
@@ -402,6 +418,8 @@ impl ReadRequest {
                     })
                 } else {
                     Ok(Update::Detail {
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        original,
                         id,
                         title,
                         info,

@@ -461,6 +461,20 @@ fn only_explicit_catalog_actions_request_a_transfer_and_speaker_selection_is_sep
 }
 
 #[test]
+fn storage_settings_explain_external_originals_instead_of_offering_copy_limits() {
+    let mut prefs = Preferences::default();
+    prefs.observe(&options(true, &[]));
+    prefs.observe(&Update::RetentionPolicy(
+        utterlane_desktop::settings::Settings::default().retention_policy(false),
+    ));
+    prefs.show(Section::Storage);
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    assert!(words.iter().any(|s| s.contains("Storage & privacy")));
+    assert!(!words.iter().any(|s| s.contains("Imported audio limits")));
+    assert!(words.iter().any(|s| s.contains("live recordings")));
+}
+
+#[test]
 fn retention_form_waits_for_confirmed_consent_and_emits_only_one_policy_request() {
     use utterlane_desktop::retention::{RetentionPolicy, RetentionWindow::*};
     let dir = tempdir().unwrap();
@@ -493,9 +507,6 @@ fn retention_form_waits_for_confirmed_consent_and_emits_only_one_policy_request(
     prefs
         .update(edit(RetentionMessage::AudioWindow(SixHours)), dir.path())
         .unwrap();
-    prefs
-        .update(edit(RetentionMessage::Megabytes("0.5".into())), dir.path())
-        .unwrap();
     let Effect::Request(Request::RetentionPolicy(sent)) = prefs
         .update(edit(RetentionMessage::Save), dir.path())
         .unwrap()
@@ -506,13 +517,12 @@ fn retention_form_waits_for_confirmed_consent_and_emits_only_one_policy_request(
         sent,
         RetentionPolicy {
             audio: Some(SixHours),
-            import_max_mb: Some(0.5),
             ..initial
         }
     );
     prefs.observe(&Update::Notice("Storage unavailable".into()));
     assert_eq!(prefs.retention.confirmed, Some(initial));
-    assert_eq!(prefs.retention.megabytes, "0.5");
+    assert_eq!(prefs.retention.audio_window, SixHours);
     assert_eq!(fs::read(source).unwrap(), b"fixture original");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }

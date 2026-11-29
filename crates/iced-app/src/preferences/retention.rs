@@ -7,8 +7,6 @@ pub enum RetentionMessage {
     Audio(bool),
     TextWindow(RetentionWindow),
     AudioWindow(RetentionWindow),
-    Seconds(String),
-    Megabytes(String),
     Save,
     Revert,
 }
@@ -23,8 +21,6 @@ pub(super) struct RetentionEditor {
     pub audio: bool,
     pub text_window: RetentionWindow,
     pub audio_window: RetentionWindow,
-    pub seconds: String,
-    pub megabytes: String,
 }
 
 impl RetentionEditor {
@@ -35,7 +31,7 @@ impl RetentionEditor {
             self.baseline = Some(policy);
             self.submitted = None;
         }
-        if !self.dirty || self.policy().ok() == Some(policy) {
+        if !self.dirty || self.policy(policy) == policy {
             self.revert();
         }
     }
@@ -54,14 +50,6 @@ impl RetentionEditor {
         if let Some(window) = policy.audio {
             self.audio_window = window;
         }
-        self.seconds = policy
-            .import_max_seconds
-            .map(|n| n.to_string())
-            .unwrap_or_default();
-        self.megabytes = policy
-            .import_max_mb
-            .map(|n| n.to_string())
-            .unwrap_or_default();
     }
 
     pub fn edit(&mut self, message: RetentionMessage) {
@@ -70,8 +58,6 @@ impl RetentionEditor {
             RetentionMessage::Audio(on) => self.audio = on,
             RetentionMessage::TextWindow(window) => self.text_window = window,
             RetentionMessage::AudioWindow(window) => self.audio_window = window,
-            RetentionMessage::Seconds(value) => self.seconds = value,
-            RetentionMessage::Megabytes(value) => self.megabytes = value,
             RetentionMessage::Save | RetentionMessage::Revert => return,
         }
         self.dirty = true;
@@ -86,39 +72,18 @@ impl RetentionEditor {
                 "The saved retention policy changed while you were editing. Revert to saved settings before making a new change.",
             ));
         }
-        let policy = self.policy()?;
+        let policy = self.policy(confirmed);
         self.submitted = Some(policy);
         Ok(policy)
     }
 
-    fn policy(&self) -> io::Result<RetentionPolicy> {
-        Ok(RetentionPolicy {
+    fn policy(&self, confirmed: RetentionPolicy) -> RetentionPolicy {
+        RetentionPolicy {
             text: self.text.then_some(self.text_window),
             audio: self.audio.then_some(self.audio_window),
-            import_max_seconds: limit(&self.seconds, "Maximum duration")?,
-            import_max_mb: limit(&self.megabytes, "Maximum size")?,
-        })
+            ..confirmed
+        }
     }
-}
-
-fn limit(value: &str, label: &str) -> io::Result<Option<f64>> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Ok(None);
-    }
-    let number = value
-        .parse::<f64>()
-        .ok()
-        .filter(|n| n.is_finite() && *n >= 0.0)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "{label} must be a finite, nonnegative number. Leave it blank for no limit."
-                ),
-            )
-        })?;
-    Ok(Some(number))
 }
 
 #[cfg(test)]

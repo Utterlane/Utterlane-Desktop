@@ -33,11 +33,11 @@ pub(super) fn field(value: &str, colors: Colors) -> Element<'_, Action> {
     })
 }
 
-pub(super) fn result(value: &str, colors: Colors) -> Element<'_, Action> {
+pub(super) fn result(value: &str, colors: Colors, height: f32) -> Element<'_, Action> {
     Element::new(Field {
         value,
         colors,
-        height: 200.,
+        height,
         placeholder: "",
     })
 }

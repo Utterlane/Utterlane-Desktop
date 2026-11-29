@@ -46,6 +46,14 @@ use retention::RetainedStatus as ManagedStatus;
 
 pub type Row = (String, String, String);
 
+#[cfg(any(test, feature = "workspace-ui"))]
+#[derive(Clone, Debug)]
+pub struct OriginalFile {
+    pub reference: transcription::ImportReference,
+    /// A display hint only. The native Open action checks the reference again at use.
+    pub available: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureOrigin {
     Home,
@@ -172,6 +180,10 @@ pub enum Update {
         session_retry: bool,
     },
     QueuedDetail {
+        #[cfg(any(test, feature = "workspace-ui"))]
+        original: Option<OriginalFile>,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        session_only: bool,
         id: String,
         title: String,
         info: String,
@@ -222,6 +234,8 @@ pub enum Update {
         queue: Vec<Row>,
     },
     Detail {
+        #[cfg(any(test, feature = "workspace-ui"))]
+        original: Option<OriginalFile>,
         id: String,
         title: String,
         info: String,
@@ -2403,24 +2417,18 @@ impl Service {
             Request::Open(id) | Request::OpenQueued(id) => {
                 if queued_result && self.delivery.fallback_groups.contains_key(&id) {
                     let text = self.text_for_action(&id, true)?;
-                    self.send(Update::QueuedDetail { id, title: "Joined takes".into(), info: "Joined delivery · available only in this session".into(), text });
+                    self.send(Update::QueuedDetail {
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        original: None,
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        session_only: true,
+                        id, title: "Joined takes".into(), info: "Joined delivery · available only in this session".into(), text
+                    });
                     return Ok(());
                 }
                 let title = source_title(self.completed_job(&id)?);
-                if queued_result && let Some(text) = self.immediate.get(&id) {
-                    self.send(Update::QueuedDetail {
-                        id,
-                        title,
-                        info: "Immediate transcript · available only in this session".into(),
-                        text: text.clone(),
-                    });
-                } else {
-                    self.read(ReadRequest::Open {
-                        id,
-                        title,
-                        queued: queued_result,
-                    })?;
-                }
+                let session_text = if queued_result { self.immediate.get(&id).cloned() } else { None };
+                self.read(ReadRequest::Open { id, title, queued: queued_result, session_text })?;
             }
             Request::PickTranscript { request_id, id } => {
                 // Even a missing result must release this particular pending picker action, not a later one for the same job.

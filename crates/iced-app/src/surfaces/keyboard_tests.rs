@@ -69,19 +69,104 @@ impl<'a> Surface<'a> {
             text: None,
             repeat,
         });
+        self.event(&event, &mut clipboard::Null)
+    }
+
+    fn event(&mut self, event: &Event, clipboard: &mut dyn iced::advanced::Clipboard) -> Vec<Message> {
         let mut messages = Vec::new();
         self.view.as_widget_mut().update(
             &mut self.tree,
-            &event,
+            event,
             Layout::new(&self.node),
             mouse::Cursor::Unavailable,
             &self.renderer,
-            &mut clipboard::Null,
+            clipboard,
             &mut Shell::new(&mut messages),
             &Rectangle::with_size(self.node.size()),
         );
         messages
     }
+}
+
+/// Tab through the real detail controls and select/copy into an in-process clipboard. The keyboard shortcut must copy the complete path independently of the words in the transcript editor.
+pub(crate) fn check_selectable_path(view: Element<'_, Message>, path: &str, dark: bool) {
+    use iced::advanced::renderer::{Headless, Style};
+    #[derive(Default)]
+    struct LocalClipboard(String);
+    impl iced::advanced::Clipboard for LocalClipboard {
+        fn read(&self, _: clipboard::Kind) -> Option<String> {
+            None
+        }
+        fn write(&mut self, _: clipboard::Kind, value: String) {
+            self.0 = value;
+        }
+    }
+    let mut board = LocalClipboard::default();
+    let mut surface = Surface::at_size(view, Size::new(380., 640.));
+    surface.event(
+        &Event::Window(iced::window::Event::RedrawRequested(
+            iced::time::Instant::now(),
+        )),
+        &mut board,
+    );
+    let theme = crate::workspace::theme(dark);
+    let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+    surface.view.as_widget().draw(
+        &surface.tree,
+        &mut renderer,
+        &theme,
+        &Style::default(),
+        Layout::new(&surface.node),
+        mouse::Cursor::Unavailable,
+        &Rectangle::with_size(surface.node.size()),
+    );
+    let pixels = renderer.screenshot(Size::new(380, 640), 1., theme.palette().background);
+    assert!(pixels.chunks_exact(4).any(|pixel| pixel != &pixels[..4]));
+    for _ in 0..12 {
+        surface.focus(operation::focusable::focus_next());
+        for (letter, code) in [("a", Code::KeyA), ("c", Code::KeyC)] {
+            let key = Key::Character(letter.into());
+            surface.event(
+                &Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key,
+                    physical_key: Physical::Code(code),
+                    modifiers: keyboard::Modifiers::COMMAND,
+                    text: None,
+                    location: keyboard::Location::Standard,
+                    repeat: false,
+                }),
+                &mut board,
+            );
+        }
+        if board.0 == path {
+            return;
+        }
+    }
+    panic!("The full source path could not be selected and copied");
+}
+
+// Native widget operations expose the text that actually made it into the laid-out result.
+pub(crate) fn surface_words(view: Element<'_, Message>) -> Vec<String> {
+    #[derive(Default)]
+    struct Words(Vec<String>);
+    impl Operation for Words {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text(&mut self, _: Option<&iced::advanced::widget::Id>, _: Rectangle, value: &str) {
+            self.0.push(value.into());
+        }
+    }
+    let mut surface = Surface::at_size(view, Size::new(380., 640.));
+    let mut words = Words::default();
+    surface.view.as_widget_mut().operate(
+        &mut surface.tree,
+        Layout::new(&surface.node),
+        &surface.renderer,
+        &mut words,
+    );
+    words.0
 }
 
 #[test]
