@@ -179,7 +179,7 @@ pub enum Message {
     LabelSpeakers(String),
     LabelsReady(String, Result<Vec<local_asr::SpeakerSegment>, String>),
     ModelProgress(models::Progress),
-    ModelDone(bool, Result<Option<PathBuf>, String>),
+    ModelDone(ModelTarget, Result<Option<PathBuf>, String>),
 }
 
 #[derive(Default)]
@@ -270,9 +270,17 @@ enum ModelAction {
     SelectSpeaker,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ModelTarget {
+    Speech,
+    Speaker,
+    SaveOnly,
+}
+
 #[derive(Clone, Debug)]
 enum Pick {
     Model,
+    Engine,
     Notebook,
     NotesFolder,
     Files,
@@ -731,9 +739,7 @@ impl App {
             Update::Ready => self.send(Request::HourlyReminders(self.prefs.hourly_reminders())),
             Update::Guide => self.workspace.navigate(Page::Guide),
             Update::OverlapChoices(pairs) => self.overlaps = pairs,
-            Update::Options {
-                engine, model, mic, ..
-            } => {
+            Update::Options { model, mic, .. } => {
                 self.workspace.model_name = model
                     .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
                     .unwrap_or_default();
@@ -743,10 +749,10 @@ impl App {
                     .or(mic)
                     .unwrap_or_else(|| "System default microphone".into());
                 self.workspace.recognition_status =
-                    if engine.is_some() && !self.workspace.model_name.is_empty() {
-                        "Configured locally".into()
-                    } else {
-                        "Model not configured".into()
+                    match (self.prefs.has_speech_engine(), self.workspace.model_name.is_empty()) {
+                        (false, _) => "CrispASR unavailable".into(),
+                        (true, true) => "Model not configured".into(),
+                        (true, false) => "Configured locally".into(),
                     };
             }
             Update::Live(text, status) => {
@@ -1178,17 +1184,20 @@ impl App {
                             Request::Export(id, path)
                         }
                     }
-                    Pick::Model => {
-                        let model = dialog
+                    Pick::Model => Request::SelectSpeechModel(
+                        dialog
                             .set_title("Choose local speech model")
                             .add_filter("GGUF", &["gguf"])
                             .pick_file()
-                            .await?;
-                        let engine = rfd::AsyncFileDialog::new()
-                            .set_title("Choose trusted local CrispASR executable")
-                            .pick_file()
-                            .await?;
-                        Request::Configure(engine.path().into(), model.path().into())
+                            .await?
+                            .path()
+                            .into(),
+                    ),
+                    Pick::Engine => {
+                        let dialog = dialog.set_title("Choose trusted local CrispASR executable");
+                        #[cfg(windows)]
+                        let dialog = dialog.add_filter("Executable", &["exe"]);
+                        Request::SelectEngine(Some(dialog.pick_file().await?.path().into()))
                     }
                 };
                 tx.send(request).err().map(|_| {
@@ -1233,7 +1242,18 @@ impl App {
         let dir = self.root.clone();
         self.prefs
             .observe(&Update::Notice("Waiting for local model setup…".into()));
-        let speaker = matches!(action, ModelAction::SelectSpeaker);
+        let target = match &action {
+            ModelAction::SelectSpeaker => ModelTarget::Speaker,
+            ModelAction::Download(id) | ModelAction::Import(id) => {
+                if local_asr::MODEL_CATALOG.iter().any(|entry| {
+                    entry.id == id && entry.kind == local_asr::ModelKind::Speaker
+                }) {
+                    ModelTarget::SaveOnly
+                } else {
+                    ModelTarget::Speech
+                }
+            }
+        };
         Task::perform(
             async move {
                 let progress = |p| {
@@ -1267,7 +1287,7 @@ impl App {
                     }
                 }
             },
-            move |r| Message::ModelDone(speaker, r.map_err(|e| e.to_string())),
+            move |r| Message::ModelDone(target, r.map_err(|e| e.to_string())),
         )
     }
 
@@ -1434,7 +1454,13 @@ impl App {
                     }
                     self.send(req);
                 }
-                Ok(preferences::Effect::PickModel) => return self.pick(Pick::Model),
+                Ok(preferences::Effect::PickModel) if self.transfer.is_none() => {
+                    return self.pick(Pick::Model);
+                }
+                Ok(preferences::Effect::PickModel) => {
+                    self.prefs.observe(&Update::Notice("Wait for the current model transfer to finish.".into()));
+                }
+                Ok(preferences::Effect::PickEngine) => return self.pick(Pick::Engine),
                 Ok(preferences::Effect::PickSpeakerModel) => {
                     return self.model_task(ModelAction::SelectSpeaker);
                 }
@@ -1702,29 +1728,29 @@ impl App {
                 };
                 self.prefs.observe(&Update::Notice(notice));
             }
-            Message::ModelDone(speaker, result) => {
+            Message::ModelDone(target, result) => {
                 self.transfer = None;
                 self.prefs.record_transfer(match &result {
                     Ok(Some(_)) => preferences::TransferStage::Completed,
                     Ok(None) => preferences::TransferStage::Canceled,
                     Err(_) => preferences::TransferStage::Failed,
                 });
-                match result {
-                    Ok(Some(path)) if speaker => {
+                match (target, result) {
+                    (ModelTarget::Speaker, Ok(Some(path))) => {
                         self.prefs.set_speaker_model(Some(path.clone()));
                         self.send(Request::SpeakerModel(Some(path.clone())));
                         self.speaker_model = Some(path);
                         self.prefs
                             .observe(&Update::Notice("Verified speaker model selected.".into()));
                     }
-                    Ok(Some(path)) => self.prefs.observe(&Update::Notice(format!(
-                        "Model saved at {}. Select it when ready.",
-                        path.display()
-                    ))),
-                    Ok(None) => self
+                    (ModelTarget::Speech, Ok(Some(path))) => self.send(Request::SelectSpeechModel(path)),
+                    (ModelTarget::SaveOnly, Ok(Some(_))) => self.prefs.observe(&Update::Notice(
+                        "Speaker model saved. Choose it under Local speaker model when ready.".into(),
+                    )),
+                    (_, Ok(None)) => self
                         .prefs
                         .observe(&Update::Notice("Model selection canceled.".into())),
-                    Err(reason) => {
+                    (_, Err(reason)) => {
                         self.workspace.notice = reason.clone();
                         self.prefs.observe(&Update::Notice(reason));
                     }

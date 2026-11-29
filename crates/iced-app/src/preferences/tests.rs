@@ -89,6 +89,19 @@ fn options(writable: bool, words: &[(&str, &str)]) -> Update {
 }
 
 #[test]
+fn engine_and_speech_model_controls_request_independent_actions() {
+    let mut prefs = Preferences::default();
+    prefs.observe(&options(true, &[]));
+    let root = Path::new(".");
+    assert!(matches!(prefs.update(Message::PickModel, root), Ok(Effect::PickModel)));
+    assert!(matches!(prefs.update(Message::PickEngine, root), Ok(Effect::PickEngine)));
+    assert!(matches!(
+        prefs.update(Message::UseBundledEngine, root),
+        Ok(Effect::Request(Request::SelectEngine(None)))
+    ));
+}
+
+#[test]
 fn appearance_and_hud_size_survive_restart_without_touching_controller_settings() {
     let dir = tempdir().unwrap();
     let root = dir.path();

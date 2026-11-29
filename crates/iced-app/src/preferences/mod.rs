@@ -68,6 +68,8 @@ pub enum Message {
     RetryUi,
     CancelUiDraft,
     PickModel,
+    PickEngine,
+    UseBundledEngine,
     PickSpeakerModel,
     DownloadModel(String),
     ImportModel(String),
@@ -97,8 +99,8 @@ pub enum Effect {
     CopyDiagnostics(String),
     ExportDiagnostics(String),
     Request(Request),
-    /// Choose a trusted native CrispASR executable and a local speech GGUF. Canceling either picker produces no service request.
     PickModel,
+    PickEngine,
     PickSpeakerModel,
     DownloadModel(String),
     ImportModel(String),
@@ -131,6 +133,7 @@ pub struct Preferences {
     ui_draft: Option<UiSettings>,
     writable: Option<bool>,
     engine: Option<PathBuf>,
+    bundled_engine: bool,
     model: Option<PathBuf>,
     microphone: Option<String>,
     job_store: bool,
@@ -163,6 +166,7 @@ impl Preferences {
     pub fn load(root: &Path) -> io::Result<Self> {
         Ok(Self {
             saved: UiSettings::read(root)?,
+            bundled_engine: local_asr::bundled_executable().is_some(),
             ..Self::default()
         })
     }
@@ -189,6 +193,10 @@ impl Preferences {
 
     pub fn set_model_catalog(&mut self, catalog: Vec<CatalogEntry>) {
         self.catalog = catalog;
+    }
+
+    pub fn has_speech_engine(&self) -> bool {
+        self.engine.as_deref().map_or(self.bundled_engine, Path::is_file)
     }
 
     /// Pass only a speaker selection confirmed by the controller, never a picker result or an in-flight download.
@@ -430,6 +438,14 @@ impl Preferences {
             Message::PickModel => {
                 self.require_write()?;
                 return Ok(Effect::PickModel);
+            }
+            Message::PickEngine => {
+                self.require_write()?;
+                return Ok(Effect::PickEngine);
+            }
+            Message::UseBundledEngine => {
+                self.require_write()?;
+                return Ok(Effect::Request(Request::SelectEngine(None)));
             }
             Message::PickSpeakerModel => {
                 self.require_write()?;

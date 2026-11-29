@@ -19,6 +19,7 @@ pub enum AudioRoute {
 #[serde(default)]
 pub struct Settings {
     pub model: Option<PathBuf>,
+    /// An explicit override. Otherwise use the distribution's bundled executable when available.
     pub engine: Option<PathBuf>,
     pub microphone: Option<String>,
     /// Missing mode entries inherit the legacy microphone, except Lecture which defaults to playback.
@@ -75,6 +76,10 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn speech_engine(&self) -> Option<PathBuf> {
+        self.engine.clone().or_else(local_asr::bundled_executable)
+    }
+
     /// The CLI recorder and Notes command create a durable recovery journal. Respect the legacy opt-out before opening a device or creating a pending speech job.
     pub fn require_history(&self) -> io::Result<()> {
         if !self.keep_history {

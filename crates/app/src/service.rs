@@ -98,6 +98,9 @@ pub enum Request {
     Onboard,
     Configure(PathBuf, PathBuf),
     Configured(io::Result<EngineSelection>),
+    SelectEngine(Option<PathBuf>),
+    SelectSpeechModel(PathBuf),
+    SpeechConfigured(io::Result<SpeechPaths>),
     Vocabulary(String, String),
     RemoveWord(String),
     Import(Vec<PathBuf>),
@@ -145,6 +148,11 @@ pub enum Request {
     Discard(String),
     ExportAudio(String, PathBuf),
     Quit,
+}
+
+pub struct SpeechPaths {
+    engine: Option<PathBuf>,
+    model: Option<PathBuf>,
 }
 
 pub enum Update {
@@ -1027,11 +1035,47 @@ impl Service {
             return None;
         }
         Some(EngineSelection {
-            executable: self.settings.engine.clone()?,
+            executable: self.settings.speech_engine()?,
             model: self.settings.model.clone()?,
             language: self.settings.recognition_language.clone(),
         })
     }
+    fn configure_speech(&mut self, paths: SpeechPaths) -> io::Result<()> {
+        if self.configuring || !self.writable {
+            return Err(problem("Speech selection unavailable or already in progress."));
+        }
+        self.notice("Checking the local CrispASR selection…");
+        self.configuring = true;
+        let tx = self.tx.clone();
+        let cancellation = self.recognition.clone();
+        self.helpers.push(thread::spawn(move || {
+            let engine = paths.engine.clone().or_else(local_asr::bundled_executable);
+            let result = match (engine, &paths.model) {
+                (Some(executable), Some(model)) => {
+                    local_asr::CrispAsr::new_with_cancellation(executable, model, cancellation).map(drop)
+                }
+                (Some(executable), None) => local_asr::validate_executable(&executable).map(drop),
+                (None, Some(model)) => local_asr::validate_model_file(model),
+                (None, None) => Ok(()),
+            };
+            let _ = tx.send(Request::SpeechConfigured(result.map(|_| paths).map_err(io::Error::other)));
+        }));
+        Ok(())
+    }
+
+    fn save_speech(&mut self, paths: SpeechPaths) -> io::Result<()> {
+        let mut next = self.settings.clone();
+        next.engine = paths.engine;
+        next.model = paths.model;
+        self.save(next)?;
+        self.notice(match (self.settings.speech_engine().is_some(), self.settings.model.is_some()) {
+            (true, true) => "Speech engine and model selected for future recognition.",
+            (true, false) => "Speech engine selected. Choose a speech model in Models.",
+            (false, _) => "Bundled CrispASR is unavailable. Choose a trusted external executable in Engine.",
+        });
+        Ok(())
+    }
+
     fn store(&self) -> io::Result<&JobStore> {
         self.jobs
             .as_ref()
@@ -1625,7 +1669,7 @@ impl Service {
                 } else if self.selection().is_some() {
                     can_transcribe = true;
                 } else {
-                    info.push_str(" · Configure a local engine and model in Models to transcribe. Keeping or discarding does not require a model.");
+                    info.push_str(" · Check Engine and Models settings to transcribe. Keeping or discarding does not require a model.");
                 }
             }
         }
@@ -1667,7 +1711,7 @@ impl Service {
             ));
         }
         let cfg = self.selection().ok_or_else(|| {
-            problem("Choose a local engine and speech model in Models. The take is retained.")
+            problem("Check the CrispASR selection in Engine and the speech model in Models. The take is retained.")
         })?;
         let policy = self.settings.retention_policy(id.starts_with("lecture-"));
         let store = self.store()?;
@@ -2334,39 +2378,31 @@ impl Service {
                 next.onboarding_complete = true;
                 self.save(next)?;
             }
-            Request::Configure(executable, model) => {
-                if self.configuring || !self.writable {
-                    return Err(problem(
-                        "Model selection unavailable or already in progress.",
-                    ));
-                }
-                let tx = self.tx.clone();
-                self.notice("Checking the selected local CrispASR executable and model…");
-                self.configuring = true;
-                let recognition = self.recognition.clone();
-                self.helpers.push(thread::spawn(move || {
-                    let result = local_asr::CrispAsr::new_with_cancellation(
-                        &executable,
-                        &model,
-                        recognition,
-                    )
-                    .map_err(io::Error::other)
-                    .map(|_| EngineSelection {
-                        executable,
-                        model,
-                        language: None,
-                    });
-                    let _ = tx.send(Request::Configured(result));
-                }));
-            }
+            Request::Configure(executable, model) => self.configure_speech(SpeechPaths {
+                engine: Some(executable),
+                model: Some(model),
+            })?,
             Request::Configured(result) => {
                 self.configuring = false;
                 let cfg = result?;
-                let mut next = self.settings.clone();
-                next.engine = Some(cfg.executable);
-                next.model = Some(cfg.model);
-                self.save(next)?;
-                self.notice("Local model selected. Recognition runs on saved audio.");
+                self.save_speech(SpeechPaths {
+                    engine: Some(cfg.executable),
+                    model: Some(cfg.model),
+                })?;
+            }
+            Request::SelectEngine(engine) => {
+                if engine.is_none() && local_asr::bundled_executable().is_none() {
+                    return Err(problem("Bundled CrispASR is unavailable. The current engine selection was kept."));
+                }
+                self.configure_speech(SpeechPaths { engine, model: self.settings.model.clone() })?;
+            }
+            Request::SelectSpeechModel(model) => self.configure_speech(SpeechPaths {
+                engine: self.settings.engine.clone(),
+                model: Some(model),
+            })?,
+            Request::SpeechConfigured(result) => {
+                self.configuring = false;
+                self.save_speech(result?)?;
             }
             Request::Vocabulary(heard, written) => {
                 let (h, w) = (heard.trim(), written.trim());

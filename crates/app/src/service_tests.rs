@@ -1430,6 +1430,38 @@ fn configure_synthetic_frame_counter(root: &Path) -> EngineSelection {
 }
 
 #[test]
+fn speech_choices_update_only_the_selected_path_and_reject_invalid_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let initial = configure_synthetic_frame_counter(root);
+    let model = root.join("custom.gguf");
+    fs::write(&model, b"GGUF").unwrap();
+    let executable = root.join(format!("external{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(&initial.executable, &executable).unwrap();
+    let invalid = root.join("invalid.gguf");
+    fs::write(&invalid, b"not a model").unwrap();
+    let session = Session::open(root);
+    session.until(|update| matches!(update, Update::Ready));
+
+    session.tx.send(Request::SelectSpeechModel(model.clone())).unwrap();
+    session.until(|update| matches!(update, Update::Options {
+        engine: Some(engine), model: Some(selected), ..
+    } if engine == initial.executable && selected == model));
+    session.tx.send(Request::SelectEngine(Some(executable.clone()))).unwrap();
+    session.until(|update| matches!(update, Update::Options {
+        engine: Some(engine), model: Some(selected), ..
+    } if engine == executable && selected == model));
+    session.tx.send(Request::SelectSpeechModel(invalid)).unwrap();
+    session.until(|update| matches!(update, Update::Notice(message) if message.contains("GGUF")));
+    drop(session);
+
+    let reopened = Session::open(root);
+    reopened.until(|update| matches!(update, Update::Options {
+        engine: Some(engine), model: Some(selected), ..
+    } if engine == executable && selected == model));
+}
+
+#[test]
 fn import_queue_keeps_words_without_an_owned_recording() {
     let external = tempfile::tempdir().unwrap();
     let mut sink = PcmSink::new(external.path(), "source").unwrap();

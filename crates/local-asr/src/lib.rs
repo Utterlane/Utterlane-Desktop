@@ -9,7 +9,7 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod catalog;
@@ -127,6 +127,67 @@ pub struct CrispAsr {
     language: Option<String>,
 }
 
+/// A distribution may ship its own CrispASR in a private directory next to the host. Do not search PATH or an audio application's installation.
+pub fn bundled_executable() -> Option<PathBuf> {
+    let host = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let expected = host
+        .with_file_name("crispasr")
+        .join(format!("crispasr{}", std::env::consts::EXE_SUFFIX));
+    let executable = local_selection(&expected).ok()?;
+    // A redirected executable is an external engine, even if its entry appears in the package's directory.
+    (executable == expected).then_some(executable)
+}
+
+/// Validate an explicitly selected engine path without starting a process.
+pub fn validate_executable(path: &Path) -> Result<PathBuf, AsrError> {
+    let executable = local_selection(path)?;
+    #[cfg(windows)]
+    {
+        fn is_pe(path: &Path) -> io::Result<bool> {
+            let mut file = File::open(path)?;
+            let mut dos_header = [0; 64];
+            file.read_exact(&mut dos_header)?;
+            let offset = u32::from_le_bytes(dos_header[60..64].try_into().unwrap());
+            if &dos_header[..2] != b"MZ" || offset < 64 {
+                return Ok(false);
+            }
+            file.seek(io::SeekFrom::Start(u64::from(offset)))?;
+            let mut signature = [0; 4];
+            file.read_exact(&mut signature)?;
+            Ok(&signature == b"PE\0\0")
+        }
+        if !executable.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("exe"))
+            || !is_pe(&executable).unwrap_or(false)
+        {
+            return Err(AsrError::InvalidSelection(
+                "Select a native CrispASR Windows executable.",
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = executable.metadata().map_err(|e| AsrError::Io("Read executable permissions", e))?;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(AsrError::InvalidSelection("The selected CrispASR file is not executable."));
+        }
+    }
+    Ok(executable)
+}
+
+/// Validate a local speech-model file when no engine is available to probe it yet.
+pub fn validate_model_file(path: &Path) -> Result<(), AsrError> {
+    let mut file = open_gguf(&local_selection(path)?)?;
+    // The magic alone is not even a GGUF header. Check the version and nonempty table counts without loading tensors.
+    let mut header = [0; 20];
+    file.read_exact(&mut header).map_err(|e| AsrError::Io("Read GGUF header", e))?;
+    let version = u32::from_le_bytes(header[..4].try_into().unwrap());
+    if !matches!(version, 2 | 3) || header[4..12] == [0; 8] || header[12..20] == [0; 8] {
+        return Err(AsrError::InvalidSelection("Select a supported GGUF speech model with a complete header."));
+    }
+    Ok(())
+}
+
 impl CrispAsr {
     /// Both paths must be absolute. Run this on a worker: it starts the selected CLI once, with stdin closed and no audio.
     pub fn new(executable: impl AsRef<Path>, model: impl AsRef<Path>) -> Result<Self, AsrError> {
@@ -138,16 +199,7 @@ impl CrispAsr {
         model: impl AsRef<Path>,
         cancellation: Cancellation,
     ) -> Result<Self, AsrError> {
-        let executable = local_selection(executable.as_ref())?;
-        #[cfg(windows)]
-        if !executable
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
-        {
-            return Err(AsrError::InvalidSelection(
-                "Select the native CrispASR .exe, not a command script.",
-            ));
-        }
+        let executable = validate_executable(executable.as_ref())?;
         let model = local_selection(model.as_ref())?;
         let _selected_model = open_gguf(&model)?;
         let mut command = command(&executable);
@@ -399,6 +451,7 @@ fn run(
             let stdin = child.0.stdin.take().expect("configured piped stdin");
             scope.spawn(move || write_pcm(stdin, &header, samples))
         });
+        let probe_started = Instant::now();
         let status = loop {
             if let Err(cancelled) = cancellation.check() {
                 child
@@ -412,6 +465,11 @@ fn run(
                 .map_err(|e| AsrError::Io("Wait for CrispASR", e))?
             {
                 break status;
+            }
+            if probing && probe_started.elapsed() >= Duration::from_secs(15) {
+                child.terminate_and_reap().map_err(|e| AsrError::Io("Stop CrispASR", e))?;
+                return Err(AsrError::Io("Check CrispASR model",
+                    io::Error::new(io::ErrorKind::TimedOut, "The selected engine did not finish the compatibility check.")));
             }
             thread::sleep(Duration::from_millis(20));
         };

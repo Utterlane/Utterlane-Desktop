@@ -122,7 +122,7 @@ def drive(name, pid, phase, directory, ocr):
             return
 
         # Only the displayed committed sentence and frame count witness recognition of this particular journal.
-        evidence = ["Home", "Interrupted take", "20000 frames", "16000 Hz", "local engine", WORDS, "Keep for later"]
+        evidence = ["Home", "Interrupted take", "20000 frames", "16000 Hz", "Engine and Models", WORDS, "Keep for later"]
         seen = d.observe(hwnd, HOME, "home-recovery", phase, evidence)
         d.keyboard_activate(hwnd, HOME, seen["Keep for later"], phase, "keep-for-later")
         seen = d.observe(hwnd, HOME, "home-deferred", phase, ["Review saved recordings"])

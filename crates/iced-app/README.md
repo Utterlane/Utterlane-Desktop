@@ -1,6 +1,8 @@
 # Utterlane graphical workspace
 
-From the repository root, run `cargo run --locked --manifest-path crates/iced-app/Cargo.toml`. Once the pinned dependencies are cached, `--offline` also works. The `utterlane` executable opens the native Iced workspace. Speech recognition uses a separately installed local CrispASR executable and compatible speech model. Neither a model nor a speaker-labeling download is required to review an interrupted recording.
+From the repository root, run `cargo run --locked --manifest-path crates/iced-app/Cargo.toml`. Once the pinned dependencies are cached, `--offline` also works. The `utterlane` executable opens the native Iced workspace. Select a catalog model or custom local GGUF under **Settings → Models**. Under **Settings → Engine**, use the packaged CrispASR or choose a trusted external executable independently. Neither a model nor a speaker-labeling download is required to review an interrupted recording.
+
+For a preview bundle, place the pinned CrispASR build at `crispasr/crispasr.exe` (Windows) or `crispasr/crispasr` (Linux/macOS), relative to the directory containing the Utterlane executable. Keep that engine's matching shared libraries in its private loader location and include its upstream notices. For a shared MSVC CPU build, stage `crispasr.dll`, `ggml.dll`, `ggml-base.dll` and `ggml-cpu.dll` beside `crispasr.exe`; qualify the compiler runtime dependencies as well. A Rust source build does not create or download the engine. An unpackaged build without this directory can still use an explicitly chosen external CrispASR. Model weights are acquired separately.
 
 For a separate workspace, pass `-- --data-dir PATH` to `cargo run`. The executable also accepts `--no-tray` and `--no-shortcuts`. Those flags disable desktop integrations; they are not a substitute for isolating audio devices or the clipboard when testing.
 

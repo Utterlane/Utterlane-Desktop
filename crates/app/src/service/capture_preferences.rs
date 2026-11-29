@@ -292,11 +292,10 @@ impl TakeSnapshot {
         // Paths are inert metadata here. Only the recognition worker may probe a model, and only after independent capture has been requested.
         let selection =
             settings
-                .engine
-                .as_ref()
+                .speech_engine()
                 .zip(settings.model.as_ref())
                 .map(|(engine, model)| EngineSelection {
-                    executable: engine.clone(),
+                    executable: engine,
                     model: model.clone(),
                     language: language.clone(),
                 });
@@ -576,6 +575,26 @@ mod tests {
         assert!(!take.final_decode && meeting.final_decode);
         assert!(meeting.selection.is_none() && meeting.speaker_labels);
         assert_eq!(meeting.language.as_deref(), Some("en"));
+    }
+
+    #[test]
+    #[ignore = "run from a private stage with the qualified CrispASR bundle beside this test binary"]
+    fn a_take_freezes_the_bundled_engine_until_the_next_start() {
+        let installed = local_asr::bundled_executable().expect("stage the bundled CrispASR first");
+        let custom = PathBuf::from("custom.gguf");
+        let mut settings = Settings { model: Some(custom.clone()), ..Default::default() };
+        let devices = devices();
+        let take = TakeSnapshot::from_settings(&settings, "Dictation", &devices).unwrap();
+        settings.engine = Some("explicit-crispasr".into());
+        settings.model = Some("catalog.gguf".into());
+        let next = TakeSnapshot::from_settings(&settings, "Dictation", &devices).unwrap();
+
+        let first = take.selection.as_ref().unwrap();
+        assert_eq!(first.executable, installed);
+        assert_eq!(first.model, custom);
+        let second = next.selection.as_ref().unwrap();
+        assert_eq!(second.executable, PathBuf::from("explicit-crispasr"));
+        assert_eq!(second.model, PathBuf::from("catalog.gguf"));
     }
 
     #[test]

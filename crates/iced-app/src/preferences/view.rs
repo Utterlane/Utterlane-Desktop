@@ -402,10 +402,10 @@ impl Preferences {
             heading("Selected local model", 14),
             text(current).size(14),
             hint(
-                "Choose a trusted native CrispASR executable and a compatible local speech GGUF. Utterlane checks the selection locally. Existing transcripts stay as they are."
+                "Choose a catalog model or a compatible local speech GGUF. This keeps the selected CrispASR engine and existing transcripts."
             ),
             action(
-                "Choose local engine and model…",
+                "Choose custom speech model…",
                 Message::PickModel,
                 self.writable == Some(true)
             )
@@ -474,12 +474,12 @@ impl Preferences {
                 .push(
                     row![
                         action(
-                            "Import matching local file…",
+                            if speaker { "Import matching local file…" } else { "Import and select…" },
                             Message::ImportModel(entry.id.clone()),
                             self.writable == Some(true)
                         ),
                         action(
-                            "Download this model…",
+                            if speaker { "Download this model…" } else { "Download and select…" },
                             Message::DownloadModel(entry.id.clone()),
                             self.writable == Some(true)
                         )
@@ -524,16 +524,22 @@ impl Preferences {
             None => "Waiting for service options…",
             Some(false) => "Service preferences are unreadable.",
             Some(true) if !self.job_store => "The transcription job store is unavailable.",
-            Some(true) if self.engine.is_some() && self.model.is_some() => {
-                "A local engine and model are selected. The selection alone does not verify a loaded decoder."
+            Some(true) if self.engine.is_some() && !self.has_speech_engine() => {
+                "The external executable is missing. Choose another executable or return to the bundled engine."
             }
-            Some(true) => "No complete engine and speech model selection.",
+            Some(true) if !self.has_speech_engine() => {
+                "This build has no bundled CrispASR. Choose a trusted external executable to enable recognition."
+            }
+            Some(true) if self.model.is_none() => "Choose a speech model in Models.",
+            Some(true) => "An engine and speech model are selected. The decoder loads when needed.",
         };
         let path = self
             .engine
             .as_deref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "No executable reported.".into());
+            .map(|p| format!("External · {}", p.display()))
+            .unwrap_or_else(|| {
+                if self.bundled_engine { "Utterlane’s bundled CrispASR" } else { "No engine available" }.into()
+            });
         card(
             "Local CrispASR engine",
             column![
@@ -541,6 +547,13 @@ impl Preferences {
                 hint("This adapter runs one local process per decode. No model stays loaded between calls."),
                 heading("Executable", 14),
                 text(path).size(14),
+                row![
+                    action("Choose external CrispASR…", Message::PickEngine, self.writable == Some(true)),
+                    action("Use Utterlane’s CrispASR", Message::UseBundledEngine,
+                        self.writable == Some(true) && self.bundled_engine && self.engine.is_some()
+                    ),
+                ].spacing(8).wrap(),
+                hint("Changing engines keeps the selected speech model. Only choose an executable you trust."),
                 heading("Live recognition", 14),
                 hint(if self.live_status.is_empty() {
                     "No live decoder status reported."

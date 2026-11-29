@@ -1561,10 +1561,9 @@ pub fn run_command(
     let jobs = JobStore::open(root)?;
     let selection = || -> io::Result<EngineSelection> {
         Ok(EngineSelection {
-            executable: settings
-                .engine
-                .clone()
-                .ok_or_else(|| invalid("Select a local CrispASR executable in settings."))?,
+            executable: settings.speech_engine().ok_or_else(|| {
+                invalid("Bundled CrispASR is unavailable. Select a trusted external executable in Engine settings.")
+            })?,
             model: settings
                 .model
                 .clone()
@@ -1712,13 +1711,13 @@ pub fn run_command(
 
 fn current_selection_for_retry(jobs: &JobStore, job: Job, settings: &Settings) -> io::Result<Job> {
     if job.status != JobStatus::Completed
-        && let (Some(executable), Some(model)) = (&settings.engine, &settings.model)
-        && (executable != &job.selection.executable || model != &job.selection.model)
+        && let (Some(executable), Some(model)) = (settings.speech_engine(), &settings.model)
+        && (executable != job.selection.executable || model != &job.selection.model)
     {
         return jobs.reselect(
             &job.id,
             &EngineSelection {
-                executable: executable.clone(),
+                executable,
                 model: model.clone(),
                 language: job.selection.language.clone(),
             },
