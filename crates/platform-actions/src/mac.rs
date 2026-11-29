@@ -1,0 +1,244 @@
+use super::*;
+use arboard::SetExtApple;
+use objc2::{
+    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
+};
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSMenu, NSMenuItem, NSScreen, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength, NSView,
+};
+use objc2_foundation::{NSArray, NSObject, NSPoint, NSRect, NSSize, NSString, ns_string};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+fn main_thread() -> io::Result<MainThreadMarker> {
+    MainThreadMarker::new()
+        .ok_or_else(|| io::Error::other("AppKit requires the running application's main thread"))
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "UtterlanePlatformMenuTarget"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = EventSink]
+    struct MenuTarget;
+
+    impl MenuTarget {
+        #[unsafe(method(utterlaneMenuCommand:))]
+        fn invoke(&self, sender: &NSMenuItem) {
+            let intent = match sender.tag() {
+                1 => Intent::Restore,
+                2 => Intent::ShowHud,
+                3 => Intent::Quit,
+                _ => return,
+            };
+            self.ivars().send(PlatformEvent::Action(intent));
+        }
+    }
+);
+
+struct Tray {
+    item: Retained<NSStatusItem>,
+    // The action target on NSMenuItem is weak. Retain it until the item has been removed from the system status bar.
+    _target: Retained<MenuTarget>,
+}
+
+impl Tray {
+    fn install(sender: EventSink) -> io::Result<Self> {
+        let mtm = main_thread()?;
+        if !NSApplication::sharedApplication(mtm).isRunning() {
+            return Err(io::Error::other(
+                "Start the menu bar item after AppKit's event loop has started",
+            ));
+        }
+        let allocated = mtm.alloc::<MenuTarget>().set_ivars(sender);
+        let target: Retained<MenuTarget> = unsafe { msg_send![super(allocated), init] };
+        let menu = NSMenu::new(mtm);
+        for (tag, title) in [(1, "Restore Utterlane"), (2, "Show HUD"), (3, "Quit")] {
+            // The action is defined above with exactly one NSMenuItem sender. The retained target and menu outlive these entries.
+            let entry = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(),
+                    &NSString::from_str(title),
+                    Some(sel!(utterlaneMenuCommand:)),
+                    ns_string!(""),
+                )
+            };
+            entry.setTag(tag);
+            unsafe { entry.setTarget(Some(&target)) };
+            menu.addItem(&entry);
+        }
+        let bar = NSStatusBar::systemStatusBar();
+        let item = bar.statusItemWithLength(NSVariableStatusItemLength);
+        let tray = Self {
+            item,
+            _target: target,
+        };
+        let button = tray
+            .item
+            .button(mtm)
+            .ok_or_else(|| io::Error::other("Menu bar button unavailable"))?;
+        button.setTitle(ns_string!("Utterlane"));
+        tray.item.setMenu(Some(&menu));
+        if tray.item.statusBar().is_none() || !tray.item.isVisible() {
+            return Err(io::Error::other("The menu bar item is not visible"));
+        }
+        Ok(tray)
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        NSStatusBar::systemStatusBar().removeStatusItem(&self.item);
+    }
+}
+
+pub struct PlatformActions {
+    pub availability: Availability,
+    _tray: Option<Tray>,
+}
+
+impl PlatformActions {
+    pub fn start(options: Options, sender: Sender<Intent>) -> io::Result<Self> {
+        Self::launch(options, EventSink::Legacy(sender))
+    }
+    pub fn start_with_bindings(
+        options: Options,
+        _: Bindings,
+        sender: Sender<PlatformEvent>,
+    ) -> io::Result<Self> {
+        Self::launch(options, EventSink::Contextual(sender))
+    }
+    fn launch(options: Options, sender: EventSink) -> io::Result<Self> {
+        let tray = if options.tray {
+            Some(Tray::install(sender)?)
+        } else {
+            None
+        };
+        let shortcut_failures = if options.shortcuts {
+            Shortcut::ALL
+                .map(|s| {
+                    (
+                        s,
+                        "Global shortcut registration unavailable on macOS".to_owned(),
+                    )
+                })
+                .to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            availability: Availability {
+                shortcut_failures,
+                tray_available: tray.is_some(),
+            },
+            _tray: tray,
+        })
+    }
+    pub fn stop(self) -> io::Result<()> {
+        Ok(())
+    }
+    pub fn rebind(&mut self, _: Shortcut, _: Chord) -> io::Result<()> {
+        Err(unsupported())
+    }
+}
+
+fn displays() -> io::Result<(Retained<NSArray<NSScreen>>, f64)> {
+    let screens = NSScreen::screens(main_thread()?);
+    let primary = screens
+        .firstObject()
+        .ok_or_else(|| io::Error::other("No displays available"))?;
+    let primary_top = primary.frame().origin.y + primary.frame().size.height;
+    Ok((screens, primary_top))
+}
+
+fn work_area(screen: &NSScreen, primary_top: f64) -> [i32; 4] {
+    let area = screen.visibleFrame();
+    let scale = screen.backingScaleFactor();
+    [
+        (area.origin.x * scale).ceil() as i32,
+        ((primary_top - area.origin.y - area.size.height) * scale).ceil() as i32,
+        ((area.origin.x + area.size.width) * scale).floor() as i32,
+        ((primary_top - area.origin.y) * scale).floor() as i32,
+    ]
+}
+
+/// Uses AppKit on the main thread. Match Winit's desktop pixel representation: flip the vertical axis around the primary display, then scale by the pointer display's backing factor.
+pub fn pointer_anchor() -> io::Result<PointerAnchor> {
+    let (screens, primary_top) = displays()?;
+    let p = NSEvent::mouseLocation();
+    for screen in screens.iter() {
+        let frame = screen.frame();
+        if p.x < frame.origin.x
+            || p.x >= frame.origin.x + frame.size.width
+            || p.y < frame.origin.y
+            || p.y >= frame.origin.y + frame.size.height
+        {
+            continue;
+        }
+        let [left, top, right, bottom] = work_area(&screen, primary_top);
+        let scale = screen.backingScaleFactor();
+        return Ok(PointerAnchor {
+            x: (p.x * scale).floor() as i32,
+            y: ((primary_top - p.y) * scale).floor() as i32,
+            left,
+            top,
+            right,
+            bottom,
+        });
+    }
+    Err(io::Error::other("Pointer monitor unavailable"))
+}
+
+/// Position the window containing this Iced view. Setting a frame does not order the window forward or make it key.
+pub fn place_picker(
+    window: &(impl HasWindowHandle + ?Sized),
+    anchor: PointerAnchor,
+    width: u32,
+    height: u32,
+) -> io::Result<()> {
+    let (screens, primary_top) = displays()?;
+    let bounds = [anchor.left, anchor.top, anchor.right, anchor.bottom];
+    let mut matches = screens
+        .iter()
+        .filter(|screen| work_area(screen, primary_top) == bounds);
+    let screen = matches
+        .next()
+        .ok_or_else(|| io::Error::other("Pointer display work area changed"))?;
+    if matches.next().is_some() {
+        return Err(io::Error::other("Pointer display is ambiguous"));
+    }
+    let (x, y, w, h) = anchor
+        .appkit_frame(screen.backingScaleFactor(), primary_top, width, height)
+        .ok_or_else(|| io::Error::other("Invalid popup dimensions"))?;
+    let handle = window.window_handle().map_err(io::Error::other)?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return Err(io::Error::other("Expected an AppKit window"));
+    };
+    // The borrowed WindowHandle guarantees that ns_view remains a live NSView. displays() verified the main thread before any AppKit access.
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let window = view
+        .window()
+        .ok_or_else(|| io::Error::other("The popup view is not attached to a window"))?;
+    let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+    window.setFrame_display(frame, true);
+    let actual = window.frame();
+    if actual != frame {
+        return Err(io::Error::other("AppKit constrained the popup frame"));
+    }
+    Ok(())
+}
+
+pub fn copy_text(text: &str) -> io::Result<()> {
+    if text.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "clipboard text contains NUL",
+        ));
+    }
+    arboard::Clipboard::new()
+        .map_err(io::Error::other)?
+        .set()
+        .exclude_from_history()
+        .text(text)
+        .map_err(io::Error::other)
+}

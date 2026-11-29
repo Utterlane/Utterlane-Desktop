@@ -13,3 +13,7 @@ Before starting any task, agents **must read [CORE_VALUES.md](CORE_VALUES.md) in
 The production desktop application uses Rust and Iced on Windows, Linux and macOS. Use only CrispASR for local speech recognition, including the intended default Parakeet Ultra. Retain the independent optional speaker-labeling stage. Do not add an alternative transcription runtime for individual Parakeet variants. Select features by the loaded model's capabilities; the approved browser mockup remains a design reference.
 
 Before designing, implementing, or reviewing any interface change, read the [Desktop design kit](docs/design-kit/README.md) and consult the [approved interactive mockup](docs/mockup-design/index.html). Apply them to the main window, dialogs, onboarding, settings, keyboard behavior, tray and floating HUD. Check both system color schemes and the affected end-to-end journey. If a new UI pattern is necessary, document it in the kit; keep the approved reference identifiable rather than silently changing the baseline.
+
+## Distribution licenses
+
+Keep `crates/platform-actions` under its existing GPL-3.0-only grant. Other original production source retains its Apache-2.0 grant. Distribute the executable that links the adapter under GPL-3.0-only, with the corresponding source and applicable notices; do not describe that executable as Apache-only. Check third-party components and model terms separately.

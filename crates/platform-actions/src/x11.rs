@@ -1,0 +1,261 @@
+use super::PointerAnchor;
+use std::io;
+use x11rb::{
+    connection::Connection,
+    protocol::{
+        randr::ConnectionExt as _,
+        xproto::{AtomEnum, ConnectionExt as _, Window},
+    },
+};
+
+type Rect = (i32, i32, i32, i32);
+
+mod shortcuts;
+#[cfg(target_os = "linux")]
+pub use shortcuts::PlatformActions;
+
+fn local_x11_display(
+    display: Option<&str>,
+    session: Option<&str>,
+    wayland: bool,
+) -> Option<String> {
+    if wayland || session.is_some_and(|kind| !kind.eq_ignore_ascii_case("x11")) {
+        return None;
+    }
+    let display = display?;
+    // Do not use an SSH-forwarded display or query Xwayland's incomplete view of a compositor-owned desktop.
+    display.starts_with(':').then(|| display.to_owned())
+}
+
+fn display() -> io::Result<String> {
+    if ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Global desktop access is disabled over SSH",
+        ));
+    }
+    local_x11_display(
+        std::env::var("DISPLAY").ok().as_deref(),
+        std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+        std::env::var_os("WAYLAND_DISPLAY").is_some(),
+    )
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "A local native X11 session is required",
+        )
+    })
+}
+
+fn work_rect(values: &[u32]) -> Option<Rect> {
+    let &[x, y, width, height] = values else {
+        return None;
+    };
+    let (x, y) = (x as i32, y as i32);
+    let right = x.checked_add(i32::try_from(width).ok()?)?;
+    let bottom = y.checked_add(i32::try_from(height).ok()?)?;
+    (right > x && bottom > y).then_some((x, y, right, bottom))
+}
+
+fn select_anchor(
+    point: (i32, i32),
+    monitors: &[Rect],
+    per_monitor: &[u32],
+    desktop: Option<Rect>,
+) -> Option<PointerAnchor> {
+    let (x, y) = point;
+    let &(ml, mt, mr, mb) = monitors
+        .iter()
+        .find(|&&(l, t, r, b)| l <= x && x < r && t <= y && y < b)?;
+    // _NET_WORKAREA describes the entire desktop. On multiple monitors demand a compositor-published per-monitor work area instead of mistaking the bounding box for usable space.
+    let (areas, trailing) = per_monitor.as_chunks::<4>();
+    if !trailing.is_empty() {
+        return None;
+    }
+    let (left, top, right, bottom) = areas
+        .iter()
+        .filter_map(|area| work_rect(area))
+        .find(|&(l, t, r, b)| l >= ml && t >= mt && r <= mr && b <= mb)
+        .or_else(|| {
+            if monitors.len() == 1 {
+                desktop.map(|(l, t, r, b)| (l.max(ml), t.max(mt), r.min(mr), b.min(mb)))
+            } else {
+                None
+            }
+        })?;
+    (left < right && top < bottom).then_some(PointerAnchor {
+        x,
+        y,
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+fn cardinals(
+    conn: &impl Connection,
+    root: Window,
+    name: &[u8],
+    offset: u32,
+    count: u32,
+) -> io::Result<Vec<u32>> {
+    let atom = conn
+        .intern_atom(true, name)
+        .map_err(io::Error::other)?
+        .reply()
+        .map_err(io::Error::other)?
+        .atom;
+    if atom == x11rb::NONE {
+        return Ok(Vec::new());
+    }
+    let property = conn
+        .get_property(false, root, atom, AtomEnum::CARDINAL, offset, count)
+        .map_err(io::Error::other)?
+        .reply()
+        .map_err(io::Error::other)?;
+    if property.type_ != u32::from(AtomEnum::CARDINAL) {
+        return Ok(Vec::new());
+    }
+    Ok(property.value32().into_iter().flatten().collect())
+}
+
+pub fn pointer_anchor() -> io::Result<PointerAnchor> {
+    let display = display()?;
+    let (conn, _) = x11rb::connect(Some(&display)).map_err(io::Error::other)?;
+    for screen in &conn.setup().roots {
+        let pointer = conn
+            .query_pointer(screen.root)
+            .map_err(io::Error::other)?
+            .reply()
+            .map_err(io::Error::other)?;
+        if pointer.same_screen {
+            return anchor_for(&conn, screen.root, (pointer.root_x, pointer.root_y));
+        }
+    }
+    Err(io::Error::other("Pointer screen unavailable"))
+}
+
+fn anchor_for(
+    conn: &impl Connection,
+    root: Window,
+    point: (i16, i16),
+) -> io::Result<PointerAnchor> {
+    let unavailable = || {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "The X11 window manager did not provide the pointer monitor's work area",
+        )
+    };
+    let reply = conn
+        .randr_get_monitors(root, true)
+        .map_err(io::Error::other)?
+        .reply()
+        .map_err(io::Error::other)?;
+    let monitors: Vec<_> = reply
+        .monitors
+        .iter()
+        .map(|m| {
+            let (x, y) = (i32::from(m.x), i32::from(m.y));
+            (x, y, x + i32::from(m.width), y + i32::from(m.height))
+        })
+        .collect();
+    let desktops = cardinals(conn, root, b"_NET_CURRENT_DESKTOP", 0, 1)?;
+    let &[desktop] = desktops.as_slice() else {
+        return Err(unavailable());
+    };
+    let per_monitor = cardinals(
+        conn,
+        root,
+        format!("_GTK_WORKAREAS_D{desktop}").as_bytes(),
+        0,
+        1024,
+    )?;
+    let global = if monitors.len() == 1 {
+        work_rect(&cardinals(
+            conn,
+            root,
+            b"_NET_WORKAREA",
+            desktop.checked_mul(4).ok_or_else(unavailable)?,
+            4,
+        )?)
+    } else {
+        None
+    };
+    select_anchor(
+        (i32::from(point.0), i32::from(point.1)),
+        &monitors,
+        &per_monitor,
+        global,
+    )
+    .ok_or_else(unavailable)
+}
+
+#[cfg(target_os = "linux")]
+pub fn copy_text(text: &str) -> io::Result<()> {
+    use arboard::{Clipboard, SetExtLinux};
+    use std::sync::Mutex;
+    display()?;
+    if text.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "clipboard text contains NUL",
+        ));
+    }
+    // X11 uses lazy selection ownership. Retain the connection for the application's lifetime so the offered text can actually be pasted.
+    static OWNER: Mutex<Option<Clipboard>> = Mutex::new(None);
+    let mut owner = OWNER
+        .lock()
+        .map_err(|_| io::Error::other("Clipboard service stopped"))?;
+    if owner.is_none() {
+        *owner = Some(Clipboard::new().map_err(io::Error::other)?);
+    }
+    let clipboard = owner
+        .as_mut()
+        .ok_or_else(|| io::Error::other("Clipboard unavailable"))?;
+    let result = clipboard
+        .set()
+        .exclude_from_history()
+        .text(text)
+        .map_err(io::Error::other);
+    if result.is_err() {
+        owner.take();
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwarded_and_wayland_displays_are_never_used_as_local_x11() {
+        assert_eq!(
+            local_x11_display(Some(":0"), Some("x11"), false).as_deref(),
+            Some(":0")
+        );
+        assert_eq!(local_x11_display(Some("localhost:10.0"), None, false), None);
+        assert_eq!(local_x11_display(Some(":0"), Some("wayland"), false), None);
+        assert_eq!(local_x11_display(Some(":0"), None, true), None);
+    }
+
+    #[test]
+    fn only_the_pointer_monitors_work_area_is_used_on_multihead_desktops() {
+        let monitors = [(0, 0, 1920, 1080), (1920, 0, 3200, 1024)];
+        let global = Some((0, 32, 3200, 1080));
+        assert_eq!(select_anchor((3190, 1000), &monitors, &[], global), None);
+        let areas = [0, 32, 1920, 1048, 1920, 0, 1280, 980];
+        let anchor = select_anchor((3190, 1000), &monitors, &areas, global).unwrap();
+        assert_eq!(anchor.placement(400, 300), Some((2800, 680, 400, 300)));
+        assert_eq!(
+            select_anchor((1, 2), &monitors[..1], &[], global)
+                .unwrap()
+                .top,
+            32
+        );
+        assert_eq!(work_rect(&[0, 0, u32::MAX, 10]), None);
+    }
+}
