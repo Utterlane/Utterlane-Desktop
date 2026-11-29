@@ -1,9 +1,17 @@
-use crate::recovery::RecoveryList;
+pub use crate::history::WritingStatistics;
+use crate::{
+    history::{self, Entry, ReadRequest},
+    recovery::RecoveryList,
+};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs, io,
     path::{Path, PathBuf},
-    sync::mpsc::{Receiver, RecvTimeoutError, Sender},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
     thread::{self, JoinHandle},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -11,7 +19,7 @@ use utterlane_desktop::{
     app_data::AppData,
     live::{LivePhase, LiveStatus},
     notes::{self, Destination, NotesPreferences},
-    recording::{self, Evidence, InputStatus, RunningTake, Take},
+    recording::{self, Evidence, InputStatus, RecordingAwareness, RunningTake, Take},
     settings::Settings,
     transcription::{self, EngineSelection, Job, JobSource, JobStatus, JobStore},
     vocabulary::Vocabulary,
@@ -19,8 +27,17 @@ use utterlane_desktop::{
 
 pub type Row = (String, String, String);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureOrigin {
+    Home,
+    Hud,
+    Shortcut,
+}
+
 pub enum Request {
     Start,
+    StartFrom(CaptureOrigin),
+    HourlyReminders(bool),
     Stop,
     Toggle(Option<platform_actions::Target>),
     Notes,
@@ -38,6 +55,20 @@ pub enum Request {
     Import(Vec<PathBuf>),
     Imported(io::Result<(Vec<Job>, Vec<String>)>),
     Open(String),
+    /// Read only. The picker binds this ticket to an explicit selection and its original target.
+    PickTranscript {
+        request_id: u64,
+        id: String,
+    },
+    CancelSearch(u64),
+    SearchHistory {
+        request_id: u64,
+        query: String,
+        offset: usize,
+        limit: usize,
+        imports_only: bool,
+    },
+    Statistics,
     RetryJob(String),
     Export(String, PathBuf),
     Copy(String),
@@ -53,6 +84,29 @@ pub enum Update {
     Ready,
     Guide,
     Live(String, String),
+    HudLive(String, String),
+    Meter {
+        levels: Vec<u8>,
+        warning: Option<String>,
+    },
+    HourlyReminder(u64),
+    HomeFinal {
+        id: String,
+        text: String,
+        copied: bool,
+    },
+    HistoryPage {
+        request_id: u64,
+        rows: Vec<Row>,
+        has_more: bool,
+        unavailable: usize,
+    },
+    Statistics(WritingStatistics),
+    PickedTranscript {
+        request_id: u64,
+        id: String,
+        result: Result<String, String>,
+    },
     NotesSettings(Option<NotesPreferences>),
     Notice(String),
     Options {
@@ -184,18 +238,32 @@ pub(crate) fn live_view(status: &LiveStatus) -> (String, String) {
 }
 
 pub fn run(workspace: AppData, inbox: Receiver<Request>, tx: Sender<Request>, ui: Sender<Update>) {
-    run_with_inputs(workspace, inbox, tx, ui, || {
-        utterlane_audio_input::list_input_devices().map_err(io::Error::other)
-    });
+    run_with_platform(
+        workspace,
+        inbox,
+        tx,
+        ui,
+        || utterlane_audio_input::list_input_devices().map_err(io::Error::other),
+        platform_actions::copy_text,
+    );
 }
 
-pub(crate) fn run_with_inputs(
+pub(crate) fn run_with_platform(
     workspace: AppData,
     inbox: Receiver<Request>,
     tx: Sender<Request>,
     ui: Sender<Update>,
     list_inputs: fn() -> io::Result<Vec<String>>,
+    copy: fn(&str) -> io::Result<()>,
 ) {
+    let (read_tx, read_rx) = mpsc::channel();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let root = workspace.root.clone();
+        let ui = ui.clone();
+        let stopped = stopped.clone();
+        thread::spawn(move || history::run_reader(&root, read_rx, ui, &stopped, copy))
+    };
     let mut service = Service {
         workspace,
         ui,
@@ -206,17 +274,23 @@ pub(crate) fn run_with_inputs(
         mode: "Dictation".into(),
         inputs: vec![],
         list_inputs,
-        last_live: (String::new(), String::new()),
+        copy,
+        delivery: TakeDelivery::default(),
+        meter: RecordingAwareness::default(),
+        hourly_reminders: true,
         capture: None,
         capture_ready: false,
         takes: BTreeMap::new(),
         recovery: RecoveryList::default(),
         text_cache: None,
         catalog: BTreeMap::new(),
+        submission_order: BTreeSet::new(),
+        history_entries: None,
+        reader: read_tx,
+        searches: BTreeMap::new(),
         waiting: VecDeque::new(),
         running: None,
         failures: BTreeMap::new(),
-        targets: BTreeMap::new(),
         helpers: vec![],
         configuring: false,
         importing: false,
@@ -234,6 +308,7 @@ pub(crate) fn run_with_inputs(
         }
         service.tick();
     }
+    stopped.store(true, Ordering::Relaxed);
     // Drain the microphone before releasing the instance lock. Already enqueued jobs retain their manifests; finish only the one inference already in progress.
     service.notice("Closing: releasing microphone and waiting for active local work.");
     if let Some((_, take)) = service.capture.take() {
@@ -253,6 +328,8 @@ pub(crate) fn run_with_inputs(
     for worker in service.helpers.drain(..) {
         let _ = worker.join();
     }
+    drop(service.reader);
+    let _ = reader.join();
     let _ = service.ui.send(Update::Quit);
 }
 
@@ -266,20 +343,195 @@ struct Service {
     mode: String,
     inputs: Vec<String>,
     list_inputs: fn() -> io::Result<Vec<String>>,
-    last_live: (String, String),
+    copy: fn(&str) -> io::Result<()>,
+    delivery: TakeDelivery,
+    meter: RecordingAwareness,
+    hourly_reminders: bool,
     capture: Option<(String, RunningTake)>,
     capture_ready: bool,
     takes: BTreeMap<String, Take>,
     recovery: RecoveryList,
     text_cache: Option<(String, String)>,
     catalog: BTreeMap<String, Job>,
+    submission_order: BTreeSet<(u128, String)>,
+    history_entries: Option<Arc<[Entry]>>,
+    reader: Sender<ReadRequest>,
+    searches: BTreeMap<u64, Weak<AtomicBool>>,
     waiting: VecDeque<String>,
     running: Option<(String, JoinHandle<io::Result<transcription::JobResult>>)>,
     failures: BTreeMap<String, String>,
-    targets: BTreeMap<String, platform_actions::Target>,
     helpers: Vec<JoinHandle<()>>,
     configuring: bool,
     importing: bool,
+}
+
+enum FinalDestination {
+    Home,
+    Original(platform_actions::Target),
+}
+
+#[derive(Default)]
+struct TakeDelivery {
+    last_live: (String, String),
+    home_caption: bool,
+    // Ephemeral only: neither recovery, History selection, nor a retry may replay an external action after restart.
+    finals: BTreeMap<String, FinalDestination>,
+}
+
+impl TakeDelivery {
+    fn started(
+        &mut self,
+        id: &str,
+        mode: &str,
+        origin: CaptureOrigin,
+        target: Option<platform_actions::Target>,
+        ui: &Sender<Update>,
+    ) {
+        let writing_field = matches!(mode, "Dictation" | "Agentic");
+        self.home_caption = writing_field && origin == CaptureOrigin::Home;
+        self.last_live = Default::default();
+        let _ = ui.send(Update::HudLive(String::new(), String::new()));
+        if self.home_caption {
+            let _ = ui.send(Update::Live(String::new(), String::new()));
+            self.finals
+                .insert(format!("take-{id}"), FinalDestination::Home);
+        } else if writing_field
+            && origin == CaptureOrigin::Shortcut
+            && let Some(target) = target
+        {
+            self.finals
+                .insert(format!("take-{id}"), FinalDestination::Original(target));
+        }
+    }
+
+    fn caption(&mut self, view: (String, String), ui: &Sender<Update>) {
+        if self.last_live == view {
+            return;
+        }
+        if self.home_caption {
+            let _ = ui.send(Update::Live(view.0.clone(), view.1.clone()));
+        }
+        let _ = ui.send(Update::HudLive(view.0.clone(), view.1.clone()));
+        self.last_live = view;
+    }
+
+    fn finished(
+        &mut self,
+        id: &str,
+        text: String,
+        ui: &Sender<Update>,
+        copy: fn(&str) -> io::Result<()>,
+    ) -> &'static str {
+        // Consume the original ticket before touching the OS, even if submission is unconfirmed.
+        match self.finals.remove(id) {
+            Some(FinalDestination::Home) => {
+                let copied = !text.trim().is_empty() && copy(&text).is_ok();
+                let _ = ui.send(Update::HomeFinal {
+                    id: id.into(),
+                    text,
+                    copied,
+                });
+                if copied {
+                    " Copied to clipboard."
+                } else {
+                    " Use Copy to copy the retained transcript."
+                }
+            }
+            Some(FinalDestination::Original(target)) => {
+                match platform_actions::insert_text(&target, &text) {
+                    platform_actions::Insertion::Submitted => {
+                        " Text submitted to the original control."
+                    }
+                    platform_actions::Insertion::Fallback(_) => {
+                        " Destination unavailable. Use Copy text in History."
+                    }
+                    platform_actions::Insertion::Unconfirmed => {
+                        " Insertion unconfirmed. Check the destination before copying; insertion will not be retried."
+                    }
+                }
+            }
+            None => "",
+        }
+    }
+}
+
+fn publish_meter(last: &mut RecordingAwareness, next: RecordingAwareness, ui: &Sender<Update>) {
+    if last != &next {
+        let _ = ui.send(Update::Meter {
+            levels: next.levels.clone(),
+            warning: next.warning.map(|w| w.message().into()),
+        });
+        *last = next;
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    #[test]
+    fn private_take_does_not_send_home_caption_or_copy_and_earlier_home_ticket_remains_bound() {
+        let (ui, events) = mpsc::channel();
+        let mut delivery = TakeDelivery::default();
+        delivery.started("a", "Agentic", CaptureOrigin::Home, None, &ui);
+        delivery.caption(("at home".into(), "".into()), &ui);
+        assert!(
+            events
+                .try_iter()
+                .any(|u| matches!(u, Update::Live(text, _) if text == "at home"))
+        );
+        for (origin, mode) in [
+            (CaptureOrigin::Hud, "Dictation"),
+            (CaptureOrigin::Shortcut, "Agentic"),
+            (CaptureOrigin::Home, "Meeting"),
+            (CaptureOrigin::Home, "Notes"),
+        ] {
+            delivery.started("b", mode, origin, None, &ui);
+            delivery.caption(("local caption".into(), "".into()), &ui);
+            delivery.finished("take-b", "private final".into(), &ui, |_| {
+                panic!("private clipboard write")
+            });
+            let mut saw_caption = false;
+            for update in events.try_iter() {
+                match update {
+                    Update::HudLive(text, _) if text == "local caption" => saw_caption = true,
+                    Update::Live(..) | Update::HomeFinal { .. } => {
+                        panic!("private take reached Home")
+                    }
+                    _ => (),
+                }
+            }
+            assert!(saw_caption);
+        }
+        delivery.finished("take-a", "home\r\nfinal\n".into(), &ui, |value| {
+            assert_eq!(value, "home\r\nfinal\n");
+            Err(io::Error::other("clipboard busy"))
+        });
+        delivery.finished("take-a", "home\r\nfinal\n".into(), &ui, |_| {
+            panic!("duplicate write")
+        });
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(
+            matches!(&events[..], [Update::HomeFinal { id, text, copied:false }] if id == "take-a" && text == "home\r\nfinal\n")
+        );
+    }
+
+    #[test]
+    fn unchanged_meter_is_silent_and_stop_clears_warning_and_levels() {
+        let (ui, events) = mpsc::channel();
+        let mut last = RecordingAwareness::default();
+        let measured = RecordingAwareness {
+            levels: vec![9, 50],
+            warning: Some(recording::RecordingWarning::NoWords),
+        };
+        publish_meter(&mut last, measured.clone(), &ui);
+        publish_meter(&mut last, measured, &ui);
+        publish_meter(&mut last, RecordingAwareness::default(), &ui);
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(
+            matches!(&events[..], [Update::Meter{levels,warning:Some(_) },Update::Meter { levels:cleared, warning:None }] if levels == &[9,50] && cleared.is_empty())
+        );
+    }
 }
 
 impl Service {
@@ -312,11 +564,9 @@ impl Service {
             Ok(store) => {
                 match store.scan() {
                     Ok(listing) => {
-                        self.catalog = listing
-                            .jobs
-                            .into_iter()
-                            .map(|j| (j.id.clone(), j))
-                            .collect();
+                        for job in listing.jobs {
+                            self.remember_job(job);
+                        }
                         if let Some((id, reason)) = listing.unavailable.first() {
                             self.notice(format!("{} job receipts unavailable, including {id}: {reason}. Other results remain accessible.",listing.unavailable.len()));
                         }
@@ -445,10 +695,71 @@ impl Service {
         self.running.as_ref().is_some_and(|(id, _)| id == job)
             || self.waiting.iter().any(|id| id == job)
     }
+    fn remember_job(&mut self, job: Job) {
+        if !self.catalog.contains_key(&job.id) {
+            self.submission_order
+                .insert((history::submission_nanos(self.root(), &job), job.id.clone()));
+        }
+        self.history_entries = None;
+        self.catalog.insert(job.id.clone(), job);
+    }
+
+    fn history_snapshot(&mut self) -> Arc<[Entry]> {
+        self.history_entries
+            .get_or_insert_with(|| {
+                self.submission_order
+                    .iter()
+                    .rev()
+                    .filter_map(|(_, id)| self.catalog.get(id))
+                    .filter(|job| job.status == JobStatus::Completed)
+                    .map(|job| {
+                        let (imported, personal, seconds) = match &job.source {
+                            JobSource::Take(id) => {
+                                let personal = matches!(
+                                    id.split('-').next(),
+                                    Some("dictation" | "notes" | "agentic")
+                                );
+                                let seconds = self
+                                    .takes
+                                    .get(id)
+                                    .and_then(|t| t.summary)
+                                    .filter(|s| s.frames > 0 && s.format.sample_rate > 0)
+                                    .map(|s| s.frames as f64 / f64::from(s.format.sample_rate));
+                                (false, personal, seconds)
+                            }
+                            JobSource::File(_) => (true, false, None),
+                        };
+                        Entry {
+                            id: job.id.clone(),
+                            title: source_title(job),
+                            imported,
+                            personal,
+                            seconds,
+                        }
+                    })
+                    .collect()
+            })
+            .clone()
+    }
+
+    fn read(&self, request: ReadRequest) -> io::Result<()> {
+        self.reader
+            .send(request)
+            .map_err(|_| problem("History reader unavailable."))
+    }
+
+    fn completed_job(&self, id: &str) -> io::Result<&Job> {
+        self.catalog
+            .get(id)
+            .filter(|j| j.status == JobStatus::Completed)
+            .ok_or_else(|| problem("This job has no committed transcript."))
+    }
+
     fn publish_catalog(&self) {
         let mut completed = vec![];
         let mut queue = vec![];
-        for job in self.catalog.values().rev() {
+        for (_, id) in self.submission_order.iter().rev() {
+            let job = &self.catalog[id];
             let detail = if job.status == JobStatus::Completed {
                 "Completed".into()
             } else if let Some(reason) = self.failures.get(&job.id) {
@@ -574,7 +885,7 @@ impl Service {
             self.waiting.push_back(job.id.clone());
         }
         self.failures.remove(&job.id);
-        self.catalog.insert(job.id.clone(), job);
+        self.remember_job(job);
         Ok(())
     }
     fn stop(&mut self, transcribe: bool) -> io::Result<()> {
@@ -582,27 +893,31 @@ impl Service {
             return Ok(());
         };
         self.capture_ready = false;
+        publish_meter(&mut self.meter, RecordingAwareness::default(), &self.ui);
         self.publish_capture();
         let monitor = handle.live_monitor();
         let stopped = handle.stop();
         if let Some(monitor) = monitor {
             let snapshot = monitor.snapshot();
             let (_, status) = live_view(&snapshot);
-            self.update_live((
-                String::new(),
-                if snapshot.skipped_frames > 0 || snapshot.error.is_some() {
-                    format!("{status}. Final transcription uses saved audio.")
-                } else {
-                    String::new()
-                },
-            ));
+            self.delivery.caption(
+                (
+                    String::new(),
+                    if snapshot.skipped_frames > 0 || snapshot.error.is_some() {
+                        format!("{status}. Final transcription uses saved audio.")
+                    } else {
+                        String::new()
+                    },
+                ),
+                &self.ui,
+            );
         }
         match stopped {
             Ok(take) => {
                 self.takes.insert(id.clone(), take);
             }
             Err(e) => {
-                self.targets.remove(&format!("take-{id}"));
+                self.delivery.finals.remove(&format!("take-{id}"));
                 if let Ok(take) = recording::inspect(self.root(), &id) {
                     self.takes.insert(id, take);
                 }
@@ -615,13 +930,13 @@ impl Service {
         self.publish_recovery();
         if transcribe && self.selection().is_some() {
             if let Err(error) = self.queue_take(&id) {
-                self.targets.remove(&format!("take-{id}"));
+                self.delivery.finals.remove(&format!("take-{id}"));
                 return Err(error);
             }
             self.publish_catalog();
             self.publish_recovery();
         } else {
-            self.targets.remove(&format!("take-{id}"));
+            self.delivery.finals.remove(&format!("take-{id}"));
         }
         Ok(())
     }
@@ -631,7 +946,8 @@ impl Service {
             .as_ref()
             .and_then(|(_, take)| take.live_monitor())
         {
-            self.update_live(live_view(&monitor.snapshot()));
+            self.delivery
+                .caption(live_view(&monitor.snapshot()), &self.ui);
         }
         if let Some((id, take)) = &self.capture {
             match take.status() {
@@ -639,7 +955,12 @@ impl Service {
                     self.capture_ready = true;
                     self.publish_capture();
                     // Showing a new native window can activate it. Keep a shortcut-captured insertion target undisturbed.
-                    if self.settings.auto_hud && !self.targets.contains_key(&format!("take-{id}")) {
+                    if self.settings.auto_hud
+                        && !matches!(
+                            self.delivery.finals.get(&format!("take-{id}")),
+                            Some(FinalDestination::Original(_))
+                        )
+                    {
                         self.send(Update::ShowHud);
                     }
                 }
@@ -650,6 +971,14 @@ impl Service {
                 _ => (),
             }
         }
+        if self.capture_ready
+            && let Some((_, take)) = &mut self.capture
+        {
+            publish_meter(&mut self.meter, take.awareness(), &self.ui);
+            if let Some(hour) = take.take_hourly_reminder(self.hourly_reminders) {
+                self.send(Update::HourlyReminder(hour));
+            }
+        }
         if self.running.as_ref().is_some_and(|(_, w)| w.is_finished()) {
             let (id, w) = self.running.take().unwrap();
             match w
@@ -657,27 +986,24 @@ impl Service {
                 .unwrap_or_else(|_| Err(problem("Transcription worker stopped unexpectedly.")))
             {
                 Ok(result) => {
+                    self.history_entries = None;
                     if let Some(job) = self.catalog.get_mut(&id) {
                         job.status = JobStatus::Completed;
                     }
                     if let Some(take) = self.note_source(&id) {
-                        self.targets.remove(&id);
+                        self.delivery.finals.remove(&id);
                         if let Err(error) = self.deliver_note(&take, &result.corrected) {
                             self.notice(error);
                         }
                     } else {
-                        let delivery = self.targets.remove(&id).map(|target| {
-                        match platform_actions::insert_text(&target,&result.corrected) {
-                            platform_actions::Insertion::Submitted => " Text submitted to the original control.",
-                            platform_actions::Insertion::Fallback(_) => " Destination unavailable. Use Copy text in History.",
-                            platform_actions::Insertion::Unconfirmed => " Insertion unconfirmed. Check the destination before copying; insertion will not be retried.",
-                        }
-                    }).unwrap_or("");
+                        let delivery =
+                            self.delivery
+                                .finished(&id, result.corrected, &self.ui, self.copy);
                         self.notice(format!("Transcript ready in History: {id}.{delivery}"));
                     }
                 }
                 Err(e) => {
-                    self.targets.remove(&id);
+                    self.delivery.finals.remove(&id);
                     self.failures.insert(id.clone(), e.to_string());
                     self.notice(format!(
                         "{id}: {e}. Source retained; choose a model or retry."
@@ -696,6 +1022,7 @@ impl Service {
             match started {
                 Ok(worker) => self.running = Some((id, worker)),
                 Err(e) => {
+                    self.delivery.finals.remove(&id);
                     self.failures.insert(id, e.to_string());
                     self.notice(e);
                 }
@@ -719,13 +1046,11 @@ impl Service {
         self.notice(format!("Note delivered to {}", path.display()));
         Ok(())
     }
-    fn update_live(&mut self, view: (String, String)) {
-        if self.last_live != view {
-            self.send(Update::Live(view.0.clone(), view.1.clone()));
-            self.last_live = view;
-        }
-    }
-    fn start(&mut self, target: Option<platform_actions::Target>) -> io::Result<()> {
+    fn start(
+        &mut self,
+        origin: CaptureOrigin,
+        target: Option<platform_actions::Target>,
+    ) -> io::Result<()> {
         if self.capture.is_some() {
             return Ok(());
         }
@@ -786,12 +1111,8 @@ impl Service {
                 return Err(e);
             }
         };
-        self.update_live(Default::default());
-        if matches!(self.mode.as_str(), "Dictation" | "Agentic")
-            && let Some(target) = target
-        {
-            self.targets.insert(format!("take-{id}"), target);
-        }
+        self.delivery
+            .started(&id, &self.mode, origin, target, &self.ui);
         self.capture = Some((id, handle));
         self.publish_capture();
         Ok(())
@@ -837,20 +1158,22 @@ impl Service {
                     .ok_or_else(|| problem("Final transcript unavailable."))?;
                 self.deliver_note(&take, &result.corrected)?;
             }
-            Request::Start => self.start(None)?,
+            Request::Start => self.start(CaptureOrigin::Hud, None)?,
+            Request::StartFrom(origin) => self.start(origin, None)?,
+            Request::HourlyReminders(enabled) => self.hourly_reminders = enabled,
             Request::Stop => self.stop(true)?,
             Request::Toggle(target) => {
                 if self.capture.is_some() {
                     self.stop(true)?;
                 } else {
-                    self.start(target)?;
+                    self.start(CaptureOrigin::Shortcut, target)?;
                 }
             }
             Request::Notes => {
                 if self.capture.is_none() {
                     self.mode = "Notes".into();
                     self.publish_capture();
-                    self.start(None)?;
+                    self.start(CaptureOrigin::Shortcut, None)?;
                 } else if self.mode == "Notes" {
                     self.stop(true)?;
                 } else {
@@ -1030,27 +1353,57 @@ impl Service {
                 ));
             }
             Request::Open(id) => {
-                let job = self.store()?.get(&id)?;
-                let result = self
-                    .store()?
-                    .result(&id)?
-                    .ok_or_else(|| problem("This job has no committed transcript yet."))?;
-                self.send(Update::Detail {
-                    title: source_title(&job),
-                    id,
-                    info: result
-                        .recovery_warning
-                        .unwrap_or_else(|| "Completed local transcription".into()),
-                    text: result.corrected,
-                });
+                let title = source_title(self.completed_job(&id)?);
+                self.read(ReadRequest::Open { id, title })?;
+            }
+            Request::PickTranscript { request_id, id } => {
+                // Even a missing result must release this particular pending picker action, not a later one for the same job.
+                if let Err(e) = self.completed_job(&id).and_then(|_| {
+                    self.read(ReadRequest::Pick {
+                        request_id,
+                        id: id.clone(),
+                    })
+                }) {
+                    self.send(Update::PickedTranscript {
+                        request_id,
+                        id,
+                        result: Err(e.to_string()),
+                    });
+                }
+            }
+            Request::SearchHistory {
+                request_id,
+                query,
+                offset,
+                limit,
+                imports_only,
+            } => {
+                let entries = self.history_snapshot();
+                self.searches.retain(|_, flag| flag.strong_count() != 0);
+                let cancelled = Arc::new(AtomicBool::new(false));
+                self.searches.insert(request_id, Arc::downgrade(&cancelled));
+                self.read(ReadRequest::Search {
+                    entries,
+                    cancelled,
+                    request_id,
+                    query,
+                    offset,
+                    limit,
+                    imports_only,
+                })?;
+            }
+            Request::CancelSearch(id) => {
+                if let Some(cancelled) = self.searches.remove(&id).and_then(|weak| weak.upgrade()) {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+            }
+            Request::Statistics => {
+                let entries = self.history_snapshot();
+                self.read(ReadRequest::Statistics(entries))?;
             }
             Request::Copy(id) => {
-                let result = self
-                    .store()?
-                    .result(&id)?
-                    .ok_or_else(|| problem("No completed text to copy."))?;
-                platform_actions::copy_text(&result.corrected)?;
-                self.notice("Transcript copied.");
+                self.completed_job(&id)?;
+                self.read(ReadRequest::Copy(id))?;
             }
             Request::Export(id, dest) => {
                 let result = self

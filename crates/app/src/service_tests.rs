@@ -14,12 +14,15 @@ struct Session {
 }
 impl Session {
     fn open(root: &Path) -> Self {
+        Self::with_clipboard(root, |_| panic!("unexpected clipboard write"))
+    }
+    fn with_clipboard(root: &Path, copy: fn(&str) -> std::io::Result<()>) -> Self {
         let (tx, rx) = mpsc::channel();
         let (ui, events) = mpsc::channel();
         let sender = tx.clone();
         let workspace = utterlane_desktop::app_data::AppData::open(root).unwrap();
         let worker = thread::spawn(move || {
-            service::run_with_inputs(workspace, rx, sender, ui, || Ok(vec![]))
+            service::run_with_platform(workspace, rx, sender, ui, || Ok(vec![]), copy)
         });
         Self {
             tx,
@@ -119,7 +122,14 @@ fn history_off_never_enumerates_or_starts_microphone() {
     for req in [Request::RefreshInputs, Request::Notes, Request::Quit] {
         tx.send(req).unwrap();
     }
-    service::run_with_inputs(ws, rx, tx, ui, || panic!("disabled microphone enumerated"));
+    service::run_with_platform(
+        ws,
+        rx,
+        tx,
+        ui,
+        || panic!("disabled microphone enumerated"),
+        |_| panic!("unexpected clipboard write"),
+    );
     assert!(
         events
             .try_iter()
@@ -409,4 +419,210 @@ fn reimport_retries_pending_file_once_and_preserves_audio_after_engine_failure()
     drop(s);
     assert_eq!(JobStore::open(root).unwrap().list().unwrap().len(), 1);
     assert_eq!(fs::read(wav).unwrap(), original);
+}
+
+fn retained_take(root: &Path, take: &str, text: &str) -> String {
+    let job = JobStore::open(root)
+        .unwrap()
+        .enqueue_take(
+            take,
+            &EngineSelection {
+                executable: root.join("engine"),
+                model: root.join("model"),
+                language: None,
+            },
+        )
+        .unwrap();
+    publish_fixture_result(root, &job.id, text);
+    job.id
+}
+
+fn publish_fixture_result(root: &Path, id: &str, text: &str) {
+    let receipt = root.join("transcription-jobs").join(id).join("result.json");
+    fs::write(
+        receipt,
+        serde_json::to_vec(&serde_json::json!({
+            "raw": "uncorrected fixture",
+            "corrected": text,
+            "recovery_warning": null
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn catalog_orders_distinct_modes_by_start_instead_of_job_name_or_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let newest = retained_take(dir.path(), "dictation-300", "new");
+    let older = retained_take(dir.path(), "notes-20", "old");
+    let session = Session::open(dir.path());
+    session.until(|update| {
+        if let Update::Catalog { completed, .. } = update {
+            assert_eq!(
+                completed.iter().map(|r| &r.0).collect::<Vec<_>>(),
+                [&newest, &older]
+            );
+            true
+        } else {
+            false
+        }
+    });
+}
+
+#[test]
+fn history_search_pages_full_corrected_text_without_touching_job_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let older = retained_take(dir.path(), "meeting-20", "before\r\nCase\r\nNeedle\n");
+    let text = format!("{}\r\nCASE\t Needle\nlast line\n", "word ".repeat(100));
+    let newer = retained_take(dir.path(), "dictation-300", &text);
+    retained_take(dir.path(), "notes-350", "unrelated");
+    let session = Session::open(dir.path());
+    session.until(|update| matches!(update, Update::Ready));
+    // JobStore::scan performs abandoned-export cleanup. A search must never call it.
+    let audio = dir
+        .path()
+        .join("transcription-jobs")
+        .join(&older)
+        .join("working.wav");
+    fs::write(&audio, b"audio owned by a worker").unwrap();
+    for (offset, expected) in [newer.clone(), older].into_iter().enumerate() {
+        session
+            .tx
+            .send(Request::SearchHistory {
+                request_id: offset as u64,
+                query: "case needle".into(),
+                offset,
+                limit: 1,
+                imports_only: false,
+            })
+            .unwrap();
+        session.until(|update| {
+            if let Update::HistoryPage {
+                request_id,
+                rows,
+                has_more,
+                unavailable,
+            } = update
+            {
+                assert_eq!(request_id, offset as u64);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].0, expected);
+                assert!(!rows[0].2.contains(['\r', '\n']));
+                assert_eq!(has_more, offset == 0);
+                assert_eq!(unavailable, 0);
+                true
+            } else {
+                false
+            }
+        });
+    }
+    session.tx.send(Request::Open(newer)).unwrap();
+    session.until(|update| matches!(update, Update::Detail {text: full, ..} if full == text));
+    assert_eq!(fs::read(audio).unwrap(), b"audio owned by a worker");
+}
+
+#[test]
+fn statistics_counts_only_completed_personal_writing_and_pairs_time_with_its_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut sink = PcmSink::new(root, "notes-20").unwrap();
+    sink.accept(
+        InputFormat {
+            channels: 1,
+            sample_rate: 16000,
+        },
+        &[1; 8000],
+    )
+    .unwrap();
+    sink.finish().unwrap();
+    retained_take(root, "notes-20", "three\nreal words");
+    retained_take(root, "agentic-10", "one   more");
+    retained_take(root, "lecture-40", "not personal writing");
+    retained_take(root, "meeting-60", "not personal writing either");
+    let input = root.join("dictation-source.wav");
+    recording::export_wav(root, "notes-20", &input).unwrap();
+    let import = JobStore::open(root)
+        .unwrap()
+        .enqueue_file(
+            &input,
+            &EngineSelection {
+                executable: root.join("engine"),
+                model: root.join("model"),
+                language: None,
+            },
+        )
+        .unwrap();
+    publish_fixture_result(root, &import.id, "exclude imported file");
+    let session = Session::open(root);
+    session.until(|update| matches!(update, Update::Ready));
+    session.tx.send(Request::Statistics).unwrap();
+    session.until(|update| {
+        if let Update::Statistics(stats) = update {
+            assert_eq!((stats.live_takes, stats.imports), (4, 1));
+            assert_eq!((stats.writing_takes, stats.writing_words), (2, 5));
+            assert_eq!(stats.timed_words, 3);
+            assert_eq!(stats.recorded_seconds, 0.5);
+            true
+        } else {
+            false
+        }
+    });
+    session
+        .tx
+        .send(Request::SearchHistory {
+            request_id: 8,
+            query: "exclude".into(),
+            offset: 0,
+            limit: 10,
+            imports_only: true,
+        })
+        .unwrap();
+    session.until(|update| matches!(update, Update::HistoryPage {rows, ..} if rows.len() == 1 && rows[0].0 == import.id && rows[0].1 == "dictation-source.wav"));
+}
+
+#[test]
+fn picker_returns_only_its_requested_original_or_an_id_bound_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COPIES: AtomicUsize = AtomicUsize::new(0);
+    let dir = tempfile::tempdir().unwrap();
+    let id = retained_take(dir.path(), "dictation-200", "  line one\r\nline two\n");
+    let session = Session::with_clipboard(dir.path(), |text| {
+        assert_eq!(text, "  line one\r\nline two\n");
+        COPIES.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    });
+    session.until(|update| matches!(update, Update::Ready));
+    for (ticket, selected) in [(40, id.as_str()), (41, "../escape")] {
+        session
+            .tx
+            .send(Request::PickTranscript {
+                request_id: ticket,
+                id: selected.into(),
+            })
+            .unwrap();
+        session.until(|update| match update {
+            Update::PickedTranscript {
+                request_id,
+                id,
+                result,
+            } => {
+                assert_eq!((request_id, id.as_str()), (ticket, selected));
+                if ticket == 40 {
+                    assert_eq!(result.unwrap(), "  line one\r\nline two\n");
+                } else {
+                    assert!(result.is_err());
+                }
+                true
+            }
+            Update::HomeFinal { .. } | Update::Detail { .. } => {
+                panic!("picker lookup reached a different destination")
+            }
+            _ => false,
+        });
+    }
+    assert_eq!(COPIES.load(Ordering::Relaxed), 0);
+    session.tx.send(Request::Copy(id)).unwrap();
+    session.until(|update| matches!(update,Update::Notice(msg) if msg.contains("copied")));
+    assert_eq!(COPIES.load(Ordering::Relaxed), 1);
 }
