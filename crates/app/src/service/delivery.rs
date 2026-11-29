@@ -9,7 +9,11 @@
 use super::overlap::{Begin, Choice, DecisionError, Delivery, Destination, Overlap, Pair};
 use super::{CaptureOrigin, Update};
 use platform_actions::{Insertion, Target};
-use std::{collections::BTreeSet, io, sync::mpsc::Sender};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    sync::mpsc::Sender,
+};
 
 /// Exact ASR job keys, never field tickets. A missing shortcut target is an unmet requirement, not a successful private delivery.
 #[derive(Debug, PartialEq, Eq)]
@@ -32,6 +36,8 @@ pub(super) struct TakeDelivery<T = Target> {
     last_live: (String, String),
     home_preview: Option<String>,
     confirmed_jobs: Vec<String>,
+    // Source IDs only: a failed joined delivery must be reconstructible without retaining another copy of private or expiring text.
+    pub(super) fallback_groups: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for TakeDelivery<Target> {
@@ -51,6 +57,7 @@ impl<T: Clone + Eq> TakeDelivery<T> {
             last_live: Default::default(),
             home_preview: None,
             confirmed_jobs: Vec::new(),
+            fallback_groups: BTreeMap::new(),
         }
     }
 
@@ -226,6 +233,10 @@ impl<T: Clone + Eq> TakeDelivery<T> {
             let status = match destination {
                 Destination::Home => {
                     let copied = copy(&text).is_ok();
+                    if !copied && jobs.len() > 1 {
+                        self.fallback_groups
+                            .insert(format!("joined-{}", jobs[0]), jobs.clone());
+                    }
                     let owns_field = self
                         .home_preview
                         .as_ref()
@@ -252,9 +263,17 @@ impl<T: Clone + Eq> TakeDelivery<T> {
                     // Win32 acknowledged processing EM_REPLACESEL. Neither that message nor this API returns the resulting text. Do not turn submission into evidence for releasing the source journal.
                     Insertion::Submitted => " Text submitted to the original control.",
                     Insertion::Fallback(_) => {
+                        if jobs.len() > 1 {
+                            self.fallback_groups
+                                .insert(format!("joined-{}", jobs[0]), jobs);
+                        }
                         " Destination unavailable. Copy the source results manually."
                     }
                     Insertion::Unconfirmed => {
+                        if jobs.len() > 1 {
+                            self.fallback_groups
+                                .insert(format!("joined-{}", jobs[0]), jobs);
+                        }
                         " Insertion unconfirmed. Check the original control before copying; insertion will not be retried."
                     }
                 },
@@ -372,6 +391,14 @@ mod tests {
             assert!(!service.protects_focus());
             service.finished("take-new", "late".into(), &ui, no_copy);
             assert_eq!(INSERTS.take(), [(ticket, "one\nline two\r\n".into())]);
+            if ticket == 1 {
+                assert!(service.fallback_groups.is_empty());
+            } else {
+                assert_eq!(
+                    service.fallback_groups["joined-take-old"],
+                    ["take-old", "take-new"]
+                );
+            }
             assert!(
                 service.drain_confirmed_jobs().is_empty(),
                 "{expected_status} is not a verified edit"

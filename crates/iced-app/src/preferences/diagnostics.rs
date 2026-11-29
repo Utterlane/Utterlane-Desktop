@@ -1,0 +1,418 @@
+//! In-memory session diagnostics. Only allowlisted event descriptions, timestamps and session ordinals enter the report. Opaque IDs are keyed per process and never displayed.
+use std::{
+    collections::{HashMap, VecDeque, hash_map::RandomState},
+    fmt::{self, Write},
+    hash::BuildHasher,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use utterlane_controller::service::{Row, Update};
+
+const MAX_EVENTS: usize = 256;
+const MAX_JOBS: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferStage {
+    Started,
+    Transferring,
+    Verifying,
+    Completed,
+    Canceled,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum DiagnosticFailure {
+    Application,
+    SpeakerLabeling,
+    ReportExport,
+}
+
+#[derive(Clone, Copy)]
+struct Correlation(&'static str, u64);
+
+struct Event {
+    at: SystemTime,
+    severity: &'static str,
+    subsystem: &'static str,
+    subject: Option<Correlation>,
+    summary: &'static str,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Pending,
+    Queued,
+    Running,
+    Complete,
+    Failed,
+    Damaged,
+}
+
+impl Stage {
+    // Catalog has no typed status field. Match only the controller's fixed labels, ignoring any trailing reason. Unknown labels never become report data.
+    fn classify(value: &str) -> Option<Self> {
+        match value.split(" · ").next()? {
+            "Pending" => Some(Self::Pending),
+            "Queued" => Some(Self::Queued),
+            "Transcribing locally" => Some(Self::Running),
+            "Completed" => Some(Self::Complete),
+            "Pending retry" => Some(Self::Failed),
+            "Damaged result" => Some(Self::Damaged),
+            _ => None,
+        }
+    }
+
+    fn description(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Pending => ("INFO", "Pending transcription"),
+            Self::Queued => ("INFO", "Queued for transcription"),
+            Self::Running => ("INFO", "Local transcription running"),
+            Self::Complete => ("INFO", "Completed result reported"),
+            Self::Failed => ("ERROR", "Transcription requires retry"),
+            Self::Damaged => ("ERROR", "Damaged result reported"),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SessionLog {
+    entries: VecDeque<Event>,
+    discarded: u64,
+    ready: bool,
+    hashes: RandomState,
+    jobs: HashMap<u64, (Option<Correlation>, Stage)>,
+    take_count: u64,
+    import_count: u64,
+    capture_count: u64,
+    recording: bool,
+    first_caption: bool,
+    decoder_failed: bool,
+    audio_warning: bool,
+    writable: Option<bool>,
+    transfer: Option<TransferStage>,
+}
+
+impl SessionLog {
+    fn push(
+        &mut self,
+        severity: &'static str,
+        subsystem: &'static str,
+        subject: Option<Correlation>,
+        summary: &'static str,
+    ) {
+        if self.entries.len() == MAX_EVENTS {
+            self.entries.pop_front();
+            self.discarded = self.discarded.saturating_add(1);
+        }
+        self.entries.push_back(Event {
+            at: SystemTime::now(),
+            severity,
+            subsystem,
+            subject,
+            summary,
+        });
+    }
+
+    fn recording_id(&self) -> Option<Correlation> {
+        // Capture carries no job ID. Never join a live recording to a job by timing or by matching private text.
+        self.recording
+            .then_some(Correlation("Recording", self.capture_count))
+    }
+
+    pub(super) fn observe(&mut self, update: &Update) {
+        match update {
+            Update::Ready if !self.ready => {
+                self.ready = true;
+                self.push("INFO", "Application", None, "Workspace ready");
+            }
+            Update::Options { writable, .. } if self.writable != Some(*writable) => {
+                self.writable = Some(*writable);
+                if !writable {
+                    self.push("WARN", "Settings", None, "Saved preferences unavailable");
+                }
+            }
+            Update::Capture { active, .. } if *active != self.recording => {
+                if *active {
+                    self.capture_count += 1;
+                    self.recording = true;
+                    self.first_caption = false;
+                    self.decoder_failed = false;
+                    self.audio_warning = false;
+                    self.push("INFO", "Capture", self.recording_id(), "Recording active");
+                } else {
+                    self.push(
+                        "INFO",
+                        "Capture",
+                        self.recording_id(),
+                        "Recording no longer active",
+                    );
+                    self.recording = false;
+                }
+            }
+            Update::HudLive(caption, status) if self.recording => {
+                if !self.first_caption && !caption.is_empty() {
+                    self.first_caption = true;
+                    self.push(
+                        "INFO",
+                        "Decoder",
+                        self.recording_id(),
+                        "First live caption received",
+                    );
+                }
+                if !self.decoder_failed && status.starts_with("Live recognition failed:") {
+                    self.decoder_failed = true;
+                    self.push(
+                        "ERROR",
+                        "Decoder",
+                        self.recording_id(),
+                        "Live recognition failed",
+                    );
+                }
+            }
+            Update::Meter {
+                warning: Some(_), ..
+            } if self.recording && !self.audio_warning => {
+                self.audio_warning = true;
+                self.push(
+                    "WARN",
+                    "Capture",
+                    self.recording_id(),
+                    "Recording awareness warning",
+                );
+            }
+            Update::Catalog { queue, .. } => self.catalog(queue),
+            Update::HomeFinal { id, copied, .. } => {
+                let subject = self
+                    .jobs
+                    .get(&self.hashes.hash_one(id))
+                    .and_then(|(subject, _)| *subject);
+                if *copied {
+                    self.push("INFO", "Delivery", subject, "Home result copied");
+                } else {
+                    self.push("INFO", "Delivery", subject, "Home result available");
+                }
+            }
+            Update::PickedTranscript { result: Err(_), .. } => {
+                self.push("WARN", "History", None, "Requested transcript unavailable")
+            }
+            // Notice has no severity or subsystem and may contain paths, raw errors, or byte counters. It is never a diagnostic event.
+            _ => {}
+        }
+    }
+
+    fn catalog(&mut self, rows: &[Row]) {
+        let mut next = HashMap::with_capacity(rows.len().min(MAX_JOBS));
+        // The controller publishes newest first. Process this bounded window in chronological order; the startup inventory is a baseline, not session activity.
+        for (id, _, status) in rows.iter().take(MAX_JOBS).rev() {
+            let Some(stage) = Stage::classify(status) else {
+                continue;
+            };
+            let key = self.hashes.hash_one(id);
+            let previous = self.jobs.get(&key).copied();
+            let mut subject = previous.and_then(|(subject, _)| subject);
+            if self.ready && previous.is_none_or(|(_, prior)| prior != stage) {
+                if subject.is_none() {
+                    subject = if id.starts_with("file-") {
+                        self.import_count += 1;
+                        Some(Correlation("Import", self.import_count))
+                    } else if id.starts_with("take-") {
+                        self.take_count += 1;
+                        Some(Correlation("Take", self.take_count))
+                    } else {
+                        None
+                    };
+                }
+                let (severity, label) = stage.description();
+                self.push(severity, "Transcription", subject, label);
+            }
+            next.insert(key, (subject, stage));
+        }
+        self.jobs = next;
+    }
+
+    pub(super) fn transfer(&mut self, stage: TransferStage) {
+        if self.transfer == Some(stage) {
+            return;
+        }
+        self.transfer = Some(stage);
+        let (severity, label) = match stage {
+            TransferStage::Started => ("INFO", "Model setup started"),
+            TransferStage::Transferring => ("INFO", "Transferring model"),
+            TransferStage::Verifying => ("INFO", "Verifying model"),
+            TransferStage::Completed => ("INFO", "Model setup completed"),
+            TransferStage::Canceled => ("INFO", "Model setup canceled"),
+            TransferStage::Failed => ("ERROR", "Model setup failed"),
+        };
+        self.push(severity, "Models", None, label);
+    }
+
+    pub(super) fn failure(&mut self, failure: DiagnosticFailure) {
+        let (subsystem, summary) = match failure {
+            DiagnosticFailure::Application => ("Application", "Application action failed"),
+            DiagnosticFailure::SpeakerLabeling => ("Speaker labels", "Speaker labeling failed"),
+            DiagnosticFailure::ReportExport => ("Diagnostics", "Report export failed"),
+        };
+        self.push("ERROR", subsystem, None, summary);
+    }
+
+    pub(super) fn report(&self) -> String {
+        let mut out = String::from("Utterlane session diagnostics · UTC\n");
+        if self.discarded > 0 {
+            let _ = writeln!(out, "{} older events omitted.", self.discarded);
+        }
+        if self.entries.is_empty() {
+            out.push_str("No session events yet.\n");
+        }
+        for event in &self.entries {
+            let _ = write!(
+                out,
+                "{} [{}] {}",
+                Utc(event.at),
+                event.severity,
+                event.subsystem
+            );
+            if let Some(Correlation(kind, n)) = event.subject {
+                let _ = write!(out, " · {kind} #{n}");
+            }
+            let _ = writeln!(out, " · {}", event.summary);
+        }
+        out
+    }
+}
+
+struct Utc(SystemTime);
+
+impl fmt::Display for Utc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Ok(elapsed) = self.0.duration_since(UNIX_EPOCH) else {
+            return f.write_str("UTC time unavailable");
+        };
+        let seconds = elapsed.as_secs();
+        // Gregorian civil date from epoch days, using a March-based 400-year era. No locale, network, or platform timezone dependency.
+        let days = seconds / 86400 + 719468;
+        let era = days / 146097;
+        let day_of_era = days % 146097;
+        let year_of_era =
+            (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+        let march_month = (5 * day_of_year + 2) / 153;
+        let day = day_of_year - (153 * march_month + 2) / 5 + 1;
+        let month = (march_month + 2) % 12 + 1;
+        let year = era * 400 + year_of_era + u64::from(month <= 2);
+        write!(
+            f,
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+            seconds / 3600 % 24,
+            seconds / 60 % 60,
+            seconds % 60,
+            elapsed.subsec_millis()
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn utc_dates_cover_midnight_leap_day_and_gregorian_century() {
+        for (seconds, expected) in [
+            (0, "1970-01-01T00:00:00.125Z"),
+            (951782400, "2000-02-29T00:00:00.125Z"),
+            (4107542400, "2100-03-01T00:00:00.125Z"),
+        ] {
+            assert_eq!(
+                Utc(UNIX_EPOCH + Duration::new(seconds, 125_000_000)).to_string(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn both_report_and_correlation_cache_have_fixed_bounds() {
+        let mut log = SessionLog::default();
+        for _ in 0..300 {
+            log.failure(DiagnosticFailure::Application);
+        }
+        let report = log.report();
+        assert_eq!(report.matches("Application action failed").count(), 256);
+        assert!(report.contains("44 older events omitted"));
+        let history = (0..2000)
+            .map(|i| (format!("file-{i}"), String::new(), "Completed".into()))
+            .collect::<Vec<_>>();
+        log.catalog(&history);
+        assert_eq!(log.jobs.len(), 128);
+        assert_eq!(log.report(), report);
+    }
+
+    #[test]
+    fn retries_reuse_session_ordinals_and_startup_history_is_not_new_work() {
+        let mut log = SessionLog::default();
+        let row =
+            |id: &str, event: &str| (id.to_owned(), "private basename".into(), event.to_owned());
+        let past = row("file-private0", "Completed");
+        log.catalog(std::slice::from_ref(&past));
+        log.observe(&Update::Ready);
+        for stage in [
+            "Queued",
+            "Transcribing locally",
+            "Pending retry · private failure",
+            "Queued",
+            "Transcribing locally",
+            "Completed",
+        ] {
+            let snapshot = [
+                row("file-private1", stage),
+                row("take-private2", stage),
+                past.clone(),
+            ];
+            log.catalog(&snapshot);
+            log.catalog(&snapshot);
+        }
+        log.observe(&Update::HomeFinal {
+            id: "take-private2".into(),
+            text: "private clipboard".into(),
+            copied: true,
+        });
+        let report = log.report();
+        assert_eq!(report.matches("Take #1").count(), 7);
+        assert_eq!(report.matches("Import #1").count(), 6);
+        assert_eq!(report.matches("Completed result reported").count(), 2);
+        assert!(!report.contains("private"));
+    }
+
+    #[test]
+    fn capture_and_decoder_deduplicate_high_frequency_events_without_storing_payloads() {
+        let mut log = SessionLog::default();
+        let active = |active| Update::Capture {
+            mode: "private mode".into(),
+            active,
+            can_start: false,
+            can_stop: active,
+            can_edit_notes: false,
+            status: "private path".into(),
+        };
+        log.observe(&active(true));
+        for _ in 0..300 {
+            log.observe(&active(true));
+            log.observe(&Update::Meter {
+                levels: vec![254],
+                warning: Some("private warning".into()),
+            });
+            log.observe(&Update::Meter {
+                levels: vec![],
+                warning: None,
+            });
+            log.observe(&Update::HudLive(
+                "private words".into(),
+                "Live recognition failed: private path".into(),
+            ));
+        }
+        log.observe(&active(false));
+        let report = log.report();
+        assert_eq!(report.matches("Recording #1").count(), 5);
+        assert!(report.contains("[ERROR] Decoder"));
+        assert!(!report.contains("private") && !report.contains("omitted"));
+    }
+}

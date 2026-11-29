@@ -1,0 +1,339 @@
+use super::*;
+use iced::advanced::{
+    Layout, Shell, clipboard, layout, mouse,
+    widget::{Operation, Tree, operation},
+};
+use iced::keyboard::{
+    self, Key,
+    key::{Code, Named, Physical},
+};
+use iced::{Event, Font, Pixels, Rectangle, Renderer, Size};
+
+/// Exercise normal Iced focus operations and key events in memory, with no window, OS clipboard or app update side effects.
+struct Surface<'a> {
+    view: Element<'a, Message>,
+    renderer: Renderer,
+    tree: Tree,
+    node: layout::Node,
+}
+
+impl<'a> Surface<'a> {
+    fn new(view: Element<'a, Message>) -> Self {
+        Self::at_size(view, Size::new(800., 600.))
+    }
+
+    fn at_size(mut view: Element<'a, Message>, size: Size) -> Self {
+        let renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+        let mut tree = Tree::new(view.as_widget());
+        let node = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        Self {
+            view,
+            renderer,
+            tree,
+            node,
+        }
+    }
+
+    fn focus(&mut self, op: impl Operation + 'static) {
+        let mut op: Box<dyn Operation> = Box::new(op);
+        loop {
+            self.view.as_widget_mut().operate(
+                &mut self.tree,
+                Layout::new(&self.node),
+                &self.renderer,
+                &mut *op,
+            );
+            match op.finish() {
+                operation::Outcome::Chain(next) => op = next,
+                _ => break,
+            }
+        }
+    }
+
+    fn press(&mut self, key: Named, repeat: bool) -> Vec<Message> {
+        let code = if key == Named::Space {
+            Code::Space
+        } else {
+            Code::Enter
+        };
+        let event = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(key),
+            modified_key: Key::Named(key),
+            physical_key: Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat,
+        });
+        let mut messages = Vec::new();
+        self.view.as_widget_mut().update(
+            &mut self.tree,
+            &event,
+            Layout::new(&self.node),
+            mouse::Cursor::Unavailable,
+            &self.renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &Rectangle::with_size(self.node.size()),
+        );
+        messages
+    }
+}
+
+#[test]
+fn picker_tab_then_enter_delivers_only_the_explicitly_activated_result() {
+    let mut search_state = Search::default();
+    search_state
+        .rows
+        .push(("file-4".into(), "Title".into(), "Preview".into()));
+    let mut surface = Surface::new(search(&search_state, true));
+    surface.focus(operation::focusable::focus_next()); // Search field.
+    surface.focus(operation::focusable::focus_next()); // Result.
+    assert!(surface.press(Named::Enter, true).is_empty());
+    assert!(
+        matches!(surface.press(Named::Enter, false).as_slice(), [Message::Recent(true, id)] if id == "file-4")
+    );
+}
+
+#[test]
+fn session_result_opens_its_exact_queue_id_only_on_activation() {
+    let rows = vec![
+        ("take-private".to_owned(), "Same title".to_owned()),
+        ("joined-take-next".to_owned(), "Same title".to_owned()),
+    ];
+    let mut surface = Surface::new(session_results(&rows));
+    for (expected, _) in &rows {
+        surface.focus(operation::focusable::focus_next());
+        assert!(surface.press(Named::Enter, true).is_empty());
+        assert!(
+            matches!(surface.press(Named::Enter, false).as_slice(), [Message::OpenQueued(id)] if id == expected)
+        );
+    }
+}
+
+#[test]
+fn narrow_history_renders_recordings_and_filter_on_both_blue_harmony_surfaces() {
+    use iced::advanced::renderer::{Headless, Style};
+    let mut state = Search::default();
+    state.rows.push((
+        "file-8".into(),
+        "Field recording.wav".into(),
+        "Audio only · no retained text".into(),
+    ));
+    let mut surface = Surface::at_size(search(&state, false), Size::new(340., 540.));
+    // Iced sets a button's active/disabled paint state on RedrawRequested, before drawing the frame on a real window.
+    surface.view.as_widget_mut().update(
+        &mut surface.tree,
+        &Event::Window(iced::window::Event::RedrawRequested(
+            iced::time::Instant::now(),
+        )),
+        Layout::new(&surface.node),
+        mouse::Cursor::Unavailable,
+        &surface.renderer,
+        &mut clipboard::Null,
+        &mut Shell::new(&mut Vec::new()),
+        &Rectangle::with_size(surface.node.size()),
+    );
+    for dark in [false, true] {
+        let theme = crate::workspace::theme(dark);
+        let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+        surface.view.as_widget().draw(
+            &surface.tree,
+            &mut renderer,
+            &theme,
+            &Style::default(),
+            Layout::new(&surface.node),
+            mouse::Cursor::Unavailable,
+            &Rectangle::with_size(surface.node.size()),
+        );
+        let pixels = renderer.screenshot(Size::new(340, 540), 1., theme.palette().background);
+        let count = |target: [u8; 4]| {
+            pixels
+                .chunks_exact(4)
+                .filter(|pixel| pixel[..3] == target[..3])
+                .count()
+        };
+        assert!(
+            count(theme.extended_palette().secondary.base.color.into_rgba8()) > 4_000,
+            "Missing recording panel; dark={dark}"
+        );
+        assert!(
+            count(theme.palette().primary.into_rgba8()) > 200,
+            "Missing active filter; dark={dark}"
+        );
+    }
+}
+
+#[test]
+fn history_and_picker_can_focus_the_first_new_match_by_id_without_delivering_it() {
+    for (picker, target) in [
+        (false, "history-first-older"),
+        (true, "recents-first-older"),
+    ] {
+        let mut state = Search::default();
+        state.rows = (0..4)
+            .map(|n| {
+                (
+                    format!("file-{n}"),
+                    "Same title".into(),
+                    "Same preview".into(),
+                )
+            })
+            .collect();
+        state.first_older = Some(2);
+        let mut surface = Surface::new(search(&state, picker));
+        surface.focus(operation::focusable::focus(target.into()));
+        assert!(matches!(
+            surface.press(Named::Enter, false).as_slice(),
+            [Message::Recent(surface, id)] if *surface == picker && id == "file-2"
+        ));
+    }
+}
+
+#[test]
+fn tabbing_to_an_older_match_reveals_it_above_the_bottom_of_the_picker() {
+    use iced::advanced::widget::{
+        Id,
+        operation::{Focusable, Scrollable},
+    };
+    #[derive(Default)]
+    struct Position {
+        list: Option<Rectangle>,
+        selected: Option<Rectangle>,
+        offset: f32,
+    }
+    impl Operation for Position {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            _: Option<&Id>,
+            bounds: Rectangle,
+            _: Rectangle,
+            offset: iced::Vector,
+            _: &mut dyn Scrollable,
+        ) {
+            self.list = Some(bounds);
+            self.offset = offset.y;
+        }
+        fn focusable(&mut self, _: Option<&Id>, bounds: Rectangle, focus: &mut dyn Focusable) {
+            if focus.is_focused() {
+                self.selected = Some(bounds);
+            }
+        }
+    }
+    let mut state = Search::default();
+    state.rows = (0..30)
+        .map(|n| (format!("file-{n}"), format!("File {n}"), "Preview".into()))
+        .collect();
+    let mut picker = Surface::new(search(&state, true));
+    picker.focus(operation::focusable::focus_previous()); // Last match, initially outside the viewport.
+    picker.focus(crate::workspace::reveal_operation());
+    let mut position = Position::default();
+    picker.view.as_widget_mut().operate(
+        &mut picker.tree,
+        Layout::new(&picker.node),
+        &picker.renderer,
+        &mut position,
+    );
+    let list = position.list.unwrap();
+    let chosen = position.selected.unwrap();
+    assert!(position.offset > 0.);
+    let top = chosen.y - position.offset;
+    assert!(top >= list.y && top + chosen.height <= list.y + list.height + 0.5);
+}
+
+#[test]
+fn recovery_skips_disabled_actions_and_requires_a_separate_discard_confirmation() {
+    let mut take = Recovery {
+        id: "take-8".into(),
+        text: "Committed".into(),
+        ..Default::default()
+    };
+    let mut surface = Surface::new(recovery_panel(&take));
+    assert!(surface.press(Named::Enter, false).is_empty());
+    surface.focus(operation::focusable::focus_next());
+    assert!(
+        matches!(surface.press(Named::Space, false).as_slice(), [Message::CopyText(t)] if t == "Committed")
+    );
+    surface.focus(operation::focusable::focus_next());
+    assert!(matches!(
+        surface.press(Named::Enter, false).as_slice(),
+        [Message::Workspace(Action::SettingsSection("Models"))]
+    ));
+    for _ in 0..3 {
+        surface.focus(operation::focusable::focus_next());
+    }
+    assert!(
+        matches!(surface.press(Named::Enter, false).as_slice(), [Message::RecoveryConfirm(id)] if id == "take-8")
+    );
+    drop(surface);
+
+    take.confirming = Some(take.id.clone());
+    let mut confirm = Surface::new(recovery_panel(&take));
+    confirm.focus(operation::focusable::focus(RECOVERY_KEEP_ID.into()));
+    assert!(confirm.press(Named::Enter, true).is_empty());
+    assert!(matches!(
+        confirm.press(Named::Enter, false).as_slice(),
+        [Message::RecoveryKeep]
+    ));
+    confirm.focus(operation::focusable::focus_next());
+    assert!(
+        matches!(confirm.press(Named::Space, false).as_slice(), [Message::RecoveryDiscard(id)] if id == "take-8")
+    );
+    confirm.focus(operation::focusable::focus_previous());
+    assert!(matches!(
+        confirm.press(Named::Space, false).as_slice(),
+        [Message::RecoveryKeep]
+    ));
+}
+
+#[test]
+fn overlap_keyboard_choices_keep_the_original_pair_and_intent() {
+    let mut surface = Surface::new(overlap_choice("take-1", "take-2"));
+    for append in [true, false] {
+        surface.focus(operation::focusable::focus_next());
+        assert!(
+            matches!(surface.press(Named::Enter, false).as_slice(), [Message::ChooseOverlap {earlier, later, append: choice}] if earlier == "take-1" && later == "take-2" && *choice == append)
+        );
+    }
+}
+
+#[test]
+fn focused_primary_has_a_visible_ring_in_both_blue_harmony_themes() {
+    use iced::advanced::renderer::{Headless, Style};
+    for dark in [false, true] {
+        let theme = crate::workspace::theme(dark);
+        let mut surface = Surface::new(command("Keep", Message::RecoveryKeep));
+        let render = |surface: &Surface<'_>| {
+            let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+            surface.view.as_widget().draw(
+                &surface.tree,
+                &mut renderer,
+                &theme,
+                &Style::default(),
+                Layout::new(&surface.node),
+                mouse::Cursor::Unavailable,
+                &Rectangle::with_size(surface.node.size()),
+            );
+            renderer.screenshot(Size::new(120, 48), 1., theme.palette().background)
+        };
+        let idle = render(&surface);
+        surface.focus(operation::focusable::focus_next());
+        let focused = render(&surface);
+        let changed = idle
+            .chunks_exact(4)
+            .zip(focused.chunks_exact(4))
+            .filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) >= 64))
+            .count();
+        assert!(
+            changed >= 30,
+            "Focus did not produce a distinguishable ring: dark={dark}, pixels={changed}"
+        );
+    }
+}

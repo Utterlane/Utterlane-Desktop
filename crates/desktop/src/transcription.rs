@@ -6,7 +6,7 @@ use crate::{
     vocabulary::Vocabulary,
 };
 use capture_store::{State, Store, Tail};
-use local_asr::{CrispAsr, MODEL_CATALOG, ModelArtifact, ModelKind, SpeakerSegment};
+use local_asr::{Cancellation, CrispAsr, MODEL_CATALOG, ModelArtifact, ModelKind, SpeakerSegment};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -28,8 +28,10 @@ pub struct EngineSelection {
 }
 
 impl EngineSelection {
-    fn engine(&self) -> io::Result<CrispAsr> {
-        let engine = CrispAsr::new(&self.executable, &self.model).map_err(io::Error::other)?;
+    fn engine(&self, cancellation: &Cancellation) -> io::Result<CrispAsr> {
+        let engine =
+            CrispAsr::new_with_cancellation(&self.executable, &self.model, cancellation.clone())
+                .map_err(io::Error::other)?;
         match &self.language {
             Some(language) => engine.with_language(language).map_err(io::Error::other),
             None => Ok(engine),
@@ -73,6 +75,9 @@ pub struct JobResult {
 struct Manifest {
     source: JobSource,
     selection: EngineSelection,
+    /// Only an explicit single-source Stop can nominate committed live text. Old manifests and manual recovery have no such evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live_coverage: Option<crate::live::StoppedLiveCoverage>,
     /// Snapshot at submission (or first explicit managed retry of a legacy pending job). Absence preserves the old publication contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retention: Option<RetentionPolicy>,
@@ -98,8 +103,8 @@ impl RecordedTiming {
     }
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
-struct ImportVersion {
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ImportVersion {
     len: u64,
     modified_ns: i128,
     #[cfg(unix)]
@@ -111,6 +116,12 @@ struct ImportVersion {
 }
 
 impl ImportVersion {
+    pub(crate) fn capture(root: &Path, id: &str) -> io::Result<Self> {
+        validate_take_id(id)?;
+        let file = regular_file(&root.join(format!("capture-{id}.ulc")))?;
+        Self::from_metadata(&file.metadata()?)
+    }
+
     fn nanos(time: SystemTime) -> i128 {
         // SystemTime's serde representation rejects dates before 1970. Such timestamps on a valid imported WAV must not prevent core transcription.
         match time.duration_since(SystemTime::UNIX_EPOCH) {
@@ -280,7 +291,10 @@ fn check_wav(path: &Path) -> io::Result<fs::Metadata> {
     {
         return Err(invalid("Only regular .wav files are supported."));
     }
-    let mut file = File::open(path)?;
+    inspect_wav(&mut File::open(path)?)
+}
+
+fn inspect_wav(file: &mut File) -> io::Result<fs::Metadata> {
     let metadata = file.metadata()?;
     let mut riff = [0; 12];
     file.read_exact(&mut riff)?;
@@ -344,6 +358,13 @@ fn check_wav(path: &Path) -> io::Result<fs::Metadata> {
 pub struct JobStore {
     root: PathBuf,
     jobs: PathBuf,
+    cancellation: Cancellation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SessionAudio {
+    Journal,
+    RetainedPrimary,
 }
 
 impl JobStore {
@@ -356,7 +377,17 @@ impl JobStore {
         if new_directory {
             sync_dir(&root)?;
         }
-        Ok(Self { root, jobs })
+        Ok(Self {
+            root,
+            jobs,
+            cancellation: Cancellation::default(),
+        })
+    }
+
+    /// Bind recognition started through this store and its clones to the owning controller's lifetime. Independent store handles remain independent.
+    pub fn with_cancellation(mut self, cancellation: Cancellation) -> Self {
+        self.cancellation = cancellation;
+        self
     }
 
     pub fn enqueue_file(&self, path: &Path, selection: &EngineSelection) -> io::Result<Job> {
@@ -414,6 +445,7 @@ impl JobStore {
             "job.json",
             &Manifest {
                 primary_timing: None,
+                live_coverage: None,
                 import_version: ImportVersion::from_metadata(&inspected).ok(),
                 source: JobSource::File(path),
                 selection: selection.clone(),
@@ -428,7 +460,7 @@ impl JobStore {
 
     /// Repeated recovery of one take always returns the original job, even if settings have since changed. Use `reselect` for an intentional pending-job retry with new settings.
     pub fn enqueue_take(&self, take_id: &str, selection: &EngineSelection) -> io::Result<Job> {
-        self.enqueue_take_inner(take_id, selection, None)
+        self.enqueue_take_inner(take_id, selection, None, None)
     }
 
     pub fn enqueue_take_with_retention(
@@ -437,8 +469,40 @@ impl JobStore {
         selection: &EngineSelection,
         policy: RetentionPolicy,
     ) -> io::Result<Job> {
+        self.enqueue_stopped_take(take_id, selection, policy, None)
+    }
+
+    /// First submission after a restart. The original receipt takes precedence. Without one, only an explicit choice for this take can add text to History; current preferences are never evidence.
+    pub fn enqueue_recovered_take(
+        &self,
+        take_id: &str,
+        selection: &EngineSelection,
+        legacy_text: Option<retention::RetentionWindow>,
+    ) -> io::Result<Job> {
+        let dir = self.directory(&format!("take-{take_id}"))?;
+        let fallback = match regular_file(&dir.join("result.json")) {
+            // Some older Notes jobs have an immutable result without a manifest. Publishing a managed manifest over it would hide that result or prevent its explicit repair.
+            Ok(_) => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(RetentionPolicy {
+                text: legacy_text,
+                audio: None,
+                import_max_seconds: None,
+                import_max_mb: None,
+            }),
+            Err(e) => return Err(e),
+        };
+        self.enqueue_take_inner(take_id, selection, fallback, None)
+    }
+
+    pub fn enqueue_stopped_take(
+        &self,
+        take_id: &str,
+        selection: &EngineSelection,
+        policy: RetentionPolicy,
+        live_coverage: Option<crate::live::StoppedLiveCoverage>,
+    ) -> io::Result<Job> {
         policy.validate()?;
-        self.enqueue_take_inner(take_id, selection, Some(policy))
+        self.enqueue_take_inner(take_id, selection, Some(policy), live_coverage)
     }
 
     fn enqueue_take_inner(
@@ -446,14 +510,9 @@ impl JobStore {
         take_id: &str,
         selection: &EngineSelection,
         retention: Option<RetentionPolicy>,
+        live_coverage: Option<crate::live::StoppedLiveCoverage>,
     ) -> io::Result<Job> {
-        if !(1..=100).contains(&take_id.len())
-            || !take_id
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
-        {
-            return Err(invalid("Invalid capture-store take ID."));
-        }
+        validate_take_id(take_id)?;
         let id = format!("take-{take_id}");
         let dir = self.directory(&id)?;
         // A pre-existing job owns its snapshot; a newly submitted live take gets its policy from registration, even through the old enqueue API.
@@ -475,6 +534,7 @@ impl JobStore {
         private_directory(&dir)?;
         let manifest = Manifest {
             primary_timing: None,
+            live_coverage,
             source: JobSource::Take(take_id.to_owned()),
             selection,
             retention,
@@ -590,13 +650,14 @@ impl JobStore {
         }
         let mut manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
         manifest.selection = selection.clone();
+        manifest.live_coverage = None;
         publish(&dir, "job.json", &manifest, true)?;
         self.get(id)
     }
 
     /// Blocking worker entry point. A duplicate concurrent run gets WouldBlock. A retry after publication simply reads the original result.
     pub fn run(&self, id: &str, vocabulary: &Vocabulary) -> io::Result<JobResult> {
-        self.run_inner(id, vocabulary, None)
+        self.run_inner(id, vocabulary, None, None)
     }
 
     pub fn run_with_retention(
@@ -606,7 +667,7 @@ impl JobStore {
         policy: RetentionPolicy,
     ) -> io::Result<JobResult> {
         policy.validate()?;
-        self.run_inner(id, vocabulary, Some(policy))
+        self.run_inner(id, vocabulary, Some(policy), None)
     }
 
     fn run_inner(
@@ -614,12 +675,24 @@ impl JobStore {
         id: &str,
         vocabulary: &Vocabulary,
         requested: Option<RetentionPolicy>,
+        session_model: Option<(&EngineSelection, SessionAudio)>,
     ) -> io::Result<JobResult> {
+        self.cancellation.check()?;
         let dir = self.directory(id)?;
         let _lock = lock_job(&dir)?;
         let mut manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
         let now = unix_now()?;
-        let managed = retention::status(&self.root, id, now)?;
+        let managed = retention::status_with_consent(&self.root, id, now)?;
+        if let Some((selection, _)) = session_model {
+            if !managed.as_ref().is_some_and(|(assets, text_off)| assets.completed && *text_off)
+                || !matches!(&manifest.source, JobSource::Take(take) if format!("take-{take}") == id)
+            {
+                return Err(invalid("Session recovery requires a completed take with an explicit text-off receipt."));
+            }
+            // In-memory selection only. Preserve the take's language and never change its manifest, receipt, or journal.
+            manifest.selection.executable.clone_from(&selection.executable);
+            manifest.selection.model.clone_from(&selection.model);
+        }
         let payload = if managed.is_some() {
             read_valid_result(retention::read_text(&self.root, id, now))
         } else if manifest.retention.is_some() {
@@ -647,40 +720,67 @@ impl JobStore {
             }
             Err(e) => return Err(e),
         };
-        if managed.as_ref().is_some_and(|s| s.completed) {
+        if session_model.is_none() && managed.as_ref().is_some_and(|(assets, _)| assets.completed) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "Transcription already completed; its text was not retained or has expired.",
             ));
-        }
-        // Repairing an existing legacy result must not move it or its evidence into an expiring namespace, even if the caller supplies its new-job policy.
-        if let Some(policy) = requested
-            && damaged.is_none()
-        {
-            let mut snapshot = manifest.retention.unwrap_or(policy);
-            snapshot.restrict(policy);
-            if manifest.retention != Some(snapshot) {
-                manifest.retention = Some(snapshot);
-                publish(&dir, "job.json", &manifest, true)?;
-            }
         }
         if manifest.retention.is_none() && managed.is_some() {
             return Err(invalid(
                 "An interrupted managed job requires its retention policy to resume.",
             ));
         }
-        let engine = manifest.selection.engine()?;
+        // Repairing a legacy result preserves its immutable-result contract. For a pending migration, current preferences are only an upper bound; the original capture receipt, if any, is the evidence for keeping assets.
+        if let Some(policy) = requested
+            && damaged.is_none()
+        {
+            let original = match (&manifest.retention, &manifest.source) {
+                (Some(snapshot), _) => Some(*snapshot),
+                (None, JobSource::Take(take)) => crate::recording::capture_consent::read(&self.root, take)?,
+                (None, JobSource::File(_)) => None,
+            };
+            let mut snapshot = original.unwrap_or(RetentionPolicy {
+                text: None,
+                audio: None,
+                import_max_seconds: None,
+                import_max_mb: None,
+            });
+            snapshot.restrict(policy);
+            if manifest.retention != Some(snapshot) {
+                manifest.retention = Some(snapshot);
+                publish(&dir, "job.json", &manifest, true)?;
+            }
+        }
         let mut primary_timing = None;
         let (raw, recovery_warning) = match &manifest.source {
             JobSource::File(path) => {
                 let path = checked_path(path)?;
                 check_wav(&path)?;
+                let engine = manifest.selection.engine(&self.cancellation)?;
                 (engine.transcribe_wav(path).map_err(io::Error::other)?, None)
             }
+            JobSource::Take(_) if matches!(session_model, Some((_, SessionAudio::RetainedPrimary))) => {
+                // Only track zero belongs to the primary recognition route. Recheck the receipt and expiry at use, even if the detail view is stale.
+                let mut audio = retention::open_audio(&self.root, id, 0, unix_now()?)?
+                    .ok_or_else(|| invalid("The retained primary audio is unavailable or has expired."))?;
+                inspect_wav(&mut audio)?;
+                let engine = manifest.selection.engine(&self.cancellation)?;
+                let words = engine.transcribe_wav_file(audio).map_err(io::Error::other)?;
+                if !retention::status_with_consent(&self.root, id, unix_now()?)?.is_some_and(|(assets, text_off)| assets.completed && text_off && assets.audio_tracks.contains(&0)) {
+                    return Err(invalid("The retained primary audio expired or was removed during transcription."));
+                }
+                (words, None)
+            }
             JobSource::Take(take_id) => {
+                // With no Stop proof recognition is mandatory. Report a missing selected engine before accessing the journal, as in the original public retry path.
+                let engine = if manifest.live_coverage.is_none() {
+                    Some(manifest.selection.engine(&self.cancellation)?)
+                } else {
+                    None
+                };
                 let mut recovered = Store::open(&self.root)?.recover(take_id)?;
                 let summary = recovered.summary();
-                check_take_size(summary)?;
                 primary_timing = Some(RecordedTiming {
                     frames: summary.frames,
                     sample_rate: summary.format.sample_rate,
@@ -690,28 +790,46 @@ impl JobStore {
                     (State::Interrupted, _) => Some("Transcribed an interrupted take up to its last saved frame.".into()),
                     _ => None,
                 };
-                // One deterministic disposable name per job. A hard exit can strand the export; discovery or the next attempt clears only that name while holding this job's OS lock.
-                remove_export(&dir)?;
-                let mut wav = tempfile::Builder::new()
-                    .prefix("working")
-                    .suffix(".wav")
-                    .rand_bytes(0)
-                    .tempfile_in(&dir)?;
-                recovered.write_wav(wav.as_file_mut())?;
-                drop(recovered);
-                let raw = engine
-                    .transcribe_wav(wav.path())
-                    .map_err(io::Error::other)?;
-                wav.close()?;
+                let verified = manifest
+                    .live_coverage
+                    .as_ref()
+                    .filter(|proof| proof.matches(&self.root, take_id, &manifest.selection))
+                    .and_then(|proof| proof.verified_text(&mut recovered).ok().flatten());
+                let raw = if let Some(text) = verified {
+                    text
+                } else {
+                    check_take_size(summary)?;
+                    let engine = match engine {
+                        Some(engine) => engine,
+                        None => manifest.selection.engine(&self.cancellation)?,
+                    };
+                    // A hard exit can strand this deterministic export. Discovery or a later attempt reclaims it under the same job lock.
+                    remove_export(&dir)?;
+                    let mut wav = tempfile::Builder::new()
+                        .prefix("working")
+                        .suffix(".wav")
+                        .rand_bytes(0)
+                        .tempfile_in(&dir)?;
+                    recovered.write_wav(wav.as_file_mut())?;
+                    drop(recovered);
+                    let raw = engine
+                        .transcribe_wav(wav.path())
+                        .map_err(io::Error::other)?;
+                    wav.close()?;
+                    raw
+                };
                 (raw, warning)
             }
         };
+        self.cancellation.check()?;
         let corrected = vocabulary.apply(&raw);
+        self.cancellation.check()?;
         let result = JobResult {
             raw,
             corrected,
             recovery_warning,
         };
+        if session_model.is_some() { return Ok(result); }
         if let Some(version) = damaged {
             replace_damaged_result(&dir, version, &result)?;
         } else if let Some(policy) = manifest.retention {
@@ -731,6 +849,15 @@ impl JobStore {
             publish(&dir, "result.json", &result, false)?;
         }
         Ok(result)
+    }
+
+    /// Explicit, read-only recovery from the original journal. A timed-out History window is not permission to recreate its former text.
+    pub fn recover_for_session(&self, id: &str, vocabulary: &Vocabulary, selection: &EngineSelection) -> io::Result<JobResult> {
+        self.recover_session_audio(id, vocabulary, selection, SessionAudio::Journal)
+    }
+
+    pub fn recover_session_audio(&self, id: &str, vocabulary: &Vocabulary, selection: &EngineSelection, source: SessionAudio) -> io::Result<JobResult> {
+        self.run_inner(id, vocabulary, None, Some((selection, source)))
     }
 
     /// Explicitly start a detached-from-capture worker. Retain the handle to receive its result or error; dropping a handle does not cancel a job.
@@ -762,7 +889,7 @@ impl JobStore {
         let id = id.to_owned();
         thread::Builder::new()
             .name("utterlane-transcription".into())
-            .spawn(move || store.run_inner(&id, &vocabulary, policy))
+            .spawn(move || store.run_inner(&id, &vocabulary, policy, None))
     }
 
     /// Read optional labels for this job's retained raw result, without scanning, repairing, or starting a worker. An error here does not invalidate the separately readable plain result.
@@ -836,6 +963,7 @@ impl JobStore {
         plain: &JobResult,
         artifact: &ModelArtifact,
     ) -> io::Result<Vec<SpeakerSegment>> {
+        self.cancellation.check()?;
         let dir = self.directory(id)?;
         let _lock = lock_worker(&dir, "speaker.lock")?;
         if let Some(existing) = self.speaker_labels(id, plain)? {
@@ -847,10 +975,11 @@ impl JobStore {
         private_directory(&work)?;
         clear_speaker_scratch(&work)?;
         let pinned = PinnedInput::open(speaker_model, &work, ".gguf", artifact.bytes)?;
+        self.cancellation.check()?;
         let model = artifact
             .verify_local(&pinned.path)
             .map_err(io::Error::other)?;
-        let engine = manifest.selection.engine()?;
+        let engine = manifest.selection.engine(&self.cancellation)?;
         let label = |wav: &Path| {
             engine
                 .label_wav(wav, &model, &plain.raw)
@@ -887,6 +1016,7 @@ impl JobStore {
             _ => return Err(invalid("The job does not own this audio source.")),
         };
         drop(pinned);
+        self.cancellation.check()?;
         // Text may have expired while inference ran. No new annotations may be published against an unavailable result.
         self.check_plain(id, plain)?;
         let receipt = SpeakerReceipt {
@@ -1166,7 +1296,19 @@ impl PinnedInput {
     }
 }
 
-fn valid_job_id(id: &str) -> bool {
+fn validate_take_id(id: &str) -> io::Result<()> {
+    if (1..=100).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        Ok(())
+    } else {
+        Err(invalid("Invalid capture-store take ID."))
+    }
+}
+
+pub(crate) fn valid_job_id(id: &str) -> bool {
     (id.starts_with("take-") || id.starts_with("file-"))
         && (6..=105).contains(&id.len())
         && id
@@ -1314,7 +1456,16 @@ pub fn run_command(
             println!("{}", result.corrected);
             return Ok(());
         }
-        ("transcribe", [id]) => {
+        ("transcribe", [id]) | ("transcribe", [id, _]) => {
+            let keep_legacy_text = match &args[1..] {
+                [] => false,
+                [flag] if flag == "--keep-text-one-hour" => true,
+                _ => {
+                    return Err(
+                        invalid("Expected transcribe TAKE_ID [--keep-text-one-hour].").into(),
+                    );
+                }
+            };
             // Resuming a previously enqueued take uses its durable selection, even when current settings are unavailable.
             match jobs.get(&format!("take-{id}")) {
                 Ok(job) => {
@@ -1326,17 +1477,23 @@ pub fn run_command(
                     {
                         settings.require_history()?;
                     }
-                    if job.retention.is_some() {
-                        take_retry_policy =
-                            Some(settings.retention_policy(id.starts_with("lecture-")));
-                    }
+                    // Pending legacy jobs have no snapshot. The same managed retry path consults their capture receipt or permits neither asset.
+                    take_retry_policy = Some(settings.retention_policy(id.starts_with("lecture-")));
                     pending.push(current_selection_for_retry(&jobs, job, settings)?);
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    pending.push(jobs.enqueue_take_with_retention(
+                    // A prepared Notes command consumes the finished text in a separate process. Do not silently complete that job with text available only on this invocation's stdout.
+                    if !keep_legacy_text
+                        && crate::notes::has_plan(root, id)?
+                        && crate::recording::capture_consent::read(root, id)?.is_none()
+                        && jobs.result(&format!("take-{id}"))?.is_none()
+                    {
+                        return Err(invalid("This legacy take has a prepared Notes destination and no recorded History choice. Run transcribe TAKE_ID --keep-text-one-hour to retain the final text for notes deliver. The journal is unchanged.").into());
+                    }
+                    pending.push(jobs.enqueue_recovered_take(
                         id,
                         &selection()?,
-                        settings.retention_policy(id.starts_with("lecture-")),
+                        keep_legacy_text.then_some(retention::RetentionWindow::OneHour),
                     )?)
                 }
                 Err(e) => return Err(e.into()),

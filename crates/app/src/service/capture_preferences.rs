@@ -4,9 +4,10 @@ use super::{Service, Update};
 use std::{collections::BTreeMap, io};
 pub use utterlane_desktop::settings::AudioRoute;
 use utterlane_desktop::{
+    live::{LiveMonitor, StoppedLiveCoverage},
     recording::{
         CaptureSource, RunningTake,
-        tracks::{MAX_LABEL, MAX_ROUTES},
+        tracks::{MAX_LABEL, MAX_ROUTES, TrackOutcome},
     },
     retention::RetentionPolicy,
     settings::Settings,
@@ -23,6 +24,8 @@ pub enum CapturePreference {
         enabled: bool,
     },
     Language(Option<String>),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    FinalDecode(bool),
     LectureTranscript(bool),
     LectureAudioTracks(bool),
     MeetingSpeakerLabels(bool),
@@ -33,6 +36,8 @@ pub struct CapturePreferences {
     pub routes: BTreeMap<String, Vec<AudioRoute>>,
     pub devices: RouteDevices,
     pub language: Option<String>,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub final_decode: bool,
     pub lecture_keep_transcript: bool,
     pub lecture_keep_audio_tracks: bool,
     pub meeting_speaker_labels: bool,
@@ -219,7 +224,21 @@ pub struct TakePreferences {
     pub speaker_labels: bool,
 }
 
-impl TakePreferences {
+/// Internal Start snapshot. Keep final decoding frozen without changing the public take-preference struct.
+#[derive(Clone, Debug)]
+pub(super) struct TakeSnapshot {
+    preferences: TakePreferences,
+    pub(super) final_decode: bool,
+}
+
+impl std::ops::Deref for TakeSnapshot {
+    type Target = TakePreferences;
+    fn deref(&self) -> &Self::Target {
+        &self.preferences
+    }
+}
+
+impl TakeSnapshot {
     fn from_settings(settings: &Settings, mode: &str, devices: &RouteDevices) -> io::Result<Self> {
         let wanted = selected(settings, mode);
         if wanted.is_empty() {
@@ -284,17 +303,42 @@ impl TakePreferences {
         let lecture = mode == "Lecture";
         let retention = settings.retention_policy(lecture);
         Ok(Self {
-            mode: mode.into(),
-            routes,
-            selection,
-            language,
-            retention,
-            keep_transcript: retention.text.is_some(),
-            keep_audio_tracks: retention.audio.is_some(),
-            speaker_labels: mode == "Meeting" && settings.meeting_speaker_labels,
+            final_decode: settings.final_decode,
+            preferences: TakePreferences {
+                mode: mode.into(),
+                routes,
+                selection,
+                language,
+                retention,
+                keep_transcript: retention.text.is_some(),
+                keep_audio_tracks: retention.audio.is_some(),
+                speaker_labels: mode == "Meeting" && settings.meeting_speaker_labels,
+            },
         })
     }
 
+    /// Additional routes are separate real inputs; evidence for the primary cannot certify a whole multi-input take.
+    pub(super) fn live_coverage(
+        &self,
+        root: &std::path::Path,
+        id: &str,
+        monitor: Option<&LiveMonitor>,
+        stopped: &[TrackOutcome],
+    ) -> Option<StoppedLiveCoverage> {
+        let [primary] = stopped else { return None };
+        if self.final_decode || self.routes.len() != 1 || primary.metadata_error.is_some() {
+            return None;
+        }
+        let take = primary.result.as_ref().ok()?;
+        if take.id != primary.journal_id || take.id != id {
+            return None;
+        }
+        StoppedLiveCoverage::from_stop(root, id, self.selection.as_ref()?, monitor?, take.summary?)
+    }
+
+}
+
+impl TakePreferences {
     pub fn native_sources(&self) -> Vec<CaptureSource> {
         self.routes
             .iter()
@@ -329,6 +373,8 @@ impl Service {
                 .collect(),
             devices: self.route_devices(),
             language: self.settings.recognition_language.clone(),
+            #[cfg(any(test, feature = "workspace-ui"))]
+            final_decode: self.settings.final_decode,
             lecture_keep_transcript: self.settings.lecture_keep_transcript,
             lecture_keep_audio_tracks: self.settings.lecture_keep_audio_tracks,
             meeting_speaker_labels: self.settings.meeting_speaker_labels,
@@ -344,6 +390,8 @@ impl Service {
                 enabled,
             } => toggle(&mut next, &self.route_devices(), &mode, source, enabled)?,
             CapturePreference::Language(code) => next.recognition_language = language_code(code)?,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::FinalDecode(enabled) => next.final_decode = enabled,
             CapturePreference::LectureTranscript(enabled) => next.lecture_keep_transcript = enabled,
             CapturePreference::LectureAudioTracks(enabled) => {
                 next.lecture_keep_audio_tracks = enabled
@@ -355,8 +403,8 @@ impl Service {
         self.save(next)
     }
 
-    pub(super) fn take_preferences(&self) -> io::Result<TakePreferences> {
-        TakePreferences::from_settings(&self.settings, &self.mode, &self.route_devices())
+    pub(super) fn take_preferences(&self) -> io::Result<TakeSnapshot> {
+        TakeSnapshot::from_settings(&self.settings, &self.mode, &self.route_devices())
     }
 
     pub(super) fn route_status(&self) -> String {
@@ -473,14 +521,14 @@ mod tests {
         settings
             .capture_routes
             .insert("Notes".into(), vec![named("Unplugged"), named("Desk")]);
-        let degraded = TakePreferences::from_settings(&settings, "Notes", &devices).unwrap();
+        let degraded = TakeSnapshot::from_settings(&settings, "Notes", &devices).unwrap();
         // A disconnected first input must remain the failed primary, not relabel the surviving second input as its substitute.
         assert_eq!(degraded.routes, [named("Unplugged"), named("Desk")]);
         assert!(
-            TakePreferences::from_settings(&settings, "Notes", &RouteDevices::default()).is_err()
+            TakeSnapshot::from_settings(&settings, "Notes", &RouteDevices::default()).is_err()
         );
         toggle(&mut settings, &devices, "Notes", named("Unplugged"), false).unwrap();
-        assert!(TakePreferences::from_settings(&settings, "Notes", &devices).is_ok());
+        assert!(TakeSnapshot::from_settings(&settings, "Notes", &devices).is_ok());
     }
 
     #[test]
@@ -506,7 +554,8 @@ mod tests {
             )
             .unwrap();
         }
-        let take = TakePreferences::from_settings(&settings, "Lecture", &devices).unwrap();
+        let take = TakeSnapshot::from_settings(&settings, "Lecture", &devices).unwrap();
+        settings.final_decode = true;
         settings.recognition_language = Some("en".into());
         settings.model = None;
         settings.lecture_keep_audio_tracks = false;
@@ -523,7 +572,8 @@ mod tests {
         );
         assert!(take.retention.text.is_none() && take.retention.audio.is_some());
         assert!(!take.speaker_labels);
-        let meeting = TakePreferences::from_settings(&settings, "Meeting", &devices).unwrap();
+        let meeting = TakeSnapshot::from_settings(&settings, "Meeting", &devices).unwrap();
+        assert!(!take.final_decode && meeting.final_decode);
         assert!(meeting.selection.is_none() && meeting.speaker_labels);
         assert_eq!(meeting.language.as_deref(), Some("en"));
     }
@@ -545,6 +595,7 @@ mod tests {
             CapturePreference::LectureTranscript(true),
             CapturePreference::LectureAudioTracks(false),
             CapturePreference::MeetingSpeakerLabels(true),
+            CapturePreference::FinalDecode(true),
             CapturePreference::Route {
                 mode: "Lecture".into(),
                 source: output.clone(),
@@ -571,6 +622,7 @@ mod tests {
             |_| panic!("no clipboard action requested"),
         );
         let saved = Settings::load(root.path()).unwrap();
+        assert!(saved.final_decode);
         assert_eq!(selected(&saved, "Lecture"), [output]);
         assert_eq!(selected(&saved, "Meeting"), [AudioRoute::Input(None)]);
         assert_eq!(saved.recognition_language.as_deref(), Some("fr"));

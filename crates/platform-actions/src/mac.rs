@@ -10,6 +10,11 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSObject, NSPoint, NSRect, NSSize, NSString, ns_string};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+mod hud_controls;
+mod panel;
+pub use hud_controls::{HudAction, HudCaptureState};
+pub use panel::MacHudPanel;
+
 fn main_thread() -> io::Result<MainThreadMarker> {
     MainThreadMarker::new()
         .ok_or_else(|| io::Error::other("AppKit requires the running application's main thread"))
@@ -162,31 +167,38 @@ fn work_area(screen: &NSScreen, primary_top: f64) -> [i32; 4] {
     ]
 }
 
+fn screen_at(screens: &NSArray<NSScreen>, p: NSPoint) -> Option<Retained<NSScreen>> {
+    screens.iter().find(|screen| {
+        let frame = screen.frame();
+        hud_controls::contains_pointer(
+            [
+                frame.origin.x,
+                frame.origin.y,
+                frame.size.width,
+                frame.size.height,
+            ],
+            p.x,
+            p.y,
+        )
+    })
+}
+
 /// Uses AppKit on the main thread. Match Winit's desktop pixel representation: flip the vertical axis around the primary display, then scale by the pointer display's backing factor.
 pub fn pointer_anchor() -> io::Result<PointerAnchor> {
     let (screens, primary_top) = displays()?;
     let p = NSEvent::mouseLocation();
-    for screen in screens.iter() {
-        let frame = screen.frame();
-        if p.x < frame.origin.x
-            || p.x >= frame.origin.x + frame.size.width
-            || p.y < frame.origin.y
-            || p.y >= frame.origin.y + frame.size.height
-        {
-            continue;
-        }
-        let [left, top, right, bottom] = work_area(&screen, primary_top);
-        let scale = screen.backingScaleFactor();
-        return Ok(PointerAnchor {
-            x: (p.x * scale).floor() as i32,
-            y: ((primary_top - p.y) * scale).floor() as i32,
-            left,
-            top,
-            right,
-            bottom,
-        });
-    }
-    Err(io::Error::other("Pointer monitor unavailable"))
+    let screen =
+        screen_at(&screens, p).ok_or_else(|| io::Error::other("Pointer monitor unavailable"))?;
+    let [left, top, right, bottom] = work_area(&screen, primary_top);
+    let scale = screen.backingScaleFactor();
+    Ok(PointerAnchor {
+        x: (p.x * scale).floor() as i32,
+        y: ((primary_top - p.y) * scale).floor() as i32,
+        left,
+        top,
+        right,
+        bottom,
+    })
 }
 
 /// Position the window containing this Iced view. Setting a frame does not order the window forward or make it key.

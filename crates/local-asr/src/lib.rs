@@ -6,14 +6,74 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex},
     thread,
+    time::Duration,
 };
 
 mod catalog;
 mod speaker;
 pub use catalog::{MODEL_CATALOG, ModelArtifact, ModelKind};
 pub use speaker::SpeakerSegment;
+
+/// A one-way cancellation scope. Clones share it; independently created scopes never affect each other.
+#[derive(Clone, Debug, Default)]
+pub struct Cancellation(Arc<Mutex<bool>>);
+
+impl Cancellation {
+    pub fn cancel(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+
+    pub fn check(&self) -> io::Result<()> {
+        if *self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            Err(cancelled_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn spawn(&self, command: &mut Command) -> Result<OwnedChild, AsrError> {
+        // Serialize cancellation with spawning, not with I/O: after cancel returns no further child can start in this scope.
+        let cancelled = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *cancelled {
+            return Err(AsrError::Io("CrispASR", cancelled_error()));
+        }
+        command
+            .spawn()
+            .map(OwnedChild)
+            .map_err(|e| AsrError::Io("Start CrispASR", e))
+    }
+}
+
+fn cancelled_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "Local recognition cancelled.")
+}
+
+struct OwnedChild(Child);
+
+impl OwnedChild {
+    fn terminate_and_reap(&mut self) -> io::Result<()> {
+        if self.0.try_wait()?.is_none() {
+            // On Windows the process can exit between try_wait and kill; its exit status is conclusive in that case.
+            if let Err(error) = self.0.kill()
+                && self.0.try_wait()?.is_none()
+            {
+                return Err(error);
+            }
+            self.0.wait()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        // The Child retains its OS identity until reaped; no executable names, process groups or PID lookups.
+        let _ = self.terminate_and_reap();
+    }
+}
 
 #[derive(Debug)]
 pub enum AsrError {
@@ -59,6 +119,7 @@ impl std::error::Error for AsrError {
 /// A checked engine/model selection. A successful probe is not evidence that the model weights will load or that speech will be recognized.
 #[derive(Clone, Debug)]
 pub struct CrispAsr {
+    cancellation: Cancellation,
     executable: PathBuf,
     model: PathBuf,
     backend: String,
@@ -68,6 +129,14 @@ pub struct CrispAsr {
 impl CrispAsr {
     /// Both paths must be absolute. Run this on a worker: it starts the selected CLI once, with stdin closed and no audio.
     pub fn new(executable: impl AsRef<Path>, model: impl AsRef<Path>) -> Result<Self, AsrError> {
+        Self::new_with_cancellation(executable, model, Cancellation::default())
+    }
+
+    pub fn new_with_cancellation(
+        executable: impl AsRef<Path>,
+        model: impl AsRef<Path>,
+        cancellation: Cancellation,
+    ) -> Result<Self, AsrError> {
         let executable = local_selection(executable.as_ref())?;
         #[cfg(windows)]
         if !executable
@@ -84,9 +153,10 @@ impl CrispAsr {
         command
             .args(["--no-prints", "--dry-run-resolve", "--model"])
             .arg(&model);
-        let (_, diagnostic) = run(command, Input::None, "model probe")?;
+        let (_, diagnostic) = run(command, Input::None, "model probe", &cancellation)?;
         let backend = speech_backend(&diagnostic, &model)?.to_owned();
         Ok(Self {
+            cancellation,
             executable,
             model,
             backend,
@@ -115,6 +185,11 @@ impl CrispAsr {
         self.transcribe(Input::Wav(open_wav(path.as_ref())?))
     }
 
+    /// Decode the already opened local file (e.g. an expiry-checked archive) without reopening its pathname or making a temporary audio copy.
+    pub fn transcribe_wav_file(&self, file: File) -> Result<String, AsrError> {
+        self.transcribe(Input::Wav(validate_wav(file)?))
+    }
+
     /// Transcribe one window of interleaved signed PCM16. Pass the decoded sample rate (Hz) and channel count; CrispASR handles mixing and resampling. No intermediate audio file is written. A response exceeding 8 KiB (including CLI framing) fails the window without returning a partial caption. Use `transcribe_wav` for complete files.
     pub fn transcribe_pcm16(
         &self,
@@ -131,7 +206,7 @@ impl CrispAsr {
         let _selected_model = open_gguf(&self.model)?;
         let mut command = self.inference_command();
         command.args(["--no-prints", "--no-timestamps"]);
-        let (stdout, _) = run(command, input, "transcription")?;
+        let (stdout, _) = run(command, input, "transcription", &self.cancellation)?;
         transcript(&stdout)
     }
 
@@ -158,7 +233,12 @@ fn open_wav(path: &Path) -> Result<File, AsrError> {
     {
         return Err(AsrError::InvalidAudio("Select a regular WAV file."));
     }
-    let mut file = File::open(path).map_err(|e| AsrError::Io("Open WAV", e))?;
+    let file = File::open(path).map_err(|e| AsrError::Io("Open WAV", e))?;
+    validate_wav(file)
+}
+
+fn validate_wav(mut file: File) -> Result<File, AsrError> {
+    file.rewind().map_err(|e| AsrError::Io("Rewind WAV", e))?;
     let len = file
         .metadata()
         .map_err(|e| AsrError::Io("Inspect WAV", e))?
@@ -290,6 +370,7 @@ fn run(
     mut command: Command,
     input: Input<'_>,
     stage: &'static str,
+    cancellation: &Cancellation,
 ) -> Result<(Vec<u8>, String), AsrError> {
     let probing = matches!(input, Input::None);
     let (stdin, pcm) = match input {
@@ -301,13 +382,11 @@ fn run(
         // Resolution is reported on stderr. Do not buffer an unrelated stdout stream while preparing a live capture.
         command.stdout(Stdio::null());
     }
-    let mut child = command
-        .stdin(stdin)
-        .spawn()
-        .map_err(|e| AsrError::Io("Start CrispASR", e))?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take().expect("configured piped stderr");
     thread::scope(|scope| {
+        // Keep the child guard inside the scope body so it closes the pipes before scoped threads are implicitly joined on any error or unwind.
+        let mut child = cancellation.spawn(command.stdin(stdin))?;
+        let stdout = child.0.stdout.take();
+        let stderr = child.0.stderr.take().expect("configured piped stderr");
         // Drain both pipes while sending PCM: a backend can log more than the OS pipe capacity before it ever reads audio.
         let diagnostic = scope.spawn(move || diagnostic_tail(stderr));
         let live_pcm = pcm.is_some();
@@ -315,17 +394,26 @@ fn run(
             None => Ok(Vec::new()),
             Some(stdout) => read_transcript_output(stdout, live_pcm),
         });
-        let sent = match pcm {
-            Some((header, samples)) => write_pcm(
-                child.stdin.take().expect("configured piped stdin"),
-                &header,
-                samples,
-            ),
-            None => Ok(()),
+        let writer = pcm.map(|(header, samples)| {
+            let stdin = child.0.stdin.take().expect("configured piped stdin");
+            scope.spawn(move || write_pcm(stdin, &header, samples))
+        });
+        let status = loop {
+            if let Err(cancelled) = cancellation.check() {
+                child
+                    .terminate_and_reap()
+                    .map_err(|e| AsrError::Io("Stop CrispASR", e))?;
+                return Err(AsrError::Io("CrispASR", cancelled));
+            }
+            if let Some(status) = child
+                .0
+                .try_wait()
+                .map_err(|e| AsrError::Io("Wait for CrispASR", e))?
+            {
+                break status;
+            }
+            thread::sleep(Duration::from_millis(20));
         };
-        let status = child
-            .wait()
-            .map_err(|e| AsrError::Io("Wait for CrispASR", e))?;
         let diagnostic = diagnostic
             .join()
             .expect("stderr reader panicked")
@@ -339,7 +427,12 @@ fn run(
                 diagnostic,
             });
         }
-        sent.map_err(|e| AsrError::Io("Send PCM to CrispASR", e))?;
+        if let Some(writer) = writer {
+            writer
+                .join()
+                .expect("stdin writer panicked")
+                .map_err(|e| AsrError::Io("Send PCM to CrispASR", e))?;
+        }
         Ok((output?, diagnostic))
     })
 }

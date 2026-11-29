@@ -1,0 +1,35 @@
+[package]
+name = "utterlane"
+version = "0.1.1"
+edition = "2024"
+# The license field describes the original source of this crate.
+license = "Apache-2.0"
+publish = false
+
+[package.metadata.distribution]
+# The executable statically links the GPL-3.0-only platform-actions adapter.
+binary-license = "GPL-3.0-only"
+
+[dependencies]
+iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "x11", "wayland", "thread-pool", "svg", "image-without-codecs", "tokio", "advanced"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = "0.16"
+utterlane-controller = { package = "utterlane-app-controller-tests", path = "../app/headless", features = ["workspace-ui"] }
+utterlane-desktop = { path = "../desktop" }
+platform-actions = { path = "../platform-actions" }
+local-asr = { path = "../local-asr" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+# Home paints its SVG artwork and gradients in software. Keep that pixel loop optimized on high-DPI displays even when debugging application code.
+[profile.dev.package.tiny-skia]
+opt-level = 2
+
+[profile.test]
+debug = 0
+incremental = false

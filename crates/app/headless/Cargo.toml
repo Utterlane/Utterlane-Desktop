@@ -1,9 +1,13 @@
 [package]
 name = "utterlane-app-controller-tests"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
+
+# Opt into the extended Iced request/update protocol. Standalone headless callers retain the original message shapes.
+[features]
+workspace-ui = ["utterlane-desktop/workspace-ui"]
 
 [lib]
 path = "../src/lib.rs"
@@ -15,3 +19,6 @@ local-asr = { path = "../../local-asr" }
 platform-actions = { path = "../../platform-actions" }
 serde_json = "1"
 tempfile = "3"
+
+[dev-dependencies]
+utterlane-desktop = { path = "../../desktop", features = ["controller-test-fixtures", "workspace-ui"] }

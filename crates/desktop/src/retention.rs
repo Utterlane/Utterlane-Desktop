@@ -377,14 +377,46 @@ fn tracks(dir: &Path) -> io::Result<Vec<u16>> {
     Ok(tracks)
 }
 
+/// Additional receipt evidence for recovery without changing the public asset status returned by `status`.
+#[cfg(feature = "workspace-ui")]
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct RecoveryStatus {
+    pub assets: RetainedStatus,
+    /// Set only by an explicit text-off receipt, never by a missing or expired payload.
+    pub text_was_disabled: bool,
+}
+
+#[cfg(feature = "workspace-ui")]
+impl std::ops::Deref for RecoveryStatus {
+    type Target = RetainedStatus;
+    fn deref(&self) -> &RetainedStatus { &self.assets }
+}
+
+#[cfg(feature = "workspace-ui")]
+impl RecoveryStatus {
+    pub fn can_retry_archived_take(&self) -> bool {
+        self.completed && self.text_was_disabled && self.audio_tracks.contains(&0)
+    }
+}
+
 pub fn status(root: &Path, id: &str, now: u64) -> io::Result<Option<RetainedStatus>> {
+    Ok(status_with_consent(root, id, now)?.map(|(assets, _)| assets))
+}
+
+#[cfg(feature = "workspace-ui")]
+pub fn recovery_status(root: &Path, id: &str, now: u64) -> io::Result<Option<RecoveryStatus>> {
+    Ok(status_with_consent(root, id, now)?.map(|(assets, text_was_disabled)| RecoveryStatus { assets, text_was_disabled }))
+}
+
+/// Return live assets and whether the receipt explicitly disabled text; expiry alone does not establish consent.
+pub fn status_with_consent(root: &Path, id: &str, now: u64) -> io::Result<Option<(RetainedStatus, bool)>> {
     let dir = managed_dir(root, id)?;
     if !exists(&dir, true)? {
         return Ok(None);
     }
     let completed = exists(&dir.join("completed"), false)?;
     let r = read_receipt(&dir, id)?.ok_or_else(|| invalid("Missing retention receipt."))?;
-    Ok(Some(RetainedStatus {
+    let assets = RetainedStatus {
         completed,
         has_text: completed && r.has_text(&dir, now)?,
         audio_tracks: if completed && r.allows_audio(&dir, now)? {
@@ -397,7 +429,8 @@ pub fn status(root: &Path, id: &str, now: u64) -> io::Result<Option<RetainedStat
             .flatten()
             .filter(|end| *end > now)
             .min(),
-    }))
+    };
+    Ok(Some((assets, r.policy.text.is_none())))
 }
 
 pub fn read_text(root: &Path, id: &str, now: u64) -> io::Result<Option<JobResult>> {

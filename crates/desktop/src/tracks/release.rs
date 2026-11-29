@@ -726,6 +726,24 @@ pub fn resume(root: &Path, key: &ReleaseKey) -> io::Result<Progress> {
     Ok(Progress::Released)
 }
 
+/// Produce a genuinely sealed, single-route capture without opening a device.
+#[cfg(feature = "controller-test-fixtures")]
+pub fn synthetic_stopped_take(root: &Path, id: &str, policy: retention::RetentionPolicy) {
+    use crate::recording::{CaptureSource, InputFormat};
+    let group = Prepared::new_with_retention(root, id, &[CaptureSource::Input(None)], None, Some(policy)).unwrap();
+    let key = enroll(root, &group, policy.audio.is_some(), false).unwrap();
+    let outcomes = group.open(|i, _, mut timeline| {
+        let mut sink = group.sink(root, i, None)?;
+        let format = InputFormat { sample_rate: 10, channels: 1 };
+        sink.accept(format, &[12, 3, 4])?;
+        timeline.block(format, 3, std::time::Instant::now(), None);
+        group.end_observer(i)(3, TrackEnd::Drained);
+        Ok(TrackOutcome { journal_id: id.to_owned(), result: Ok(sink.finish()?), metadata_error: None })
+    });
+    drop(group);
+    seal(root, &key, &outcomes.into_iter().map(Result::unwrap).collect::<Vec<_>>()).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -735,6 +753,16 @@ mod tests {
     };
 
     fn fixture(root: &Path, audio: bool, speakers: bool) -> (ReleaseKey, Vec<TrackOutcome>) {
+        fixture_blocks(root, audio, speakers, 1, 32)
+    }
+
+    fn fixture_blocks(
+        root: &Path,
+        audio: bool,
+        speakers: bool,
+        blocks: u64,
+        frames: usize,
+    ) -> (ReleaseKey, Vec<TrackOutcome>) {
         let group = Prepared::new(
             root,
             "meeting-101",
@@ -749,9 +777,12 @@ mod tests {
                 sample_rate: 16_000,
                 channels: 1,
             };
-            sink.accept(format, &[i as i16 + 5; 32]).unwrap();
-            timeline.block(format, 32, std::time::Instant::now(), None);
-            group.end_observer(i)(32, super::super::TrackEnd::Drained);
+            let pcm = vec![i as i16 + 5; frames];
+            for _ in 0..blocks {
+                sink.accept(format, &pcm).unwrap();
+                timeline.block(format, frames as u64, std::time::Instant::now(), None);
+            }
+            group.end_observer(i)(blocks * frames as u64, super::super::TrackEnd::Drained);
             let take = sink.finish().unwrap();
             Ok(TrackOutcome {
                 journal_id: take.id.clone(),
@@ -760,6 +791,26 @@ mod tests {
             })
         });
         (key, results.into_iter().map(Result::unwrap).collect())
+    }
+
+    #[test]
+    #[ignore = "local Stop seal scaling measurement"]
+    fn measure_two_route_seal() {
+        for seconds in [1, 300] {
+            let temp = tempfile::tempdir().unwrap();
+            let (key, outcomes) = fixture_blocks(temp.path(), false, false, seconds, 16000);
+            let mut samples = [0; 3];
+            for sample in &mut samples {
+                let begin = std::time::Instant::now();
+                seal(temp.path(), &key, &outcomes).unwrap();
+                *sample = begin.elapsed().as_micros();
+            }
+            samples.sort();
+            eprintln!(
+                "{seconds}s per 16kHz mono route / 2 routes: median seal {} us",
+                samples[1]
+            );
+        }
     }
 
     #[test]

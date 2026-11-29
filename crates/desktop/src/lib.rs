@@ -4,5 +4,6 @@ pub mod notes;
 pub mod recording;
 pub mod retention;
 pub mod settings;
+pub mod statistics;
 pub mod transcription;
 pub mod vocabulary;

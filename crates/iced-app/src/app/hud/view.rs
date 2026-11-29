@@ -1,0 +1,270 @@
+use super::*;
+use crate::workspace::{Action, action_button, named_action_button};
+use iced::widget::{
+    button, column, container, mouse_area, pin, responsive, row, scrollable, sensor, space, stack,
+    svg, text, tooltip,
+};
+use iced::{Border, Center, Color, Degrees, Fill, Length, Theme, color, gradient};
+use std::sync::LazyLock;
+
+fn shape(fill: Color, radius: f32) -> container::Style {
+    container::Style::default()
+        .background(fill)
+        .border(Border::default().rounded(radius))
+}
+
+fn hint<'a>(control: Element<'a, Message>, label: &'static str) -> Element<'a, Message> {
+    tooltip(
+        control,
+        text(label).size(12),
+        tooltip::Position::FollowCursor,
+    )
+    .padding(5)
+    .style(container::rounded_box)
+    .snap_within_viewport(true)
+    .into()
+}
+
+// Reuse the approved paths. A handle, rather than re-parsed SVG text, is shared across telemetry updates.
+macro_rules! icon {
+    ($source:expr,$color:expr) => {{
+        static ART: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory($source));
+        svg(ART.clone())
+            .width(16)
+            .height(16)
+            .style(move |_, _| svg::Style {
+                color: Some($color),
+            })
+    }};
+}
+
+fn tool<'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: &'static str,
+    action: Option<Message>,
+    width: f32,
+) -> Element<'a, Message> {
+    hint(
+        action_button(
+            button(container(content).center_x(Fill).center_y(Fill))
+                .padding(0)
+                .width(width)
+                .height(28)
+                .style(button::text),
+            action,
+        ),
+        label,
+    )
+}
+
+fn gradient_bar(theme: &Theme) -> container::Style {
+    let stops = if theme.extended_palette().is_dark {
+        [color!(0x6542AA), color!(0x3459B4), color!(0x086FAC)]
+    } else {
+        [color!(0x7750BC), color!(0x365ECD), color!(0x067BC9)]
+    };
+    container::Style::default()
+        .background(
+            gradient::Linear::new(Degrees(90.))
+                .add_stop(0., stops[0])
+                .add_stop(0.5, stops[1])
+                .add_stop(1., stops[2]),
+        )
+        .border(Border::default().rounded(16))
+}
+
+fn signal(levels: &[u8]) -> Element<'_, Message> {
+    responsive(move |size| {
+        let count = levels.len().min(64).min((size.width / 3.) as usize);
+        if count == 0 {
+            return space().into();
+        }
+        let mut bars = row![].width(Fill).align_y(Center);
+        for &level in &levels[levels.len() - count..] {
+            let peak = container(space())
+                .width(2)
+                .height((22. * f32::from(level.min(100)) / 100.).max(1.))
+                .style(|_| shape(Color::WHITE, 1.));
+            bars = bars.push(container(peak).center_x(Fill));
+        }
+        container(bars).center_y(Fill).into()
+    })
+    .height(22)
+    .into()
+}
+
+fn edges(size: Size) -> [(window::Direction, Rectangle, mouse::Interaction); 8] {
+    use mouse::Interaction::*;
+    use window::Direction::*;
+    let (w, h) = (size.width, size.height);
+    let rect = |x, y, width, height| Rectangle {
+        x,
+        y,
+        width,
+        height,
+    };
+    [
+        (
+            North,
+            rect(10., 0., (w - 20.).max(0.), 6.),
+            ResizingVertically,
+        ),
+        (
+            South,
+            rect(10., h - 6., (w - 20.).max(0.), 6.),
+            ResizingVertically,
+        ),
+        (
+            West,
+            rect(0., 10., 6., (h - 20.).max(0.)),
+            ResizingHorizontally,
+        ),
+        (
+            East,
+            rect(w - 6., 10., 6., (h - 20.).max(0.)),
+            ResizingHorizontally,
+        ),
+        (NorthWest, rect(0., 0., 10., 10.), ResizingDiagonallyDown),
+        (NorthEast, rect(w - 10., 0., 10., 10.), ResizingDiagonallyUp),
+        (SouthWest, rect(0., h - 10., 10., 10.), ResizingDiagonallyUp),
+        (
+            SouthEast,
+            rect(w - 10., h - 10., 10., 10.),
+            ResizingDiagonallyDown,
+        ),
+    ]
+}
+
+pub(crate) fn view(app: &App) -> Element<'_, Message> {
+    let Some(id) = app.hud else {
+        return space().into();
+    };
+    let event = move |e| Message::HudEvent(id, e);
+    let state = &app.hud_state;
+    if state.current.is_some_and(|f| f.collapsed) {
+        let spot = container(space())
+            .width(16)
+            .height(16)
+            .style(|theme: &Theme| {
+                shape(color!(0x238763), 8.).border(
+                    Border::default()
+                        .rounded(8)
+                        .width(2)
+                        .color(theme.extended_palette().secondary.base.color),
+                )
+            });
+        let handle = mouse_area(container(spot).center_x(Fill).center_y(Fill))
+            .on_press(event(Event::DotPress))
+            .on_move(move |p| event(Event::DotMotion(p)))
+            .on_release(event(Event::Release))
+            .interaction(mouse::Interaction::Grab);
+        return hint(
+            named_action_button(
+                "floating-controls-dot",
+                button(handle)
+                    .width(Fill)
+                    .height(Fill)
+                    .padding(0)
+                    .style(button::text),
+                Some(event(Event::Reveal)),
+            ),
+            "Expand floating controls",
+        );
+    }
+    responsive(move |size| {
+        let width=if size.width<=265. {24.} else {28.};
+        let ink=app.theme().palette().text;
+        let grip_icon=icon!(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-linecap="round" stroke-width="3.4" stroke-dasharray=".1 5" d="M9 6v13m6-13v13"/></svg>"#.as_slice(),ink);
+        let grip=mouse_area(container(grip_icon).center_x(Fill).center_y(Fill)).on_press(event(Event::StartMove)).interaction(mouse::Interaction::Grab);
+        let grip=hint(named_action_button(GRIP,button(grip).width(width).height(28).padding(0).style(button::text),
+            Some(event(Event::Reveal))),"Drag or use arrows to move; Shift + arrows to resize");
+        let w=&app.workspace;
+        let record = container(space()).width(14).height(14).style(move |t: &Theme| {
+            shape(t.palette().danger, if w.can_stop { 3. } else { 7. })
+        });
+        let (label, action) = if w.can_stop {
+            ("Stop recording", Some(Message::HudStop))
+        } else {
+            ("Start recording", w.can_start.then_some(Message::HudStart))
+        };
+        let record = tool(record, label, action, width);
+        let mode=action_button(button(text(&w.mode).size(12).color(Color::WHITE)).padding([1,3]).style(button::text),
+             (!w.can_stop).then_some(event(Event::ToggleModes)));
+        let wave=container(row![signal(if w.active {&app.levels} else {&[]}),mode].align_y(Center).spacing(4))
+            .padding([0,6]).width(Fill).height(28).align_y(Center).style(gradient_bar);
+        let recents=icon!(include_bytes!("../../workspace/assets/history.svg").as_slice(),ink);
+        let settings=icon!(include_bytes!("../../workspace/assets/settings.svg").as_slice(),ink);
+        let restore=icon!(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="black" stroke-width="1.65"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M3 9h18"/></g></svg>"#.as_slice(),ink);
+        let close=icon!(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="1.65" d="m6 6 12 12M6 18 18 6"/></svg>"#.as_slice(),ink);
+        let bar=row![grip,record,wave,tool(recents,"Recent transcripts",Some(Message::PickRecents),width),
+            tool(settings,"Settings",Some(Message::Workspace(Action::Settings)),width),
+            tool(restore,"Show main window",Some(Message::Restore),width),tool(close,"Hide floating controls",Some(Message::HideHud),width)]
+            .padding([6,8]).width(Fill).height(state.current.map_or(40.,|f|f.bar)).align_y(Center);
+        let mut body=column![bar];
+        if app.hud_has_output() {
+            let mut output=column![].spacing(4).padding([0,8]).width(Fill);
+            if w.active && !app.caption.trim().is_empty() {
+                let font=if w.mode=="Lecture"{18.}else{15.};
+                let line=1.4*font;
+                // Bottom-anchored native text layout keeps the newest two wrapped lines, including CJK, instead of guessing line breaks from character count.
+                output=output.push(container(scrollable(text(crate::caption::tail(&app.caption,512)).size(font)
+                    .line_height(iced::widget::text::LineHeight::Absolute(line.into())).width(Fill))
+                    .anchor_bottom().height(Length::Shrink)).max_height(2.*line).clip(true));
+            }
+            if let Some(warning)=&app.warning {output=output.push(text(warning).size(14).color(app.theme().palette().warning));}
+            if let Some(hour)=app.reminder {output=output.push(action_button(button(text(format!("Recording reminder · {hour} h · Dismiss"))),Some(Message::DismissReminder)));}
+            if state.modes && !w.can_stop {
+                let mut choices=row![].spacing(4);
+                for mode in utterlane_controller::service::capture_preferences::MODES {
+                    choices=choices.push(action_button(button(text(mode).size(13)),Some(event(Event::Mode(mode)))));
+                }
+                output=output.push(choices.wrap());
+            }
+            if let Some((earlier,later))=app.overlaps.first(){output=output.push(crate::surfaces::overlap_choice(earlier,later));}
+            let measured=sensor(output.push(space().height(6))).on_show(move |s|event(Event::Output(s.height)))
+                .on_resize(move |s|event(Event::Output(s.height)));
+            // Fill would pass the current window's remaining height to the sensor as a minimum and prevent shrinking after a caption becomes shorter.
+            body=body.push(scrollable(measured).height(Length::Shrink));
+        }
+        let paper=container(body).width(Fill).height(Fill).style(|t:&Theme|shape(t.extended_palette().secondary.base.color,18.)
+            .border(Border::default().width(1).rounded(18).color(t.extended_palette().background.strong.color)));
+        let mut layers=stack![paper];
+        for (dir,rect,cursor) in edges(size) {
+            let handle=mouse_area(space().width(rect.width).height(rect.height)).on_press(event(Event::StartResize(dir))).interaction(cursor);
+            layers=layers.push(pin(handle).position(rect.position()));
+        }
+        layers.into()
+    }).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn resize_hit_regions_cover_all_eight_directions_without_covering_record() {
+        let handles = edges(Size::new(260., 40.));
+        for point in [
+            (1., 1.),
+            (259., 1.),
+            (1., 39.),
+            (259., 39.),
+            (120., 2.),
+            (120., 38.),
+            (2., 20.),
+            (258., 20.),
+        ] {
+            assert_eq!(
+                handles
+                    .iter()
+                    .filter(|(_, r, _)| r.contains(Point::from(point)))
+                    .count(),
+                1
+            );
+        }
+        assert!(
+            !handles
+                .iter()
+                .any(|(_, r, _)| r.contains(Point::new(45., 20.)))
+        );
+    }
+}

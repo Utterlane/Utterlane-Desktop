@@ -26,6 +26,42 @@ use windows_sys::core::w;
 mod hud;
 pub use hud::{configure_hud, show_hud};
 
+/// [left, top, width, height] in the same window-scaled logical desktop units that Iced uses for get_position and move_to. Query afresh after a DPI/display change.
+pub fn hud_work_area(window: &(impl HasWindowHandle + ?Sized)) -> io::Result<[f32; 4]> {
+    use windows_sys::Win32::{
+        Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
+        UI::HiDpi::GetDpiForWindow,
+    };
+    let hwnd = own_window(window)?;
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        logical_work_area(info.rcWork, GetDpiForWindow(hwnd))
+    }
+}
+
+fn logical_work_area(rect: RECT, dpi: u32) -> io::Result<[f32; 4]> {
+    if dpi == 0 || rect.right <= rect.left || rect.bottom <= rect.top {
+        return Err(io::Error::other(
+            "Invalid HUD window DPI or monitor work area",
+        ));
+    }
+    let scale = 96.0 / f64::from(dpi);
+    Ok([
+        f64::from(rect.left),
+        f64::from(rect.top),
+        f64::from(rect.right) - f64::from(rect.left),
+        f64::from(rect.bottom) - f64::from(rect.top),
+    ]
+    .map(|n| (n * scale) as f32))
+}
+
 /// Replace the clipboard only when the user explicitly chooses Copy. Do not retrieve, back up, or restore unrelated clipboard data.
 pub fn copy_text(text: &str) -> io::Result<()> {
     if text.contains('\0') {
@@ -481,6 +517,21 @@ fn shortcut_target() -> Option<Target> {
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
+    #[test]
+    fn hud_work_area_matches_iced_signed_window_scale() {
+        let rect = super::RECT {
+            left: -2400,
+            top: -150,
+            right: -60,
+            bottom: 1290,
+        };
+        assert_eq!(
+            super::logical_work_area(rect, 144).unwrap(),
+            [-1600.0, -100.0, 1560.0, 960.0]
+        );
+        assert!(super::logical_work_area(rect, 0).is_err());
+        assert!(super::logical_work_area(super::RECT::default(), 96).is_err());
+    }
     use super::*;
 
     #[test]
@@ -759,6 +810,14 @@ pub struct PlatformActions {
 }
 
 impl PlatformActions {
+    pub(crate) fn reminder_window(&self) -> usize {
+        if self.availability.tray_available {
+            self.window
+        } else {
+            0
+        }
+    }
+
     /// Initial availability is returned after registration. A collision disables only that binding. Dispatch is asynchronous via an unbounded std channel carrying small, user-triggered intents.
     pub fn start(options: Options, sender: Sender<Intent>) -> io::Result<Self> {
         Self::launch(options, Bindings::default(), EventSink::Legacy(sender))

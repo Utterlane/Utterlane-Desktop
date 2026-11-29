@@ -1,3 +1,5 @@
+use crate::transcription::is_link;
+mod direct_cleanup;
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,8 +22,18 @@ struct Intent {
 fn conflict() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        "The notebook or delivery settings changed. The original take is still available; choose a new destination.",
+        "The notebook or delivery settings changed. No conflicting Markdown was overwritten.",
     )
+}
+
+#[derive(Serialize, Deserialize)]
+struct VerifiedAppend {
+    destination: PathBuf,
+    offset: u64,
+    completed: Stamp,
+    // Old pending appends kept only the last bytes before the addition. Record the missing prefix stamp while the verified notebook is still locked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before_preceding: Option<Stamp>,
 }
 
 /// Deliver `body` exactly once to a selected Markdown destination. The private
@@ -32,16 +44,59 @@ pub fn deliver(
     separator: &str,
     body: &str,
 ) -> io::Result<()> {
-    append(receipt_dir, destination, separator, body, None).map(|_| ())
+    validate_note(destination, body)?;
+    if let Some(parent) = receipt_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        match check_directory(parent) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            other => other?,
+        }
+    }
+    fs::create_dir_all(receipt_dir)?;
+    check_directory(receipt_dir)?;
+    let _lock = lock(receipt_dir)?;
+    let receipt = receipt_dir.join("markdown-verified.json");
+    match load::<VerifiedAppend>(receipt) {
+        Ok(saved) => {
+            direct_cleanup::finish(receipt_dir, &saved)?;
+            if destination.canonicalize()? != saved.destination {
+                return Err(conflict());
+            }
+            let mut file = File::open(destination)?;
+            file.try_lock_shared()?;
+            if stamp(&mut file, saved.completed.len)? != saved.completed {
+                return Err(conflict());
+            }
+            let separator = if saved.offset == 0 { "" } else { separator };
+            if saved.completed.len.checked_sub(saved.offset)
+                != Some((separator.len() + body.len()) as u64)
+            {
+                return Err(conflict());
+            }
+            file.seek(SeekFrom::Start(saved.offset))?;
+            let mut bytes = [0; 8192];
+            for chunk in [separator, body]
+                .iter()
+                .flat_map(|s| s.as_bytes().chunks(8192))
+            {
+                file.read_exact(&mut bytes[..chunk.len()])?;
+                if &bytes[..chunk.len()] != chunk {
+                    return Err(conflict());
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let saved = append(receipt_dir, destination, separator, body, None)?;
+            #[cfg(unix)]
+            File::open(saved.destination.parent().ok_or_else(conflict)?)?.sync_all()?;
+            publish(receipt_dir, "markdown-verified.json", &saved)?;
+            direct_cleanup::remove_just_verified(receipt_dir)?;
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
 }
 
-fn append(
-    receipt_dir: &Path,
-    destination: &Path,
-    separator: &str,
-    body: &str,
-    allowed: Option<&[Stamp]>,
-) -> io::Result<Stamp> {
+fn validate_note(destination: &Path, body: &str) -> io::Result<()> {
     if body.is_empty()
         || !destination
             .extension()
@@ -52,10 +107,21 @@ fn append(
             "Select a Markdown file and a nonempty note",
         ));
     }
+    Ok(())
+}
+
+fn append(
+    receipt_dir: &Path,
+    destination: &Path,
+    separator: &str,
+    body: &str,
+    allowed: Option<&[Stamp]>,
+) -> io::Result<VerifiedAppend> {
+    validate_note(destination, body)?;
     fs::create_dir_all(receipt_dir)?;
     let receipt = receipt_dir.join("markdown-delivery.json");
-    let previous: Option<Intent> = match File::open(&receipt) {
-        Ok(file) => Some(serde_json::from_reader(file)?),
+    let previous: Option<Intent> = match load(receipt.clone()) {
+        Ok(intent) => Some(intent),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
@@ -92,9 +158,6 @@ fn append(
         {
             return Err(conflict());
         }
-        let mut preceding = vec![0; length.min(4096) as usize];
-        file.seek(SeekFrom::Start(length - preceding.len() as u64))?;
-        file.read_exact(&mut preceding)?;
         let addition = if length == 0 {
             body.to_owned()
         } else {
@@ -103,16 +166,12 @@ fn append(
         let intent = Intent {
             destination: path,
             offset: length,
-            preceding,
+            // The full original stamp covers this boundary; only legacy intents need their saved bytes.
+            preceding: Vec::new(),
             addition,
             original: Some(original),
         };
-        let mut staged = tempfile::NamedTempFile::new_in(receipt_dir)?;
-        serde_json::to_writer(staged.as_file_mut(), &intent)?;
-        staged.as_file().sync_all()?;
-        staged.persist_noclobber(&receipt)?;
-        #[cfg(unix)]
-        File::open(receipt_dir)?.sync_all()?;
+        publish(receipt_dir, "markdown-delivery.json", &intent)?;
         intent
     };
 
@@ -139,7 +198,16 @@ fn append(
         file.write_all(&expected[present..])?;
     }
     file.sync_all()?;
-    stamp(&mut file, intent.offset + expected.len() as u64)
+    Ok(VerifiedAppend {
+        destination: intent.destination,
+        offset: intent.offset,
+        completed: stamp(&mut file, intent.offset + expected.len() as u64)?,
+        before_preceding: if intent.original.is_none() && boundary != 0 {
+            Some(stamp(&mut file, boundary)?)
+        } else {
+            None
+        },
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,12 +225,16 @@ fn stamp(file: &mut File, len: u64) -> io::Result<Stamp> {
     while remaining > 0 {
         let n = remaining.min(buf.len() as u64) as usize;
         file.read_exact(&mut buf[..n])?;
-        for &b in &buf[..n] {
-            hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
-        }
+        hash = extend_stamp(hash, &buf[..n]);
         remaining -= n as u64;
     }
     Ok(Stamp { len, hash })
+}
+
+fn extend_stamp(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, &b| {
+        (hash ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,7 +295,50 @@ fn directory(root: &Path, id: &str) -> io::Result<PathBuf> {
     {
         return Err(invalid("Invalid take ID"));
     }
-    Ok(root.join("notes").join(format!("note-{id}")))
+    let notes = root.join("notes");
+    let dir = notes.join(format!("note-{id}"));
+    for path in [&notes, &dir] {
+        match check_directory(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            other => other?,
+        }
+    }
+    Ok(dir)
+}
+
+fn check_directory(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() || is_link(&meta) {
+        return Err(invalid("Expected an ordinary Notes directory"));
+    }
+    Ok(())
+}
+
+pub(crate) fn has_plan(root: &Path, id: &str) -> io::Result<bool> {
+    match load::<Plan>(directory(root, id)?.join("plan.json")) {
+        Ok(plan) if plan.id == id => Ok(true),
+        Ok(_) => Err(conflict()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_retry_file(dir: &Path, name: &str) -> io::Result<()> {
+    let path = dir.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && !is_link(&meta) => fs::remove_file(path)?,
+        Ok(_) => return Err(invalid("Unexpected entry in place of a Notes retry file")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+fn clear_retry_files(dir: &Path) -> io::Result<()> {
+    remove_retry_file(dir, "markdown-delivery.json")?;
+    remove_retry_file(dir, "body.json")
 }
 fn lock(root: &Path) -> io::Result<File> {
     let lock = OpenOptions::new()
@@ -245,6 +360,10 @@ fn publish(dir: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
     Ok(())
 }
 fn load<T: serde::de::DeserializeOwned>(path: PathBuf) -> io::Result<T> {
+    let meta = fs::symlink_metadata(&path)?;
+    if !meta.is_file() || is_link(&meta) {
+        return Err(invalid("Expected an ordinary private Notes record"));
+    }
     Ok(serde_json::from_reader(File::open(path)?)?)
 }
 
@@ -256,6 +375,34 @@ struct Plan {
     prefix: String,
     separator: String,
     baseline: Option<Stamp>,
+}
+
+fn load_plan(dir: &Path, id: &str) -> io::Result<Plan> {
+    let plan: Plan = load(dir.join("plan.json"))?;
+    if plan.id != id {
+        return Err(conflict());
+    }
+    Ok(plan)
+}
+
+enum Terminal {
+    Delivered(Stamp),
+    Discarded,
+}
+
+// Only a readable completion receipt or positive discard decision authorizes removing the two known retry files.
+fn terminal(dir: &Path) -> io::Result<Option<Terminal>> {
+    match load(dir.join("done.json")) {
+        Ok(stamp) => return Ok(Some(Terminal::Delivered(stamp))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    match load(dir.join("discarded.json")) {
+        Ok(true) => Ok(Some(Terminal::Discarded)),
+        Ok(false) => Err(invalid("Invalid Notes discard receipt")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Freeze the explicitly selected destination and render date/time against capture start, before recognition. Reopening an existing snapshot never changes it.
@@ -321,9 +468,19 @@ pub fn prepare(
     Ok(path)
 }
 
-/// Exact text staged for the destination, including rendered prefix; survives a conflict, restart, or changes to the recognition result.
+/// Read the private retry copy, including its prefix, while delivery is unconfirmed. A confirmed note lives in the selected Markdown file.
 pub fn text(root: &Path, id: &str) -> io::Result<String> {
-    load(directory(root, id)?.join("body.json"))
+    let dir = directory(root, id)?;
+    let _lock = lock(root)?;
+    load_plan(&dir, id)?;
+    if let Some(state) = terminal(&dir)? {
+        clear_retry_files(&dir)?;
+        return Err(invalid(match state {
+            Terminal::Delivered(_) => "Already delivered; read the selected Markdown file",
+            Terminal::Discarded => "Private Notes retry copy discarded",
+        }));
+    }
+    load(dir.join("body.json"))
 }
 
 fn verify_prefix(path: &Path, expected: Stamp) -> io::Result<()> {
@@ -336,18 +493,38 @@ fn verify_prefix(path: &Path, expected: Stamp) -> io::Result<()> {
 
 /// Deliver the supplied committed text. A retry can pass `None`: the frozen text is authoritative. Failure never removes the source or appends to a different destination.
 pub fn deliver_take(root: &Path, id: &str, transcript: Option<&str>) -> io::Result<PathBuf> {
+    deliver_take_using(root, id, || {
+        transcript.ok_or_else(|| invalid("No committed text to deliver"))
+    })
+}
+
+/// Resolve a transcript only if neither a completion receipt nor a frozen retry copy exists.
+pub fn deliver_take_using<S: AsRef<str>>(
+    root: &Path,
+    id: &str,
+    transcript: impl FnOnce() -> io::Result<S>,
+) -> io::Result<PathBuf> {
     let dir = directory(root, id)?;
     let _lock = lock(root)?;
-    let plan: Plan = load(dir.join("plan.json"))?;
-    if plan.id != id {
-        return Err(conflict());
+    let plan = load_plan(&dir, id)?;
+    if let Some(state) = terminal(&dir)? {
+        clear_retry_files(&dir)?;
+        let Terminal::Delivered(completed) = state else {
+            return Err(invalid("Private Notes retry copy discarded"));
+        };
+        verify_prefix(&plan.path, completed).map_err(|e| {
+            io::Error::new(e.kind(), format!("Already delivered, but the saved destination can no longer be verified: {e}. No new delivery attempted"))
+        })?;
+        return Ok(plan.path);
     }
-    let body: String = match text(root, id) {
+    let body: String = match load(dir.join("body.json")) {
         Ok(saved) => saved,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let source = transcript
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| invalid("No committed text to deliver"))?;
+            let source = transcript()?;
+            let source = source.as_ref();
+            if source.is_empty() {
+                return Err(invalid("No committed text to deliver"));
+            }
             let body = format!("{}{source}", plan.prefix);
             publish(&dir, "body.json", &body)?;
             body
@@ -357,10 +534,6 @@ pub fn deliver_take(root: &Path, id: &str, transcript: Option<&str>) -> io::Resu
     if dir.join("skipped.json").try_exists()? {
         return Err(invalid("Delivery was explicitly skipped; use notes text"));
     }
-    if dir.join("done.json").try_exists()? {
-        verify_prefix(&plan.path, load(dir.join("done.json"))?)?;
-        return Ok(plan.path);
-    }
     let completed = if let Some(baseline) = plan.baseline {
         let mut latest = None;
         for sibling in fs::read_dir(root.join("notes"))? {
@@ -368,6 +541,7 @@ pub fn deliver_take(root: &Path, id: &str, transcript: Option<&str>) -> io::Resu
             if path == dir
                 || !path.join("plan.json").try_exists()?
                 || path.join("skipped.json").try_exists()?
+                || path.join("discarded.json").try_exists()?
             {
                 continue;
             }
@@ -405,7 +579,7 @@ pub fn deliver_take(root: &Path, id: &str, transcript: Option<&str>) -> io::Resu
             verify_prefix(&plan.path, previous)?;
             allowed.push(previous);
         }
-        append(&dir, &plan.path, &plan.separator, &body, Some(&allowed))?
+        append(&dir, &plan.path, &plan.separator, &body, Some(&allowed))?.completed
     } else {
         let parent = plan
             .path
@@ -418,12 +592,19 @@ pub fn deliver_take(root: &Path, id: &str, transcript: Option<&str>) -> io::Resu
         file.write_all(body.as_bytes())?;
         file.as_file().sync_all()?;
         let completed = stamp(file.as_file_mut(), body.len() as u64)?;
-        file.persist_noclobber(&plan.path)?;
+        file.persist_noclobber(&plan.path).map_err(|e| {
+            if e.error.kind() == io::ErrorKind::AlreadyExists {
+                io::Error::new(io::ErrorKind::AlreadyExists, "The note file exists without a completion receipt. Delivery is uncertain; inspect the file and staged text before discarding the retry")
+            } else {
+                e.error
+            }
+        })?;
         #[cfg(unix)]
         File::open(parent)?.sync_all()?;
         completed
     };
     publish(&dir, "done.json", &completed)?;
+    clear_retry_files(&dir)?;
     Ok(plan.path)
 }
 
@@ -439,4 +620,66 @@ pub fn skip(root: &Path, id: &str) -> io::Result<()> {
         publish(&dir, "skipped.json", &true)?;
     }
     Ok(())
+}
+
+/// Explicitly abandon a retry, including conflicted/partially written deliveries. Publish the terminal decision before unlinking either private copy; never modify the external notebook.
+pub fn discard(root: &Path, id: &str) -> io::Result<()> {
+    let dir = directory(root, id)?;
+    let _lock = lock(root)?;
+    load_plan(&dir, id)?;
+    if terminal(&dir)?.is_none() {
+        publish(&dir, "discarded.json", &true)?;
+    }
+    clear_retry_files(&dir)
+}
+
+/// Targeted maintenance for a known take, including legacy completions and interrupted cleanup. An unconfirmed retry is never implicitly discarded.
+pub fn cleanup_confirmed(root: &Path, id: &str) -> io::Result<bool> {
+    let dir = directory(root, id)?;
+    let _lock = lock(root)?;
+    load_plan(&dir, id)?;
+    if terminal(&dir)?.is_none() {
+        return Ok(false);
+    }
+    clear_retry_files(&dir)?;
+    Ok(true)
+}
+
+/// Resume the gap between writing a terminal receipt and removing retry text, also present in workspaces created before those were separate steps. Do not open the external Markdown or change a pending delivery.
+pub fn resume_retry_cleanup(root: &Path) -> io::Result<()> {
+    let managed = resume_managed_cleanup(root);
+    let direct = direct_cleanup::resume(root);
+    managed.and(direct)
+}
+
+fn resume_managed_cleanup(root: &Path) -> io::Result<()> {
+    let notes = root.join("notes");
+    match check_directory(&notes) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    }
+    let mut first_error = None;
+    for entry in fs::read_dir(notes)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|name| name.strip_prefix("note-")) else {
+            continue;
+        };
+        let result = (|| -> io::Result<()> {
+            let dir = directory(root, id)?;
+            if (dir.join("body.json").try_exists()?
+                || dir.join("markdown-delivery.json").try_exists()?)
+                && (dir.join("done.json").try_exists()?
+                    || dir.join("discarded.json").try_exists()?)
+            {
+                // Recheck the plan identity and terminal evidence under the regular Notes lock immediately before unlinking.
+                cleanup_confirmed(root, id)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
