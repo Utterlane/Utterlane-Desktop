@@ -78,6 +78,13 @@ The graphical entry point is the Rust/Iced `utterlane` application. See [Run the
 | Stop, start another take, and receive the result | Verify Stop and the next Start independently of the prior take's final decoding. Check the last words, original destination, retry behavior, and statistics for eligible writing modes. Keep inference and UI timing claims specific to the measured configuration. |
 | Use the HUD, tray, shortcuts and external delivery | Record each native path actually exercised. A private-window test, synthetic target or successful build does not establish physical capture, delivery into a real external app, accessibility, or support on a different display server. See the [platform qualification requirements](SPECIFICATIONS.md#m7--platform-qualification). |
 
+**Open M4 source-release checks:** The headless results above do not close these checks. Record the fix and passing evidence on the integrated candidate before publishing it.
+
+- **Notes and session-only results:** Force a Notes delivery failure with text retention off. Check what remains in private retry storage as well as what reached the selected notebook; retry must not leave an unauthorized copy or append twice. While the session is open, reach a session-only result through the ordinary workspace and copy or explicitly export it without creating a History entry.
+- **Stop before the first frame:** Request Stop while input is still opening. A late device callback must not restart capture or attach frames to the next take. Report whether any input actually arrived.
+- **Quit during inference or with an explicit export queued:** Check the saved source after relaunch and inspect the user-selected export destination. Account for the export request before exit; verify its reported outcome against the file that was actually written.
+- **Legacy consent:** An unversioned standalone take or valid v1 receipt has no verifiable Start policy. Keep the existing CLI History-off refusal for it. The exception is explicit `transcribe TAKE_ID` for a verified audio-only take with recoverable audio; a pre-existing job must also satisfy the CLI's stored-policy check. A missing, damaged or downgraded v2 receipt cannot establish Start consent. See the [CLI regressions](crates/desktop/tests/capture_consent.rs).
+
 ## Publishing each milestone
 
 1. Name the outcome, intended paths, accountable integration writer and tested candidate. Work on an isolated branch based on a freshly verified `origin/main`. Review an existing component before reuse; bring only the intended changes. Preserve the approved mockup and upstream notices.
