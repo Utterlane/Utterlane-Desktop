@@ -1,5 +1,8 @@
 //! Independent live routes. Journals use the ordinary capture store and are recoverable even if the group metadata is lost. Only the first selected route feeds live recognition.
 
+#[path = "tracks/release.rs"]
+pub mod release;
+
 use super::{
     CaptureSource, EngineSelection, HourlyReminder, InputError, InputFormat, InputStatus, PcmSink,
     RecordingAwareness, RunningTake, Take, publish_new,

@@ -6,6 +6,8 @@ Utterlane turns speech into text people can use where they are already working. 
 
 ## What must a user be able to do?
 
+The storage and jobs checkpoint supplies independent text and audio lifetimes for managed jobs. A person can receive the plain result before optional speaker labeling, and a completed job stays completed after its text expires. The library provides these building blocks; scheduling expiry, archiving and safe journal release in the ordinary workspace remains part of M5 and M6.
+
 | Milestone | Person and journey | Outcome that matters |
 | --- | --- | --- |
 | M1 · Read and try the design | A contributor opens a clean checkout and follows the product, design and implementation references. | The interactive reference opens offline; required behavior, proposed recovery UI and native evidence are clearly distinguished. |
