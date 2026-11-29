@@ -251,6 +251,16 @@ impl Store {
     pub fn discard_checked(
         &self,
         id: &str,
+        verify: impl FnMut(Option<u32>, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.discard_checked_bounded(id, usize::MAX, verify)
+    }
+
+    /// A sealed release can bound the inventory by its original part count, including on a retry where the index has already been detached.
+    pub fn discard_checked_bounded(
+        &self,
+        id: &str,
+        max_parts: usize,
         mut verify: impl FnMut(Option<u32>, &Path) -> io::Result<()>,
     ) -> io::Result<()> {
         let path = self.path(id)?;
@@ -266,7 +276,7 @@ impl Store {
         }
         let marker = dir.join(parts::DISCARD_MARK);
         let has_index = path.try_exists()?;
-        let entries = parts::files(&dir, !has_index)?;
+        let entries = parts::files(&dir, !has_index, max_parts)?;
         for (n, file) in &entries {
             verify(Some(*n), file)?;
         }
@@ -332,11 +342,16 @@ fn redirected(meta: &fs::Metadata) -> bool {
 
 /// Current versions of every owned WAV part, for binding a replay or release to a specific capture. A v1 inline journal has no part files. Call under the application's capture namespace or an existing reader lease when a stable snapshot is needed.
 pub fn part_files(root: &Path, id: &str) -> io::Result<Vec<PathBuf>> {
+    part_files_bounded(root, id, usize::MAX)
+}
+
+/// Like `part_files`, but fail before collecting more entries than the caller's evidence budget. Never return a truncated inventory.
+pub fn part_files_bounded(root: &Path, id: &str, limit: usize) -> io::Result<Vec<PathBuf>> {
     if !valid_id(id) {
         return Err(invalid("invalid capture ID"));
     }
     Ok(
-        parts::files(&root.join(format!("capture-{id}.parts")), false)?
+        parts::files(&root.join(format!("capture-{id}.parts")), false, limit)?
             .into_iter()
             .map(|(_, path)| path)
             .collect(),

@@ -31,7 +31,7 @@ fn part_number(name: &std::ffi::OsStr) -> Option<u32> {
 }
 
 /// Only canonical numbered WAV names belong to the capture. Do not follow links or remove unrecognized contents even after explicit discard.
-pub(super) fn files(dir: &Path, discarding: bool) -> io::Result<Vec<(u32, PathBuf)>> {
+pub(super) fn files(dir: &Path, discarding: bool, limit: usize) -> io::Result<Vec<(u32, PathBuf)>> {
     if !directory_exists(dir)? {
         return Ok(Vec::new());
     }
@@ -45,6 +45,9 @@ pub(super) fn files(dir: &Path, discarding: bool) -> io::Result<Vec<(u32, PathBu
         }
         let number = part_number(&name)
             .ok_or_else(|| invalid("unrecognized entry in capture part directory"))?;
+        if parts.len() == limit {
+            return Err(invalid("capture part inventory exceeds the evidence limit"));
+        }
         parts.push((number, entry.path()));
     }
     parts.sort_unstable_by_key(|(n, _)| *n);

@@ -979,9 +979,15 @@ impl Service {
             }
             Err(e) => self.notice(format!("Transcription queue unavailable: {e}")),
         }
-        match release::pending(self.root()) {
-            Ok(keys) => {
-                for key in keys {
+        match release::scan_pending(self.root()) {
+            Ok(pending) => {
+                if pending.unavailable != 0 {
+                    self.notice(format!(
+                        "Could not verify pending journal releases: {} unavailable. Their recovery data was retained.",
+                        pending.unavailable
+                    ));
+                }
+                for key in pending.keys {
                     let job = format!("take-{}", key.take_id());
                     self.release_keys.insert(job.clone(), key);
                     // Resume only previously persisted confirmations. Startup never synthesizes a delivery from a job's existence.
