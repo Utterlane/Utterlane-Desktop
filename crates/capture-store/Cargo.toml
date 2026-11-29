@@ -1,0 +1,11 @@
+[package]
+name = "capture-store"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.89"
+publish = false
+description = "Local, crash-recoverable PCM and transcript storage for Utterlane Desktop"
+
+[lib]
+path = "src/lib.rs"

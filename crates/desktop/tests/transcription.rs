@@ -1,0 +1,254 @@
+use capture_store::{PcmFormat, Store};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+use tempfile::tempdir;
+use utterlane_desktop::{
+    settings::Settings,
+    transcription::{EngineSelection, JobStatus, JobStore, discover, run_command},
+    vocabulary::Vocabulary,
+};
+
+fn selection(root: &Path) -> EngineSelection {
+    EngineSelection {
+        executable: root.join("missing.exe"),
+        model: root.join("missing.gguf"),
+        language: None,
+    }
+}
+
+#[test]
+fn corrupt_result_is_inspectable_and_retry_reaches_the_engine_without_losing_evidence() {
+    let dir = tempdir().unwrap();
+    let store = JobStore::open(dir.path()).unwrap();
+    let job = store
+        .enqueue_take("retained", &selection(dir.path()))
+        .unwrap();
+    let receipt = dir
+        .path()
+        .join("transcription-jobs")
+        .join(&job.id)
+        .join("result.json");
+    for damaged in [
+        b"{".as_slice(),
+        br#"{"raw":"","corrected":"","recovery_warning":null}"#,
+    ] {
+        fs::write(&receipt, damaged).unwrap();
+        let listing = store.scan().unwrap();
+        assert_eq!(listing.jobs.len(), 1);
+        assert_ne!(listing.jobs[0].status, JobStatus::Completed);
+        assert!(store.result(&job.id).is_err());
+        let err = store
+            .run(&job.id, &Vocabulary::new(&[]).unwrap())
+            .unwrap_err();
+        assert!(err.to_string().contains("Locate selected file"), "{err}");
+        assert_eq!(fs::read(&receipt).unwrap(), damaged);
+    }
+}
+
+#[test]
+fn interrupted_export_is_cleaned_only_after_its_worker_releases_the_lock() {
+    let dir = tempdir().unwrap();
+    let jobs = JobStore::open(dir.path()).unwrap();
+    let take = jobs.enqueue_take("owned", &selection(dir.path())).unwrap();
+    let private = dir.path().join("transcription-jobs").join(&take.id);
+    let lock = fs::File::create(private.join("worker.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let scratch = private.join("working.wav");
+    fs::write(&scratch, b"synthetic partial export").unwrap();
+    assert_eq!(
+        jobs.run(&take.id, &Vocabulary::new(&[]).unwrap())
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(jobs.list().unwrap().len(), 1);
+    assert!(scratch.exists());
+    drop(lock);
+    let broken = dir.path().join("transcription-jobs").join("take-broken");
+    fs::create_dir(&broken).unwrap();
+    fs::write(broken.join("job.json"), b"{").unwrap();
+    let listed = jobs.scan().unwrap();
+    assert_eq!(listed.jobs.len(), 1);
+    assert_eq!(listed.unavailable.len(), 1);
+    assert_eq!(listed.unavailable[0].0, "take-broken");
+    assert!(!scratch.exists());
+}
+
+fn wav(root: &Path, path: &Path) {
+    let captures = Store::open(root).unwrap();
+    let mut recorder = captures
+        .start(
+            "fixture",
+            PcmFormat {
+                sample_rate: 16_000,
+                channels: 1,
+            },
+        )
+        .unwrap();
+    recorder.append_pcm(&[0; 128]).unwrap();
+    recorder.finish().unwrap();
+    captures
+        .recover("fixture")
+        .unwrap()
+        .write_wav(&mut fs::File::create(path).unwrap())
+        .unwrap();
+}
+
+#[test]
+fn discovery_checks_contents_reports_skips_and_does_not_follow_links() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("inputs");
+    let nested = input.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    let good = nested.join("voice.WAV");
+    wav(dir.path(), &good);
+    fs::write(input.join("wrong.wav"), b"not wave").unwrap();
+    fs::write(input.join("not-an-import.mp3"), b"MPEG").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&input, nested.join("loop")).unwrap();
+    let found = discover(&input).unwrap();
+    assert_eq!(found.files.len(), 1);
+    assert_eq!(
+        found.files[0].canonicalize().unwrap(),
+        good.canonicalize().unwrap()
+    );
+    assert_eq!(found.skipped.len(), if cfg!(unix) { 3 } else { 2 });
+}
+
+#[test]
+fn failed_jobs_remain_pending_with_selections_and_sources_after_restart() {
+    let dir = tempdir().unwrap();
+    let wav_path = dir.path().join("example.wav");
+    wav(dir.path(), &wav_path);
+    let original = fs::read(&wav_path).unwrap();
+    let config = selection(dir.path());
+    let jobs = JobStore::open(dir.path()).unwrap();
+    let file = jobs.enqueue_file(&wav_path, &config).unwrap();
+    let take = jobs.enqueue_take("fixture", &config).unwrap();
+    let vocabulary = Vocabulary::new(&[]).unwrap();
+    for job in [&file, &take] {
+        assert!(jobs.run(&job.id, &vocabulary).is_err());
+        assert!(jobs.result(&job.id).unwrap().is_none());
+    }
+    drop(jobs);
+    let jobs = JobStore::open(dir.path()).unwrap();
+    let pending = jobs.list().unwrap();
+    assert_eq!(pending.len(), 2);
+    assert!(
+        pending
+            .iter()
+            .all(|j| j.status == JobStatus::Pending && j.selection == config)
+    );
+    assert_eq!(jobs.enqueue_take("fixture", &config).unwrap().id, take.id);
+    assert_eq!(fs::read(wav_path).unwrap(), original);
+    assert_eq!(
+        Store::open(dir.path())
+            .unwrap()
+            .recover("fixture")
+            .unwrap()
+            .summary()
+            .frames,
+        128
+    );
+    assert!(jobs.get("../escape").is_err());
+}
+
+#[test]
+#[ignore = "requires explicit local CrispASR, GGUF and public JFK fixture"]
+fn recognizes_file_and_recovered_take_once_preserving_raw_and_corrected_results() {
+    let dir = tempdir().unwrap();
+    let var = |k| PathBuf::from(env::var_os(k).unwrap());
+    let path = var("UTTERLANE_TEST_JFK_WAV");
+    let config = EngineSelection {
+        executable: var("UTTERLANE_TEST_CRISPASR"),
+        model: var("UTTERLANE_TEST_GGUF"),
+        language: None,
+    };
+    let source = fs::read(&path).unwrap();
+    let data = source.windows(4).position(|x| x == b"data").unwrap();
+    let len = u32::from_le_bytes(source[data + 4..data + 8].try_into().unwrap()) as usize;
+    let samples: Vec<_> = source[data + 8..data + 8 + len]
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    let captures = Store::open(dir.path()).unwrap();
+    let mut take = captures
+        .start(
+            "speech",
+            PcmFormat {
+                sample_rate: 16_000,
+                channels: 1,
+            },
+        )
+        .unwrap();
+    take.append_pcm(&samples).unwrap();
+    drop(take); // An unexpected exit left the authoritative recording unfinished.
+    let jobs = JobStore::open(dir.path()).unwrap();
+    let imported = dir.path().join("folder");
+    fs::create_dir(&imported).unwrap();
+    let external = imported.join("public speech.wav");
+    fs::copy(&path, &external).unwrap();
+    fs::write(imported.join("unsupported.txt"), b"skip").unwrap();
+    let file = jobs
+        .enqueue_file(&external, &selection(dir.path()))
+        .unwrap();
+    let saved = jobs.enqueue_take("speech", &config).unwrap();
+    let vocab = || Vocabulary::new(&[("Americans".into(), "Americans [reviewed]".into())]).unwrap();
+    let preferences = Settings {
+        engine: Some(config.executable.clone()),
+        model: Some(config.model.clone()),
+        vocabulary: vec![("Americans".into(), "Americans [reviewed]".into())],
+        ..Settings::default()
+    };
+    run_command(
+        dir.path(),
+        &preferences,
+        "import",
+        &[imported.to_str().unwrap().into()],
+    )
+    .unwrap();
+    let recognized = jobs.result(&file.id).unwrap().unwrap();
+    assert!(recognized.corrected.contains("[reviewed]"));
+    let recovered = jobs
+        .spawn(&saved.id, vocab())
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap();
+    assert!(recognized.raw.to_lowercase().contains("fellow americans"));
+    assert!(recovered.corrected.contains("Americans [reviewed]"));
+    assert_eq!(recognized.raw, recovered.raw);
+    assert!(!recovered.raw.contains("[reviewed]"));
+    assert!(recovered.recovery_warning.is_some());
+    let no_models = Settings::default();
+    run_command(dir.path(), &no_models, "jobs", &[]).unwrap();
+    run_command(dir.path(), &no_models, "transcribe", &["speech".into()]).unwrap();
+    run_command(
+        dir.path(),
+        &no_models,
+        "result",
+        std::slice::from_ref(&saved.id),
+    )
+    .unwrap();
+    let reopened = JobStore::open(dir.path()).unwrap();
+    let same = reopened
+        .enqueue_take("speech", &selection(dir.path()))
+        .unwrap();
+    assert_eq!(same.id, saved.id);
+    assert_eq!(same.status, JobStatus::Completed);
+    assert_eq!(
+        reopened
+            .run(&same.id, &Vocabulary::new(&[]).unwrap())
+            .unwrap(),
+        recovered
+    );
+    assert_eq!(reopened.result(&same.id).unwrap().unwrap(), recovered);
+    assert_eq!(reopened.list().unwrap().len(), 2);
+    assert_eq!(fs::read(path).unwrap(), source);
+    assert_eq!(
+        captures.recover("speech").unwrap().summary().frames,
+        samples.len() as u64
+    );
+}

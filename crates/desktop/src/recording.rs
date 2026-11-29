@@ -1,0 +1,603 @@
+//! Desktop capture and recovery. `root` is the existing private directory for the capture store. Run device setup, Stop, journal discovery, transcript replay and export off the GUI thread.
+
+use crate::{
+    live::{Live, LiveMonitor},
+    transcription::EngineSelection,
+};
+use capture_store::{PcmFormat, Record, Recorder, State, Store, Summary, Tail};
+use std::{
+    fs, io,
+    path::Path,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
+};
+pub use utterlane_audio_input::{CaptureSource, InputFormat, InputStatus};
+use utterlane_audio_input::{InputSession, start_source};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Evidence {
+    Completed,
+    Interrupted,
+    Empty,
+    /// Header damage (no summary), or damage after a validated prefix (summary available).
+    Damaged,
+    Busy,
+    /// I/O or access failure; do not infer that the journal is empty or corrupt.
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Take {
+    pub id: String,
+    pub evidence: Evidence,
+    pub summary: Option<Summary>,
+    pub detail: Option<String>,
+}
+
+impl Take {
+    pub fn can_export(&self) -> bool {
+        self.summary.is_some_and(|s| s.frames > 0)
+    }
+    /// Eligibility for an explicit action. The store rechecks ownership at deletion time.
+    pub fn can_discard(&self) -> bool {
+        !matches!(self.evidence, Evidence::Busy | Evidence::Unavailable)
+    }
+
+    fn from_summary(id: String, summary: Summary) -> Self {
+        let evidence = if matches!(summary.tail, Tail::Damaged(_)) {
+            Evidence::Damaged
+        } else if summary.frames == 0 {
+            Evidence::Empty
+        } else if summary.state == State::Completed {
+            Evidence::Completed
+        } else {
+            Evidence::Interrupted
+        };
+        let detail = match summary.tail {
+            Tail::Clean => None,
+            Tail::Short(bytes) => Some(format!(
+                "{bytes} bytes in an incomplete final record were retained and excluded from replay"
+            )),
+            Tail::Damaged(bytes) => Some(format!(
+                "{bytes} bytes following the validated prefix were retained and excluded from replay"
+            )),
+        };
+        Self {
+            id,
+            evidence,
+            summary: Some(summary),
+            detail,
+        }
+    }
+}
+
+fn inspect_in(store: &Store, id: String) -> Take {
+    match store.recover(&id) {
+        Ok(recovered) => Take::from_summary(id, recovered.summary()),
+        Err(error) => {
+            let evidence = match error.kind() {
+                io::ErrorKind::WouldBlock => Evidence::Busy,
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => Evidence::Damaged,
+                _ => Evidence::Unavailable,
+            };
+            Take {
+                id,
+                evidence,
+                summary: None,
+                detail: Some(error.to_string()),
+            }
+        }
+    }
+}
+
+/// Return one row per discovered ID. An unreadable, damaged or busy journal does not prevent inspection of its neighbors.
+pub fn discover(root: &Path) -> io::Result<Vec<Take>> {
+    let store = Store::open(root)?;
+    Ok(store
+        .discover()?
+        .into_iter()
+        .map(|id| inspect_in(&store, id))
+        .collect())
+}
+
+pub fn inspect(root: &Path, id: &str) -> io::Result<Take> {
+    Ok(inspect_in(&Store::open(root)?, id.to_owned()))
+}
+
+/// Read committed text on demand, in commit order. Frame ranges use the recorded source clock. Startup discovery needs only the count; it does not load every transcript.
+pub fn visit_segments(
+    root: &Path,
+    id: &str,
+    mut visitor: impl FnMut(u64, u64, &str) -> io::Result<()>,
+) -> io::Result<()> {
+    Store::open(root)?.recover(id)?.visit(|record| {
+        if let Record::Segment {
+            start_frame,
+            end_frame,
+            text,
+        } = record
+        {
+            visitor(start_frame, end_frame, text)?;
+        }
+        Ok(())
+    })
+}
+
+/// Export only verified frames. Publish once in the destination directory after a successful write and file sync; never overwrite another file, including one created by a racing export.
+pub fn export_wav(root: &Path, id: &str, destination: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(destination) {
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut capture = Store::open(root)?.recover(id)?;
+    if capture.summary().frames == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no recoverable audio frames to export",
+        ));
+    }
+    publish_new(destination, |file| capture.write_wav(file))
+}
+
+fn publish_new(
+    destination: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    write(staged.as_file_mut())?;
+    staged.as_file().sync_all()?;
+    staged.persist_noclobber(destination)?;
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+/// Explicit user action only. Leaving recovery or failing export does not call this.
+pub fn discard(root: &Path, id: &str) -> io::Result<()> {
+    Store::open(root)?.discard(id)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecordingWarning {
+    NoWords,
+    LowVolume,
+}
+
+impl RecordingWarning {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NoWords => {
+                "No sound detected, please check your microphone or audio capture settings."
+            }
+            Self::LowVolume => {
+                "Microphone or captured audio volume is low or silent, please increase volume or get closer to improve transcription quality."
+            }
+        }
+    }
+}
+
+/// Both durations use the same take-relative clock. Input levels are the chronological 25 ms RMS observations from `InputSession::levels`.
+pub fn recording_warning(
+    elapsed: Duration,
+    last_word: Option<Duration>,
+    levels: &[u8],
+) -> Option<RecordingWarning> {
+    if elapsed.saturating_sub(last_word.unwrap_or_default()) >= Duration::from_secs(5) {
+        return Some(RecordingWarning::NoWords);
+    }
+    // Require measured quiet (about -40 dBFS or below) across the most recent 300 ms; ordinary gaps within a syllable should not flash a warning.
+    if last_word.is_some()
+        && !levels.is_empty()
+        && levels.iter().rev().take(12).all(|&level| level <= 33)
+    {
+        return Some(RecordingWarning::LowVolume);
+    }
+    None
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RecordingAwareness {
+    /// Up to 64 actual RMS levels, oldest first, in 0..=100 (-60..0 dBFS). Empty means no fresh observation.
+    pub levels: Vec<u8>,
+    pub warning: Option<RecordingWarning>,
+}
+
+#[derive(Default)]
+struct WordClock {
+    started: OnceLock<Instant>,
+    // Zero means no words yet. Keep time only; no transcript, audio or device identity is shared with the HUD through this channel.
+    last_nanos_plus_one: AtomicU64,
+}
+
+impl WordClock {
+    fn start(&self) -> Instant {
+        *self.started.get_or_init(Instant::now)
+    }
+
+    fn received(&self) {
+        let nanos = u64::try_from(self.start().elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.last_nanos_plus_one
+            .store(nanos.saturating_add(1), Ordering::Relaxed);
+    }
+
+    fn last_word(&self) -> Option<Duration> {
+        self.last_nanos_plus_one
+            .load(Ordering::Relaxed)
+            .checked_sub(1)
+            .map(Duration::from_nanos)
+    }
+}
+
+#[derive(Default)]
+struct HourlyReminder {
+    last_hour: u64,
+}
+
+impl HourlyReminder {
+    fn poll(&mut self, elapsed: Duration, enabled: bool) -> Option<u64> {
+        let completed = elapsed.as_secs() / 3600;
+        if completed <= self.last_hour {
+            return None;
+        }
+        self.last_hour = completed;
+        enabled.then_some(completed)
+    }
+}
+
+/// Writable end of one take. The first real PCM block supplies its format. There is no synthetic rate, silence, extra queue, or finish-on-drop.
+pub struct PcmSink {
+    store: Store,
+    id: String,
+    active: Option<(PcmFormat, Recorder)>,
+    frames: u64,
+    segments: u64,
+    failed: bool,
+    live: Option<Live>,
+    words: Arc<WordClock>,
+}
+
+impl PcmSink {
+    pub fn new(root: &Path, id: &str) -> io::Result<Self> {
+        Ok(Self {
+            store: Store::open(root)?,
+            id: id.to_owned(),
+            active: None,
+            frames: 0,
+            segments: 0,
+            failed: false,
+            live: None,
+            words: Arc::new(WordClock::default()),
+        })
+    }
+
+    pub fn new_with_live(root: &Path, id: &str, selection: EngineSelection) -> io::Result<Self> {
+        let mut sink = Self::new(root, id)?;
+        sink.live = Some(Live::start(selection));
+        Ok(sink)
+    }
+
+    pub fn live_monitor(&self) -> Option<LiveMonitor> {
+        self.live.as_ref().map(|live| live.monitor.clone())
+    }
+
+    /// Apply already-computed live results on the sole journal writer. This may synchronize a segment to disk; it never waits for inference. Normal audio callbacks drive this automatically via the storage consumer.
+    pub fn poll_live(&mut self) {
+        if let Some(mut live) = self.live.take() {
+            live.drain(|s| self.commit_segment(s.start_frame, s.end_frame, &s.text));
+            self.live = Some(live);
+        }
+    }
+
+    /// Used directly by the bounded audio-input consumer worker. `Ok` means every sample in this block has been committed. An error terminates this sink; a later block cannot bridge missing audio.
+    pub fn accept(&mut self, format: InputFormat, samples: &[i16]) -> io::Result<()> {
+        self.ensure_healthy()?;
+        let result = self.write_pcm(format, samples);
+        if result.is_err() {
+            self.failed = true;
+        } else if self.live.is_some() {
+            self.poll_live();
+            if let Some(live) = &mut self.live {
+                live.offer(format, self.frames, samples);
+            }
+        }
+        result
+    }
+
+    fn ensure_healthy(&self) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other(
+                "capture stopped; inspect the retained prefix",
+            ));
+        }
+        Ok(())
+    }
+
+    fn write_pcm(&mut self, format: InputFormat, samples: &[i16]) -> io::Result<()> {
+        let format = PcmFormat {
+            sample_rate: format.sample_rate,
+            channels: format.channels,
+        };
+        let (original, recorder) = match &mut self.active {
+            Some(active) => active,
+            None => self
+                .active
+                .insert((format, self.store.start(&self.id, format)?)),
+        };
+        if *original != format {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "microphone format changed during this take",
+            ));
+        }
+        self.frames = recorder.append_pcm(samples)?;
+        Ok(())
+    }
+
+    pub fn commit_segment(
+        &mut self,
+        start_frame: u64,
+        end_frame: u64,
+        text: &str,
+    ) -> io::Result<()> {
+        self.ensure_healthy()?;
+        let (_, recorder) = self.active.as_mut().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "no audio has been committed")
+        })?;
+        recorder.commit_segment(start_frame, end_frame, text)?;
+        self.segments += 1;
+        if text.chars().any(char::is_alphanumeric) {
+            self.words.received();
+        }
+        Ok(())
+    }
+
+    /// Called only after native input successfully stopped and drained. Does not rescan a long recording merely to report this writer's known committed counts.
+    pub fn finish(mut self) -> io::Result<Take> {
+        self.poll_live();
+        drop(self.live.take());
+        self.ensure_healthy()?;
+        let (format, recorder) = self
+            .active
+            .ok_or_else(|| io::Error::other("capture stopped before the first block"))?;
+        recorder.finish()?;
+        Ok(Take::from_summary(
+            self.id,
+            Summary {
+                format,
+                frames: self.frames,
+                segments: self.segments,
+                state: State::Completed,
+                tail: Tail::Clean,
+            },
+        ))
+    }
+}
+
+/// Native controller. `start` can return before the first sample; report recording only when `status()` is `Ready`. Dropping the controller drains native input without writing an explicit Stop marker.
+#[must_use = "dropping the handle ends microphone capture"]
+pub struct RunningTake {
+    input: InputSession,
+    sink: Arc<Mutex<PcmSink>>,
+    live: Option<LiveMonitor>,
+    words: Arc<WordClock>,
+    wall_start: SystemTime,
+    reminder: HourlyReminder,
+}
+
+fn worker_failed() -> io::Error {
+    io::Error::other("capture storage worker panicked; inspect retained audio")
+}
+
+impl RunningTake {
+    pub fn start(root: &Path, id: &str, mic: Option<&str>) -> io::Result<Self> {
+        Self::start_source(root, id, CaptureSource::Input(mic.map(str::to_owned)), None)
+    }
+
+    /// Explicit opt-in for dictation or a meeting. Missing/incompatible models disable captions only, and do not gate microphone startup.
+    pub fn start_with_live(
+        root: &Path,
+        id: &str,
+        mic: Option<&str>,
+        selection: EngineSelection,
+    ) -> io::Result<Self> {
+        Self::start_source(
+            root,
+            id,
+            CaptureSource::Input(mic.map(str::to_owned)),
+            Some(selection),
+        )
+    }
+
+    pub fn live_monitor(&self) -> Option<LiveMonitor> {
+        self.live.clone()
+    }
+
+    /// Capture one explicit input or playback endpoint, with optional independent live recognition.
+    pub fn start_source(
+        root: &Path,
+        id: &str,
+        source: CaptureSource,
+        selection: Option<EngineSelection>,
+    ) -> io::Result<Self> {
+        let sink = match selection {
+            Some(selection) => PcmSink::new_with_live(root, id, selection)?,
+            None => PcmSink::new(root, id)?,
+        };
+        let live = sink.live_monitor();
+        let words = sink.words.clone();
+        let sink = Arc::new(Mutex::new(sink));
+        let writer = Arc::clone(&sink);
+        let input = start_source(source, move |format, samples| {
+            writer
+                .lock()
+                .map_err(|_| worker_failed().to_string())?
+                .accept(format, samples)
+                .map_err(|e| e.to_string())
+        })
+        .map_err(io::Error::other)?;
+        // A slow device open or permission prompt is not part of a live take.
+        words.start();
+        Ok(Self {
+            input,
+            sink,
+            live,
+            words,
+            wall_start: SystemTime::now(),
+            reminder: HourlyReminder::default(),
+        })
+    }
+
+    /// Nonblocking; `Ready` is reported by audio-input after the consumer has returned success.
+    pub fn status(&self) -> InputStatus {
+        self.input.status()
+    }
+    pub fn accepted_frames(&self) -> u64 {
+        self.input.accepted_frames()
+    }
+
+    /// Current live-take evidence; reading this never locks the journal writer or copies a transcript.
+    pub fn awareness(&self) -> RecordingAwareness {
+        if matches!(self.status(), InputStatus::Failed(_)) {
+            return RecordingAwareness::default();
+        }
+        let levels = self.input.levels();
+        let warning = recording_warning(
+            self.words.start().elapsed(),
+            self.words.last_word(),
+            &levels,
+        );
+        RecordingAwareness { levels, warning }
+    }
+
+    /// Poll even while hidden or disabled. Stop consumes the take and its timer. Missed hours yield a single current hour, without transcript content.
+    pub fn take_hourly_reminder(&mut self, enabled: bool) -> Option<u64> {
+        if self.status() != InputStatus::Ready {
+            return None;
+        }
+        // Instant may exclude system suspend on some hosts. Wall elapsed includes it; a backward clock correction cannot repeat a notification.
+        let elapsed = self
+            .wall_start
+            .elapsed()
+            .unwrap_or_default()
+            .max(self.words.start().elapsed());
+        self.reminder.poll(elapsed, enabled)
+    }
+
+    /// May wait for the current storage write; call on a recognition/storage worker, not a device or GUI callback.
+    pub fn commit_segment(&self, start_frame: u64, end_frame: u64, text: &str) -> io::Result<()> {
+        self.sink
+            .lock()
+            .map_err(|_| worker_failed())?
+            .commit_segment(start_frame, end_frame, text)
+    }
+
+    pub fn stop(self) -> io::Result<Take> {
+        // On source loss/overrun/storage failure, leave the valid prefix interrupted. Never mask a device error by sealing a partially drained session as complete.
+        self.input.stop().map_err(io::Error::other)?;
+        let sink = Arc::try_unwrap(self.sink)
+            .map_err(|_| io::Error::other("capture worker is still attached"))?;
+        sink.into_inner().map_err(|_| worker_failed())?.finish()
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn failure_after_partial_write_publishes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("chosen.wav");
+        let error = publish_new(&destination, |staged| {
+            staged.write_all(b"partial audio")?;
+            assert!(!destination.exists());
+            Err(io::ErrorKind::StorageFull.into())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn file_created_by_someone_else_while_streaming_wins_the_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("chosen.wav");
+        let error = publish_new(&destination, |staged| {
+            staged.write_all(b"exported audio")?;
+            fs::write(&destination, b"other file")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(destination).unwrap(), b"other file");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod awareness_tests {
+    use super::*;
+
+    #[test]
+    fn only_new_words_reset_the_deadline_and_only_measured_quiet_triggers_low_volume() {
+        let secs = Duration::from_secs;
+        let warning = recording_warning;
+        assert_eq!(warning(secs(4), None, &[0]), None);
+        assert_eq!(
+            warning(secs(5), None, &[100]),
+            Some(RecordingWarning::NoWords)
+        );
+        assert_eq!(
+            warning(secs(9), Some(secs(5)), &[0, 15]),
+            Some(RecordingWarning::LowVolume)
+        );
+        assert_eq!(warning(secs(9), Some(secs(5)), &[]), None);
+        assert_eq!(warning(secs(9), Some(secs(5)), &[90, 0]), None);
+        assert_eq!(
+            warning(secs(10), Some(secs(5)), &[100]),
+            Some(RecordingWarning::NoWords)
+        );
+    }
+
+    #[test]
+    fn take_updates_word_time_only_for_a_successful_segment_with_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = PcmSink::new(dir.path(), "awareness").unwrap();
+        sink.accept(
+            InputFormat {
+                sample_rate: 16_000,
+                channels: 1,
+            },
+            &[10; 32],
+        )
+        .unwrap();
+        sink.commit_segment(0, 8, "…").unwrap();
+        assert_eq!(sink.words.last_word(), None);
+        assert!(sink.commit_segment(8, 50, "invalid").is_err());
+        assert_eq!(sink.words.last_word(), None);
+        sink.commit_segment(8, 16, "発話").unwrap();
+        assert!(sink.words.last_word().is_some());
+    }
+
+    #[test]
+    fn hourly_reminders_coalesce_across_suspension_and_reset_for_the_next_take() {
+        let mut reminder = HourlyReminder::default();
+        let secs = Duration::from_secs;
+        assert_eq!(reminder.poll(secs(3599), true), None);
+        assert_eq!(reminder.poll(secs(3600), true), Some(1));
+        assert_eq!(reminder.poll(secs(3601), true), None);
+        assert_eq!(reminder.poll(secs(4 * 3600 + 42), true), Some(4));
+        assert_eq!(reminder.poll(secs(4 * 3600 + 43), true), None);
+        assert_eq!(reminder.poll(secs(5 * 3600), false), None);
+        assert_eq!(reminder.poll(secs(5 * 3600 + 1), true), None);
+        assert_eq!(HourlyReminder::default().poll(secs(2), true), None);
+    }
+}

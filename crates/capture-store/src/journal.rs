@@ -1,0 +1,239 @@
+//! Journal v1. All integers are little-endian. The 18-byte header is `ULCS16L1`, sample rate (u32), channel count (u16), IEEE CRC-32 over the preceding 14 bytes. PCM is interleaved signed 16-bit little-endian; a frame contains one sample per channel.
+//!
+//! Each record is kind (u8), payload length (u32), payload, IEEE CRC-32 over kind + length + payload. Kind 1 is whole PCM frames, kind 2 is [inclusive start frame (u64), exclusive end frame (u64), UTF-8 text], kind 3 is a zero-length stop. EOF without a valid stop denotes interruption. The bounded length limits memory even for malformed input; a damaged or partial record never authorizes skipping forward.
+
+use crate::{PcmFormat, Record, State, Summary, Tail, invalid};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+
+pub(super) const HEADER_LEN: u64 = 18;
+pub(super) const MAX_PAYLOAD: usize = 1024 * 1024;
+pub(super) const PCM: u8 = 1;
+pub(super) const SEGMENT: u8 = 2;
+pub(super) const STOP: u8 = 3;
+
+const MAGIC: &[u8; 8] = b"ULCS16L1";
+const CRC_TABLE: [u32; 256] = {
+    let mut values = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut value = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            value = if value & 1 == 1 {
+                (value >> 1) ^ 0xedb8_8320
+            } else {
+                value >> 1
+            };
+            bit += 1;
+        }
+        values[i] = value;
+        i += 1;
+    }
+    values
+};
+
+fn checksum(parts: &[&[u8]]) -> u32 {
+    let mut crc = u32::MAX;
+    for part in parts {
+        for &byte in *part {
+            crc = (crc >> 8) ^ CRC_TABLE[((crc as u8) ^ byte) as usize];
+        }
+    }
+    !crc
+}
+
+pub(super) fn write_header(file: &mut File, format: PcmFormat) -> io::Result<()> {
+    let mut prefix = [0; 14];
+    prefix[..8].copy_from_slice(MAGIC);
+    prefix[8..12].copy_from_slice(&format.sample_rate.to_le_bytes());
+    prefix[12..].copy_from_slice(&format.channels.to_le_bytes());
+    file.write_all(&prefix)?;
+    file.write_all(&checksum(&[&prefix]).to_le_bytes())?;
+    file.sync_all()
+}
+
+pub(super) fn read_header(file: &mut File) -> io::Result<PcmFormat> {
+    let mut header = [0; HEADER_LEN as usize];
+    file.read_exact(&mut header)?;
+    if &header[..8] != MAGIC || header[14..] != checksum(&[&header[..14]]).to_le_bytes() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid or unsupported capture header",
+        ));
+    }
+    let format = PcmFormat {
+        sample_rate: u32::from_le_bytes(header[8..12].try_into().unwrap()),
+        channels: u16::from_le_bytes(header[12..14].try_into().unwrap()),
+    };
+    format
+        .validate()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(format)
+}
+
+pub(super) fn append(file: &mut File, kind: u8, payload: &[u8]) -> io::Result<()> {
+    let mut prefix = [kind; 5];
+    prefix[1..].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    file.write_all(&prefix)?;
+    file.write_all(payload)?;
+    file.write_all(&checksum(&[&prefix, payload]).to_le_bytes())?;
+    file.sync_all()
+}
+
+pub(super) fn valid_segment(start: u64, end: u64, frames: u64, text: &str) -> bool {
+    start < end && end <= frames && !text.is_empty() && text.len() <= MAX_PAYLOAD - 16
+}
+
+// This decoder borrows one record at a time. A callback error (including a failed export) is an I/O error to propagate, never evidence of a damaged journal.
+fn decode<'a>(kind: u8, data: &'a [u8], summary: &mut Summary) -> Option<Record<'a>> {
+    match kind {
+        PCM => {
+            let align = summary.format.block_align() as usize;
+            if data.is_empty() || !data.len().is_multiple_of(align) {
+                return None;
+            }
+            summary.frames += (data.len() / align) as u64;
+            Some(Record::Pcm(data))
+        }
+        SEGMENT if data.len() >= 16 => {
+            let start_frame = u64::from_le_bytes(data[..8].try_into().unwrap());
+            let end_frame = u64::from_le_bytes(data[8..16].try_into().unwrap());
+            let text = std::str::from_utf8(&data[16..]).ok()?;
+            if !valid_segment(start_frame, end_frame, summary.frames, text) {
+                return None;
+            }
+            summary.segments += 1;
+            Some(Record::Segment {
+                start_frame,
+                end_frame,
+                text,
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn scan(
+    file: &mut File,
+    format: PcmFormat,
+    end: u64,
+    mut visit: impl FnMut(Record<'_>) -> io::Result<()>,
+) -> io::Result<(Summary, u64)> {
+    file.seek(SeekFrom::Start(HEADER_LEN))?;
+    let mut position = HEADER_LEN;
+    let mut data = Vec::new();
+    let mut summary = Summary {
+        format,
+        frames: 0,
+        segments: 0,
+        state: State::Interrupted,
+        tail: Tail::Clean,
+    };
+    while position < end {
+        let remaining = end - position;
+        let mut prefix = [0; 5];
+        if summary.state == State::Completed {
+            summary.tail = Tail::Damaged(remaining);
+            break;
+        }
+        if remaining < prefix.len() as u64 {
+            summary.tail = Tail::Short(remaining);
+            break;
+        }
+        file.read_exact(&mut prefix)?;
+        let size = u32::from_le_bytes(prefix[1..].try_into().unwrap()) as usize;
+        if size > MAX_PAYLOAD || !matches!(prefix[0], PCM | SEGMENT | STOP) {
+            summary.tail = Tail::Damaged(remaining);
+            break;
+        }
+        let record_size = 5 + size as u64 + 4;
+        if remaining < record_size {
+            summary.tail = Tail::Short(remaining);
+            break;
+        }
+        data.resize(size, 0);
+        file.read_exact(&mut data)?;
+        let mut trailer = [0; 4];
+        file.read_exact(&mut trailer)?;
+        if checksum(&[&prefix, &data]).to_le_bytes() != trailer {
+            summary.tail = Tail::Damaged(remaining);
+            break;
+        }
+        if prefix[0] == STOP && data.is_empty() {
+            summary.state = State::Completed;
+        } else if let Some(record) = decode(prefix[0], &data, &mut summary) {
+            visit(record)?;
+        } else {
+            summary.tail = Tail::Damaged(remaining);
+            break;
+        }
+        position += record_size;
+    }
+    Ok((summary, position))
+}
+
+pub(super) fn wav_header(s: Summary) -> io::Result<Vec<u8>> {
+    let align = s.format.block_align();
+    let size = s
+        .frames
+        .checked_mul(align as u64)
+        .ok_or_else(|| invalid("PCM size overflow"))?;
+    let mut header = Vec::with_capacity(80);
+    let data_size = if size <= u64::from(u32::MAX - 36) {
+        header.extend_from_slice(b"RIFF");
+        header.extend_from_slice(&(size as u32 + 36).to_le_bytes());
+        header.extend_from_slice(b"WAVE");
+        size as u32
+    } else {
+        // RF64 (EBU Tech 3306): leave 32-bit sizes as sentinels; ds64 contains exact RIFF size, PCM byte count and sample-frame count.
+        let riff_size = size
+            .checked_add(72)
+            .ok_or_else(|| invalid("RF64 size overflow"))?;
+        header.extend_from_slice(b"RF64\xff\xff\xff\xffWAVEds64");
+        header.extend_from_slice(&28u32.to_le_bytes());
+        header.extend_from_slice(&riff_size.to_le_bytes());
+        header.extend_from_slice(&size.to_le_bytes());
+        header.extend_from_slice(&s.frames.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        u32::MAX
+    };
+    header.extend_from_slice(b"fmt ");
+    header.extend_from_slice(&16u32.to_le_bytes());
+    header.extend_from_slice(&1u16.to_le_bytes());
+    header.extend_from_slice(&s.format.channels.to_le_bytes());
+    header.extend_from_slice(&s.format.sample_rate.to_le_bytes());
+    header.extend_from_slice(&(s.format.sample_rate * align as u32).to_le_bytes());
+    header.extend_from_slice(&align.to_le_bytes());
+    header.extend_from_slice(&16u16.to_le_bytes());
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&data_size.to_le_bytes());
+    Ok(header)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn long_capture_exports_rf64_with_exact_64_bit_sizes_and_frame_count() {
+        let summary = Summary {
+            format: PcmFormat {
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            frames: 1 << 30,
+            segments: 0,
+            state: State::Completed,
+            tail: Tail::Clean,
+        };
+        let header = wav_header(summary).unwrap();
+        let bytes = header.as_slice();
+        assert_eq!(bytes.len(), 80);
+        assert_eq!(&bytes[..20], b"RF64\xff\xff\xff\xffWAVEds64\x1c\0\0\0");
+        assert_eq!(&bytes[20..28], &4_294_967_368u64.to_le_bytes());
+        assert_eq!(&bytes[28..36], &4_294_967_296u64.to_le_bytes());
+        assert_eq!(&bytes[36..44], &1_073_741_824u64.to_le_bytes());
+        assert_eq!(&bytes[44..52], b"\0\0\0\0fmt ");
+        assert_eq!(&bytes[72..], b"data\xff\xff\xff\xff");
+    }
+}
