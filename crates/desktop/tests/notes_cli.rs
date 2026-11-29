@@ -85,6 +85,12 @@ fn restarted_cli_honors_snapshot_order_prefix_separator_and_conflict_fallback() 
     );
     ok(root, &["deliver", a, "--segments"]);
     assert_eq!(fs::read_to_string(&book).unwrap(), output);
+    let receipt = root.join("notes").join(format!("note-{a}"));
+    assert!(!receipt.join("body.json").exists());
+    assert!(!receipt.join("markdown-delivery.json").exists());
+    assert!(!run(root, &["text", a]).status.success());
+    // No finished recognition result exists. A receipt-only retry still succeeds.
+    ok(root, &["deliver", a]);
     let c = "take-946728120000000000";
     take(root, c, "Third");
     ok(root, &["configure", "notebook", book.to_str().unwrap()]);
@@ -93,6 +99,11 @@ fn restarted_cli_honors_snapshot_order_prefix_separator_and_conflict_fallback() 
     assert!(!run(root, &["deliver", c, "--segments"]).status.success());
     assert_eq!(fs::read_to_string(&book).unwrap(), "External edit");
     assert!(ok(root, &["text", c]).contains("Third"));
+    ok(root, &["discard", c, "--confirm"]);
+    ok(root, &["discard", c, "--confirm"]);
+    assert!(!run(root, &["text", c]).status.success());
+    assert!(!run(root, &["deliver", c, "--segments"]).status.success());
+    assert_eq!(fs::read_to_string(&book).unwrap(), "External edit");
 }
 
 #[test]

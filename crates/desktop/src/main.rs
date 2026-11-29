@@ -37,8 +37,9 @@ Usage: utterlane-desktop [--data-dir DIR] [COMMAND]
   notes record [MICROPHONE] Record, transcribe locally and deliver to the selected destination.
   notes prepare TAKE_ID    Explicitly assign current Notes settings to an existing timestamped take.
   notes deliver TAKE_ID [--segments]  Deliver the finished transcript (or explicitly use committed segments).
-  notes text TAKE_ID       Print the preserved Markdown text after a delivery conflict.
-  notes skip TAKE_ID --confirm  Abandon pending delivery and release its place in notebook order.";
+  notes text TAKE_ID       Print staged text while delivery is unconfirmed. Confirmed text lives in Markdown.
+  notes skip TAKE_ID --confirm  Release notebook order; keep staged text for manual recovery.
+  notes discard TAKE_ID --confirm  Release notebook order and delete private retry copies. Leaves Markdown untouched.";
 
 fn list(root: &Path) -> io::Result<()> {
     let takes = recording::discover(root)?;
@@ -132,28 +133,23 @@ fn record(
 }
 
 fn deliver_note(root: &Path, id: &str, segments: bool) -> Result<(), Box<dyn Error>> {
-    let source = match notes::text(root, id) {
-        Ok(_) => None,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if segments {
-                let mut body = String::new();
-                recording::visit_segments(root, id, |_, _, text| {
-                    if !body.is_empty() {
-                        body.push('\n');
-                    }
-                    body.push_str(text);
-                    Ok(())
-                })?;
-                Some(body)
-            } else {
-                let result = transcription::JobStore::open(root)?.result(&format!("take-{id}"))?
-                    .ok_or_else(|| io::Error::other(format!("No finished transcript. Run `transcribe {id}`, or explicitly choose `notes deliver {id} --segments`.")))?;
-                Some(result.corrected)
-            }
+    let dest = notes::deliver_take_using(root, id, || {
+        if segments {
+            let mut body = String::new();
+            recording::visit_segments(root, id, |_, _, text| {
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(text);
+                Ok(())
+            })?;
+            Ok(body)
+        } else {
+            let result = transcription::JobStore::open(root)?.result(&format!("take-{id}"))?
+                .ok_or_else(|| io::Error::other(format!("No finished transcript. Run `transcribe {id}`, or explicitly choose `notes deliver {id} --segments`.")))?;
+            Ok(result.corrected)
         }
-        Err(e) => return Err(e.into()),
-    };
-    let dest = notes::deliver_take(root,id,source.as_deref()).map_err(|e| io::Error::new(e.kind(),format!("Notes delivery: {e}. Recover saved text with `notes text {id}` or inspect the original transcript.")))?;
+    }).map_err(|e| io::Error::new(e.kind(), format!("Notes delivery: {e}. For unconfirmed deliveries, recover staged text with `notes text {id}`.")))?;
     println!("Delivered {}", dest.display());
     Ok(())
 }
@@ -242,6 +238,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let root = data.root.as_path();
     let (command, rest) = args
         .split_first()
+        [cmd, id, flag] if cmd == "discard" && flag == "--confirm" => notes::discard(root, id)?,
         .map(|(cmd, rest)| (cmd.as_str(), rest))
         .unwrap_or(("list", &[]));
     // Recovery and export stay available even if the preferences are damaged.
