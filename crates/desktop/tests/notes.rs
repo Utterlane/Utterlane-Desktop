@@ -4,6 +4,89 @@ use utterlane_desktop::notes::deliver;
 use utterlane_desktop::notes::{self, Destination, NotesPreferences};
 
 #[test]
+fn startup_scrubs_only_matching_direct_retry_without_needing_the_notebook() {
+    let root = tempdir().unwrap();
+    let external = tempdir().unwrap();
+    let book = external.path().join("book.md");
+    let exports = root.path().join("note-delivery");
+    let dir = exports.join("file-abc");
+    fs::write(&book, "Previous").unwrap();
+    deliver(&dir, &book, "\n", "Secret").unwrap();
+    let intent = serde_json::json!({
+        "destination": book.canonicalize().unwrap(), "offset": 8, "preceding": b"Previous",
+        "addition": "\nSecret"
+    });
+    let pending = "markdown-delivery.json";
+    let verified = "markdown-verified.json";
+    fs::write(dir.join(pending), intent.to_string()).unwrap();
+    for name in [
+        "unknown",
+        "take-pending",
+        "take-mismatch",
+        "take-linked",
+        "file-corrupt",
+        "file-current",
+    ] {
+        let other = exports.join(name);
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("notes.lock"), []).unwrap();
+        if name != "take-pending" {
+            fs::copy(dir.join(verified), other.join(verified)).unwrap();
+        }
+        let mut other_intent = intent.clone();
+        if name == "take-mismatch" {
+            other_intent["addition"] = "\nEdited".into();
+        }
+        if name == "file-current" {
+            // Modern intents contain a stamp rather than preceding notebook bytes.
+            let hash = b"Previous".iter().fold(0xcbf29ce484222325u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            });
+            other_intent["original"] = serde_json::json!({"len": 8, "hash": hash});
+            other_intent["preceding"] = serde_json::json!([]);
+        }
+        if name == "file-corrupt" {
+            fs::write(other.join(verified), b"{").unwrap();
+        }
+        fs::write(other.join(pending), other_intent.to_string()).unwrap();
+    }
+    fs::hard_link(
+        exports.join("take-linked").join(pending),
+        external.path().join("linked-copy"),
+    )
+    .unwrap();
+    fs::write(dir.join("unrelated"), "private user file").unwrap();
+    fs::rename(&book, external.path().join("moved.md")).unwrap();
+    // Malformed siblings may be reported, but cannot block a proven cleanup.
+    for _ in 0..2 {
+        let _ = notes::resume_retry_cleanup(root.path());
+        assert!(!dir.join(pending).exists());
+        assert!(!exports.join("file-current").join(pending).exists());
+        assert!(dir.join(verified).is_file() && dir.join("unrelated").is_file());
+        for name in [
+            "unknown",
+            "take-pending",
+            "take-mismatch",
+            "take-linked",
+            "file-corrupt",
+        ] {
+            assert!(exports.join(name).join(pending).is_file());
+        }
+        assert!(!book.exists());
+    }
+    fs::write(&book, "User replacement").unwrap();
+    assert!(deliver(&dir, &book, "\n", "Secret").is_err());
+    let mismatch = exports.join("take-mismatch");
+    assert!(deliver(&mismatch, &book, "\n", "Secret").is_err());
+    assert!(mismatch.join(pending).is_file());
+    assert_eq!(fs::read_to_string(&book).unwrap(), "User replacement");
+    assert_eq!(
+        fs::read_to_string(external.path().join("moved.md")).unwrap(),
+        "Previous\nSecret"
+    );
+}
+
+#[test]
 fn retry_after_interrupted_write_finishes_the_suffix_only() {
     let root = tempdir().unwrap();
     let path = root.path().join("inbox.md");

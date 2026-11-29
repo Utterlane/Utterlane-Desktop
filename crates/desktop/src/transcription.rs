@@ -1257,7 +1257,7 @@ fn validate_take_id(id: &str) -> io::Result<()> {
     }
 }
 
-fn valid_job_id(id: &str) -> bool {
+pub(crate) fn valid_job_id(id: &str) -> bool {
     (id.starts_with("take-") || id.starts_with("file-"))
         && (6..=105).contains(&id.len())
         && id
