@@ -20,6 +20,8 @@ The waveform, transcripts, playback clips and editor destinations are samples. S
 
 **Try Statistics:** Choose **This session** to see completed live takes and imports counted separately, or **Example data** to explore a longer history. Change the date range to compare activity, words, writing pace and estimated typing time saved. Writing streaks and the next word milestone use all dates for the selected data source, independent of the chart range.
 
+**Share a diagnostic report:** Reproduce the issue, then open **Settings → Engine → View debug logs** before reloading. The chronological log covers the whole preview session, including capture, sample decoding, imports, delivery and runtime errors. Review it and choose **Copy logs** or **Download logs** to share it yourself. No audio, dictated words, imported filenames or raw exception messages are included; nothing is uploaded.
+
 ## Artwork
 
 The Utterlane mark and wordmark are derived from Stephen Karl Larroque's [original Utterlane artwork](https://github.com/lrq3000/Utterlane/blob/ac53f2da37714af3a418e7598e92cdc08616e2bc/docs/design/utterlane-branding.md). The light/dark wordmarks have been scaled for the desktop sidebar. The onboarding illustrations in `settings.js` adapt the Android project's original vectors. The [upstream license](../../licenses/Utterlane-Mobile-Apache-2.0.txt) accompanies these reused assets and product documentation. The mockup uses its own implementation of the desktop layout.
