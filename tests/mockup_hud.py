@@ -13,6 +13,20 @@ def drag(page, x, y, dx, dy):
     page.mouse.up()
 
 
+def center(box):
+    return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+
+
+def same_center(a, b):
+    assert all(abs(p - q) < 1 for p, q in zip(center(a), center(b))), (a, b)
+
+
+def viewport(page, width, height):
+    page.set_viewport_size({"width": width, "height": height})
+    # Chromium dispatches resize on its next layout frame, after set_viewport_size can return.
+    page.evaluate("() => new Promise(requestAnimationFrame)")
+
+
 def check(page):
     hud = page.get_by_role("region", name="Floating recording controls")
     idle = hud.get_by_role("button", name="Expand floating controls")
@@ -27,16 +41,39 @@ def check(page):
     idle.hover()
     start = hud.get_by_role("button", name="Start recording", exact=True)
     expect(start).to_be_visible()
+    idle_box = hud.bounding_box()
+    same_center(moved, idle_box)
+    wave = hud.locator(".hud-wave > svg").bounding_box()
+    label = hud.locator(".hud-mode").bounding_box()
+    assert abs(center(wave)[1] - center(label)[1]) < 1
+    assert wave["x"] + wave["width"] <= label["x"]
+    assert idle_box["height"] <= start.bounding_box()["height"] + 16
+    hud.locator(".hud-mode").click()
+    choices = hud.locator(".hud-extra")
+    expect(choices.get_by_role("button", name="Lecture")).to_be_visible()
+    assert hud.bounding_box()["height"] == idle_box["height"], "Mode choices enlarged the recording strip"
+    choices.get_by_role("button", name="Dictation").click()
+    flat_meter = hud.locator(".hud-wave > svg path").get_attribute("d")
+    page.clock.install(time=1_800_000_000_000)
+    page.clock.pause_at(1_800_000_010_000)
     start.click()
     stop = hud.get_by_role("button", name="Stop recording", exact=True)
     expect(stop).to_be_visible()
     before = hud.bounding_box()
     caption = hud.locator(".hudcaption")
+    expect(caption).to_be_hidden()
+    assert before["height"] == idle_box["height"]
+    meter = hud.locator(".hud-wave > svg path")
+    assert meter.get_attribute("d") != flat_meter
+    page.clock.run_for(800)
     expect(caption).to_contain_text("Let us meet")
     assert hud.bounding_box()["height"] > before["height"]
+    line_height = caption.evaluate("p => parseFloat(getComputedStyle(p).lineHeight)")
+    assert abs(caption.bounding_box()["height"] - line_height) <= 1
+    page.clock.run_for(4200)
     expect(caption).to_contain_text("extra pencil")
-    heights = caption.evaluate("(p) => [p.clientHeight, parseFloat(getComputedStyle(p).lineHeight)]")
-    assert heights[0] <= heights[1] * 2 + 1
+    assert abs(caption.bounding_box()["height"] - 2 * line_height) <= 1
+    assert caption.bounding_box()["y"] >= wave["y"] + wave["height"]
     # Every border resizes in both directions while utilities stay in the same corner.
     hide = hud.get_by_role("button", name="Hide controls")
     def corner():
@@ -55,8 +92,22 @@ def check(page):
             assert abs(after["width"] - box["width"] - factor * abs(dx)) < 2, edge
             assert abs(after["height"] - box["height"] - factor * abs(dy)) < 2, edge
             assert all(abs(a - b) < 2 for a, b in zip(inset, corner())), edge
+    words = caption.inner_text()
+    page.clock.run_for(1000)
+    expect(meter).to_have_attribute("d", flat_meter)
+    expect(caption).to_be_visible()
+    page.clock.run_for(5000)
+    warning = hud.get_by_text("No sound detected, please check your microphone or audio capture settings.", exact=True)
+    expect(warning).to_be_visible()
+    expect(caption).to_be_hidden()
+    page.clock.run_for(3000)
+    expect(warning).to_be_hidden()
+    expect(caption).to_be_visible()
+    expect(caption).to_have_text(words)
+    assert meter.get_attribute("d") != flat_meter
     stop.click()
     page.mouse.move(15, 15)
+    page.clock.run_for(4500)
     expect(idle).to_be_visible(timeout=7000)
     page.keyboard.press("Alt+Shift+F9")
     expect(stop).to_be_visible()
@@ -67,14 +118,16 @@ def check(page):
     expect(option).to_be_checked()
     option.uncheck()
     expect(start).to_be_visible()
+    page.clock.run_for(4100)
     page.wait_for_function("studio.pending === 0")
     expect(start).to_be_visible()
     option.check()
+    page.clock.run_for(400)
     expect(idle).to_be_visible()
 
 
 def check_lecture(page):
-    page.set_viewport_size({"width": 900, "height": 650})
+    viewport(page, 900, 650)
     page.get_by_role("button", name="Lecture", exact=True).click()
     page.keyboard.press("Alt+Shift+F8")
     hud = page.locator("#studio-hud")
@@ -86,7 +139,7 @@ def check_lecture(page):
     grip.press("ArrowUp")
     expect(grip).to_be_focused()
     # A native-scale narrow window must show the newest two lines, not clip the newest words.
-    page.set_viewport_size({"width": 280, "height": 520})
+    viewport(page, 280, 520)
     caption = hud.locator(".hudcaption")
     expect(caption).to_contain_text("far wall.")
     assert caption.evaluate("(p) => p.scrollTop > 0 && Math.abs(p.scrollHeight - p.scrollTop - p.clientHeight) <= 1")
@@ -97,9 +150,105 @@ def check_lecture(page):
     expect(page.locator(".capture .record")).to_have_text("Stop recording")
     page.locator(".toolbar [data-act=hud]").click()
     expect(hud.get_by_role("button", name="Stop recording", exact=True)).to_be_visible()
-    page.set_viewport_size({"width": 900, "height": 650})
+    viewport(page, 900, 650)
     assert hud.bounding_box()["width"] == 528
     page.keyboard.press("Alt+Shift+F8")
+
+
+def check_scale(page):
+    viewport(page, 1600, 900)
+    page.locator(".navitem[data-go=Settings]").click()
+    scale = page.get_by_role("combobox", name="HUD scale")
+    hud = page.locator("#studio-hud")
+    dot = hud.get_by_role("button", name="Expand floating controls")
+    grip = hud.get_by_role("button", name="Move floating controls")
+    label = hud.locator(".hud-mode span")
+    icon = grip.locator("svg")
+
+    def reopen():
+        expect(dot).to_be_visible()
+        previous = dot.bounding_box()
+        dot.hover()
+        expect(grip).to_be_visible()
+        same_center(previous, hud.bounding_box())
+
+    def collapse():
+        previous = hud.bounding_box()
+        page.mouse.move(5, 5)
+        expect(dot).to_be_visible()
+        same_center(previous, dot.bounding_box())
+
+    # Compare physical boxes, not CSS font sizes, to catch transforms that only scale the shell.
+    for percent in (100, 50, 300, 150):
+        scale.select_option(label=f"{percent}%")
+        reopen()
+        sizes = [element.bounding_box()[axis] for element, axis in
+                 ((hud, "width"), (hud, "height"), (icon, "height"), (label, "width"), (grip, "height"))]
+        if percent == 100:
+            baseline = sizes
+        for measured, original in zip(sizes, baseline):
+            assert abs(measured - original * percent / 100) <= 1, (percent, sizes, baseline)
+        collapse()
+
+    reopen()
+    grip.focus()
+    before = hud.bounding_box()
+    grip.press("Shift+ArrowLeft")
+    grip.press("Shift+ArrowDown")
+    after = hud.bounding_box()
+    assert abs(after["width"] - before["width"] + 12) < 1
+    assert abs(after["height"] - before["height"] - 12) < 1
+    # Transfer keyboard focus away without changing the HUD settings.
+    scale.focus()
+    collapse()
+    reopen()
+    box = hud.bounding_box()
+    drag(page, box["x"] + box["width"] - 2, center(box)[1], -box["width"] + 20, 0)
+    assert abs(hud.bounding_box()["width"] - 260 * 1.5) < 1
+    minimum = hud.bounding_box()
+    work_area = page.locator(".bodypane").bounding_box()
+    right = work_area["x"] + work_area["width"]
+    drag(page, minimum["x"] + minimum["width"] - 2, center(minimum)[1], work_area["width"], 0)
+    maximum = hud.bounding_box()
+    assert abs(maximum["x"] - minimum["x"]) < 1 and abs(maximum["x"] + maximum["width"] - right) < 1
+    x, y = center(grip.bounding_box())
+    drag(page, x, y, 1599 - x, 899 - y)
+    clamped = hud.bounding_box()
+    assert abs(clamped["y"] + clamped["height"] - 900) <= 1
+    assert abs(clamped["x"] + clamped["width"] - right) <= 1
+    collapse()
+    reopen()
+    box = hud.bounding_box()
+    drag(page, center(box)[0], box["y"] + 1, 0, -900)
+    tallest = hud.bounding_box()
+    assert abs(tallest["height"] - 900) < 1 and abs(tallest["y"]) < 1
+    collapse()
+    reopen()
+    drag(page, center(tallest)[0], tallest["y"] + 1, 0, 900)
+    assert abs(hud.bounding_box()["height"] - baseline[1] * 1.5) < 1
+
+    # A high preference in a small work area must still leave every tool visible and hit-testable.
+    collapse()
+    scale.select_option(label="300%")
+    viewport(page, 280, 520)
+    reopen()
+    bounds = hud.bounding_box()
+    assert 0 <= bounds["x"] and bounds["x"] + bounds["width"] <= 280.01
+    assert 0 <= bounds["y"] and bounds["y"] + bounds["height"] <= 520.01
+    assert hud.locator(".hud-wave > svg").bounding_box()["width"] > 0
+    for button in hud.locator(".hud-bar button").all():
+        button.click(trial=True)
+    collapse()
+    viewport(page, 600, 115)
+    page.clock.install(time=1_800_000_000_000)
+    page.clock.pause_at(1_800_000_010_000)
+    page.keyboard.press("Alt+Shift+F8")
+    page.clock.run_for(11000)
+    warning = hud.get_by_text("No sound detected, please check your microphone or audio capture settings.", exact=True)
+    expect(warning).to_be_visible()
+    output = hud.locator(".hud-output")
+    assert output.evaluate("e => e.scrollHeight <= e.clientHeight + 1"), "Short work area clips the warning"
+    hud.get_by_role("button", name="Stop recording").click()
 
 
 if __name__ == "__main__":
@@ -107,14 +256,13 @@ if __name__ == "__main__":
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel=environ.get("PLAYWRIGHT_CHANNEL"), args=["--mute-audio"])
         for theme in ("light", "dark"):
-            page = browser.new_page(color_scheme=theme, viewport={"width": 1280, "height": 850})
-            errors = []
-            page.on("pageerror", lambda err: errors.append(str(err)))
-            page.goto(url)
-            check(page)
-            page.goto(url)
-            check_lecture(page)
-            assert not errors, errors
-            page.close()
-            print(f"PASS {theme}: idle dot, movement, capture, captions, resizing, shortcut and preference")
+            for scenario in (check, check_lecture, check_scale):
+                page = browser.new_page(color_scheme=theme, viewport={"width": 1280, "height": 850})
+                errors = []
+                page.on("pageerror", lambda err: errors.append(str(err)))
+                page.goto(url)
+                scenario(page)
+                assert not errors, errors
+                page.close()
+                print(f"PASS {theme}: {scenario.__name__}", flush=True)
         browser.close()

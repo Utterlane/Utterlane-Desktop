@@ -87,6 +87,8 @@ input:not([type=checkbox]):not([type=radio]),select,textarea{max-width:100%;bord
 ::placeholder{color:var(--on-container);opacity:1}
 .choice{display:inline-flex;align-items:center;gap:8px;padding:8px 11px;border:1px solid var(--outline);border-radius:8px;background:var(--paper)}.choice[aria-pressed=true],.choice.selected,.choice:has(input:checked){background:var(--blue-tint);border-color:var(--blue);color:var(--on-container)}
 .stack{grid-template-columns:minmax(0,1fr)}
+#recording-reminder { position:fixed; z-index:26; top:12px; right:12px; width:min(330px,calc(100% - 24px)); box-shadow:0 6px 28px #142b492e; }
+#recording-reminder p { margin:6px 0 10px; }
 .listrow{padding:13px 0;border-bottom:1px solid var(--line)}.listrow:last-child{border:0}
 dialog{width:min(580px,calc(100% - 30px));max-height:86dvh;overflow-y:auto;border:1px solid var(--line);padding:22px;border-radius:17px;background:var(--paper);color:var(--ink);box-shadow:0 20px 90px #0e1e3b33}
 dialog::backdrop{background:#10243f55}.dialoghead{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}dialog p{line-height:1.55}
