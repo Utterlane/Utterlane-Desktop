@@ -16,26 +16,26 @@ Never copy imported audio into app data or decode it into a temporary audio file
 
 Protect against five cases: an external file replaced at the same path; expiry during encoding; process death between WAV data and checkpoint writes; packet delay/padding changing a take's duration; and a bad file blocking valid neighbors in a folder.
 
-### 1. Imported audio ownership and the transcript view
+### Task 1: Imported audio ownership and the transcript view
 
 - [ ] In `crates/desktop/tests/retention.rs` and the controller, demonstrate that a PCM WAV queued with audio retention on produces text or a session result, but no `track-0.wav`, staged audio, or owned audio entry. Add moved/replaced original and external-file-survives-deletion checks. Run the focused tests before changing code.
 - [ ] In `crates/desktop/src/transcription.rs` and `crates/app/src/service.rs`, preserve `JobSource::File(PathBuf)` and the submitted file identity. Remove import-archive scheduling, including on retry. Keep the `Take` path independent. Preserve existing authorized legacy assets until their normal deletion or expiry.
 - [ ] In the controller History detail and `crates/iced-app/src/surfaces/library.rs`, render the selectable absolute source path for imported text, including missing files. Gate **Open original** on the verified reference. Retain the path in an immediate session result when text retention is off. Live tracks retain their own controls. Remove import-copy settings from the active native UI.
 - [ ] Run locked/offline Desktop, controller and Iced checks. Verify the actual result surface, no audio files under app data, and unchanged source bytes. Commit the behavior with the regression and the known-differences entry.
 
-### 2. Live working audio as recoverable WAV parts
+### Task 2: Live working audio as recoverable WAV parts
 
 - [ ] Add a `crates/capture-store/tests/recovery.rs` fixture: capture across a small part boundary; compare both WAV payloads with known interleaved samples. Interrupt before normal close, tear/damage the last checkpoint, and recover exactly the valid prefix. Retain tests for the original `.ulc` reader and consumer access to old journals.
 - [ ] Preserve the public `Store`/`Recorder`/`Recovered` interface in `crates/capture-store/src/lib.rs`; implement the WAV-part writer/reader beside `journal.rs`. Use the existing capture lock and a versioned manifest/checkpoint with per-block validation. Do not keep a second copy of PCM in the manifest. Bind cleanup and identity to the whole verified recording, including when consumers currently inspect a `.ulc` file directly.
 - [ ] Verify `cargo test --locked --offline --manifest-path crates/capture-store/Cargo.toml` and the desktop recovery, multi-track and release tests, including existing private/interrupted takes. Commit before altering archive encoding.
 
-### 3. Bounded multiformat import and recognition
+### Task 3: Bounded multiformat import and recognition
 
 - [ ] Create offline fixtures for WAV, MP3, FLAC, Ogg/Vorbis, Ogg/WebM Opus, M4A/AAC and 3GP/AMR. Capture real platform decoder capability, including unavailable combinations. Treat a filename suffix as a candidate for probing, never proof. Do not label a format supported until its file is actually decoded.
 - [ ] Add the decoding boundary in `crates/local-asr` or a small sibling media crate consumed by both import and archival paths. Input is an already opened local file; output is bounded PCM frames and the actual format/duration when known. Feed CrispASR locally; validate baseline WAV as before. Preserve source identity across probe, read, retry and optional labeling.
 - [ ] Use the same policy for file picker, recursive scan and CLI, including mixed folders and actionable per-file errors. Fix WAV-specific counters, filters and labels. Exercise approved speech end-to-end, compatibility with existing inputs, interval timing, and no file-long allocation or disk copy. Commit verified formats and name unqualified combinations.
 
-### 4. Live History compression and release
+### Task 4: Live History compression and release
 
 - [ ] Compare real encoded fixtures with known input duration and estimated storage needs. Verify encoding, decoding and container finalization for M4A/AAC-LC and 3GP/AMR; probe the installed encoder and choose an actually supported mono mode for AMR. Keep WAV available. If distribution requires a new dependency or tool, report the exact gap and required approval.
 - [ ] Add a backward-compatible format preference in Desktop settings. Under **Storage & privacy**, keep live audio retention independent and compression opt-in. Persist the choice at Start. Use versioned per-track descriptors in `crates/desktop/src/retention.rs`, preserving reads for `track-N.wav`.
