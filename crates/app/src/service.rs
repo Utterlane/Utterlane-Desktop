@@ -1266,9 +1266,16 @@ impl Service {
                 WorkerCompletion::RecoveryExport(id, destination, result) => {
                     self.recovery_exports.remove(&id);
                     match result {
-                        Ok(()) => self.notice(format!(
-                            "Verified audio exported to {}", destination.display()
-                        )),
+                        Ok(()) => {
+                            self.notice(format!("Verified audio exported to {}", destination.display()));
+                            let group = possible_group(&id);
+                            match release::set_export_hold(self.root(), group, &id, false) {
+                                // Recheck existing evidence: export is not an acknowledgement of any release requirement.
+                                Ok(true) => self.advance_release(&format!("take-{group}"), vec![]),
+                                Ok(false) => (),
+                                Err(e) => self.notice(format!("Audio exported; recovery cleanup remains pending: {e}")),
+                            }
+                        }
                         Err(error) => self.send(Update::track_export_error(format!(
                             "Could not export audio to {}: {error}", destination.display()
                         ))),
@@ -2662,6 +2669,9 @@ impl Service {
                     ));
                 }
                 recording::discard(self.root(), &id)?;
+                if let Err(e) = release::set_export_hold(self.root(), possible_group(&id), &id, false) {
+                    self.notice(format!("Audio discarded; recovery metadata remains: {e}"));
+                }
                 self.discarded_group_member(&id);
                 self.delivery
                     .terminal(&format!("take-{id}"), true, &self.ui, self.copy);
@@ -2680,9 +2690,15 @@ impl Service {
             }
             Request::ExportAudio(id, destination) => {
                 self.check_recovery(&id)?;
-                // Discard checks this reservation. Group release runs on the same FIFO worker, so it cannot pass an accepted export, including during shutdown.
+                // Persist the per-track veto before accepting the save. A failed or interrupted write leaves it in place for retry, including after relaunch.
                 let worker = self.archiver.as_ref()
                     .ok_or_else(|| problem("Recovery export unavailable."))?;
+                if let Err(e) = release::set_export_hold(self.root(), possible_group(&id), &id, true) {
+                    self.send(Update::track_export_error(format!(
+                        "Could not reserve the source for export to {}: {e}", destination.display()
+                    )));
+                    return Ok(());
+                }
                 worker
                     .send(ArchiveWork::ExportRecovery { id: id.clone(), destination })
                     .map_err(|_| problem("Recovery export unavailable."))?;
