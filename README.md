@@ -15,6 +15,8 @@ From the repository root, run `cargo run --locked --manifest-path crates/iced-ap
 
 Open **Settings → Models** to select an installed CrispASR executable and compatible speech model. A model is not required to start recording with retention enabled. Completed text, pending imports, and interrupted recordings are accessible separately. With both retention choices off in Lecture, captions are temporary: stopping or closing the process leaves no recording to recover. Meeting speaker labels are optional.
 
+**First dictation:** Select **Dictation** on **Home**, choose **Show HUD** to open the floating controls, then choose **Start recording** on Home. Speak and press **Stop** on the HUD. The first take still belongs to Home: when its transcript is ready, it appears in **Live dictation**, even if you have already started a second take from the HUD. Home also attempts to copy the finished text; if the clipboard is unavailable, the words remain visible. A take started from the HUD has its own result and does not overwrite Home. Look for it in **History** if text retention is enabled, or in **Session results** while the app is open if only audio is retained. If the HUD is unavailable on your desktop, use Home’s Stop button.
+
 Floating controls and global shortcuts depend on the window system. The app keeps recording and exposes Stop in the workspace if desktop integration is unavailable. See the [native acceptance record](docs/superpowers/plans/2026-11-29-iced-desktop.md#native-recovery-checkpoint) for what has been exercised on each desktop.
 
 ## Source and distribution licenses
