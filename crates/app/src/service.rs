@@ -1265,10 +1265,20 @@ impl Service {
             problem("Choose a local engine and speech model in Models. The take is retained.")
         })?;
         let policy = self.settings.retention_policy(id.starts_with("lecture-"));
-        let job = self
-            .store()?
-            .enqueue_take_with_retention(id, &cfg, policy)?;
-        self.retry_policies.insert(job.id.clone(), policy);
+        let store = self.store()?;
+        let job = match store.get(&format!("take-{id}")) {
+            Ok(job) => {
+                // A later retry can narrow the job's original consent. Never use today's settings as a retry override on its first recovery.
+                if !self.busy(&job.id) && job.status != JobStatus::Completed {
+                    self.retry_policies.insert(job.id.clone(), policy);
+                }
+                job
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                store.enqueue_take_with_retention(id, &cfg, policy)?
+            }
+            Err(e) => return Err(e),
+        };
         self.queue(job, &cfg)
     }
     fn queue(&mut self, mut job: Job, cfg: &EngineSelection) -> io::Result<()> {
@@ -1276,8 +1286,12 @@ impl Service {
             return Ok(());
         }
         if job.status != JobStatus::Completed {
-            if &job.selection != cfg {
-                job = self.store()?.reselect(&job.id, cfg)?;
+            let mut selection = cfg.clone();
+            if matches!(&job.source, JobSource::Take(_)) {
+                selection.language.clone_from(&job.selection.language);
+            }
+            if job.selection != selection {
+                job = self.store()?.reselect(&job.id, &selection)?;
             }
             self.waiting.push_back(job.id.clone());
         }
@@ -1622,7 +1636,7 @@ impl Service {
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_nanos();
-        let id = format!("{mode}-{now}");
+        let id = format!("{mode}-v2-{now}");
         let planned = if self.mode == "Notes" {
             match self.settings.notes.as_ref() {
                 Some(prefs) => match notes::prepare(self.root(), &id, started, prefs) {
@@ -1642,11 +1656,13 @@ impl Service {
         } else {
             false
         };
-        let handle = MultiTrackTake::start(
+        let handle = MultiTrackTake::start_with_retention(
             self.root(),
             &id,
             preferences.native_sources(),
             preferences.selection.clone(),
+            preferences.language.as_deref(),
+            preferences.retention,
         );
         let handle = match handle {
             Ok(handle) => handle,

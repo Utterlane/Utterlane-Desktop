@@ -99,7 +99,7 @@ pub(crate) fn now() -> u64 {
 pub(crate) fn submission_nanos(root: &Path, job: &Job) -> u128 {
     if let JobSource::Take(id) = &job.source
         && let Some((_, start)) = id.split_once('-')
-        && let Ok(nanos) = start.parse::<u128>()
+        && let Ok(nanos) = start.strip_prefix("v2-").unwrap_or(start).parse::<u128>()
     {
         return nanos;
     }

@@ -874,6 +874,78 @@ fn audio_only_history_opens_and_exports_the_original_without_appearing_in_recent
 }
 
 #[test]
+fn recovery_first_enqueue_uses_start_consent_even_with_different_current_settings() {
+    use utterlane_desktop::retention::RetentionWindow::{OneHour, SevenDays};
+    for keep_text in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let id = "meeting-v2-12";
+        let mut sink = PcmSink::new(root, id).unwrap();
+        sink.accept(
+            InputFormat {
+                channels: 1,
+                sample_rate: 16000,
+            },
+            &[19; 320],
+        )
+        .unwrap();
+        drop(sink);
+        let original = Settings {
+            keep_history: keep_text,
+            keep_audio: !keep_text,
+            text_retention: SevenDays,
+            audio_retention: OneHour,
+            ..Settings::default()
+        }
+        .retention_policy(false);
+        let group = root.join(format!("trackset-{id}"));
+        fs::create_dir(&group).unwrap();
+        fs::write(group.join("routes.json"), serde_json::to_vec(&serde_json::json!({
+            "version":2, "take_id":id, "started_unix_ms":1, "language":"fr", "tracks":[{"journal_id":id, "source":{"Input":null}}],"retention":original
+        })).unwrap()).unwrap();
+        Settings {
+            keep_history: !keep_text,
+            keep_audio: keep_text,
+            engine: Some(root.join("absent.exe")),
+            model: Some(root.join("absent.gguf")),
+            ..Settings::default()
+        }
+        .save(root)
+        .unwrap();
+        let journal = root.join(format!("capture-{id}.ulc"));
+        let before = fs::read(&journal).unwrap();
+        let s = Session::open(root);
+        s.until(|e| matches!(e, Update::Ready));
+        s.tx.send(Request::Transcribe(id.into())).unwrap();
+        s.until(|e| matches!(e, Update::Catalog {queue,..} if queue.iter().any(|r| r.0 == format!("take-{id}"))));
+        drop(s);
+        let job = JobStore::open(root)
+            .unwrap()
+            .get(&format!("take-{id}"))
+            .unwrap();
+        assert_eq!(job.retention, Some(original));
+        assert_eq!(job.selection.language.as_deref(), Some("fr"));
+        assert_eq!(crate::history::submission_nanos(root, &job), 12);
+        let mut changed = Settings::load(root).unwrap();
+        changed.recognition_language = Some("en".into());
+        changed.model = Some(root.join("replacement.gguf"));
+        changed.save(root).unwrap();
+        let s = Session::open(root);
+        s.until(|e| matches!(e, Update::Ready));
+        s.tx.send(Request::Transcribe(id.into())).unwrap();
+        s.until(|e| matches!(e, Update::Catalog { queue, .. } if queue.iter().any(|row| row.0 == job.id && row.2.contains("Pending retry"))));
+        drop(s);
+        let retried = JobStore::open(root).unwrap().get(&job.id).unwrap();
+        let mut expected = original;
+        expected.restrict(changed.retention_policy(false));
+        assert_eq!(retried.retention, Some(expected));
+        assert_eq!(retried.selection.model, changed.model.unwrap());
+        assert_eq!(retried.selection.language.as_deref(), Some("fr"));
+        assert_eq!(fs::read(&journal).unwrap(), before);
+    }
+}
+
+#[test]
 fn newly_damaged_detail_reopens_recovery_instead_of_hiding_the_source() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

@@ -1,5 +1,7 @@
 //! Desktop capture and recovery. `root` is the existing private directory for the capture store. Run device setup, Stop, journal discovery, transcript replay and export off the GUI thread.
 
+#[path = "capture_consent.rs"]
+pub mod capture_consent;
 #[path = "tracks.rs"]
 pub mod tracks;
 #[path = "transient.rs"]
