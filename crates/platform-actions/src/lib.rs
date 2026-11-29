@@ -12,7 +12,8 @@ pub use pointer::PointerAnchor;
 mod win;
 #[cfg(windows)]
 pub use win::{
-    PlatformActions, capture_target, copy_text, insert_text, place_picker, pointer_anchor,
+    PlatformActions, capture_target, configure_hud, copy_text, insert_text, place_picker,
+    pointer_anchor, show_hud,
 };
 #[cfg(target_os = "macos")]
 mod mac;
@@ -130,6 +131,27 @@ fn route(
 pub struct Availability {
     pub shortcut_failures: Vec<(Shortcut, String)>,
     pub tray_available: bool,
+}
+
+#[cfg(not(windows))]
+fn hud_unavailable() -> io::Error {
+    #[cfg(target_os = "macos")]
+    let reason = "Interactive nonactivating floating controls require a nonactivating NSPanel created as such; the supplied Iced NSWindow can become key.";
+    #[cfg(target_os = "linux")]
+    let reason = "This desktop has no verified nonactivating surface for the supplied Iced window. The floating controls remain hidden.";
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let reason = "Nonactivating floating controls are unavailable on this desktop.";
+    io::Error::new(io::ErrorKind::Unsupported, reason)
+}
+
+#[cfg(not(windows))]
+pub fn configure_hud(_: &(impl raw_window_handle::HasWindowHandle + ?Sized)) -> io::Result<()> {
+    Err(hud_unavailable())
+}
+
+#[cfg(not(windows))]
+pub fn show_hud(_: &(impl raw_window_handle::HasWindowHandle + ?Sized)) -> io::Result<()> {
+    Err(hud_unavailable())
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
