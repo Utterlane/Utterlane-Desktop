@@ -1,0 +1,319 @@
+use crate::service::{self, Request, Update};
+use std::{fs, path::Path, sync::mpsc, thread, time::Duration};
+use utterlane_desktop::{
+    recording::{self, InputFormat, PcmSink},
+    settings::Settings,
+    transcription::{EngineSelection, JobStore},
+};
+
+/// Exercise the production controller in an isolated application directory. No microphone is opened, global shortcuts are not registered, and no external process is invoked.
+struct Session {
+    tx: mpsc::Sender<Request>,
+    events: mpsc::Receiver<Update>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl Session {
+    fn open(root: &Path) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (ui, events) = mpsc::channel();
+        let sender = tx.clone();
+        let workspace = utterlane_desktop::app_data::AppData::open(root).unwrap();
+        let worker = thread::spawn(move || {
+            service::run_with_inputs(workspace, rx, sender, ui, || Ok(vec![]))
+        });
+        Self {
+            tx,
+            events,
+            worker: Some(worker),
+        }
+    }
+    fn until(&self, mut check: impl FnMut(Update) -> bool) {
+        loop {
+            if check(
+                self.events
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("workspace event"),
+            ) {
+                return;
+            }
+        }
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Request::Quit);
+        self.worker.take().unwrap().join().unwrap();
+    }
+}
+
+#[test]
+fn relaunch_offers_verified_audio_and_text_without_recognition_or_valid_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("settings.json"), b"broken").unwrap();
+    let mut sink = PcmSink::new(root, "meeting-recovery").unwrap();
+    sink.accept(
+        InputFormat {
+            channels: 1,
+            sample_rate: 16000,
+        },
+        &vec![2; 20000],
+    )
+    .unwrap();
+    sink.commit_segment(0, 16000, "one saved sentence").unwrap();
+    drop(sink);
+    let original = fs::read(root.join("capture-meeting-recovery.ulc")).unwrap();
+    {
+        let s = Session::open(root);
+        s.until(|event|matches!(event,Update::Recovery{id,info,text,can_transcribe:false,..} if id=="meeting-recovery" && info.contains("0:01.250") && text=="one saved sentence"));
+        s.until(|event| matches!(event, Update::Ready));
+        s.tx.send(Request::Transcribe("meeting-recovery".into()))
+            .unwrap();
+        s.until(|event| matches!(event,Update::Notice(reason) if reason.contains("retained")));
+        s.tx.send(Request::Defer("meeting-recovery".into()))
+            .unwrap();
+        s.until(|event| matches!(event,Update::Recovery{id,deferred:1,..} if id.is_empty()));
+        s.tx.send(Request::Discard("meeting-recovery".into()))
+            .unwrap();
+        s.until(
+            |event| matches!(event,Update::Notice(reason) if reason.contains("selection changed")),
+        );
+    }
+    assert_eq!(
+        fs::read(root.join("capture-meeting-recovery.ulc")).unwrap(),
+        original
+    );
+    assert_eq!(fs::read(root.join("settings.json")).unwrap(), b"broken");
+    {
+        let s = Session::open(root);
+        s.until(|event| matches!(event,Update::Recovery{id,deferred:1,..} if id.is_empty()));
+        s.tx.send(Request::Review).unwrap();
+        s.until(|event| matches!(event,Update::Recovery{id,..} if id=="meeting-recovery"));
+        s.tx.send(Request::Discard("someone-else".into())).unwrap();
+        s.until(
+            |event| matches!(event,Update::Notice(reason) if reason.contains("selection changed")),
+        );
+        assert_eq!(
+            fs::read(root.join("capture-meeting-recovery.ulc")).unwrap(),
+            original
+        );
+        s.tx.send(Request::Discard("meeting-recovery".into()))
+            .unwrap();
+        s.until(|event| matches!(event,Update::Notice(reason) if reason.contains("Discarded")));
+    }
+    assert!(recording::discover(root).unwrap().is_empty());
+}
+
+#[test]
+fn history_off_never_enumerates_or_starts_microphone() {
+    let dir = tempfile::tempdir().unwrap();
+    Settings {
+        keep_history: false,
+        ..Settings::default()
+    }
+    .save(dir.path())
+    .unwrap();
+    let ws = utterlane_desktop::app_data::AppData::open(dir.path()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (ui, events) = mpsc::channel();
+    for req in [Request::RefreshInputs, Request::Notes, Request::Quit] {
+        tx.send(req).unwrap();
+    }
+    service::run_with_inputs(ws, rx, tx, ui, || panic!("disabled microphone enumerated"));
+    assert!(
+        events
+            .try_iter()
+            .any(|e| matches!(e,Update::Notice(msg) if msg.contains("Recording is unavailable")))
+    );
+    assert!(recording::discover(dir.path()).unwrap().is_empty());
+}
+
+#[test]
+fn live_status_keeps_failures_and_skips_out_of_caption_text() {
+    use utterlane_desktop::live::{LivePhase, LiveSegment, LiveStatus};
+    let mut status = LiveStatus {
+        phase: LivePhase::Failed,
+        worker_running: false,
+        latest: None,
+        committed_segments: 0,
+        captured_frames: 32,
+        committed_frames: 0,
+        skipped_frames: 32,
+        pending_frames: 0,
+        last_skipped: None,
+        error: Some("model unavailable".into()),
+    };
+    let (caption, info) = service::live_view(&status);
+    assert!(
+        caption.is_empty()
+            && info.contains("model unavailable")
+            && info.contains("32 audio frames skipped")
+    );
+    status.latest = Some(LiveSegment {
+        start_frame: 0,
+        end_frame: 16,
+        text: "Saved words".into(),
+    });
+    status.captured_frames += 16;
+    status.committed_frames = 16;
+    status.committed_segments = 1;
+    assert_eq!(service::live_view(&status).0, "Saved words");
+}
+
+#[test]
+fn notes_folder_and_format_survive_restart_and_bad_destination() {
+    use utterlane_desktop::notes::Destination;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    {
+        let s = Session::open(root);
+        s.until(|u| matches!(u, Update::Ready));
+        s.tx.send(Request::NoteDestination(Destination::Folder(
+            root.to_owned(),
+        )))
+        .unwrap();
+        s.until(|u| matches!(u, Update::NotesSettings(Some(_))));
+        s.tx.send(Request::NoteFormat("{time}: ".into(), "--".into()))
+            .unwrap();
+        s.until(|u| matches!(u,Update::Notice(msg) if msg.contains("format saved")));
+        s.tx.send(Request::NoteDestination(Destination::Notebook(
+            root.join("missing.md"),
+        )))
+        .unwrap();
+        s.until(|u| matches!(u, Update::Notice(_)));
+    }
+    let s = Session::open(root);
+    s.until(|u|matches!(u,Update::NotesSettings(Some(n)) if matches!(n.destination,Destination::Folder(_)) && n.prefix=="{time}: " && n.separator=="--"));
+}
+
+#[test]
+fn retry_note_uses_start_snapshot_once_and_only_the_final_text() {
+    use utterlane_desktop::notes::{self, Destination, NotesPreferences};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let notebook = root.join("chosen.md");
+    fs::write(&notebook, "Before").unwrap();
+    let id = "notes-100";
+    let prefs = NotesPreferences::selected(
+        Destination::Notebook(notebook.clone()),
+        "## {date} {time}\n".into(),
+        "\n--\n".into(),
+    )
+    .unwrap();
+    notes::prepare(root, id, std::time::SystemTime::now(), &prefs).unwrap();
+    let job = JobStore::open(root)
+        .unwrap()
+        .enqueue_take(
+            id,
+            &EngineSelection {
+                executable: root.join("missing.exe"),
+                model: root.join("missing.gguf"),
+                language: None,
+            },
+        )
+        .unwrap();
+    fs::write(
+        root.join("transcription-jobs")
+            .join(&job.id)
+            .join("result.json"),
+        r#"{"raw":"not corrected","corrected":"Final result","recovery_warning":null}"#,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let s = Session::open(root);
+        s.until(|u| matches!(u, Update::Ready));
+        s.tx.send(Request::DeliverNote(job.id.clone())).unwrap();
+        s.until(|u| matches!(u,Update::Notice(message) if message.contains("Note delivered")));
+    }
+    let saved = fs::read_to_string(notebook).unwrap();
+    assert!(saved.starts_with("Before\n--\n## "));
+    assert_eq!(saved.matches("Final result").count(), 1);
+    assert!(
+        !saved.contains("{date}") && !saved.contains("{time}") && !saved.contains("not corrected")
+    );
+}
+
+#[test]
+fn completed_job_content_and_saved_preferences_survive_a_new_controller() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = JobStore::open(root).unwrap();
+    let job = store
+        .enqueue_take(
+            "retained",
+            &EngineSelection {
+                executable: root.join("engine"),
+                model: root.join("model"),
+                language: None,
+            },
+        )
+        .unwrap();
+    // Seed a published result using its durable format; opening a library must not require the engine, original take or a microphone.
+    fs::write(
+        root.join("transcription-jobs")
+            .join(&job.id)
+            .join("result.json"),
+        r#"{"raw":"raw spelling","corrected":"Correct spelling","recovery_warning":null}"#,
+    )
+    .unwrap();
+    {
+        let s = Session::open(root);
+        s.until(|event| matches!(event, Update::Guide));
+        s.tx.send(Request::Onboard).unwrap();
+        s.tx.send(Request::Vocabulary("raw".into(), "Correct".into()))
+            .unwrap();
+        s.until(|event| matches!(event, Update::ClearDraft(_, _)));
+    }
+    assert!(Settings::load(root).unwrap().onboarding_complete);
+    {
+        let s = Session::open(root);
+        s.until(|event|matches!(event,Update::Catalog{completed,..} if completed.iter().any(|row|row.0==job.id)));
+        s.until(|event| match event {
+            Update::Guide => panic!("completed onboarding was shown again"),
+            Update::Ready => true,
+            _ => false,
+        });
+        s.tx.send(Request::Open(job.id.clone())).unwrap();
+        s.until(|event|matches!(event,Update::Detail{id,text,..} if id==job.id && text=="Correct spelling"));
+    }
+    assert_eq!(
+        Settings::load(root).unwrap().vocabulary,
+        vec![("raw".into(), "Correct".into())]
+    );
+}
+
+#[test]
+fn reimport_retries_pending_file_once_and_preserves_audio_after_engine_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let wav = root.join("source.wav");
+    let mut sink = PcmSink::new(root, "wav-source").unwrap();
+    sink.accept(
+        InputFormat {
+            channels: 1,
+            sample_rate: 16000,
+        },
+        &[7; 32],
+    )
+    .unwrap();
+    sink.finish().unwrap();
+    recording::export_wav(root, "wav-source", &wav).unwrap();
+    let original = fs::read(&wav).unwrap();
+    Settings {
+        engine: Some(root.join("missing.exe")),
+        model: Some(root.join("missing.gguf")),
+        ..Settings::default()
+    }
+    .save(root)
+    .unwrap();
+    let s = Session::open(root);
+    s.until(|event| matches!(event, Update::Ready));
+    for _ in 0..2 {
+        s.tx.send(Request::Import(vec![wav.clone()])).unwrap();
+        s.until(|event|matches!(event,Update::Catalog{queue,..} if queue.iter().any(|row|row.2=="Transcribing locally")));
+        s.until(|event|matches!(event,Update::Catalog{completed,queue} if completed.is_empty() && queue.len()==1 && queue[0].2.contains("Pending retry")));
+    }
+    drop(s);
+    assert_eq!(JobStore::open(root).unwrap().list().unwrap().len(), 1);
+    assert_eq!(fs::read(wav).unwrap(), original);
+}
