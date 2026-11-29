@@ -1,0 +1,328 @@
+mod common;
+use capture_store::{PcmFormat, Record, Recovered, State, Store, Tail};
+use common::Sandbox;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+const STEREO: PcmFormat = PcmFormat {
+    sample_rate: 16_000,
+    channels: 2,
+};
+
+#[test]
+fn new_store_opens_in_existing_private_directory() {
+    let root = Sandbox::new();
+    Store::open(root.0.as_path()).unwrap();
+}
+
+fn capture(store: &Store) -> capture_store::Recorder {
+    let mut recorder = store.start("meeting-1", STEREO).unwrap();
+    assert_eq!(recorder.append_pcm(&[1, -2, 256, -32768]).unwrap(), 2);
+    recorder.commit_segment(0, 2, "café\n一").unwrap();
+    assert_eq!(recorder.append_pcm(&[32767, 0]).unwrap(), 3);
+    recorder.commit_segment(2, 3, "last").unwrap();
+    recorder
+}
+
+fn assert_content(session: &mut Recovered) {
+    let summary = session.summary();
+    assert_eq!(
+        (summary.format, summary.frames, summary.segments),
+        (STEREO, 3, 2)
+    );
+    let mut audio = Vec::new();
+    let mut segments = Vec::new();
+    session
+        .visit(|record| {
+            match record {
+                Record::Pcm(bytes) => audio.extend_from_slice(bytes),
+                Record::Segment {
+                    start_frame,
+                    end_frame,
+                    text,
+                } => segments.push((start_frame, end_frame, text.to_owned())),
+            }
+            Ok(())
+        })
+        .unwrap();
+    let pcm = [1, 0, 254, 255, 0, 1, 0, 128, 255, 127, 0, 0];
+    assert_eq!(audio, pcm);
+    assert_eq!(
+        segments,
+        [(0, 2, "café\n一".to_owned()), (2, 3, "last".to_owned())]
+    );
+    let mut wav = Vec::new();
+    session.write_wav(&mut wav).unwrap();
+    assert_eq!(wav[..44], *b"RIFF\x30\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x80\x3e\0\0\0\xfa\0\0\x04\0\x10\0data\x0c\0\0\0");
+    assert_eq!(wav[44..], pcm);
+}
+
+#[test]
+fn graceful_stop_is_persistent_and_deletion_requires_exclusive_discard() {
+    let root = Sandbox::new();
+    let store = Store::open(&root.0).unwrap();
+    capture(&store).finish().unwrap();
+    assert_eq!(store.discover().unwrap(), ["meeting-1"]);
+    assert!(store.start("meeting-1", STEREO).is_err());
+    let mut session = store.recover("meeting-1").unwrap();
+    assert_eq!(
+        (session.summary().state, session.summary().tail),
+        (State::Completed, Tail::Clean)
+    );
+    assert_content(&mut session);
+    assert_eq!(
+        store.discard("meeting-1").unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(session);
+    store.discard("meeting-1").unwrap();
+    assert!(store.discover().unwrap().is_empty());
+}
+
+// The parent launches only this exact fixture in its own integration-test executable. The time limit also bounds its lifetime if the parent itself exits unexpectedly.
+#[test]
+#[ignore = "launched by restart_after_kill with a private test directory"]
+fn child_fixture() {
+    let root = PathBuf::from(std::env::var_os("UTTERLANE_TEST_RECORDER_ROOT").unwrap());
+    let store = Store::open(&root).unwrap();
+    match std::env::var("UTTERLANE_TEST_ROLE").unwrap().as_str() {
+        "record" => {
+            let recorder = capture(&store);
+            fs::write(root.join("ready"), b"all four commits returned").unwrap();
+            std::thread::sleep(Duration::from_secs(20));
+            drop(recorder);
+        }
+        "recover" => {
+            assert_eq!(store.discover().unwrap(), ["meeting-1"]);
+            let mut recovered = store.recover("meeting-1").unwrap();
+            assert_eq!(
+                (recovered.summary().state, recovered.summary().tail),
+                (State::Interrupted, Tail::Clean)
+            );
+            assert_content(&mut recovered);
+        }
+        _ => panic!("unknown fixture role"),
+    }
+}
+
+struct OwnedChild(Child);
+impl OwnedChild {
+    fn start(root: &std::path::Path, role: &str) -> Self {
+        Self(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "child_fixture", "--ignored"])
+                .env("UTTERLANE_TEST_RECORDER_ROOT", root)
+                .env("UTTERLANE_TEST_ROLE", role)
+                .spawn()
+                .unwrap(),
+        )
+    }
+}
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        if self.0.try_wait().unwrap().is_none() {
+            self.0.kill().unwrap();
+        }
+        self.0.wait().unwrap();
+    }
+}
+
+#[test]
+fn restart_after_kill_retains_exact_committed_input_and_text() {
+    let root = Sandbox::new();
+    let mut child = OwnedChild::start(&root.0, "record");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !root.0.join("ready").exists() {
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "recorder exited before acknowledgment"
+        );
+        assert!(Instant::now() < deadline, "no acknowledgment");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    {
+        let competitor = Store::open(&root.0).unwrap();
+        assert!(competitor.start("meeting-1", STEREO).is_err());
+        assert_eq!(
+            competitor.recover("meeting-1").err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            competitor.discard("meeting-1").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+    child.0.kill().unwrap();
+    assert!(!child.0.wait().unwrap().success());
+
+    // Two independent app restarts: neither reader inherits the writer's or the previous reader's memory.
+    for _ in 0..2 {
+        let mut restarted = OwnedChild::start(&root.0, "recover");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = restarted.0.try_wait().unwrap() {
+                assert!(status.success(), "fresh reader failed: {status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "fresh reader stalled");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+fn every_short_final_record_preserves_prefix_and_leaves_bytes_untouched() {
+    for kind in ["pcm", "segment", "stop"] {
+        let root = Sandbox::new();
+        let store = Store::open(&root.0).unwrap();
+        let mut recorder = capture(&store);
+        let path = root.0.join("capture-meeting-1.ulc");
+        let prefix = path.metadata().unwrap().len() as usize;
+        match kind {
+            "pcm" => {
+                recorder.append_pcm(&[44, 55, 66, 77]).unwrap();
+                drop(recorder);
+            }
+            "segment" => {
+                recorder.commit_segment(1, 3, "短い").unwrap();
+                drop(recorder);
+            }
+            "stop" => recorder.finish().unwrap(),
+            _ => unreachable!(),
+        }
+        let entire = fs::read(&path).unwrap();
+        for cut in 1..entire.len() - prefix {
+            let torn = &entire[..prefix + cut];
+            fs::write(&path, torn).unwrap();
+            for _ in 0..2 {
+                let mut recovered = store.recover("meeting-1").unwrap();
+                assert_eq!(recovered.summary().tail, Tail::Short(cut as u64));
+                assert_eq!(recovered.summary().state, State::Interrupted);
+                assert_content(&mut recovered);
+            }
+            assert_eq!(fs::read(&path).unwrap(), torn);
+        }
+    }
+}
+
+#[test]
+fn invalid_input_does_not_poison_capture_or_create_invalid_sessions() {
+    let root = Sandbox::new();
+    let store = Store::open(&root.0).unwrap();
+    for id in ["../escape", "a/b", "", "song:stream", "CASE"] {
+        assert_eq!(
+            store.start(id, STEREO).err().unwrap().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    for format in [
+        PcmFormat {
+            sample_rate: 0,
+            ..STEREO
+        },
+        PcmFormat {
+            channels: 0,
+            ..STEREO
+        },
+        PcmFormat {
+            sample_rate: u32::MAX,
+            ..STEREO
+        },
+    ] {
+        assert_eq!(
+            store.start("valid", format).err().unwrap().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    let mut recorder = store.start("valid", STEREO).unwrap();
+    assert!(recorder.append_pcm(&[]).is_err());
+    assert!(recorder.append_pcm(&[42]).is_err());
+    recorder.append_pcm(&[-1, 1]).unwrap();
+    for (start, end, text) in [(0, 2, "future"), (1, 1, "empty range"), (0, 1, "")] {
+        assert!(recorder.commit_segment(start, end, text).is_err());
+    }
+    recorder.finish().unwrap();
+    let summary = store.recover("valid").unwrap().summary();
+    assert_eq!(
+        (summary.frames, summary.segments, summary.state),
+        (1, 0, State::Completed)
+    );
+}
+
+#[test]
+fn full_length_damaged_record_is_reported_never_exported_as_valid() {
+    let root = Sandbox::new();
+    let store = Store::open(&root.0).unwrap();
+    let mut recorder = capture(&store);
+    let path = root.0.join("capture-meeting-1.ulc");
+    let prefix = path.metadata().unwrap().len();
+    recorder.append_pcm(&[72, 73]).unwrap();
+    drop(recorder);
+    let mut data = fs::read(&path).unwrap();
+    *data.last_mut().unwrap() ^= 1;
+    fs::write(&path, &data).unwrap();
+    let mut recovered = store.recover("meeting-1").unwrap();
+    assert_eq!(
+        recovered.summary().tail,
+        Tail::Damaged(data.len() as u64 - prefix)
+    );
+    assert_content(&mut recovered);
+}
+
+#[test]
+fn incomplete_initialization_is_discoverable_without_masking_other_sessions() {
+    let root = Sandbox::new();
+    let store = Store::open(&root.0).unwrap();
+    capture(&store).finish().unwrap();
+    let mut bad = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(root.0.join("capture-partial.ulc"))
+        .unwrap();
+    bad.write_all(b"UT").unwrap();
+    drop(bad);
+    assert_eq!(store.discover().unwrap(), ["meeting-1", "partial"]);
+    assert!(store.recover("partial").is_err());
+    assert_content(&mut store.recover("meeting-1").unwrap());
+    assert!(root.0.join("capture-partial.ulc").exists());
+}
+
+#[test]
+fn recovery_can_read_a_store_with_a_read_only_namespace_file() {
+    let root = Sandbox::new();
+    let store = Store::open(&root.0).unwrap();
+    capture(&store).finish().unwrap();
+    let lock = root.0.join(".capture-store.lock");
+    let original = lock.metadata().unwrap().permissions();
+    let mut protected = original.clone();
+    protected.set_readonly(true);
+    fs::set_permissions(&lock, protected).unwrap();
+    let result = store.recover("meeting-1");
+    fs::set_permissions(&lock, original).unwrap();
+    assert_content(&mut result.unwrap());
+}
+
+#[test]
+fn failed_export_flush_is_reported_and_does_not_consume_recovered_audio() {
+    struct FullDestination;
+    impl Write for FullDestination {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::StorageFull.into())
+        }
+    }
+    let root = Sandbox::new();
+    let store = Store::open(&root.0).unwrap();
+    capture(&store).finish().unwrap();
+    let mut session = store.recover("meeting-1").unwrap();
+    assert_eq!(
+        session.write_wav(&mut FullDestination).unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
+    assert_content(&mut session);
+}
