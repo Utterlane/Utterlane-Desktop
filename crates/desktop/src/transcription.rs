@@ -56,6 +56,8 @@ pub struct Job {
     pub source: JobSource,
     pub selection: EngineSelection,
     pub status: JobStatus,
+    /// Duration of the verified primary journal prefix used for recognition. Absent for imports and older jobs without timing evidence.
+    pub recorded_duration: Option<std::time::Duration>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +77,23 @@ struct Manifest {
     /// Old manifests have no file identity. Do not assume an external pathname still names the audio originally submitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     import_version: Option<ImportVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    primary_timing: Option<RecordedTiming>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RecordedTiming {
+    frames: u64,
+    sample_rate: u32,
+}
+
+impl RecordedTiming {
+    fn duration(&self) -> Option<std::time::Duration> {
+        let rate = u64::from(self.sample_rate);
+        let seconds = self.frames.checked_div(rate)?;
+        let nanos = (self.frames % rate) * 1_000_000_000 / rate;
+        Some(std::time::Duration::new(seconds, nanos as u32))
+    }
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -392,6 +411,7 @@ impl JobStore {
             tmp.path(),
             "job.json",
             &Manifest {
+                primary_timing: None,
                 import_version: ImportVersion::from_metadata(&inspected).ok(),
                 source: JobSource::File(path),
                 selection: selection.clone(),
@@ -442,6 +462,7 @@ impl JobStore {
         }
         validate_selection(selection)?;
         let manifest = Manifest {
+            primary_timing: None,
             source: JobSource::Take(take_id.to_owned()),
             selection: selection.clone(),
             retention,
@@ -516,6 +537,7 @@ impl JobStore {
                 source: manifest.source,
                 selection: manifest.selection,
                 status,
+                recorded_duration: manifest.primary_timing.and_then(|t| t.duration()),
             },
             result,
         ))
@@ -635,16 +657,21 @@ impl JobStore {
             ));
         }
         let engine = manifest.selection.engine()?;
-        let (raw, recovery_warning) = match manifest.source {
+        let mut primary_timing = None;
+        let (raw, recovery_warning) = match &manifest.source {
             JobSource::File(path) => {
-                let path = checked_path(&path)?;
+                let path = checked_path(path)?;
                 check_wav(&path)?;
                 (engine.transcribe_wav(path).map_err(io::Error::other)?, None)
             }
             JobSource::Take(take_id) => {
-                let mut recovered = Store::open(&self.root)?.recover(&take_id)?;
+                let mut recovered = Store::open(&self.root)?.recover(take_id)?;
                 let summary = recovered.summary();
                 check_take_size(summary)?;
+                primary_timing = Some(RecordedTiming {
+                    frames: summary.frames,
+                    sample_rate: summary.format.sample_rate,
+                });
                 let warning = match (summary.state, summary.tail) {
                     (_, Tail::Short(_) | Tail::Damaged(_)) => Some("Transcribed only the recoverable prefix; the original journal is unchanged.".into()),
                     (State::Interrupted, _) => Some("Transcribed an interrupted take up to its last saved frame.".into()),
@@ -676,6 +703,11 @@ impl JobStore {
             replace_damaged_result(&dir, version, &result)?;
         } else if let Some(policy) = manifest.retention {
             retention::publish_result(&self.root, id, policy, unix_now()?, &result)?;
+            // Timing is optional metadata for Statistics. A failed metadata update or a crash here must never take a completed transcript away or rerun recognition.
+            if managed.is_none() && primary_timing.is_some() {
+                manifest.primary_timing = primary_timing;
+                let _ = publish(&dir, "job.json", &manifest, true);
+            }
             // A crash can leave a fully written text payload just before the completion marker. The retention store preserves those first bytes; deliver that same committed version on resume.
             if managed.is_some()
                 && let Some(existing) = self.result(id)?

@@ -312,4 +312,28 @@ fn speaker_worker_only_enriches_its_published_raw_words_and_preserves_both_input
     assert!(jobs.speaker_labels(&changed.id, &result).unwrap().is_none());
     assert_eq!(jobs.result(&changed.id).unwrap().unwrap(), result);
     assert_eq!(fs::read(&audio).unwrap(), other_audio);
+
+    // Statistics should not require keeping the original recording. Three interleaved channels here make one frame.
+    let mut timed = captures
+        .start(
+            "dictation-timed",
+            PcmFormat {
+                sample_rate: 16_000,
+                channels: 3,
+            },
+        )
+        .unwrap();
+    timed.append_pcm(&[1, 2, 3]).unwrap();
+    timed.finish().unwrap();
+    let timed_job = jobs
+        .enqueue_take_with_retention("dictation-timed", &config, default_policy)
+        .unwrap();
+    jobs.run(&timed_job.id, &vocabulary).unwrap();
+    crate::recording::discard(root, "dictation-timed").unwrap();
+    let reopened = JobStore::open(root).unwrap();
+    assert_eq!(
+        reopened.get(&timed_job.id).unwrap().recorded_duration,
+        Some(std::time::Duration::from_nanos(62_500))
+    );
+    assert_eq!(reopened.get(&imported.id).unwrap().recorded_duration, None);
 }
