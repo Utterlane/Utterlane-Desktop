@@ -70,10 +70,10 @@ fn list(root: &Path) -> io::Result<()> {
     }
     let listing = transcription::JobStore::open(root)?.scan()?;
     for job in listing.jobs {
-        if job.status == transcription::JobStatus::Pending {
+        if job.status != transcription::JobStatus::Completed {
             println!(
-                "{}: Pending · {:?} · no transcription started",
-                job.id, job.source
+                "{}: {:?} · {:?} · no transcription started",
+                job.id, job.status, job.source
             );
         }
     }
@@ -177,6 +177,7 @@ fn notes_command(root: &Path, args: &[String]) -> Result<(), Box<dyn Error>> {
         }
         [cmd, mic @ ..] if cmd == "record" && mic.len() <= 1 => {
             let settings = Settings::load(root)?;
+            settings.require_history()?;
             let prefs = settings
                 .notes
                 .as_ref()
@@ -251,11 +252,16 @@ fn run() -> Result<(), Box<dyn Error>> {
                 println!("{mic}");
             }
         }
-        ("record", []) => {
-            record(root, Settings::load(root)?.microphone.as_deref(), None)?;
-        }
-        ("record", [mic]) => {
-            record(root, Some(mic), None)?;
+        ("record", mic) if mic.len() <= 1 => {
+            let settings = Settings::load(root)?;
+            settings.require_history()?;
+            record(
+                root,
+                mic.first()
+                    .map(String::as_str)
+                    .or(settings.microphone.as_deref()),
+                None,
+            )?;
         }
         ("notes", params) => notes_command(root, params)?,
         ("segments", [id]) => recording::visit_segments(root, id, |_, _, text| {

@@ -47,6 +47,7 @@ pub enum JobSource {
 pub enum JobStatus {
     Pending,
     Completed,
+    DamagedResult,
 }
 
 #[derive(Clone, Debug)]
@@ -250,7 +251,7 @@ pub fn discover(path: &Path) -> io::Result<Discovery> {
     Ok(found)
 }
 
-fn check_wav(path: &Path) -> io::Result<()> {
+fn check_wav(path: &Path) -> io::Result<fs::Metadata> {
     if !path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
@@ -259,10 +260,11 @@ fn check_wav(path: &Path) -> io::Result<()> {
         return Err(invalid("Only regular .wav files are supported."));
     }
     let mut file = File::open(path)?;
+    let metadata = file.metadata()?;
     let mut riff = [0; 12];
     file.read_exact(&mut riff)?;
     let end = u64::from(u32::from_le_bytes(riff[4..8].try_into().unwrap())) + 8;
-    if &riff[..4] != b"RIFF" || &riff[8..] != b"WAVE" || end > file.metadata()?.len() {
+    if &riff[..4] != b"RIFF" || &riff[8..] != b"WAVE" || end > metadata.len() {
         return Err(invalid("Expected a finalized RIFF/WAVE file."));
     }
     let mut pos = 12;
@@ -310,7 +312,9 @@ fn check_wav(path: &Path) -> io::Result<()> {
         pos += size % 2;
     }
     match (block, data) {
-        (Some(block), Some(size)) if size > 0 && size.is_multiple_of(u64::from(block)) => Ok(()),
+        (Some(block), Some(size)) if size > 0 && size.is_multiple_of(u64::from(block)) => {
+            Ok(metadata)
+        }
         _ => Err(invalid("Missing or incomplete WAV audio frames.")),
     }
 }
@@ -348,6 +352,30 @@ impl JobStore {
         self.enqueue_file_inner(path, selection, Some(policy))
     }
 
+    /// Archive only this job's original import. An external path is never accepted from a controller row; both checks run against the descriptor actually being copied, before publication.
+    pub fn archive_import_audio(
+        &self,
+        id: &str,
+        now: u64,
+    ) -> io::Result<retention::ArchiveOutcome> {
+        let dir = self.directory(id)?;
+        let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+        let JobSource::File(path) = manifest.source else {
+            return Err(invalid("Expected an imported file job."));
+        };
+        retention::archive_import_checked(&self.root, id, now, &path, |input| {
+            let expected = manifest.import_version.as_ref().ok_or_else(|| {
+                invalid("No verified source identity was recorded for this import.")
+            })?;
+            if &ImportVersion::from_metadata(&input.metadata()?)? != expected {
+                return Err(invalid(
+                    "The submitted audio changed; no archive was published.",
+                ));
+            }
+            Ok(())
+        })
+    }
+
     fn enqueue_file_inner(
         &self,
         path: &Path,
@@ -355,7 +383,7 @@ impl JobStore {
         retention: Option<RetentionPolicy>,
     ) -> io::Result<Job> {
         let path = checked_path(path)?;
-        check_wav(&path)?;
+        let inspected = check_wav(&path)?;
         validate_selection(selection)?;
         let tmp = tempfile::Builder::new()
             .prefix("file-")
@@ -364,9 +392,7 @@ impl JobStore {
             tmp.path(),
             "job.json",
             &Manifest {
-                import_version: fs::metadata(&path)
-                    .and_then(|m| ImportVersion::from_metadata(&m))
-                    .ok(),
+                import_version: ImportVersion::from_metadata(&inspected).ok(),
                 source: JobSource::File(path),
                 selection: selection.clone(),
                 retention,
@@ -463,23 +489,36 @@ impl JobStore {
     }
 
     pub fn get(&self, id: &str) -> io::Result<Job> {
+        self.read_job(id).map(|(job, _)| job)
+    }
+
+    /// Inspect without moving, repairing, or starting inference. A completed text-off or expired job stays completed; visible but malformed text leaves the source in recovery.
+    pub fn read_job(&self, id: &str) -> io::Result<(Job, Option<JobResult>)> {
         let dir = self.directory(id)?;
         let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
-        let completed = match retention::status(&self.root, id, unix_now()?)? {
-            Some(managed) => managed.completed,
-            None => manifest.retention.is_none() && dir.join("result.json").try_exists()?,
+        let now = unix_now()?;
+        let managed = retention::status(&self.root, id, now)?;
+        let payload = match &managed {
+            Some(_) => read_valid_result(retention::read_text(&self.root, id, now)),
+            None if manifest.retention.is_some() => Ok(None),
+            None => legacy_result(&dir),
         };
-        let status = if completed {
-            JobStatus::Completed
-        } else {
-            JobStatus::Pending
+        let (status, result) = match payload {
+            Ok(Some(result)) => (JobStatus::Completed, Some(result)),
+            Ok(None) if managed.is_some_and(|s| s.completed) => (JobStatus::Completed, None),
+            Ok(None) => (JobStatus::Pending, None),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => (JobStatus::DamagedResult, None),
+            Err(e) => return Err(e),
         };
-        Ok(Job {
-            id: id.to_owned(),
-            source: manifest.source,
-            selection: manifest.selection,
-            status,
-        })
+        Ok((
+            Job {
+                id: id.to_owned(),
+                source: manifest.source,
+                selection: manifest.selection,
+                status,
+            },
+            result,
+        ))
     }
 
     pub fn result(&self, id: &str) -> io::Result<Option<JobResult>> {
@@ -489,13 +528,8 @@ impl JobStore {
         }
         let now = unix_now()?;
         if retention::status(&self.root, id, now)?.is_some() {
-            return retention::read_text(&self.root, id, now);
+            return read_valid_result(retention::read_text(&self.root, id, now));
         }
-        let file = match regular_file(&dir.join("result.json")) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
         // No legacy fallback even if a managed job's publication was interrupted before the retention receipt was written.
         match regular_file(&dir.join("job.json")) {
             Ok(f) => {
@@ -508,7 +542,7 @@ impl JobStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        Ok(Some(serde_json::from_reader(io::BufReader::new(file))?))
+        legacy_result(&dir)
     }
 
     pub fn reselect(&self, id: &str, selection: &EngineSelection) -> io::Result<Job> {
@@ -548,18 +582,46 @@ impl JobStore {
     ) -> io::Result<JobResult> {
         let dir = self.directory(id)?;
         let _lock = lock_job(&dir)?;
-        if let Some(existing) = self.result(id)? {
-            return Ok(existing);
-        }
         let mut manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
-        let managed = retention::status(&self.root, id, unix_now()?)?;
+        let now = unix_now()?;
+        let managed = retention::status(&self.root, id, now)?;
+        let payload = if managed.is_some() {
+            read_valid_result(retention::read_text(&self.root, id, now))
+        } else if manifest.retention.is_some() {
+            Ok(None)
+        } else {
+            legacy_result(&dir)
+        };
+        let damaged = match payload {
+            Ok(Some(existing)) => return Ok(existing),
+            Ok(None) => None,
+            Err(e)
+                if e.kind() == io::ErrorKind::InvalidData
+                    && managed.is_none()
+                    && manifest.retention.is_none() =>
+            {
+                Some(ImportVersion::from_metadata(
+                    &regular_file(&dir.join("result.json"))?.metadata()?,
+                )?)
+            }
+            Err(e) if e.kind() == io::ErrorKind::InvalidData && managed.is_some() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Damaged managed transcript. This retry cannot replace it. Recovery can still read any retained source audio.",
+                ));
+            }
+            Err(e) => return Err(e),
+        };
         if managed.as_ref().is_some_and(|s| s.completed) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "Transcription already completed; its text was not retained or has expired.",
             ));
         }
-        if let Some(policy) = requested {
+        // Repairing an existing legacy result must not move it or its evidence into an expiring namespace, even if the caller supplies its new-job policy.
+        if let Some(policy) = requested
+            && damaged.is_none()
+        {
             let mut snapshot = manifest.retention.unwrap_or(policy);
             snapshot.restrict(policy);
             if manifest.retention != Some(snapshot) {
@@ -610,7 +672,9 @@ impl JobStore {
             corrected,
             recovery_warning,
         };
-        if let Some(policy) = manifest.retention {
+        if let Some(version) = damaged {
+            replace_damaged_result(&dir, version, &result)?;
+        } else if let Some(policy) = manifest.retention {
             retention::publish_result(&self.root, id, policy, unix_now()?, &result)?;
             // A crash can leave a fully written text payload just before the completion marker. The retention store preserves those first bytes; deliver that same committed version on resume.
             if managed.is_some()
@@ -866,6 +930,98 @@ fn unix_now() -> io::Result<u64> {
         .map_err(io::Error::other)
 }
 
+fn backup_damaged(dir: &Path, mut source: File, prefix: &str) -> io::Result<()> {
+    let mut backup = tempfile::Builder::new()
+        .prefix(prefix)
+        .suffix(".json")
+        .tempfile_in(dir)?;
+    io::copy(&mut source, backup.as_file_mut())?;
+    backup.as_file().sync_all()?;
+    backup.keep()?;
+    sync_dir(dir)
+}
+
+/// The caller owns the core worker lock and has successfully recognized the source. Preserve the damaged bytes and retire any previous speaker ranges before switching to different words.
+fn replace_damaged_result(
+    dir: &Path,
+    version: ImportVersion,
+    result: &JobResult,
+) -> io::Result<()> {
+    let _speaker_lock = lock_worker(dir, "speaker.lock")?;
+    let path = dir.join("result.json");
+    let mut original = regular_file(&path)?;
+    if ImportVersion::from_metadata(&original.metadata()?)? != version {
+        return Err(invalid(
+            "Transcription result changed during recovery; reopen it before retrying.",
+        ));
+    }
+    // Re-read the exact file about to be backed up. Even a replacement with matching timestamps and size must not overwrite a now-valid transcript.
+    match parse_result(&original) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {}
+        Err(e) => return Err(e),
+        Ok(_) => {
+            return Err(invalid(
+                "The transcript is now readable. Reopen the existing result.",
+            ));
+        }
+    }
+    original.rewind()?;
+    backup_damaged(dir, original, "result.damaged-")?;
+    let labels = dir.join("speaker-labels.json");
+    match regular_file(&labels) {
+        Ok(file) => {
+            backup_damaged(dir, file, "speaker-labels.damaged-")?;
+            fs::remove_file(labels)?;
+            sync_dir(dir)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if ImportVersion::from_metadata(&fs::symlink_metadata(path)?)? != version {
+        return Err(invalid(
+            "The original changed while its backup was being saved; the result was not replaced.",
+        ));
+    }
+    publish(dir, "result.json", result, true)
+}
+
+fn legacy_result(dir: &Path) -> io::Result<Option<JobResult>> {
+    match regular_file(&dir.join("result.json")) {
+        Ok(file) => parse_result(&file),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn parse_result(file: &File) -> io::Result<Option<JobResult>> {
+    read_valid_result(
+        serde_json::from_reader(io::BufReader::new(file))
+            .map(Some)
+            .map_err(Into::into),
+    )
+}
+
+fn read_valid_result(result: io::Result<Option<JobResult>>) -> io::Result<Option<JobResult>> {
+    match result {
+        // serde_json maps truncated input to UnexpectedEof. Keep actual storage errors distinct from malformed payloads.
+        Err(e)
+            if e.get_ref()
+                .and_then(|cause| cause.downcast_ref::<serde_json::Error>())
+                .is_some_and(|cause| !cause.is_io()) =>
+        {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Damaged transcription result: {e}"),
+            ))
+        }
+        Ok(Some(value)) if value.raw.trim().is_empty() => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Damaged transcription result: empty raw text.",
+        )),
+        other => other,
+    }
+}
+
 fn regular_file(path: &Path) -> io::Result<File> {
     let meta = fs::symlink_metadata(path)?;
     if is_link(&meta) || !meta.is_file() {
@@ -1054,6 +1210,9 @@ pub fn run_command(
     command: &str,
     args: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if matches!(command, "transcribe" | "import") {
+        settings.require_history()?;
+    }
     let jobs = JobStore::open(root)?;
     let selection = || -> io::Result<EngineSelection> {
         Ok(EngineSelection {
@@ -1065,7 +1224,7 @@ pub fn run_command(
                 .model
                 .clone()
                 .ok_or_else(|| invalid("Select a local GGUF model in settings."))?,
-            language: None,
+            language: settings.recognition_language.clone(),
         })
     };
     let mut pending = Vec::new();
@@ -1088,6 +1247,9 @@ pub fn run_command(
                 JobStatus::Completed => {
                     invalid("Job completed; its text was not retained or has expired.")
                 }
+                JobStatus::DamagedResult => {
+                    invalid("Damaged transcription result. Retry from its retained source.")
+                }
             })?;
             if let Some(warning) = result.recovery_warning {
                 eprintln!("{warning}");
@@ -1100,7 +1262,11 @@ pub fn run_command(
             match jobs.get(&format!("take-{id}")) {
                 Ok(job) => pending.push(current_selection_for_retry(&jobs, job, settings)?),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    pending.push(jobs.enqueue_take(id, &selection()?)?)
+                    pending.push(jobs.enqueue_take_with_retention(
+                        id,
+                        &selection()?,
+                        settings.retention_policy(id.starts_with("lecture-")),
+                    )?)
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -1118,7 +1284,7 @@ pub fn run_command(
                 .list()?
                 .into_iter()
                 .filter_map(|job| {
-                    if job.status == JobStatus::Pending
+                    if job.status != JobStatus::Completed
                         && let JobSource::File(path) = &job.source
                     {
                         Some((path.clone(), job))
@@ -1130,7 +1296,13 @@ pub fn run_command(
             for file in discovered.files {
                 let queued = match existing.remove(&file) {
                     Some(job) => current_selection_for_retry(&jobs, job, settings),
-                    None => selection().and_then(|config| jobs.enqueue_file(&file, &config)),
+                    None => selection().and_then(|config| {
+                        jobs.enqueue_file_with_retention(
+                            &file,
+                            &config,
+                            settings.retention_policy(false),
+                        )
+                    }),
                 };
                 match queued {
                     Ok(job) => pending.push(job),
@@ -1172,8 +1344,8 @@ pub fn run_command(
 }
 
 fn current_selection_for_retry(jobs: &JobStore, job: Job, settings: &Settings) -> io::Result<Job> {
-    if let (JobStatus::Pending, Some(executable), Some(model)) =
-        (job.status, &settings.engine, &settings.model)
+    if job.status != JobStatus::Completed
+        && let (Some(executable), Some(model)) = (&settings.engine, &settings.model)
         && (executable != &job.selection.executable || model != &job.selection.model)
     {
         return jobs.reselect(

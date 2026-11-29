@@ -73,6 +73,14 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The CLI recorder and Notes command create a durable recovery journal. Respect the legacy opt-out before opening a device or creating a pending speech job.
+    pub fn require_history(&self) -> io::Result<()> {
+        if !self.keep_history {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "History is off. The command-line recorder and speech jobs require durable local storage."));
+        }
+        Ok(())
+    }
+
     pub fn retention_policy(&self, lecture: bool) -> RetentionPolicy {
         RetentionPolicy {
             text: (self.keep_history && (!lecture || self.lecture_keep_transcript))

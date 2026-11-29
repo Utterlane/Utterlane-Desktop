@@ -3,6 +3,70 @@ use std::{fs, process::Command};
 use utterlane_desktop::transcription::{EngineSelection, JobStore};
 
 #[test]
+fn history_off_refuses_new_work_without_retaining_an_import_or_starting_notes() {
+    use utterlane_desktop::settings::Settings;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    Settings {
+        keep_history: false,
+        engine: Some(root.join("absent.exe")),
+        model: Some(root.join("absent.gguf")),
+        ..Settings::default()
+    }
+    .save(root)
+    .unwrap();
+    let store = Store::open(root).unwrap();
+    let mut take = store
+        .start(
+            "existing",
+            PcmFormat {
+                sample_rate: 16_000,
+                channels: 1,
+            },
+        )
+        .unwrap();
+    take.append_pcm(&[3, 1]).unwrap();
+    take.commit_segment(0, 2, "existing words").unwrap();
+    take.finish().unwrap();
+    let wav = root.join("synthetic.wav");
+    store
+        .recover("existing")
+        .unwrap()
+        .write_wav(&mut fs::File::create(&wav).unwrap())
+        .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_utterlane-desktop"))
+            .arg("--data-dir")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["import", wav.to_str().unwrap()][..],
+        &["transcribe", "existing"],
+        // No Notes destination exists. Even a regression in this guard cannot open a real input.
+        &["notes", "record"],
+    ] {
+        let out = run(args);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("History is off"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(!root.join("transcription-jobs").exists());
+    let out = run(&["segments", "existing"]);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        "existing words"
+    );
+}
+
+#[test]
 #[ignore = "requires a local CrispASR executable, compatible GGUF and public JFK WAV"]
 fn killing_recovery_then_retrying_from_the_cli_commits_one_result() {
     use std::{

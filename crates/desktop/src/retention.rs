@@ -521,6 +521,17 @@ pub fn archive_import(
     now: u64,
     source: &Path,
 ) -> io::Result<ArchiveOutcome> {
+    archive_import_checked(root, id, now, source, |_| Ok(()))
+}
+
+/// `check` compares the opened source to its submitted identity. Both checks surround the actual copy and run before `archive` can publish the staged file.
+pub(crate) fn archive_import_checked(
+    root: &Path,
+    id: &str,
+    now: u64,
+    source: &Path,
+    check: impl Fn(&File) -> io::Result<()>,
+) -> io::Result<ArchiveOutcome> {
     if !id.starts_with("file-") {
         return Err(invalid("Expected an imported file job."));
     }
@@ -550,7 +561,15 @@ pub fn archive_import(
         if !exists(&source, false)? {
             return Err(io::ErrorKind::NotFound.into());
         }
-        let mut input = File::open(source)?;
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(1); // FILE_SHARE_READ: deny writes and replacements while copying.
+        }
+        let mut input = options.open(source)?;
+        check(&input)?;
         let len = input.metadata()?.len();
         if p.import_max_mb
             .is_some_and(|mb| (len as f64 / 1_000_000.0) > mb)
@@ -572,8 +591,56 @@ pub fn archive_import(
         {
             return Ok(ArchiveOutcome::DurationLimit);
         }
+        check(&input)?;
         Ok(ArchiveOutcome::Stored)
     })
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+    use crate::settings::Settings;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_failed_identity_check_after_the_copy_never_publishes_the_staged_audio() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let id = "file-staged";
+        let job = root.join("transcription-jobs").join(id);
+        fs::create_dir_all(&job).unwrap();
+        let source = root.join("import.wav");
+        let bytes = b"synthetic archive input without a duration limit";
+        fs::write(&source, bytes).unwrap();
+        let policy = Settings {
+            keep_audio: true,
+            ..Settings::default()
+        }
+        .retention_policy(false);
+        let plain = JobResult {
+            raw: "words".into(),
+            corrected: "words".into(),
+            recovery_warning: None,
+        };
+        publish_result(root, id, policy, 100, &plain).unwrap();
+        let checks = Cell::new(0);
+        let result = archive_import_checked(root, id, 100, &source, |mut input| {
+            assert!(open_audio(root, id, 0, 100)?.is_none());
+            let n = checks.replace(checks.get() + 1);
+            if n == 0 {
+                assert_eq!(input.stream_position()?, 0);
+                return Ok(());
+            }
+            assert_eq!(input.stream_position()?, bytes.len() as u64);
+            Err(invalid("Changed during copy"))
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(checks.get(), 2);
+        assert!(!job.join("retention-v1/audio.part").exists());
+        assert!(open_audio(root, id, 0, 100).unwrap().is_none());
+        assert_eq!(read_text(root, id, 100).unwrap(), Some(plain));
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+    }
 }
 
 /// Publish only ranges/timing while the caller holds this job's speaker.lock. The worker's lock order is speaker.lock then text.lock; this function never reacquires the speaker lock.
