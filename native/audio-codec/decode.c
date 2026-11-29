@@ -177,7 +177,13 @@ int decode_audio(int probe_only) {
         AVStream *s = format->streams[i];
         if (s->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || !supported(format, s->codecpar->codec_id, webm))
             continue;
-        const AVCodec *candidate = avcodec_find_decoder(s->codecpar->codec_id);
+        /* Some native AMR decoders reject SID comfort-noise frames mid-recording. Prefer the FFmpeg OpenCORE wrapper when the packaged build supplies it. */
+        const AVCodec *candidate = NULL;
+        if (s->codecpar->codec_id == AV_CODEC_ID_AMR_WB)
+            candidate = avcodec_find_decoder_by_name("libopencore_amrwb");
+        else if (s->codecpar->codec_id == AV_CODEC_ID_AMR_NB)
+            candidate = avcodec_find_decoder_by_name("libopencore_amrnb");
+        if (!candidate) candidate = avcodec_find_decoder(s->codecpar->codec_id);
         if (candidate && (track == -1 || (s->disposition & AV_DISPOSITION_DEFAULT))) {
             track = (int)i;
             codec = candidate;

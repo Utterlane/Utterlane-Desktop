@@ -131,6 +131,16 @@ class Protocol(unittest.TestCase):
         self.transcode("-i", video, "-i", amr, "-map", "0:v", "-map", "1:a", "-c", "copy", mixed)
         self.assertEqual(self.decoded(mixed), self.decoded(amr))
 
+    def test_amr_wideband_with_discontinuous_transmission(self):
+        if not FFMPEG:
+            self.skipTest("supply --ffmpeg to mux synthetic AMR-WB frames")
+        # Fifty 20 ms frames (RFC 4867 octet-aligned storage, mono): mode 0 speech then SID comfort noise. No speech recording or AMR encoder is required.
+        source = self.root / "wideband.awb"
+        source.write_bytes(b"#!AMR-WB\n" + (b"\x04" + bytes(17)) * 25 + (b"\x4c" + bytes(5)) * 25)
+        media = self.root / "wideband.3gp"
+        self.transcode("-i", source, "-c:a", "copy", "-f", "3gp", media)
+        self.assertEqual(len(self.decoded(media)), 32000)
+
     def test_container_and_codec_are_both_restricted(self):
         if not FFMPEG:
             self.skipTest("supply --ffmpeg for disallowed container/codec pairs")

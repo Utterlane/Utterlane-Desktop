@@ -12,6 +12,8 @@ Use inherited handles in binary mode. `probe` and `decode` rewind their input; c
 
 Inputs are detected from content and checked by container and codec: PCM/float WAV, MP3, ADTS AAC, M4A/MP4 AAC, FLAC, Ogg Vorbis/Opus, WebM Opus, and 3GP AMR-NB, AMR-WB or AAC. A video track can coexist with supported audio; its frames are never decoded. Raw AMR, Matroska, playlists, and video-only files are outside the protocol. The custom file reader does not expose URLs, and secondary FFmpeg opens are denied. Pack a software decoder for every advertised input.
 
+For AMR, enable the OpenCORE decoders in the packaged FFmpeg build. A phone can switch from speech frames to comfort-noise frames during a pause; a decoder that handles only speech can probe successfully and still fail halfway through a recording. The protocol suite includes that transition for AMR-WB.
+
 Exit status zero means success; status 3 means the container has no supported audio track. Decode and encode must run to completion; partial stdout followed by failure is not a complete result. Diagnostics on stderr do not identify the source file. The caller owns cancellation, source identity checks, protected staging, verification and publication. Capture and lossless recovery must continue independently if this worker fails. There is no 3GP output command.
 
 ## Build and exercise
