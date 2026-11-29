@@ -1,6 +1,6 @@
 # Utterlane Desktop design kit
 
-Open the [offline specimen](specimen.html) to review the **Blue Harmony workspace and HUD revision** alongside the proposed native recovery examples. The previously approved desktop baseline is [Git commit `9385589`](https://github.com/lrq3000/Utterlane-Desktop/tree/9385589346a40778bac7388b50d7c4eb708b4c3c/docs/mockup-design); the current revision is for review. Both use prepared data. Keep this directory beside `mockup-design` when opening the specimen offline.
+The [Blue Harmony workspace](../mockup-design/index.html) is the **approved Desktop interaction reference**. Its [run instructions](../mockup-design/README.md#run-the-mockup) travel with the files. The [offline design specimen](specimen.html) embeds the same workspace and shows **proposed** native recovery states separately. The [earlier eight-screen baseline (`9385589`)](https://github.com/lrq3000/Utterlane-Desktop/tree/9385589346a40778bac7388b50d7c4eb708b4c3c/docs/mockup-design) remains available for comparison. The design does not depend on a particular GUI toolkit or speech engine.
 
 ## Where to look first
 
@@ -12,7 +12,13 @@ Open the [offline specimen](specimen.html) to review the **Blue Harmony workspac
 | How do inputs, settings and model selection work? | [Settings](../mockup-design/index.html#Settings), [Models](../mockup-design/index.html#Models) and [settings.js](../mockup-design/settings.js): `selectField`, `checkbox`, `editor`, `saveRule`, `modelPage`. |
 | What must survive an interruption? | [Core values](../../CORE_VALUES.md), especially §§1–5. They establish product requirements; the recovery copy and arrangements below are proposed implementations. |
 
-## Workspace revision for review
+## Approved workspace
+
+Three short journeys capture decisions that the screens alone do not show:
+
+- **Speak and keep working:** Start Dictation from Home, minimize to the tray, and use the HUD window icon to return. The same take stays active and Home keeps its text. Starting from a shortcut or the HUD keeps its own destination.
+- **Find earlier words:** Press **Alt+Shift+V** at the pointer, type part of a transcript, and scroll to older matches with the bottom arrow. Each preview occupies one line; selection delivers the full text. Offer the same search in main History and HUD mini-history. All three app shortcuts are editable under **Settings → Hotkeys**.
+- **Configure a meeting:** Open Settings from the sidebar or HUD gear. A meeting can use multiple inputs and an optional, separately downloadable speaker model; plain transcription does not depend on speaker labels. Recording continues while Settings is open.
 
 ### Window, navigation and spacing
 
@@ -79,7 +85,7 @@ Start from Home, the HUD or the recording shortcut; use the same take and state 
 
 HUD design target for this revision. Mobile’s [`WaveformButton.kt`](https://github.com/lrq3000/Utterlane/blob/ac53f2da37714af3a418e7598e92cdc08616e2bc/app/src/main/java/io/github/lrq3000/utterlane/ui/WaveformButton.kt) retains the latest 64 PCM levels and paints rounded white strokes. The browser uses sample animation; a production meter must represent actual capture. Desktop gives Stop its own control so moving or resizing the HUD cannot stop a take.
 
-| Surface | Revision for review | Native translation |
+| Surface | Approved mockup behavior | Native translation |
 | --- | --- | --- |
 | Idle | With **Collapse idle HUD to a green dot** enabled, place the movable green dot at the center of the single-line control bar, independent of the last caption height. Return there after finishing once hover, keyboard focus and dragging have ended. Expand on keyboard focus, hover, click or recording start. | The dot means idle, not a live microphone. Reopening should preserve its center subject to the available work area. |
 | Expanded | At 100%, compact width starts at 400. Keep Record/Stop and the waveform with inline mode name on one row, with Recents, Settings, **Show main window** (window icon) and Hide on the right. Decoded words add one or two rolling lines. **Settings → Floating controls → HUD scale** changes the whole control in steps of 50, 55, 60, 70, 80, 90, 100, 120, 150, 175, 200, 250 and 300%. Border resizing and scale are separate. | Show main window explicitly focuses the existing workspace on its current page; it does not stop or retarget a take. Otherwise float without taking focus from the dictation target. Hiding controls is distinct from Stop. Keep the complete eligible transcript available independently of the caption window. A cue or HUD failure must never gate capture. |
