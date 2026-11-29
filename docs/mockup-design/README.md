@@ -1,10 +1,35 @@
-# Approved desktop mockup
+# Utterlane Desktop mockup · Approved Blue Harmony design
 
-Open [index.html](index.html) from a local checkout in a browser. All scripts, styles and images are included. No web server, package install, account, model or microphone permission is needed. GitHub's file viewer shows source; clone or download the repository to use the interactive version.
+## Run the mockup
 
-Start on Home. Choose **Notes**, start and stop a sample, then open its recent transcript to view the in-memory Markdown note. In **Dictation**, start a second take while the first is finishing to try appending or keeping it separate. **Show HUD** opens the floating capture controls; **Getting started** opens the guided first-run experience. The interface follows the system light/dark preference.
+1. Clone the repository, or use **Code → Download ZIP** on GitHub and extract it. GitHub’s file viewer displays the HTML source.
+2. Open **`docs/mockup-design/index.html`** in Edge, Chrome or another modern desktop browser. Keep the neighboring scripts, stylesheets and images in the same folder. The mockup runs offline without a build, a server, a speech model or microphone permission.
+3. On Home, start a sample recording. Press **Alt+Shift+V** while the page has focus to search transcript history, or open **Settings → Hotkeys** to change that shortcut. The optional model download is a real network transfer and starts only when selected.
 
-This is the approved design baseline, with the eight original source files preserved. Sample transcripts and settings live only in the page. Reloading resets the demonstration. Real storage and crash recovery are requirements for the native application, not features of this mockup.
+If your browser restricts local files, run `python -m http.server 8000 --bind 127.0.0.1 --directory docs` from the repository root, then visit [the workspace](http://127.0.0.1:8000/mockup-design/) or [the design specimen](http://127.0.0.1:8000/design-kit/specimen.html). Stop the server with **Ctrl+C**.
+
+The [design kit](../design-kit/README.md) records the approved layout and interaction rules. The [earlier eight-screen baseline (`9385589`)](https://github.com/lrq3000/Utterlane-Desktop/tree/9385589346a40778bac7388b50d7c4eb708b4c3c/docs/mockup-design) is preserved for comparison.
+
+## Review the recording flow
+
+- On Home choose **Notes**, start and stop a sample, then open its recent transcript to view the in-memory Markdown note. In **Dictation**, start a second take while the first is finishing to try appending or keeping it separate. **Getting started** opens the guided first-run experience.
+- Hover or keyboard-focus a mode to read its description. Select the recognition language in **Home → Recording settings** or **Settings → Models**. Click Home’s **Start recording** in Dictation to stream into **Live dictation**. Minimize to the demo tray, keep recording, then restore: the field has kept up. Finishing a Home dictation attempts a system clipboard write. If blocked, the field remains selectable and **Copy transcript** retries. HUD and **Ctrl+Space** starts keep their separate destination.
+- **Settings → Audio routes** stores a separate selection for each mode. Try two microphones for Meeting, then add one or more computer playback outputs for Lecture. Each take keeps the routes and recognition language selected at its start. The sample transcripts are prepared English text, regardless of the selected language.
+- **Settings → Models → Multi-speaker diarization** offers the real NVIDIA Nemotron-3-Diarization Q8_0 GGUF (107 MB), also reachable from **Capture modes → Meeting → Get speaker model**. Downloading is optional. The browser handles transfer progress and cancellation; the mockup neither installs the model nor needs it to demonstrate speaker labels.
+- On launch, the idle HUD is a movable green dot. Hover, focus or click it to reveal the controls, or start recording from the workspace or shortcut. After finishing, the HUD returns to the dot once pointer and keyboard interaction ends. In Settings, turn off **Collapse idle HUD to a green dot** to keep the idle controls expanded.
+- The expanded HUD fits on one line: the mode name sits inside the gradient waveform. The window icon between Settings and Hide is **Show main window**: it returns focus to the current workspace page, including from the demo tray, without interrupting capture. Only decoded words add one or two caption lines during ordinary recording. The green dot returns to the center of the single-line bar. In Settings, **HUD scale** enlarges or reduces text, icons and waveform together in fixed steps from 50% to 300%; the default is 100%.
+- In **Settings → Capture modes**, start a fresh take, select **Sample volume → Low** and **Sample decoding → Deliver phrases**, then reveal the floating controls to see the quality warning beside arriving words. On another take select **Pause phrases** for five seconds to see the no-words warning, even at normal volume. Hiding the HUD does not stop the take. **Settings → Recording reminders** lets you test the default-on hourly reminder; desktop delivery requires browser permission, with an in-app fallback.
+- Drag the grip to move or any edge or corner to resize. With the move grip focused, arrows move and Shift+arrows resize. Compact and Lecture start at 400 and 540 CSS px respectively; the 260 px minimum yields to a narrower available workspace.
+
+**Try hotkeys and history:** Press **Alt+Shift+V** with the pointer inside the workspace to search recent transcripts at that location. The HUD’s **Recent transcripts** button opens mini-history for copying; **History** in the sidebar searches the main library. In **Settings → Hotkeys**, choose **Edit**, press the replacement combination, then **Save hotkey**. **Restore default hotkeys** resets all three commands. Shortcuts work while the browser page has focus.
+
+The waveform, transcripts, playback clips and editor destinations are samples. **Settings → General → Appearance** switches the whole interface between **System**, **Light** and **Dark**. Appearance and hotkeys survive reload when the browser allows local storage; other settings, takes and diagnostic events reset. The prototype does not capture microphone audio, perform recognition or exercise native crash recovery. **Settings → Engine** distinguishes the sample decoder from the native CrispASR service.
+
+**Try import retention:** In **Settings → Storage & privacy**, leave transcript retention on and enable audio retention. Choose independent time windows and optional maximum imported duration or size. Queue a sample folder in **Imports**, then visit **History → Imports**. Eligible entries offer sample playback; over-limit audio does not prevent a transcript from appearing. Live recordings ignore both import limits. Playback uses short, labeled synthetic clips.
+
+**Try Statistics:** Choose **This session** to see completed live takes and imports counted separately, or **Example data** to explore a longer history. Change the date range to compare activity, words, writing pace and estimated typing time saved. Writing streaks and the next word milestone use all dates for the selected data source, independent of the chart range.
+
+**Share a diagnostic report:** Reproduce the issue, then open **Settings → Engine → View debug logs** before reloading. The chronological log covers the whole preview session, including capture, sample decoding, imports, delivery and runtime errors. Review it and choose **Copy logs** or **Download logs** to share it yourself. No audio, dictated words, imported filenames or raw exception messages are included; nothing is uploaded.
 
 ## Artwork
 

@@ -1,4 +1,4 @@
-/* Secondary screens for the desktop study. All state belongs to this page instance. */
+/* Secondary screens for the desktop study. Appearance and keyboard shortcuts persist across reloads. */
 (() => {
   'use strict';
 
@@ -6,14 +6,11 @@
     { name: 'Moondream Parakeet Ultra Q8', detail: 'The default speech model for this desktop preview.' },
     { name: 'R2T2 quantized', detail: 'An optional alternative to the default model.' }
   ];
+  // Matches Utterlane Mobile's DiarizationModel.definition; pin the publisher revision so the displayed size and digest stay valid.
+  const speakerModelURL = 'https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/52a432672732425e4c19765b9fec9b5810e6f4ba/Nemotron-3-Diarization.q8_0.gguf?download=true';
   // Same idle intervals and default as Mobile's ModelIdlePolicy. No model is loaded by this study.
   const idleDurations = ['Immediately', '5 minutes', '20 minutes', '1 hour', '3 hours', '24 hours', 'Never'];
-  const microphones = ['Laptop microphone', 'USB microphone', 'Bluetooth microphone'];
-  const shortcuts = [
-    ['F8', 'Record or stop', 'Use the current capture mode.'],
-    ['F9', 'Record a note', 'Start or stop a Notes take.'],
-    ['F10', 'Recent transcripts', 'Choose a recent result for the captured text target.']
-  ];
+  const hudScales = [50, 55, 60, 70, 80, 90, 100, 120, 150, 175, 200, 250, 300];
   const rules = [
     { id: 1, heard: 'utter lane', written: 'Utterlane' },
     { id: 2, heard: 'crisp A S R', written: 'CrispASR' }
@@ -57,12 +54,20 @@
         : button('model', 'Use this model', { value: model.name });
       return `<div class="listrow rowline"><div><strong>${esc(model.name)}</strong><p class="muted">${model.detail}</p></div>${control}</div>`;
     }).join('');
-    return `<div class="dashboard">
+    return `<div class="stack">
       ${panel('Speech models', `<p class="muted">Choose the model for the next sample. Your existing transcripts stay as they are.</p><div>${choices}</div>`, '<span class="chip">Preview catalog</span>')}
-      <div class="stack">${panel('Recognition', `<div class="rowline"><span>Engine</span><strong>CrispASR</strong></div><div class="rowline"><span>Language</span><strong>${esc(prefs.language)}</strong></div>
-        <small class="muted">Language detection follows the speech; there is no language-specific model to select here.</small>`)}
-      ${panel('Other compatible models', `<p class="muted">Local import is an alternative for compatible CrispASR model files. This preview does not open files, download models, or run recognition.</p>
-        <div>${button('import-info', 'Preview local import', { icon: 'folder' })}</div>`)}</div>
+      ${panel('Multi-speaker diarization', `<div><strong>NVIDIA Nemotron-3-Diarization · Q8_0</strong><p class="muted">Adds speaker labels such as “Speaker 1” and “Speaker 2”. Plain transcription does not require this model.</p></div>
+        <div class="toolrow"><a id="diarization-download" class="btn" href="${speakerModelURL}" target="_blank" rel="noopener noreferrer" data-act="pref-download-speaker">Download diarization model</a><span class="muted">GGUF · 107 MB · Hugging Face</span></div>
+        <small class="muted">This saves the actual model file. Use your browser’s Downloads to track or cancel it. The preview uses sample speaker labels and cannot install the file into CrispASR.</small>`)}
+      ${panel('Speech recognition', `<div class="rowline"><strong>CrispASR</strong>${destination('Engine', 'Engine status')}</div>
+        ${window.capturePreferences.languageField()}
+        ${selectField('idleUnload', 'Unload the model after it is idle for', idleDurations, prefs.idleUnload)}
+        <small class="muted">Release model memory between jobs. The next take can capture audio while the model reloads.</small>
+        ${checkbox('fullFinalDecode', 'Run a full final decode after Stop', prefs.fullFinalDecode)}
+        <small class="muted">An extra pass over the whole take can revise the streaming text, but takes more time. No inference runs in this preview.</small>
+        <div class="rowline"><span>Word corrections</span>${destination('Vocabulary', 'Edit vocabulary')}</div>`)}
+      ${panel('Other compatible models', `<p class="muted">Local import is an alternative for compatible CrispASR speech models. This preview does not import files or run recognition.</p>
+        <div>${button('import-info', 'Preview local import', { icon: 'folder' })}</div>`)}
     </div>`;
   }
 
@@ -81,12 +86,11 @@
   }
 
   function editor() {
-    const existing = draft.id !== null;
-    return panel(existing ? 'Edit correction' : 'New correction', `
+    return `<div class="stack">
       ${editField('heard', 'When a transcript says', draft.heard, 'Example: utter lane')}
       ${editField('written', 'Write it as', draft.written, 'Example: Utterlane')}
       <p id="pref-rule-error" role="status" class="muted"${draft.error ? '' : ' hidden'}>${esc(draft.error)}</p>
-      <div class="toolrow">${button('save-rule', 'Save correction', { primary: true })}${button('cancel-rule', 'Cancel')}${existing ? button('remove-rule', 'Remove correction') : ''}</div>`);
+      <div class="toolrow">${button('save-rule', 'Save correction', { primary: true })}${button('cancel-rule', 'Cancel')}${draft.id !== null ? button('remove-rule', 'Remove correction') : ''}</div></div>`;
   }
 
   function bindTextInput() {
@@ -101,11 +105,10 @@
     bindTextInput();
     const rows = rules.map(rule => `<div class="listrow rowline">
       <div><span class="muted">${esc(rule.heard)}</span> <span aria-label="becomes">→</span> <strong>${esc(rule.written)}</strong></div>
-      ${draft ? '' : button('edit-rule', 'Edit', { value: rule.id })}</div>`).join('');
-    return `<div class="dashboard"><div class="stack">
+      ${button('edit-rule', 'Edit', { value: rule.id })}</div>`).join('');
+    return `<div class="stack">
       ${panel('Personal corrections', `<p class="muted">Set the spelling of names and phrases that recognition gets wrong. Changes stay in this tab.</p><div>${rows || '<p>No corrections yet.</p>'}</div>`,
-        draft ? '' : button('add-rule', 'Add correction', { icon: 'plus' }))}
-      ${draft ? editor() : ''}</div>
+        button('add-rule', 'Add correction', { icon: 'plus' }))}
       ${panel('Try a sample phrase', `<label class="field">Before correction<textarea rows="2" data-change="pref-sample">${esc(sampleText)}</textarea></label>
         <div class="stack"><strong>After correction</strong><output id="pref-sample-result" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(corrected(sampleText))}</output></div>
         <small class="muted">Uses your saved corrections. Existing History entries are unchanged.</small>`)}
@@ -113,6 +116,10 @@
   }
 
   function captureText(element, key = element?.dataset?.change) {
+    if (element.dataset?.importLimit) {
+      limitDraft[element.dataset.importLimit] = element.value;
+      return true;
+    }
     if (key === 'pref-practice-text' && !guide.voiceActive) {
       guide.text = element.value;
       return true;
@@ -146,46 +153,78 @@
       invalidField = 'heard';
     }
     if (invalidField) {
-      app.paint();
+      window.diagnostics?.write('Vocabulary', 'Correction was not saved: missing or duplicate entry.', 'WARN');
+      const error = document.getElementById('pref-rule-error');
+      error.textContent = draft.error;
+      error.hidden = false;
       document.querySelector(`[data-change="pref-${invalidField}"]`)?.focus();
       return;
     }
     if (draft.id === null) rules.push({ id: nextId++, heard, written });
     else Object.assign(rules.find(rule => rule.id === draft.id), { heard, written });
+    window.diagnostics?.write('Vocabulary', 'Correction saved in this tab.');
     draft = null;
+    app.close();
     app.paint();
     app.toast('Correction saved in this tab.');
   }
 
-  function shortcutRows() {
-    return shortcuts.map(([key, label, description]) => `<div class="listrow rowline">
-      <div><strong>${label}</strong><p class="muted">${description}</p></div>
-      <span class="chip" aria-label="Alt Shift ${key}"><kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>${key}</kbd></span></div>`).join('');
+  const limitDraft = {};
+  const retentionWindows = [[1, '1 hour'], [6, '6 hours'], [24, '1 day'], [168, '7 days'], [720, '30 days'], [2160, '90 days'], [Infinity, 'Forever']];
+  function retentionWindow(key, label) {
+    const options = retentionWindows.map(([hours, name]) => `<option value="${hours}"${prefs[key] === hours ? ' selected' : ''}>${name}</option>`);
+    return `<label class="field">${label}<select data-change="pref-${key}">${options.join('')}</select></label>`;
   }
 
-  function settingsPage() {
-    return `<div class="dashboard"><div class="stack">
-      ${panel('Voice input &amp; shortcuts', `${selectField('mic', 'Default microphone', microphones, prefs.mic)}
-        <small class="muted">Sample inputs only. The browser does not request microphone access.</small>
-        ${checkbox('startCue', 'Play a short cue when capture starts', prefs.startCue)}
-        ${checkbox('hud', 'Show the HUD when a recording starts', prefs.hud)}
-        <div class="rowline"><span class="muted">During a sample take</span>${prefs.hud ? `<span class="chip">${icon('mic')} Dictation · Recording</span>` : '<span class="muted">HUD hidden</span>'}</div>
-        <details><summary>Keyboard shortcuts</summary>${shortcutRows()}<small class="muted">Preview bindings only. No system shortcuts are registered.</small></details>`)}
-      ${panel('Speech recognition', `<div class="rowline"><div><strong>${esc(prefs.model)}</strong><p class="muted">CrispASR · Language: ${esc(prefs.language)}</p></div>${destination('Models', 'Choose model')}</div>
-        ${selectField('idleUnload', 'Unload the model after it is idle for', idleDurations, prefs.idleUnload)}
-        <small class="muted">Release model memory between jobs. The next take can capture audio while the model reloads.</small>
-        ${checkbox('fullFinalDecode', 'Run a full final decode after Stop', prefs.fullFinalDecode)}
-        <small class="muted">Off by default. An extra pass over the whole take can revise the streaming text, but takes more time. No inference runs in this preview.</small>
-        <div class="rowline"><span>Word corrections</span>${destination('Vocabulary', 'Edit vocabulary')}</div>`)}
-      </div><div class="stack">
-      ${panel('Storage &amp; privacy', `${checkbox('retain', 'Keep new sample transcripts in History', prefs.retain)}
-        <div class="rowline"><span class="muted">History preference</span><span class="chip">${prefs.retain ? 'Keep new text' : 'Skip new text'}</span></div>
-        <p class="muted">Only retained transcripts can be revisited in History or Recents. Changing this preference does not erase existing entries. All settings reset on refresh.</p>`)}
-      ${panel('Audio files &amp; speakers', `<div class="rowline"><span>File and folder queue</span>${destination('Imports', 'Open imports')}</div>
-        <div class="rowline"><span>Meeting speaker labels</span>${destination('Capture modes', 'Configure modes')}</div>`)}
+  function limitField(key, label) {
+    return `<label class="field">${label}<input type="number" min="0" step="any" placeholder="No limit" data-import-limit="${key}" value="${esc(limitDraft[key] ?? prefs[key] ?? '')}"></label>`;
+  }
+
+  function generalPage() {
+    return `<div class="stack">
+      ${panel('Appearance', `${selectField('theme', 'Theme', window.appearance.choices, window.appearance.choice)}
+        <small class="muted">System follows your device’s light or dark appearance.</small>`)}
+      ${panel('Voice input', `${checkbox('startCue', 'Play a short cue when capture starts', prefs.startCue)}
+        <div>${destination('Hotkeys', 'Edit keyboard shortcuts')}</div>`)}
       ${panel('Getting started', `<p class="muted">Revisit the introduction, adjust the optional setup, or try a sample recording.</p>
-        <div class="toolrow">${button('guide', 'Open Getting started', { icon: 'book' })}</div>`)}
-    </div></div>`;
+        <div>${button('guide', 'Open Getting started', { icon: 'book' })}</div>`)}
+    </div>`;
+  }
+
+  function floatingControlsPage() {
+    return panel('HUD appearance', `${checkbox('hud', 'Show the HUD when a recording starts', prefs.hud)}
+      ${checkbox('collapseHUD', 'Collapse idle HUD to a green dot', prefs.collapseHUD)}
+      ${selectField('hudScale', 'HUD scale', hudScales.map(value => `${value}%`), `${prefs.hudScale}%`)}
+      <div class="rowline"><span class="muted">During a sample take</span>${prefs.hud ? `<span class="chip">${icon('mic')} Dictation · Recording</span>` : '<span class="muted">HUD hidden</span>'}</div>`);
+  }
+
+  function remindersPage() {
+    const permission = window.isSecureContext && window.Notification ? Notification.permission : 'unavailable';
+    const notificationHelp = {
+      granted: 'Desktop notification permission is granted.',
+      denied: 'Desktop notifications are blocked. Allow them in site settings, or use in-app reminders.',
+      default: 'Allow desktop notifications to receive reminders outside this tab.',
+      unavailable: 'This browser cannot send desktop notifications here. Reminders appear in the preview.'
+    };
+    return panel('Hourly notification', `${checkbox('hourlyReminder', 'Remind me every hour while recording', prefs.hourlyReminder)}
+      ${prefs.hourlyReminder ? `<small class="muted">${notificationHelp[permission]} The mockup labels reminders as sample recordings.</small>
+        <div class="toolrow">${permission === 'default' ? button('allow-notifications', 'Allow desktop notifications') : ''}${button('preview-reminder', 'Test recording reminder')}</div>` : ''}`);
+  }
+
+  function storagePage() {
+    bindTextInput();
+    return panel('History retention', `${checkbox('retain', 'Keep new sample transcripts in History', prefs.retain)}
+        ${retentionWindow('textHours', 'Text retention window')}
+        ${checkbox('retainAudio', 'Keep sample audio in History', prefs.retainAudio)}
+        ${retentionWindow('audioHours', 'Audio retention window')}
+        <small class="muted">Each window starts when the result enters History. Recents lists only unexpired text. Lecture also uses its own capture options. The four built-in History examples do not expire.</small>
+        <strong>Imported audio limits</strong>
+        <small class="muted">Limits apply only to archiving imported audio. Sample transcripts, live takes and original files are unaffected. Leave either field blank for no limit.</small>
+        ${limitField('importMaxSeconds', 'Maximum imported duration (seconds)')}
+        ${limitField('importMaxMB', 'Maximum imported size (MB)')}
+        <div>${button('apply-limits', 'Apply import limits')}</div>
+         <small class="muted">Tighter settings also apply to unfinished work. More permissive choices apply only to new work. Existing History entries keep their original expiry times. Everything resets on refresh.</small>
+         <div>${destination('Imports', 'Open imports')}</div>`);
   }
 
   // Original Utterlane illustrations (Apache-2.0), adapted from Mobile's res/drawable/onboarding_*.xml. Keep the independent primary/accent layers; no external asset requests.
@@ -205,7 +244,7 @@
 
   function setupSummary() {
     const choices = [
-      ['Speech model', `${prefs.model} · Language: ${prefs.language}`], ['Sample input', `${prefs.mic} · No access requested`],
+      ['Speech model', `${prefs.model} · Language: ${prefs.language}`], ['Dictation sources', window.capturePreferences.routeSummary('Dictation')],
       ['Voice controls', `HUD ${prefs.hud ? 'on' : 'off'} · Start cue ${prefs.startCue ? 'on' : 'off'}`],
       ['History', prefs.retain ? 'Keep new transcripts in this tab' : 'Skip new transcripts'],
       ['Folder preview', guide.folder ? 'Voice notes · sample folder' : 'Not selected'],
@@ -229,12 +268,13 @@
       <p class="muted">A model turns audio into words. Choose a preview model now or keep the default and change it later in Models.</p>
       ${selectField('model', 'Speech model', models.map(model => model.name), prefs.model)}
       <div class="rowline"><span>CrispASR</span><span class="chip">Language: ${esc(prefs.language)}</span></div>
+      <div>${destination('Models', 'Model and language settings')}</div>
       <p class="muted">A native installation can use a compatible local model file. This guide never requests one.</p>` },
     { id: 'input', phase: 'Make it yours', title: 'Choose how you start speaking', next: 'Continue', body: () => `
-      <p class="muted">Start from Home, use the floating controls, or press Alt + Shift + F8. File transcription needs none of these.</p>
-      ${selectField('mic', 'Sample microphone', microphones, prefs.mic)}
+      <p class="muted">Start from Home, use the floating controls, or press ${esc(hotkeys.label('record'))}. File transcription needs none of these.</p>
+      <div class="rowline"><span>Dictation: ${esc(window.capturePreferences.routeSummary('Dictation'))}</span>${destination('Audio routes', 'Configure audio routes')}</div>
       ${checkbox('hud', 'Show the capture HUD', prefs.hud)}${checkbox('startCue', 'Play a start cue', prefs.startCue)}
-      <details><summary>Desktop shortcuts</summary>${shortcutRows()}</details>
+      <details><summary>Desktop shortcuts</summary>${hotkeys.rows()}</details>
       <small class="muted">The guide does not change OS shortcuts or request microphone permission.</small>` },
     { id: 'folders', phase: 'Make it yours', title: 'One file or a whole folder?', next: 'Continue', body: () => `
       <p>Use Imports for a single voice note or add a folder of recordings to the queue. A single file never needs folder monitoring.</p>
@@ -247,7 +287,7 @@
     { id: 'voice', phase: 'Try it out', title: 'Something to say?', next: 'Continue to file sample', body: () => `
       <p class="muted">Try starting and stopping a take. The guide uses a prepared sentence; the microphone stays closed.</p>
       <div class="toolrow">${button('voice-sample', guide.voiceActive ? 'Stop sample' : 'Start sample', { icon: 'mic' })}
-        <span class="chip">${guide.voiceActive ? 'Sample take in progress' : esc(prefs.mic)}</span></div>
+        <span class="chip">${guide.voiceActive ? 'Sample take in progress' : esc(window.capturePreferences.routeSummary('Dictation'))}</span></div>
       <label class="field">Your practice text<textarea rows="3" data-change="pref-practice-text" placeholder="Stop a sample to see its text, or type here."${guide.voiceActive ? ' readonly' : ''}>${esc(guide.text)}</textarea></label>
       <small class="muted">With a real microphone, speak close to it in noisy places. Practice text stays here and is not added to History.</small>` },
     { id: 'file', phase: 'Try it out', title: 'Voice note in. Words out.', next: 'Review setup', body: () => `
@@ -298,6 +338,7 @@
   function setModel(name) {
     if (!models.some(model => model.name === name)) return;
     prefs.model = name;
+    window.diagnostics?.write('Settings', `Selected preview model: ${name}.`);
     app.paint();
     app.toast(`${name} selected for the preview.`);
   }
@@ -308,14 +349,30 @@
     idleUnload: '20 minutes',
     fullFinalDecode: false,
     startCue: true,
-    mic: microphones[0],
     retain: true,
+    retainAudio: false,
+    textHours: 1,
+    audioHours: 1,
+    importMaxSeconds: null,
+    importMaxMB: null,
     hud: true,
+    collapseHUD: true,
+    hudScale: 100,
+    hourlyReminder: true,
     render(page) {
       switch (String(page).trim().toLowerCase()) {
         case 'models': return modelPage();
         case 'vocabulary': return vocabularyPage();
-        case 'settings': return settingsPage();
+        case 'settings':
+        case 'general': return generalPage();
+        case 'hotkeys': return panel('App shortcuts', `<p class="muted">Edit a shortcut to change it throughout Utterlane. In this preview the page must have focus, and shortcuts reserved by your browser or operating system may be unavailable.</p>
+          <div>${hotkeys.rows(true)}</div><div><button type="button" class="btn" data-hotkey-reset>Restore default hotkeys</button></div>`);
+        case 'floating controls': return floatingControlsPage();
+        case 'recording reminders': return remindersPage();
+        case 'capture modes': return window.studio.renderCapture();
+        case 'audio routes': return window.capturePreferences.routesPage();
+        case 'engine': return window.capturePreferences.enginePage();
+        case 'storage & privacy': return storagePage();
         case 'getting started':
         case 'getting-started':
         case 'setup': return guidePage();
@@ -325,17 +382,42 @@
     handle(action, element) {
       const value = element?.dataset?.value;
       switch (action) {
+        case 'pref-allow-notifications':
+          // Ask only from this explicit user gesture, never from the capture hotkey or an hourly timer.
+          if (window.Notification?.permission === 'default') {
+            Notification.requestPermission().then(() => { if (app.settingsSection === 'Recording reminders') app.paint(); })
+              .catch(() => app.toast('Desktop notifications are unavailable. In-app reminders remain on.'));
+          }
+          break;
+        case 'pref-preview-reminder': window.studio.testReminder(); break;
         case 'pref-model': setModel(value); break;
+        case 'pref-speaker-model':
+          app.openSettings('Models', element);
+          document.getElementById('diarization-download').focus();
+          break;
+        case 'pref-download-speaker':
+          // A browser-managed transfer has no observable completion event here; never mark the native model installed.
+          window.diagnostics?.write('Models', 'Requested Nemotron-3-Diarization Q8_0 download in the browser.');
+          break;
         case 'pref-import-info':
           app.dialog('Local model import preview', `<div class="stack"><p>In the desktop design, you choose compatible model files from disk, check their format against CrispASR, then select the model for a future take.</p><p class="muted">This prototype does not read local files, check compatibility, or add a model.</p><div>${button('close-preview', 'Back to models')}</div></div>`);
           break;
         case 'pref-close-preview': app.close(); break;
+        case 'pref-apply-limits': {
+          const fields = [...document.querySelectorAll('[data-import-limit]')];
+          if (!fields.every(field => field.reportValidity())) return true;
+          for (const field of fields) prefs[field.dataset.importLimit] = field.value === '' ? null : field.valueAsNumber;
+          window.diagnostics?.write('Settings', 'Applied import audio retention limits.');
+          window.studio.restrictPendingRetention();
+          app.toast('Import audio limits applied.');
+          break;
+        }
         case 'pref-add-rule':
         case 'pref-edit-rule': {
           const rule = action === 'pref-edit-rule' ? rules.find(item => item.id === Number(value)) : { id: null, heard: '', written: '' };
           if (!rule) return false;
           draft = { ...rule, error: '' };
-          app.paint();
+          app.dialog(draft.id === null ? 'New correction' : 'Edit correction', editor());
           document.querySelector('[data-change="pref-heard"]')?.focus();
           break;
         }
@@ -344,12 +426,15 @@
           const index = rules.findIndex(rule => rule.id === draft?.id);
           if (index < 0) return false;
           rules.splice(index, 1);
+          window.diagnostics?.write('Vocabulary', 'Correction removed.');
           draft = null;
+          app.close();
           app.paint();
+          document.querySelector('[data-act="pref-add-rule"]')?.focus();
           app.toast('Correction removed from this tab.');
           break;
         }
-        case 'pref-cancel-rule': draft = null; app.paint(); break;
+        case 'pref-cancel-rule': draft = null; app.close(); break;
         case 'pref-guide':
           resetGuideNavigation();
           app.go('Getting started');
@@ -385,21 +470,45 @@
     change(key, element) {
       if (captureText(element, key)) return true;
       switch (key) {
+        case 'pref-theme': return window.appearance.select(element.value);
         case 'pref-model': setModel(element.value); return true;
-        case 'pref-mic':
-          if (!microphones.includes(element.value)) return false;
-          prefs.mic = element.value;
-          break;
         case 'pref-idleUnload':
           if (!idleDurations.includes(element.value)) return false;
           prefs.idleUnload = element.value;
           break;
         case 'pref-fullFinalDecode': prefs.fullFinalDecode = element.checked; break;
         case 'pref-startCue': prefs.startCue = element.checked; break;
+        case 'pref-hudScale': {
+          const scale = Number.parseInt(element.value, 10);
+          if (!hudScales.includes(scale)) return false;
+          prefs.hudScale = scale;
+          window.studio.refreshHUD();
+          return true; // The select already shows the new value; keep focus for the next size step.
+        }
+        case 'pref-hourlyReminder':
+          prefs.hourlyReminder = element.checked;
+          window.studio.remindersChanged();
+          break;
         case 'pref-guide-folder': guide.folder = element.checked; break;
         case 'pref-guide-labels': guide.labels = element.checked; break;
         case 'pref-hud': prefs.hud = element.checked; break;
-        case 'pref-retain': prefs.retain = element.checked; break;
+        case 'pref-collapseHUD':
+          prefs.collapseHUD = element.checked;
+          window.studio.refreshHUD();
+          break;
+        case 'pref-retain':
+        case 'pref-retainAudio':
+          prefs[key.slice(5)] = element.checked;
+          window.studio.restrictPendingRetention();
+          break;
+        case 'pref-textHours':
+        case 'pref-audioHours': {
+          const hours = Number(element.value);
+          if (!retentionWindows.some(([value]) => value === hours)) return false;
+          prefs[key.slice(5)] = hours;
+          window.studio.restrictPendingRetention();
+          break;
+        }
         default: return false;
       }
       app.paint();

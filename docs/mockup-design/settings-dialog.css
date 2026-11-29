@@ -1,0 +1,71 @@
+#settings-dialog {
+  width: min(960px, calc(100% - 24px));
+  height: min(730px, 90dvh);
+  max-height: 90dvh;
+  padding: 0;
+  overflow: hidden;
+}
+
+#settings-dialog[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+  color: var(--on-container);
+  background: var(--header-gradient);
+}
+
+.settings-layout { display: grid; grid-template-columns: clamp(106px, 24%, 200px) minmax(0, 1fr); min-height: 0; }
+#settings-nav, #settings-pane { overflow: auto; overscroll-behavior: contain; }
+#settings-nav { padding: 12px 8px; border-right: 1px solid var(--line); }
+
+.settings-section {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 10px;
+  margin: 2px 0;
+  border-radius: 8px;
+  text-align: start;
+  font-size: 0.92rem;
+}
+
+.settings-section:hover { background: var(--bg); }
+.settings-section[aria-current] { background: var(--blue-tint); color: var(--blue); font-weight: 650; box-shadow: inset 0 0 0 1px var(--outline); }
+#settings-pane { padding: clamp(12px, 2vw, 24px); background: var(--bg); min-width: 0; overflow-wrap: anywhere; }
+#settings-pane:focus-visible { outline-offset: -4px; }
+#settings-heading { margin-bottom: 14px; }
+#settings-content .dashboard { grid-template-columns: minmax(0, 1fr); }
+#settings-content .toolrow > *, #settings-content .rowline > *, #settings-content label { min-width: 0; max-width: 100%; }
+#settings-dialog #recording-reminder { position: absolute; }
+
+#diagnostic-output {
+  margin: 0;
+  padding: .8rem;
+  max-height: 43dvh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--ink);
+  font: .83rem/1.55 ui-monospace, Consolas, monospace;
+}
+
+@media (max-width: 560px) {
+  .settings-head { padding-inline: 10px; }
+  #settings-nav { padding: 8px 5px; }
+  .settings-section { padding: 9px 7px; font-size: 0.86rem; }
+  .settings-section .ico { display: none; }
+  #settings-pane { padding: 10px; }
+  #settings-content .panel { padding: 11px; }
+}
