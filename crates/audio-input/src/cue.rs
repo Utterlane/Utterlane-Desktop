@@ -5,7 +5,7 @@ use cpal::{FromSample, SampleFormat, SizedSample};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,6 +28,10 @@ pub fn validate_custom(path: &Path) -> io::Result<()> {
 
 /// Dispatch a cue without waiting for the file or output device. An unreadable custom cue falls back to the built-in sound; a busy or unavailable output can drop the cue.
 pub fn play(kind: Kind, custom: Option<PathBuf>) {
+    let epoch = OUTPUT_EPOCH.load(Ordering::Acquire);
+    if !output_allowed(epoch) {
+        return;
+    }
     let Some(slot) = PlaybackSlot::claim() else {
         return;
     };
@@ -41,12 +45,37 @@ pub fn play(kind: Kind, custom: Option<PathBuf>) {
                 .and_then(|path| read_custom(path).ok())
                 .and_then(|bytes| Wav::parse(&bytes).ok().map(Wav::decode))
                 .unwrap_or_else(|| Clip::builtin(kind));
-            play_clip(clip, requested);
+            play_clip(clip, requested, epoch);
         });
 }
 
 // No backlog or overlapping streams: even a blocked file or sound backend can occupy only one cue worker.
 static PLAYING: AtomicBool = AtomicBool::new(false);
+static OUTPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
+static PLAYBACK_INPUTS: AtomicUsize = AtomicUsize::new(0);
+
+fn output_allowed(epoch: u64) -> bool {
+    PLAYBACK_INPUTS.load(Ordering::Acquire) == 0 && OUTPUT_EPOCH.load(Ordering::Acquire) == epoch
+}
+
+/// Invalidate pending cues before opening a playback input. The capture controller owns this guard.
+pub struct PlaybackBlock {
+    _owned: (),
+}
+
+impl PlaybackBlock {
+    pub fn begin() -> Self {
+        PLAYBACK_INPUTS.fetch_add(1, Ordering::AcqRel);
+        OUTPUT_EPOCH.fetch_add(1, Ordering::AcqRel);
+        Self { _owned: () }
+    }
+}
+
+impl Drop for PlaybackBlock {
+    fn drop(&mut self) {
+        PLAYBACK_INPUTS.fetch_sub(1, Ordering::Release);
+    }
+}
 
 struct PlaybackSlot;
 
@@ -65,8 +94,8 @@ impl Drop for PlaybackSlot {
     }
 }
 
-fn play_clip(clip: Clip, requested: Instant) -> Option<()> {
-    if requested.elapsed() >= MAX_START_DELAY {
+fn play_clip(clip: Clip, requested: Instant, epoch: u64) -> Option<()> {
+    if requested.elapsed() >= MAX_START_DELAY || !output_allowed(epoch) {
         return None;
     }
     let device = cpal::default_host().default_output_device()?;
@@ -80,28 +109,35 @@ fn play_clip(clip: Clip, requested: Instant) -> Option<()> {
     let frames = clip.at_rate(rate);
     let (signal, finished) = mpsc::sync_channel(1);
     let stream = match supported.sample_format() {
-        SampleFormat::I8 => output::<i8>(&device, &config, frames, signal),
-        SampleFormat::I16 => output::<i16>(&device, &config, frames, signal),
-        SampleFormat::I24 => output::<cpal::I24>(&device, &config, frames, signal),
-        SampleFormat::I32 => output::<i32>(&device, &config, frames, signal),
-        SampleFormat::I64 => output::<i64>(&device, &config, frames, signal),
-        SampleFormat::U8 => output::<u8>(&device, &config, frames, signal),
-        SampleFormat::U16 => output::<u16>(&device, &config, frames, signal),
-        SampleFormat::U32 => output::<u32>(&device, &config, frames, signal),
-        SampleFormat::U64 => output::<u64>(&device, &config, frames, signal),
-        SampleFormat::F32 => output::<f32>(&device, &config, frames, signal),
-        SampleFormat::F64 => output::<f64>(&device, &config, frames, signal),
+        SampleFormat::I8 => output::<i8>(&device, &config, frames, signal, epoch),
+        SampleFormat::I16 => output::<i16>(&device, &config, frames, signal, epoch),
+        SampleFormat::I24 => output::<cpal::I24>(&device, &config, frames, signal, epoch),
+        SampleFormat::I32 => output::<i32>(&device, &config, frames, signal, epoch),
+        SampleFormat::I64 => output::<i64>(&device, &config, frames, signal, epoch),
+        SampleFormat::U8 => output::<u8>(&device, &config, frames, signal, epoch),
+        SampleFormat::U16 => output::<u16>(&device, &config, frames, signal, epoch),
+        SampleFormat::U32 => output::<u32>(&device, &config, frames, signal, epoch),
+        SampleFormat::U64 => output::<u64>(&device, &config, frames, signal, epoch),
+        SampleFormat::F32 => output::<f32>(&device, &config, frames, signal, epoch),
+        SampleFormat::F64 => output::<f64>(&device, &config, frames, signal, epoch),
         _ => return None,
     }
     .ok()?;
-    if requested.elapsed() >= MAX_START_DELAY {
+    if requested.elapsed() >= MAX_START_DELAY || !output_allowed(epoch) {
         return None;
     }
     stream.play().ok()?;
 
     // The callback fills device buffers ahead of playback. Keep the stream alive for the queued tail, within a fixed budget even if a driver stalls.
-    if let Ok(Some(tail)) = finished.recv_timeout(OUTPUT_WAIT) {
-        let _ = finished.recv_timeout(tail.min(OUTPUT_WAIT));
+    let mut remaining = OUTPUT_WAIT;
+    while !remaining.is_zero() && output_allowed(epoch) {
+        let step = remaining.min(Duration::from_millis(10));
+        remaining -= step;
+        match finished.recv_timeout(step) {
+            Ok(Some(tail)) => remaining = tail.min(OUTPUT_WAIT),
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+            _ => break,
+        }
     }
     Some(())
 }
@@ -111,6 +147,7 @@ fn output<T: SizedSample + FromSample<f32>>(
     config: &cpal::StreamConfig,
     frames: Vec<[f32; 2]>,
     signal: mpsc::SyncSender<Option<Duration>>,
+    epoch: u64,
 ) -> Result<cpal::Stream, cpal::BuildStreamError> {
     let mut frames = frames.into_iter();
     let error_signal = signal.clone();
@@ -119,6 +156,11 @@ fn output<T: SizedSample + FromSample<f32>>(
     device.build_output_stream(
         config,
         move |samples: &mut [T], info| {
+            if !output_allowed(epoch) {
+                samples.fill(T::EQUILIBRIUM);
+                let _ = signal.try_send(None);
+                return;
+            }
             let written = frames.len().min(samples.len() / channels);
             let (audio, silence) = samples.split_at_mut(written * channels);
             silence.fill(T::EQUILIBRIUM);

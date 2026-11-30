@@ -503,7 +503,7 @@ pub struct JobStore {
     root: PathBuf,
     jobs: PathBuf,
     cancellation: Cancellation,
-    background_gate: Option<Arc<AtomicBool>>,
+    background_gate: Option<(Arc<AtomicBool>, bool)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -536,9 +536,17 @@ impl JobStore {
         self
     }
 
-    pub fn with_background_gate(mut self, gate: Arc<AtomicBool>) -> Self {
-        self.background_gate = Some(gate);
+    pub fn with_background_gate(mut self, gate: Arc<AtomicBool>, reuse_resident: bool) -> Self {
+        self.background_gate = Some((gate, reuse_resident));
         self
+    }
+
+    fn engine(&self, selection: &EngineSelection, windowed: bool) -> io::Result<CrispAsr> {
+        let engine = selection.engine(&self.cancellation)?;
+        Ok(match &self.background_gate {
+            Some((gate, reuse)) => engine.for_background(gate.clone(), *reuse && windowed),
+            None => engine,
+        })
     }
 
     pub fn enqueue_file(&self, path: &Path, selection: &EngineSelection) -> io::Result<Job> {
@@ -938,11 +946,8 @@ impl JobStore {
             JobSource::File(_) => {
                 let original = manifest.import_reference().expect("file source");
                 let words = original.with_file(|file| {
-                    let mut engine = manifest.selection.engine(&self.cancellation)?;
-                    if let Some(gate) = &self.background_gate {
-                        engine = engine.for_background(gate.clone());
-                    }
                     let wav_only = is_wav(original.path()) && !local_asr::media::worker_available()?;
+                    let engine = self.engine(&manifest.selection, !wav_only)?;
                     match (wav_only, progress) {
                         (true, Some(observe)) => engine.transcribe_wav_file_with_progress(
                             file, &|sample| observe(JobProgress::Decoder(sample)),
@@ -960,7 +965,7 @@ impl JobStore {
                 // Only track zero belongs to the primary recognition route. Recheck the receipt and expiry at use, even if the detail view is stale.
                 let (format, mut audio, frames) = retention::verified_asset(&self.root, id, 0, unix_now()?)?
                     .ok_or_else(|| invalid("The retained primary audio is unavailable or has expired."))?;
-                let engine = manifest.selection.engine(&self.cancellation)?;
+                let engine = self.engine(&manifest.selection, false)?;
                 let words = match format {
                     retention::AudioFormat::Wav => {
                         let mut signature = [0; 4];
@@ -984,7 +989,7 @@ impl JobStore {
             JobSource::Take(take_id) => {
                 // With no Stop proof recognition is mandatory. Report a missing selected engine before accessing the journal, as in the original public retry path.
                 let engine = if manifest.live_coverage.is_none() {
-                    Some(manifest.selection.engine(&self.cancellation)?)
+                    Some(self.engine(&manifest.selection, false)?)
                 } else {
                     None
                 };
@@ -1010,7 +1015,7 @@ impl JobStore {
                     check_take_size(summary)?;
                     let engine = match engine {
                         Some(engine) => engine,
-                        None => manifest.selection.engine(&self.cancellation)?,
+                        None => self.engine(&manifest.selection, false)?,
                     };
                     // A hard exit can strand this deterministic export. Discovery or a later attempt reclaims it under the same job lock.
                     remove_export(&dir)?;

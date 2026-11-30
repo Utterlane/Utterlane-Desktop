@@ -6,6 +6,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{
@@ -14,6 +15,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Controls::{
     EM_GETLIMITTEXT, EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL,
 };
@@ -284,6 +286,8 @@ fn snapshot(text: &str) -> Option<Target> {
             birth,
             caret: [rect.left, rect.top, rect.right, rect.bottom],
             selection,
+            change_epoch: None,
+            text_length: None,
         })
     }
 }
@@ -339,7 +343,15 @@ pub fn insert_text(target: &Target, text: &str) -> Insertion {
     if text.is_empty() || text.contains('\0') {
         return Insertion::Fallback(Fallback::InvalidText);
     }
-    route(target, snapshot(text).as_ref(), |original| {
+    let current = || {
+        let mut current = snapshot(text)?;
+        if target.text_length.is_some() {
+            current.text_length = Some(send(current.focus as HWND, WM_GETTEXTLENGTH, 0, 0)?);
+        }
+        current.change_epoch = target.change_epoch.map(|_| TARGET_CHANGES.load(Ordering::Acquire));
+        Some(current)
+    };
+    route(target, current().as_ref(), |original| {
         let hwnd = original.focus as HWND;
         let denied = Insertion::Fallback(Fallback::UnsupportedControl);
         let normalized = text
@@ -357,7 +369,7 @@ pub fn insert_text(target: &Target, text: &str) -> Insertion {
             return denied;
         }
         // Perform all potentially slow probes first, then recheck identity immediately before the addressed message. No SendInput, focus restoration, WM_PASTE or clipboard writes.
-        route(original, snapshot(text).as_ref(), |_| {
+        route(original, current().as_ref(), |_| {
             if send(hwnd, EM_REPLACESEL, 1, encoded.as_ptr() as isize).is_some() {
                 Insertion::Submitted
             } else {
@@ -499,10 +511,18 @@ fn fresh_trigger(trigger: u32, last_input: u32, now: u32) -> bool {
     now.wrapping_sub(trigger) <= 200 && (last_input.wrapping_sub(trigger) as i32) <= 0
 }
 
-fn shortcut_target() -> Option<Target> {
+fn shortcut_target(track_changes: bool) -> Option<Target> {
     unsafe {
         let time = GetMessageTime() as u32;
-        let target = snapshot("")?;
+        let epoch = TARGET_CHANGES.load(Ordering::Acquire);
+        let mut target = snapshot("")?;
+        if track_changes {
+            if !DISPATCH.try_with(|slot| slot.borrow().as_ref().is_some_and(|dispatch| dispatch.target_events.is_some())).ok()? {
+                return None;
+            }
+            target.text_length = Some(send(target.focus as HWND, WM_GETTEXTLENGTH, 0, 0)?);
+            target.change_epoch = Some(epoch);
+        }
         let mut input = LASTINPUTINFO {
             cbSize: size_of::<LASTINPUTINFO>() as u32,
             dwTime: 0,
@@ -512,6 +532,44 @@ fn shortcut_target() -> Option<Target> {
             && GetLastInputInfo(&mut input) != 0
             && fresh_trigger(time, input.dwTime, GetTickCount()))
         .then_some(target)
+    }
+}
+
+static TARGET_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+struct TargetEvents(Vec<HWINEVENTHOOK>);
+
+impl TargetEvents {
+    fn register() -> Option<Self> {
+        let mut hooks = Self(Vec::new());
+        for event in [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_FOCUS, EVENT_OBJECT_VALUECHANGE] {
+            // Observe changes only. Never query, store or forward foreign text or keys.
+            let hook = unsafe {
+                SetWinEventHook(event, event, null_mut(), Some(on_target_change), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
+            };
+            if hook.is_null() {
+                return None;
+            }
+            hooks.0.push(hook);
+        }
+        Some(hooks)
+    }
+}
+
+impl Drop for TargetEvents {
+    fn drop(&mut self) {
+        for hook in self.0.drain(..) {
+            unsafe { UnhookWinEvent(hook) };
+        }
+        TARGET_CHANGES.fetch_add(1, Ordering::Release);
+    }
+}
+
+unsafe extern "system" fn on_target_change(
+    _: HWINEVENTHOOK, event: u32, window: HWND, _: i32, _: i32, _: u32, _: u32,
+) {
+    if event != EVENT_OBJECT_VALUECHANGE || unsafe { GetAncestor(window, GA_ROOT) == GetForegroundWindow() } {
+        TARGET_CHANGES.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -658,6 +716,7 @@ struct Dispatch {
     taskbar_created: u32,
     tray_enabled: bool,
     discard: Option<DiscardKeyHook>,
+    target_events: Option<TargetEvents>,
 }
 
 struct DiscardKeyHook {
@@ -695,10 +754,14 @@ unsafe extern "system" fn discard_key_hook(code: i32, message: WPARAM, data: LPA
                         .into_iter()
                         .any(|key| unsafe { GetAsyncKeyState(i32::from(key)) < 0 });
                     if outside_workspace && !modified {
-                        dispatch.sender.send(PlatformEvent::RecordingDiscard {
-                            generation: hook.generation,
-                            key: hook.key as u16,
-                        });
+                        let age = unsafe { GetTickCount() }.wrapping_sub(event.time);
+                        if age <= 500 && let Some(at) = std::time::Instant::now()
+                            .checked_sub(std::time::Duration::from_millis(u64::from(age)))
+                        {
+                            dispatch.sender.send(PlatformEvent::RecordingDiscard {
+                                generation: hook.generation, key: hook.key as u16, at,
+                            });
+                        }
                     }
                 }
                 WM_SYSKEYDOWN => hook.down = true,
@@ -805,7 +868,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let shortcut =
                 DISPATCH.with_borrow(|s| s.as_ref().and_then(|s| s.keys.resolve(wp, lp)));
             if let Some(shortcut) = shortcut {
-                let event = shortcut_event(shortcut, shortcut_target, || pointer_anchor().ok());
+                let event = shortcut_event(shortcut, || shortcut_target(shortcut == Shortcut::Record), || pointer_anchor().ok());
                 DISPATCH.with_borrow(|s| {
                     if let Some(s) = s {
                         s.sender.send(event)
@@ -1082,6 +1145,7 @@ fn run(
             tray_enabled: options.tray,
             taskbar_created,
             discard: None,
+            target_events: options.shortcuts.then(TargetEvents::register).flatten(),
         }));
         let tray_available = taskbar_created != 0 && tray_icon(hwnd, NIM_ADD);
         let report = Availability {

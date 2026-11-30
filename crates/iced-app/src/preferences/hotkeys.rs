@@ -1,6 +1,10 @@
 use super::*;
 use iced::keyboard::{Key, Modifiers, key::Named};
 
+fn conflicts_with_discard(chord: Chord, key: utterlane_desktop::settings::DiscardKey) -> bool {
+    key.to_string().parse::<Chord>().is_ok_and(|discard| discard == chord)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Edit {
     pub shortcut: Shortcut,
@@ -97,6 +101,9 @@ impl Preferences {
             return Ok(());
         };
         self.bindings().set(edit.shortcut, chord)?;
+        if conflicts_with_discard(chord, self.configured_discard_key()) {
+            return Err(invalid("This key is already assigned to double-press recording discard."));
+        }
         self.hotkey = Some(Edit {
             chord: Some(chord),
             ..edit
@@ -125,6 +132,9 @@ impl Preferences {
             let mut next = self.saved.unwrap_or_default();
             let previous = next.bindings.get(shortcut);
             next.bindings.set(shortcut, chord)?;
+            if conflicts_with_discard(chord, self.configured_discard_key()) {
+                return Err(invalid("This key is already assigned to double-press recording discard."));
+            }
             // Check before touching the OS as well as before publishing. An unreadable or stale preferences file must not induce needless system changes.
             if UiSettings::read(root)? != self.saved {
                 return Err(invalid(

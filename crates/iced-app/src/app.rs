@@ -110,6 +110,26 @@ mod shutdown_tests {
     }
 
     #[test]
+    fn queued_discard_presses_cannot_confirm_before_the_warning() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        app.capture_generation = Some(7);
+        let (tx, requests) = mpsc::channel();
+        app.runtime = Some(Runtime {
+            tx, updates: mpsc::channel().1, intents: mpsc::channel().1,
+            registration: None, platform: None, worker: None,
+        });
+        let now = std::time::Instant::now();
+        let _ = app.discard_pressed(7, now - Duration::from_millis(300));
+        assert!(app.workspace.discard_warning.is_some());
+        let _ = app.discard_pressed(7, now - Duration::from_millis(100));
+        assert!(requests.try_recv().is_err(), "presses queued before the warning must not discard");
+        assert!(app.workspace.discard_warning.is_some());
+    }
+
+    #[test]
     fn sidebar_and_tray_quit_wait_for_confirmation() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
@@ -125,7 +145,7 @@ mod shutdown_tests {
         let _ = app.platform_event(PlatformEvent::Action(Intent::Quit));
         assert_eq!(app.quit_dialog, Some(dialog));
         assert!(requests.try_recv().is_err());
-        let _ = app.update(Message::Escape(dialog));
+        let _ = app.update(Message::Escape(dialog, std::time::Instant::now()));
         assert!(app.quit_dialog.is_none());
         let _ = app.update(Message::ConfirmQuit);
         assert!(requests.try_recv().is_err());
@@ -263,8 +283,8 @@ pub enum Message {
     Resize(window::Id, Size),
     Close(window::Id),
     ConfirmQuit,
-    Escape(window::Id),
-    Key(window::Id, keyboard::Key, keyboard::Modifiers),
+    Escape(window::Id, std::time::Instant),
+    Key(window::Id, keyboard::Key, keyboard::Modifiers, std::time::Instant),
     Workspace(Action),
     Preferences(preferences::Message),
     OpenRecordingSetup,
@@ -832,13 +852,13 @@ impl App {
                     repeat: false,
                     modifiers,
                     ..
-                }) if modifiers.is_empty() => Some(Message::Escape(id)),
+                }) if modifiers.is_empty() => Some(Message::Escape(id, std::time::Instant::now())),
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key,
                     modifiers,
                     repeat: false,
                     ..
-                }) => Some(Message::Key(id, key, modifiers)),
+                }) => Some(Message::Key(id, key, modifiers, std::time::Instant::now())),
                 iced::Event::Window(window::Event::Moved(p)) => Some(Message::HudEvent(id,hud::Event::Moved(p))),
                 iced::Event::Window(window::Event::Rescaled(_)) => Some(Message::HudEvent(id,hud::Event::Rescaled)),
                 iced::Event::Window(window::Event::Focused) => Some(Message::HudEvent(id,hud::Event::Keyboard(true))),
@@ -1525,11 +1545,11 @@ impl App {
         }
         let event = match event {
             #[cfg(windows)]
-            PlatformEvent::RecordingDiscard { generation, key } => {
+            PlatformEvent::RecordingDiscard { generation, key, at } => {
                 if self.hud.is_some() && self.capture_generation == Some(generation)
                     && discard::virtual_key(self.prefs.discard_key()) == Some(key)
                 {
-                    return self.discard_pressed(generation);
+                    return self.discard_pressed(generation, at);
                 }
                 return Task::none();
             }
@@ -1638,14 +1658,15 @@ impl App {
         self.workspace.discard_warning = None;
     }
 
-    fn discard_pressed(&mut self, generation: u32) -> Task<Message> {
+    fn discard_pressed(&mut self, generation: u32, at: std::time::Instant) -> Task<Message> {
         use utterlane_desktop::settings::DiscardKey;
         let key = self.prefs.discard_key();
-        if self.capture_generation != Some(generation) || key == DiscardKey::Off {
+        let received = std::time::Instant::now();
+        if self.capture_generation != Some(generation) || key == DiscardKey::Off || received.duration_since(at) > Duration::from_millis(500) {
             self.clear_discard_prompt();
-        } else if self.discard_confirmation.press(generation, std::time::Instant::now()) {
+        } else if self.discard_confirmation.press(generation, at, received) {
             self.clear_discard_prompt();
-            self.send(Request::DiscardActive(generation));
+            self.send(Request::DiscardActive { generation, key, at });
         } else {
             self.workspace.discard_warning = Some(format!(
                 "Press {} twice to stop & discard this recording. Press again to confirm.",
@@ -2005,14 +2026,14 @@ impl App {
                     return window::close(id).chain(self.quit());
                 }
             }
-            Message::Key(id, key, mods) => {
+            Message::Key(id, key, mods, at) => {
                 if mods.is_empty()
                     && (id == self.main || self.hud == Some(id))
                     && self.prefs.discard_key() != utterlane_desktop::settings::DiscardKey::Escape
                     && discard::named(self.prefs.discard_key()).is_some_and(|expected| key == keyboard::Key::Named(expected))
                     && let Some(generation) = self.capture_generation
                 {
-                    return self.discard_pressed(generation);
+                    return self.discard_pressed(generation, at);
                 }
                 if let Some(task) = self.hud_key(id,&key,mods) { return task; }
                 if key == keyboard::Key::Named(keyboard::key::Named::Tab) {
@@ -2061,7 +2082,7 @@ impl App {
                     )));
                 }
             }
-            Message::Escape(id) => {
+            Message::Escape(id, at) => {
                 if let Some(task) = self.dismiss_hud_scale_menu(id) {
                     return task;
                 }
@@ -2074,7 +2095,7 @@ impl App {
                     && self.detail.is_none()
                     && let Some(generation) = self.capture_generation
                 {
-                    return self.discard_pressed(generation);
+                    return self.discard_pressed(generation, at);
                 }
                 if self.settings == Some(id) && (self.prefs.cancel_model_import() || self.prefs.cancel_hotkey()) {
                 } else if id != self.main {

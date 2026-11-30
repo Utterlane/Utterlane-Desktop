@@ -30,20 +30,31 @@ pub(super) const CONFIRM_FOR: Duration = Duration::from_secs(2);
 const MIN_VISIBLE: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
-pub(super) struct Confirmation(Option<(u32, Instant)>);
+pub(super) struct Confirmation(Option<Prompt>);
+
+struct Prompt {
+    generation: u32,
+    deadline: Instant,
+    confirm_after: Instant,
+}
 
 impl Confirmation {
-    pub(super) fn press(&mut self, generation: u32, now: Instant) -> bool {
-        if let Some((armed, deadline)) = self.0
-            && armed == generation && now < deadline
+    pub(super) fn press(&mut self, generation: u32, at: Instant, received: Instant) -> bool {
+        if let Some(prompt) = &self.0
+            && prompt.generation == generation && received < prompt.deadline
         {
-            if now < deadline - (CONFIRM_FOR - MIN_VISIBLE) {
+            if at < prompt.confirm_after {
                 return false;
             }
             self.clear();
             return true;
         }
-        self.0 = Some((generation, now + CONFIRM_FOR));
+        // Expire from the first keypress, but give the UI time to show the warning before accepting any later input.
+        self.0 = Some(Prompt {
+            generation,
+            deadline: at + CONFIRM_FOR,
+            confirm_after: received + MIN_VISIBLE,
+        });
         false
     }
 
@@ -52,7 +63,7 @@ impl Confirmation {
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.0.map(|(_, deadline)| deadline)
+        self.0.as_ref().map(|prompt| prompt.deadline)
     }
 }
 
@@ -64,11 +75,15 @@ mod tests {
     fn only_a_second_press_in_time_for_the_same_take_confirms() {
         let now = Instant::now();
         let mut state = Confirmation::default();
-        assert!(!state.press(1, now));
-        assert!(!state.press(2, now + Duration::from_millis(300)));
-        assert!(!state.press(2, now + Duration::from_secs(3)));
-        assert!(!state.press(2, now + Duration::from_millis(3030)));
-        assert!(state.press(2, now + Duration::from_millis(3200)));
+        let mut press = |generation, milliseconds| {
+            let at = now + Duration::from_millis(milliseconds);
+            state.press(generation, at, at)
+        };
+        assert!(!press(1, 0));
+        assert!(!press(2, 300));
+        assert!(!press(2, 3000));
+        assert!(!press(2, 3030));
+        assert!(press(2, 3200));
         assert!(state.deadline().is_none());
     }
 }

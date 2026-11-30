@@ -83,7 +83,12 @@ fn discard_shortcut_cannot_stop_a_different_live_generation() {
         generation.is_some()
     });
     let generation = generation.unwrap();
-    session.tx.send(Request::DiscardActive(generation.wrapping_sub(1))).unwrap();
+    let discard = |generation, key, at| Request::DiscardActive { generation, key, at };
+    use utterlane_desktop::settings::DiscardKey;
+    let now = std::time::Instant::now();
+    session.tx.send(discard(generation.wrapping_sub(1), DiscardKey::Escape, now)).unwrap();
+    session.tx.send(discard(generation, DiscardKey::F8, now)).unwrap();
+    session.tx.send(discard(generation, DiscardKey::Escape, now - Duration::from_secs(2))).unwrap();
     session.tx.send(Request::RefreshInputs).unwrap();
     session.until(|event| match event {
         Update::CaptureGeneration(current) => {
@@ -93,7 +98,24 @@ fn discard_shortcut_cannot_stop_a_different_live_generation() {
         _ => false,
     });
     assert!(release.try_recv().is_err());
-    session.tx.send(Request::DiscardActive(generation)).unwrap();
+    use crate::service::capture_preferences::CapturePreference;
+    for key in [DiscardKey::F8, DiscardKey::Escape] {
+        session.tx.send(Request::CapturePreference(CapturePreference::DiscardKey(key))).unwrap();
+        session.until(|event| matches!(event, Update::CaptureGeneration(Some(current)) if current != generation));
+    }
+    session.tx.send(discard(generation, DiscardKey::Escape, std::time::Instant::now())).unwrap();
+    session.tx.send(Request::RefreshInputs).unwrap();
+    let mut fresh = None;
+    session.until(|event| {
+        if let Update::CaptureGeneration(current) = event {
+            assert_ne!(current, Some(generation));
+            assert!(current.is_some(), "a confirmation before a rebind cannot discard");
+            fresh = current;
+        }
+        fresh.is_some()
+    });
+    assert!(release.try_recv().is_err());
+    session.tx.send(discard(fresh.unwrap(), DiscardKey::Escape, std::time::Instant::now())).unwrap();
     release.recv_timeout(Duration::from_secs(2)).unwrap();
     session.until(|event| matches!(event, Update::CaptureGeneration(None)));
     done.send(()).unwrap();

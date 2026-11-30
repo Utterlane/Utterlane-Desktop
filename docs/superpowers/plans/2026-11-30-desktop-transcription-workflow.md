@@ -33,4 +33,8 @@
 - [x] Wire confirmed-capture and result-ready cues and independent audio choices; verify synthetic cue duration and WAV validation. Native audible qualification is in `TODO.md`.
 - [x] Wire the active-take-only double-press shortcut, HUD warning, and generation-validated discard. Verify the confirmation timing and stale-generation rejection; physical key coverage is in `TODO.md`.
 - [x] Fix live delivery and add General controls; verify the four preference combinations and target loss in controller/adapter regressions. Keep isolated OS-level readback in `TODO.md`.
-- [ ] Run integrated checks and a fresh whole-branch review.
+- [x] Run integrated Windows checks on the final reviewed branch.
+
+The whole-branch review led to stricter discard expiry and ownership checks, a warning interval that rejects already-queued keypresses, focus/value change checks for automatic Windows insertion, foreground priority over recovery jobs, resident reuse for one windowed import, and early cue suppression when playback capture starts.
+
+Windows evidence: locked offline suites for `capture-store`, `audio-input`, `local-asr`, `desktop`, `platform-actions`, `app/headless`, and `iced-app`; two opt-in public JFK tests for import/recovery and live captions; four private-desktop launch cases; light/dark Recovery and Settings; and one Notes append across recovery and relaunch with the original audio unchanged. The GUI candidate SHA-256 was `0e7bedcc0170ad5b9facbe4c4099725391a3f52d2ef90e821f2a85c755d7e621`. Native acceptance still to be exercised is listed in [`TODO.md`](../../../TODO.md).

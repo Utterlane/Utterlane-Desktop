@@ -96,7 +96,7 @@ pub enum Intent {
 pub enum PlatformEvent {
     Action(Intent),
     #[cfg(windows)]
-    RecordingDiscard { generation: u32, key: u16 },
+    RecordingDiscard { generation: u32, key: u16, at: std::time::Instant },
     #[cfg(windows)]
     RecordingDiscardUnavailable(u32),
     HistoryPicker {
@@ -120,6 +120,9 @@ pub struct Target {
     birth: u64,
     caret: [i32; 4],
     selection: u32,
+    /// Automatic native delivery also fails closed on observed intervening focus or value events.
+    change_epoch: Option<u64>,
+    text_length: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -73,7 +73,21 @@ impl fmt::Display for ResourceCount {
 
 impl Preferences {
     pub(crate) fn discard_key(&self) -> utterlane_desktop::settings::DiscardKey {
+        let key = self.configured_discard_key();
+        if self.discard_key_conflicts(key) {
+            utterlane_desktop::settings::DiscardKey::Off
+        } else {
+            key
+        }
+    }
+
+    pub(super) fn configured_discard_key(&self) -> utterlane_desktop::settings::DiscardKey {
         self.routes.confirmed.as_ref().map_or_else(Default::default, |prefs| prefs.discard_key)
+    }
+
+    fn discard_key_conflicts(&self, key: utterlane_desktop::settings::DiscardKey) -> bool {
+        let Ok(chord) = key.to_string().parse::<platform_actions::Chord>() else { return false };
+        platform_actions::Shortcut::ALL.into_iter().any(|shortcut| self.bindings().get(shortcut) == chord)
     }
 
     pub(super) fn discard_key_control(&self) -> Element<'_, Message> {
@@ -83,7 +97,7 @@ impl Preferences {
         } else {
             &[]
         };
-        pick_list(options, Some(self.discard_key()), |key| change(CapturePreference::DiscardKey(key))).into()
+        pick_list(options, Some(self.configured_discard_key()), |key| change(CapturePreference::DiscardKey(key))).into()
     }
 
     pub(super) fn speech_resource_control(&self, threads: bool) -> Element<'_, Message> {
@@ -197,6 +211,9 @@ impl Preferences {
                 Ok(Effect::None)
             }
             RouteMessage::Change(change) => {
+                if let CapturePreference::DiscardKey(key) = &change && self.discard_key_conflicts(*key) {
+                    return Err(invalid("This key is already assigned to an app shortcut."));
+                }
                 self.require_write()?;
                 if self.routes.confirmed.is_none() {
                     return Err(invalid("Waiting for capture preferences."));

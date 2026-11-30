@@ -365,12 +365,14 @@ impl CrispAsr {
     }
 
     /// Background imports cannot hold the resident decoder used by live speech across a transcription window.
-    pub fn for_background(mut self, paused: Arc<std::sync::atomic::AtomicBool>) -> Self {
+    pub fn for_background(mut self, paused: Arc<std::sync::atomic::AtomicBool>, reuse_resident: bool) -> Self {
         self.background_paused = Some(paused);
         #[cfg(windows)]
-        {
+        if !reuse_resident {
             self.resident = None;
         }
+        #[cfg(not(windows))]
+        let _ = reuse_resident;
         self
     }
 
