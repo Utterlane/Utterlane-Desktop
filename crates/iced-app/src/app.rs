@@ -760,7 +760,7 @@ impl App {
             );
             return container(column![
                 text("Quit Utterlane?").size(22),
-                text("Any active recording will stop. Recoverable audio is kept according to your settings."),
+                text("Any active recording will stop. Recoverable audio is kept according to your settings.").size(15),
                 container(row![cancel, quit].spacing(8)).id("quit-controls"),
             ].spacing(15)).padding(22).into();
         }
@@ -986,7 +986,7 @@ impl App {
             return window::gain_focus(dialog);
         }
         let (id, open) = window::open(window::Settings {
-            size: Size::new(460., 162.),
+            size: Size::new(460., 208.),
             position: window::Position::Centered,
             resizable: false,
             exit_on_close_request: false,
