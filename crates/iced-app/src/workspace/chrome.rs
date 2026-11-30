@@ -100,11 +100,19 @@ fn sidebar(s: &ViewState, l: Layout, c: Colors) -> Element<'_, Action> {
             container(local).center_x(Fill).padding([4, 0]).into()
         } else {
             row![local, heading("Local workspace", 12, c.ink)]
-                .spacing(12)
+                .spacing(7)
                 .align_y(Center)
-                .padding([4, 9])
+                .padding([4, 3])
                 .into()
         };
+        let quit = super::named_action_button(
+            super::QUIT_BUTTON_ID,
+            button(Glyph::Logoff.icon(17., c.ink))
+                .padding(5)
+                .style(Look::Link.style(c)),
+            Some(Action::Quit),
+        );
+        let quit = hint(quit, "Quit Utterlane", tooltip::Position::Top, c);
         let footer = column![
             nav_item(
                 "Settings",
@@ -125,7 +133,7 @@ fn sidebar(s: &ViewState, l: Layout, c: Colors) -> Element<'_, Action> {
             space().height(9),
             line(c),
             space().height(9),
-            status,
+            row![status, space().width(Fill), quit].align_y(Center),
         ]
         .spacing(2);
         let top = if l.drawer {

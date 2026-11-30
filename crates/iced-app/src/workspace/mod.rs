@@ -7,9 +7,11 @@ mod focus;
 mod guide;
 mod home;
 pub(crate) const HOME_RECORD_ID: &str = "home-record";
+pub(crate) const QUIT_BUTTON_ID: &str = "workspace-quit";
 mod statistics;
 mod style;
 mod transcript;
+pub(crate) use transcript::LIVE_SCROLL;
 
 pub use chrome::shell;
 pub(crate) use controls::{action_button, named_action_button};
@@ -70,6 +72,7 @@ pub enum Action {
     Settings,
     Hud,
     Tray,
+    Quit,
     Start,
     Stop,
     Mode(String),
@@ -79,6 +82,8 @@ pub enum Action {
     GuideComplete,
     SettingsSection(&'static str),
     CopyHome,
+    HomeScroll(bool),
+    ResizeHome(f32),
     GuideTo(usize),
     GuideBack,
     StatisticsFilter(statistics::Filters),
@@ -97,6 +102,7 @@ pub struct ViewState {
     pub capture_status: String,
     /// Only a Home-originating take belongs in this field.
     pub home_text: String,
+    pub home_height: f32,
     /// Set only when a Home transcript finishes. Other capture origins do not change this flag.
     pub home_finished: bool,
     /// Newest first: (stable result ID, title, short detail).
@@ -130,6 +136,7 @@ impl Default for ViewState {
             can_start: false,
             capture_status: String::new(),
             home_text: String::new(),
+            home_height: transcript::LIVE_DEFAULT,
             home_finished: false,
             history: Vec::new(),
             notice: String::new(),

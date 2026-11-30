@@ -224,7 +224,7 @@ class Driver:
         self.post(hwnd, title, wc.WM_KEYDOWN, wc.VK_ESCAPE, scan | 1)
         until("Escape did not close Settings", lambda: not gui.IsWindow(hwnd))
 
-    def keyboard_activate(self, hwnd, title, hits, theme, stage, *, default_focus=False):
+    def keyboard_activate(self, hwnd, title, hits, theme, stage, *, default_focus=False, half_width=12):
         """Press Enter only when both horizontal edges of a visible focus ring bracket the OCR-verified control text."""
         if len(hits) != 1 or self.observation is None or self.observation[:2] != (hwnd, title):
             raise RuntimeError("Keyboard target lacks a unique current observation")
@@ -232,7 +232,7 @@ class Driver:
         before = self.observation[2]
         dpi = ctypes.windll.user32.GetDpiForWindow(hwnd) / 96
         primary = (21, 94, 204) if theme == "light" else (164, 199, 255)
-        target = (x - round(12 * dpi), y - round(26 * dpi), x + round(12 * dpi), y + round(26 * dpi))
+        target = (x - round(half_width * dpi), y - round(26 * dpi), x + round(half_width * dpi), y + round(26 * dpi))
         original = before.crop(target)
         def ring(image):
             patch = image.crop(target)
@@ -279,7 +279,8 @@ class Driver:
                 confirmed = self.capture(hwnd, title)
                 if confirmed.size != self.observation[2].size or not ring(confirmed):
                     raise RuntimeError("Keyboard focus changed before activation; Enter not sent")
-                box = (x - 24, y - 8, x + 24, y + 8)
+                label_half_width = min(24, round(half_width * dpi))
+                box = (x - label_half_width, y - 8, x + label_half_width, y + 8)
                 if confirmed.crop(box).tobytes() != self.observation[2].crop(box).tobytes():
                     raise RuntimeError("Keyboard target label changed after observation")
                 confirmed.save(self.artifacts / f"{stage}-focused.png")

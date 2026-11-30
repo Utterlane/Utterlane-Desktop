@@ -715,7 +715,7 @@ fn tray_menu(hwnd: HWND) {
         let entries = [
             (1, w!("Restore Utterlane")),
             (2, w!("Show HUD")),
-            (3, w!("Quit")),
+            (3, w!("Quit Utterlane")),
         ];
         let built = entries
             .into_iter()

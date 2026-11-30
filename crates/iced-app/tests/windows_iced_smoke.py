@@ -7,6 +7,7 @@ Launches the ordinary binary, never switches the input desktop, and retains each
 import argparse
 import base64
 from contextlib import contextmanager
+import ctypes
 import hashlib
 import json
 import msvcrt
@@ -128,6 +129,8 @@ def drive(name, pid, phase, directory, ocr):
             return check_recording_setup(d, hwnd, phase.removesuffix("-setup"))
         if phase.endswith("-storage"):
             return check_storage(d, hwnd, phase.removesuffix("-storage"))
+        if phase.endswith("-quit"):
+            return check_quit(d, hwnd, phase.removesuffix("-quit"))
         if phase.startswith("launch-"):
             if phase.endswith("-on"):
                 hud = d.window(HUD)
@@ -166,8 +169,9 @@ def drive(name, pid, phase, directory, ocr):
         d.dismiss_on_escape(settings, SETTINGS)
         d.observe(hwnd, HOME, "home-return", phase, evidence)
     finally:
-        d.post(hwnd, title, wc.WM_CLOSE)
-        print(f"POST WM_CLOSE pid={pid} hwnd={hwnd}", flush=True)
+        if win32gui.IsWindow(hwnd):
+            d.post(hwnd, title, wc.WM_CLOSE)
+            print(f"POST WM_CLOSE pid={pid} hwnd={hwnd}", flush=True)
         try:
             # Destruction can clear the title before invalidating the handle. Observe the original handle passively; identity checks still precede every input and capture.
             until("Owned main window did not close within eight seconds", lambda: not win32gui.IsWindow(hwnd), timeout=8)
@@ -205,6 +209,36 @@ def check_storage(d, home, theme):
     d.dismiss_on_escape(settings, SETTINGS)
 
 
+def check_quit(d, home, theme):
+    # Find the logoff icon relative to its persistent footer label, then verify
+    # that this exact point opens the named confirmation rather than exiting.
+    local = d.observe(home, HOME, "quit-sidebar", theme, ["Local workspace"])["Local workspace"]
+    x, y = local[0]
+    dpi = ctypes.windll.user32.GetDpiForWindow(home) / 96
+    quit_button = [(round(194 * dpi), y)]
+    if not 0 < quit_button[0][0] - x < 125 * dpi:
+        raise RuntimeError("Quit icon would not be immediately right of Local workspace")
+    d.keyboard_activate(home, HOME, quit_button, theme, "sidebar-logoff", half_width=4)
+    title = "Quit Utterlane"
+    dialog = d.window(title)
+    d.observe(dialog, title, "quit-confirmation", theme, ["Quit Utterlane", "active recording"])
+    image = d.observation[2]
+    scale = image.width / 460
+    pixel = lambda x, y: image.getpixel((round(x * scale), round(y * scale)))
+    primary = (21, 94, 204) if theme == "light" else (164, 199, 255)
+    danger = (179, 38, 30) if theme == "light" else (242, 184, 181)
+    if not any(pixel(55, y) == primary for y in range(116, 128)):
+        raise RuntimeError("The safe Cancel action did not receive initial focus")
+    if pixel(108, 133) != danger:
+        raise RuntimeError("Could not identify the destructive action below the prompt")
+    if theme == "light":
+        d.dismiss_on_escape(dialog, title)
+        d.observe(home, HOME, "quit-cancelled", theme, ["Local workspace"])
+    else:
+        d.keyboard_activate(dialog, title, [(round(153 * scale), round(137 * scale))], theme, "confirm-quit")
+        until("Confirmed Quit did not close the workspace", lambda: not win32gui.IsWindow(home), timeout=8)
+
+
 def run_phase(exe, ocr, desktop, scratch, phase):
     directory = scratch / phase
     directory.mkdir()
@@ -228,7 +262,7 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         command = [exe, "--data-dir", data, "--no-shortcuts", "--no-tray"]
         if phase.startswith("launch-login-"):
             command.append("--startup")
-    elif phase.endswith("-storage"):
+    elif phase.endswith(("-storage", "-quit")):
         data = directory / "workspace"
         data.mkdir()
         # A pre-existing partial settings file uses legacy defaults. Seed a saved copy of the current retention choices, without opting into compression.
@@ -237,7 +271,7 @@ def run_phase(exe, ocr, desktop, scratch, phase):
             "keep_audio": True, "audio_retention": "SevenDays",
         }), encoding="utf-8")
         (data / "ui-preferences.json").write_text(json.dumps({
-            "appearance": phase.removesuffix("-storage"), "open_hud_at_launch": False,
+            "appearance": phase.split("-", 1)[0], "open_hud_at_launch": False,
         }), encoding="utf-8")
         command = [exe, "--data-dir", data, "--no-shortcuts", "--no-tray"]
     elif phase.endswith("-setup"):
@@ -290,7 +324,7 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         if list(data.glob("capture-*")) or any((data / "transcription-jobs").glob("*/job.json")):
             raise RuntimeError("Blocked recording produced a capture journal or speech job")
         print("SETUP opened the correct Settings section without opening a capture", flush=True)
-    elif phase != "probe" and not phase.startswith("launch-") and not phase.endswith("-storage"):
+    elif phase != "probe" and not phase.startswith("launch-") and not phase.endswith(("-storage", "-quit")):
         # Reviewing an item may take it out of the deferred set. Check persistence immediately after the defer action (in the driver) and check source integrity after ordinary close here.
         if journal.read_bytes() != original:
             raise RuntimeError(f"{phase}: interrupted PCM or committed transcript changed")
@@ -310,8 +344,9 @@ def main():
     journey.add_argument("--recording-setup", action="store_true", help="exercise missing model and engine dialogs with an unavailable input")
     journey.add_argument("--launch", action="store_true", help="verify normal and login launch with the default/disabled HUD and the no-tray workspace fallback")
     journey.add_argument("--storage-retention", action="store_true", help="verify the qualified M4A option and default WAV policy in both themes")
+    journey.add_argument("--quit", action="store_true", help="verify the sidebar quit prompt, cancellation and confirmed exit in both themes")
     args = parser.parse_args()
-    if args.self_test and (args.recording_setup or args.launch or args.storage_retention):
+    if args.self_test and (args.recording_setup or args.launch or args.storage_retention or args.quit):
         parser.error("this journey needs an app executable")
     exe = args.exe.resolve() if args.exe else None
     if exe and not exe.is_file():
@@ -343,6 +378,8 @@ def main():
             phases = [f"launch-{kind}-{hud}" for kind in ("normal", "login") for hud in ("on", "off")]
         if args.storage_retention:
             phases = ["light-storage", "dark-storage"]
+        if args.quit:
+            phases = ["light-quit", "dark-quit"]
         for phase in phases:
             try:
                 run_phase(exe, ocr, name, scratch, phase)

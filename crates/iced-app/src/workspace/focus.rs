@@ -48,8 +48,15 @@ impl Operation<Vec<(Id, f32)>> for Find {
         if !state.is_focused() {
             return;
         }
+        let mut parents = self.parents.iter().rev().peekable();
+        // A live transcript's editor is as tall as the full document. Reveal the fixed viewport instead so Tab leaves the user's reading position alone.
+        let bounds = if parents.peek().is_some_and(|parent| parent.id == Id::from(super::LIVE_SCROLL)) {
+            parents.next().unwrap().bounds
+        } else {
+            bounds
+        };
         let mut y = bounds.y;
-        for parent in self.parents.iter().rev() {
+        for parent in parents {
             let top = parent.bounds.y;
             let bottom = top + parent.bounds.height;
             y -= parent.offset.y;
@@ -99,4 +106,30 @@ impl<M> Operation<M> for Reveal {
 
 pub(crate) fn reveal_operation<M: Send + 'static>() -> impl Operation<M> {
     operation::then(Find::default(), Reveal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focusing_overflowing_transcript_reveals_only_its_outer_viewport() {
+        struct Focus;
+        impl Focusable for Focus {
+            fn is_focused(&self) -> bool { true }
+            fn focus(&mut self) {}
+            fn unfocus(&mut self) {}
+        }
+        let rect = |y, height| Rectangle { x: 0., y, width: 100., height };
+        let workspace = Id::from("workspace");
+        let mut find = Find {
+            parents: vec![
+                Viewport { id: workspace.clone(), bounds: rect(0., 300.), offset: Vector::ZERO },
+                Viewport { id: Id::from(super::super::LIVE_SCROLL), bounds: rect(280., 82.), offset: Vector::new(0., 240.) },
+            ],
+            ..Default::default()
+        };
+        find.focusable(None, rect(280., 500.), &mut Focus);
+        assert_eq!(find.scroll, vec![(workspace, 62.)]);
+    }
 }
