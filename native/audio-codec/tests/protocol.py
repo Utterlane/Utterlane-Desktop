@@ -5,6 +5,7 @@ import math
 import struct
 import subprocess
 import tempfile
+import time
 import unittest
 import wave
 from pathlib import Path
@@ -71,6 +72,34 @@ class Protocol(unittest.TestCase):
             self.transcode("-i", media, "-c:a", "copy", "-f", "adts", adts)
             header = adts.read_bytes()[:7]
             self.assertEqual((header[0], header[1] >> 4, header[2] >> 6, (header[2] >> 2) & 15), (255, 15, 1, 8))
+
+    def test_m4a_fragment_is_written_before_input_stops(self):
+        media = self.root / "still-recording.m4a"
+        raw = self.raw * 7
+        with media.open("wb") as output:
+            with subprocess.Popen(
+                [WORKER, "encode-m4a", "16000", "1"],
+                stdin=subprocess.PIPE, stdout=output, stderr=subprocess.DEVNULL,
+            ) as encoder:
+                try:
+                    encoder.stdin.write(raw)
+                    encoder.stdin.flush()
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        if b"moof" in media.read_bytes():
+                            break
+                        self.assertIsNone(encoder.poll(), "encoder exited before Stop")
+                        time.sleep(0.02)
+                    else:
+                        self.fail("no M4A fragment reached disk before Stop")
+                    self.assertIsNone(encoder.poll())
+                    encoder.stdin.close()
+                    self.assertEqual(encoder.wait(timeout=5), 0)
+                finally:
+                    if encoder.poll() is None:
+                        encoder.kill()
+                        encoder.wait(timeout=5)
+        self.assertLessEqual(abs(len(self.decoded(media)) - len(raw)), 2048)
 
     def test_resampled_stereo_crosses_fragment_boundaries(self):
         rate = 25000

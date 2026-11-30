@@ -5,6 +5,7 @@ use utterlane_desktop::retention::{RetentionPolicy, RetentionWindow};
 pub enum RetentionMessage {
     Text(bool),
     Audio(bool),
+    Compress(bool),
     TextWindow(RetentionWindow),
     AudioWindow(RetentionWindow),
     Save,
@@ -19,6 +20,8 @@ pub(super) struct RetentionEditor {
     pub dirty: bool,
     pub text: bool,
     pub audio: bool,
+    pub compress: bool,
+    pub can_compress: bool,
     pub text_window: RetentionWindow,
     pub audio_window: RetentionWindow,
 }
@@ -43,6 +46,7 @@ impl RetentionEditor {
         self.dirty = false;
         self.text = policy.text.is_some();
         self.audio = policy.audio.is_some();
+        self.compress = policy.audio_format == utterlane_desktop::retention::AudioFormat::M4aAacLc;
         // Off has no duration in the controller contract. Remember the last displayed duration when toggling back on in this editor.
         if let Some(window) = policy.text {
             self.text_window = window;
@@ -56,6 +60,7 @@ impl RetentionEditor {
         match message {
             RetentionMessage::Text(on) => self.text = on,
             RetentionMessage::Audio(on) => self.audio = on,
+            RetentionMessage::Compress(on) => self.compress = on,
             RetentionMessage::TextWindow(window) => self.text_window = window,
             RetentionMessage::AudioWindow(window) => self.audio_window = window,
             RetentionMessage::Save | RetentionMessage::Revert => return,
@@ -81,6 +86,7 @@ impl RetentionEditor {
         RetentionPolicy {
             text: self.text.then_some(self.text_window),
             audio: self.audio.then_some(self.audio_window),
+            audio_format: if self.compress { utterlane_desktop::retention::AudioFormat::M4aAacLc } else { utterlane_desktop::retention::AudioFormat::Wav },
             ..confirmed
         }
     }

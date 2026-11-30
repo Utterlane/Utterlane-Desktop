@@ -5,9 +5,23 @@ fn reported() -> RetentionPolicy {
     RetentionPolicy {
         text: Some(SixHours),
         audio: None,
+        audio_format: Default::default(),
         import_max_seconds: Some(30.5),
         import_max_mb: None,
     }
+}
+
+#[test]
+fn saving_compression_does_not_enable_live_audio_retention() {
+    let mut editor = RetentionEditor::default();
+    editor.observe(reported());
+    editor.edit(RetentionMessage::Compress(true));
+    let policy = editor.submit().unwrap();
+    assert_eq!(policy.audio_format, utterlane_desktop::retention::AudioFormat::M4aAacLc);
+    assert!(policy.audio.is_none());
+    editor.observe(policy);
+    editor.edit(RetentionMessage::Audio(true));
+    assert_eq!(editor.submit().unwrap().audio_format, policy.audio_format);
 }
 
 #[test]

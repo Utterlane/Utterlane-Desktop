@@ -18,9 +18,18 @@ fn main() {
     let mut wav = Vec::new();
     io::stdin().read_to_end(&mut wav).unwrap();
     assert_eq!(&wav[..4], b"RIFF");
-    if model.file_stem().unwrap() == "count-frames" {
+    if model.file_stem().unwrap() == "count-decoded" {
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16000);
+        println!("{} decoded frames", (wav.len() - 44) / 2);
+        return;
+    }
+    if let Some(rate) = match model.file_stem().and_then(|stem| stem.to_str()) {
+        Some("count-frames") => Some(10),
+        Some("count-import") => Some(16_000),
+        _ => None,
+    } {
         let pcm = &wav[44..];
-        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 10);
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), rate);
         assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1);
         assert_eq!(pcm.len() % 2, 0);
         let last = i16::from_le_bytes(pcm[pcm.len() - 2..].try_into().unwrap());

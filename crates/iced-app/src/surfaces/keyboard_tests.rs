@@ -88,6 +88,26 @@ impl<'a> Surface<'a> {
     }
 }
 
+#[test]
+fn settings_storage_is_reachable_by_keyboard() {
+    use crate::preferences::{self, Section};
+    let preferences = preferences::Preferences::default();
+    let mut surface = Surface::new(preferences.view().map(Message::Preferences));
+    for _ in 0..20 {
+        surface.focus(operation::scope(
+            iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
+            operation::focusable::focus_next(),
+        ));
+        if matches!(
+            surface.press(Named::Enter, false).as_slice(),
+            [Message::Preferences(preferences::Message::Navigate(Section::Storage))]
+        ) {
+            return;
+        }
+    }
+    panic!("Tab could not reach Settings → Storage & privacy");
+}
+
 /// Tab through the real detail controls and select/copy into an in-process clipboard. The keyboard shortcut must copy the complete path independently of the words in the transcript editor.
 pub(crate) fn check_selectable_path(view: Element<'_, Message>, path: &str, dark: bool) {
     use iced::advanced::renderer::{Headless, Style};

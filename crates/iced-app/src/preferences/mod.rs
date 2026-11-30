@@ -9,6 +9,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 mod view;
+pub(crate) use view::SETTINGS_FOCUS_SCOPE;
 
 pub use diagnostics::{DiagnosticFailure, TransferStage};
 pub use reminders::ReminderAction;
@@ -270,6 +271,7 @@ impl Preferences {
     pub fn observe(&mut self, update: &Update) {
         self.diagnostics.observe(update);
         match update {
+            Update::ArchiveCapability(ready) => self.retention.can_compress = *ready,
             // An unreadable settings file makes the service publish fallback defaults. They do not establish the user's saved consent.
             Update::RetentionPolicy(policy) if self.writable == Some(true) => {
                 self.retention.observe(*policy)

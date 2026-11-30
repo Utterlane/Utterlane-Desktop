@@ -7,7 +7,7 @@ use std::{
     fs::File,
     io::{self, ErrorKind, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     thread,
     time::Duration,
 };
@@ -33,28 +33,63 @@ pub fn encode_m4a(
     output: &mut File,
     rate: u32,
     channels: u16,
-    write_pcm: impl FnOnce(&mut std::process::ChildStdin) -> io::Result<()>,
+    write_pcm: impl FnOnce(&mut std::process::ChildStdin) -> io::Result<()> + Send,
+) -> io::Result<()> {
+    encode_m4a_cancellable(output, rate, channels, &Cancellation::default(), write_pcm)
+}
+
+/// A blocked pipe can only be interrupted by closing the owned child, so the supervisor must not be the pipe writer.
+pub fn encode_m4a_cancellable(
+    output: &mut File,
+    rate: u32,
+    channels: u16,
+    cancel: &Cancellation,
+    write_pcm: impl FnOnce(&mut std::process::ChildStdin) -> io::Result<()> + Send,
 ) -> io::Result<()> {
     use std::io::Seek;
     let mut cmd = command(&worker_path()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000 | 0x00004000); // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+    }
     cmd.arg("encode-m4a")
         .arg(rate.to_string())
         .arg(channels.to_string())
         .stdin(Stdio::piped())
         .stdout(output.try_clone()?)
         .stderr(Stdio::null());
+    cancel.check()?;
     let mut child = OwnedChild(cmd.spawn()?);
     let mut stdin = child.0.stdin.take().expect("piped PCM input");
-    let sent = write_pcm(&mut stdin);
-    drop(stdin);
-    sent?;
-    if !child.0.wait()?.success() {
+    let status = thread::scope(|scope| {
+        let writer = scope.spawn(move || write_pcm(&mut stdin));
+        let status = wait_codec(&mut child, cancel);
+        writer.join().map_err(|_| io::Error::other("PCM writer stopped unexpectedly."))??;
+        status
+    })?;
+    if !status.success() {
         return Err(io::Error::other(
             "FFmpeg could not finalize the M4A/AAC recording.",
         ));
     }
     output.rewind()?;
-    probe_file(output.try_clone()?)
+    probe_file_cancellable(output.try_clone()?, cancel)
+}
+
+fn wait_codec(child: &mut OwnedChild, cancel: &Cancellation) -> io::Result<ExitStatus> {
+    let result = loop {
+        if let Err(error) = cancel.check() {
+            break Err(error);
+        }
+        match child.0.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(error) => break Err(error),
+        }
+    };
+    child.terminate_and_reap()?;
+    result
 }
 
 fn worker(mode: &str, input: File) -> io::Result<Command> {
@@ -70,9 +105,45 @@ fn worker(mode: &str, input: File) -> io::Result<Command> {
     Ok(cmd)
 }
 
+/// Count decoded samples through EOF without allocating a recording-sized buffer. This is independent of the muxer's advertised duration.
+pub fn decoded_frames_16k(file: File) -> io::Result<u64> {
+    decoded_frames_16k_cancellable(file, &Cancellation::default())
+}
+
+pub fn decoded_frames_16k_cancellable(file: File, cancel: &Cancellation) -> io::Result<u64> {
+    let mut command = worker("decode", file)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000 | 0x00004000);
+    }
+    cancel.check()?;
+    let mut child = OwnedChild(command.stdout(Stdio::piped()).spawn()?);
+    let mut stdout = child.0.stdout.take().unwrap();
+    let (status, bytes) = thread::scope(|scope| {
+        let reader = scope.spawn(move || io::copy(&mut stdout, &mut io::sink()));
+        let status = wait_codec(&mut child, cancel);
+        let bytes = reader.join().map_err(|_| io::Error::other("PCM reader stopped unexpectedly."))??;
+        Ok::<_, io::Error>((status?, bytes))
+    })?;
+    if !status.success() || bytes == 0 || bytes % 2 != 0 {
+        return Err(io::Error::new(ErrorKind::InvalidData, "Incomplete AAC decode."));
+    }
+    Ok(bytes / 2)
+}
+
 /// Decode one frame to distinguish a supported audio track from an empty container, video-only 3GP or an unrelated file with a matching extension.
 pub fn probe_file(file: File) -> io::Result<()> {
-    let status = worker("probe", file)?.stdout(Stdio::null()).status()?;
+    probe_status(worker("probe", file)?.stdout(Stdio::null()).status()?)
+}
+
+fn probe_file_cancellable(file: File, cancel: &Cancellation) -> io::Result<()> {
+    cancel.check()?;
+    let mut child = OwnedChild(worker("probe", file)?.stdout(Stdio::null()).spawn()?);
+    probe_status(wait_codec(&mut child, cancel)?)
+}
+
+fn probe_status(status: ExitStatus) -> io::Result<()> {
     if status.success() {
         Ok(())
     } else if status.code() == Some(3) {
@@ -224,8 +295,18 @@ impl CrispAsr {
 
     /// No decoded file is staged. Wait for both the decoder's final status and recognition before the caller can publish any words.
     pub fn transcribe_media_file(&self, file: File) -> Result<String, AsrError> {
+        self.transcribe_media_prefix(file,None)
+    }
+
+    /// The decoded stream is still consumed to EOF to observe decoder failures. A retained AAC track supplies its original frame clock so trailing packet padding is not passed to recognition.
+    pub fn transcribe_media_prefix(&self, file: File, mut frames: Option<u64>) -> Result<String, AsrError> {
         let mut text = String::new();
         decode(file, &self.cancellation, |window| {
+            let window = if let Some(left) = frames.as_mut() {
+                let length = (*left).min(window.len() as u64) as usize;
+                *left -= length as u64;
+                &window[..length]
+            } else { window };
             if window.iter().all(|&s| s == 0) {
                 return Ok(());
             }
@@ -286,5 +367,48 @@ mod tests {
     fn incomplete_last_sample_is_an_error_not_a_successful_transcript() {
         let result = pcm_windows(&[12, 0, 1][..], |_| Ok(()));
         assert!(matches!(result, Err(AsrError::InvalidAudio(_))));
+    }
+
+    #[test]
+    fn codec_cancellation_reaps_a_child_with_a_blocked_pcm_pipe() {
+        use std::io::{BufRead, Write};
+        const STALLED: &str = "UTTERLANE_TEST_STALLED_CODEC_CHILD";
+        if std::env::var_os(STALLED).is_some() {
+            println!("stalled codec ready");
+            io::stdout().flush().unwrap();
+            loop {
+                thread::park();
+            }
+        }
+        let mut child = OwnedChild(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "media::tests::codec_cancellation_reaps_a_child_with_a_blocked_pcm_pipe", "--nocapture"])
+                .env(STALLED, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = child.0.stdout.take().unwrap();
+        assert!(io::BufReader::new(stdout).lines().any(|line| line.unwrap().ends_with("stalled codec ready")));
+        let mut input = child.0.stdin.take().unwrap();
+        let cancel = Cancellation::default();
+        let (started, writing) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            let writer = scope.spawn(move || {
+                input.write_all(&[0; 512]).unwrap();
+                started.send(()).unwrap();
+                input.write_all(&vec![0; 1024 * 1024])
+            });
+            let cancel_pipe = cancel.clone();
+            scope.spawn(move || {
+                let started = writing.recv_timeout(Duration::from_secs(3));
+                cancel_pipe.cancel();
+                started.unwrap();
+            });
+            assert_eq!(wait_codec(&mut child, &cancel).unwrap_err().kind(), ErrorKind::Interrupted);
+            assert!(writer.join().unwrap().is_err());
+        });
+        assert!(child.0.try_wait().unwrap().is_some());
     }
 }

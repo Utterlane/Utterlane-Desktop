@@ -175,6 +175,7 @@ impl Store {
             frames: 0,
             failed: false,
             payload: Vec::new(),
+            follower: None,
         })
     }
 
@@ -366,9 +367,19 @@ pub struct Recorder {
     frames: u64,
     failed: bool,
     payload: Vec<u8>,
+    follower: Option<parts::Watermark>,
 }
 
 impl Recorder {
+    /// Follow already committed and future PCM on an independent worker. Only a byte watermark and one wakeup are shared; the existing parts hold the entire backlog. Dropping the writer drains the acknowledged prefix and ends the stream. One subscriber per recorder.
+    pub fn follow_pcm(&mut self) -> impl std::io::Read + Send + use<> {
+        let (watermark, reader) = self
+            .parts
+            .follow(self.frames * u64::from(self.format.block_align()));
+        self.follower = Some(watermark);
+        reader
+    }
+
     fn ensure_writable(&self) -> io::Result<()> {
         if self.failed {
             return Err(io::Error::other(
@@ -414,6 +425,9 @@ impl Recorder {
             return Err(error);
         }
         self.frames += (samples.len() / channels) as u64;
+        if let Some(follower) = &self.follower {
+            follower.advance(self.frames * u64::from(self.format.block_align()));
+        }
         Ok(self.frames)
     }
 
@@ -503,6 +517,38 @@ mod common;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn follower_delivers_committed_pcm_while_live_and_drains_backlog_after_stop() {
+        use std::io::Read;
+        let root = common::Sandbox::new();
+        let store = Store::open(&root.0).unwrap();
+        let mut writer = store
+            .start(
+                "rolling",
+                PcmFormat {
+                    sample_rate: 8,
+                    channels: 2,
+                },
+            )
+            .unwrap();
+        writer.append_pcm(&[1, -2]).unwrap();
+        let mut reader = writer.follow_pcm();
+        let mut prefix = [0; 4];
+        reader.read_exact(&mut prefix).unwrap();
+        assert_eq!(prefix, [1, 0, 254, 255]);
+        // More than a minute; several whole parts and the last partial part are queued on disk, not in the reader.
+        for i in 0..13i16 {
+            writer.append_pcm(&[i; 240]).unwrap();
+        }
+        writer.finish().unwrap();
+        let mut tail = vec![];
+        reader.read_to_end(&mut tail).unwrap();
+        let expected: Vec<_> = (0..13i16)
+            .flat_map(|i| i.to_le_bytes().repeat(240))
+            .collect();
+        assert_eq!(tail, expected);
+    }
+
     #[test]
     #[cfg(any(windows, target_os = "linux"))]
     fn writes_accepted_by_the_os_but_failing_sync_are_not_acknowledged() {

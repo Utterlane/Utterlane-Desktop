@@ -248,6 +248,7 @@ fn device_refresh_uses_confirmed_audio_or_text_and_ignores_unsaved_consent() {
     let off = RetentionPolicy {
         text: None,
         audio: None,
+        audio_format: Default::default(),
         import_max_seconds: None,
         import_max_mb: None,
     };
@@ -533,6 +534,7 @@ fn retention_form_waits_for_confirmed_consent_and_emits_only_one_policy_request(
     let initial = RetentionPolicy {
         text: Some(OneDay),
         audio: None,
+        audio_format: Default::default(),
         import_max_seconds: None,
         import_max_mb: None,
     };

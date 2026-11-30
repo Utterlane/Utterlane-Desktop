@@ -645,6 +645,7 @@ impl JobStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Some(RetentionPolicy {
                 text: legacy_text,
                 audio: None,
+                audio_format: Default::default(),
                 import_max_seconds: None,
                 import_max_mb: None,
             }),
@@ -903,6 +904,7 @@ impl JobStore {
             let mut snapshot = original.unwrap_or(RetentionPolicy {
                 text: None,
                 audio: None,
+                audio_format: Default::default(),
                 import_max_seconds: None,
                 import_max_mb: None,
             });
@@ -928,11 +930,24 @@ impl JobStore {
             }
             JobSource::Take(_) if matches!(session_model, Some((_, SessionAudio::RetainedPrimary))) => {
                 // Only track zero belongs to the primary recognition route. Recheck the receipt and expiry at use, even if the detail view is stale.
-                let mut audio = retention::open_audio(&self.root, id, 0, unix_now()?)?
+                let (format, mut audio, frames) = retention::verified_asset(&self.root, id, 0, unix_now()?)?
                     .ok_or_else(|| invalid("The retained primary audio is unavailable or has expired."))?;
-                inspect_wav(&mut audio)?;
                 let engine = manifest.selection.engine(&self.cancellation)?;
-                let words = engine.transcribe_wav_file(audio).map_err(io::Error::other)?;
+                let words = match format {
+                    retention::AudioFormat::Wav => {
+                        let mut signature = [0; 4];
+                        audio.read_exact(&mut signature)?;
+                        audio.rewind()?;
+                        if &signature == b"RF64" {
+                            // The packaged demuxer reads the 64-bit ds64 sizes and source sample rate from this already-open asset. Recognition consumes bounded resampled windows without a working WAV.
+                            engine.transcribe_media_file(audio)
+                        } else {
+                            inspect_wav(&mut audio)?;
+                            engine.transcribe_wav_file(audio)
+                        }
+                    }
+                    retention::AudioFormat::M4aAacLc => engine.transcribe_media_prefix(audio, frames),
+                }.map_err(io::Error::other)?;
                 if !retention::status_with_consent(&self.root, id, unix_now()?)?.is_some_and(|(assets, text_off)| assets.completed && text_off && assets.audio_tracks.contains(&0)) {
                     return Err(invalid("The retained primary audio expired or was removed during transcription."));
                 }
@@ -1002,7 +1017,7 @@ impl JobStore {
         } else if let Some(policy) = manifest.retention {
             retention::publish_result(&self.root, id, policy, unix_now()?, &result)?;
             // Timing is optional metadata for Statistics. A failed metadata update or a crash here must never take a completed transcript away or rerun recognition.
-            if managed.is_none() && primary_timing.is_some() {
+            if manifest.primary_timing.is_none() && primary_timing.is_some() {
                 manifest.primary_timing = primary_timing;
                 let _ = publish(&dir, "job.json", &manifest, true);
             }

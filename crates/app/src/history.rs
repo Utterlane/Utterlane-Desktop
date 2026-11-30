@@ -5,11 +5,11 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, Sender},
+        mpsc::{Receiver, RecvTimeoutError, Sender},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use utterlane_desktop::{
     recording::{self, tracks},
@@ -23,6 +23,63 @@ pub(crate) struct ArchiveReport {
     /// Only an archive publisher returning Stored or AlreadyStored is positive evidence. A skipped export is not proof of an independent copy.
     pub stored: Vec<usize>,
     pub warnings: Vec<String>,
+}
+
+/// Publish every verified encoder result, then retain the original WAV for routes the codec could not archive.
+pub(crate) fn archive_compressed(
+    root: &Path,
+    take: &str,
+    tracks: Vec<retention::compressed::PendingTrack>,
+    shutdown: &OnceLock<Instant>,
+) -> ArchiveReport {
+    let job = format!("take-{take}");
+    let stopping = || shutdown.get().is_some_and(|deadline| Instant::now() >= *deadline);
+    let mut report = ArchiveReport::default();
+    let mut failed = Vec::new();
+    for (ordinal, pending) in &tracks {
+        let result = loop {
+            if stopping() {
+                for (_, pending) in &tracks {
+                    pending.cancel();
+                }
+                // Each producer reaps its exact codec child before sending. Share one brief budget across all routes.
+                let grace = Instant::now() + Duration::from_millis(500);
+                for (_, pending) in &tracks {
+                    let _ = pending.recv_timeout(grace.saturating_duration_since(Instant::now()));
+                }
+                return report;
+            }
+            match pending.recv_timeout(Duration::from_millis(50)) {
+                Ok(result) => break result,
+                Err(RecvTimeoutError::Disconnected) => break Err(io::Error::other("Encoder stopped.")),
+                Err(RecvTimeoutError::Timeout) => (),
+            }
+        };
+        match result.and_then(|mut encoded| encoded.publish(root, &job, *ordinal)) {
+            Ok(ArchiveOutcome::Stored | ArchiveOutcome::AlreadyStored) => report.stored.push(usize::from(*ordinal)),
+            Ok(_) => (),
+            Err(error) => failed.push((*ordinal, error)),
+        }
+    }
+    if stopping() {
+        return report;
+    }
+    report = archive_audio(root, &job, take);
+    for (ordinal, error) in failed {
+        let available = if report.stored.contains(&usize::from(ordinal)) {
+            "WAV retained in History."
+        } else {
+            "Source unchanged."
+        };
+        report.warnings.push(format!(
+            "M4A unavailable for {take} track {}: {error}. {available}",
+            ordinal + 1
+        ));
+    }
+    if let Err(error) = retention::expire(root, &job, now()) {
+        report.warnings.push(format!("Could not expire managed History assets for {job}: {error}"));
+    }
+    report
 }
 
 /// Optional archival happens after the plain result. A failed auxiliary route cannot prevent archival of the remaining verified tracks or withhold the transcript.
@@ -39,6 +96,10 @@ pub(crate) fn archive_audio(root: &Path, job: &str, take: &str) -> ArchiveReport
         }
     };
     for (track, journal) in journals.into_iter().enumerate() {
+        if let Ok(Some((retention::AudioFormat::M4aAacLc,_))) = retention::open_asset(root,job,track as u16,now()) {
+            report.stored.push(track);
+            continue;
+        }
         match retention::archive_live_track(root, job, track as u16, now(), |out| {
             recording::write_wav(root, &journal, out)
         }) {
@@ -462,11 +523,11 @@ fn delivery_text(store: &JobStore, id: &str) -> io::Result<String> {
 }
 
 fn export_track(root: &Path, id: &str, track: u16, destination: &Path) -> io::Result<()> {
-    if !recording::wav_destination(destination) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Save this retained WAV track with a .wav extension."));
-    }
-    let mut source = retention::open_audio(root, id, track, now())?
+    let (format, mut source) = retention::open_asset(root, id, track, now())?
         .ok_or_else(|| io::Error::other("Audio was not retained or has expired."))?;
+    if !destination.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(format.extension())) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Save this retained track with a .{} extension.",format.extension())));
+    }
     let parent = destination
         .parent()
         .ok_or_else(|| io::Error::other("Select a local destination."))?;
@@ -528,15 +589,27 @@ pub(crate) fn run_reader(
             && !stopped.load(Ordering::Relaxed)
         {
             #[cfg(any(test, feature = "workspace-ui"))]
-            let (tracks, session_retry) = {
+            let (tracks, compressed_tracks, session_retry) = {
                 let status = retention::recovery_status(root, &id, now()).ok().flatten().unwrap_or_default();
-                let eligible = id.starts_with("take-") && status.can_retry_archived_take();
-                (status.assets.audio_tracks, eligible)
+                let mut tracks = Vec::new();
+                let mut compressed_tracks = Vec::new();
+                for &track in &status.audio_tracks {
+                    if let Ok(Some(format)) = retention::asset_format(root, &id, track, now()) {
+                        tracks.push(track);
+                        if format == retention::AudioFormat::M4aAacLc {
+                            compressed_tracks.push(track);
+                        }
+                    }
+                }
+                let eligible = id.starts_with("take-") && tracks.contains(&0) && status.can_retry_archived_take();
+                (tracks, compressed_tracks, eligible)
             };
             #[cfg(not(any(test, feature = "workspace-ui")))]
             let tracks = retention::status(root, &id, now()).ok().flatten().unwrap_or_default().audio_tracks;
             let _ = ui.send(Update::HistoryAudio {
                 id: id.clone(),
+                #[cfg(any(test, feature = "workspace-ui"))]
+                compressed_tracks,
                 #[cfg(any(test, feature = "workspace-ui"))]
                 session_retry,
                 tracks,
