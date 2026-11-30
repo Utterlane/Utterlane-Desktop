@@ -26,6 +26,8 @@ pub enum CapturePreference {
     Language(Option<String>),
     #[cfg(any(test, feature = "workspace-ui"))]
     FinalDecode(bool),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    AutoPaste(bool),
     LectureTranscript(bool),
     LectureAudioTracks(bool),
     MeetingSpeakerLabels(bool),
@@ -38,6 +40,8 @@ pub struct CapturePreferences {
     pub language: Option<String>,
     #[cfg(any(test, feature = "workspace-ui"))]
     pub final_decode: bool,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub auto_paste: bool,
     pub lecture_keep_transcript: bool,
     pub lecture_keep_audio_tracks: bool,
     pub meeting_speaker_labels: bool,
@@ -374,6 +378,8 @@ impl Service {
             language: self.settings.recognition_language.clone(),
             #[cfg(any(test, feature = "workspace-ui"))]
             final_decode: self.settings.final_decode,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            auto_paste: self.settings.auto_paste,
             lecture_keep_transcript: self.settings.lecture_keep_transcript,
             lecture_keep_audio_tracks: self.settings.lecture_keep_audio_tracks,
             meeting_speaker_labels: self.settings.meeting_speaker_labels,
@@ -391,6 +397,8 @@ impl Service {
             CapturePreference::Language(code) => next.recognition_language = language_code(code)?,
             #[cfg(any(test, feature = "workspace-ui"))]
             CapturePreference::FinalDecode(enabled) => next.final_decode = enabled,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::AutoPaste(enabled) => next.auto_paste = enabled,
             CapturePreference::LectureTranscript(enabled) => next.lecture_keep_transcript = enabled,
             CapturePreference::LectureAudioTracks(enabled) => {
                 next.lecture_keep_audio_tracks = enabled

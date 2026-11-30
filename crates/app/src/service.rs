@@ -918,7 +918,7 @@ mod delivery_tests {
     fn private_take_does_not_send_home_caption_or_copy_and_earlier_home_ticket_remains_bound() {
         let (ui, events) = mpsc::channel();
         let mut delivery = TakeDelivery::default();
-        delivery.started("a", "Agentic", CaptureOrigin::Home, None, &ui);
+        delivery.started("a", "Agentic", CaptureOrigin::Home, None, true, &ui);
         delivery.caption(("at home".into(), "".into()), &ui);
         assert!(
             events
@@ -931,7 +931,7 @@ mod delivery_tests {
             (CaptureOrigin::Home, "Meeting"),
             (CaptureOrigin::Home, "Notes"),
         ] {
-            delivery.started("b", mode, origin, None, &ui);
+            delivery.started("b", mode, origin, None, true, &ui);
             delivery.caption(("local caption".into(), "".into()), &ui);
             delivery.finished("take-b", "private final".into(), &ui, |_| {
                 panic!("private clipboard write")
@@ -2177,7 +2177,7 @@ impl Service {
                 preferences.native_sources(),
                 preferences.selection.clone(),
             )?;
-            self.delivery.started("", "Lecture", origin, None, &self.ui);
+            self.delivery.started("", "Lecture", origin, None, self.settings.auto_paste, &self.ui);
             self.active_preferences = Some(preferences);
             self.capture = Some((String::new(), Capture::Lecture(handle)));
             self.publish_capture();
@@ -2193,7 +2193,7 @@ impl Service {
         #[cfg(test)]
         if let Some((released, drain)) = self.fixture_routes.pop_front() {
             self.delivery
-                .started(&id, &self.mode, origin, target, &self.ui);
+                .started(&id, &self.mode, origin, target, self.settings.auto_paste, &self.ui);
             self.active_preferences = Some(preferences);
             self.capture = Some((id, Capture::Fixture(released, drain)));
             self.publish_capture();
@@ -2256,7 +2256,7 @@ impl Service {
         }
         let delivery = self
             .delivery
-            .started(&id, &self.mode, origin, target, &self.ui);
+            .started(&id, &self.mode, origin, target, self.settings.auto_paste, &self.ui);
         #[cfg(any(test, feature = "workspace-ui"))]
         if let Some(home_segments) = home_segments {
             self.delivery.watch_home_segments(home_segments);

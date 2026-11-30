@@ -306,13 +306,13 @@ fn send(hwnd: HWND, message: u32, wp: usize, lp: isize) -> Option<usize> {
 }
 
 fn eligible_edit(class: &[u16], style: i32, enabled: bool, text: &str) -> bool {
-    const NATIVE_EDIT: &[u16] = &[b'E' as u16, b'd' as u16, b'i' as u16, b't' as u16];
+    const EDIT_CLASSES: [&str; 4] = ["Edit", "RichEdit20W", "RICHEDIT50W", "RichEditD2DPT"];
     const UNSUITABLE: i32 =
         ES_PASSWORD | ES_READONLY | ES_NUMBER | ES_UPPERCASE | ES_LOWERCASE | ES_OEMCONVERT;
-    class == NATIVE_EDIT
-        && enabled
+    enabled
         && style & UNSUITABLE == 0
         && (style & ES_MULTILINE != 0 || !text.contains(['\r', '\n']))
+        && EDIT_CLASSES.into_iter().any(|name| class.iter().copied().eq(name.encode_utf16()))
 }
 
 fn accepts_text(hwnd: HWND, text: &str) -> bool {
@@ -334,7 +334,7 @@ fn collapsed_offset(selection: usize) -> Option<u32> {
         .then_some(selection & 0xffff)
 }
 
-/// Conservative native insertion for an unchanged, editable Unicode Win32 `Edit` control at a collapsed selection. Browsers, rich editors, protected fields, and ambiguous destinations fall back to an explicit Copy. Run off the UI thread.
+/// Address an unchanged native Unicode Edit or RichEdit control at a collapsed selection. Unsupported or ambiguous destinations fall back to explicit Copy. Run off the UI thread.
 pub fn insert_text(target: &Target, text: &str) -> Insertion {
     if text.is_empty() || text.contains('\0') {
         return Insertion::Fallback(Fallback::InvalidText);
@@ -625,6 +625,16 @@ mod tests {
         assert!(fresh_trigger(u32::MAX - 2, u32::MAX - 3, 8));
         assert!(!fresh_trigger(100, 101, 106)); // Later user input; the focused app could have changed.
         assert!(!fresh_trigger(100, 99, 2_000)); // UI thread stalled with the trigger still queued.
+    }
+
+    #[test]
+    fn native_unicode_rich_edit_controls_can_receive_dictation() {
+        for class in ["RichEdit20W", "RICHEDIT50W", "RichEditD2DPT"] {
+            let class: Vec<_> = class.encode_utf16().collect();
+            assert!(eligible_edit(&class, ES_MULTILINE, true, "two\nlines"));
+            assert!(!eligible_edit(&class, ES_MULTILINE | ES_READONLY, true, "two\nlines"));
+            assert!(!eligible_edit(&class, ES_MULTILINE | ES_PASSWORD, true, "two\nlines"));
+        }
     }
 
     #[test]

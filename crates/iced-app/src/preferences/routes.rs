@@ -63,6 +63,16 @@ fn change(value: CapturePreference) -> Message {
 }
 
 impl Preferences {
+    pub(super) fn auto_paste_control(&self) -> Element<'_, Message> {
+        iced::widget::checkbox(self.routes.confirmed.as_ref().is_none_or(|prefs| prefs.auto_paste))
+            .label("Paste after shortcut dictation")
+            .on_toggle_maybe(
+                (self.writable == Some(true) && self.routes.confirmed.is_some())
+                    .then_some(|enabled| change(CapturePreference::AutoPaste(enabled))),
+            )
+            .into()
+    }
+
     pub fn selected_route_label(&self, mode: &str) -> Option<String> {
         let routes = self.routes.confirmed.as_ref()?.routes.get(mode)?;
         Some(
