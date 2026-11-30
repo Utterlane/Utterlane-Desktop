@@ -27,4 +27,4 @@ windows-sys = { version = "=0.61.2", features = ["Win32_System_StationsAndDeskto
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.4"
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSArray", "NSEnumerator", "NSGeometry"] }
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSMenu", "NSMenuItem", "NSStatusBar", "NSStatusItem", "NSButton", "NSControl", "NSResponder", "NSStatusBarButton", "NSView", "NSScreen", "NSEvent", "NSApplication", "NSWindow"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSAccessibility", "NSBezierPath", "NSColor", "NSFont", "NSGradient", "NSGraphicsContext", "NSMenu", "NSMenuItem", "NSStatusBar", "NSStatusItem", "NSButton", "NSControl", "NSResponder", "NSStatusBarButton", "NSText", "NSTextField", "NSView", "NSScreen", "NSEvent", "NSApplication", "NSWindow", "NSWorkspace"] }

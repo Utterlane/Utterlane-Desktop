@@ -368,13 +368,12 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         } else {
             Signal { sequence: 0, levels: &[], animate: app.animate_meter }
         };
-        let signal: Element<'_, Message> = if finishing.is_some() {
-            container(text("Transcribing").size(12).color(Color::WHITE)).center_x(Fill).into()
+        let wave: Element<'_, Message> = if let Some(take) = finishing {
+            super::progress_bar::view(take, size.width - 16. - 6. * width, app.animate_meter)
         } else {
-            row![Element::new(signal), mode].align_y(Center).spacing(4).into()
+            container(row![Element::new(signal), mode].align_y(Center).spacing(4))
+                .padding([0,6]).width(Fill).height(28).align_y(Center).style(gradient_bar).into()
         };
-        let wave=container(signal)
-            .padding([0,6]).width(Fill).height(28).align_y(Center).style(gradient_bar);
         let recents=icon!(include_bytes!("../../workspace/assets/history.svg").as_slice(),ink);
         let settings=icon!(include_bytes!("../../workspace/assets/settings.svg").as_slice(),ink);
         let restore=icon!(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="black" stroke-width="1.65"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M3 9h18"/></g></svg>"#.as_slice(),ink);
@@ -401,11 +400,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         }
         if app.hud_has_output() {
             let mut output=column![].spacing(4).padding([0,8]).width(Fill);
-            if let Some(take) = finishing {
-                output = output.push(text(take.measurement()).size(12));
-            }
-            let caption = finishing.map_or_else(|| if w.active { app.caption.as_str() } else { "" }, |take| take.caption.as_str());
-            if !caption.trim().is_empty() {
+            if let Some(caption) = app.hud_caption() {
                 let font=if w.mode=="Lecture"{18.}else{15.};
                 let line=1.4*font;
                 // Bottom-anchored native text layout keeps the newest two wrapped lines, including CJK, instead of guessing line breaks from character count.

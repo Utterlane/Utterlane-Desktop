@@ -6,26 +6,22 @@ use super::{
     main_thread,
 };
 use objc2::{
-    ClassType, DefinedClass, MainThreadOnly, define_class, extern_class, msg_send, rc::Retained,
+    DefinedClass, MainThreadOnly, define_class, extern_class, msg_send, rc::Retained,
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSButton, NSControl, NSEvent, NSFloatingWindowLevel, NSMenu, NSMenuItem,
-    NSResponder, NSScreen, NSView, NSWindow, NSWindowStyleMask,
+    NSApplication, NSButton, NSEvent, NSFloatingWindowLevel, NSMenu, NSMenuItem,
+    NSResponder, NSScreen, NSTextField, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, NSString, ns_string};
 use std::{io, sync::mpsc::Sender};
+
+mod progress;
 
 // The pinned objc2-app-kit binding declares this superclass chain in generated/NSPanel.rs, but the independent platform crate does not enable its NSPanel feature.
 extern_class!(
     #[unsafe(super(NSWindow, NSResponder, NSObject))]
     struct NSPanel;
-);
-
-// Same declaration as generated/NSTextField.rs. labelWithString: creates a non-editable, non-selectable text label in the system font.
-extern_class!(
-    #[unsafe(super(NSControl, NSView, NSResponder, NSObject))]
-    struct NSTextField;
 );
 
 define_class!(
@@ -130,6 +126,7 @@ pub struct MacHudPanel {
     buttons: Vec<Retained<HudButton>>,
     scale_items: [Retained<NSMenuItem>; 2],
     status: Retained<NSTextField>,
+    progress: progress::Progress,
     // AppKit controls do not retain their action target.
     _target: Retained<ButtonTarget>,
     positioned: bool,
@@ -207,10 +204,10 @@ impl MacHudPanel {
             content.addSubview(&button);
             buttons.push(button);
         }
-        let status: Retained<NSTextField> =
-            unsafe { msg_send![NSTextField::class(), labelWithString: ns_string!("Utterlane")] };
+        let status = NSTextField::labelWithString(ns_string!("Utterlane"), mtm);
         status.sizeToFit();
         content.addSubview(&status);
+        let progress = progress::Progress::new(mtm, &content);
         Ok(Self {
             window,
             content,
@@ -218,6 +215,7 @@ impl MacHudPanel {
             buttons,
             scale_items,
             status,
+            progress,
             _target: target,
             positioned: false,
         })
@@ -232,6 +230,31 @@ impl MacHudPanel {
     /// Present only actual status or a bounded caption supplied by the workspace. Updates neither order nor reposition the panel.
     pub fn set_status(&self, text: &str) {
         self.status.setStringValue(&NSString::from_str(text));
+    }
+
+    pub fn set_transcription(
+        &self,
+        fraction: Option<f64>,
+        labels: Option<(&str, &str)>,
+        dark: bool,
+        scale: f64,
+    ) -> io::Result<()> {
+        let changed_height = self.progress.visible() != labels.is_some();
+        let motion = fraction.is_some_and(|value| value > 0. && value < 1.)
+            && !objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        self.progress.set(fraction, labels, dark, motion);
+        if changed_height {
+            self.resize(scale)?;
+        }
+        Ok(())
+    }
+
+    pub fn animating_transcription(&self) -> bool {
+        self.progress.animating()
+    }
+
+    pub fn redraw_transcription(&self) {
+        self.progress.redraw();
     }
 
     pub fn set_scale_actions(&self, up: bool, down: bool) {
@@ -289,6 +312,7 @@ impl MacHudPanel {
             [size.width, size.height]
         }).collect();
         let status_height = self.status.frame().size.height;
+        let progress_height = if self.progress.visible() { progress::HEIGHT + GAP } else { 0. };
         let (layout, scale) = PanelLayout::scaled(
             [
                 area.origin.x,
@@ -298,7 +322,7 @@ impl MacHudPanel {
             ],
             top_left,
             &sizes,
-            status_height,
+            status_height + progress_height,
             scale,
         )
         .ok_or_else(|| {
@@ -316,6 +340,12 @@ impl MacHudPanel {
             NSPoint::new(GAP, GAP),
             NSSize::new(width / scale - 2.0 * GAP, status_height),
         ));
+        if progress_height > 0. {
+            self.progress.set_frame(NSRect::new(
+                NSPoint::new(GAP, 2. * GAP + status_height),
+                NSSize::new(width / scale - 2. * GAP, progress::HEIGHT),
+            ));
+        }
         Ok(())
     }
 

@@ -273,6 +273,8 @@ pub enum Message {
     CloseDetail,
     PickRecents,
     HudEvent(window::Id, hud::Event),
+    #[cfg(target_os = "macos")]
+    MacProgressFrame,
     HideHud,
     HudShown(window::Id, Result<(), String>),
     SaveTrack(String, u16),
@@ -718,6 +720,8 @@ impl App {
             .then_some(Duration::from_millis(120))
             .or_else(|| self.hud_poll_period());
         Subscription::batch([
+            #[cfg(target_os = "macos")]
+            self.mac_progress_frames(),
             periodic.map_or_else(Subscription::none, |period| {
                 iced::time::every(period).map(|_| Message::Tick)
             }),
@@ -1724,6 +1728,8 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let prior_hud_scale = matches!(&message, Message::Preferences(_)).then(|| self.prefs.hud_scale());
+        #[cfg(target_os = "macos")]
+        let prior_dark = self.dark();
         match message {
             Message::Idle => {}
             Message::MainOpened(options) => {
@@ -2090,6 +2096,8 @@ impl App {
                 return self.close(id);
             }
             Message::HudEvent(id,event) => return self.hud_event(id,event),
+            #[cfg(target_os = "macos")]
+            Message::MacProgressFrame => self.redraw_mac_progress(),
             Message::HideHud => {
                 if let Some(id) = self.hud {
                     return self.close(id);
@@ -2233,8 +2241,16 @@ impl App {
         }
         if prior_hud_scale.is_some_and(|prior| prior != self.prefs.hud_scale()) {
             #[cfg(target_os = "macos")]
-            self.sync_mac_hud_scale();
+            {
+                self.sync_mac_hud_scale();
+                return Task::done(Message::Tick);
+            }
+            #[cfg(not(target_os = "macos"))]
             return self.sync_hud();
+        }
+        #[cfg(target_os = "macos")]
+        if prior_dark != self.dark() {
+            return Task::done(Message::Tick);
         }
         Task::none()
     }

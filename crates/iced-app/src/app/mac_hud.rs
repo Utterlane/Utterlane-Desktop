@@ -13,6 +13,7 @@ pub(super) struct FloatingPanel {
     visible: bool,
     state: Option<HudCaptureState>,
     status: String,
+    transcription: Option<(Option<f64>, String, String, bool)>,
 }
 
 impl FloatingPanel {
@@ -25,6 +26,7 @@ impl FloatingPanel {
             visible: false,
             state: None,
             status: String::new(),
+            transcription: None,
         }, Task::run(signals, |()| Message::Tick)))
     }
 
@@ -76,13 +78,27 @@ impl App {
             Ok(events)
         };
         match show() {
-            Ok(events) => events,
+            Ok(events) => Task::batch([events, Task::done(Message::Tick)]),
             Err(e) => {
                 self.workspace.notice = format!(
                     "Floating controls unavailable: {e}. Recording controls remain in the workspace."
                 );
                 Task::none()
             }
+        }
+    }
+
+    pub(super) fn mac_progress_frames(&self) -> iced::Subscription<Message> {
+        if self.mac_hud.as_ref().is_some_and(|hud| hud.visible && hud.panel.animating_transcription()) {
+            iced::time::every(std::time::Duration::from_millis(33)).map(|_| Message::MacProgressFrame)
+        } else {
+            iced::Subscription::none()
+        }
+    }
+
+    pub(super) fn redraw_mac_progress(&self) {
+        if let Some(hud) = self.mac_hud.as_ref().filter(|hud| hud.visible) {
+            hud.panel.redraw_transcription();
         }
     }
 
@@ -99,8 +115,10 @@ impl App {
 
     pub(super) fn mac_panel_updates(&mut self) -> Vec<Task<Message>> {
         let state = self.mac_capture_state();
-        let finishing = self.hud_finishing.visible(self.workspace.can_stop)
-            .map(|take| format!("Transcribing · {}", take.measurement()));
+        let dark = self.dark();
+        let finishing = self.hud_finishing.visible(self.workspace.can_stop);
+        let scale = f64::from(self.prefs.hud_scale());
+        let transcription = finishing.map(|take| (take.fraction(), take.measurement(false), take.measurement(true), dark));
         let Some(hud) = &mut self.mac_hud else {
             return Vec::new();
         };
@@ -114,9 +132,16 @@ impl App {
                 .or(self.warning.as_deref())
                 .or((self.workspace.active && !self.caption.is_empty()).then_some(self.caption.as_str()))
                 .or(recognition)
-                .or(finishing.as_deref())
+                .or(finishing.map(|take| take.caption.as_str()))
                 .unwrap_or(&self.workspace.capture_status);
             hud.update(state, status);
+            if hud.transcription != transcription {
+                let labels = transcription.as_ref().map(|(_, normal, compact, _)| (normal.as_str(), compact.as_str()));
+                match hud.panel.set_transcription(finishing.and_then(|take| take.fraction()), labels, dark, scale) {
+                    Ok(()) => hud.transcription = transcription,
+                    Err(error) => self.workspace.notice = format!("Could not resize floating controls: {error}"),
+                }
+            }
         }
         let actions: Vec<_> = hud.actions.try_iter().take(16).collect();
         let mut tasks = Vec::new();

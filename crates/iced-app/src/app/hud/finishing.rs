@@ -33,7 +33,9 @@ impl Finishing {
             take.remaining = None;
             return;
         }
-        if sample.completed == 0 || sample.total <= 1 || sample.completed > sample.total
+        if sample.completed == 0
+            || sample.total <= 1
+            || sample.completed > sample.total
             || take.progress.is_some_and(|prior| {
                 sample.total != prior.total || sample.completed <= prior.completed
             })
@@ -45,8 +47,8 @@ impl Finishing {
         let advanced = sample.completed - first;
         // Ignore the initial model load and IPC bursts: derive a rate only from distinct, timed completions.
         if advanced != 0 && elapsed >= Duration::from_millis(100) {
-            let remaining = elapsed.as_secs_f64() * (sample.total - sample.completed) as f64
-                / advanced as f64;
+            let remaining =
+                elapsed.as_secs_f64() * (sample.total - sample.completed) as f64 / advanced as f64;
             take.remaining = Duration::try_from_secs_f64(remaining).ok();
         }
         take.progress = Some(sample);
@@ -64,23 +66,41 @@ impl Finishing {
 }
 
 impl Take {
-    pub(in crate::app) fn measurement(&self) -> String {
+    pub(in crate::app) fn fraction(&self) -> Option<f64> {
+        self.progress
+            .map(|work| work.completed as f64 / work.total as f64)
+    }
+
+    pub(in crate::app) fn measurement(&self, compact: bool) -> String {
         let Some(progress) = self.progress else {
-            return "Time remaining unavailable".to_owned();
+            return if compact {
+                "No ETA"
+            } else {
+                "Time unavailable"
+            }
+            .into();
         };
         if progress.completed == progress.total {
-            return "Speech decoded · Finishing transcript".to_owned();
+            return "Finishing…".into();
         }
-        let percent = u128::from(progress.completed) * 100 / u128::from(progress.total);
         let Some(remaining) = self.remaining else {
-            return format!("{percent}% · Estimating time");
+            return if compact {
+                "Estimating"
+            } else {
+                "Estimating…"
+            }
+            .into();
         };
         let seconds = remaining.as_secs_f64().ceil().max(1.0) as u64;
-        if seconds < 60 {
-            format!("{percent}% · About {seconds} s left")
+        let (amount, unit) = if seconds < 60 {
+            (seconds, "s")
         } else {
-            let minutes = seconds.div_ceil(60);
-            format!("{percent}% · About {minutes} min left")
+            (seconds.div_ceil(60), "min")
+        };
+        if compact {
+            format!("≈{amount}{unit}")
+        } else {
+            format!("≈ {amount} {unit} left")
         }
     }
 }
