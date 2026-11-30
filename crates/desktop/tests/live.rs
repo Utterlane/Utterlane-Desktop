@@ -38,6 +38,7 @@ fn disabled_and_failed_live_recognition_leave_every_pcm_frame_recoverable() {
         executable: dir.path().join("missing.exe"),
         model: dir.path().join("missing.gguf"),
         language: None,
+        resources: Default::default(),
     };
     let mut sink = PcmSink::new_with_live(dir.path(), "unavailable", config).unwrap();
     let monitor = sink.live_monitor().unwrap();
@@ -91,6 +92,7 @@ fn actual_live_captions_commit_on_the_original_frame_clock_before_finish() -> io
         executable: path("UTTERLANE_TEST_CRISPASR"),
         model: path("UTTERLANE_TEST_GGUF"),
         language: None,
+        resources: Default::default(),
     };
     #[cfg(windows)]
     let resident = env::var_os("UTTERLANE_TEST_RESIDENT_ASR").is_some();

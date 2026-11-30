@@ -269,7 +269,8 @@ impl App {
     }
 
     fn hud_has_output(&self) -> bool {
-        self.hud_caption().is_some()
+        self.workspace.discard_warning.is_some()
+            || self.hud_caption().is_some()
             || (self.workspace.active && !self.caption_status.is_empty())
             || self.warning.is_some()
             || self.reminder.is_some()
@@ -287,6 +288,8 @@ impl App {
     }
 
     pub(super) fn sync_hud(&mut self) -> Task<Message> {
+        #[cfg(windows)]
+        self.sync_discard_key();
         let Some(id) = self.hud else {
             return Task::none();
         };
@@ -384,6 +387,17 @@ impl App {
             }
         }
         Task::batch(tasks)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn sync_discard_key(&mut self) {
+        let binding = super::discard::virtual_key(self.prefs.discard_key()).zip(self.capture_generation)
+            .filter(|_| self.hud.is_some() && self.hud_state.ready && !self.quitting);
+        if let Some(platform) = self.runtime.as_mut().and_then(|runtime| runtime.platform.as_mut())
+            && platform.watch_recording_discard(binding).is_err()
+        {
+            self.platform_notice = "Could not update the global recording discard shortcut.".into();
+        }
     }
 
     pub(super) fn hud_event(&mut self, id: window::Id, event: Event) -> Task<Message> {

@@ -8,6 +8,7 @@
 
 use super::CaptureOrigin;
 use std::collections::VecDeque;
+use std::ops::Range;
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Destination<T> {
@@ -57,6 +58,7 @@ pub struct Delivery<T> {
     pub destination: Destination<T>,
     pub jobs: Vec<String>,
     pub text: String,
+    pub parts: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,21 +101,23 @@ impl<T: Clone> Lane<T> {
 
         // Once this prefix leaves the lane, no completion, retry or failed OS acknowledgment can reissue it.
         let mut jobs = Vec::with_capacity(count);
+        let mut parts = Vec::with_capacity(count);
         let mut text = String::new();
         for take in self.takes.drain(..count) {
             let part = take.text.expect("all group members have a final");
-            if jobs.is_empty() {
-                text = part;
-            } else {
+            if !jobs.is_empty() {
                 text.push(' ');
-                text.push_str(&part);
             }
+            let start = text.len();
+            text.push_str(&part);
+            parts.push(start..text.len());
             jobs.push(take.job);
         }
         Some(Delivery {
             destination: self.destination.clone(),
             jobs,
             text,
+            parts,
         })
     }
 }
@@ -245,6 +249,10 @@ impl<T: Eq + Clone> Overlap<T> {
         self.find_job(job).is_some_and(|(index, _)| {
             matches!(self.lanes[index].destination, Destination::Original(_))
         })
+    }
+
+    pub fn contains(&self, job: &str) -> bool {
+        self.find_job(job).is_some()
     }
 
     #[must_use = "execute released deliveries exactly once"]

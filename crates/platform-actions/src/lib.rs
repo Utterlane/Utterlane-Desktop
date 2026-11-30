@@ -52,6 +52,8 @@ impl EventSink {
                     PlatformEvent::Action(intent) => intent,
                     PlatformEvent::HistoryPicker { .. } => Intent::Recents,
                     PlatformEvent::ShortcutStatus(_) => return,
+                    #[cfg(windows)]
+                    PlatformEvent::RecordingDiscard { .. } | PlatformEvent::RecordingDiscardUnavailable(_) => return,
                     #[cfg(target_os = "linux")]
                     PlatformEvent::TrayAvailable => return,
                 });
@@ -93,6 +95,10 @@ pub enum Intent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlatformEvent {
     Action(Intent),
+    #[cfg(windows)]
+    RecordingDiscard { generation: u32, key: u16, at: std::time::Instant },
+    #[cfg(windows)]
+    RecordingDiscardUnavailable(u32),
     HistoryPicker {
         target: Option<Target>,
         pointer: Option<PointerAnchor>,
@@ -114,6 +120,9 @@ pub struct Target {
     birth: u64,
     caret: [i32; 4],
     selection: u32,
+    /// Automatic native delivery also fails closed on observed intervening focus or value events.
+    change_epoch: Option<u64>,
+    text_length: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -201,6 +201,7 @@ fn retry_rejects_a_replacement_before_starting_recognition() {
                 executable: root.path().join("absent.exe"),
                 model: root.path().join("absent.gguf"),
                 language: None,
+                resources: Default::default(),
             },
         )
         .unwrap();

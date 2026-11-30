@@ -25,6 +25,7 @@ fn synthetic_selection(root: &Path) -> EngineSelection {
         executable,
         model,
         language: None,
+        resources: Default::default(),
     }
 }
 
@@ -56,6 +57,7 @@ fn manual_labels_cancel_on_quit_preserve_plain_and_can_retry() {
         executable: root.join("unused.exe"),
         model: root.join("speech.gguf"),
         language: None,
+        resources: Default::default(),
     };
     let plain = br#"{"raw":"hello","corrected":"Hello","recovery_warning":null}"#;
     let job_dir = |id: &str| root.join("transcription-jobs").join(id);

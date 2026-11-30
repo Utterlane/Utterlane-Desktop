@@ -265,6 +265,11 @@ impl Plan {
                 }))
     }
 
+    fn manually_discarded(&self) -> bool {
+        self.purging && self.next == self.count && !self.armed
+            && (0..self.count).all(|ordinal| self.discarded.contains(&ordinal))
+    }
+
     fn validate(&self, key: &ReleaseKey) -> io::Result<()> {
         if self.version != 1
             || &self.key != key
@@ -280,7 +285,7 @@ impl Plan {
             || (self.armed && self.next == self.count)
             || (self.purging && self.next != self.count)
             || (self.detached && !self.purging)
-            || ((self.armed || self.next > 0 || self.purging) && !self.ready())
+            || ((self.armed || self.next > 0 || self.purging) && !self.ready() && !self.manually_discarded())
         {
             return Err(invalid());
         }
@@ -851,6 +856,32 @@ pub(in crate::recording) fn discard_member(root: &Path, id: &str) -> io::Result<
     })
 }
 
+/// An explicit whole-take discard can retire its metadata after every enrolled journal and rollover is absent.
+pub fn retire_discarded(root: &Path, key: &ReleaseKey) -> io::Result<()> {
+    let (path, dir, _) = key.paths(root)?;
+    {
+        let _namespace = namespace_lock(root)?;
+        let mut plan = read_plan(&path, key)?;
+        if !plan.purging {
+            let _owner = owner(&dir)?;
+            let group = plan.group(root, &dir)?;
+            for route in &group.tracks {
+                let journal = journal_path(root, &route.journal_id);
+                if present(&journal, false)? || present(&journal.with_extension("parts"), true)? {
+                    return Err(io::Error::other("A discarded route still has recoverable files"));
+                }
+            }
+            check_entries(&dir, &metadata_names(plan.count))?;
+            plan.discarded = (0..plan.count).collect();
+            plan.next = plan.count;
+            plan.armed = false;
+            plan.purging = true;
+            save(&path, &plan)?;
+        }
+    }
+    resume(root, key).map(drop)
+}
+
 /// Crash replay: first preflight the whole group, then persist intent for one ordinal before calling the capture store's lock-aware explicit discard. Only that ordinal may be absent when replaying intent.
 pub fn resume(root: &Path, key: &ReleaseKey) -> io::Result<Progress> {
     let (path, dir, tomb) = key.paths(root)?;
@@ -860,7 +891,9 @@ pub fn resume(root: &Path, key: &ReleaseKey) -> io::Result<Progress> {
         return Ok(Progress::Absent);
     }
     let mut plan = read_plan(&path, key)?;
-    if !plan.ready() || (!plan.purging && export_held(root, key.take_id(), plan.count)?) {
+    if !(plan.ready() || plan.manually_discarded())
+        || (!plan.purging && export_held(root, key.take_id(), plan.count)?)
+    {
         return Ok(Progress::Waiting);
     }
     let names = metadata_names(plan.count);
@@ -949,7 +982,8 @@ pub fn resume(root: &Path, key: &ReleaseKey) -> io::Result<Progress> {
             let group = plan.group(root, &dir)?;
             let lease = owner(&dir)?;
             for route in &group.tracks {
-                if present(&journal_path(root, &route.journal_id), false)? {
+                let journal = journal_path(root, &route.journal_id);
+                if present(&journal, false)? || present(&journal.with_extension("parts"), true)? {
                     return Err(invalid());
                 }
             }
@@ -1095,6 +1129,24 @@ mod tests {
         confirm(root, &reopened, Confirmation::TextDelivered).unwrap();
         assert_eq!(resume(root, &reopened).unwrap(), Progress::Released);
         assert!(Store::open(root).unwrap().discover().unwrap().is_empty());
+    }
+
+    #[test]
+    fn whole_take_discard_retires_only_metadata_for_absent_routes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (key, tracks) = fixture(root, true, true);
+        let (plan, routes, tomb) = key.paths(root).unwrap();
+        let unrelated = root.join("unrelated.txt");
+        fs::write(&unrelated, b"keep").unwrap();
+        recording::discard(root, &tracks[0].journal_id).unwrap();
+        assert!(retire_discarded(root, &key).is_err());
+        assert!(plan.exists() && routes.exists() && !tomb.exists());
+        assert_eq!(Store::open(root).unwrap().discover().unwrap(), [tracks[1].journal_id.clone()]);
+        recording::discard(root, &tracks[1].journal_id).unwrap();
+        retire_discarded(root, &key).unwrap();
+        assert!(!plan.exists() && !routes.exists() && !tomb.exists());
+        assert_eq!(fs::read(unrelated).unwrap(), b"keep");
     }
 
     #[test]

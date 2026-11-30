@@ -127,6 +127,9 @@ pub struct CrispAsr {
     model: PathBuf,
     backend: String,
     language: Option<String>,
+    background_paused: Option<Arc<std::sync::atomic::AtomicBool>>,
+    threads: Option<u16>,
+    processors: Option<u16>,
     #[cfg(windows)]
     resident: Option<Arc<resident::Lease>>,
 }
@@ -207,6 +210,17 @@ pub fn validate_model_file(path: &Path) -> Result<(), AsrError> {
 }
 
 impl CrispAsr {
+    pub fn with_resources(mut self, threads: Option<u16>, processors: Option<u16>) -> Self {
+        self.threads = threads.filter(|value| *value > 0);
+        self.processors = processors.filter(|value| *value > 0);
+        #[cfg(windows)]
+        if self.processors.is_some_and(|value| value > 1) {
+            // The single-context resident interface cannot honor CLI processor fan-out.
+            self.resident = None;
+        }
+        self
+    }
+
     /// Both paths must be absolute. Run this on a worker: it starts the selected CLI once, with stdin closed and no audio.
     pub fn new(executable: impl AsRef<Path>, model: impl AsRef<Path>) -> Result<Self, AsrError> {
         Self::new_with_cancellation(executable, model, Cancellation::default())
@@ -234,6 +248,9 @@ impl CrispAsr {
             model,
             backend,
             language: None,
+            background_paused: None,
+            threads: None,
+            processors: None,
             #[cfg(windows)]
             resident,
         })
@@ -273,6 +290,15 @@ impl CrispAsr {
         self.transcribe(Input::Wav(validate_wav(file)?))
     }
 
+    /// Observe decoder work on a verified descriptor without reopening the imported pathname.
+    pub fn transcribe_wav_file_with_progress(
+        &self,
+        file: File,
+        observe: ProgressObserver<'_>,
+    ) -> Result<String, AsrError> {
+        self.transcribe_inner(Input::Wav(validate_wav(file)?), Some(observe), false)
+    }
+
     /// Transcribe one window of interleaved signed PCM16. Pass the decoded sample rate (Hz) and channel count; CrispASR handles mixing and resampling. No intermediate audio file is written. A response exceeding 8 KiB (including CLI framing) fails the window without returning a partial caption. Use `transcribe_wav` for complete files.
     pub fn transcribe_pcm16(
         &self,
@@ -308,6 +334,7 @@ impl CrispAsr {
         progress: Option<ProgressObserver<'_>>,
         draft: bool,
     ) -> Result<String, AsrError> {
+        self.wait_for_background()?;
         // Recheck after settings selection: a removed model must never turn into a registry lookup or cached substitute. Windows also holds a read-sharing handle throughout inference.
         let _selected_model = open_gguf(&self.model)?;
         #[cfg(windows)]
@@ -316,7 +343,7 @@ impl CrispAsr {
         if let Some(resident) = &self.resident {
             if let Some(text) = resident.transcribe(
                 &self.model, &_selected_model, &mut input, self.language.as_deref(),
-                &self.cancellation, progress, draft,
+                &self.cancellation, progress, draft, self.threads,
             )? {
                 return Ok(text);
             }
@@ -337,6 +364,26 @@ impl CrispAsr {
         transcript(&stdout)
     }
 
+    /// Background imports cannot hold the resident decoder used by live speech across a transcription window.
+    pub fn for_background(mut self, paused: Arc<std::sync::atomic::AtomicBool>, reuse_resident: bool) -> Self {
+        self.background_paused = Some(paused);
+        #[cfg(windows)]
+        if !reuse_resident {
+            self.resident = None;
+        }
+        #[cfg(not(windows))]
+        let _ = reuse_resident;
+        self
+    }
+
+    fn wait_for_background(&self) -> Result<(), AsrError> {
+        while self.background_paused.as_ref().is_some_and(|pause| pause.load(std::sync::atomic::Ordering::Acquire)) {
+            self.cancellation.check().map_err(|error| AsrError::Io("Wait for live transcription", error))?;
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
+    }
+
     fn inference_command(&self) -> Command {
         let mut command = command(&self.executable);
         command
@@ -347,6 +394,12 @@ impl CrispAsr {
             .args(["--lid-backend", "off", "--no-auto-aligner", "--file", "-"]);
         if let Some(language) = &self.language {
             command.arg("--language").arg(language);
+        }
+        if let Some(threads) = self.threads {
+            command.args(["--threads", &threads.to_string()]);
+        }
+        if let Some(processors) = self.processors {
+            command.args(["--processors", &processors.to_string()]);
         }
         command
     }

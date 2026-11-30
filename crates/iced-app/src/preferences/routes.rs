@@ -10,7 +10,7 @@ use iced::{
 };
 use std::{collections::BTreeSet, fmt, io};
 use utterlane_controller::service::capture_preferences::{
-    AudioRoute, CapturePreference, CapturePreferences, MODES, route_label,
+    AudioRoute, CapturePreference, CapturePreferences, CueKind, MODES, route_label,
 };
 
 #[derive(Clone, Debug)]
@@ -62,7 +62,114 @@ fn change(value: CapturePreference) -> Message {
     Message::Routes(RouteMessage::Change(value))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ResourceCount(u16);
+
+impl fmt::Display for ResourceCount {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 == 0 { formatter.write_str("Auto") } else { write!(formatter, "{}", self.0) }
+    }
+}
+
 impl Preferences {
+    pub(crate) fn discard_key(&self) -> utterlane_desktop::settings::DiscardKey {
+        let key = self.configured_discard_key();
+        if self.discard_key_conflicts(key) {
+            utterlane_desktop::settings::DiscardKey::Off
+        } else {
+            key
+        }
+    }
+
+    pub(super) fn configured_discard_key(&self) -> utterlane_desktop::settings::DiscardKey {
+        self.routes.confirmed.as_ref().map_or_else(Default::default, |prefs| prefs.discard_key)
+    }
+
+    fn discard_key_conflicts(&self, key: utterlane_desktop::settings::DiscardKey) -> bool {
+        let Ok(chord) = key.to_string().parse::<platform_actions::Chord>() else { return false };
+        platform_actions::Shortcut::ALL.into_iter().any(|shortcut| self.bindings().get(shortcut) == chord)
+    }
+
+    pub(super) fn discard_key_control(&self) -> Element<'_, Message> {
+        use utterlane_desktop::settings::DiscardKey;
+        let options = if self.writable == Some(true) && self.routes.confirmed.is_some() {
+            DiscardKey::OPTIONS.as_slice()
+        } else {
+            &[]
+        };
+        pick_list(options, Some(self.configured_discard_key()), |key| change(CapturePreference::DiscardKey(key))).into()
+    }
+
+    pub(super) fn speech_resource_control(&self, threads: bool) -> Element<'_, Message> {
+        use utterlane_desktop::settings::DecodeResources;
+
+        let (counts, selected, update): (&[u16], _, fn(u16) -> CapturePreference) = if threads {
+            (
+                &DecodeResources::THREAD_COUNTS,
+                self.routes.confirmed.as_ref().and_then(|settings| settings.decoder_resources.threads),
+                CapturePreference::SpeechThreads,
+            )
+        } else {
+            (
+                &DecodeResources::PROCESSOR_COUNTS,
+                self.routes.confirmed.as_ref().and_then(|settings| settings.decoder_resources.processors),
+                CapturePreference::SpeechProcessors,
+            )
+        };
+        let choices: Vec<_> = if self.writable == Some(true) && self.routes.confirmed.is_some() {
+            counts.iter().copied().map(ResourceCount).collect()
+        } else {
+            Vec::new()
+        };
+        pick_list(choices, Some(ResourceCount(selected.unwrap_or(0))), move |count| change(update(count.0))).into()
+    }
+
+    pub(super) fn cue_control(&self, kind: CueKind) -> Element<'_, Message> {
+        let current = self.routes.confirmed.as_ref().map(|prefs| match kind {
+            CueKind::Started => &prefs.start_cue,
+            CueKind::Completed => &prefs.completion_cue,
+        });
+        let custom = current.and_then(|(_, path)| path.as_ref());
+        let writable = self.writable == Some(true) && current.is_some();
+        let label = match kind {
+            CueKind::Started => "Play a cue when recording starts",
+            CueKind::Completed => "Play a cue when the transcript is ready",
+        };
+        column![
+            checkbox(current.is_none_or(|(enabled, _)| *enabled)).label(label)
+                .on_toggle_maybe(writable.then_some(move |enabled| change(CapturePreference::CueEnabled(kind, enabled)))),
+            hint(custom.and_then(|path| path.file_name()).map_or_else(
+                || "Built-in cue".into(), |name| name.to_string_lossy().into_owned(),
+            )),
+            iced::widget::row![
+                action("Choose WAV…", Message::PickCue(kind), writable),
+                action("Use built-in", change(CapturePreference::CueFile(kind, None)), writable && custom.is_some()),
+            ].spacing(8).wrap(),
+        ].spacing(5).into()
+    }
+
+    pub(super) fn background_jobs_control(&self) -> Element<'_, Message> {
+        let selected = self.routes.confirmed.as_ref().map(|prefs| prefs.background_jobs);
+        let choices = if self.writable == Some(true) && selected.is_some() {
+            utterlane_desktop::settings::Settings::BACKGROUND_JOB_CHOICES.as_slice()
+        } else {
+            &[]
+        };
+        iced::widget::pick_list(choices, selected, |limit| {
+            change(CapturePreference::BackgroundJobs(limit))
+        }).into()
+    }
+
+    pub(super) fn auto_copy_control(&self) -> Element<'_, Message> {
+        iced::widget::checkbox(self.routes.confirmed.as_ref().is_none_or(|prefs| prefs.auto_copy))
+            .label("Copy final dictation to clipboard")
+            .on_toggle_maybe(
+                (self.writable == Some(true) && self.routes.confirmed.is_some())
+                    .then_some(|enabled| change(CapturePreference::AutoCopy(enabled))),
+            )
+            .into()
+    }
+
     pub(super) fn auto_paste_control(&self) -> Element<'_, Message> {
         iced::widget::checkbox(self.routes.confirmed.as_ref().is_none_or(|prefs| prefs.auto_paste))
             .label("Paste after shortcut dictation")
@@ -104,6 +211,9 @@ impl Preferences {
                 Ok(Effect::None)
             }
             RouteMessage::Change(change) => {
+                if let CapturePreference::DiscardKey(key) = &change && self.discard_key_conflicts(*key) {
+                    return Err(invalid("This key is already assigned to an app shortcut."));
+                }
                 self.require_write()?;
                 if self.routes.confirmed.is_none() {
                     return Err(invalid("Waiting for capture preferences."));

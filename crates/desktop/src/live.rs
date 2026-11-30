@@ -434,7 +434,8 @@ fn recognize(
     cancellation: Cancellation,
 ) -> Result<(), AsrError> {
     let mut engine =
-        CrispAsr::new_with_cancellation(&selection.executable, &selection.model, cancellation)?;
+        CrispAsr::new_with_cancellation(&selection.executable, &selection.model, cancellation)?
+            .with_resources(selection.resources.threads, selection.resources.processors);
     if let Some(language) = selection.language {
         engine = engine.with_language(&language)?;
     }

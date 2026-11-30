@@ -72,6 +72,7 @@ pub enum Message {
     CancelUiDraft,
     PickModel,
     PickEngine,
+    PickCue(utterlane_controller::service::capture_preferences::CueKind),
     UseBundledEngine,
     PickSpeakerModel,
     DownloadModel(String),
@@ -107,6 +108,7 @@ pub enum Effect {
     Request(Request),
     PickModel,
     PickEngine,
+    PickCue(utterlane_controller::service::capture_preferences::CueKind),
     PickSpeakerModel,
     DownloadModel(String),
     ImportModel(String),
@@ -505,6 +507,10 @@ impl Preferences {
                 if let Some(model) = self.pending_model.take() {
                     return Ok(Effect::ImportLocal(model, storage));
                 }
+            }
+            Message::PickCue(kind) => {
+                self.require_write()?;
+                return Ok(Effect::PickCue(kind));
             }
             Message::PickEngine => {
                 self.require_write()?;

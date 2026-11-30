@@ -56,6 +56,7 @@ fn final_decode_requires_ordered_commits_and_checks_the_real_stereo_tail() {
                 executable: root.path().join("unused.exe"),
                 model: root.path().join("unused.gguf"),
                 language: None,
+                resources: Default::default(),
             },
             version: ImportVersion::capture(root.path(), id).unwrap(),
             parts: part_stamps(root.path(), id).unwrap(),

@@ -17,6 +17,7 @@ fn selection(root: &Path) -> EngineSelection {
         executable: root.join("missing.exe"),
         model: root.join("missing.gguf"),
         language: None,
+        resources: Default::default(),
     }
 }
 
@@ -265,6 +266,7 @@ fn recognizes_file_and_recovered_take_once_preserving_raw_and_corrected_results(
         executable: var("UTTERLANE_TEST_CRISPASR"),
         model: var("UTTERLANE_TEST_GGUF"),
         language: None,
+        resources: Default::default(),
     };
     let source = fs::read(&path).unwrap();
     let data = source.windows(4).position(|x| x == b"data").unwrap();
@@ -291,17 +293,18 @@ fn recognizes_file_and_recovered_take_once_preserving_raw_and_corrected_results(
     let external = imported.join("public speech.wav");
     fs::copy(&path, &external).unwrap();
     fs::write(imported.join("unsupported.txt"), b"skip").unwrap();
-    let file = jobs
-        .enqueue_file(&external, &selection(dir.path()))
-        .unwrap();
-    let saved = jobs.enqueue_take("speech", &config).unwrap();
-    let vocab = || Vocabulary::new(&[("Americans".into(), "Americans [reviewed]".into())]).unwrap();
     let preferences = Settings {
         engine: Some(config.executable.clone()),
         model: Some(config.model.clone()),
         vocabulary: vec![("Americans".into(), "Americans [reviewed]".into())],
         ..Settings::default()
     };
+    // Retained text requires a policy at submission. A retry cannot add retention to a legacy pending import.
+    let file = jobs
+        .enqueue_file_with_retention(&external, &selection(dir.path()), preferences.retention_policy())
+        .unwrap();
+    let saved = jobs.enqueue_take("speech", &config).unwrap();
+    let vocab = || Vocabulary::new(&[("Americans".into(), "Americans [reviewed]".into())]).unwrap();
     run_command(
         dir.path(),
         &preferences,

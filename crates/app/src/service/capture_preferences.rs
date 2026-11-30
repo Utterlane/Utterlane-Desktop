@@ -13,8 +13,13 @@ use utterlane_desktop::{
     settings::Settings,
     transcription::EngineSelection,
 };
+#[cfg(any(test, feature = "workspace-ui"))]
+use utterlane_desktop::settings::{DecodeResources, DiscardKey};
 
 pub const MODES: [&str; 5] = ["Dictation", "Notes", "Meeting", "Lecture", "Agentic"];
+
+#[cfg(any(test, feature = "workspace-ui"))]
+pub use utterlane_audio_input::cue::Kind as CueKind;
 
 #[derive(Clone, Debug)]
 pub enum CapturePreference {
@@ -30,6 +35,20 @@ pub enum CapturePreference {
     ModelIdle(Option<u32>),
     #[cfg(any(test, feature = "workspace-ui"))]
     AutoPaste(bool),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    AutoCopy(bool),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    BackgroundJobs(u8),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    SpeechThreads(u16),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    SpeechProcessors(u16),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    DiscardKey(DiscardKey),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    CueEnabled(CueKind, bool),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    CueFile(CueKind, Option<std::path::PathBuf>),
     /// Retained for standalone clients; requests are redirected to the shared retention settings.
     LectureTranscript(bool),
     LectureAudioTracks(bool),
@@ -47,6 +66,18 @@ pub struct CapturePreferences {
     pub model_idle: Option<u32>,
     #[cfg(any(test, feature = "workspace-ui"))]
     pub auto_paste: bool,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub auto_copy: bool,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub background_jobs: u8,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub decoder_resources: DecodeResources,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub discard_key: DiscardKey,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub start_cue: (bool, Option<std::path::PathBuf>),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub completion_cue: (bool, Option<std::path::PathBuf>),
     /// Legacy readbacks mirror the corresponding global setting.
     pub lecture_keep_transcript: bool,
     pub lecture_keep_audio_tracks: bool,
@@ -308,6 +339,7 @@ impl TakeSnapshot {
                     executable: engine,
                     model: model.clone(),
                     language: language.clone(),
+                    resources: settings.decode_resources(),
                 });
         let retention = settings.retention_policy();
         Ok(Self {
@@ -387,6 +419,18 @@ impl Service {
             model_idle: self.settings.speech_model_idle(),
             #[cfg(any(test, feature = "workspace-ui"))]
             auto_paste: self.settings.auto_paste,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            auto_copy: self.settings.auto_copy,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            background_jobs: self.settings.background_jobs(),
+            #[cfg(any(test, feature = "workspace-ui"))]
+            decoder_resources: self.settings.decode_resources(),
+            #[cfg(any(test, feature = "workspace-ui"))]
+            discard_key: self.settings.discard_key,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            start_cue: (self.settings.start_cue, self.settings.start_cue_file.clone()),
+            #[cfg(any(test, feature = "workspace-ui"))]
+            completion_cue: (self.settings.completion_cue, self.settings.completion_cue_file.clone()),
             lecture_keep_transcript: self.settings.keep_history,
             lecture_keep_audio_tracks: self.settings.keep_audio,
             meeting_speaker_labels: self.settings.meeting_speaker_labels,
@@ -413,6 +457,53 @@ impl Service {
             }
             #[cfg(any(test, feature = "workspace-ui"))]
             CapturePreference::AutoPaste(enabled) => next.auto_paste = enabled,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::AutoCopy(enabled) => next.auto_copy = enabled,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::BackgroundJobs(limit) => {
+                if !Settings::BACKGROUND_JOB_CHOICES.contains(&limit) {
+                    return Err(invalid("Choose one of the available background job limits."));
+                }
+                next.background_jobs = limit;
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::SpeechThreads(value) => {
+                if !DecodeResources::THREAD_COUNTS.contains(&value) {
+                    return Err(invalid("Choose one of the listed CrispASR thread counts."));
+                }
+                next.decoder_resources.threads = (value > 0).then_some(value);
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::SpeechProcessors(value) => {
+                if !DecodeResources::PROCESSOR_COUNTS.contains(&value) {
+                    return Err(invalid("Choose one of the listed CrispASR processor counts."));
+                }
+                next.decoder_resources.processors = (value > 0).then_some(value);
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::DiscardKey(key) => next.discard_key = key,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::CueEnabled(kind, enabled) => match kind {
+                CueKind::Started => next.start_cue = enabled,
+                CueKind::Completed => next.completion_cue = enabled,
+            },
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::CueFile(kind, path) => {
+                if let Some(path) = &path {
+                    utterlane_audio_input::cue::validate_custom(path)?;
+                }
+                let enable = path.is_some();
+                match kind {
+                    CueKind::Started => {
+                        next.start_cue |= enable;
+                        next.start_cue_file = path;
+                    }
+                    CueKind::Completed => {
+                        next.completion_cue |= enable;
+                        next.completion_cue_file = path;
+                    }
+                }
+            }
             CapturePreference::LectureTranscript(_) | CapturePreference::LectureAudioTracks(_) => {
                 return Err(invalid("Lecture follows the shared retention settings in Storage & privacy."));
             }

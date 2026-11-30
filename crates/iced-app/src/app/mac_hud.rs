@@ -115,7 +115,8 @@ impl App {
         let failure = recognition.filter(|status| {
             status.starts_with("Live recognition failed") || *status == "Live captions unavailable"
         });
-        let status = finishing.map(|take| take.caption.as_str())
+        let status = self.workspace.discard_warning.as_deref()
+            .or(finishing.map(|take| take.caption.as_str()))
             .or(failure)
             .or(self.warning.as_deref())
             .or((self.workspace.active && !self.caption.is_empty()).then_some(self.caption.as_str()))
@@ -154,6 +155,7 @@ impl App {
                 HudAction::Restore => tasks.push(self.restore()),
                 HudAction::StepScale(increase) => tasks.push(self.step_hud_scale(increase)),
                 HudAction::Hide => {
+                    self.clear_discard_prompt();
                     if let Some(hud) = &mut self.mac_hud {
                         hud.panel.hide();
                         hud.visible = false;

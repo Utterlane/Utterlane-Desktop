@@ -399,8 +399,31 @@ pub(super) fn home(s: &ViewState, c: Colors) -> Element<'_, Action> {
         .spacing(gap)
         .into()
     };
-    Column::new()
-        .push(hero(s, c))
+    let mut body = Column::new();
+    if s.imports_remaining > 0 {
+        let remaining = if s.imports_remaining == 1 {
+            String::from("1 file remaining")
+        } else {
+            format!("{} files remaining", s.imports_remaining)
+        };
+        body = body.push(panel(
+            row![
+                column![
+                    heading("Background transcription", 16, c.ink),
+                    text(remaining).size(13).color(c.muted)
+                ]
+                .spacing(3)
+                .width(Fill),
+                command("View imports", Glyph::Upload, Some(Action::Navigate(Page::Imports)), c)
+            ]
+            .spacing(8)
+            .align_y(Center)
+            .wrap(),
+            l.panel_padding,
+            c,
+        ));
+    }
+    body.push(hero(s, c))
         .push(modes(s, c))
         .push(panel(live, l.panel_padding, c))
         .push(dashboard)

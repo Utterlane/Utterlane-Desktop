@@ -12,6 +12,7 @@ fn missing_engine(root: &Path) -> EngineSelection {
         executable: root.join(format!("fixture{}", std::env::consts::EXE_SUFFIX)),
         model: root.join("fixture.gguf"),
         language: None,
+        resources: Default::default(),
     }
 }
 

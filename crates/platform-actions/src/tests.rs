@@ -9,6 +9,8 @@ pub(super) fn target() -> Target {
         birth: 44,
         caret: [1, 2, 3, 4],
         selection: 23,
+        change_epoch: None,
+        text_length: None,
     }
 }
 
@@ -54,6 +56,21 @@ fn wrong_window_process_control_or_caret_never_receives_text() {
     assert_eq!(
         route(&original, Some(&target()), |_| Insertion::Submitted),
         Insertion::Submitted
+    );
+}
+
+#[test]
+fn an_automatic_ticket_rejects_an_intervening_change_even_when_focus_matches_again() {
+    let original = Target { change_epoch: Some(10), text_length: Some(20), ..target() };
+    let returned = Target { change_epoch: Some(11), ..original.clone() };
+    assert_eq!(
+        route(&original, Some(&returned), |_| panic!("stale input was submitted")),
+        Insertion::Fallback(Fallback::TargetChanged)
+    );
+    let edited = Target { text_length: Some(30), ..original.clone() };
+    assert_eq!(
+        route(&original, Some(&edited), |_| panic!("changed field was submitted")),
+        Insertion::Fallback(Fallback::TargetChanged)
     );
 }
 

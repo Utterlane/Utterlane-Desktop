@@ -2,21 +2,22 @@
 
 use crate::{
     retention::{self, RetentionPolicy},
-    settings::Settings,
+    settings::{DecodeResources, Settings},
     vocabulary::Vocabulary,
 };
 use capture_store::{State, Store, Tail};
 use local_asr::{Cancellation, CrispAsr, DecodeProgress, MODEL_CATALOG, ModelArtifact, ModelKind, SpeakerSegment};
 
-type ProgressObserver = dyn Fn(DecodeProgress) + Send + Sync;
+type ProgressObserver = dyn Fn(JobProgress) + Send + Sync;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool},
     thread::{self, JoinHandle},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 #[cfg(test)]
@@ -28,13 +29,16 @@ pub struct EngineSelection {
     pub executable: PathBuf,
     pub model: PathBuf,
     pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "DecodeResources::automatic")]
+    pub resources: DecodeResources,
 }
 
 impl EngineSelection {
     fn engine(&self, cancellation: &Cancellation) -> io::Result<CrispAsr> {
         let engine =
             CrispAsr::new_with_cancellation(&self.executable, &self.model, cancellation.clone())
-                .map_err(io::Error::other)?;
+                .map_err(io::Error::other)?
+                .with_resources(self.resources.threads, self.resources.processors);
         match &self.language {
             Some(language) => engine.with_language(language).map_err(io::Error::other),
             None => Ok(engine),
@@ -46,6 +50,13 @@ impl EngineSelection {
 pub enum JobSource {
     File(PathBuf),
     Take(String),
+}
+
+/// File decoding may have an exact decoder total or only a count of audio already processed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobProgress {
+    Decoder(DecodeProgress),
+    MediaProcessed(Duration),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -492,6 +503,7 @@ pub struct JobStore {
     root: PathBuf,
     jobs: PathBuf,
     cancellation: Cancellation,
+    background_gate: Option<(Arc<AtomicBool>, bool)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -514,6 +526,7 @@ impl JobStore {
             root,
             jobs,
             cancellation: Cancellation::default(),
+            background_gate: None,
         })
     }
 
@@ -521,6 +534,19 @@ impl JobStore {
     pub fn with_cancellation(mut self, cancellation: Cancellation) -> Self {
         self.cancellation = cancellation;
         self
+    }
+
+    pub fn with_background_gate(mut self, gate: Arc<AtomicBool>, reuse_resident: bool) -> Self {
+        self.background_gate = Some((gate, reuse_resident));
+        self
+    }
+
+    fn engine(&self, selection: &EngineSelection, windowed: bool) -> io::Result<CrispAsr> {
+        let engine = selection.engine(&self.cancellation)?;
+        Ok(match &self.background_gate {
+            Some((gate, reuse)) => engine.for_background(gate.clone(), *reuse && windowed),
+            None => engine,
+        })
     }
 
     pub fn enqueue_file(&self, path: &Path, selection: &EngineSelection) -> io::Result<Job> {
@@ -853,6 +879,7 @@ impl JobStore {
             // In-memory selection only. Preserve the take's language and never change its manifest, receipt, or journal.
             manifest.selection.executable.clone_from(&selection.executable);
             manifest.selection.model.clone_from(&selection.model);
+            manifest.selection.resources = selection.resources;
         }
         let payload = if managed.is_some() {
             read_valid_result(retention::read_text(&self.root, id, now))
@@ -919,12 +946,18 @@ impl JobStore {
             JobSource::File(_) => {
                 let original = manifest.import_reference().expect("file source");
                 let words = original.with_file(|file| {
-                    let engine = manifest.selection.engine(&self.cancellation)?;
-                    if is_wav(original.path()) && !local_asr::media::worker_available()? {
-                        engine.transcribe_wav_file(file).map_err(io::Error::other)
-                    } else {
-                        engine.transcribe_media_file(file).map_err(io::Error::other)
-                    }
+                    let wav_only = is_wav(original.path()) && !local_asr::media::worker_available()?;
+                    let engine = self.engine(&manifest.selection, !wav_only)?;
+                    match (wav_only, progress) {
+                        (true, Some(observe)) => engine.transcribe_wav_file_with_progress(
+                            file, &|sample| observe(JobProgress::Decoder(sample)),
+                        ),
+                        (true, None) => engine.transcribe_wav_file(file),
+                        (false, Some(observe)) => engine.transcribe_media_file_with_progress(
+                            file, &|time| observe(JobProgress::MediaProcessed(time)),
+                        ),
+                        (false, None) => engine.transcribe_media_file(file),
+                    }.map_err(io::Error::other)
                 })?;
                 (words, None)
             }
@@ -932,7 +965,7 @@ impl JobStore {
                 // Only track zero belongs to the primary recognition route. Recheck the receipt and expiry at use, even if the detail view is stale.
                 let (format, mut audio, frames) = retention::verified_asset(&self.root, id, 0, unix_now()?)?
                     .ok_or_else(|| invalid("The retained primary audio is unavailable or has expired."))?;
-                let engine = manifest.selection.engine(&self.cancellation)?;
+                let engine = self.engine(&manifest.selection, false)?;
                 let words = match format {
                     retention::AudioFormat::Wav => {
                         let mut signature = [0; 4];
@@ -956,7 +989,7 @@ impl JobStore {
             JobSource::Take(take_id) => {
                 // With no Stop proof recognition is mandatory. Report a missing selected engine before accessing the journal, as in the original public retry path.
                 let engine = if manifest.live_coverage.is_none() {
-                    Some(manifest.selection.engine(&self.cancellation)?)
+                    Some(self.engine(&manifest.selection, false)?)
                 } else {
                     None
                 };
@@ -982,7 +1015,7 @@ impl JobStore {
                     check_take_size(summary)?;
                     let engine = match engine {
                         Some(engine) => engine,
-                        None => manifest.selection.engine(&self.cancellation)?,
+                        None => self.engine(&manifest.selection, false)?,
                     };
                     // A hard exit can strand this deterministic export. Discovery or a later attempt reclaims it under the same job lock.
                     remove_export(&dir)?;
@@ -994,7 +1027,9 @@ impl JobStore {
                     recovered.write_wav(wav.as_file_mut())?;
                     drop(recovered);
                     let raw = match progress {
-                        Some(observe) => engine.transcribe_wav_with_progress(wav.path(), observe),
+                        Some(observe) => engine.transcribe_wav_with_progress(
+                            wav.path(), &|sample| observe(JobProgress::Decoder(sample)),
+                        ),
                         None => engine.transcribe_wav(wav.path()),
                     }.map_err(io::Error::other)?;
                     wav.close()?;
@@ -1068,6 +1103,20 @@ impl JobStore {
         vocabulary: Vocabulary,
         policy: Option<RetentionPolicy>,
         observe: impl Fn(DecodeProgress) + Send + Sync + 'static,
+    ) -> io::Result<JoinHandle<io::Result<JobResult>>> {
+        self.spawn_with_job_progress(id, vocabulary, policy, move |progress| {
+            if let JobProgress::Decoder(sample) = progress {
+                observe(sample);
+            }
+        })
+    }
+
+    pub fn spawn_with_job_progress(
+        &self,
+        id: &str,
+        vocabulary: Vocabulary,
+        policy: Option<RetentionPolicy>,
+        observe: impl Fn(JobProgress) + Send + Sync + 'static,
     ) -> io::Result<JoinHandle<io::Result<JobResult>>> {
         if let Some(policy) = policy {
             policy.validate()?;
@@ -1596,6 +1645,7 @@ pub fn run_command(
                 .clone()
                 .ok_or_else(|| invalid("Select a local GGUF model in settings."))?,
             language: settings.recognition_language.clone(),
+            resources: settings.decode_resources(),
         })
     };
     let mut pending = Vec::new();
@@ -1747,6 +1797,7 @@ fn current_selection_for_retry(jobs: &JobStore, job: Job, settings: &Settings) -
                 executable,
                 model: model.clone(),
                 language: job.selection.language.clone(),
+                resources: Default::default(),
             },
         );
     }

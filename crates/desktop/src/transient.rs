@@ -379,6 +379,7 @@ mod tests {
             executable: paths.join(format!("volatile-fixture{}", std::env::consts::EXE_SUFFIX)),
             model: paths.join(format!("{role}.gguf")),
             language: None,
+            resources: Default::default(),
         });
         let primary = Arc::new(Primary::new(selection));
         let format = InputFormat {

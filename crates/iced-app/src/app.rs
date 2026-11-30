@@ -3,6 +3,7 @@ use iced::futures::channel::mpsc as async_mpsc;
 use iced::{Element, Size, Subscription, Task, Theme, keyboard, window};
 use platform_actions::{Intent, PlatformActions, PlatformEvent, PointerAnchor, Shortcut, Target};
 use std::{
+    collections::HashMap,
     io,
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
@@ -10,8 +11,9 @@ use std::{
     time::Duration,
 };
 use utterlane_controller::service::{self, CaptureOrigin, RecordingSetup, Request, Row, Update};
-use utterlane_desktop::{app_data::AppData, notes::Destination};
+use utterlane_desktop::{app_data::AppData, notes::Destination, transcription::JobProgress};
 use workspace::{Action, Page};
+mod discard;
 
 const RECORDING_SETUP_CANCEL: &str = "recording-setup-cancel";
 const RECORDING_SETUP_OPEN: &str = "recording-setup-open";
@@ -108,6 +110,26 @@ mod shutdown_tests {
     }
 
     #[test]
+    fn queued_discard_presses_cannot_confirm_before_the_warning() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        app.capture_generation = Some(7);
+        let (tx, requests) = mpsc::channel();
+        app.runtime = Some(Runtime {
+            tx, updates: mpsc::channel().1, intents: mpsc::channel().1,
+            registration: None, platform: None, worker: None,
+        });
+        let now = std::time::Instant::now();
+        let _ = app.discard_pressed(7, now - Duration::from_millis(300));
+        assert!(app.workspace.discard_warning.is_some());
+        let _ = app.discard_pressed(7, now - Duration::from_millis(100));
+        assert!(requests.try_recv().is_err(), "presses queued before the warning must not discard");
+        assert!(app.workspace.discard_warning.is_some());
+    }
+
+    #[test]
     fn sidebar_and_tray_quit_wait_for_confirmation() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
@@ -123,7 +145,7 @@ mod shutdown_tests {
         let _ = app.platform_event(PlatformEvent::Action(Intent::Quit));
         assert_eq!(app.quit_dialog, Some(dialog));
         assert!(requests.try_recv().is_err());
-        let _ = app.update(Message::Escape(dialog));
+        let _ = app.update(Message::Escape(dialog, std::time::Instant::now()));
         assert!(app.quit_dialog.is_none());
         let _ = app.update(Message::ConfirmQuit);
         assert!(requests.try_recv().is_err());
@@ -261,8 +283,8 @@ pub enum Message {
     Resize(window::Id, Size),
     Close(window::Id),
     ConfirmQuit,
-    Escape(window::Id),
-    Key(window::Id, keyboard::Key, keyboard::Modifiers),
+    Escape(window::Id, std::time::Instant),
+    Key(window::Id, keyboard::Key, keyboard::Modifiers, std::time::Instant),
     Workspace(Action),
     Preferences(preferences::Message),
     OpenRecordingSetup,
@@ -419,6 +441,7 @@ pub(crate) enum ModelTarget {
 #[derive(Clone, Debug)]
 enum Pick {
     Engine,
+    Cue(service::capture_preferences::CueKind),
     Notebook,
     NotesFolder,
     Files,
@@ -435,6 +458,8 @@ pub struct App {
     hud: Option<window::Id>,
     hud_state: hud::State,
     animate_meter: bool,
+    capture_generation: Option<u32>,
+    discard_confirmation: discard::Confirmation,
     #[cfg(target_os = "macos")]
     mac_hud: Option<mac_hud::FloatingPanel>,
     settings: Option<window::Id>,
@@ -452,6 +477,7 @@ pub struct App {
     pub recovery: Recovery,
     pub detail: Option<Detail>,
     pub queue: Vec<Row>,
+    pub import_progress: HashMap<String, JobProgress>,
     pub skipped_imports: Vec<String>,
     pub skipped_import_page: usize,
     pub session_results: Vec<(String, String)>,
@@ -511,6 +537,65 @@ mod home_preview_tests {
     use super::*;
 
     #[test]
+    fn home_queue_counts_only_unfinished_imports() {
+        let blocked = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(blocked.path().to_owned()),
+            tray: false,
+            shortcuts: false,
+            startup: false,
+            help: false,
+        });
+        let jobs = [
+            ("file-queued", "Queued"),
+            ("file-active", "Transcribing locally"),
+            ("file-retry", "Pending retry · interrupted"),
+            ("file-done", "Completed"),
+            ("take-live", "Queued"),
+        ];
+        let rows = |jobs: &[(&str, &str)]| {
+            jobs.iter()
+                .map(|(id, stage)| (id.to_string(), "Synthetic audio".into(), stage.to_string()))
+                .collect()
+        };
+        let _ = app.service_event(Update::Catalog { completed: vec![], queue: rows(&jobs) });
+        assert_eq!(app.workspace.imports_remaining, 2);
+
+        let _ = app.service_event(Update::Catalog { completed: vec![], queue: rows(&jobs[2..]) });
+        assert_eq!(app.workspace.imports_remaining, 0);
+    }
+
+    #[test]
+    fn import_progress_follows_the_file_and_clears_when_it_leaves_the_queue() {
+        let blocked = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(blocked.path().to_owned()),
+            tray: false,
+            shortcuts: false,
+            startup: false,
+            help: false,
+        });
+        let catalog = |stage: &str| Update::Catalog {
+            completed: vec![],
+            queue: vec![
+                ("first".into(), "First file".into(), stage.into()),
+                ("second".into(), "Second file".into(), "Transcribing locally".into()),
+            ],
+        };
+        let first = JobProgress::MediaProcessed(Duration::from_secs(12));
+        let second = JobProgress::Decoder(local_asr::DecodeProgress { completed: 1, total: 4 });
+        let _ = app.service_event(catalog("Transcribing locally"));
+        let _ = app.service_event(Update::ImportProgress { id: "first".into(), progress: first });
+        let _ = app.service_event(Update::ImportProgress { id: "second".into(), progress: second });
+        assert_eq!(app.import_progress.get("first"), Some(&first));
+        assert_eq!(app.import_progress.get("second"), Some(&second));
+        let _ = app.service_event(catalog("Completed"));
+        let _ = app.service_event(Update::ImportProgress { id: "first".into(), progress: first });
+        assert!(!app.import_progress.contains_key("first"));
+        assert_eq!(app.import_progress.get("second"), Some(&second));
+    }
+
+    #[test]
     fn home_appends_segments_and_keeps_them_through_status_changes_until_final_text() {
         let blocked = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
@@ -541,6 +626,11 @@ mod home_preview_tests {
         assert!(app.workspace.home_text.is_empty());
         assert!(!app.workspace.home_finished);
     }
+}
+
+fn import_is_pending(id: &str, stage: &str) -> bool {
+    !id.starts_with("take-")
+        && matches!(stage, "Queued" | "Transcribing locally" | "Yielding to live transcription")
 }
 
 impl App {
@@ -606,6 +696,8 @@ impl App {
                 hud: None,
                 hud_state: hud::State::default(),
                 animate_meter: hud::meter_animation_enabled(),
+                capture_generation: None,
+                discard_confirmation: discard::Confirmation::default(),
                 #[cfg(target_os = "macos")]
                 mac_hud: None,
                 settings: None,
@@ -623,6 +715,7 @@ impl App {
                 recovery: Recovery::default(),
                 detail: None,
                 queue: vec![],
+                import_progress: HashMap::new(),
                 skipped_imports: vec![],
                 skipped_import_page: 0,
                 session_results: vec![],
@@ -743,7 +836,8 @@ impl App {
     fn subscriptions(&self) -> Subscription<Message> {
         let periodic = (self.transfer.is_some() || self.prefs.reminder_pending())
             .then_some(Duration::from_millis(120))
-            .or_else(|| self.hud_poll_period());
+            .or_else(|| self.hud_poll_period())
+            .or_else(|| self.discard_confirmation.deadline().map(|_| Duration::from_millis(120)));
         Subscription::batch([
             periodic.map_or_else(Subscription::none, |period| {
                 iced::time::every(period).map(|_| Message::Tick)
@@ -755,14 +849,16 @@ impl App {
             iced::event::listen_with(|event, _, id| match event {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                    repeat: false,
+                    modifiers,
                     ..
-                }) => Some(Message::Escape(id)),
+                }) if modifiers.is_empty() => Some(Message::Escape(id, std::time::Instant::now())),
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key,
                     modifiers,
                     repeat: false,
                     ..
-                }) => Some(Message::Key(id, key, modifiers)),
+                }) => Some(Message::Key(id, key, modifiers, std::time::Instant::now())),
                 iced::Event::Window(window::Event::Moved(p)) => Some(Message::HudEvent(id,hud::Event::Moved(p))),
                 iced::Event::Window(window::Event::Rescaled(_)) => Some(Message::HudEvent(id,hud::Event::Rescaled)),
                 iced::Event::Window(window::Event::Focused) => Some(Message::HudEvent(id,hud::Event::Keyboard(true))),
@@ -1064,6 +1160,9 @@ impl App {
             }
         } else if self.hud == Some(id) {
             self.hud = None;
+            self.clear_discard_prompt();
+            #[cfg(windows)]
+            self.sync_discard_key();
         } else if id == self.main {
             return if self.workspace.can_tray && !self.quitting {
                 window::set_mode(self.main, window::Mode::Hidden)
@@ -1074,7 +1173,11 @@ impl App {
         window::close(id)
     }
     fn service_event(&mut self, event: Update) -> Task<Message> {
+        let previous_discard_key = self.prefs.discard_key();
         self.prefs.observe(&event);
+        if previous_discard_key != self.prefs.discard_key() {
+            self.clear_discard_prompt();
+        }
         match event {
             Update::Ready => self.send(Request::HourlyReminders(self.prefs.hourly_reminders())),
             Update::Guide => self.workspace.navigate(Page::Guide),
@@ -1133,6 +1236,22 @@ impl App {
             Update::HudFinishing { id, caption } => self.hud_finishing.start(id, caption),
             Update::HudProgress { id, progress, at } => self.hud_finishing.progress(&id, progress, at),
             Update::HudFinished(id) => self.hud_finishing.finish(&id),
+            Update::ImportProgress { id, progress } => {
+                if self.import_progress.contains_key(&id)
+                    || self.queue.iter().any(|(job, _, stage)| job == &id && import_is_pending(job, stage))
+                {
+                    match progress {
+                        JobProgress::Decoder(sample) if sample == local_asr::DecodeProgress::RESET => {
+                            self.import_progress.remove(&id);
+                        }
+                        JobProgress::Decoder(sample)
+                            if sample.total == 0 || sample.completed > sample.total => {}
+                        _ => {
+                            self.import_progress.insert(id, progress);
+                        }
+                    }
+                }
+            }
             Update::HomeFinal { id, text, copied } => {
                 self.home_result = Some(id);
                 self.workspace.home_finished = true;
@@ -1140,7 +1259,7 @@ impl App {
                 self.workspace.home_status = if copied {
                     "Copied to clipboard"
                 } else {
-                    "Transcript ready · select Copy to retry"
+                    "Transcript ready · select Copy"
                 }
                 .into();
             }
@@ -1210,8 +1329,26 @@ impl App {
                 self.workspace.can_start = can_start;
                 self.workspace.capture_status = status;
             }
+            Update::CaptureGeneration(generation) => {
+                if self.capture_generation != generation {
+                    self.capture_generation = generation;
+                    self.clear_discard_prompt();
+                }
+            }
             Update::Catalog { completed, queue } => {
                 self.hud_state.catalog(&queue);
+                let mut progress = HashMap::with_capacity(self.import_progress.len());
+                let mut remaining = 0;
+                for (id, _, stage) in &queue {
+                    if import_is_pending(id, stage) {
+                        remaining += 1;
+                        if let Some(sample) = self.import_progress.remove(id) {
+                            progress.insert(id.clone(), sample);
+                        }
+                    }
+                }
+                self.workspace.imports_remaining = remaining;
+                self.import_progress = progress;
                 if self.workspace.page == Page::Statistics {
                     self.send(Request::Statistics);
                 }
@@ -1407,6 +1544,22 @@ impl App {
             return Task::none();
         }
         let event = match event {
+            #[cfg(windows)]
+            PlatformEvent::RecordingDiscard { generation, key, at } => {
+                if self.hud.is_some() && self.capture_generation == Some(generation)
+                    && discard::virtual_key(self.prefs.discard_key()) == Some(key)
+                {
+                    return self.discard_pressed(generation, at);
+                }
+                return Task::none();
+            }
+            #[cfg(windows)]
+            PlatformEvent::RecordingDiscardUnavailable(generation) => {
+                if self.capture_generation == Some(generation) {
+                    self.platform_notice = "Global recording discard is unavailable. The shortcut works while Utterlane is focused.".into();
+                }
+                return Task::none();
+            }
             #[cfg(target_os = "linux")]
             PlatformEvent::TrayAvailable => {
                 self.workspace.can_tray = true;
@@ -1437,6 +1590,11 @@ impl App {
         Task::none()
     }
     fn tick(&mut self) -> Task<Message> {
+        if self.discard_confirmation.deadline().is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            self.clear_discard_prompt();
+            #[cfg(target_os = "macos")]
+            self.sync_mac_hud_presentation(false);
+        }
         if let Some(client) = &self.reminder_client {
             for (sequence, outcome) in client.results() {
                 self.prefs.reminder_result(sequence, outcome);
@@ -1472,8 +1630,12 @@ impl App {
             self.workspace.can_start = false;
             self.workspace.can_stop = false;
             self.workspace.active = false;
+            self.capture_generation = None;
+            self.clear_discard_prompt();
             self.hud_finishing = hud::Finishing::default();
             self.hud_state.catalog(&[]);
+            self.workspace.imports_remaining = 0;
+            self.import_progress.clear();
             self.workspace.notice =
                 "Workspace service stopped. Reopen to inspect saved audio.".into();
             #[cfg(target_os = "macos")]
@@ -1489,6 +1651,31 @@ impl App {
             tasks.push(Task::done(Message::Tick));
         }
         Task::batch(tasks)
+    }
+
+    fn clear_discard_prompt(&mut self) {
+        self.discard_confirmation.clear();
+        self.workspace.discard_warning = None;
+    }
+
+    fn discard_pressed(&mut self, generation: u32, at: std::time::Instant) -> Task<Message> {
+        use utterlane_desktop::settings::DiscardKey;
+        let key = self.prefs.discard_key();
+        let received = std::time::Instant::now();
+        if self.capture_generation != Some(generation) || key == DiscardKey::Off || received.duration_since(at) > Duration::from_millis(500) {
+            self.clear_discard_prompt();
+        } else if self.discard_confirmation.press(generation, at, received) {
+            self.clear_discard_prompt();
+            self.send(Request::DiscardActive { generation, key, at });
+        } else {
+            self.workspace.discard_warning = Some(format!(
+                "Press {} twice to stop & discard this recording. Press again to confirm.",
+                key.to_string().to_uppercase(),
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        self.sync_mac_hud_presentation(false);
+        self.sync_hud()
     }
     fn pick(&self, kind: Pick) -> Task<Message> {
         let Some(runtime) = &self.runtime else {
@@ -1568,6 +1755,16 @@ impl App {
                         } else {
                             Request::Export(id, path)
                         }
+                    }
+                    Pick::Cue(kind) => {
+                        let path = dialog
+                            .set_title("Choose a short PCM WAV cue")
+                            .add_filter("WAV audio", &["wav"])
+                            .pick_file()
+                            .await?
+                            .path()
+                            .to_owned();
+                        Request::CapturePreference(service::capture_preferences::CapturePreference::CueFile(kind, Some(path)))
                     }
                     Pick::Engine => {
                         let dialog = dialog.set_title("Choose trusted local CrispASR executable");
@@ -1829,7 +2026,15 @@ impl App {
                     return window::close(id).chain(self.quit());
                 }
             }
-            Message::Key(id, key, mods) => {
+            Message::Key(id, key, mods, at) => {
+                if mods.is_empty()
+                    && (id == self.main || self.hud == Some(id))
+                    && self.prefs.discard_key() != utterlane_desktop::settings::DiscardKey::Escape
+                    && discard::named(self.prefs.discard_key()).is_some_and(|expected| key == keyboard::Key::Named(expected))
+                    && let Some(generation) = self.capture_generation
+                {
+                    return self.discard_pressed(generation, at);
+                }
                 if let Some(task) = self.hud_key(id,&key,mods) { return task; }
                 if key == keyboard::Key::Named(keyboard::key::Named::Tab) {
                     if self.quit_dialog == Some(id) {
@@ -1877,9 +2082,20 @@ impl App {
                     )));
                 }
             }
-            Message::Escape(id) => {
+            Message::Escape(id, at) => {
                 if let Some(task) = self.dismiss_hud_scale_menu(id) {
                     return task;
+                }
+                if id == self.main && self.workspace.close_drawer() {
+                    return Task::none();
+                }
+                if (id == self.main || self.hud == Some(id))
+                    && self.prefs.discard_key() == utterlane_desktop::settings::DiscardKey::Escape
+                    && self.recovery.confirming.is_none()
+                    && self.detail.is_none()
+                    && let Some(generation) = self.capture_generation
+                {
+                    return self.discard_pressed(generation, at);
                 }
                 if self.settings == Some(id) && (self.prefs.cancel_model_import() || self.prefs.cancel_hotkey()) {
                 } else if id != self.main {
@@ -1929,6 +2145,7 @@ impl App {
                     return self.pick_local_model(models::LocalKind::CustomSpeech);
                 }
                 Ok(preferences::Effect::PickEngine) => return self.pick(Pick::Engine),
+                Ok(preferences::Effect::PickCue(kind)) => return self.pick(Pick::Cue(kind)),
                 Ok(preferences::Effect::PickSpeakerModel) => {
                     return self.pick_local_model(models::LocalKind::Speaker);
                 }
@@ -2048,6 +2265,12 @@ impl App {
                 self.send(Request::Open(id));
             }
             Message::Closed(id) => {
+                if self.hud == Some(id) {
+                    self.hud = None;
+                    self.clear_discard_prompt();
+                    #[cfg(windows)]
+                    self.sync_discard_key();
+                }
                 if self
                     .after_close
                     .as_ref()

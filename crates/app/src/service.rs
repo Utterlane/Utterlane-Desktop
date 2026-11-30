@@ -2,6 +2,7 @@ pub use crate::history::WritingStatistics;
 pub mod capture_preferences;
 mod delivery;
 mod overlap;
+mod queue;
 #[cfg(test)]
 mod shutdown_tests;
 use crate::{
@@ -62,6 +63,8 @@ pub enum CaptureOrigin {
 }
 
 pub enum Request {
+    #[cfg(any(test, feature = "workspace-ui"))]
+    DiscardActive { generation: u32, key: utterlane_desktop::settings::DiscardKey, at: Instant },
     #[cfg(test)]
     FixtureRoute(Sender<()>, Receiver<()>),
     #[cfg(test)]
@@ -166,6 +169,8 @@ enum SpeechChange {
 }
 
 pub enum Update {
+    #[cfg(any(test, feature = "workspace-ui"))]
+    CaptureGeneration(Option<u32>),
     /// Explicit, current-process access only. Contains take identifiers/titles, never transcript previews.
     #[cfg(any(test, feature = "workspace-ui"))]
     SessionResults(Vec<(String, String)>),
@@ -189,6 +194,8 @@ pub enum Update {
     HudProgress { id: String, progress: local_asr::DecodeProgress, at: std::time::Instant },
     #[cfg(any(test, feature = "workspace-ui"))]
     HudFinished(String),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    ImportProgress { id: String, progress: transcription::JobProgress },
     Meter {
         levels: Vec<u8>,
         #[cfg(any(test, feature = "workspace-ui"))]
@@ -457,6 +464,7 @@ pub(crate) fn run_with_platform(
         thread::spawn(move || {
             for work in stop_rx {
                 let id = work.id.clone();
+                let discarded = work.discard;
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.finish(&root)));
                 let done = result.unwrap_or_else(|_| Stopped {
@@ -467,6 +475,7 @@ pub(crate) fn run_with_platform(
                     archive_ready: false,
                     primary_ready: false,
                     takes: vec![],
+                    discarded,
                     notices: vec![
                         "Capture finalization failed. Review the private journals on relaunch."
                             .into(),
@@ -555,6 +564,8 @@ pub(crate) fn run_with_platform(
         meter: RecordingAwareness::default(),
         hourly_reminders: true,
         capture: None,
+        capture_generation: 0,
+        cue_playback_block: None,
         capture_ready: false,
         #[cfg(test)]
         fixture_routes: VecDeque::new(),
@@ -591,7 +602,9 @@ pub(crate) fn run_with_platform(
         completed_rx,
         searches: BTreeMap::new(),
         waiting: VecDeque::new(),
-        running: None,
+        running: BTreeMap::new(),
+        live_jobs: BTreeSet::new(),
+        background_paused: Arc::new(AtomicBool::new(false)),
         failures: BTreeMap::new(),
         helpers: vec![],
         configuring: false,
@@ -629,7 +642,7 @@ pub(crate) fn run_with_platform(
     drop(service.finalizer.take());
     let _ = finalizer.join();
     service.worker_completions();
-    if let Some((id, worker)) = service.running.take() {
+    for (id, worker) in std::mem::take(&mut service.running) {
         if let Ok(Ok(result)) = worker.join() && !service.session_retries.contains_key(&id) {
             service.finish_transcription(id, result, false);
         }
@@ -668,6 +681,8 @@ pub(crate) fn run_with_platform(
 }
 
 struct Service {
+    capture_generation: u32,
+    cue_playback_block: Option<utterlane_audio_input::cue::PlaybackBlock>,
     workspace: AppData,
     ui: Sender<Update>,
     tx: Sender<Request>,
@@ -730,7 +745,9 @@ struct Service {
     completed_rx: Receiver<WorkerCompletion>,
     searches: BTreeMap<u64, Weak<AtomicBool>>,
     waiting: VecDeque<String>,
-    running: Option<(String, JoinHandle<io::Result<transcription::JobResult>>)>,
+    running: BTreeMap<String, JoinHandle<io::Result<transcription::JobResult>>>,
+    live_jobs: BTreeSet<String>,
+    background_paused: Arc<AtomicBool>,
     failures: BTreeMap<String, String>,
     helpers: Vec<JoinHandle<()>>,
     configuring: bool,
@@ -750,6 +767,7 @@ struct StopWork {
     id: String,
     preferences: Option<capture_preferences::TakeSnapshot>,
     stopped_at: u64,
+    discard: bool,
 }
 
 struct Stopped {
@@ -761,6 +779,7 @@ struct Stopped {
     primary_ready: bool,
     takes: Vec<Take>,
     notices: Vec<String>,
+    discarded: bool,
 }
 
 impl StopWork {
@@ -774,10 +793,16 @@ impl StopWork {
             primary_ready: false,
             takes: vec![],
             notices: vec![],
+            discarded: self.discard,
         };
         let outcomes = match self.capture {
             Capture::Durable(mut handle) => {
-                done.archives = handle.take_archives();
+                let archives = handle.take_archives();
+                if !self.discard {
+                    done.archives = archives;
+                } else {
+                    drop(archives);
+                }
                 let monitor = handle.primary().and_then(|take| take.live_monitor());
                 let outcomes = handle.stop();
                 done.live_coverage = done.preferences.as_ref().and_then(|preferences| {
@@ -789,6 +814,9 @@ impl StopWork {
                 if handle.stop().into_iter().any(|route| route.result.is_err()) {
                     done.notices.push("Lecture ended with a source unavailable. No audio or captions were retained.".into());
                 }
+                if self.discard {
+                    done.notices.push("Recording discarded.".into());
+                }
                 return done;
             }
             #[cfg(test)]
@@ -797,6 +825,27 @@ impl StopWork {
                 return done;
             }
         };
+        if self.discard {
+            for track in outcomes {
+                let journal = track.journal_id;
+                if let Err(error) = recording::discard(root, &journal)
+                    && error.kind() != io::ErrorKind::NotFound
+                {
+                    done.notices.push(format!("Could not discard route {journal}: {error}. Check Recovery for any remaining audio."));
+                    if let Ok(take) = recording::inspect(root, &journal) {
+                        done.takes.push(take);
+                    }
+                }
+            }
+            if done.notices.is_empty() {
+                if let Some(key) = self.key && let Err(error) = release::retire_discarded(root, &key) {
+                    done.notices.push(format!("Recording audio discarded; could not clear route metadata: {error}"));
+                } else {
+                    done.notices.push("Recording discarded.".into());
+                }
+            }
+            return done;
+        }
         if let Some(key) = self.key
             && outcomes.iter().all(|track| {
                 track.metadata_error.is_none()
@@ -965,7 +1014,7 @@ mod delivery_tests {
     fn private_take_does_not_send_home_caption_or_copy_and_earlier_home_ticket_remains_bound() {
         let (ui, events) = mpsc::channel();
         let mut delivery = TakeDelivery::default();
-        delivery.started("a", "Agentic", CaptureOrigin::Home, None, true, &ui);
+        delivery.started("a", "Agentic", CaptureOrigin::Home, None, true, true, &ui);
         delivery.caption(("at home".into(), "".into()), &ui);
         assert!(
             events
@@ -978,7 +1027,7 @@ mod delivery_tests {
             (CaptureOrigin::Home, "Meeting"),
             (CaptureOrigin::Home, "Notes"),
         ] {
-            delivery.started("b", mode, origin, None, true, &ui);
+            delivery.started("b", mode, origin, None, false, true, &ui);
             delivery.caption(("local caption".into(), "".into()), &ui);
             delivery.finished("take-b", "private final".into(), &ui, |_| {
                 panic!("private clipboard write")
@@ -1144,6 +1193,7 @@ impl Service {
             executable: self.settings.speech_engine()?,
             model: self.settings.model.clone()?,
             language: self.settings.recognition_language.clone(),
+            resources: self.settings.decode_resources(),
         })
     }
     fn configure_speech(&mut self, paths: SpeechPaths, change: SpeechChange) -> io::Result<()> {
@@ -1228,6 +1278,10 @@ impl Service {
             ));
         }
         next.save(self.root())?;
+        if next.discard_key != self.settings.discard_key && self.capture.is_some() {
+            // Retire all presses and confirmations made under the previous binding.
+            self.capture_generation = self.capture_generation.wrapping_add(1);
+        }
         #[cfg(windows)]
         if self.settings.engine != next.engine || self.settings.model != next.model {
             local_asr::resident::select(next.engine.is_none().then(|| next.model.clone()).flatten());
@@ -1314,9 +1368,11 @@ impl Service {
             can_start: self.can_start(),
             status,
         });
+        #[cfg(any(test, feature = "workspace-ui"))]
+        self.send(Update::CaptureGeneration(self.capture.is_some().then_some(self.capture_generation)));
     }
     fn busy(&self, job: &str) -> bool {
-        self.running.as_ref().is_some_and(|(id, _)| id == job)
+        self.running.contains_key(job)
             || self.waiting.iter().any(|id| id == job)
             || self.archiving.contains(job)
             || self.releasing.contains_key(job)
@@ -1649,8 +1705,12 @@ impl Service {
                 "Damaged result · use Add audio files to transcribe again".into()
             } else if let Some(reason) = self.failures.get(&job.id) {
                 format!("Pending retry · {reason}")
-            } else if self.running.as_ref().is_some_and(|(id, _)| id == &job.id) {
-                "Transcribing locally".into()
+            } else if self.running.contains_key(id) {
+                if matches!(job.source, JobSource::File(_)) && self.background_paused.load(Ordering::Acquire) {
+                    "Yielding to live transcription".into()
+                } else {
+                    "Transcribing locally".into()
+                }
             } else if self.waiting.contains(&job.id) {
                 "Queued".into()
             } else if job.status == JobStatus::DamagedResult
@@ -1902,6 +1962,10 @@ impl Service {
         Ok(())
     }
     fn stop(&mut self, transcribe: bool) -> io::Result<()> {
+        self.stop_capture(transcribe, false)
+    }
+
+    fn stop_capture(&mut self, transcribe: bool, discard: bool) -> io::Result<()> {
         let Some((id, handle)) = self.capture.take() else {
             return Ok(());
         };
@@ -1911,6 +1975,8 @@ impl Service {
             self.notice(format!(
                 "Device release unconfirmed: {e}. Restart before opening another input."
             ));
+        } else {
+            self.cue_playback_block.take();
         }
         let preferences = self.active_preferences.take().filter(|_| transcribe);
         #[cfg(any(test, feature = "workspace-ui"))]
@@ -1920,9 +1986,11 @@ impl Service {
                 caption: handle.caption().map(|(caption, _)| caption).unwrap_or_default(),
             })
         });
-        let key = preferences
-            .as_ref()
-            .and_then(|_| self.release_keys.get(&format!("take-{id}")).cloned());
+        let key = if preferences.is_some() || discard {
+            self.release_keys.get(&format!("take-{id}")).cloned()
+        } else {
+            None
+        };
         self.capture_ready = false;
         publish_meter(&mut self.meter, RecordingAwareness::default(), &self.ui);
         let warning = match &handle {
@@ -1939,6 +2007,13 @@ impl Service {
         };
         self.delivery
             .caption((String::new(), warning.unwrap_or_default()), &self.ui);
+        if discard {
+            let job = format!("take-{id}");
+            #[cfg(any(test, feature = "workspace-ui"))]
+            self.send(Update::HomeDiscarded(job.clone()));
+            self.delivery.terminal(&job, true, &self.ui, self.copy);
+            self.job_speakers.remove(&job);
+        }
         self.finalizer
             .as_ref()
             .ok_or_else(|| problem("Stop worker unavailable"))?
@@ -1948,6 +2023,7 @@ impl Service {
                 id,
                 preferences,
                 stopped_at: history::now(),
+                discard,
             })
             .map_err(|_| {
                 problem("Finalization worker stopped. Review retained recovery journals.")
@@ -1991,7 +2067,26 @@ impl Service {
             primary_ready,
             takes,
             notices,
+            discarded,
         } = stopped;
+        if discarded {
+            let job = format!("take-{id}");
+            self.release_keys.remove(&job);
+            self.live_destinations.remove(&job);
+            if id.starts_with("notes-") && let Err(error) = notes::skip(self.root(), &id)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                self.notice(format!("Could not clear the discarded take’s Notes slot: {error}"));
+            }
+            for take in takes {
+                self.takes.insert(take.id.clone(), take);
+            }
+            for notice in notices {
+                self.notice(notice);
+            }
+            self.publish_recovery();
+            return Ok(());
+        }
         if archive_ready {
             self.schedule_compression(&id, archives);
         }
@@ -2023,6 +2118,7 @@ impl Service {
                 self.job_speakers.remove(&format!("take-{id}"));
                 return Err(error);
             }
+            self.live_jobs.insert(format!("take-{id}"));
             self.publish_catalog();
             self.publish_recovery();
         } else {
@@ -2044,15 +2140,44 @@ impl Service {
         }
         Ok(())
     }
+    fn refresh_background_pause(&self) -> bool {
+        let pause = self.capture.is_some() || self.finalizing > 0 || !self.live_jobs.is_empty();
+        if self.background_paused.swap(pause, Ordering::AcqRel) != pause {
+            self.publish_catalog();
+        }
+        pause
+    }
+
+    #[cfg(all(feature = "workspace-ui", not(test)))]
+    fn play_cue(&self, kind: utterlane_audio_input::cue::Kind) {
+        use utterlane_audio_input::cue::{self, Kind};
+        use utterlane_desktop::settings::AudioRoute;
+
+        // The system's playback endpoint could also be an active Lecture input, including when an earlier take finishes.
+        if self.active_preferences.as_ref().is_some_and(|take| {
+            take.routes.iter().any(|route| matches!(route, AudioRoute::Playback(_)))
+        }) {
+            return;
+        }
+        let (enabled, custom) = match kind {
+            Kind::Started => (self.settings.start_cue, &self.settings.start_cue_file),
+            Kind::Completed => (self.settings.completion_cue, &self.settings.completion_cue_file),
+        };
+        if enabled {
+            cue::play(kind, custom.clone());
+        }
+    }
+
     fn tick(&mut self) {
         #[cfg(windows)]
         local_asr::resident::maintain(
-            self.capture.is_some() || self.finalizing > 0 || self.running.is_some() || !self.waiting.is_empty(),
+            self.capture.is_some() || self.finalizing > 0 || !self.running.is_empty() || !self.waiting.is_empty(),
         );
         #[cfg(any(test, feature = "workspace-ui"))]
         self.delivery.flush_home_segments(&self.ui);
         self.expire_due();
         self.worker_completions();
+        self.refresh_background_pause();
         if let Some(view) = self.capture.as_ref().and_then(|(_, take)| take.caption()) {
             self.delivery.caption(view, &self.ui);
         }
@@ -2060,6 +2185,8 @@ impl Service {
             match take.status() {
                 InputStatus::Ready if !self.capture_ready => {
                     self.capture_ready = true;
+                    #[cfg(all(feature = "workspace-ui", not(test)))]
+                    self.play_cue(utterlane_audio_input::cue::Kind::Started);
                     self.publish_capture();
                     // Showing a new native window can activate it. Keep a shortcut-captured insertion target undisturbed.
                     if self.settings.auto_hud && !self.delivery.protects_focus() {
@@ -2081,8 +2208,9 @@ impl Service {
                 self.send(Update::HourlyReminder(hour));
             }
         }
-        if self.running.as_ref().is_some_and(|(_, w)| w.is_finished()) {
-            let (id, w) = self.running.take().unwrap();
+        while let Some(id) = self.running.iter().find_map(|(id, worker)| worker.is_finished().then(|| id.clone())) {
+            let w = self.running.remove(&id).expect("finished worker");
+            let live = self.live_jobs.remove(&id);
             #[cfg(any(test, feature = "workspace-ui"))]
             let completed_take = id.clone();
             let session_retry = self.session_retries.remove(&id).is_some();
@@ -2097,7 +2225,15 @@ impl Service {
                     } else { self.notice("No words were recognized in the saved audio."); }
                 }
                 Err(error) if session_retry => self.notice(format!("Session recovery failed: {error}")),
-                Ok(result) => self.finish_transcription(id, result, true),
+                Ok(result) => {
+                    #[cfg(all(feature = "workspace-ui", not(test)))]
+                    if live && !result.corrected.trim().is_empty() && result.recovery_warning.is_none() {
+                        self.play_cue(utterlane_audio_input::cue::Kind::Completed);
+                    }
+                    #[cfg(not(all(feature = "workspace-ui", not(test))))]
+                    let _ = live;
+                    self.finish_transcription(id, result, true);
+                }
                 Err(e) => {
                     self.job_speakers.remove(&id);
                     self.delivery.terminal(&id, false, &self.ui, self.copy);
@@ -2112,35 +2248,57 @@ impl Service {
             #[cfg(any(test, feature = "workspace-ui"))]
             self.send(Update::HudFinished(completed_take));
         }
-        if self.running.is_none()
-            && let Some(id) = self.waiting.pop_front()
-        {
+        let live_busy = self.refresh_background_pause();
+        while let Some(id) = queue::next_job(
+            &mut self.waiting,
+            live_busy,
+            usize::from(self.settings.background_jobs()),
+            self.running.len(),
+            self.running.keys().any(|id| self.live_jobs.contains(id)),
+            |id| self.live_jobs.contains(id),
+        ) {
             let retry_policy = self.retry_policies.remove(&id);
             let started = Vocabulary::new(&self.settings.vocabulary)
                 .map_err(io::Error::other)
-                .and_then(|v| if let Some((selection, source)) = self.session_retries.get(&id).cloned() {
-                    let store = self.store()?.clone();
-                    let job = id.clone();
-                    thread::Builder::new().name("utterlane-session-recovery".into()).spawn(move || store.recover_session_audio(&job, &v, &selection, source))
-                } else {
+                .and_then(|v| {
+                    let mut store = self.store()?.clone();
+                    if !self.live_jobs.contains(&id) {
+                        let reuse_resident = self.settings.background_jobs() == 1;
+                        store = store.with_background_gate(self.background_paused.clone(), reuse_resident);
+                    }
+                    if let Some((selection, source)) = self.session_retries.get(&id).cloned() {
+                        let job = id.clone();
+                        return thread::Builder::new()
+                            .name("utterlane-session-recovery".into())
+                            .spawn(move || store.recover_session_audio(&job, &v, &selection, source));
+                    }
                     #[cfg(any(test, feature = "workspace-ui"))]
-                    if id.starts_with("take-") {
+                    if self.live_jobs.contains(&id) {
                         let ui = self.ui.clone();
                         let take = id.clone();
-                        return self.store()?.spawn_with_progress(&id, v, retry_policy, move |progress| {
+                        return store.spawn_with_progress(&id, v, retry_policy, move |progress| {
                             let _ = ui.send(Update::HudProgress {
                                 id: take.clone(), progress, at: std::time::Instant::now(),
                             });
                         });
                     }
+                    #[cfg(any(test, feature = "workspace-ui"))]
+                    if !id.starts_with("take-") {
+                        let ui = self.ui.clone();
+                        let file = id.clone();
+                        return store.spawn_with_job_progress(&id, v, retry_policy, move |progress| {
+                            let _ = ui.send(Update::ImportProgress { id: file.clone(), progress });
+                        });
+                    }
                     match retry_policy {
-                        Some(policy) => self.store()?.spawn_with_retention(&id, v, policy),
-                        None => self.store()?.spawn(&id, v),
+                        Some(policy) => store.spawn_with_retention(&id, v, policy),
+                        None => store.spawn(&id, v),
                     }
                 });
             match started {
-                Ok(worker) => self.running = Some((id, worker)),
+                Ok(worker) => { self.running.insert(id, worker); }
                 Err(e) => {
+                    self.live_jobs.remove(&id);
                     #[cfg(any(test, feature = "workspace-ui"))]
                     self.send(Update::HudFinished(id.clone()));
                     if self.session_retries.remove(&id).is_none() {
@@ -2192,7 +2350,7 @@ impl Service {
     fn next_tick(&self) -> Option<Duration> {
         if self.capture.is_some()
             || self.finalizing != 0
-            || self.running.is_some()
+            || !self.running.is_empty()
             || !self.waiting.is_empty()
             || self.label_worker.is_some()
             || !self.label_queue.is_empty()
@@ -2340,6 +2498,9 @@ impl Service {
             return Ok(());
         }
         let preferences = preferences?;
+        let cue_playback_block = preferences.routes.iter()
+            .any(|route| matches!(route, utterlane_desktop::settings::AudioRoute::Playback(_)))
+            .then(utterlane_audio_input::cue::PlaybackBlock::begin);
         if preferences.mode == "Lecture"
             && !preferences.keep_transcript
             && !preferences.keep_audio_tracks
@@ -2349,8 +2510,10 @@ impl Service {
                 preferences.native_sources(),
                 preferences.selection.clone(),
             )?;
-            self.delivery.started("", "Lecture", origin, None, self.settings.auto_paste, &self.ui);
+            self.delivery.started("", "Lecture", origin, None, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
             self.active_preferences = Some(preferences);
+            self.cue_playback_block = cue_playback_block;
+            self.capture_generation = self.capture_generation.wrapping_add(1);
             self.capture = Some((String::new(), Capture::Lecture(handle)));
             self.publish_capture();
             return Ok(());
@@ -2365,8 +2528,10 @@ impl Service {
         #[cfg(test)]
         if let Some((released, drain)) = self.fixture_routes.pop_front() {
             self.delivery
-                .started(&id, &self.mode, origin, target, self.settings.auto_paste, &self.ui);
+                .started(&id, &self.mode, origin, target, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
             self.active_preferences = Some(preferences);
+            self.cue_playback_block = cue_playback_block;
+            self.capture_generation = self.capture_generation.wrapping_add(1);
             self.capture = Some((id, Capture::Fixture(released, drain)));
             self.publish_capture();
             return Ok(());
@@ -2428,7 +2593,7 @@ impl Service {
         }
         let delivery = self
             .delivery
-            .started(&id, &self.mode, origin, target, self.settings.auto_paste, &self.ui);
+            .started(&id, &self.mode, origin, target, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
         #[cfg(any(test, feature = "workspace-ui"))]
         if let Some(home_segments) = home_segments {
             self.delivery.watch_home_segments(home_segments);
@@ -2436,7 +2601,7 @@ impl Service {
         let job = format!("take-{id}");
         if self.release_keys.contains_key(&job) {
             match delivery {
-                StartedDelivery::HomeClipboard(bound)
+                StartedDelivery::Clipboard(bound)
                 | StartedDelivery::OriginalField(bound)
                 | StartedDelivery::MissingOriginalField(bound)
                     if bound == job =>
@@ -2466,6 +2631,8 @@ impl Service {
             }
         }
         self.active_preferences = Some(preferences);
+        self.cue_playback_block = cue_playback_block;
+        self.capture_generation = self.capture_generation.wrapping_add(1);
         self.capture = Some((id, Capture::Durable(handle)));
         self.publish_capture();
         Ok(())
@@ -2602,6 +2769,16 @@ impl Service {
                 self.refresh_inputs()?;
             }
             Request::Stop => self.stop(true)?,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            Request::DiscardActive { generation, key, at } => {
+                if self.capture_generation == generation
+                    && self.settings.discard_key == key
+                    && key != utterlane_desktop::settings::DiscardKey::Off
+                    && at.elapsed() <= Duration::from_millis(500)
+                {
+                    self.stop_capture(false, true)?;
+                }
+            }
             Request::Toggle(target) => {
                 if self.capture.is_some() {
                     self.stop(true)?;

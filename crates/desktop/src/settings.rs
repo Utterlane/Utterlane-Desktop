@@ -11,6 +11,50 @@ pub const SPEECH_MODEL_IDLE_CHOICES: [Option<u32>; 7] = [
     Some(0), Some(5), Some(20), Some(60), Some(180), Some(1440), None,
 ];
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecodeResources {
+    pub threads: Option<u16>,
+    pub processors: Option<u16>,
+}
+
+impl DecodeResources {
+    pub const THREAD_COUNTS: [u16; 11] = [0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32];
+    pub const PROCESSOR_COUNTS: [u16; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+
+    pub fn automatic(&self) -> bool {
+        self.threads.is_none() && self.processors.is_none()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum DiscardKey {
+    Off,
+    #[default]
+    Escape,
+    F8,
+    F9,
+    F10,
+    F11,
+}
+
+impl DiscardKey {
+    pub const OPTIONS: [Self; 6] = [Self::Off, Self::Escape, Self::F8, Self::F9, Self::F10, Self::F11];
+}
+
+impl std::fmt::Display for DiscardKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Off => "Off",
+            Self::Escape => "Esc",
+            Self::F8 => "F8",
+            Self::F9 => "F9",
+            Self::F10 => "F10",
+            Self::F11 => "F11",
+        })
+    }
+}
+
 /// `None` follows the system default for this source kind. An output is never silently replaced by a microphone.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -32,9 +76,17 @@ pub struct Settings {
     pub meeting_speaker_labels: bool,
     pub onboarding_complete: bool,
     pub start_cue: bool,
+    pub start_cue_file: Option<PathBuf>,
+    pub completion_cue: bool,
+    pub completion_cue_file: Option<PathBuf>,
     pub auto_hud: bool,
+    /// Copy a successful live Dictation or Agentic final independently of verified insertion.
+    pub auto_copy: bool,
     /// Automatically insert global-shortcut dictation at a verified original field.
     pub auto_paste: bool,
+    pub background_jobs: u8,
+    pub decoder_resources: DecodeResources,
+    pub discard_key: DiscardKey,
     /// Preserve the original setting name and existing users' transcript opt-out.
     pub keep_history: bool,
     #[serde(default)]
@@ -68,8 +120,15 @@ impl Default for Settings {
             meeting_speaker_labels: false,
             onboarding_complete: false,
             start_cue: true,
+            start_cue_file: None,
+            completion_cue: true,
+            completion_cue_file: None,
             auto_hud: true,
+            auto_copy: true,
             auto_paste: true,
+            background_jobs: 1,
+            decoder_resources: DecodeResources::default(),
+            discard_key: DiscardKey::default(),
             keep_history: true,
             text_retention: RetentionWindow::ThirtyDays,
             keep_audio: true,
@@ -86,6 +145,19 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub const BACKGROUND_JOB_CHOICES: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+    pub fn background_jobs(&self) -> u8 {
+        self.background_jobs.clamp(1, 8)
+    }
+
+    pub fn decode_resources(&self) -> DecodeResources {
+        DecodeResources {
+            threads: self.decoder_resources.threads.filter(|value| *value > 0 && DecodeResources::THREAD_COUNTS.contains(value)),
+            processors: self.decoder_resources.processors.filter(|value| *value > 0 && DecodeResources::PROCESSOR_COUNTS.contains(value)),
+        }
+    }
+
     pub fn speech_model_idle(&self) -> Option<u32> {
         if SPEECH_MODEL_IDLE_CHOICES.contains(&self.idle_unload_minutes) {
             self.idle_unload_minutes
@@ -165,17 +237,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn automatic_dictation_paste_defaults_on_and_preserves_the_opt_out() {
+    fn automatic_dictation_copy_and_paste_default_on_and_preserve_independent_opt_outs() {
         let root = tempfile::tempdir().unwrap();
         assert!(Settings::load(root.path()).unwrap().auto_paste);
+        assert!(Settings::load(root.path()).unwrap().auto_copy);
         let path = root.path().join("settings.json");
         fs::write(&path, br#"{"keep_history":true}"#).unwrap();
         assert!(Settings::load(root.path()).unwrap().auto_paste);
         fs::write(&path, br#"{"auto_paste":false}"#).unwrap();
         let settings = Settings::load(root.path()).unwrap();
         assert!(!settings.auto_paste);
+        assert!(settings.auto_copy);
         settings.save(root.path()).unwrap();
         assert!(!Settings::load(root.path()).unwrap().auto_paste);
+        fs::write(&path, br#"{"auto_copy":false}"#).unwrap();
+        let settings = Settings::load(root.path()).unwrap();
+        assert!(!settings.auto_copy && settings.auto_paste);
+        settings.save(root.path()).unwrap();
+        assert!(!Settings::load(root.path()).unwrap().auto_copy);
     }
 
     #[test]

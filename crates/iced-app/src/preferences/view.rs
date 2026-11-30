@@ -326,10 +326,19 @@ impl Preferences {
                 ]
             ),
             card(
+                "Background transcription",
+                column![
+                    heading("Parallel file jobs", 14),
+                    self.background_jobs_control(),
+                    hint("The default is one file at a time. Live speech takes priority; background files yield between recognition windows.")
+                ]
+            ),
+            card(
                 "Voice input",
                 column![
+                    self.auto_copy_control(),
                     self.auto_paste_control(),
-                    hint("Insert into the field where shortcut dictation started, when Utterlane can verify that the field is still active."),
+                    hint("Copy works independently of paste. Paste inserts shortcut dictation only when Utterlane can verify the original field is still active."),
                     action(
                         "Keyboard shortcuts",
                         Message::Navigate(Section::Hotkeys),
@@ -341,6 +350,14 @@ impl Preferences {
                         true
                     )
                 ]
+            ),
+            card(
+                "Recording sounds",
+                column![
+                    self.cue_control(utterlane_controller::service::capture_preferences::CueKind::Started),
+                    self.cue_control(utterlane_controller::service::capture_preferences::CueKind::Completed),
+                    hint("Use short PCM WAV files under 0.2 seconds. Cues are skipped while recording computer playback.")
+                ].spacing(10)
             )
         ]
         .spacing(12)
@@ -412,7 +429,15 @@ impl Preferences {
                     );
             }
         }
-        card("App shortcuts", controls)
+        card("App shortcuts", controls
+            .push(heading("Double-press to discard a recording", 15))
+            .push(self.discard_key_control())
+            .push(hint("Press once to show the warning, then press again within two seconds to stop and discard only the active recording."))
+            .push(hint(if cfg!(windows) {
+                "With global shortcuts enabled and the HUD open, this also works outside Utterlane."
+            } else {
+                "This shortcut works while Utterlane has keyboard focus."
+            })))
     }
 
     fn models(&self) -> Pane<'_> {
@@ -582,7 +607,7 @@ impl Preferences {
             "Local CrispASR engine",
             column![
                 hint(selection),
-                hint("This adapter runs one local process per decode. No model stays loaded between calls."),
+                hint("The bundled resident decoder can reuse one loaded model for live speech. Parallel imports use separate workers."),
                 heading("Executable", 14),
                 text(path).size(14),
                 row![
@@ -592,6 +617,11 @@ impl Preferences {
                     ),
                 ].spacing(8).wrap(),
                 hint("Changing engines keeps the selected speech model. Only choose an executable you trust."),
+                heading("CrispASR CPU threads per decoder", 14),
+                self.speech_resource_control(true),
+                heading("CrispASR processors per decode", 14),
+                self.speech_resource_control(false),
+                hint("Auto uses CrispASR’s defaults. More than one processor uses CrispASR’s CLI and may load additional model copies; this is separate from parallel file jobs."),
                 heading("Live recognition", 14),
                 hint(if self.live_status.is_empty() {
                     "No live decoder status reported."

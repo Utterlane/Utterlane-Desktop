@@ -308,7 +308,7 @@ fn selecting_a_hud_step_resizes_the_active_hud_and_saves_only_ui_preferences() {
     let _ = app.update(Message::HudEvent(id, Event::StepScale(true)));
     assert_eq!(app.prefs.hud_scale(), 1.2, "ignore an action from a dismissed menu");
     let _ = app.update(Message::HudEvent(id, Event::ToggleScaleMenu(false)));
-    let _ = app.update(Message::Escape(id));
+    let _ = app.update(Message::Escape(id, Instant::now()));
     assert!(!app.hud_state.scale_menu);
     assert_eq!(app.hud, Some(id));
 

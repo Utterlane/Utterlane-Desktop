@@ -2,6 +2,28 @@ use super::speaker::speaker_segments;
 use super::*;
 
 #[test]
+fn decoder_defaults_leave_cli_resource_selection_to_crispasr() {
+    let engine = CrispAsr {
+        executable: "fixture".into(),
+        model: "fixture.gguf".into(),
+        backend: "parakeet".into(),
+        language: None,
+        background_paused: None,
+        threads: None,
+        processors: None,
+        cancellation: Cancellation::default(),
+        #[cfg(windows)]
+        resident: None,
+    };
+    let args = |engine: &CrispAsr| engine.inference_command()
+        .get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
+    assert!(!args(&engine).iter().any(|arg| matches!(arg.as_str(), "--threads" | "--processors")));
+    let configured = engine.with_resources(Some(3), Some(2));
+    assert!(args(&configured).windows(2).any(|pair| pair == ["--threads", "3"]));
+    assert!(args(&configured).windows(2).any(|pair| pair == ["--processors", "2"]));
+}
+
+#[test]
 fn will_not_dispatch_a_download_a_companion_or_a_non_speech_backend() {
     for probe in [
         "model:\n  backend: parakeet\n  status: would download\n  path: /chosen\n",
@@ -83,6 +105,9 @@ fn speaker_labeling_rejects_a_truncated_wav_before_launching_the_engine() {
         model: model.clone(),
         backend: "parakeet".into(),
         language: None,
+        background_paused: None,
+        threads: None,
+        processors: None,
         cancellation: Cancellation::default(),
         #[cfg(windows)]
         resident: None,

@@ -198,6 +198,7 @@ fn existing_managed_job_keeps_its_snapshot_and_cannot_be_widened_on_retry() {
         executable: root.join("absent.exe"),
         model: root.join("absent.gguf"),
         language: None,
+        resources: Default::default(),
     };
     let jobs = JobStore::open(root).unwrap();
     let mut original = Settings::default().retention_policy();
@@ -272,6 +273,7 @@ fn legacy_first_recovery_never_inherits_present_history_settings() {
                 executable: settings.engine.unwrap(),
                 model: settings.model.unwrap(),
                 language: None,
+                resources: Default::default(),
             };
             let old_job = JobStore::open(&root).unwrap().enqueue_take(id, &cfg).unwrap();
             assert_eq!(old_job.retention, None);
@@ -399,6 +401,7 @@ fn pending_legacy_take_retry_does_not_adopt_a_new_modes_text_or_audio_preference
         executable: engine,
         model,
         language: None,
+        resources: Default::default(),
     };
     let mut take = Store::open(&root)
         .unwrap()
@@ -474,6 +477,7 @@ fn missing_job_policy_can_only_use_the_verified_capture_receipt_on_managed_retry
                 executable: root.join("absent.exe"),
                 model: root.join("absent.gguf"),
                 language: None,
+                resources: Default::default(),
             },
         )
         .unwrap();

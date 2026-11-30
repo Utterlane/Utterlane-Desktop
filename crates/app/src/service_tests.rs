@@ -59,6 +59,70 @@ fn unconfigured_start_does_not_open_an_input_route() {
 }
 
 #[test]
+fn discard_shortcut_cannot_stop_a_different_live_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("fixture-crispasr.exe");
+    let model = dir.path().join("fixture.gguf");
+    fs::write(&engine, b"not executed by the fixture route").unwrap();
+    fs::write(&model, b"not loaded by the fixture route").unwrap();
+    Settings { engine: Some(engine), model: Some(model), ..Settings::default() }
+        .save(dir.path()).unwrap();
+    let session = Session::with_inputs(dir.path(), || Ok(vec!["Fixture mic".into()]), |_| {
+        panic!("discard must not publish clipboard text")
+    });
+    session.until(|event| matches!(event, Update::Ready));
+    let (released, release) = mpsc::channel();
+    let (done, drain) = mpsc::channel();
+    session.tx.send(Request::FixtureRoute(released, drain)).unwrap();
+    session.tx.send(Request::Start).unwrap();
+    let mut generation = None;
+    session.until(|event| {
+        if let Update::CaptureGeneration(Some(value)) = event {
+            generation = Some(value);
+        }
+        generation.is_some()
+    });
+    let generation = generation.unwrap();
+    let discard = |generation, key, at| Request::DiscardActive { generation, key, at };
+    use utterlane_desktop::settings::DiscardKey;
+    let now = std::time::Instant::now();
+    session.tx.send(discard(generation.wrapping_sub(1), DiscardKey::Escape, now)).unwrap();
+    session.tx.send(discard(generation, DiscardKey::F8, now)).unwrap();
+    session.tx.send(discard(generation, DiscardKey::Escape, now - Duration::from_secs(2))).unwrap();
+    session.tx.send(Request::RefreshInputs).unwrap();
+    session.until(|event| match event {
+        Update::CaptureGeneration(current) => {
+            assert_eq!(current, Some(generation));
+            true
+        }
+        _ => false,
+    });
+    assert!(release.try_recv().is_err());
+    use crate::service::capture_preferences::CapturePreference;
+    for key in [DiscardKey::F8, DiscardKey::Escape] {
+        session.tx.send(Request::CapturePreference(CapturePreference::DiscardKey(key))).unwrap();
+        session.until(|event| matches!(event, Update::CaptureGeneration(Some(current)) if current != generation));
+    }
+    session.tx.send(discard(generation, DiscardKey::Escape, std::time::Instant::now())).unwrap();
+    session.tx.send(Request::RefreshInputs).unwrap();
+    let mut fresh = None;
+    session.until(|event| {
+        if let Update::CaptureGeneration(current) = event {
+            assert_ne!(current, Some(generation));
+            assert!(current.is_some(), "a confirmation before a rebind cannot discard");
+            fresh = current;
+        }
+        fresh.is_some()
+    });
+    assert!(release.try_recv().is_err());
+    session.tx.send(discard(fresh.unwrap(), DiscardKey::Escape, std::time::Instant::now())).unwrap();
+    release.recv_timeout(Duration::from_secs(2)).unwrap();
+    session.until(|event| matches!(event, Update::CaptureGeneration(None)));
+    done.send(()).unwrap();
+    assert!(recording::discover(dir.path()).unwrap().is_empty());
+}
+
+#[test]
 fn reselecting_speech_components_works_when_both_saved_paths_have_moved() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -686,6 +750,7 @@ fn retry_note_uses_start_snapshot_once_and_only_the_final_text() {
                 executable: root.join("missing.exe"),
                 model: root.join("missing.gguf"),
                 language: None,
+                resources: Default::default(),
             },
         )
         .unwrap();
@@ -815,6 +880,7 @@ fn completed_job_content_and_saved_preferences_survive_a_new_controller() {
                 executable: root.join("engine"),
                 model: root.join("model"),
                 language: None,
+                resources: Default::default(),
             },
         )
         .unwrap();
@@ -916,6 +982,7 @@ fn retained_take(root: &Path, take: &str, text: &str) -> String {
                 executable: root.join("engine"),
                 model: root.join("model"),
                 language: None,
+                resources: Default::default(),
             },
         )
         .unwrap();
@@ -1036,6 +1103,7 @@ fn statistics_counts_only_completed_personal_writing_and_pairs_time_with_its_wor
                 executable: root.join("engine"),
                 model: root.join("model"),
                 language: None,
+                resources: Default::default(),
             },
         )
         .unwrap();
@@ -1127,6 +1195,7 @@ fn expired_managed_job_stays_completed_but_cannot_reappear_as_a_legacy_result() 
                 executable: root.join("engine"),
                 model: root.join("model"),
                 language: None,
+                resources: Default::default(),
             },
             policy,
         )
@@ -1208,6 +1277,7 @@ fn quit_drains_accepted_track_exports_behind_a_blocked_history_read() {
                 executable: root.join("unused"),
                 model: root.join("unused.gguf"),
                 language: None,
+                resources: Default::default(),
             },
             policy,
         )
@@ -1351,6 +1421,7 @@ fn sealed_export_fixture(root: &Path, take: &str, keep_history: bool) -> (String
         executable: root.join("unused"),
         model: root.join("unused.gguf"),
         language: None,
+        resources: Default::default(),
     };
     let job = store.enqueue_take_with_retention(take, &selection, policy).unwrap();
     let result = JobResult { raw: "test".into(), corrected: "test".into(), recovery_warning: None };
@@ -1515,7 +1586,7 @@ fn configure_synthetic_frame_counter(root: &Path) -> EngineSelection {
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../desktop/tests/recording/volatile_cli.rs")).status().unwrap().success());
     let model = root.join("count-frames.gguf");
     fs::write(&model, b"GGUF").unwrap();
-    let cfg = EngineSelection { executable: executable.clone(), model: model.clone(), language: None };
+    let cfg = EngineSelection { executable: executable.clone(), model: model.clone(), language: None, resources: Default::default() };
     Settings { engine: Some(executable), model: Some(model), keep_history: true, ..Default::default() }.save(root).unwrap();
     cfg
 }
@@ -2094,6 +2165,7 @@ fn audio_only_history_opens_and_exports_the_original_without_appearing_in_recent
                 executable: root.join("engine"),
                 model: root.join("model"),
                 language: None,
+                resources: Default::default(),
             },
             policy,
         )
@@ -2224,6 +2296,7 @@ fn damaged_result_does_not_hide_the_take_or_change_on_open() {
                 executable: root.join("missing.exe"),
                 model: root.join("missing.gguf"),
                 language: None,
+                resources: Default::default(),
             },
         )
         .unwrap();
@@ -2353,6 +2426,7 @@ fn released_primary_retains_its_measured_writing_duration_after_relaunch() {
                 executable: root.join("engine"),
                 model: root.join("model"),
                 language: None,
+                resources: Default::default(),
             },
             policy,
         )
@@ -2436,6 +2510,7 @@ fn controller_resumes_owned_release_after_a_real_post_unlink_exit() {
                 executable: root.join("engine"),
                 model: root.join("model"),
                 language: None,
+                resources: Default::default(),
             },
             policy,
         )
