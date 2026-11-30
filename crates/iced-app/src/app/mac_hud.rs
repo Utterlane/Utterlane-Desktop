@@ -84,6 +84,10 @@ impl App {
                     (self.workspace.active && !self.caption.is_empty())
                         .then_some(self.caption.as_str())
                 })
+                .or_else(|| {
+                    (self.workspace.active && !self.caption_status.is_empty())
+                        .then_some(self.caption_status.as_str())
+                })
                 .unwrap_or(&self.workspace.capture_status);
             hud.update(state, status);
         }

@@ -211,6 +211,9 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
                     .line_height(iced::widget::text::LineHeight::Absolute(line.into())).width(Fill))
                     .anchor_bottom().height(Length::Shrink)).max_height(2.*line).clip(true));
             }
+            if w.active && !app.caption_status.is_empty() {
+                output=output.push(text(&app.caption_status).size(12));
+            }
             if let Some(warning)=&app.warning {output=output.push(text(warning).size(14).color(app.theme().palette().warning));}
             if let Some(hour)=app.reminder {output=output.push(action_button(button(text(format!("Recording reminder · {hour} h · Dismiss"))),Some(Message::DismissReminder)));}
             if state.modes && !w.can_stop {

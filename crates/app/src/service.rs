@@ -217,6 +217,8 @@ pub enum Update {
     },
     NotesSettings(Option<NotesPreferences>),
     Notice(String),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    RecordingSetupRequired(RecordingSetup),
     /// The current import selection only. Keep local filenames on the Imports page rather than in diagnostics or persistent History.
     #[cfg(any(test, feature = "workspace-ui"))]
     SkippedImports(Vec<String>),
@@ -269,6 +271,23 @@ pub enum Update {
         deferred: usize,
     },
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecordingSetup {
+    ChooseModel,
+    ModelUnavailable,
+    EngineUnavailable,
+}
+
+impl RecordingSetup {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::ChooseModel => "Download or select a local speech model in Models before recording.",
+            Self::ModelUnavailable => "The selected speech model is no longer available. Select its current location or another model in Models.",
+            Self::EngineUnavailable => "The selected CrispASR executable is unavailable. Choose a working engine in Engine before recording.",
+        }
+    }
 }
 
 impl Update {
@@ -1150,14 +1169,15 @@ impl Service {
         }
         found.map(|_| ())
     }
-    fn can_start(&self) -> bool {
+    fn capture_available(&self) -> bool {
         self.writable
             && self.finalizing < 4
             && !self.device_release_failed
             && self.capture.is_none()
-            && self
-                .take_preferences()
-                .is_ok_and(|p| p.keep_transcript || p.keep_audio_tracks || p.mode == "Lecture")
+            && (self.settings.keep_history || self.settings.keep_audio || self.mode == "Lecture")
+    }
+    fn can_start(&self) -> bool {
+        self.capture_available() && self.take_preferences().is_ok()
     }
     fn publish_capture(&self) {
         let status = if self.device_release_failed {
@@ -2088,12 +2108,31 @@ impl Service {
         if self.capture.is_some() {
             return Ok(());
         }
-        if !self.can_start() {
+        if !self.capture_available() {
             return Err(problem(
                 "Recording is unavailable. Check input, mode and local retention settings.",
             ));
         }
-        let preferences = self.take_preferences()?;
+        // A missing file is actionable setup; probing compatibility or loading weights here would delay capture.
+        let preferences = self.take_preferences();
+        let setup = match self.settings.model.as_deref() {
+            None => Some(RecordingSetup::ChooseModel),
+            Some(path) if !path.is_file() => Some(RecordingSetup::ModelUnavailable),
+            Some(_) if preferences.as_ref().is_ok_and(|p| {
+                !p.selection.as_ref().is_some_and(|s| s.executable.is_file())
+            }) => {
+                Some(RecordingSetup::EngineUnavailable)
+            }
+            Some(_) => None,
+        };
+        if let Some(setup) = setup {
+            #[cfg(any(test, feature = "workspace-ui"))]
+            self.send(Update::RecordingSetupRequired(setup));
+            #[cfg(not(any(test, feature = "workspace-ui")))]
+            self.notice(setup.message());
+            return Ok(());
+        }
+        let preferences = preferences?;
         if preferences.mode == "Lecture"
             && !preferences.keep_transcript
             && !preferences.keep_audio_tracks

@@ -286,6 +286,7 @@ impl TransientLecture {
             self.started.elapsed(),
             self.primary.words.last_word(),
             &levels,
+            self.primary.monitor.as_ref().map(LiveMonitor::phase),
         );
         RecordingAwareness { levels, warning }
     }

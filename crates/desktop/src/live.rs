@@ -101,6 +101,10 @@ impl LiveMonitor {
         snapshot
     }
 
+    pub(crate) fn phase(&self) -> LivePhase {
+        self.state().phase
+    }
+
     fn stage(&self, next: LivePhase) -> bool {
         let mut s = self.state();
         if matches!(s.phase, LivePhase::Failed | LivePhase::Stopped) {

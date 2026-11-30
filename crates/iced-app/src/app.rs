@@ -8,7 +8,7 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
-use utterlane_controller::service::{self, CaptureOrigin, Request, Row, Update};
+use utterlane_controller::service::{self, CaptureOrigin, RecordingSetup, Request, Row, Update};
 use utterlane_desktop::{app_data::AppData, notes::Destination};
 use workspace::{Action, Page};
 
@@ -132,6 +132,7 @@ pub enum Message {
     Key(window::Id, keyboard::Key, keyboard::Modifiers),
     Workspace(Action),
     Preferences(preferences::Message),
+    OpenRecordingSetup,
     ImportFolder,
     Search(bool, String),
     More(bool),
@@ -299,6 +300,7 @@ pub struct App {
     #[cfg(target_os = "macos")]
     mac_hud: Option<mac_hud::FloatingPanel>,
     settings: Option<window::Id>,
+    recording_setup: Option<(window::Id, RecordingSetup)>,
     picker: Option<window::Id>,
     picker_target: Option<Target>,
     picker_global: bool,
@@ -388,6 +390,7 @@ impl App {
                 #[cfg(target_os = "macos")]
                 mac_hud: None,
                 settings: None,
+                recording_setup: None,
                 picker: None,
                 picker_target: None,
                 picker_global: false,
@@ -487,7 +490,9 @@ impl App {
         workspace::theme(self.dark())
     }
     fn title(&self, id: window::Id) -> String {
-        if self.hud == Some(id) {
+        if self.recording_setup.is_some_and(|(dialog, _)| dialog == id) {
+            "Utterlane · Recording setup required".into()
+        } else if self.hud == Some(id) {
             "Utterlane · Floating controls".into()
         } else if self.settings == Some(id) {
             "Utterlane · Settings".into()
@@ -540,6 +545,30 @@ impl App {
         ])
     }
     fn view(&self, id: window::Id) -> Element<'_, Message> {
+        if let Some((dialog, setup)) = self.recording_setup
+            && id == dialog
+        {
+            use iced::widget::{button, column, container, row, text};
+            let action = match setup {
+                RecordingSetup::EngineUnavailable => "Open Engine",
+                _ => "Open Models",
+            };
+            let close = workspace::action_button(button("Cancel"), Some(Message::Close(id)));
+            let settings = workspace::action_button(
+                button(action).style(button::primary),
+                Some(Message::OpenRecordingSetup),
+            );
+            return container(
+                column![
+                    text("Recording setup required").size(22),
+                    text(setup.message()),
+                    row![close, settings].spacing(8),
+                ]
+                .spacing(15),
+            )
+            .padding(22)
+            .into();
+        }
         if Some(id) == self.settings {
             return self.prefs.view().map(Message::Preferences);
         }
@@ -657,6 +686,26 @@ impl App {
         self.settings = Some(id);
         open.discard()
     }
+    fn show_recording_setup(&mut self, setup: RecordingSetup) -> Task<Message> {
+        self.workspace.notice = setup.message().into();
+        if self.quitting {
+            return Task::none();
+        }
+        if let Some((id, _)) = self.recording_setup {
+            self.recording_setup = Some((id, setup));
+            return window::gain_focus(id);
+        }
+        let (id, open) = window::open(window::Settings {
+            size: Size::new(460.0, 182.0),
+            min_size: Some(Size::new(340.0, 182.0)),
+            position: window::Position::Centered,
+            exit_on_close_request: false,
+            resizable: false,
+            ..Default::default()
+        });
+        self.recording_setup = Some((id, setup));
+        open.discard()
+    }
     fn open_picker(
         &mut self,
         global: bool,
@@ -720,7 +769,9 @@ impl App {
         }
     }
     fn close(&mut self, id: window::Id) -> Task<Message> {
-        if self.settings == Some(id) {
+        if self.recording_setup.is_some_and(|(dialog, _)| dialog == id) {
+            self.recording_setup = None;
+        } else if self.settings == Some(id) {
             self.prefs.cancel_model_import();
             self.model_picker = None;
             self.settings = None;
@@ -801,6 +852,7 @@ impl App {
                 }
             }
             Update::Notice(text) => self.workspace.notice = text,
+            Update::RecordingSetupRequired(setup) => return self.show_recording_setup(setup),
             Update::SkippedImports(reasons) => {
                 self.skipped_imports = reasons;
                 self.skipped_import_page = 0;
@@ -1445,6 +1497,15 @@ impl App {
                 }
             }
             Message::Workspace(action) => return self.workspace_action(action),
+            Message::OpenRecordingSetup => {
+                if let Some((id, issue)) = self.recording_setup {
+                    self.prefs.show(match issue {
+                        RecordingSetup::EngineUnavailable => preferences::Section::Engine,
+                        _ => preferences::Section::Models,
+                    });
+                    return self.close(id).chain(self.open_settings());
+                }
+            }
             Message::Preferences(msg) => match self.prefs.update(msg, &self.root) {
                 Ok(preferences::Effect::None) => {}
                 Ok(preferences::Effect::Close) => {

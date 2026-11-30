@@ -8,7 +8,7 @@ pub mod tracks;
 pub mod transient;
 
 use crate::{
-    live::{Live, LiveMonitor},
+    live::{Live, LiveMonitor, LivePhase},
     transcription::EngineSelection,
 };
 use capture_store::{PcmFormat, Record, Recorder, State, Store, Summary, Tail};
@@ -218,7 +218,7 @@ impl RecordingWarning {
     pub fn message(self) -> &'static str {
         match self {
             Self::NoWords => {
-                "No sound detected, please check your microphone or audio capture settings."
+                "Audio is coming in, but no new words have been recognized yet."
             }
             Self::LowVolume => {
                 "Microphone or captured audio volume is low or silent, please increase volume or get closer to improve transcription quality."
@@ -232,18 +232,19 @@ pub fn recording_warning(
     elapsed: Duration,
     last_word: Option<Duration>,
     levels: &[u8],
+    phase: Option<LivePhase>,
 ) -> Option<RecordingWarning> {
-    if elapsed.saturating_sub(last_word.unwrap_or_default()) >= Duration::from_secs(5) {
-        return Some(RecordingWarning::NoWords);
-    }
-    // Require measured quiet (about -40 dBFS or below) across the most recent 300 ms; ordinary gaps within a syllable should not flash a warning.
-    if last_word.is_some()
-        && !levels.is_empty()
-        && levels.iter().rev().take(12).all(|&level| level <= 33)
-    {
+    // Missing or stale samples are not evidence of silence. Wait for 300 ms of measurements so ordinary short gaps do not flash a warning.
+    let recent = levels.get(levels.len().checked_sub(12)?..)?;
+    let overdue = elapsed.saturating_sub(last_word.unwrap_or_default()) >= Duration::from_secs(5);
+    if recent.iter().all(|&level| level <= 33) {
+        if !overdue && last_word.is_none() {
+            return None;
+        }
         return Some(RecordingWarning::LowVolume);
     }
-    None
+    // While the engine is preparing, busy or failed, its real stage is the useful explanation.
+    (overdue && phase == Some(LivePhase::Ready)).then_some(RecordingWarning::NoWords)
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -557,6 +558,7 @@ impl RunningTake {
             self.words.start().elapsed(),
             self.words.last_word(),
             &levels,
+            self.live.as_ref().map(LiveMonitor::phase),
         );
         RecordingAwareness { levels, warning }
     }
@@ -631,24 +633,34 @@ mod awareness_tests {
     use super::*;
 
     #[test]
+    fn audible_input_without_words_is_not_reported_as_microphone_silence() {
+        let warning = recording_warning(Duration::from_secs(5), None, &[80; 12], Some(LivePhase::Ready)).unwrap();
+        assert!(!warning.message().contains("No sound detected"));
+    }
+
+    #[test]
     fn only_new_words_reset_the_deadline_and_only_measured_quiet_triggers_low_volume() {
         let secs = Duration::from_secs;
-        let warning = recording_warning;
-        assert_eq!(warning(secs(4), None, &[0]), None);
+        let warning = |time, last, levels: &[u8]| recording_warning(time, last, levels, Some(LivePhase::Ready));
+        assert_eq!(warning(secs(4), None, &[0; 12]), None);
         assert_eq!(
-            warning(secs(5), None, &[100]),
+            warning(secs(5), None, &[100; 12]),
             Some(RecordingWarning::NoWords)
         );
         assert_eq!(
-            warning(secs(9), Some(secs(5)), &[0, 15]),
+            warning(secs(9), Some(secs(5)), &[15; 12]),
             Some(RecordingWarning::LowVolume)
         );
         assert_eq!(warning(secs(9), Some(secs(5)), &[]), None);
-        assert_eq!(warning(secs(9), Some(secs(5)), &[90, 0]), None);
+        assert_eq!(warning(secs(5), None, &[15; 12]), Some(RecordingWarning::LowVolume));
+        assert_eq!(warning(secs(5), None, &[15; 11]), None);
         assert_eq!(
-            warning(secs(10), Some(secs(5)), &[100]),
+            warning(secs(10), Some(secs(5)), &[100; 12]),
             Some(RecordingWarning::NoWords)
         );
+        for phase in [LivePhase::Preparing, LivePhase::Recognizing, LivePhase::Failed] {
+            assert_eq!(recording_warning(secs(5), None, &[80; 12], Some(phase)), None);
+        }
     }
 
     #[test]

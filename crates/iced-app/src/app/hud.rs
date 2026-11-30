@@ -223,7 +223,7 @@ impl App {
     }
 
     fn hud_has_output(&self) -> bool {
-        (self.workspace.active && !self.caption.trim().is_empty())
+        (self.workspace.active && (!self.caption.trim().is_empty() || !self.caption_status.is_empty()))
             || self.warning.is_some()
             || self.reminder.is_some()
             || !self.overlaps.is_empty()

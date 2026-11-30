@@ -1,4 +1,4 @@
-use crate::service::{self, Request, Update};
+use crate::service::{self, RecordingSetup, Request, Update};
 use std::{fs, path::Path, sync::mpsc, thread, time::Duration};
 use utterlane_desktop::{
     recording::{self, InputFormat, PcmSink},
@@ -14,8 +14,59 @@ struct Session {
 }
 
 #[test]
+fn unconfigured_start_does_not_open_an_input_route() {
+    for reason in [
+        RecordingSetup::ChooseModel,
+        RecordingSetup::ModelUnavailable,
+        RecordingSetup::EngineUnavailable,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut settings = Settings::default();
+        let model = root.path().join("speech.gguf");
+        settings.engine = Some(root.path().join("missing-crispasr.exe"));
+        if reason != RecordingSetup::ChooseModel {
+            settings.model = Some(model.clone());
+        }
+        if reason == RecordingSetup::EngineUnavailable {
+            fs::write(model, b"fixture; the engine must not be started").unwrap();
+        }
+        settings.save(root.path()).unwrap();
+        let session = Session::with_inputs(root.path(), || Ok(vec!["Fixture mic".into()]), |_| {
+            panic!("unexpected clipboard write")
+        });
+        session.until(|event| matches!(event, Update::Ready));
+        let (released, _release) = mpsc::channel();
+        let (_unblock, drain) = mpsc::channel();
+        session.tx.send(Request::FixtureRoute(released, drain)).unwrap();
+        for request in [
+            Request::StartFrom(service::CaptureOrigin::Home),
+            Request::Start,
+            Request::Toggle(None),
+            Request::Notes,
+        ] {
+            session.tx.send(request).unwrap();
+            session.until(|event| match event {
+                Update::Capture { can_stop: true, .. } => panic!("missing speech setup opened an input route"),
+                Update::RecordingSetupRequired(actual) => {
+                    assert_eq!(actual, reason);
+                    true
+                }
+                _ => false,
+            });
+        }
+        assert!(recording::discover(root.path()).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn next_start_is_accepted_while_a_released_take_is_still_finalizing() {
     let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("fixture-crispasr.exe");
+    let model = dir.path().join("fixture.gguf");
+    fs::write(&engine, b"not executed by the fixture route").unwrap();
+    fs::write(&model, b"not loaded by the fixture route").unwrap();
+    Settings { engine: Some(engine), model: Some(model), ..Settings::default() }
+        .save(dir.path()).unwrap();
     let workspace = utterlane_desktop::app_data::AppData::open(dir.path()).unwrap();
     let (tx, rx) = mpsc::channel();
     let (ui, events) = mpsc::channel();
@@ -118,6 +169,13 @@ impl Session {
         Self::with_clipboard(root, |_| panic!("unexpected clipboard write"))
     }
     fn with_clipboard(root: &Path, copy: fn(&str) -> std::io::Result<()>) -> Self {
+        Self::with_inputs(root, || Ok(vec![]), copy)
+    }
+    fn with_inputs(
+        root: &Path,
+        inputs: fn() -> std::io::Result<Vec<String>>,
+        copy: fn(&str) -> std::io::Result<()>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let (ui, events) = mpsc::channel();
         let sender = tx.clone();
@@ -128,7 +186,7 @@ impl Session {
                 rx,
                 sender,
                 ui,
-                || Ok(vec![]),
+                inputs,
                 || Ok(vec![]),
                 copy,
             )
