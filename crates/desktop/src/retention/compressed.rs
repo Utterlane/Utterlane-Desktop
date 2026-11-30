@@ -56,8 +56,7 @@ pub fn available() -> bool {
 /// Qualify this installation off the capture/UI threads. A helper filename alone does not establish that its private libraries load and can encode and decode AAC.
 pub fn qualify(root: &Path) -> bool {
     *QUALIFIED.get_or_init(|| {
-        // Only the Windows bundle has qualified the progressive capture and archive lifecycle.
-        if !cfg!(windows) || !local_asr::media::worker_available().unwrap_or(false) {
+        if !local_asr::media::worker_available().unwrap_or(false) {
             return false;
         }
         let root = root.to_owned();

@@ -1402,7 +1402,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the packaged Windows audio codec"]
+    #[ignore = "requires the packaged audio codec and matching libraries"]
     fn only_intact_source_bound_aac_can_release_a_sealed_track() {
         for damage in [true, false] {
             let temp = tempfile::tempdir().unwrap();
