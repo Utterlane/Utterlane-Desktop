@@ -175,8 +175,8 @@ fn picker_tab_then_enter_delivers_only_the_explicitly_activated_result() {
     search_state
         .rows
         .push(("file-4".into(), "Title".into(), "Preview".into()));
-    let mut surface = Surface::new(search(&search_state, true));
-    surface.focus(operation::focusable::focus_next()); // Search field.
+    let mut surface = Surface::new(search(&search_state, Some((iced::window::Id::unique(), false))));
+    surface.focus(operation::focusable::focus("recent-search".into()));
     surface.focus(operation::focusable::focus_next()); // Result.
     assert!(surface.press(Named::Enter, true).is_empty());
     assert!(
@@ -209,7 +209,7 @@ fn narrow_history_renders_recordings_and_filter_on_both_blue_harmony_surfaces() 
         "Field recording.wav".into(),
         "Audio only · no retained text".into(),
     ));
-    let mut surface = Surface::at_size(search(&state, false), Size::new(340., 540.));
+    let mut surface = Surface::at_size(search(&state, None), Size::new(340., 540.));
     // Iced sets a button's active/disabled paint state on RedrawRequested, before drawing the frame on a real window.
     surface.view.as_widget_mut().update(
         &mut surface.tree,
@@ -270,7 +270,7 @@ fn history_and_picker_can_focus_the_first_new_match_by_id_without_delivering_it(
             })
             .collect();
         state.first_older = Some(2);
-        let mut surface = Surface::new(search(&state, picker));
+        let mut surface = Surface::new(search(&state, picker.then(|| (iced::window::Id::unique(), false))));
         surface.focus(operation::focusable::focus(target.into()));
         assert!(matches!(
             surface.press(Named::Enter, false).as_slice(),
@@ -316,7 +316,7 @@ fn tabbing_to_an_older_match_reveals_it_above_the_bottom_of_the_picker() {
     state.rows = (0..30)
         .map(|n| (format!("file-{n}"), format!("File {n}"), "Preview".into()))
         .collect();
-    let mut picker = Surface::new(search(&state, true));
+    let mut picker = Surface::new(search(&state, Some((iced::window::Id::unique(), false))));
     picker.focus(operation::focusable::focus_previous()); // Last match, initially outside the viewport.
     picker.focus(crate::workspace::reveal_operation());
     let mut position = Position::default();

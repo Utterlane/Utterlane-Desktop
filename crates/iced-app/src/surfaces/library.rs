@@ -6,11 +6,11 @@ use iced::advanced::{
     widget::{Operation, Tree, tree},
 };
 use iced::widget::{
-    Column, Text, button, column, container, row, scrollable, space, svg, text, text_input,
+    Column, Text, button, column, container, row, scrollable, space, svg, text, text_input, tooltip,
 };
 use iced::{
     Border, Center, Color, Element, Fill, Font, Length, Rectangle, Renderer, Size, Theme, color,
-    font,
+    font, window,
 };
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -272,10 +272,11 @@ impl Widget<Message, Theme, Renderer> for Preview<'_> {
     }
 }
 
-pub fn search(search: &Search, picker: bool) -> Element<'_, Message> {
+pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_, Message> {
+    let picker = popup.is_some();
     let field = text_input(
         if picker {
-            "Search full transcripts…"
+            "Search transcripts…"
         } else {
             "Search titles and transcripts…"
         },
@@ -334,7 +335,7 @@ pub fn search(search: &Search, picker: bool) -> Element<'_, Message> {
             .into()
         };
         let button = button(entry)
-            .padding(if picker { [6, 8] } else { [10, 4] })
+            .padding(if picker { [8, 8] } else { [10, 4] })
             .width(Fill)
             .clip(true)
             .style(button_style(Look::List));
@@ -352,7 +353,11 @@ pub fn search(search: &Search, picker: bool) -> Element<'_, Message> {
         } else {
             action_button(button, action)
         };
-        list = list.push(divider()).push(result);
+        list = if picker {
+            list.push(result).push(divider())
+        } else {
+            list.push(divider()).push(result)
+        };
     }
     if search.rows.is_empty() {
         list = list.push(muted(if search.loading() {
@@ -377,32 +382,56 @@ pub fn search(search: &Search, picker: bool) -> Element<'_, Message> {
             search.unavailable
         )));
     }
-    let more = search.has_more.then(|| {
-        command(
-            if search.loading() {
-                "Loading older matches…"
-            } else {
-                "↓  Older matches"
-            },
-            Look::Secondary,
-            (!search.loading()).then_some(Message::More(picker)),
-        )
-    });
-    if picker {
+    let more = (!search.loading()).then_some(Message::More(picker));
+    if let Some((id, global)) = popup {
+        let close = named_action_button(
+            "recents-close",
+            button(text("×").size(22)).padding([0, 8]).style(button_style(Look::List)),
+            Some(Message::Close(id)),
+        );
+        let heading = row![
+            strong("Recent transcripts", 18.).width(Fill),
+            tooltip(close, "Close recent transcripts", tooltip::Position::Bottom),
+        ].align_y(Center);
+        let mut footer = row![
+            muted(if global { "Insert into original field" } else { "Copy transcript" })
+                .size(12)
+                .width(Fill)
+        ].align_y(Center);
+        if search.has_more {
+            let older = command("↓", Look::Secondary, more);
+            footer = footer.push(tooltip(older, "Older matching transcripts", tooltip::Position::Top));
+        }
         return container(
             column![
-                strong("Recent transcripts", 18.),
+                heading,
                 field,
-                scrollable(list).id("recents-results").height(Fill)
+                scrollable(list).id("recents-results").height(Fill),
+                footer,
             ]
-            .extend(more)
             .spacing(8),
         )
-        .padding(12)
+        .padding(14)
         .height(Fill)
         .width(Fill)
+        .style(|theme: &Theme| {
+            let paper = theme.extended_palette().secondary.base;
+            container::Style {
+                background: Some(paper.color.into()),
+                text_color: Some(paper.text),
+                border: Border::default().rounded(12).width(1).color(muted_color(theme)),
+                ..Default::default()
+            }
+        })
         .into();
     }
+    let more = search.has_more.then(|| {
+        command(
+            if search.loading() { "Loading older matches…" } else { "↓  Older matches" },
+            Look::Secondary,
+            more,
+        )
+    });
     let filter = |label, imports| {
         let selected = search.imports_only == imports;
         command(

@@ -14,6 +14,8 @@ use workspace::{Action, Page};
 
 const RECORDING_SETUP_CANCEL: &str = "recording-setup-cancel";
 const RECORDING_SETUP_OPEN: &str = "recording-setup-open";
+const RECENTS_WIDTH: u32 = 416;
+const RECENTS_HEIGHT: u32 = 318;
 
 struct RecordingSetupDialog {
     id: window::Id,
@@ -351,6 +353,31 @@ pub struct App {
 }
 
 #[cfg(test)]
+mod recent_picker_tests {
+    use super::*;
+
+    #[test]
+    fn losing_picker_focus_closes_only_the_picker_without_delivering() {
+        let blocked = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(blocked.path().to_owned()),
+            tray: false,
+            shortcuts: false,
+            help: false,
+        });
+        let _ = app.open_picker(true, None, None);
+        let picker = app.picker.unwrap();
+        let _ = app.update(Message::HudEvent(app.main, hud::Event::Keyboard(false)));
+        assert_eq!(app.picker, Some(picker));
+
+        let _ = app.update(Message::HudEvent(picker, hud::Event::Keyboard(false)));
+        assert_eq!(app.picker, None);
+        assert!(app.recents.pending.is_none());
+        assert!(app.after_close.is_none() && app.deliver_result.is_none());
+    }
+}
+
+#[cfg(test)]
 mod home_preview_tests {
     use super::*;
 
@@ -628,7 +655,7 @@ impl App {
             return self.prefs.view().map(Message::Preferences);
         }
         if Some(id) == self.picker {
-            return surfaces::search(&self.recents, true);
+            return surfaces::search(&self.recents, Some((id, self.picker_global)));
         }
         if Some(id) == self.hud {
             return surfaces::hud(self);
@@ -639,7 +666,7 @@ impl App {
             surfaces::session_results(&self.session_results)
         } else {
             match self.workspace.page {
-                Page::History => surfaces::search(&self.history, false),
+                Page::History => surfaces::search(&self.history, None),
                 Page::Imports => surfaces::imports(self),
                 _ => workspace::page(&self.workspace, self.dark()).map(Message::Workspace),
             }
@@ -779,8 +806,9 @@ impl App {
         self.recents = Search::default();
         self.refresh_search(true, false);
         let (id, open) = window::open(window::Settings {
-            size: Size::new(440.0, 360.0),
+            size: Size::new(RECENTS_WIDTH as f32, RECENTS_HEIGHT as f32),
             decorations: false,
+            resizable: false,
             position: window::Position::Centered,
             level: window::Level::AlwaysOnTop,
             exit_on_close_request: false,
@@ -790,7 +818,7 @@ impl App {
         open.then(move |_| {
             let placement = if let Some(anchor) = pointer {
                 window::run(id, move |w| {
-                    platform_actions::place_picker(w, anchor, 440, 360)
+                    platform_actions::place_picker(w, anchor, RECENTS_WIDTH, RECENTS_HEIGHT)
                 })
                 .map(|result| match result {
                     Ok(()) => Message::Idle,
@@ -1787,7 +1815,13 @@ impl App {
                 }
             },
             Message::CloseDetail => self.detail = None,
-            Message::PickRecents => return self.open_picker(false, None, None),
+            Message::PickRecents => {
+                let anchor = platform_actions::pointer_anchor().ok();
+                return self.open_picker(false, None, anchor);
+            }
+            Message::HudEvent(id, hud::Event::Keyboard(false)) if self.picker == Some(id) => {
+                return self.close(id);
+            }
             Message::HudEvent(id,event) => return self.hud_event(id,event),
             Message::HideHud => {
                 if let Some(id) = self.hud {

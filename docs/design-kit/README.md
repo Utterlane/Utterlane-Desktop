@@ -105,6 +105,8 @@ The Iced waveform follows [Mobile’s separation of sampling and visual refresh]
 
 Put the same full-text search at the top of the main **History** screen and the HUD’s **Recent transcripts** mini-history. The HUD picker uses the same single-line previews and older-results arrow. Keep the existing action defaults: the global shortcut offers insertion at the original target; the HUD offers copy. The browser preview demonstrates these actions using a demo editor and demo clipboard.
 
+The native picker uses the reference’s compact outlined panel, with a Close (×) control in the title row, search immediately below, and the active action next to the older-results arrow. Escape, Close, and loss of picker-window focus dismiss it without selecting or delivering a transcript.
+
 Show each completed import in **History → Imports** as soon as its retained transcript is ready; a folder does not have to finish first. Give the queue a direct route to that filtered History list. In the transcript view show the selectable full original path and offer **Open original** when available. If the source moves, keep its last known path visible and the saved words readable. With text retention off, keep the immediate result available in the import queue without creating an empty History entry. Recents offers transcripts only.
 
 If some files in a selection cannot be imported, keep the successful jobs in the queue and list each skipped file with its reason on the Imports page. Use Previous and Next for long lists. This feedback belongs to the current selection only; keep filenames out of diagnostic logs.
