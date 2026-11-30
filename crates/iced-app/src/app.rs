@@ -360,20 +360,28 @@ mod home_preview_tests {
         let (mut app, _) = App::boot(&launch::Options {
             root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, help: false,
         });
-        let _ = app.service_event(Update::Live(String::new(), String::new()));
+        let _ = app.service_event(Update::HomeStarted("take-test".into()));
         for words in ["Word one.", "Words two."] {
             let _ = app.service_event(Update::HomeLive { append: words.into(), status: None });
         }
         let _ = app.service_event(Update::HomeLive { append: String::new(), status: Some("Finishing".into()) });
         assert_eq!(app.workspace.home_text, "Word one. Words two.");
         assert_eq!(app.workspace.home_status, "Finishing");
+        let _ = app.service_event(Update::HomeDiscarded("take-other".into()));
+        assert_eq!(app.workspace.home_text, "Word one. Words two.");
+        let _ = app.service_event(Update::HomeDiscarded("take-test".into()));
+        assert!(app.workspace.home_text.is_empty());
+
+        let _ = app.service_event(Update::HomeStarted("take-test".into()));
         let _ = app.service_event(Update::HomeFinal {
             id: "take-test".into(), text: "Revised final text.".into(), copied: false,
         });
         assert_eq!(app.workspace.home_text, "Revised final text.");
         assert!(app.workspace.home_finished);
+        let _ = app.service_event(Update::HomeDiscarded("take-test".into()));
+        assert_eq!(app.workspace.home_text, "Revised final text.");
 
-        let _ = app.service_event(Update::Live(String::new(), String::new()));
+        let _ = app.service_event(Update::HomeStarted("take-next".into()));
         assert!(app.workspace.home_text.is_empty());
         assert!(!app.workspace.home_finished);
     }
@@ -870,6 +878,12 @@ impl App {
                 self.workspace.home_status = status;
                 self.workspace.home_text = text;
             }
+            Update::HomeStarted(id) => {
+                self.home_result = Some(id);
+                self.workspace.home_finished = false;
+                self.workspace.home_text.clear();
+                self.workspace.home_status.clear();
+            }
             Update::HomeLive { append, status } => {
                 if !append.is_empty() {
                     if !self.workspace.home_text.is_empty() {
@@ -879,6 +893,13 @@ impl App {
                 }
                 if let Some(status) = status {
                     self.workspace.home_status = status;
+                }
+            }
+            Update::HomeDiscarded(id) => {
+                if !self.workspace.home_finished && self.home_result.as_deref() == Some(id.as_str()) {
+                    self.home_result = None;
+                    self.workspace.home_text.clear();
+                    self.workspace.home_status.clear();
                 }
             }
             Update::HudLive(text, status) => {
@@ -1109,10 +1130,8 @@ impl App {
                         "Retention changed for this entry. Reopen it to see what remains.".into();
                 }
                 // A joined Home result has no single History ID. Do not keep its words on screen after one of its possible sources expires.
-                if self
-                    .home_result
-                    .as_ref()
-                    .is_some_and(|job| job == &id || job.is_empty())
+                if self.workspace.home_finished
+                    && self.home_result.as_ref().is_some_and(|job| job == &id || job.is_empty())
                 {
                     self.home_result = None;
                     self.workspace.home_text.clear();

@@ -31,10 +31,12 @@ pub struct Settings {
     pub auto_hud: bool,
     /// Preserve the original setting name and existing users' transcript opt-out.
     pub keep_history: bool,
+    #[serde(default)]
     pub text_retention: RetentionWindow,
-    /// A legacy settings file with no audio choice keeps its original opt-out.
+    /// Fields missing in legacy files retain their original defaults. `Settings::default` is for a fresh workspace.
     #[serde(default)]
     pub keep_audio: bool,
+    #[serde(default)]
     pub audio_retention: RetentionWindow,
     pub import_max_seconds: Option<f64>,
     pub import_max_mb: Option<f64>,
@@ -153,6 +155,11 @@ mod tests {
         assert_eq!(saved.retention_policy(false).text, Some(RetentionWindow::OneHour));
         assert_eq!(saved.retention_policy(false).audio, None);
         assert_eq!(saved.audio_retention, RetentionWindow::OneDay);
+
+        fs::write(&path, br#"{"keep_history":true,"keep_audio":true}"#).unwrap();
+        let legacy = Settings::load(root.path()).unwrap().retention_policy(false);
+        assert_eq!(legacy.text, Some(RetentionWindow::OneHour));
+        assert_eq!(legacy.audio, Some(RetentionWindow::OneHour));
 
         fs::write(&path, br#"{"keep_history":false}"#).unwrap();
         let legacy = Settings::load(root.path()).unwrap().retention_policy(false);

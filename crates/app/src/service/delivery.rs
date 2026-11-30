@@ -37,6 +37,7 @@ pub(super) struct TakeDelivery<T = Target> {
     external_jobs: BTreeSet<String>,
     last_live: (String, String),
     home_preview: Option<String>,
+    capturing_for_home: bool,
     #[cfg(any(test, feature = "workspace-ui"))]
     home_segments: Option<Receiver<String>>,
     confirmed_jobs: Vec<String>,
@@ -60,6 +61,7 @@ impl<T: Clone + Eq> TakeDelivery<T> {
             external_jobs: BTreeSet::new(),
             last_live: Default::default(),
             home_preview: None,
+            capturing_for_home: false,
             #[cfg(any(test, feature = "workspace-ui"))]
             home_segments: None,
             confirmed_jobs: Vec::new(),
@@ -91,14 +93,18 @@ impl<T: Clone + Eq> TakeDelivery<T> {
         } else {
             StartedDelivery::NoDestination
         };
-        self.clear_home_preview();
-        self.home_preview = match &requirement {
-            StartedDelivery::HomeClipboard(job) => Some(job.clone()),
-            _ => None,
-        };
+        self.capturing_for_home = matches!(requirement, StartedDelivery::HomeClipboard(_));
         self.last_live = Default::default();
         let _ = ui.send(Update::HudLive(String::new(), String::new()));
-        if self.home_preview.is_some() {
+        if let StartedDelivery::HomeClipboard(job) = &requirement {
+            // Only a new Home take supersedes the displayed Home preview. A private take may start before it finishes.
+            self.home_preview = Some(job.clone());
+            #[cfg(any(test, feature = "workspace-ui"))]
+            {
+                self.home_segments = None;
+                let _ = ui.send(Update::HomeStarted(job.clone()));
+            }
+            #[cfg(not(any(test, feature = "workspace-ui")))]
             let _ = ui.send(Update::Live(String::new(), String::new()));
         }
         self.publish_choices(ui, false);
@@ -114,7 +120,7 @@ impl<T: Clone + Eq> TakeDelivery<T> {
         if self.last_live == view {
             return;
         }
-        if self.home_preview.is_some() {
+        if self.capturing_for_home {
             #[cfg(any(test, feature = "workspace-ui"))]
             if self.home_segments.is_some() {
                 if self.last_live.1 != view.1 {
@@ -131,9 +137,9 @@ impl<T: Clone + Eq> TakeDelivery<T> {
     }
 
     #[cfg(any(test, feature = "workspace-ui"))]
-    pub(super) fn watch_home_segments(&mut self, committed: Option<Receiver<String>>) {
+    pub(super) fn watch_home_segments(&mut self, committed: Receiver<String>) {
         if self.home_preview.is_some() {
-            self.home_segments = committed;
+            self.home_segments = Some(committed);
         }
     }
 
@@ -141,7 +147,7 @@ impl<T: Clone + Eq> TakeDelivery<T> {
     pub(super) fn flush_home_segments(&self, ui: &Sender<Update>) {
         let Some(committed) = &self.home_segments else { return };
         let mut append = String::new();
-        for segment in committed.try_iter().take(64) {
+        for segment in committed.try_iter() {
             let text = segment.trim();
             if text.is_empty() {
                 continue;
@@ -158,6 +164,7 @@ impl<T: Clone + Eq> TakeDelivery<T> {
 
     fn clear_home_preview(&mut self) {
         self.home_preview = None;
+        self.capturing_for_home = false;
         #[cfg(any(test, feature = "workspace-ui"))]
         {
             self.home_segments = None;
@@ -191,6 +198,8 @@ impl<T: Clone + Eq> TakeDelivery<T> {
         // Do not reload a retained result here. The supplied final can be session-only, or intentionally contain blank lines.
         // This capture can no longer own a live preview. Even a silent final can release an older, nonempty Home result.
         if self.home_preview.as_deref() == Some(job) {
+            #[cfg(any(test, feature = "workspace-ui"))]
+            self.flush_home_segments(ui);
             self.clear_home_preview();
         }
         let commands = self.overlap.finish(job, text);
@@ -244,6 +253,10 @@ impl<T: Clone + Eq> TakeDelivery<T> {
             self.overlap.failed(job)
         };
         if self.home_preview.as_deref() == Some(job) {
+            #[cfg(any(test, feature = "workspace-ui"))]
+            if !discarded {
+                self.flush_home_segments(ui);
+            }
             self.clear_home_preview();
         }
         self.update_focus_guard(job);
@@ -352,7 +365,7 @@ mod tests {
         let (ui, events) = mpsc::channel();
         let (segments, committed) = mpsc::channel();
         delivery.started("first", "Dictation", CaptureOrigin::Home, None, &ui);
-        delivery.watch_home_segments(Some(committed));
+        delivery.watch_home_segments(committed);
         segments.send("First words.".into()).unwrap();
         delivery.flush_home_segments(&ui);
         segments.send("Same words.".into()).unwrap();
@@ -383,7 +396,23 @@ mod tests {
         assert_eq!(hud, ["Same words."]);
 
         delivery.started("second", "Dictation", CaptureOrigin::Hud, None, &ui);
-        assert!(segments.send("Late text.".into()).is_err());
+        segments.send("Late Home text.".into()).unwrap();
+        delivery.caption(("Private HUD text.".into(), "Recognizing".into()), &ui);
+        delivery.flush_home_segments(&ui);
+        let updates: Vec<_> = events.try_iter().filter(|event| matches!(event, Update::HomeLive { .. })).collect();
+        assert!(matches!(&updates[..], [Update::HomeLive { append, status: None }] if append == "Late Home text."));
+
+        segments.send("Before failure.".into()).unwrap();
+        delivery.terminal("take-first", false, &ui, no_copy);
+        assert!(events.try_iter().any(|event| {
+            matches!(event, Update::HomeLive { append, status: None } if append == "Before failure.")
+        }));
+
+        delivery.started("third", "Dictation", CaptureOrigin::Home, None, &ui);
+        let (segments, committed) = mpsc::channel();
+        delivery.watch_home_segments(committed);
+        delivery.started("fourth", "Dictation", CaptureOrigin::Home, None, &ui);
+        assert!(segments.send("Stale Home text.".into()).is_err());
         delivery.flush_home_segments(&ui);
         assert!(!events.try_iter().any(|event| matches!(event, Update::HomeLive { .. })));
     }

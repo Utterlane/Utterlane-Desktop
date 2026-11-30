@@ -239,9 +239,9 @@ pub fn recording_warning(
         return None;
     }
     // Require a full second of measured quiet. Missing samples and short pauses within speech are not evidence of silence.
-    let recent = levels.get(levels.len().checked_sub(40)?..)?;
+    let recent = &levels[levels.len().saturating_sub(40)..];
     if recent.iter().all(|&level| level <= 33) {
-        return Some(RecordingWarning::LowVolume);
+        return (recent.len() == 40).then_some(RecordingWarning::LowVolume);
     }
     // Audio may still be accumulating before the first inference. Report missing words only after the engine has actually returned an empty result.
     wordless_decode.then_some(RecordingWarning::NoWords)
@@ -663,6 +663,7 @@ mod awareness_tests {
         }
         assert_eq!(warning(secs(30), None, &[15; 40]), Some(RecordingWarning::LowVolume));
         assert_eq!(warning(secs(30), None, &[15; 39]), None);
+        assert_eq!(warning(secs(30), None, &[80; 4]), Some(RecordingWarning::NoWords));
         assert_eq!(warning(secs(60), Some(secs(30)), &[]), None);
         assert_eq!(warning(secs(60), Some(secs(30)), &[80; 40]), Some(RecordingWarning::NoWords));
         let mut short_pause = [0; 40];

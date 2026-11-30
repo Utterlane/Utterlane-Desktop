@@ -352,6 +352,7 @@ fn relaunch_offers_verified_audio_and_text_without_recognition_or_valid_preferen
         );
         s.tx.send(Request::Discard("meeting-recovery".into()))
             .unwrap();
+        s.until(|event| matches!(event, Update::HomeDiscarded(id) if id == "take-meeting-recovery"));
         s.until(|event| matches!(event,Update::Notice(reason) if reason.contains("Discarded")));
     }
     assert!(recording::discover(root).unwrap().is_empty());

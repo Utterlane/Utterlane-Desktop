@@ -172,10 +172,14 @@ pub enum Update {
     Guide,
     Live(String, String),
     #[cfg(any(test, feature = "workspace-ui"))]
+    HomeStarted(String),
+    #[cfg(any(test, feature = "workspace-ui"))]
     HomeLive {
         append: String,
         status: Option<String>,
     },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    HomeDiscarded(String),
     HudLive(String, String),
     Meter {
         levels: Vec<u8>,
@@ -2254,7 +2258,9 @@ impl Service {
             .delivery
             .started(&id, &self.mode, origin, target, &self.ui);
         #[cfg(any(test, feature = "workspace-ui"))]
-        self.delivery.watch_home_segments(home_segments);
+        if let Some(home_segments) = home_segments {
+            self.delivery.watch_home_segments(home_segments);
+        }
         let job = format!("take-{id}");
         if self.release_keys.contains_key(&job) {
             match delivery {
@@ -2819,6 +2825,8 @@ impl Service {
                     ));
                 }
                 recording::discard(self.root(), &id)?;
+                #[cfg(any(test, feature = "workspace-ui"))]
+                self.send(Update::HomeDiscarded(format!("take-{id}")));
                 if let Err(e) = release::set_export_hold(self.root(), possible_group(&id), &id, false) {
                     self.notice(format!("Audio discarded; recovery metadata remains: {e}"));
                 }
