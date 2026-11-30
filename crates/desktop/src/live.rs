@@ -13,6 +13,8 @@ use std::{
 };
 use utterlane_audio_input::InputFormat;
 
+const WORDLESS_WINDOW: &str = "Engine returned no text for this window.";
+
 mod final_decode;
 pub use final_decode::StoppedLiveCoverage;
 
@@ -101,8 +103,13 @@ impl LiveMonitor {
         snapshot
     }
 
-    pub(crate) fn phase(&self) -> LivePhase {
-        self.state().phase
+    pub(crate) fn has_wordless_decode(&self) -> bool {
+        let status = self.state();
+        status.phase == LivePhase::Ready
+            && status.last_skipped.as_ref().is_some_and(|skip| {
+                skip.reason == WORDLESS_WINDOW
+                    && status.latest.as_ref().is_none_or(|caption| skip.end_frame > caption.end_frame)
+            })
     }
 
     fn stage(&self, next: LivePhase) -> bool {
@@ -398,7 +405,7 @@ fn recognize(
             Err(AsrError::NoTranscript) => Outcome::Skipped(
                 window.start,
                 window.end,
-                "Engine returned no text for this window.",
+                WORDLESS_WINDOW,
             ),
             Err(e) => return Err(e),
         };

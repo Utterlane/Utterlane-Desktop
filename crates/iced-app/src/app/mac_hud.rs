@@ -77,17 +77,15 @@ impl App {
             return Vec::new();
         };
         if hud.visible {
-            let status = self
-                .warning
-                .as_deref()
-                .or_else(|| {
-                    (self.workspace.active && !self.caption.is_empty())
-                        .then_some(self.caption.as_str())
-                })
-                .or_else(|| {
-                    (self.workspace.active && !self.caption_status.is_empty())
-                        .then_some(self.caption_status.as_str())
-                })
+            let recognition = self.workspace.active.then_some(self.caption_status.as_str())
+                .filter(|status| !status.is_empty());
+            let failure = recognition.filter(|status| {
+                status.starts_with("Live recognition failed") || *status == "Live captions unavailable"
+            });
+            let status = failure
+                .or(self.warning.as_deref())
+                .or((self.workspace.active && !self.caption.is_empty()).then_some(self.caption.as_str()))
+                .or(recognition)
                 .unwrap_or(&self.workspace.capture_status);
             hud.update(state, status);
         }

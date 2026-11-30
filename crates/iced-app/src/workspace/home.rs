@@ -1,7 +1,7 @@
 use super::artwork::{self, Glyph};
 use super::controls::{activate, body, command, heading, hint, line, link, panel};
 use super::style::{Colors, Look, border, semibold, surface};
-use super::{Action, Page, ViewState, transcript};
+use super::{Action, HOME_RECORD_ID, Page, ViewState, named_action_button, transcript};
 use iced::widget::{Column, Row, button, column, container, row, space, stack, text, tooltip};
 use iced::{Center, Color, Degrees, Element, Fill, Length, Padding, color, gradient};
 
@@ -107,7 +107,8 @@ fn hero(s: &ViewState, c: Colors) -> Element<'_, Action> {
     } else {
         "Start recording"
     };
-    let record = activate(
+    let record = named_action_button(
+        HOME_RECORD_ID,
         button(
             row![icon.icon(16., ink), text(label).font(semibold()).size(14)]
                 .spacing(8)
@@ -116,7 +117,6 @@ fn hero(s: &ViewState, c: Colors) -> Element<'_, Action> {
         .padding([10, 16])
         .style(Look::Record(s.can_stop).style(c)),
         s.record_enabled().then_some(if s.can_stop { Action::Stop } else { Action::Start }),
-        Color::WHITE,
     );
     let mut actions = row![record].align_y(Center).spacing(12);
     if !s.shortcut.trim().is_empty() {

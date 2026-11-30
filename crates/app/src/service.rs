@@ -157,6 +157,12 @@ pub struct SpeechPaths {
     staged_model: Option<tempfile::TempPath>,
 }
 
+enum SpeechChange {
+    Pair,
+    Engine,
+    Model,
+}
+
 pub enum Update {
     /// Explicit, current-process access only. Contains take identifiers/titles, never transcript previews.
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -168,6 +174,8 @@ pub enum Update {
     HudLive(String, String),
     Meter {
         levels: Vec<u8>,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        sequence: u64,
         warning: Option<String>,
     },
     HourlyReminder(u64),
@@ -218,7 +226,7 @@ pub enum Update {
     NotesSettings(Option<NotesPreferences>),
     Notice(String),
     #[cfg(any(test, feature = "workspace-ui"))]
-    RecordingSetupRequired(RecordingSetup),
+    RecordingSetupRequired { setup: RecordingSetup, origin: CaptureOrigin },
     /// The current import selection only. Keep local filenames on the Imports page rather than in diagnostics or persistent History.
     #[cfg(any(test, feature = "workspace-ui"))]
     SkippedImports(Vec<String>),
@@ -880,9 +888,13 @@ impl Capture {
 }
 
 fn publish_meter(last: &mut RecordingAwareness, next: RecordingAwareness, ui: &Sender<Update>) {
-    if last != &next {
+    let changed = last.levels != next.levels || last.warning != next.warning
+        || (cfg!(any(test, feature = "workspace-ui")) && last.sequence != next.sequence);
+    if changed {
         let _ = ui.send(Update::Meter {
             levels: next.levels.clone(),
+            #[cfg(any(test, feature = "workspace-ui"))]
+            sequence: next.sequence,
             warning: next.warning.map(|w| w.message().into()),
         });
         *last = next;
@@ -946,6 +958,7 @@ mod delivery_tests {
         let mut last = RecordingAwareness::default();
         let measured = RecordingAwareness {
             levels: vec![9, 50],
+            sequence: 2,
             warning: Some(recording::RecordingWarning::NoWords),
         };
         publish_meter(&mut last, measured.clone(), &ui);
@@ -953,7 +966,7 @@ mod delivery_tests {
         publish_meter(&mut last, RecordingAwareness::default(), &ui);
         let events: Vec<_> = events.try_iter().collect();
         assert!(
-            matches!(&events[..], [Update::Meter{levels,warning:Some(_) },Update::Meter { levels:cleared, warning:None }] if levels == &[9,50] && cleared.is_empty())
+            matches!(&events[..], [Update::Meter{levels,sequence:2,warning:Some(_) },Update::Meter { levels:cleared, sequence:0, warning:None }] if levels == &[9,50] && cleared.is_empty())
         );
     }
 }
@@ -1061,7 +1074,7 @@ impl Service {
             language: self.settings.recognition_language.clone(),
         })
     }
-    fn configure_speech(&mut self, paths: SpeechPaths) -> io::Result<()> {
+    fn configure_speech(&mut self, paths: SpeechPaths, change: SpeechChange) -> io::Result<()> {
         if self.configuring || !self.writable {
             return Err(problem("Speech selection unavailable or already in progress."));
         }
@@ -1070,8 +1083,11 @@ impl Service {
         let tx = self.tx.clone();
         let cancellation = self.recognition.clone();
         self.helpers.push(thread::spawn(move || {
-            let engine = paths.engine.clone().or_else(local_asr::bundled_executable);
-            let model = paths.staged_model.as_deref().or(paths.model.as_deref());
+            // Validate the requested file even if missing. A missing unchanged counterpart must not make setup impossible to repair one choice at a time.
+            let engine = paths.engine.clone().or_else(local_asr::bundled_executable)
+                .filter(|path| !matches!(change, SpeechChange::Model) || path.is_file());
+            let model = paths.staged_model.as_deref().or(paths.model.as_deref())
+                .filter(|path| !matches!(change, SpeechChange::Engine) || path.is_file());
             let result = match (engine, model) {
                 (Some(executable), Some(model)) => {
                     local_asr::CrispAsr::new_with_cancellation(executable, model, cancellation).map(drop)
@@ -1105,10 +1121,10 @@ impl Service {
             }
             return Err(error);
         }
-        self.notice(match (self.settings.speech_engine().is_some(), self.settings.model.is_some()) {
-            (true, true) => "Speech engine and model selected for future recognition.",
-            (true, false) => "Speech engine selected. Choose a speech model in Models.",
-            (false, _) => "Bundled CrispASR is unavailable. Choose a trusted external executable in Engine.",
+        self.notice(match self.recording_setup(self.settings.speech_engine().as_deref()) {
+            None => "Speech engine and model selected for future recognition.",
+            Some(RecordingSetup::ChooseModel) => "Speech engine selected. Choose a speech model in Models.",
+            Some(problem) => problem.message(),
         });
         Ok(())
     }
@@ -1177,7 +1193,17 @@ impl Service {
             && (self.settings.keep_history || self.settings.keep_audio || self.mode == "Lecture")
     }
     fn can_start(&self) -> bool {
-        self.capture_available() && self.take_preferences().is_ok()
+        self.capture_available()
+            && (self.take_preferences().is_ok()
+                || self.recording_setup(self.settings.speech_engine().as_deref()).is_some())
+    }
+    fn recording_setup(&self, engine: Option<&Path>) -> Option<RecordingSetup> {
+        match self.settings.model.as_deref() {
+            None => Some(RecordingSetup::ChooseModel),
+            Some(path) if !path.is_file() => Some(RecordingSetup::ModelUnavailable),
+            Some(_) if !engine.is_some_and(Path::is_file) => Some(RecordingSetup::EngineUnavailable),
+            Some(_) => None,
+        }
     }
     fn publish_capture(&self) {
         let status = if self.device_release_failed {
@@ -2115,19 +2141,17 @@ impl Service {
         }
         // A missing file is actionable setup; probing compatibility or loading weights here would delay capture.
         let preferences = self.take_preferences();
-        let setup = match self.settings.model.as_deref() {
-            None => Some(RecordingSetup::ChooseModel),
-            Some(path) if !path.is_file() => Some(RecordingSetup::ModelUnavailable),
-            Some(_) if preferences.as_ref().is_ok_and(|p| {
-                !p.selection.as_ref().is_some_and(|s| s.executable.is_file())
-            }) => {
-                Some(RecordingSetup::EngineUnavailable)
+        let fallback;
+        let engine = match &preferences {
+            Ok(take) => take.selection.as_ref().map(|s| s.executable.as_path()),
+            Err(_) => {
+                fallback = self.settings.speech_engine();
+                fallback.as_deref()
             }
-            Some(_) => None,
         };
-        if let Some(setup) = setup {
+        if let Some(setup) = self.recording_setup(engine) {
             #[cfg(any(test, feature = "workspace-ui"))]
-            self.send(Update::RecordingSetupRequired(setup));
+            self.send(Update::RecordingSetupRequired { setup, origin });
             #[cfg(not(any(test, feature = "workspace-ui")))]
             self.notice(setup.message());
             return Ok(());
@@ -2439,7 +2463,7 @@ impl Service {
                 engine: Some(executable),
                 model: Some(model),
                 staged_model: None,
-            })?,
+            }, SpeechChange::Pair)?,
             Request::Configured(result) => {
                 self.configuring = false;
                 let cfg = result?;
@@ -2457,18 +2481,18 @@ impl Service {
                     engine,
                     model: self.settings.model.clone(),
                     staged_model: None,
-                })?;
+                }, SpeechChange::Engine)?;
             }
             Request::SelectSpeechModel(model) => self.configure_speech(SpeechPaths {
                 engine: self.settings.engine.clone(),
                 model: Some(model),
                 staged_model: None,
-            })?,
+            }, SpeechChange::Model)?,
             Request::SelectCopiedSpeechModel(staged, destination) => self.configure_speech(SpeechPaths {
                 engine: self.settings.engine.clone(),
                 model: Some(destination),
                 staged_model: Some(staged),
-            })?,
+            }, SpeechChange::Model)?,
             Request::SpeechConfigured(result) => {
                 self.configuring = false;
                 self.save_speech(result?)?;

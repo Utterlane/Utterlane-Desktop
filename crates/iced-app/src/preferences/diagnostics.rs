@@ -398,10 +398,12 @@ mod tests {
             log.observe(&active(true));
             log.observe(&Update::Meter {
                 levels: vec![254],
+                sequence: 1,
                 warning: Some("private warning".into()),
             });
             log.observe(&Update::Meter {
                 levels: vec![],
+                sequence: 0,
                 warning: None,
             });
             log.observe(&Update::HudLive(

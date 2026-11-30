@@ -6,6 +6,7 @@ mod controls;
 mod focus;
 mod guide;
 mod home;
+pub(crate) const HOME_RECORD_ID: &str = "home-record";
 mod statistics;
 mod style;
 mod transcript;

@@ -1,10 +1,13 @@
 use super::*;
+use super::waveform::Waveform;
 use crate::workspace::{Action, action_button, named_action_button};
+use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer, widget::{Tree, tree}};
 use iced::widget::{
     button, column, container, mouse_area, pin, responsive, row, scrollable, sensor, space, stack,
     svg, text, tooltip,
 };
-use iced::{Border, Center, Color, Degrees, Fill, Length, Theme, color, gradient};
+use iced::{Border, Center, Color, Degrees, Fill, Length, Renderer, Theme, color, gradient};
+use renderer::Renderer as _;
 use std::sync::LazyLock;
 
 fn shape(fill: Color, radius: f32) -> container::Style {
@@ -73,24 +76,143 @@ fn gradient_bar(theme: &Theme) -> container::Style {
         .border(Border::default().rounded(16))
 }
 
-fn signal(levels: &[u8]) -> Element<'_, Message> {
-    responsive(move |size| {
-        let count = levels.len().min(64).min((size.width / 3.) as usize);
+struct Signal<'a> {
+    sequence: u64,
+    levels: &'a [u8],
+    animate: bool,
+}
+
+impl Widget<Message, Theme, Renderer> for Signal<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Waveform>()
+    }
+
+    fn state(&self) -> tree::State {
+        let mut waveform = Waveform::new(self.animate);
+        waveform.observe(self.sequence, self.levels, Instant::now());
+        tree::State::new(waveform)
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.state.downcast_mut::<Waveform>().observe(self.sequence, self.levels, Instant::now());
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Fill, Length::Fixed(22.))
+    }
+
+    fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::atomic(limits, Fill, 22.)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        _: Layout<'_>,
+        _: mouse::Cursor,
+        _: &Renderer,
+        _: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _: &Rectangle,
+    ) {
+        if let iced::Event::Window(window::Event::RedrawRequested(now)) = event
+            && tree.state.downcast_ref::<Waveform>().frame(*now).moving
+        {
+            // Only this window asks for animation. Do not publish an application message or busy-loop a software renderer.
+            shell.request_redraw_at(*now + Duration::from_millis(16));
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        _: &Theme,
+        _: &renderer::Style,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        _: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let count = 64.min((bounds.width / 3.) as usize);
         if count == 0 {
-            return space().into();
+            return;
         }
-        let mut bars = row![].width(Fill).align_y(Center);
-        for &level in &levels[levels.len() - count..] {
-            let peak = container(space())
-                .width(2)
-                .height((22. * f32::from(level.min(100)) / 100.).max(1.))
-                .style(|_| shape(Color::WHITE, 1.));
-            bars = bars.push(container(peak).center_x(Fill));
+        let step = bounds.width / count as f32;
+        let frame = tree.state.downcast_ref::<Waveform>().frame(Instant::now());
+        for age in 0..count {
+            let Some(level) = frame.at_age(age) else { break };
+            let height = (bounds.height * level / 100.).max(1.);
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle {
+                        x: bounds.x + bounds.width - step * (age as f32 + 0.5) - 1.,
+                        y: bounds.y + (bounds.height - height) * 0.5,
+                        width: 2.,
+                        height,
+                    },
+                    border: Border::default().rounded(1.),
+                    ..renderer::Quad::default()
+                },
+                Color::WHITE,
+            );
         }
-        container(bars).center_y(Fill).into()
-    })
-    .height(22)
-    .into()
+    }
+}
+
+#[cfg(test)]
+mod waveform_widget_tests {
+    use super::*;
+    use iced::advanced::{clipboard, renderer::Headless};
+    use iced::{Font, Pixels, window::RedrawRequest};
+
+    #[test]
+    fn visible_waveform_draws_measured_columns_and_requests_frames_only_until_settled() {
+        let mut signal = Signal { sequence: 4, levels: &[20, 40, 60, 80], animate: true };
+        let mut tree = Tree::new(&signal as &dyn Widget<Message, Theme, Renderer>);
+        let size = Size::new(192., 22.);
+        let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+        let node = signal.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+        let viewport = Rectangle::with_size(size);
+        let now = Instant::now();
+        let waveform = tree.state.downcast_mut::<Waveform>();
+        waveform.observe(6, &[20, 40, 60, 80, 100, 50], now);
+        for (offset, animate) in [(32, true), (240, false)] {
+            let at = now + Duration::from_millis(offset);
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            signal.update(
+                &mut tree,
+                &iced::Event::Window(window::Event::RedrawRequested(at)),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+            assert_eq!(
+                shell.redraw_request(),
+                if animate { (at + Duration::from_millis(16)).into() } else { RedrawRequest::Wait },
+            );
+            assert!(messages.is_empty());
+        }
+        for dark in [false, true] {
+            renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+            signal.draw(
+                &tree,
+                &mut renderer,
+                &theme(dark),
+                &renderer::Style::default(),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &viewport,
+            );
+            let pixels = renderer.screenshot(Size::new(192, 22), 1., Color::BLACK);
+            assert!(pixels.chunks_exact(4).any(|pixel| pixel == [255, 255, 255, 255]));
+        }
+    }
 }
 
 fn edges(size: Size) -> [(window::Direction, Rectangle, mouse::Interaction); 8] {
@@ -187,10 +309,20 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         } else {
             ("Start recording", w.can_start.then_some(Message::HudStart))
         };
-        let record = tool(record, label, action, width);
+        let record = hint(named_action_button(
+            RECORD_ID,
+            button(container(record).center_x(Fill).center_y(Fill))
+                .padding(0).width(width).height(28).style(button::text),
+            action,
+        ), label);
         let mode=action_button(button(text(&w.mode).size(12).color(Color::WHITE)).padding([1,3]).style(button::text),
              (!w.can_stop).then_some(event(Event::ToggleModes)));
-        let wave=container(row![signal(if w.active {&app.levels} else {&[]}),mode].align_y(Center).spacing(4))
+        let signal = if w.active {
+            Signal { sequence: app.meter_sequence, levels: &app.levels, animate: app.animate_meter }
+        } else {
+            Signal { sequence: 0, levels: &[], animate: app.animate_meter }
+        };
+        let wave=container(row![Element::new(signal),mode].align_y(Center).spacing(4))
             .padding([0,6]).width(Fill).height(28).align_y(Center).style(gradient_bar);
         let recents=icon!(include_bytes!("../../workspace/assets/history.svg").as_slice(),ink);
         let settings=icon!(include_bytes!("../../workspace/assets/settings.svg").as_slice(),ink);

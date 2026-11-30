@@ -107,13 +107,15 @@ fn old_audio_is_not_reported_as_a_current_signal() {
     let mut meter = meter::Meter::default();
     meter.observe(format, &[1000; 65], then);
     meter.observe(format, &[i16::MIN], then);
-    let levels = meter.history.levels_at(then);
+    let (before_gap, levels) = meter.history.snapshot(then);
+    assert_eq!(before_gap, 66);
     assert_eq!(levels.len(), 64);
     assert_eq!(levels[63], 100);
     assert!(
         meter
             .history
-            .levels_at(then + Duration::from_secs(2))
+            .snapshot(then + Duration::from_secs(2))
+            .1
             .is_empty()
     );
     // After a gap, old loud history must not mask new low input. A single full-scale impulse in four samples is half-scale RMS, not a full-scale sustained signal.
@@ -123,7 +125,9 @@ fn old_audio_is_not_reported_as_a_current_signal() {
         channels: 1,
     };
     meter.observe(next_format, &[i16::MIN, 0, 0, 0], later);
-    assert_eq!(meter.history.levels_at(later), [90]);
+    let (after_gap, levels) = meter.history.snapshot(later);
+    assert_eq!(levels, [90]);
+    assert!(after_gap > before_gap + 64);
 }
 
 #[test]

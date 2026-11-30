@@ -18,6 +18,7 @@ pub(super) struct History {
     // Most recent level is at the end. Shifting 64 bytes 40 times/s keeps snapshots cheap and ordered.
     levels: [u8; WINDOWS],
     valid: usize,
+    sequence: u64,
     measured: Option<Instant>,
 }
 
@@ -26,20 +27,21 @@ impl Default for History {
         Self {
             levels: [0; WINDOWS],
             valid: 0,
+            sequence: 0,
             measured: None,
         }
     }
 }
 
 impl History {
-    pub(super) fn levels_at(&self, now: Instant) -> Vec<u8> {
+    pub(super) fn snapshot(&self, now: Instant) -> (u64, Vec<u8>) {
         if self
             .measured
             .is_some_and(|at| now.saturating_duration_since(at) < FRESH_FOR)
         {
-            self.levels[WINDOWS - self.valid..].to_vec()
+            (self.sequence, self.levels[WINDOWS - self.valid..].to_vec())
         } else {
-            Vec::new()
+            (0, Vec::new())
         }
     }
 }
@@ -55,7 +57,10 @@ impl Meter {
             .last_block
             .is_some_and(|at| captured.saturating_duration_since(at) >= FRESH_FOR)
         {
+            // Leave a break in the observation clock even if the reader did not see an empty snapshot during the gap.
+            let sequence = self.history.sequence + WINDOWS as u64;
             *self = Self::default();
+            self.history.sequence = sequence;
         }
         self.last_block = Some(captured);
         let window = u64::from(format.sample_rate.div_ceil(40)) * u64::from(format.channels);
@@ -74,6 +79,7 @@ impl Meter {
                 self.history.levels.rotate_left(1);
                 self.history.levels[WINDOWS - 1] = level;
                 self.history.valid = (self.history.valid + 1).min(WINDOWS);
+                self.history.sequence += 1;
                 self.history.measured = Some(captured);
                 self.samples = 0;
                 self.squared_sum = 0.0;

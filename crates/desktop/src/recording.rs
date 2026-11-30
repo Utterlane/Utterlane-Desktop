@@ -8,7 +8,7 @@ pub mod tracks;
 pub mod transient;
 
 use crate::{
-    live::{Live, LiveMonitor, LivePhase},
+    live::{Live, LiveMonitor},
     transcription::EngineSelection,
 };
 use capture_store::{PcmFormat, Record, Recorder, State, Store, Summary, Tail};
@@ -232,7 +232,7 @@ pub fn recording_warning(
     elapsed: Duration,
     last_word: Option<Duration>,
     levels: &[u8],
-    phase: Option<LivePhase>,
+    wordless_decode: bool,
 ) -> Option<RecordingWarning> {
     // Missing or stale samples are not evidence of silence. Wait for 300 ms of measurements so ordinary short gaps do not flash a warning.
     let recent = levels.get(levels.len().checked_sub(12)?..)?;
@@ -243,14 +243,15 @@ pub fn recording_warning(
         }
         return Some(RecordingWarning::LowVolume);
     }
-    // While the engine is preparing, busy or failed, its real stage is the useful explanation.
-    (overdue && phase == Some(LivePhase::Ready)).then_some(RecordingWarning::NoWords)
+    // Audio may still be accumulating before the first inference. Report missing words only after the engine has actually returned an empty result.
+    (overdue && wordless_decode).then_some(RecordingWarning::NoWords)
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RecordingAwareness {
     /// Up to 64 actual RMS levels, oldest first, in 0..=100 (-60..0 dBFS). Empty means no fresh observation.
     pub levels: Vec<u8>,
+    pub sequence: u64,
     pub warning: Option<RecordingWarning>,
 }
 
@@ -553,14 +554,14 @@ impl RunningTake {
         if matches!(self.status(), InputStatus::Failed(_)) {
             return RecordingAwareness::default();
         }
-        let levels = self.input.levels();
+        let (sequence, levels) = self.input.meter_snapshot();
         let warning = recording_warning(
             self.words.start().elapsed(),
             self.words.last_word(),
             &levels,
-            self.live.as_ref().map(LiveMonitor::phase),
+            self.live.as_ref().is_some_and(LiveMonitor::has_wordless_decode),
         );
-        RecordingAwareness { levels, warning }
+        RecordingAwareness { levels, sequence, warning }
     }
 
     /// Poll even while hidden or disabled. Stop consumes the take and its timer. Missed hours yield a single current hour, without transcript content.
@@ -634,14 +635,22 @@ mod awareness_tests {
 
     #[test]
     fn audible_input_without_words_is_not_reported_as_microphone_silence() {
-        let warning = recording_warning(Duration::from_secs(5), None, &[80; 12], Some(LivePhase::Ready)).unwrap();
+        let warning = recording_warning(Duration::from_secs(5), None, &[80; 12], true).unwrap();
         assert!(!warning.message().contains("No sound detected"));
+    }
+
+    #[test]
+    fn a_long_first_audio_window_should_not_be_mistaken_for_a_wordless_decode() {
+        assert_eq!(
+            recording_warning(Duration::from_secs(11), None, &[80; 12], false),
+            None,
+        );
     }
 
     #[test]
     fn only_new_words_reset_the_deadline_and_only_measured_quiet_triggers_low_volume() {
         let secs = Duration::from_secs;
-        let warning = |time, last, levels: &[u8]| recording_warning(time, last, levels, Some(LivePhase::Ready));
+        let warning = |time, last, levels: &[u8]| recording_warning(time, last, levels, true);
         assert_eq!(warning(secs(4), None, &[0; 12]), None);
         assert_eq!(
             warning(secs(5), None, &[100; 12]),
@@ -658,9 +667,6 @@ mod awareness_tests {
             warning(secs(10), Some(secs(5)), &[100; 12]),
             Some(RecordingWarning::NoWords)
         );
-        for phase in [LivePhase::Preparing, LivePhase::Recognizing, LivePhase::Failed] {
-            assert_eq!(recording_warning(secs(5), None, &[80; 12], Some(phase)), None);
-        }
     }
 
     #[test]

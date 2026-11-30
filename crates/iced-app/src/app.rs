@@ -12,6 +12,16 @@ use utterlane_controller::service::{self, CaptureOrigin, RecordingSetup, Request
 use utterlane_desktop::{app_data::AppData, notes::Destination};
 use workspace::{Action, Page};
 
+const RECORDING_SETUP_CANCEL: &str = "recording-setup-cancel";
+const RECORDING_SETUP_OPEN: &str = "recording-setup-open";
+
+struct RecordingSetupDialog {
+    id: window::Id,
+    issue: RecordingSetup,
+    origin: CaptureOrigin,
+    open_focused: bool,
+}
+
 pub(crate) mod hud;
 #[cfg(target_os = "macos")]
 mod mac_hud;
@@ -297,10 +307,11 @@ pub struct App {
     main: window::Id,
     hud: Option<window::Id>,
     hud_state: hud::State,
+    animate_meter: bool,
     #[cfg(target_os = "macos")]
     mac_hud: Option<mac_hud::FloatingPanel>,
     settings: Option<window::Id>,
-    recording_setup: Option<(window::Id, RecordingSetup)>,
+    recording_setup: Option<RecordingSetupDialog>,
     picker: Option<window::Id>,
     picker_target: Option<Target>,
     picker_global: bool,
@@ -324,6 +335,7 @@ pub struct App {
     pub caption: String,
     pub caption_status: String,
     pub levels: Vec<u8>,
+    meter_sequence: u64,
     pub warning: Option<String>,
     pub reminder: Option<u64>,
     reminder_client: Option<platform_actions::reminders::Client>,
@@ -387,6 +399,7 @@ impl App {
                 main,
                 hud: None,
                 hud_state: hud::State::default(),
+                animate_meter: hud::meter_animation_enabled(),
                 #[cfg(target_os = "macos")]
                 mac_hud: None,
                 settings: None,
@@ -414,6 +427,7 @@ impl App {
                 caption: String::new(),
                 caption_status: String::new(),
                 levels: vec![],
+                meter_sequence: 0,
                 warning: None,
                 reminder: None,
                 reminder_client: None,
@@ -490,7 +504,7 @@ impl App {
         workspace::theme(self.dark())
     }
     fn title(&self, id: window::Id) -> String {
-        if self.recording_setup.is_some_and(|(dialog, _)| dialog == id) {
+        if self.recording_setup.as_ref().is_some_and(|dialog| dialog.id == id) {
             "Utterlane · Recording setup required".into()
         } else if self.hud == Some(id) {
             "Utterlane · Floating controls".into()
@@ -545,23 +559,28 @@ impl App {
         ])
     }
     fn view(&self, id: window::Id) -> Element<'_, Message> {
-        if let Some((dialog, setup)) = self.recording_setup
-            && id == dialog
+        if let Some(dialog) = &self.recording_setup
+            && id == dialog.id
         {
             use iced::widget::{button, column, container, row, text};
-            let action = match setup {
+            let action = match dialog.issue {
                 RecordingSetup::EngineUnavailable => "Open Engine",
                 _ => "Open Models",
             };
-            let close = workspace::action_button(button("Cancel"), Some(Message::Close(id)));
-            let settings = workspace::action_button(
-                button(action).style(button::primary),
+            let close = workspace::named_action_button(
+                RECORDING_SETUP_CANCEL,
+                button("Cancel").padding([7, 12]).style(button::secondary),
+                Some(Message::Close(id)),
+            );
+            let settings = workspace::named_action_button(
+                RECORDING_SETUP_OPEN,
+                button(action).padding([7, 12]).style(button::primary),
                 Some(Message::OpenRecordingSetup),
             );
             return container(
                 column![
                     text("Recording setup required").size(22),
-                    text(setup.message()),
+                    text(dialog.issue.message()),
                     row![close, settings].spacing(8),
                 ]
                 .spacing(15),
@@ -686,14 +705,14 @@ impl App {
         self.settings = Some(id);
         open.discard()
     }
-    fn show_recording_setup(&mut self, setup: RecordingSetup) -> Task<Message> {
+    fn show_recording_setup(&mut self, setup: RecordingSetup, origin: CaptureOrigin) -> Task<Message> {
         self.workspace.notice = setup.message().into();
         if self.quitting {
             return Task::none();
         }
-        if let Some((id, _)) = self.recording_setup {
-            self.recording_setup = Some((id, setup));
-            return window::gain_focus(id);
+        if let Some(dialog) = &mut self.recording_setup {
+            dialog.issue = setup;
+            return window::gain_focus(dialog.id);
         }
         let (id, open) = window::open(window::Settings {
             size: Size::new(460.0, 182.0),
@@ -703,8 +722,8 @@ impl App {
             resizable: false,
             ..Default::default()
         });
-        self.recording_setup = Some((id, setup));
-        open.discard()
+        self.recording_setup = Some(RecordingSetupDialog { id, issue: setup, origin, open_focused: false });
+        open.then(|_| iced::widget::operation::focus(RECORDING_SETUP_CANCEL))
     }
     fn open_picker(
         &mut self,
@@ -769,9 +788,16 @@ impl App {
         }
     }
     fn close(&mut self, id: window::Id) -> Task<Message> {
-        if self.recording_setup.is_some_and(|(dialog, _)| dialog == id) {
-            self.recording_setup = None;
-        } else if self.settings == Some(id) {
+        if self.recording_setup.as_ref().is_some_and(|dialog| dialog.id == id) {
+            let dialog = self.recording_setup.take().unwrap();
+            let restore = match dialog.origin {
+                CaptureOrigin::Home => Some(workspace::HOME_RECORD_ID),
+                CaptureOrigin::Hud => Some(hud::RECORD_ID),
+                CaptureOrigin::Shortcut => None,
+            };
+            return window::close(id).chain(restore.map_or_else(Task::none, iced::widget::operation::focus));
+        }
+        if self.settings == Some(id) {
             self.prefs.cancel_model_import();
             self.model_picker = None;
             self.settings = None;
@@ -838,8 +864,9 @@ impl App {
                     self.workspace.route_name = routes;
                 }
             }
-            Update::Meter { levels, warning } => {
+            Update::Meter { levels, sequence, warning } => {
                 self.levels = levels;
+                self.meter_sequence = sequence;
                 self.warning = warning;
             }
             Update::HourlyReminder(hour) => {
@@ -852,7 +879,7 @@ impl App {
                 }
             }
             Update::Notice(text) => self.workspace.notice = text,
-            Update::RecordingSetupRequired(setup) => return self.show_recording_setup(setup),
+            Update::RecordingSetupRequired { setup, origin } => return self.show_recording_setup(setup, origin),
             Update::SkippedImports(reasons) => {
                 self.skipped_imports = reasons;
                 self.skipped_import_page = 0;
@@ -1473,6 +1500,17 @@ impl App {
             Message::Key(id, key, mods) => {
                 if let Some(task) = self.hud_key(id,&key,mods) { return task; }
                 if key == keyboard::Key::Named(keyboard::key::Named::Tab) {
+                    if let Some(dialog) = &mut self.recording_setup
+                        && dialog.id == id
+                    {
+                        // Iced's default focus traversal includes other open windows. Keep this dialog's two keyboard actions local.
+                        dialog.open_focused = !dialog.open_focused;
+                        return iced::widget::operation::focus(if dialog.open_focused {
+                            RECORDING_SETUP_OPEN
+                        } else {
+                            RECORDING_SETUP_CANCEL
+                        });
+                    }
                     let focus = if mods.shift() {
                         iced::widget::operation::focus_previous()
                     } else {
@@ -1498,12 +1536,12 @@ impl App {
             }
             Message::Workspace(action) => return self.workspace_action(action),
             Message::OpenRecordingSetup => {
-                if let Some((id, issue)) = self.recording_setup {
-                    self.prefs.show(match issue {
+                if let Some(dialog) = self.recording_setup.take() {
+                    self.prefs.show(match dialog.issue {
                         RecordingSetup::EngineUnavailable => preferences::Section::Engine,
                         _ => preferences::Section::Models,
                     });
-                    return self.close(id).chain(self.open_settings());
+                    return window::close(dialog.id).chain(self.open_settings());
                 }
             }
             Message::Preferences(msg) => match self.prefs.update(msg, &self.root) {

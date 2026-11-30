@@ -281,14 +281,14 @@ impl TransientLecture {
         if matches!(input.status(), InputStatus::Failed(_)) {
             return RecordingAwareness::default();
         }
-        let levels = input.levels();
+        let (sequence, levels) = input.meter_snapshot();
         let warning = recording_warning(
             self.started.elapsed(),
             self.primary.words.last_word(),
             &levels,
-            self.primary.monitor.as_ref().map(LiveMonitor::phase),
+            self.primary.monitor.as_ref().is_some_and(LiveMonitor::has_wordless_decode),
         );
-        RecordingAwareness { levels, warning }
+        RecordingAwareness { levels, sequence, warning }
     }
 
     pub fn take_hourly_reminder(&mut self, enabled: bool) -> Option<u64> {

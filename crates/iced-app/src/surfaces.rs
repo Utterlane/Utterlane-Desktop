@@ -34,6 +34,9 @@ pub fn main_body<'a>(app: &'a App, body: Element<'a,Message>) -> Element<'a,Mess
             crate::preferences::Message::Reminder(crate::preferences::ReminderAction::DismissTest)
         ))].spacing(6));
     }
+    if app.workspace.active && !app.caption_status.is_empty() && app.workspace.home_status != app.caption_status {
+        top = top.push(text(&app.caption_status).size(13));
+    }
     if let Some(warning)=&app.warning {top=top.push(text(warning).size(13));}
     let r = &app.recovery;
     if !r.id.is_empty() {

@@ -47,7 +47,7 @@ fn unconfigured_start_does_not_open_an_input_route() {
             session.tx.send(request).unwrap();
             session.until(|event| match event {
                 Update::Capture { can_stop: true, .. } => panic!("missing speech setup opened an input route"),
-                Update::RecordingSetupRequired(actual) => {
+                Update::RecordingSetupRequired { setup: actual, .. } => {
                     assert_eq!(actual, reason);
                     true
                 }
@@ -56,6 +56,35 @@ fn unconfigured_start_does_not_open_an_input_route() {
         }
         assert!(recording::discover(root.path()).unwrap().is_empty());
     }
+}
+
+#[test]
+fn reselecting_speech_components_works_when_both_saved_paths_have_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let missing_engine = root.join("old-engine.exe");
+    let missing_model = root.join("old-model.gguf");
+    Settings {
+        engine: Some(missing_engine.clone()),
+        model: Some(missing_model.clone()),
+        ..Settings::default()
+    }.save(root).unwrap();
+    let model = root.join("new-model.gguf");
+    let mut header = b"GGUF".to_vec();
+    header.extend(3u32.to_le_bytes());
+    header.extend(1u64.to_le_bytes());
+    header.extend(1u64.to_le_bytes());
+    fs::write(&model, header).unwrap();
+    let session = Session::open(root);
+    session.until(|event| matches!(event, Update::Ready));
+    session.tx.send(Request::SelectSpeechModel(model.clone())).unwrap();
+    session.until(|event| match event {
+        Update::Options { model: Some(active), .. } if active == model => true,
+        Update::Notice(message) if message.starts_with("Checking") => false,
+        Update::Notice(message) => panic!("the old engine blocked model repair: {message}"),
+        _ => false,
+    });
+    assert_eq!(Settings::load(root).unwrap().engine, Some(missing_engine));
 }
 
 #[test]

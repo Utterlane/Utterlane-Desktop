@@ -31,6 +31,7 @@ from owned_window import Driver, assert_private, desktop_name, until
 
 HOME = "Utterlane · Home"
 SETTINGS = "Utterlane · Settings"
+RECORDING_SETUP = "Utterlane · Recording setup required"
 TAKE = "gui-recovery"
 WORDS = "Amber river meets silver lake"
 PROBE_TITLE = "Utterlane Iced harness probe"
@@ -121,6 +122,9 @@ def drive(name, pid, phase, directory, ocr):
             d.observe(hwnd, title, "probe-key", "light", ["Escape received"])
             return
 
+        if phase.endswith("-setup"):
+            return check_recording_setup(d, hwnd, phase.removesuffix("-setup"))
+
         # Only the displayed committed sentence and frame count witness recognition of this particular journal.
         evidence = ["Home", "Interrupted take", "20000 frames", "16000 Hz", "Engine and Models", WORDS, "Keep for later"]
         seen = d.observe(hwnd, HOME, "home-recovery", phase, evidence)
@@ -157,6 +161,20 @@ def drive(name, pid, phase, directory, ocr):
             raise
 
 
+def check_recording_setup(d, home, theme):
+    action = "Open Models" if theme == "light" else "Open Engine"
+    expected = "Selected local model" if theme == "light" else "CrispASR"
+    # The route name comes from the controller, so use it to gate the first tab traversal.
+    seen = d.observe(home, HOME, "home-initial", theme, ["Start recording", "QA unavailable"])
+    d.keyboard_activate(home, HOME, seen["Start recording"], theme, "start-unconfigured")
+    setup = d.window(RECORDING_SETUP)
+    seen = d.observe(setup, RECORDING_SETUP, "setup-initial", theme, ["Recording setup required", action])
+    d.keyboard_activate(setup, RECORDING_SETUP, seen[action], theme, "open-setup-settings")
+    settings = d.window(SETTINGS)
+    d.observe(settings, SETTINGS, "setup-settings", theme, [expected])
+    d.dismiss_on_escape(settings, SETTINGS)
+
+
 def run_phase(exe, ocr, desktop, scratch, phase):
     directory = scratch / phase
     directory.mkdir()
@@ -164,6 +182,24 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         encoded = base64.b64encode(PROBE.encode("utf-16le")).decode()
         command = [shell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+    elif phase.endswith("-setup"):
+        data = directory / "workspace"
+        data.mkdir()
+        theme = phase.removesuffix("-setup")
+        settings = {
+            "onboarding_complete": True, "keep_history": True, "keep_audio": False,
+            "auto_hud": False, "start_cue": False,
+            # Defense in depth: no capture route can resolve to a real input, even if the preflight regresses.
+            "microphone": "QA unavailable " + uuid.uuid4().hex[:8],
+            "engine": str(data / "missing-crispasr.exe"),
+        }
+        if theme == "dark":
+            model = data / "fixture.gguf"
+            model.write_bytes(b"this file must not be loaded")
+            settings["model"] = str(model)
+        (data / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+        (data / "ui-preferences.json").write_text(json.dumps({"appearance": theme}), encoding="utf-8")
+        command = [exe, "--data-dir", data, "--no-shortcuts", "--no-tray"]
     else:
         data = directory / "workspace"
         data.mkdir()
@@ -192,7 +228,11 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         print(f"CLOSE pid={pid} exit=0", flush=True)
         if not driver_ok:
             raise RuntimeError(f"{phase}: driver failed; inspect {directory}")
-    if phase != "probe":
+    if phase.endswith("-setup"):
+        if list(data.glob("capture-*")) or any((data / "transcription-jobs").glob("*/job.json")):
+            raise RuntimeError("Blocked recording produced a capture journal or speech job")
+        print("SETUP opened the correct Settings section without opening a capture", flush=True)
+    elif phase != "probe":
         # Reviewing an item may take it out of the deferred set. Check persistence immediately after the defer action (in the driver) and check source integrity after ordinary close here.
         if journal.read_bytes() != original:
             raise RuntimeError(f"{phase}: interrupted PCM or committed transcript changed")
@@ -208,7 +248,10 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--self-test", action="store_true", help="exercise isolation, pixel capture, OCR, targeted click and close on an owned WinForms probe")
     mode.add_argument("exe", nargs="?", type=Path)
+    parser.add_argument("--recording-setup", action="store_true", help="exercise missing model and engine dialogs with an unavailable input")
     args = parser.parse_args()
+    if args.self_test and args.recording_setup:
+        parser.error("--recording-setup needs an app executable")
     exe = args.exe.resolve() if args.exe else None
     if exe and not exe.is_file():
         parser.error(f"missing Iced executable: {exe}")
@@ -232,7 +275,10 @@ def main():
         assert_private(name)
         print(f"PRIVATE desktop={name} scratch={scratch}", flush=True)
         failures = []
-        for phase in (["probe"] if args.self_test else ["light", "dark"]):
+        phases = ["probe"] if args.self_test else ["light", "dark"]
+        if args.recording_setup:
+            phases = ["light-setup", "dark-setup"]
+        for phase in phases:
             try:
                 run_phase(exe, ocr, name, scratch, phase)
             except RuntimeError as exc:

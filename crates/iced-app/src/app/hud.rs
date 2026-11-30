@@ -4,11 +4,28 @@ use iced::{Element, Point, Rectangle, Size, Task, Vector, keyboard, mouse, windo
 use std::time::{Duration, Instant};
 
 mod view;
+mod waveform;
 pub(crate) use view::view;
 #[cfg(test)]
 mod tests;
 
+pub(super) fn meter_animation_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+        };
+        let mut enabled: i32 = 1;
+        // The read-only system query writes one Win32 BOOL to this local value.
+        unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut enabled as *mut i32).cast(), 0); }
+        enabled != 0
+    }
+    #[cfg(not(windows))]
+    true
+}
+
 const GRIP: &str = "floating-controls-grip";
+pub(super) const RECORD_ID: &str = "floating-controls-record";
 const GRACE: Duration = Duration::from_millis(350);
 
 #[derive(Clone, Copy, Debug)]

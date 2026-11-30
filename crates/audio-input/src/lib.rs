@@ -135,14 +135,19 @@ impl InputSession {
 
     /// Up to 64 measured 25 ms RMS levels, oldest first. 0..100 maps -60..0 dBFS; no fresh accepted PCM returns an empty vector, measured silence returns zeroes.
     pub fn levels(&self) -> Vec<u8> {
+        self.meter_snapshot().1
+    }
+
+    /// The observation number of the newest level and its chronological history. An empty snapshot has no current observation.
+    pub fn meter_snapshot(&self) -> (u64, Vec<u8>) {
         if self.state.error().is_some() {
-            return Vec::new();
+            return (0, Vec::new());
         }
         self.state
             .levels
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .levels_at(Instant::now())
+            .snapshot(Instant::now())
     }
 
     /// Stop native delivery, drain the queued prefix in order and join the consumer. Run off the UI thread: this waits for in-flight writes and cannot interrupt a stalled consumer.
