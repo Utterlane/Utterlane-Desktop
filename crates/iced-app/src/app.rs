@@ -286,7 +286,6 @@ pub(crate) enum ModelTarget {
     Speech,
     CheckingCopiedSpeech,
     Speaker,
-    SaveOnly,
 }
 
 #[derive(Clone, Debug)]
@@ -1352,30 +1351,20 @@ impl App {
                 let progress = |p| {
                     let _ = tx.try_send(p);
                 };
-                let (target, result) = match action {
-                    ModelAction::Download(id) => {
-                        let target = if local_asr::MODEL_CATALOG.iter().any(|entry| {
-                            entry.id == id && entry.kind == local_asr::ModelKind::Speaker
-                        }) {
-                            ModelTarget::SaveOnly
-                        } else {
-                            ModelTarget::Speech
-                        };
-                        (target, models::install(&dir, &id, None, progress).map(Some))
+                let acquired = match action {
+                    ModelAction::Download(id) => models::download_model(&dir, &id, progress),
+                    ModelAction::Import(model, storage) => models::import_local(&dir, &model, storage, progress),
+                };
+                let (target, result) = match acquired {
+                    Ok(models::AcquiredModel::Speech(path)) => (ModelTarget::Speech, Ok(Some(path))),
+                    Ok(models::AcquiredModel::Speaker(path)) => (ModelTarget::Speaker, Ok(Some(path))),
+                    Ok(models::AcquiredModel::CopiedSpeech(staged, destination)) => {
+                        let result = service.send(Request::SelectCopiedSpeechModel(staged, destination.clone()))
+                            .map(|()| Some(destination))
+                            .map_err(|_| io::Error::other("Speech settings are unavailable."));
+                        (ModelTarget::CheckingCopiedSpeech, result)
                     }
-                    ModelAction::Import(model, storage) => {
-                        match models::import_local(&dir, &model, storage, progress) {
-                            Ok(models::ImportedModel::Speech(path)) => (ModelTarget::Speech, Ok(Some(path))),
-                            Ok(models::ImportedModel::CopiedSpeech(staged, destination)) => {
-                                let result = service.send(Request::SelectCopiedSpeechModel(staged, destination.clone()))
-                                    .map(|()| Some(destination))
-                                    .map_err(|_| io::Error::other("Speech settings are unavailable."));
-                                (ModelTarget::CheckingCopiedSpeech, result)
-                            }
-                            Ok(models::ImportedModel::Speaker(path)) => (ModelTarget::Speaker, Ok(Some(path))),
-                            Err(error) => (ModelTarget::Speech, Err(error)),
-                        }
-                    }
+                    Err(error) => (ModelTarget::Speech, Err(error)),
                 };
                 (target, result.map_err(|e| e.to_string()))
             },
@@ -1868,9 +1857,6 @@ impl App {
                     }
                     (ModelTarget::Speech, Ok(Some(path))) => self.send(Request::SelectSpeechModel(path)),
                     (ModelTarget::CheckingCopiedSpeech, Ok(Some(_))) => {}
-                    (ModelTarget::SaveOnly, Ok(Some(_))) => self.prefs.observe(&Update::Notice(
-                        "Speaker model saved. Choose it under Local speaker model when ready.".into(),
-                    )),
                     (_, Ok(None)) => self
                         .prefs
                         .observe(&Update::Notice("Model selection canceled.".into())),

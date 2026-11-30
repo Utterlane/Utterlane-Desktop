@@ -493,7 +493,7 @@ impl Preferences {
                             self.writable == Some(true)
                         ),
                         action(
-                            if speaker { "Download this model…" } else { "Download and select…" },
+                            "Download and select…",
                             Message::DownloadModel(entry.id.clone()),
                             self.writable == Some(true)
                         )
