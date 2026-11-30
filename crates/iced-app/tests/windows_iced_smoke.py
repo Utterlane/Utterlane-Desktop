@@ -212,7 +212,10 @@ def check_storage(d, home, theme):
 def check_quit(d, home, theme):
     # Find the logoff icon relative to its persistent footer label, then verify
     # that this exact point opens the named confirmation rather than exiting.
-    local = d.observe(home, HOME, "quit-sidebar", theme, ["Local workspace"])["Local workspace"]
+    # The controller's initial options can reflow Home after its first frame.
+    # Establish readiness before starting keyboard traversal.
+    seen = d.observe(home, HOME, "quit-sidebar", theme, ["Local workspace", "default microphone"])
+    local = seen["Local workspace"]
     x, y = local[0]
     dpi = ctypes.windll.user32.GetDpiForWindow(home) / 96
     quit_button = [(round(194 * dpi), y)]
