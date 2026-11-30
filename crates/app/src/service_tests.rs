@@ -1519,6 +1519,85 @@ fn configure_synthetic_frame_counter(root: &Path) -> EngineSelection {
 }
 
 #[test]
+fn completed_lecture_meeting_and_notes_follow_independent_history_retention() {
+    use utterlane_desktop::{
+        notes::{self, Destination, NotesPreferences},
+        recording::tracks::release,
+        retention,
+    };
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let engine = configure_synthetic_frame_counter(sandbox.path());
+    for mode in ["lecture", "meeting", "notes"] {
+        for (keep_text, keep_audio) in [(true, false), (false, true), (true, true)] {
+            let take = format!("{mode}-v2-42");
+            let root = sandbox.path().join(format!("{mode}-{keep_text}-{keep_audio}"));
+            fs::create_dir(&root).unwrap();
+            let settings = Settings {
+                engine: Some(engine.executable.clone()),
+                model: Some(engine.model.clone()),
+                keep_history: keep_text,
+                keep_audio,
+                ..Settings::default()
+            };
+            settings.save(&root).unwrap();
+            let notebook = root.join("test.md");
+            if mode == "notes" {
+                fs::write(&notebook, "Existing note").unwrap();
+                let prefs = NotesPreferences::selected(
+                    Destination::Notebook(notebook.clone()),
+                    String::new(),
+                    "\n".into(),
+                ).unwrap();
+                notes::prepare(&root, &take, std::time::SystemTime::now(), &prefs).unwrap();
+            }
+            let policy = settings.retention_policy(mode == "lecture");
+            release::synthetic_stopped_take(&root, &take, policy);
+
+            let session = Session::open(&root);
+            session.until(|event| matches!(event, Update::Ready));
+            session.until(|event| matches!(event, Update::Recovery { id, can_transcribe: true, .. } if id == take));
+            session.tx.send(Request::Transcribe(take.clone())).unwrap();
+            session.until(|event| matches!(event, Update::Notice(message) if
+                if mode == "notes" { message.starts_with("Note delivered to ") } else { message.starts_with("Transcript ready ") }
+            ));
+            drop(session);
+
+            let id = format!("take-{take}");
+            let now = crate::history::now();
+            let assets = retention::status(&root, &id, now).unwrap().unwrap();
+            assert_eq!(assets.has_text, keep_text, "{mode}");
+            assert_eq!(!assets.audio_tracks.is_empty(), keep_audio, "{mode}");
+            assert_eq!(
+                retention::read_text(&root, &id, now).unwrap().map(|result| result.corrected),
+                keep_text.then(|| "3 frames ending in 4".to_owned()),
+                "{mode}",
+            );
+            let reopened = Session::open(&root);
+            reopened.until(|event| matches!(event, Update::Ready));
+            reopened.tx.send(Request::SearchHistory {
+                request_id: 42,
+                query: "frames ending".into(),
+                offset: 0,
+                limit: 8,
+                imports_only: false,
+            }).unwrap();
+            reopened.until(|event| match event {
+                Update::HistoryPage { request_id: 42, rows, unavailable: 0, .. } => {
+                    assert_eq!(rows.len(), usize::from(keep_text), "{mode}");
+                    assert!(rows.iter().all(|row| row.0 == id), "{mode}");
+                    true
+                }
+                _ => false,
+            });
+            if mode == "notes" {
+                assert_eq!(fs::read_to_string(&notebook).unwrap(), "Existing note\n3 frames ending in 4");
+            }
+        }
+    }
+}
+
+#[test]
 fn speech_choices_update_only_the_selected_path_and_reject_invalid_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

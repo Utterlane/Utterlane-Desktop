@@ -42,7 +42,10 @@ pub struct Settings {
     pub audio_retention: RetentionWindow,
     pub import_max_seconds: Option<f64>,
     pub import_max_mb: Option<f64>,
+    /// Older settings omitted these opt-ins or saved them as off. Do not broaden existing consent.
+    #[serde(default)]
     pub lecture_keep_transcript: bool,
+    #[serde(default)]
     pub lecture_keep_audio_tracks: bool,
     /// Retain older saved preferences. The process-per-call adapter always unloads immediately; it cannot honor a resident interval.
     pub idle_unload_minutes: Option<u32>,
@@ -72,8 +75,8 @@ impl Default for Settings {
             audio_retention: RetentionWindow::SevenDays,
             import_max_seconds: None,
             import_max_mb: None,
-            lecture_keep_transcript: false,
-            lecture_keep_audio_tracks: false,
+            lecture_keep_transcript: true,
+            lecture_keep_audio_tracks: true,
             idle_unload_minutes: Some(0),
             final_decode: false,
             vocabulary: Vec::new(),
@@ -149,6 +152,24 @@ mod tests {
         assert!(!settings.auto_paste);
         settings.save(root.path()).unwrap();
         assert!(!Settings::load(root.path()).unwrap().auto_paste);
+    }
+
+    #[test]
+    fn fresh_lecture_follows_global_retention_and_saved_lecture_opt_outs_stay_off() {
+        let root = tempfile::tempdir().unwrap();
+        let fresh = Settings::load(root.path()).unwrap();
+        assert_eq!(fresh.retention_policy(true).text, Some(RetentionWindow::ThirtyDays));
+        assert_eq!(fresh.retention_policy(true).audio, Some(RetentionWindow::SevenDays));
+        let path = root.path().join("settings.json");
+        for settings in [
+            br#"{"keep_history":true,"keep_audio":true}"#.as_slice(),
+            br#"{"keep_history":true,"keep_audio":true,"lecture_keep_transcript":false,"lecture_keep_audio_tracks":false}"#,
+        ] {
+            fs::write(&path, settings).unwrap();
+            let policy = Settings::load(root.path()).unwrap().retention_policy(true);
+            assert_eq!(policy.text, None);
+            assert_eq!(policy.audio, None);
+        }
     }
 
     #[test]

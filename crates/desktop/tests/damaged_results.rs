@@ -247,7 +247,7 @@ fn imported_results_restore_the_source_path_without_trusting_a_substitute_or_unv
 }
 
 #[test]
-fn cli_snapshots_the_recognition_language_and_retention_before_a_failed_first_run() {
+fn cli_snapshots_language_without_inventing_legacy_take_consent() {
     use utterlane_desktop::transcription::run_command;
     let sandbox = tempfile::tempdir().unwrap();
     let root = sandbox.path().canonicalize().unwrap();
@@ -274,6 +274,8 @@ fn cli_snapshots_the_recognition_language_and_retention_before_a_failed_first_ru
     .unwrap();
     assert_eq!(
         manifest["retention"],
-        serde_json::to_value(settings.retention_policy(true)).unwrap()
+        serde_json::json!({
+            "text": null, "audio": null, "import_max_seconds": null, "import_max_mb": null,
+        })
     );
 }

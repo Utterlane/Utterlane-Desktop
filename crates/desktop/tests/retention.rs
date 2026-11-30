@@ -244,6 +244,8 @@ fn lecture_choices_narrow_global_retention_and_live_audio_ignores_import_caps() 
     let mut settings = Settings {
         keep_audio: true,
         audio_retention: RetentionWindow::OneHour,
+        lecture_keep_transcript: false,
+        lecture_keep_audio_tracks: false,
         import_max_seconds: Some(0.0),
         import_max_mb: Some(0.0),
         ..Default::default()
