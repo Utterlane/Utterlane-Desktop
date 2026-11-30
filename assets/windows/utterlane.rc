@@ -1,0 +1,3 @@
+// SPDX-License-Identifier: Apache-2.0
+// Resource 1 is also the icon used by the native Windows tray.
+1 ICON "utterlane.ico"
