@@ -32,6 +32,8 @@ pub struct Settings {
     /// Preserve the original setting name and existing users' transcript opt-out.
     pub keep_history: bool,
     pub text_retention: RetentionWindow,
+    /// A legacy settings file with no audio choice keeps its original opt-out.
+    #[serde(default)]
     pub keep_audio: bool,
     pub audio_retention: RetentionWindow,
     pub import_max_seconds: Option<f64>,
@@ -60,9 +62,9 @@ impl Default for Settings {
             start_cue: true,
             auto_hud: true,
             keep_history: true,
-            text_retention: RetentionWindow::OneHour,
-            keep_audio: false,
-            audio_retention: RetentionWindow::OneHour,
+            text_retention: RetentionWindow::ThirtyDays,
+            keep_audio: true,
+            audio_retention: RetentionWindow::SevenDays,
             import_max_seconds: None,
             import_max_mb: None,
             lecture_keep_transcript: false,
@@ -123,5 +125,38 @@ impl Settings {
         #[cfg(unix)]
         fs::File::open(root)?.sync_all()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_workspaces_use_separate_text_and_audio_retention_defaults() {
+        let root = tempfile::tempdir().unwrap();
+        let policy = Settings::load(root.path()).unwrap().retention_policy(false);
+        assert_eq!(policy.text, Some(RetentionWindow::ThirtyDays));
+        assert_eq!(policy.audio, Some(RetentionWindow::SevenDays));
+    }
+
+    #[test]
+    fn existing_history_choices_and_legacy_audio_opt_out_are_preserved() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        fs::write(
+            &path,
+            br#"{"keep_history":true,"text_retention":"OneHour","keep_audio":false,"audio_retention":"OneDay"}"#,
+        )
+        .unwrap();
+        let saved = Settings::load(root.path()).unwrap();
+        assert_eq!(saved.retention_policy(false).text, Some(RetentionWindow::OneHour));
+        assert_eq!(saved.retention_policy(false).audio, None);
+        assert_eq!(saved.audio_retention, RetentionWindow::OneDay);
+
+        fs::write(&path, br#"{"keep_history":false}"#).unwrap();
+        let legacy = Settings::load(root.path()).unwrap().retention_policy(false);
+        assert_eq!(legacy.text, None);
+        assert_eq!(legacy.audio, None);
     }
 }

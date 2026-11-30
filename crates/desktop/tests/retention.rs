@@ -35,7 +35,7 @@ fn wave(root: &Path) -> std::path::PathBuf {
 }
 
 #[test]
-fn fresh_text_expires_on_disk_at_one_hour_without_touching_recovery_or_legacy() {
+fn one_hour_text_policy_expires_without_touching_recovery_or_legacy() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let captures = capture_store::Store::open(root).unwrap();
@@ -56,7 +56,12 @@ fn fresh_text_expires_on_disk_at_one_hour_without_touching_recovery_or_legacy() 
     fs::write(&legacy, b"legacy result").unwrap();
     let id = "take-dictation-new";
     let dir = job(root, id);
-    let policy = Settings::default().retention_policy(false);
+    let policy = Settings {
+        text_retention: RetentionWindow::OneHour,
+        keep_audio: false,
+        ..Default::default()
+    }
+    .retention_policy(false);
     retention::publish_result(root, id, policy, 100, &result()).unwrap();
     assert_eq!(
         retention::read_text(root, id, 3699).unwrap(),
@@ -238,6 +243,7 @@ fn lecture_choices_narrow_global_retention_and_live_audio_ignores_import_caps() 
     let root = root.path();
     let mut settings = Settings {
         keep_audio: true,
+        audio_retention: RetentionWindow::OneHour,
         import_max_seconds: Some(0.0),
         import_max_mb: Some(0.0),
         ..Default::default()
@@ -284,6 +290,7 @@ fn speaker_ranges_share_the_managed_text_deadline_and_cannot_be_republished() {
     let policy = Settings {
         keep_audio: true,
         audio_retention: RetentionWindow::Forever,
+        text_retention: RetentionWindow::OneHour,
         ..Default::default()
     }
     .retention_policy(false);

@@ -358,10 +358,11 @@ fn relaunch_offers_verified_audio_and_text_without_recognition_or_valid_preferen
 }
 
 #[test]
-fn history_off_never_enumerates_or_starts_microphone() {
+fn both_retention_switches_off_never_enumerates_or_starts_microphone() {
     let dir = tempfile::tempdir().unwrap();
     Settings {
         keep_history: false,
+        keep_audio: false,
         ..Settings::default()
     }
     .save(dir.path())
