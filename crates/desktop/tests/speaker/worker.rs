@@ -11,6 +11,7 @@ fn completed_managed_job_never_resurrects_expired_text_from_a_legacy_filename() 
         executable: temp.path().join("missing.exe"),
         model: temp.path().join("missing.gguf"),
         language: None,
+        resources: Default::default(),
     };
     let job = jobs.enqueue_take("expired", &selection).unwrap();
     let result = JobResult {
@@ -42,6 +43,7 @@ fn only_the_speaker_lock_owner_can_clean_interrupted_speaker_exports() {
         executable: temp.path().join("absent.exe"),
         model: temp.path().join("absent.gguf"),
         language: None,
+        resources: Default::default(),
     };
     let job = jobs.enqueue_take("test", &selection).unwrap();
     let private = jobs.directory(&job.id).unwrap();
@@ -100,6 +102,7 @@ fn speaker_worker_only_enriches_its_published_raw_words_and_preserves_both_input
         executable: executable.clone(),
         model: model.clone(),
         language: None,
+        resources: Default::default(),
     };
     let captures = Store::open(root).unwrap();
     let mut recorder = captures

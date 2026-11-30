@@ -128,6 +128,8 @@ pub struct CrispAsr {
     backend: String,
     language: Option<String>,
     background_paused: Option<Arc<std::sync::atomic::AtomicBool>>,
+    threads: Option<u16>,
+    processors: Option<u16>,
     #[cfg(windows)]
     resident: Option<Arc<resident::Lease>>,
 }
@@ -208,6 +210,17 @@ pub fn validate_model_file(path: &Path) -> Result<(), AsrError> {
 }
 
 impl CrispAsr {
+    pub fn with_resources(mut self, threads: Option<u16>, processors: Option<u16>) -> Self {
+        self.threads = threads.filter(|value| *value > 0);
+        self.processors = processors.filter(|value| *value > 0);
+        #[cfg(windows)]
+        if self.processors.is_some_and(|value| value > 1) {
+            // The single-context resident interface cannot honor CLI processor fan-out.
+            self.resident = None;
+        }
+        self
+    }
+
     /// Both paths must be absolute. Run this on a worker: it starts the selected CLI once, with stdin closed and no audio.
     pub fn new(executable: impl AsRef<Path>, model: impl AsRef<Path>) -> Result<Self, AsrError> {
         Self::new_with_cancellation(executable, model, Cancellation::default())
@@ -236,6 +249,8 @@ impl CrispAsr {
             backend,
             language: None,
             background_paused: None,
+            threads: None,
+            processors: None,
             #[cfg(windows)]
             resident,
         })
@@ -328,7 +343,7 @@ impl CrispAsr {
         if let Some(resident) = &self.resident {
             if let Some(text) = resident.transcribe(
                 &self.model, &_selected_model, &mut input, self.language.as_deref(),
-                &self.cancellation, progress, draft,
+                &self.cancellation, progress, draft, self.threads,
             )? {
                 return Ok(text);
             }
@@ -377,6 +392,12 @@ impl CrispAsr {
             .args(["--lid-backend", "off", "--no-auto-aligner", "--file", "-"]);
         if let Some(language) = &self.language {
             command.arg("--language").arg(language);
+        }
+        if let Some(threads) = self.threads {
+            command.args(["--threads", &threads.to_string()]);
+        }
+        if let Some(processors) = self.processors {
+            command.args(["--processors", &processors.to_string()]);
         }
         command
     }

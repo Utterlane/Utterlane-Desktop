@@ -17,6 +17,7 @@ fn selection(root: &Path) -> EngineSelection {
         executable: root.join("missing.exe"),
         model: root.join("missing.gguf"),
         language: None,
+        resources: Default::default(),
     }
 }
 
@@ -265,6 +266,7 @@ fn recognizes_file_and_recovered_take_once_preserving_raw_and_corrected_results(
         executable: var("UTTERLANE_TEST_CRISPASR"),
         model: var("UTTERLANE_TEST_GGUF"),
         language: None,
+        resources: Default::default(),
     };
     let source = fs::read(&path).unwrap();
     let data = source.windows(4).position(|x| x == b"data").unwrap();

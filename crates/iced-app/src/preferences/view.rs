@@ -599,7 +599,7 @@ impl Preferences {
             "Local CrispASR engine",
             column![
                 hint(selection),
-                hint("This adapter runs one local process per decode. No model stays loaded between calls."),
+                hint("The bundled resident decoder can reuse one loaded model for live speech. Parallel imports use separate workers."),
                 heading("Executable", 14),
                 text(path).size(14),
                 row![
@@ -609,6 +609,11 @@ impl Preferences {
                     ),
                 ].spacing(8).wrap(),
                 hint("Changing engines keeps the selected speech model. Only choose an executable you trust."),
+                heading("CrispASR CPU threads per decoder", 14),
+                self.speech_resource_control(true),
+                heading("CrispASR processors per decode", 14),
+                self.speech_resource_control(false),
+                hint("Auto uses CrispASR’s defaults. More than one processor uses CrispASR’s CLI and may load additional model copies; this is separate from parallel file jobs."),
                 heading("Live recognition", 14),
                 hint(if self.live_status.is_empty() {
                     "No live decoder status reported."

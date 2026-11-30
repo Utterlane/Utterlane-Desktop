@@ -2,7 +2,7 @@
 
 use crate::{
     retention::{self, RetentionPolicy},
-    settings::Settings,
+    settings::{DecodeResources, Settings},
     vocabulary::Vocabulary,
 };
 use capture_store::{State, Store, Tail};
@@ -29,13 +29,16 @@ pub struct EngineSelection {
     pub executable: PathBuf,
     pub model: PathBuf,
     pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "DecodeResources::automatic")]
+    pub resources: DecodeResources,
 }
 
 impl EngineSelection {
     fn engine(&self, cancellation: &Cancellation) -> io::Result<CrispAsr> {
         let engine =
             CrispAsr::new_with_cancellation(&self.executable, &self.model, cancellation.clone())
-                .map_err(io::Error::other)?;
+                .map_err(io::Error::other)?
+                .with_resources(self.resources.threads, self.resources.processors);
         match &self.language {
             Some(language) => engine.with_language(language).map_err(io::Error::other),
             None => Ok(engine),
@@ -868,6 +871,7 @@ impl JobStore {
             // In-memory selection only. Preserve the take's language and never change its manifest, receipt, or journal.
             manifest.selection.executable.clone_from(&selection.executable);
             manifest.selection.model.clone_from(&selection.model);
+            manifest.selection.resources = selection.resources;
         }
         let payload = if managed.is_some() {
             read_valid_result(retention::read_text(&self.root, id, now))
@@ -1636,6 +1640,7 @@ pub fn run_command(
                 .clone()
                 .ok_or_else(|| invalid("Select a local GGUF model in settings."))?,
             language: settings.recognition_language.clone(),
+            resources: settings.decode_resources(),
         })
     };
     let mut pending = Vec::new();
@@ -1787,6 +1792,7 @@ fn current_selection_for_retry(jobs: &JobStore, job: Job, settings: &Settings) -
                 executable,
                 model: model.clone(),
                 language: job.selection.language.clone(),
+                resources: Default::default(),
             },
         );
     }

@@ -33,6 +33,7 @@ fn stopped_jobs_reuse_verified_text_or_decode_all_samples_and_publish_normally()
         executable: cli,
         model: model.clone(),
         language: None,
+        resources: Default::default(),
     };
     let jobs = JobStore::open(root).unwrap();
     let vocabulary = Vocabulary::new(&[("frames".into(), "samples".into())]).unwrap();

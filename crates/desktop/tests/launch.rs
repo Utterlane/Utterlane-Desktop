@@ -249,6 +249,7 @@ fn pending_work_is_visible_on_restart_even_with_damaged_preferences() {
                 executable: root.path().join("missing-engine"),
                 model: root.path().join("missing-model"),
                 language: None,
+                resources: Default::default(),
             },
         )
         .unwrap();

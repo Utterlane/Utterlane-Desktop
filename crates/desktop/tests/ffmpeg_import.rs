@@ -100,6 +100,7 @@ fn import_phone_video_by_reference_and_deliver_its_words() {
         executable: PathBuf::from(env::var_os("UTTERLANE_TEST_CRISPASR").unwrap()),
         model: PathBuf::from(env::var_os("UTTERLANE_TEST_GGUF").unwrap()),
         language: Some("en".into()),
+        resources: Default::default(),
     };
     let store = JobStore::open(app.path()).unwrap();
     let job = store.enqueue_file(&path, &engine).unwrap();

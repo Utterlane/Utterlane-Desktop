@@ -15,6 +15,7 @@ fn restored_import_detail_displays_its_absolute_source_even_after_it_moves() {
         executable: app_dir.path().join("unused"),
         model: app_dir.path().join("unused.gguf"),
         language: None,
+        resources: Default::default(),
     };
     let job = store.enqueue_file(&source, &selection).unwrap();
     std::fs::write(

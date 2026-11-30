@@ -193,6 +193,7 @@ impl Lease {
         cancel: &Cancellation,
         progress: Option<ProgressObserver<'_>>,
         draft: bool,
+        threads: Option<u16>,
     ) -> Result<Option<String>, AsrError> {
         if !self.usable.load(Ordering::Acquire) {
             return Ok(None);
@@ -220,11 +221,11 @@ impl Lease {
                 Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(20)),
             }
         };
-        if slot.as_ref().is_some_and(|session| session.model != model) {
+        if slot.as_ref().is_some_and(|session| session.model != model || session.threads != threads) {
             slot.take();
         }
         if slot.is_none() {
-            match Session::open(&self.paths, model, model_file, cancel) {
+            match Session::open(&self.paths, model, model_file, cancel, threads) {
                 Ok(session) => *slot = Some(session),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                     return Err(AsrError::Io("Start resident speech worker", error));
@@ -382,6 +383,7 @@ struct Session {
     _control: ChildControl,
     _model: File,
     model: PathBuf,
+    threads: Option<u16>,
     stdin: ChildStdin,
     output: Receiver<io::Result<Event>>,
     last_used: Instant,
@@ -394,7 +396,7 @@ enum Event {
 }
 
 impl Session {
-    fn open(paths: &Paths, model: &Path, handle: &File, cancel: &Cancellation) -> io::Result<Self> {
+    fn open(paths: &Paths, model: &Path, handle: &File, cancel: &Cancellation, threads: Option<u16>) -> io::Result<Self> {
         let mut cmd = command(&paths.worker);
         cmd.args([
             paths.dll.as_os_str(),
@@ -403,6 +405,9 @@ impl Session {
         ])
         .stdin(Stdio::piped())
         .stderr(Stdio::null());
+        if let Some(threads) = threads {
+            cmd.arg(threads.to_string());
+        }
         let mut child = cancel.spawn(&mut cmd).map_err(io::Error::other)?;
         let control = ChildControl::attach(&child)?;
         let stdin = child.0.stdin.take().expect("piped session input");
@@ -425,6 +430,7 @@ impl Session {
             _control: control,
             _model: handle.try_clone()?,
             model: model.to_owned(),
+            threads,
             stdin,
             output,
             last_used: Instant::now(),
@@ -653,7 +659,7 @@ mod tests {
             let cancel = Cancellation::default();
             let mut slot = SESSION.lock().unwrap();
             let handle = File::open(&model).unwrap();
-            let mut session = Session::open(&paths, &model, &handle, &cancel).unwrap();
+            let mut session = Session::open(&paths, &model, &handle, &cancel, None).unwrap();
             ready.send(session._child.0.id()).unwrap();
             let pcm = Pcm {
                 samples: 1_000_000,

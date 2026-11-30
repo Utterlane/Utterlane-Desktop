@@ -1152,6 +1152,7 @@ impl Service {
             executable: self.settings.speech_engine()?,
             model: self.settings.model.clone()?,
             language: self.settings.recognition_language.clone(),
+            resources: self.settings.decode_resources(),
         })
     }
     fn configure_speech(&mut self, paths: SpeechPaths, change: SpeechChange) -> io::Result<()> {

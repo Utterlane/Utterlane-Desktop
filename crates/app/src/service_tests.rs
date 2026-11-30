@@ -686,6 +686,7 @@ fn retry_note_uses_start_snapshot_once_and_only_the_final_text() {
                 executable: root.join("missing.exe"),
                 model: root.join("missing.gguf"),
                 language: None,
+                resources: Default::default(),
             },
         )
         .unwrap();
@@ -815,6 +816,7 @@ fn completed_job_content_and_saved_preferences_survive_a_new_controller() {
                 executable: root.join("engine"),
                 model: root.join("model"),
                 language: None,
+                resources: Default::default(),
             },
         )
         .unwrap();
@@ -916,6 +918,7 @@ fn retained_take(root: &Path, take: &str, text: &str) -> String {
                 executable: root.join("engine"),
                 model: root.join("model"),
                 language: None,
+                resources: Default::default(),
             },
         )
         .unwrap();
@@ -1036,6 +1039,7 @@ fn statistics_counts_only_completed_personal_writing_and_pairs_time_with_its_wor
                 executable: root.join("engine"),
                 model: root.join("model"),
                 language: None,
+                resources: Default::default(),
             },
         )
         .unwrap();
@@ -1127,6 +1131,7 @@ fn expired_managed_job_stays_completed_but_cannot_reappear_as_a_legacy_result() 
                 executable: root.join("engine"),
                 model: root.join("model"),
                 language: None,
+                resources: Default::default(),
             },
             policy,
         )
@@ -1208,6 +1213,7 @@ fn quit_drains_accepted_track_exports_behind_a_blocked_history_read() {
                 executable: root.join("unused"),
                 model: root.join("unused.gguf"),
                 language: None,
+                resources: Default::default(),
             },
             policy,
         )
@@ -1351,6 +1357,7 @@ fn sealed_export_fixture(root: &Path, take: &str, keep_history: bool) -> (String
         executable: root.join("unused"),
         model: root.join("unused.gguf"),
         language: None,
+        resources: Default::default(),
     };
     let job = store.enqueue_take_with_retention(take, &selection, policy).unwrap();
     let result = JobResult { raw: "test".into(), corrected: "test".into(), recovery_warning: None };
@@ -1515,7 +1522,7 @@ fn configure_synthetic_frame_counter(root: &Path) -> EngineSelection {
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../desktop/tests/recording/volatile_cli.rs")).status().unwrap().success());
     let model = root.join("count-frames.gguf");
     fs::write(&model, b"GGUF").unwrap();
-    let cfg = EngineSelection { executable: executable.clone(), model: model.clone(), language: None };
+    let cfg = EngineSelection { executable: executable.clone(), model: model.clone(), language: None, resources: Default::default() };
     Settings { engine: Some(executable), model: Some(model), keep_history: true, ..Default::default() }.save(root).unwrap();
     cfg
 }
@@ -2094,6 +2101,7 @@ fn audio_only_history_opens_and_exports_the_original_without_appearing_in_recent
                 executable: root.join("engine"),
                 model: root.join("model"),
                 language: None,
+                resources: Default::default(),
             },
             policy,
         )
@@ -2224,6 +2232,7 @@ fn damaged_result_does_not_hide_the_take_or_change_on_open() {
                 executable: root.join("missing.exe"),
                 model: root.join("missing.gguf"),
                 language: None,
+                resources: Default::default(),
             },
         )
         .unwrap();
@@ -2353,6 +2362,7 @@ fn released_primary_retains_its_measured_writing_duration_after_relaunch() {
                 executable: root.join("engine"),
                 model: root.join("model"),
                 language: None,
+                resources: Default::default(),
             },
             policy,
         )
@@ -2436,6 +2446,7 @@ fn controller_resumes_owned_release_after_a_real_post_unlink_exit() {
                 executable: root.join("engine"),
                 model: root.join("model"),
                 language: None,
+                resources: Default::default(),
             },
             policy,
         )

@@ -62,7 +62,40 @@ fn change(value: CapturePreference) -> Message {
     Message::Routes(RouteMessage::Change(value))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ResourceCount(u16);
+
+impl fmt::Display for ResourceCount {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 == 0 { formatter.write_str("Auto") } else { write!(formatter, "{}", self.0) }
+    }
+}
+
 impl Preferences {
+    pub(super) fn speech_resource_control(&self, threads: bool) -> Element<'_, Message> {
+        use utterlane_desktop::settings::DecodeResources;
+
+        let (counts, selected, update): (&[u16], _, fn(u16) -> CapturePreference) = if threads {
+            (
+                &DecodeResources::THREAD_COUNTS,
+                self.routes.confirmed.as_ref().and_then(|settings| settings.decoder_resources.threads),
+                CapturePreference::SpeechThreads,
+            )
+        } else {
+            (
+                &DecodeResources::PROCESSOR_COUNTS,
+                self.routes.confirmed.as_ref().and_then(|settings| settings.decoder_resources.processors),
+                CapturePreference::SpeechProcessors,
+            )
+        };
+        let choices: Vec<_> = if self.writable == Some(true) && self.routes.confirmed.is_some() {
+            counts.iter().copied().map(ResourceCount).collect()
+        } else {
+            Vec::new()
+        };
+        pick_list(choices, Some(ResourceCount(selected.unwrap_or(0))), move |count| change(update(count.0))).into()
+    }
+
     pub(super) fn cue_control(&self, kind: CueKind) -> Element<'_, Message> {
         let current = self.routes.confirmed.as_ref().map(|prefs| match kind {
             CueKind::Started => &prefs.start_cue,

@@ -6,6 +6,7 @@ fn selection(root: &Path) -> EngineSelection {
         executable: root.join("unused.exe"),
         model: root.join("unused.gguf"),
         language: None,
+        resources: Default::default(),
     }
 }
 

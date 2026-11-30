@@ -446,7 +446,7 @@ mod windows {
     }
 
     impl<'a> Session<'a> {
-        fn open(api: &'a Api, model: &Path) -> io::Result<Self> {
+        fn open(api: &'a Api, model: &Path, threads: u16) -> io::Result<Self> {
             let mut file = File::options()
                 .read(true)
                 .share_mode(FILE_SHARE_READ)
@@ -464,7 +464,7 @@ mod windows {
             let model = CString::new(model).map_err(io::Error::other)?;
             // A checked explicit local path cannot trigger an automatic model selection or download. Zero threads selects CrispASR's existing default.
             let raw =
-                unsafe { (api.session_open_explicit)(model.as_ptr(), c"parakeet".as_ptr(), 0) };
+                unsafe { (api.session_open_explicit)(model.as_ptr(), c"parakeet".as_ptr(), i32::from(threads)) };
             let handle = Native::new(raw, api.session_close).ok_or_else(|| {
                 io::Error::other("CrispASR could not open the local Parakeet model")
             })?;
@@ -619,15 +619,20 @@ mod windows {
         }
     }
 
-    fn paths() -> io::Result<(std::path::PathBuf, std::path::PathBuf)> {
+    fn paths() -> io::Result<(std::path::PathBuf, std::path::PathBuf, u16)> {
         let mut args = env::args_os().skip(1);
-        match (args.next(), args.next(), args.next(), args.next()) {
-            (Some(dll), Some(model), Some(backend), None) if backend == "parakeet" => Ok((
-                checked_path(Path::new(&dll))?,
-                checked_path(Path::new(&model))?,
-            )),
+        match (args.next(), args.next(), args.next(), args.next(), args.next()) {
+            (Some(dll), Some(model), Some(backend), threads, None) if backend == "parakeet" => {
+                let threads = match threads {
+                    None => 0,
+                    Some(value) => value.to_str().and_then(|value| value.parse::<u16>().ok())
+                        .filter(|threads| *threads > 0)
+                        .ok_or_else(|| invalid_input("invalid thread count"))?,
+                };
+                Ok((checked_path(Path::new(&dll))?, checked_path(Path::new(&model))?, threads))
+            }
             _ => Err(invalid_input(
-                "usage: utterlane-speech-worker <absolute bundled DLL> <absolute checked local GGUF> parakeet",
+                "usage: utterlane-speech-worker <absolute bundled DLL> <absolute checked local GGUF> parakeet [threads]",
             )),
         }
     }
@@ -641,17 +646,17 @@ mod windows {
             }
         };
         let startup = (|| {
-            let (dll, model) = paths()?;
-            Ok((Api::load(Library::load(&dll)?)?, model))
+            let (dll, model, threads) = paths()?;
+            Ok((Api::load(Library::load(&dll)?)?, model, threads))
         })();
-        let (api, model) = match startup {
+        let (api, model, threads) = match startup {
             Ok(value) => value,
             Err(error) => {
                 let _ = report_error(&mut output, &error);
                 return ExitCode::FAILURE;
             }
         };
-        let session = match Session::open(&api, &model) {
+        let session = match Session::open(&api, &model, threads) {
             Ok(session) => session,
             Err(error) => {
                 let _ = report_error(&mut output, &error);

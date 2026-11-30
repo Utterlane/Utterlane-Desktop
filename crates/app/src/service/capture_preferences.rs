@@ -13,6 +13,8 @@ use utterlane_desktop::{
     settings::Settings,
     transcription::EngineSelection,
 };
+#[cfg(any(test, feature = "workspace-ui"))]
+use utterlane_desktop::settings::DecodeResources;
 
 pub const MODES: [&str; 5] = ["Dictation", "Notes", "Meeting", "Lecture", "Agentic"];
 
@@ -38,6 +40,10 @@ pub enum CapturePreference {
     #[cfg(any(test, feature = "workspace-ui"))]
     BackgroundJobs(u8),
     #[cfg(any(test, feature = "workspace-ui"))]
+    SpeechThreads(u16),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    SpeechProcessors(u16),
+    #[cfg(any(test, feature = "workspace-ui"))]
     CueEnabled(CueKind, bool),
     #[cfg(any(test, feature = "workspace-ui"))]
     CueFile(CueKind, Option<std::path::PathBuf>),
@@ -62,6 +68,8 @@ pub struct CapturePreferences {
     pub auto_copy: bool,
     #[cfg(any(test, feature = "workspace-ui"))]
     pub background_jobs: u8,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub decoder_resources: DecodeResources,
     #[cfg(any(test, feature = "workspace-ui"))]
     pub start_cue: (bool, Option<std::path::PathBuf>),
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -327,6 +335,7 @@ impl TakeSnapshot {
                     executable: engine,
                     model: model.clone(),
                     language: language.clone(),
+                    resources: settings.decode_resources(),
                 });
         let retention = settings.retention_policy();
         Ok(Self {
@@ -411,6 +420,8 @@ impl Service {
             #[cfg(any(test, feature = "workspace-ui"))]
             background_jobs: self.settings.background_jobs(),
             #[cfg(any(test, feature = "workspace-ui"))]
+            decoder_resources: self.settings.decode_resources(),
+            #[cfg(any(test, feature = "workspace-ui"))]
             start_cue: (self.settings.start_cue, self.settings.start_cue_file.clone()),
             #[cfg(any(test, feature = "workspace-ui"))]
             completion_cue: (self.settings.completion_cue, self.settings.completion_cue_file.clone()),
@@ -448,6 +459,20 @@ impl Service {
                     return Err(invalid("Choose one of the available background job limits."));
                 }
                 next.background_jobs = limit;
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::SpeechThreads(value) => {
+                if !DecodeResources::THREAD_COUNTS.contains(&value) {
+                    return Err(invalid("Choose one of the listed CrispASR thread counts."));
+                }
+                next.decoder_resources.threads = (value > 0).then_some(value);
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::SpeechProcessors(value) => {
+                if !DecodeResources::PROCESSOR_COUNTS.contains(&value) {
+                    return Err(invalid("Choose one of the listed CrispASR processor counts."));
+                }
+                next.decoder_resources.processors = (value > 0).then_some(value);
             }
             #[cfg(any(test, feature = "workspace-ui"))]
             CapturePreference::CueEnabled(kind, enabled) => match kind {

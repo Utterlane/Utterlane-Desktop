@@ -11,6 +11,22 @@ pub const SPEECH_MODEL_IDLE_CHOICES: [Option<u32>; 7] = [
     Some(0), Some(5), Some(20), Some(60), Some(180), Some(1440), None,
 ];
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecodeResources {
+    pub threads: Option<u16>,
+    pub processors: Option<u16>,
+}
+
+impl DecodeResources {
+    pub const THREAD_COUNTS: [u16; 11] = [0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32];
+    pub const PROCESSOR_COUNTS: [u16; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+
+    pub fn automatic(&self) -> bool {
+        self.threads.is_none() && self.processors.is_none()
+    }
+}
+
 /// `None` follows the system default for this source kind. An output is never silently replaced by a microphone.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -41,6 +57,7 @@ pub struct Settings {
     /// Automatically insert global-shortcut dictation at a verified original field.
     pub auto_paste: bool,
     pub background_jobs: u8,
+    pub decoder_resources: DecodeResources,
     /// Preserve the original setting name and existing users' transcript opt-out.
     pub keep_history: bool,
     #[serde(default)]
@@ -81,6 +98,7 @@ impl Default for Settings {
             auto_copy: true,
             auto_paste: true,
             background_jobs: 1,
+            decoder_resources: DecodeResources::default(),
             keep_history: true,
             text_retention: RetentionWindow::ThirtyDays,
             keep_audio: true,
@@ -101,6 +119,13 @@ impl Settings {
 
     pub fn background_jobs(&self) -> u8 {
         self.background_jobs.clamp(1, 8)
+    }
+
+    pub fn decode_resources(&self) -> DecodeResources {
+        DecodeResources {
+            threads: self.decoder_resources.threads.filter(|value| *value > 0 && DecodeResources::THREAD_COUNTS.contains(value)),
+            processors: self.decoder_resources.processors.filter(|value| *value > 0 && DecodeResources::PROCESSOR_COUNTS.contains(value)),
+        }
     }
 
     pub fn speech_model_idle(&self) -> Option<u32> {
