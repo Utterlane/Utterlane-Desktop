@@ -336,7 +336,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         );
     }
     responsive(move |size| {
-        let width=if size.width<=265. {24.} else {28.};
+        let width=tool_width(size.width);
         let ink=app.theme().palette().text;
         let grip_icon=icon!(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-linecap="round" stroke-width="3.4" stroke-dasharray=".1 5" d="M9 6v13m6-13v13"/></svg>"#.as_slice(),ink);
         let grip=mouse_area(container(grip_icon).center_x(Fill).center_y(Fill))
@@ -441,9 +441,25 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     }).into()
 }
 
+fn tool_width(hud_width: f32) -> f32 {
+    // Six controls and the two shell insets must leave at least 100 units for both status labels.
+    if hud_width < 6. * 28. + 16. + 100. {
+        24.
+    } else {
+        28.
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn widening_the_hud_does_not_make_the_progress_slot_too_narrow() {
+        for width in 260..=300 {
+            let bar_width = width as f32 - 6. * tool_width(width as f32) - 16.;
+            assert!(bar_width >= 100., "HUD width {width} leaves only {bar_width} for progress");
+        }
+    }
     #[test]
     fn resize_hit_regions_cover_all_eight_directions_without_covering_record() {
         let handles = edges(Size::new(260., 40.));

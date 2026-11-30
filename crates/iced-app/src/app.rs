@@ -63,6 +63,33 @@ mod shutdown_tests {
     }
 
     #[test]
+    fn disconnected_workspace_clears_a_partially_decoded_hud_take() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let (updates, receiver) = mpsc::channel();
+        let id = String::from("take-test");
+        updates.send(Update::HudFinishing { id: id.clone(), caption: "Last words".into() }).unwrap();
+        updates.send(Update::HudProgress {
+            id,
+            progress: local_asr::DecodeProgress { completed: 2, total: 4 },
+            at: std::time::Instant::now(),
+        }).unwrap();
+        app.runtime = Some(Runtime {
+            tx: mpsc::channel().0, updates: receiver, intents: mpsc::channel().1,
+            registration: None, platform: None, worker: None,
+        });
+        let _ = app.tick();
+        let take = app.hud_finishing.visible(false).unwrap();
+        assert_eq!(take.fraction(), Some(0.5));
+        assert_eq!(take.caption, "Last words");
+        drop(updates);
+        let _ = app.tick();
+        assert!(app.hud_finishing.visible(false).is_none());
+    }
+
+    #[test]
     fn closing_to_an_available_tray_does_not_stop_the_current_take() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
@@ -273,8 +300,6 @@ pub enum Message {
     CloseDetail,
     PickRecents,
     HudEvent(window::Id, hud::Event),
-    #[cfg(target_os = "macos")]
-    MacProgressFrame,
     HideHud,
     HudShown(window::Id, Result<(), String>),
     SaveTrack(String, u16),
@@ -720,8 +745,6 @@ impl App {
             .then_some(Duration::from_millis(120))
             .or_else(|| self.hud_poll_period());
         Subscription::batch([
-            #[cfg(target_os = "macos")]
-            self.mac_progress_frames(),
             periodic.map_or_else(Subscription::none, |period| {
                 iced::time::every(period).map(|_| Message::Tick)
             }),
@@ -1449,8 +1472,12 @@ impl App {
             self.workspace.can_start = false;
             self.workspace.can_stop = false;
             self.workspace.active = false;
+            self.hud_finishing = hud::Finishing::default();
+            self.hud_state.catalog(&[]);
             self.workspace.notice =
                 "Workspace service stopped. Reopen to inspect saved audio.".into();
+            #[cfg(target_os = "macos")]
+            self.sync_mac_hud_presentation(false);
             return self.sync_hud();
         }
         let mut tasks: Vec<_> = updates.into_iter().map(|u| self.service_event(u)).collect();
@@ -2096,8 +2123,6 @@ impl App {
                 return self.close(id);
             }
             Message::HudEvent(id,event) => return self.hud_event(id,event),
-            #[cfg(target_os = "macos")]
-            Message::MacProgressFrame => self.redraw_mac_progress(),
             Message::HideHud => {
                 if let Some(id) = self.hud {
                     return self.close(id);

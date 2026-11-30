@@ -14,7 +14,7 @@ use objc2_app_kit::{
     NSResponder, NSScreen, NSTextField, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, NSString, ns_string};
-use std::{io, sync::mpsc::Sender};
+use std::{cell::Cell, io, sync::mpsc::Sender};
 
 mod progress;
 
@@ -127,6 +127,7 @@ pub struct MacHudPanel {
     scale_items: [Retained<NSMenuItem>; 2],
     status: Retained<NSTextField>,
     progress: progress::Progress,
+    laid_out_progress: Cell<bool>,
     // AppKit controls do not retain their action target.
     _target: Retained<ButtonTarget>,
     positioned: bool,
@@ -216,6 +217,7 @@ impl MacHudPanel {
             scale_items,
             status,
             progress,
+            laid_out_progress: Cell::new(false),
             _target: target,
             positioned: false,
         })
@@ -239,22 +241,11 @@ impl MacHudPanel {
         dark: bool,
         scale: f64,
     ) -> io::Result<()> {
-        let changed_height = self.progress.visible() != labels.is_some();
-        let motion = fraction.is_some_and(|value| value > 0. && value < 1.)
-            && !objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
-        self.progress.set(fraction, labels, dark, motion);
-        if changed_height {
+        self.progress.set(fraction, labels, dark);
+        if self.laid_out_progress.get() != labels.is_some() && self.window.isVisible() {
             self.resize(scale)?;
         }
         Ok(())
-    }
-
-    pub fn animating_transcription(&self) -> bool {
-        self.progress.animating()
-    }
-
-    pub fn redraw_transcription(&self) {
-        self.progress.redraw();
     }
 
     pub fn set_scale_actions(&self, up: bool, down: bool) {
@@ -287,6 +278,7 @@ impl MacHudPanel {
             ));
         }
         self.positioned = true;
+        self.progress.refresh_animation();
         Ok(())
     }
 
@@ -346,12 +338,14 @@ impl MacHudPanel {
                 NSSize::new(width / scale - 2. * GAP, progress::HEIGHT),
             ));
         }
+        self.laid_out_progress.set(progress_height > 0.);
         Ok(())
     }
 
     /// Dismiss presentation only. Never send Stop, Quit, or a workspace activation request on hide or drop.
     pub fn hide(&self) {
         self.window.orderOut(None);
+        self.progress.refresh_animation();
     }
 }
 

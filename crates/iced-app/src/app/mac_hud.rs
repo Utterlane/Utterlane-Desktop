@@ -41,8 +41,7 @@ impl FloatingPanel {
         }
     }
 
-    fn show(&mut self, state: HudCaptureState, status: &str, scale: f64) -> io::Result<()> {
-        self.update(state, status);
+    fn show(&mut self, state: HudCaptureState, scale: f64) -> io::Result<()> {
         self.panel.show(state, scale)?;
         self.visible = true;
         Ok(())
@@ -66,39 +65,29 @@ impl App {
         let up = self.prefs.next_hud_scale(true).is_some();
         let down = self.prefs.next_hud_scale(false).is_some();
         let mut show = || -> io::Result<Task<Message>> {
+            let events = if self.mac_hud.is_none() {
+                let (panel, events) = FloatingPanel::new()?;
+                self.mac_hud = Some(panel);
+                events
+            } else {
+                Task::none()
+            };
+            self.sync_mac_hud_presentation(true);
             if let Some(hud) = &mut self.mac_hud {
                 hud.panel.set_scale_actions(up, down);
-                hud.show(state, &self.workspace.capture_status, scale)?;
-                return Ok(Task::none());
+                hud.show(state, scale)?;
             }
-            let (mut panel, events) = FloatingPanel::new()?;
-            panel.panel.set_scale_actions(up, down);
-            panel.show(state, &self.workspace.capture_status, scale)?;
-            self.mac_hud = Some(panel);
             Ok(events)
         };
         match show() {
-            Ok(events) => Task::batch([events, Task::done(Message::Tick)]),
+            Ok(events) => events,
             Err(e) => {
+                self.mac_hud = None;
                 self.workspace.notice = format!(
                     "Floating controls unavailable: {e}. Recording controls remain in the workspace."
                 );
                 Task::none()
             }
-        }
-    }
-
-    pub(super) fn mac_progress_frames(&self) -> iced::Subscription<Message> {
-        if self.mac_hud.as_ref().is_some_and(|hud| hud.visible && hud.panel.animating_transcription()) {
-            iced::time::every(std::time::Duration::from_millis(33)).map(|_| Message::MacProgressFrame)
-        } else {
-            iced::Subscription::none()
-        }
-    }
-
-    pub(super) fn redraw_mac_progress(&self) {
-        if let Some(hud) = self.mac_hud.as_ref().filter(|hud| hud.visible) {
-            hud.panel.redraw_transcription();
         }
     }
 
@@ -113,36 +102,41 @@ impl App {
         }
     }
 
-    pub(super) fn mac_panel_updates(&mut self) -> Vec<Task<Message>> {
+    pub(super) fn sync_mac_hud_presentation(&mut self, include_hidden: bool) {
         let state = self.mac_capture_state();
         let dark = self.dark();
         let finishing = self.hud_finishing.visible(self.workspace.can_stop);
         let scale = f64::from(self.prefs.hud_scale());
-        let transcription = finishing.map(|take| (take.fraction(), take.measurement(false), take.measurement(true), dark));
-        let Some(hud) = &mut self.mac_hud else {
-            return Vec::new();
+        let Some(hud) = self.mac_hud.as_mut().filter(|hud| hud.visible || include_hidden) else {
+            return;
         };
-        if hud.visible {
-            let recognition = self.workspace.active.then_some(self.caption_status.as_str())
-                .filter(|status| !status.is_empty());
-            let failure = recognition.filter(|status| {
-                status.starts_with("Live recognition failed") || *status == "Live captions unavailable"
-            });
-            let status = failure
-                .or(self.warning.as_deref())
-                .or((self.workspace.active && !self.caption.is_empty()).then_some(self.caption.as_str()))
-                .or(recognition)
-                .or(finishing.map(|take| take.caption.as_str()))
-                .unwrap_or(&self.workspace.capture_status);
-            hud.update(state, status);
-            if hud.transcription != transcription {
-                let labels = transcription.as_ref().map(|(_, normal, compact, _)| (normal.as_str(), compact.as_str()));
-                match hud.panel.set_transcription(finishing.and_then(|take| take.fraction()), labels, dark, scale) {
-                    Ok(()) => hud.transcription = transcription,
-                    Err(error) => self.workspace.notice = format!("Could not resize floating controls: {error}"),
-                }
+        let recognition = self.workspace.active.then_some(self.caption_status.as_str())
+            .filter(|status| !status.is_empty());
+        let failure = recognition.filter(|status| {
+            status.starts_with("Live recognition failed") || *status == "Live captions unavailable"
+        });
+        let status = finishing.map(|take| take.caption.as_str())
+            .or(failure)
+            .or(self.warning.as_deref())
+            .or((self.workspace.active && !self.caption.is_empty()).then_some(self.caption.as_str()))
+            .or(recognition)
+            .unwrap_or(&self.workspace.capture_status);
+        hud.update(state, status);
+        let transcription = finishing.map(|take| (take.fraction(), take.measurement(false), take.measurement(true), dark));
+        if hud.transcription != transcription {
+            let labels = transcription.as_ref().map(|(_, normal, compact, _)| (normal.as_str(), compact.as_str()));
+            match hud.panel.set_transcription(finishing.and_then(|take| take.fraction()), labels, dark, scale) {
+                Ok(()) => hud.transcription = transcription,
+                Err(error) => self.workspace.notice = format!("Could not resize floating controls: {error}"),
             }
         }
+    }
+
+    pub(super) fn mac_panel_updates(&mut self) -> Vec<Task<Message>> {
+        self.sync_mac_hud_presentation(false);
+        let Some(hud) = &self.mac_hud else {
+            return Vec::new();
+        };
         let actions: Vec<_> = hud.actions.try_iter().take(16).collect();
         let mut tasks = Vec::new();
         if actions.len() == 16 {
@@ -161,6 +155,7 @@ impl App {
                 HudAction::StepScale(increase) => tasks.push(self.step_hud_scale(increase)),
                 HudAction::Hide => {
                     if let Some(hud) = &mut self.mac_hud {
+                        hud.panel.hide();
                         hud.visible = false;
                     }
                 }

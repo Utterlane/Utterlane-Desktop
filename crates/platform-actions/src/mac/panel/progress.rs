@@ -1,11 +1,22 @@
 use super::NSTextField;
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send, rc::Retained};
+use block2::RcBlock;
+use objc2::{
+    AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send,
+    rc::Retained,
+    runtime::{NSObjectProtocol, ProtocolObject},
+    sel,
+};
 use objc2_app_kit::{
     NSBezierPath, NSColor, NSFont, NSGradient, NSGraphicsContext, NSTextAlignment, NSView,
+    NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
+use objc2_foundation::{
+    NSNotification, NSNotificationCenter, NSOperationQueue, NSPoint, NSRect, NSSize, NSString,
+    NSTimer, ns_string,
+};
 use std::{
     cell::{Cell, RefCell},
+    ptr::NonNull,
     time::Instant,
 };
 
@@ -15,19 +26,33 @@ pub(super) const HEIGHT: f64 = 28.;
 struct Paint {
     fraction: Option<f64>,
     dark: bool,
-    animate: bool,
+}
+
+struct TrackState {
+    paint: Cell<Paint>,
+    timer: RefCell<Option<Retained<NSTimer>>>,
+    epoch: Instant,
 }
 
 define_class!(
     #[unsafe(super(NSView))]
     #[name = "UtterlaneHudDecodeProgress"]
-    #[ivars = (Cell<Paint>, Instant)]
+    #[ivars = TrackState]
     struct Track;
 
     impl Track {
+        #[unsafe(method(utterlaneProgressFrame:))]
+        fn frame(&self, _: &NSTimer) {
+            if self.is_presented() {
+                self.setNeedsDisplay(true);
+            } else {
+                self.refresh_animation();
+            }
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _: NSRect) {
-            let paint = self.ivars().0.get();
+            let paint = self.ivars().paint.get();
             let bounds = self.bounds();
             let radius = HEIGHT / 2.;
             let shape = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius);
@@ -56,8 +81,8 @@ define_class!(
                 colors[1].setFill();
                 NSBezierPath::fillRect(fill);
             }
-            let phase = if paint.animate {
-                (self.ivars().1.elapsed().as_secs_f64() / 1.85).fract() * 12.
+            let phase = if self.ivars().timer.borrow().is_some() {
+                (self.ivars().epoch.elapsed().as_secs_f64() / 1.85).fract() * 12.
             } else {
                 0.
             };
@@ -76,6 +101,42 @@ define_class!(
     }
 );
 
+impl Track {
+    fn is_presented(&self) -> bool {
+        !self.isHidden() && self.window().is_some_and(|window| window.isVisible())
+    }
+
+    fn refresh_animation(&self) {
+        let moving = self.is_presented()
+            && self
+                .ivars()
+                .paint
+                .get()
+                .fraction
+                .is_some_and(|fraction| fraction > 0. && fraction < 1.)
+            && !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        let mut timer = self.ivars().timer.borrow_mut();
+        if moving == timer.is_some() {
+            return;
+        }
+        if moving {
+            // The timer invokes this track's one-argument selector on the main run loop. It never posts an Iced message.
+            *timer = Some(unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                    0.033,
+                    self,
+                    sel!(utterlaneProgressFrame:),
+                    None,
+                    true,
+                )
+            });
+        } else if let Some(timer) = timer.take() {
+            timer.invalidate();
+        }
+        self.setNeedsDisplay(true);
+    }
+}
+
 fn rgb(hex: u32, alpha: f64) -> Retained<NSColor> {
     let channel = |shift| f64::from((hex >> shift) & 255_u32) / 255.;
     NSColor::colorWithSRGBRed_green_blue_alpha(channel(16), channel(8), channel(0), alpha)
@@ -86,26 +147,48 @@ pub(super) struct Progress {
     title: Retained<NSTextField>,
     eta: Retained<NSTextField>,
     labels: RefCell<(String, String)>,
+    motion_center: Retained<NSNotificationCenter>,
+    motion_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
 }
 
 impl Progress {
     pub(super) fn new(mtm: MainThreadMarker, parent: &NSView) -> Self {
         let track: Retained<Track> = unsafe {
-            msg_send![super(mtm.alloc::<Track>().set_ivars((Cell::default(), Instant::now()))),
+            msg_send![super(mtm.alloc::<Track>().set_ivars(TrackState {
+                paint: Cell::default(),
+                timer: RefCell::default(),
+                epoch: Instant::now(),
+            })),
                 initWithFrame: NSRect::ZERO]
         };
         let title = NSTextField::labelWithString(ns_string!("Transcribing"), mtm);
         let eta = NSTextField::labelWithString(ns_string!(""), mtm);
-        eta.setAlignment(NSTextAlignment(2)); // NSTextAlignmentRight
+        eta.setAlignment(NSTextAlignment::Right);
         track.addSubview(&title);
         track.addSubview(&eta);
         track.setHidden(true);
         parent.addSubview(&track);
+        let motion_center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let observed_track = track.clone();
+        let on_motion_change = RcBlock::new(move |_: NonNull<NSNotification>| {
+            observed_track.refresh_animation();
+        });
+        // Deliver on the main queue even if the system posts the workspace notification on another thread.
+        let motion_observer = unsafe {
+            motion_center.addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &on_motion_change,
+            )
+        };
         Self {
             track,
             title,
             eta,
             labels: RefCell::default(),
+            motion_center,
+            motion_observer,
         }
     }
 
@@ -113,31 +196,15 @@ impl Progress {
         !self.track.isHidden()
     }
 
-    pub(super) fn animating(&self) -> bool {
-        self.visible() && self.track.ivars().0.get().animate
+    pub(super) fn refresh_animation(&self) {
+        self.track.refresh_animation();
     }
 
-    pub(super) fn redraw(&self) {
-        if self.animating() {
-            self.track.setNeedsDisplay(true);
-        }
-    }
-
-    pub(super) fn set(
-        &self,
-        fraction: Option<f64>,
-        labels: Option<(&str, &str)>,
-        dark: bool,
-        motion: bool,
-    ) {
+    pub(super) fn set(&self, fraction: Option<f64>, labels: Option<(&str, &str)>, dark: bool) {
         self.track.setHidden(labels.is_none());
         if let Some((normal, compact)) = labels {
-            let paint = Paint {
-                fraction,
-                dark,
-                animate: motion && fraction.is_some_and(|value| value > 0. && value < 1.),
-            };
-            if self.track.ivars().0.replace(paint) != paint {
+            let paint = Paint { fraction, dark };
+            if self.track.ivars().paint.replace(paint) != paint {
                 self.track.setNeedsDisplay(true);
             }
             let mut labels = self.labels.borrow_mut();
@@ -146,6 +213,7 @@ impl Progress {
             drop(labels);
             self.layout_labels();
         }
+        self.refresh_animation();
     }
 
     pub(super) fn set_frame(&self, frame: NSRect) {
@@ -159,7 +227,7 @@ impl Progress {
         let inset = if narrow { 4. } else { 8. };
         let title_width = if narrow { 54. } else { 76. };
         let text_color = rgb(
-            if self.track.ivars().0.get().dark {
+            if self.track.ivars().paint.get().dark {
                 0xf6f8ff
             } else {
                 0x142641
@@ -194,5 +262,18 @@ impl Progress {
             NSPoint::new(inset + title_width, 4.),
             NSSize::new((width - 2. * inset - title_width).max(0.), 18.),
         ));
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        // This is the token returned by this center for our main-queue callback. Stop the timer too: it retains its target.
+        unsafe {
+            self.motion_center
+                .removeObserver((&*self.motion_observer).as_ref())
+        };
+        if let Some(timer) = self.track.ivars().timer.borrow_mut().take() {
+            timer.invalidate();
+        }
     }
 }

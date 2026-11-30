@@ -426,6 +426,8 @@ impl App {
             Event::Area(area) => {
                 s.querying = false;
                 s.area = area;
+                // Reuse the visible HUD's existing work-area refresh to pick up OS motion changes.
+                self.animate_meter = meter_animation_enabled();
             }
             Event::Moved(pos) => {
                 if s.gesture.is_some() {
