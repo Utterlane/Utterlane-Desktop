@@ -1,20 +1,23 @@
 //! Read-only multiline selection, including ordinary platform Copy. Keep editor state inside the widget so the host supplies just the authoritative Home text.
 use super::Action;
-use super::style::{Colors, border};
+use super::style::{Colors, border, surface};
 use iced::advanced::{
-    Clipboard, Layout, Shell, Widget, layout, mouse, renderer,
+    Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, renderer,
     widget::{Operation, Tree, tree},
 };
 use iced::widget::{
-    text_editor,
+    column, container, row, scrollable, space, text_editor,
     text_editor::{Binding, Content},
 };
-use iced::{Element, Event, Fill, Length, Rectangle, Renderer, Size, Theme};
+use iced::{Color, Element, Event, Fill, Length, Rectangle, Renderer, Size, Theme};
+
+pub(super) const LIVE_DEFAULT: f32 = 82.;
+pub(crate) const LIVE_SCROLL: &str = "home-live-transcript";
 
 struct Field<'a> {
     value: &'a str,
     colors: Colors,
-    height: f32,
+    height: Length,
     placeholder: &'static str,
 }
 
@@ -24,20 +27,41 @@ struct EditorState {
     child: Tree,
 }
 
-pub(super) fn field(value: &str, colors: Colors) -> Element<'_, Action> {
-    Element::new(Field {
+pub(super) fn field(value: &str, colors: Colors, height: f32) -> Element<'_, Action> {
+    let editor = Element::new(Field {
         value,
         colors,
-        height: 82.,
+        height: Length::Shrink,
         placeholder: "Start Dictation here to see your words appear.",
-    })
+    });
+    let viewport = scrollable(editor)
+        .id(LIVE_SCROLL)
+        .width(Fill)
+        .height(height)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new().width(9).scroller_width(7).margin(2).spacing(1),
+        ))
+        .style(move |theme, status| {
+            let mut style = scrollable::default(theme, status);
+            style.vertical_rail.background = Some(colors.tint.into());
+            style.vertical_rail.scroller.background = colors.outline.into();
+            style
+        })
+        .on_scroll(|viewport| Action::HomeScroll(viewport.absolute_offset_reversed().y <= 1.));
+    container(column![
+        viewport,
+        row![space().width(Fill), Element::new(ResizeGrip { height, color: colors.muted })],
+    ])
+    .width(Fill)
+    .style(surface(colors.tint, colors.on_tint, colors.outline, 7., 1.))
+    .into()
 }
 
 pub(super) fn result(value: &str, colors: Colors, height: f32) -> Element<'_, Action> {
     Element::new(Field {
         value,
         colors,
-        height,
+        height: Length::Fixed(height),
         placeholder: "",
     })
 }
@@ -45,6 +69,7 @@ pub(super) fn result(value: &str, colors: Colors, height: f32) -> Element<'_, Ac
 impl Field<'_> {
     fn editor<'c>(&self, content: &'c Content) -> Element<'c, text_editor::Action> {
         let c = self.colors;
+        let live = self.height == Length::Shrink;
         text_editor(content)
             .placeholder(self.placeholder)
             .size(14)
@@ -66,8 +91,8 @@ impl Field<'_> {
                 })
             })
             .style(move |_, _| text_editor::Style {
-                background: c.tint.into(),
-                border: border(c.outline, 7., 1.),
+                background: if live { Color::TRANSPARENT } else { c.tint }.into(),
+                border: if live { iced::Border::default() } else { border(c.outline, 7., 1.) },
                 placeholder: c.on_tint,
                 value: c.on_tint,
                 selection: iced::Color { a: 0.35, ..c.blue },
@@ -116,7 +141,7 @@ impl Widget<Action, Theme, Renderer> for Field<'_> {
         }
     }
     fn size(&self) -> Size<Length> {
-        Size::new(Fill, Length::Fixed(self.height))
+        Size::new(Fill, self.height)
     }
     fn layout(
         &mut self,
@@ -187,6 +212,10 @@ impl Widget<Action, Theme, Renderer> for Field<'_> {
         shell: &mut Shell<'_, Action>,
         viewport: &Rectangle,
     ) {
+        // The Live field lays out the full wrapped text. Let the enclosing viewport own wheel input so the editor does not scroll itself as well.
+        if self.height == Length::Shrink && matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. })) {
+            return;
+        }
         let state = tree.state.downcast_mut::<EditorState>();
         let mut actions = Vec::new();
         let mut local = Shell::new(&mut actions);
@@ -210,5 +239,120 @@ impl Widget<Action, Theme, Renderer> for Field<'_> {
             shell.invalidate_layout();
             shell.request_redraw();
         }
+    }
+}
+
+struct ResizeGrip {
+    height: f32,
+    color: Color,
+}
+
+#[derive(Default)]
+struct ResizeDrag(Option<(f32, f32)>);
+
+impl Widget<Action, Theme, Renderer> for ResizeGrip {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<ResizeDrag>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(ResizeDrag::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(24.), Length::Fixed(17.))
+    }
+
+    fn layout(&mut self, _: &mut Tree, _: &Renderer, _: &layout::Limits) -> layout::Node {
+        layout::Node::new(Size::new(24., 17.))
+    }
+
+    fn draw(&self, _: &Tree, renderer: &mut Renderer, _: &Theme, _: &renderer::Style, layout: Layout<'_>, _: mouse::Cursor, _: &Rectangle) {
+        let bounds = layout.bounds();
+        for row in 0..3 {
+            for col in 0..=row {
+                renderer.fill_quad(renderer::Quad {
+                    bounds: Rectangle { x: bounds.x + 17. - col as f32 * 4., y: bounds.y + 3. + row as f32 * 4., width: 2., height: 2. },
+                    ..Default::default()
+                }, self.color);
+            }
+        }
+    }
+
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, _: &Renderer) -> mouse::Interaction {
+        if tree.state.downcast_ref::<ResizeDrag>().0.is_some()
+            || (cursor.is_over(layout.bounds()) && cursor.is_over(*viewport))
+        {
+            mouse::Interaction::ResizingVertically
+        } else {
+            mouse::Interaction::None
+        }
+    }
+
+    fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, _: &Renderer, _: &mut dyn Clipboard, shell: &mut Shell<'_, Action>, viewport: &Rectangle) {
+        let drag = &mut tree.state.downcast_mut::<ResizeDrag>().0;
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                if cursor.is_over(*viewport) && let Some(point) = cursor.position_over(layout.bounds()) =>
+            {
+                *drag = Some((point.y, self.height));
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. })
+                if let Some((start, height)) = *drag && let Some(point) = cursor.position() =>
+            {
+                // Use cursor coordinates translated into the scrollable content; the grip itself moves on every resize.
+                shell.publish(Action::ResizeHome(height + point.y - start));
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                | Event::Mouse(mouse::Event::CursorLeft)
+                | Event::Window(iced::window::Event::Unfocused) if drag.is_some() =>
+            {
+                *drag = None;
+            }
+            _ => return,
+        }
+        shell.capture_event();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::advanced::widget::{Id, operation::Scrollable};
+    use iced::{Font, Pixels, Vector};
+
+    #[test]
+    fn long_live_text_has_one_scroll_viewport_with_overflow() {
+        struct Viewport {
+            state: Vec<(f32, f32, f32)>,
+            set_offset: bool,
+        }
+        impl Operation for Viewport {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn scrollable(&mut self, _: Option<&Id>, bounds: Rectangle, content: Rectangle, offset: Vector, state: &mut dyn Scrollable) {
+                self.state.push((bounds.height, content.height, offset.y));
+                if self.set_offset {
+                    state.scroll_to(scrollable::AbsoluteOffset { x: None, y: Some(60.) });
+                }
+            }
+        }
+        let words = "A line of spoken text that wraps as the transcript grows. ".repeat(32);
+        let longer = words.clone() + &words;
+        let mut widget = field(&words, Colors::new(false), LIVE_DEFAULT);
+        let mut tree = Tree::new(widget.as_widget());
+        let renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+        let limits = layout::Limits::new(Size::ZERO, Size::new(320., 720.));
+        let inspect = |widget: &mut Element<'_, Action>, tree: &mut Tree, set_offset| {
+            let node = widget.as_widget_mut().layout(tree, &renderer, &limits);
+            let mut viewports = Viewport { state: Vec::new(), set_offset };
+            widget.as_widget_mut().operate(tree, Layout::new(&node), &renderer, &mut viewports);
+            viewports.state
+        };
+        assert!(matches!(inspect(&mut widget, &mut tree, true).as_slice(), [(height, content, 0.)] if *height == 82. && content > height));
+        widget = field(&longer, Colors::new(true), 160.);
+        tree.diff(widget.as_widget());
+        assert!(matches!(inspect(&mut widget, &mut tree, false).as_slice(), [(160., content, 60.)] if *content > 160.));
     }
 }

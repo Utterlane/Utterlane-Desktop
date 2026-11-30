@@ -376,7 +376,7 @@ pub(super) fn home(s: &ViewState, c: Colors) -> Element<'_, Action> {
     ]
     .align_y(Center)
     .spacing(8);
-    let mut live = column![live_heading, transcript::field(&s.home_text, c)].spacing(12);
+    let mut live = column![live_heading, transcript::field(&s.home_text, c, s.home_height)].spacing(12);
     if !s.home_status.is_empty() {
         live = live.push(text(&s.home_status).size(12).color(c.muted));
     } else {

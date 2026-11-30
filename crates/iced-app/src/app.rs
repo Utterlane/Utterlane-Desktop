@@ -1025,6 +1025,7 @@ impl App {
                 self.workspace.home_finished = false;
                 self.workspace.home_text.clear();
                 self.workspace.home_status.clear();
+                return iced::widget::operation::snap_to(workspace::LIVE_SCROLL, iced::widget::scrollable::RelativeOffset::END);
             }
             Update::HomeLive { append, status } => {
                 if !append.is_empty() {
@@ -1637,6 +1638,11 @@ impl App {
                     );
                 }
             }
+            Action::HomeScroll(true) => {
+                return iced::widget::operation::snap_to(workspace::LIVE_SCROLL, iced::widget::scrollable::RelativeOffset::END);
+            }
+            Action::HomeScroll(false) => {}
+            Action::ResizeHome(height) => self.workspace.home_height = height.clamp(64., 640.),
             Action::GuideTo(step) => self.workspace.guide.go_to(step),
             Action::GuideBack => self.workspace.guide.back(),
             Action::StatisticsFilter(filters) => self.workspace.statistics_filters = filters,
