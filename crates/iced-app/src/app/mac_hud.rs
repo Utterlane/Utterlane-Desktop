@@ -73,6 +73,8 @@ impl App {
 
     pub(super) fn mac_panel_updates(&mut self) -> Vec<Task<Message>> {
         let state = self.mac_capture_state();
+        let finishing = self.hud_finishing.visible(self.workspace.can_stop)
+            .map(|take| format!("Transcribing · {}", take.measurement()));
         let Some(hud) = &mut self.mac_hud else {
             return Vec::new();
         };
@@ -86,6 +88,7 @@ impl App {
                 .or(self.warning.as_deref())
                 .or((self.workspace.active && !self.caption.is_empty()).then_some(self.caption.as_str()))
                 .or(recognition)
+                .or(finishing.as_deref())
                 .unwrap_or(&self.workspace.capture_status);
             hud.update(state, status);
         }

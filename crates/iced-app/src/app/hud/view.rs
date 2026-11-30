@@ -343,6 +343,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         let grip=hint(named_action_button(GRIP,button(grip).width(width).height(28).padding(0).style(button::text),
             Some(event(Event::Reveal))),"Drag or use arrows to move; Shift + arrows to resize");
         let w=&app.workspace;
+        let finishing = app.hud_finishing.visible(w.can_stop);
         let record = container(space()).width(14).height(14).style(move |t: &Theme| {
             shape(t.palette().danger, if w.can_stop { 3. } else { 7. })
         });
@@ -364,7 +365,12 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         } else {
             Signal { sequence: 0, levels: &[], animate: app.animate_meter }
         };
-        let wave=container(row![Element::new(signal),mode].align_y(Center).spacing(4))
+        let signal: Element<'_, Message> = if finishing.is_some() {
+            container(text("Transcribing").size(12).color(Color::WHITE)).center_x(Fill).into()
+        } else {
+            row![Element::new(signal), mode].align_y(Center).spacing(4).into()
+        };
+        let wave=container(signal)
             .padding([0,6]).width(Fill).height(28).align_y(Center).style(gradient_bar);
         let recents=icon!(include_bytes!("../../workspace/assets/history.svg").as_slice(),ink);
         let settings=icon!(include_bytes!("../../workspace/assets/settings.svg").as_slice(),ink);
@@ -377,11 +383,15 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         let mut body=column![bar];
         if app.hud_has_output() {
             let mut output=column![].spacing(4).padding([0,8]).width(Fill);
-            if w.active && !app.caption.trim().is_empty() {
+            if let Some(take) = finishing {
+                output = output.push(text(take.measurement()).size(12));
+            }
+            let caption = finishing.map_or_else(|| if w.active { app.caption.as_str() } else { "" }, |take| take.caption.as_str());
+            if !caption.trim().is_empty() {
                 let font=if w.mode=="Lecture"{18.}else{15.};
                 let line=1.4*font;
                 // Bottom-anchored native text layout keeps the newest two wrapped lines, including CJK, instead of guessing line breaks from character count.
-                output=output.push(container(scrollable(text(crate::caption::tail(&app.caption,512)).size(font)
+                output=output.push(container(scrollable(text(crate::caption::tail(caption,512)).size(font)
                     .line_height(iced::widget::text::LineHeight::Absolute(line.into())).width(Fill))
                     .anchor_bottom().height(Length::Shrink)).max_height(2.*line).clip(true));
             }

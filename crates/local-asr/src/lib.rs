@@ -127,6 +127,15 @@ pub struct CrispAsr {
     language: Option<String>,
 }
 
+/// Completed work reported by the decoder itself. Indivisible passes may report no intermediate slices.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DecodeProgress {
+    pub completed: u64,
+    pub total: u64,
+}
+
+type ProgressObserver<'a> = &'a (dyn Fn(DecodeProgress) + Sync);
+
 /// A distribution may ship its own CrispASR in a private directory next to the host. Do not search PATH or an audio application's installation.
 pub fn bundled_executable() -> Option<PathBuf> {
     let host = std::env::current_exe().ok()?.canonicalize().ok()?;
@@ -238,6 +247,14 @@ impl CrispAsr {
         self.transcribe(Input::Wav(open_wav(path.as_ref())?))
     }
 
+    pub fn transcribe_wav_with_progress(
+        &self,
+        path: impl AsRef<Path>,
+        observe: ProgressObserver<'_>,
+    ) -> Result<String, AsrError> {
+        self.transcribe_inner(Input::Wav(open_wav(path.as_ref())?), Some(observe))
+    }
+
     /// Decode the already opened local file (e.g. an expiry-checked archive) without reopening its pathname or making a temporary audio copy.
     pub fn transcribe_wav_file(&self, file: File) -> Result<String, AsrError> {
         self.transcribe(Input::Wav(validate_wav(file)?))
@@ -255,11 +272,22 @@ impl CrispAsr {
     }
 
     fn transcribe(&self, input: Input<'_>) -> Result<String, AsrError> {
+        self.transcribe_inner(input, None)
+    }
+
+    fn transcribe_inner(
+        &self,
+        input: Input<'_>,
+        progress: Option<ProgressObserver<'_>>,
+    ) -> Result<String, AsrError> {
         // Recheck after settings selection: a removed model must never turn into a registry lookup or cached substitute. Windows also holds a read-sharing handle throughout inference.
         let _selected_model = open_gguf(&self.model)?;
         let mut command = self.inference_command();
         command.args(["--no-prints", "--no-timestamps"]);
-        let (stdout, _) = run(command, input, "transcription", &self.cancellation)?;
+        if progress.is_some() {
+            command.arg("--print-progress");
+        }
+        let (stdout, _) = run_with_progress(command, input, "transcription", &self.cancellation, progress)?;
         transcript(&stdout)
     }
 
@@ -420,10 +448,20 @@ enum Input<'a> {
 }
 
 fn run(
+    command: Command,
+    input: Input<'_>,
+    stage: &'static str,
+    cancellation: &Cancellation,
+) -> Result<(Vec<u8>, String), AsrError> {
+    run_with_progress(command, input, stage, cancellation, None)
+}
+
+fn run_with_progress(
     mut command: Command,
     input: Input<'_>,
     stage: &'static str,
     cancellation: &Cancellation,
+    progress: Option<ProgressObserver<'_>>,
 ) -> Result<(Vec<u8>, String), AsrError> {
     let probing = matches!(input, Input::None);
     let (stdin, pcm) = match input {
@@ -441,7 +479,7 @@ fn run(
         let stdout = child.0.stdout.take();
         let stderr = child.0.stderr.take().expect("configured piped stderr");
         // Drain both pipes while sending PCM: a backend can log more than the OS pipe capacity before it ever reads audio.
-        let diagnostic = scope.spawn(move || diagnostic_tail(stderr));
+        let diagnostic = scope.spawn(move || diagnostic_tail(stderr, progress));
         let live_pcm = pcm.is_some() && stage != "speaker labeling";
         let output = scope.spawn(move || match stdout {
             None => Ok(Vec::new()),
@@ -518,10 +556,13 @@ fn read_transcript_output(mut stdout: impl Read, live_pcm: bool) -> Result<Vec<u
     Ok(output)
 }
 
-fn diagnostic_tail(mut source: impl Read) -> io::Result<String> {
+fn diagnostic_tail(mut source: impl Read, progress: Option<ProgressObserver<'_>>) -> io::Result<String> {
     const LIMIT: usize = 16 * 1024;
+    const LINE_LIMIT: usize = 96;
     let mut tail = Vec::new();
     let mut chunk = [0; 4096];
+    let mut line = Vec::new();
+    let mut overlong = false;
     loop {
         let n = match source.read(&mut chunk) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -530,11 +571,38 @@ fn diagnostic_tail(mut source: impl Read) -> io::Result<String> {
         if n == 0 {
             break;
         }
+        if let Some(observe) = progress {
+            for part in chunk[..n].split_inclusive(|&byte| byte == b'\n') {
+                if !overlong && line.len() + part.len() <= LINE_LIMIT {
+                    line.extend_from_slice(part);
+                } else {
+                    overlong = true;
+                }
+                if part.ends_with(b"\n") {
+                    if !overlong && let Some(progress) = decode_progress(&line) {
+                        observe(progress);
+                    }
+                    line.clear();
+                    overlong = false;
+                }
+            }
+        }
         let excess = (tail.len() + n).saturating_sub(LIMIT);
         tail.drain(..excess);
         tail.extend_from_slice(&chunk[..n]);
     }
     Ok(String::from_utf8_lossy(&tail).trim().to_owned())
+}
+
+fn decode_progress(line: &[u8]) -> Option<DecodeProgress> {
+    let payload = std::str::from_utf8(line).ok()?.trim_end().strip_prefix("crispasr: progress = ")?;
+    let (percent, slices) = payload.trim_start().split_once("% (")?;
+    let (completed, total) = slices.strip_suffix(" slices)")?.split_once('/')?;
+    let completed = completed.parse::<u64>().ok()?;
+    let total = total.parse::<u64>().ok()?;
+    (completed > 0 && total > 1 && completed <= total
+        && u128::from(completed) * 100 / u128::from(total) == percent.parse::<u128>().ok()?)
+        .then_some(DecodeProgress { completed, total })
 }
 
 fn transcript(bytes: &[u8]) -> Result<String, AsrError> {

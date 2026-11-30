@@ -251,3 +251,27 @@ fn ordinary_and_login_launches_both_follow_the_saved_hud_preference() {
         }
     }
 }
+
+#[test]
+fn finalizing_hud_uses_the_newest_stopped_take_and_learns_from_measured_work() {
+    let mut finishing = Finishing::default();
+    let now = Instant::now();
+    finishing.start("take-first".into(), "older caption".into());
+    finishing.start("take-next".into(), "current caption".into());
+    finishing.finish("take-first");
+    finishing.progress("take-first", local_asr::DecodeProgress { completed: 3, total: 4 }, now);
+    assert_eq!(finishing.visible(false).unwrap().caption, "current caption");
+    assert!(finishing.visible(true).is_none());
+    assert_eq!(finishing.visible(false).unwrap().measurement(), "Time remaining unavailable");
+
+    finishing.progress("take-next", local_asr::DecodeProgress { completed: 1, total: 4 }, now);
+    assert_eq!(finishing.visible(false).unwrap().measurement(), "25% · Estimating time");
+    finishing.progress(
+        "take-next",
+        local_asr::DecodeProgress { completed: 2, total: 4 },
+        now + Duration::from_secs(4),
+    );
+    assert_eq!(finishing.visible(false).unwrap().measurement(), "50% · About 8 s left");
+    finishing.finish("take-next");
+    assert!(finishing.visible(false).is_none());
+}

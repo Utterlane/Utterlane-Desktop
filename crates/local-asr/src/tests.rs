@@ -230,3 +230,23 @@ fn catalog_verifies_all_bytes_including_after_the_first_buffer() {
     fs::remove_file(path).unwrap();
     fs::remove_dir(root).unwrap();
 }
+#[test]
+fn slice_progress_survives_pipe_chunking_and_ignores_non_progress_diagnostics() {
+    let sample = b"Starting model\r\ncrispasr: progress =  25% (1/4 slices)\r\n\
+             crispasr: progress =  66% (2/4 slices)\ncrispasr: progress = 100% (4/4 slices)\n";
+    let seen = std::sync::Mutex::new(Vec::new());
+    let record = |event| seen.lock().unwrap().push(event);
+    struct SevenBytes<'a>(&'a [u8]);
+    impl io::Read for SevenBytes<'_> {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let limit = output.len().min(7);
+            self.0.read(&mut output[..limit])
+        }
+    }
+    let tail = diagnostic_tail(SevenBytes(sample), Some(&record)).unwrap();
+    assert!(tail.contains("Starting model"));
+    assert_eq!(
+        seen.into_inner().unwrap(),
+        [DecodeProgress { completed: 1, total: 4 }, DecodeProgress { completed: 4, total: 4 }],
+    );
+}

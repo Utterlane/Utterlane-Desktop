@@ -181,6 +181,12 @@ pub enum Update {
     #[cfg(any(test, feature = "workspace-ui"))]
     HomeDiscarded(String),
     HudLive(String, String),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    HudFinishing { id: String, caption: String },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    HudProgress { id: String, progress: local_asr::DecodeProgress, at: std::time::Instant },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    HudFinished(String),
     Meter {
         levels: Vec<u8>,
         #[cfg(any(test, feature = "workspace-ui"))]
@@ -1831,6 +1837,13 @@ impl Service {
             ));
         }
         let preferences = self.active_preferences.take().filter(|_| transcribe);
+        #[cfg(any(test, feature = "workspace-ui"))]
+        let finishing = preferences.as_ref().and_then(|prefs| {
+            (!id.is_empty() && prefs.selection.is_some()).then(|| Update::HudFinishing {
+                id: format!("take-{id}"),
+                caption: handle.caption().map(|(caption, _)| caption).unwrap_or_default(),
+            })
+        });
         let key = preferences
             .as_ref()
             .and_then(|_| self.release_keys.get(&format!("take-{id}")).cloned());
@@ -1863,6 +1876,10 @@ impl Service {
                 problem("Finalization worker stopped. Review retained recovery journals.")
             })?;
         self.finalizing += 1;
+        #[cfg(any(test, feature = "workspace-ui"))]
+        if let Some(finishing) = finishing {
+            self.send(finishing);
+        }
         self.publish_capture();
         Ok(())
     }
@@ -1897,6 +1914,8 @@ impl Service {
                 })
                 .and_then(|job| self.queue(job, cfg));
             if let Err(error) = enqueued {
+                #[cfg(any(test, feature = "workspace-ui"))]
+                self.send(Update::HudFinished(format!("take-{id}")));
                 self.delivery
                     .terminal(&format!("take-{id}"), false, &self.ui, self.copy);
                 self.job_speakers.remove(&format!("take-{id}"));
@@ -1905,6 +1924,8 @@ impl Service {
             self.publish_catalog();
             self.publish_recovery();
         } else {
+            #[cfg(any(test, feature = "workspace-ui"))]
+            self.send(Update::HudFinished(format!("take-{id}")));
             self.delivery
                 .terminal(&format!("take-{id}"), false, &self.ui, self.copy);
             self.job_speakers.remove(&format!("take-{id}"));
@@ -1956,6 +1977,8 @@ impl Service {
         }
         if self.running.as_ref().is_some_and(|(_, w)| w.is_finished()) {
             let (id, w) = self.running.take().unwrap();
+            #[cfg(any(test, feature = "workspace-ui"))]
+            self.send(Update::HudFinished(id.clone()));
             let session_retry = self.session_retries.remove(&id).is_some();
             match w
                 .join()
@@ -1991,13 +2014,27 @@ impl Service {
                     let store = self.store()?.clone();
                     let job = id.clone();
                     thread::Builder::new().name("utterlane-session-recovery".into()).spawn(move || store.recover_session_audio(&job, &v, &selection, source))
-                } else { match retry_policy {
-                    Some(policy) => self.store()?.spawn_with_retention(&id, v, policy),
-                    None => self.store()?.spawn(&id, v),
-                }});
+                } else {
+                    #[cfg(any(test, feature = "workspace-ui"))]
+                    if id.starts_with("take-") {
+                        let ui = self.ui.clone();
+                        let take = id.clone();
+                        return self.store()?.spawn_with_progress(&id, v, retry_policy, move |progress| {
+                            let _ = ui.send(Update::HudProgress {
+                                id: take.clone(), progress, at: std::time::Instant::now(),
+                            });
+                        });
+                    }
+                    match retry_policy {
+                        Some(policy) => self.store()?.spawn_with_retention(&id, v, policy),
+                        None => self.store()?.spawn(&id, v),
+                    }
+                });
             match started {
                 Ok(worker) => self.running = Some((id, worker)),
                 Err(e) => {
+                    #[cfg(any(test, feature = "workspace-ui"))]
+                    self.send(Update::HudFinished(id.clone()));
                     if self.session_retries.remove(&id).is_none() {
                         self.delivery.terminal(&id, false, &self.ui, self.copy);
                     }

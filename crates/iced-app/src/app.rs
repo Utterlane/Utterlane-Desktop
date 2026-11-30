@@ -339,6 +339,7 @@ pub struct App {
     pub recents: Search,
     sequence: u64,
     pub caption: String,
+    hud_finishing: hud::Finishing,
     pub caption_status: String,
     pub levels: Vec<u8>,
     meter_sequence: u64,
@@ -505,6 +506,7 @@ impl App {
                 recents: Search::default(),
                 sequence: 0,
                 caption: String::new(),
+                hud_finishing: hud::Finishing::default(),
                 caption_status: String::new(),
                 levels: vec![],
                 meter_sequence: 0,
@@ -952,6 +954,9 @@ impl App {
                 self.caption = text;
                 self.caption_status = status;
             }
+            Update::HudFinishing { id, caption } => self.hud_finishing.start(id, caption),
+            Update::HudProgress { id, progress, at } => self.hud_finishing.progress(&id, progress, at),
+            Update::HudFinished(id) => self.hud_finishing.finish(&id),
             Update::HomeFinal { id, text, copied } => {
                 self.home_result = Some(id);
                 self.workspace.home_finished = true;

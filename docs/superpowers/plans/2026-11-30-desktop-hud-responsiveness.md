@@ -27,10 +27,12 @@
 ## Milestones
 
 - [x] **Continuous measured motion:** Measured bars move horizontally without losing peak height. A raster regression failed against the old implementation and passed with the change; 86 Iced tests passed on Windows. Native visual qualification remains part of the integrated check.
-- [ ] **Launch and tray:** In `crates/iced-app/src/{launch,app,preferences}` and the Windows adapter, pin normal vs login behavior, failed tray fallback, persisted HUD defaults, and exact round-trip of the owned quoted Windows login command. Verify with isolated state and existing tray restoration.
+- [x] **Launch and tray:** `190db79` passed 90 Windows Iced tests and all four private-desktop `--launch` cases (HUD default/disabled, normal/login, tray unavailable). The live OS login entry was not modified in testing.
 - [ ] **Speech model residency:** Verify reuse through the bundled CrispASR runtime. Preserve active recognition and apply the Mobile timeout choices from the last transcription, with 20 min as the default. Test warm reuse, immediate/deadline release, and reload after idle.
 - [ ] **Faster live text:** Reproduce the current Windows timing with the existing verified local model. Measure a profile informed by VoiceTypr’s one-second Parakeet preview. Implement only a profile preserving the full final result and compare paced timing and correctness. Update the Desktop–Mobile differences when the supported profile is established.
-- [ ] **Post-Stop feedback:** Pin take-scoped progress in the controller and priority in the HUD. Exercise changing measurable work, missing ETA, failure and terminal cleanup. Use the bundled decoder’s verified signals or completed audio units. Test a new capture while an older take finishes.
+- [x] **Post-Stop feedback:** Take-scoped HUD shows the caption, decoder-reported slice counts, and an ETA only after timed measurements; 13 local-ASR, 91 Iced, and 74 controller tests passed on Windows. Native end-to-end progress evidence remains part of the integrated check.
 - [ ] **Integrated Windows check:** Replay the full journey in both themes and rerun affected automated suites. Record the candidate hash, evidence and remaining qualification gaps.
 
 **Course check:** Compare each milestone with the acceptance journey before moving on and at least every 30 minutes of active work. Progressive M4A and the separate unsupported-field insertion diagnosis remain outside these four changes.
+
+**Windows baseline for live recognition:** With the exact Ultra Q8_0 catalog artifact and paced JFK through the production PCM sink, the CLI-per-window path committed its first caption at 13.73 s. The pinned package’s stock CLI cannot hold the model across independent stdin requests. The package’s matching CrispASR DLL offers a session ABI; use an isolated child with framed requests to retain that same runtime without opening an HTTP listener.

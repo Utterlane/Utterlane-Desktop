@@ -95,6 +95,8 @@ HUD design target for this revision. Mobile’s [`WaveformButton.kt`](https://gi
 
 The Iced waveform follows [Mobile’s separation of sampling and visual refresh](https://github.com/lrq3000/Utterlane/commit/79b1c2bc033269b23247b12d1df066b0240b0c2d). Desktop keeps 25 ms RMS measurements on the audio clock and interpolates the horizontal scroll position between snapshots. Each measured bar retains its height as it moves; incoming and outgoing bars are clipped at the waveform edges. Animation redraws only the visible HUD, at roughly 60 frames per second during a transition. It settles on a fixed snapshot and stops requesting frames at idle, on missing input, or when Windows animations are disabled.
 
+After Stop, replace the waveform with **Transcribing** and keep the last caption for that take. Show completed-work percentage and approximate time remaining when the decoder can report them; an indivisible pass has no meaningful ETA. Starting another recording immediately gives the new waveform priority. Completion or failure of an earlier take must not change the newer take’s status.
+
 | Surface | Approved mockup behavior | Native translation |
 | --- | --- | --- |
 | Idle | With **Collapse idle HUD to a green dot** enabled, place the movable green dot at the center of the single-line control bar, independent of the last caption height. Return there after finishing once hover, keyboard focus and dragging have ended. Expand on keyboard focus, hover, click or recording start. | The dot means idle, not a live microphone. Reopening should preserve its center subject to the available work area. |
