@@ -613,7 +613,7 @@ pub fn imports(app: &App) -> Element<'_, Message> {
         ]
         .width(Fill)
         .spacing(4);
-        if stage == "Transcribing locally" {
+        if matches!(stage.as_str(), "Transcribing locally" | "Yielding to live transcription") {
             description = match app.import_progress.get(id) {
                 Some(JobProgress::Decoder(sample)) => {
                     let fraction = sample.completed as f64 / sample.total as f64;

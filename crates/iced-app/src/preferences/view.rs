@@ -326,6 +326,14 @@ impl Preferences {
                 ]
             ),
             card(
+                "Background transcription",
+                column![
+                    heading("Parallel file jobs", 14),
+                    self.background_jobs_control(),
+                    hint("The default is one file at a time. Live speech takes priority; background files yield between recognition windows.")
+                ]
+            ),
+            card(
                 "Voice input",
                 column![
                     self.auto_copy_control(),

@@ -83,6 +83,7 @@ fn speaker_labeling_rejects_a_truncated_wav_before_launching_the_engine() {
         model: model.clone(),
         backend: "parakeet".into(),
         language: None,
+        background_paused: None,
         cancellation: Cancellation::default(),
         #[cfg(windows)]
         resident: None,

@@ -2,6 +2,7 @@ pub use crate::history::WritingStatistics;
 pub mod capture_preferences;
 mod delivery;
 mod overlap;
+mod queue;
 #[cfg(test)]
 mod shutdown_tests;
 use crate::{
@@ -593,7 +594,9 @@ pub(crate) fn run_with_platform(
         completed_rx,
         searches: BTreeMap::new(),
         waiting: VecDeque::new(),
-        running: None,
+        running: BTreeMap::new(),
+        live_jobs: BTreeSet::new(),
+        background_paused: Arc::new(AtomicBool::new(false)),
         failures: BTreeMap::new(),
         helpers: vec![],
         configuring: false,
@@ -631,7 +634,7 @@ pub(crate) fn run_with_platform(
     drop(service.finalizer.take());
     let _ = finalizer.join();
     service.worker_completions();
-    if let Some((id, worker)) = service.running.take() {
+    for (id, worker) in std::mem::take(&mut service.running) {
         if let Ok(Ok(result)) = worker.join() && !service.session_retries.contains_key(&id) {
             service.finish_transcription(id, result, false);
         }
@@ -732,7 +735,9 @@ struct Service {
     completed_rx: Receiver<WorkerCompletion>,
     searches: BTreeMap<u64, Weak<AtomicBool>>,
     waiting: VecDeque<String>,
-    running: Option<(String, JoinHandle<io::Result<transcription::JobResult>>)>,
+    running: BTreeMap<String, JoinHandle<io::Result<transcription::JobResult>>>,
+    live_jobs: BTreeSet<String>,
+    background_paused: Arc<AtomicBool>,
     failures: BTreeMap<String, String>,
     helpers: Vec<JoinHandle<()>>,
     configuring: bool,
@@ -1083,7 +1088,8 @@ impl Service {
                     }
                     Err(e) => self.notice(format!("Could not read all jobs: {e}")),
                 }
-                self.jobs = Some(store.with_cancellation(self.recognition.clone()));
+                self.jobs = Some(store.with_cancellation(self.recognition.clone())
+                    .with_background_gate(self.background_paused.clone()));
                 match retention::independent_audio_jobs(self.root()) {
                     Ok(ids) => for id in ids { self.refresh_assets(&id,history::now()); },
                     Err(e) => self.notice(format!("Could not inspect independent audio archives: {e}")),
@@ -1318,7 +1324,7 @@ impl Service {
         });
     }
     fn busy(&self, job: &str) -> bool {
-        self.running.as_ref().is_some_and(|(id, _)| id == job)
+        self.running.contains_key(job)
             || self.waiting.iter().any(|id| id == job)
             || self.archiving.contains(job)
             || self.releasing.contains_key(job)
@@ -1651,8 +1657,12 @@ impl Service {
                 "Damaged result · use Add audio files to transcribe again".into()
             } else if let Some(reason) = self.failures.get(&job.id) {
                 format!("Pending retry · {reason}")
-            } else if self.running.as_ref().is_some_and(|(id, _)| id == &job.id) {
-                "Transcribing locally".into()
+            } else if self.running.contains_key(id) {
+                if matches!(job.source, JobSource::File(_)) && self.background_paused.load(Ordering::Acquire) {
+                    "Yielding to live transcription".into()
+                } else {
+                    "Transcribing locally".into()
+                }
             } else if self.waiting.contains(&job.id) {
                 "Queued".into()
             } else if job.status == JobStatus::DamagedResult
@@ -2025,6 +2035,7 @@ impl Service {
                 self.job_speakers.remove(&format!("take-{id}"));
                 return Err(error);
             }
+            self.live_jobs.insert(format!("take-{id}"));
             self.publish_catalog();
             self.publish_recovery();
         } else {
@@ -2046,15 +2057,24 @@ impl Service {
         }
         Ok(())
     }
+    fn refresh_background_pause(&self) -> bool {
+        let pause = self.capture.is_some() || self.finalizing > 0 || !self.live_jobs.is_empty();
+        if self.background_paused.swap(pause, Ordering::AcqRel) != pause {
+            self.publish_catalog();
+        }
+        pause
+    }
+
     fn tick(&mut self) {
         #[cfg(windows)]
         local_asr::resident::maintain(
-            self.capture.is_some() || self.finalizing > 0 || self.running.is_some() || !self.waiting.is_empty(),
+            self.capture.is_some() || self.finalizing > 0 || !self.running.is_empty() || !self.waiting.is_empty(),
         );
         #[cfg(any(test, feature = "workspace-ui"))]
         self.delivery.flush_home_segments(&self.ui);
         self.expire_due();
         self.worker_completions();
+        self.refresh_background_pause();
         if let Some(view) = self.capture.as_ref().and_then(|(_, take)| take.caption()) {
             self.delivery.caption(view, &self.ui);
         }
@@ -2083,8 +2103,9 @@ impl Service {
                 self.send(Update::HourlyReminder(hour));
             }
         }
-        if self.running.as_ref().is_some_and(|(_, w)| w.is_finished()) {
-            let (id, w) = self.running.take().unwrap();
+        while let Some(id) = self.running.iter().find_map(|(id, worker)| worker.is_finished().then(|| id.clone())) {
+            let w = self.running.remove(&id).expect("finished worker");
+            self.live_jobs.remove(&id);
             #[cfg(any(test, feature = "workspace-ui"))]
             let completed_take = id.clone();
             let session_retry = self.session_retries.remove(&id).is_some();
@@ -2114,9 +2135,15 @@ impl Service {
             #[cfg(any(test, feature = "workspace-ui"))]
             self.send(Update::HudFinished(completed_take));
         }
-        if self.running.is_none()
-            && let Some(id) = self.waiting.pop_front()
-        {
+        let live_busy = self.refresh_background_pause();
+        while let Some(id) = queue::next_job(
+            &mut self.waiting,
+            live_busy,
+            usize::from(self.settings.background_jobs()),
+            self.running.len(),
+            self.running.keys().any(|id| id.starts_with("take-")),
+            |id| self.live_jobs.contains(id),
+        ) {
             let retry_policy = self.retry_policies.remove(&id);
             let started = Vocabulary::new(&self.settings.vocabulary)
                 .map_err(io::Error::other)
@@ -2150,8 +2177,9 @@ impl Service {
                     }
                 });
             match started {
-                Ok(worker) => self.running = Some((id, worker)),
+                Ok(worker) => { self.running.insert(id, worker); }
                 Err(e) => {
+                    self.live_jobs.remove(&id);
                     #[cfg(any(test, feature = "workspace-ui"))]
                     self.send(Update::HudFinished(id.clone()));
                     if self.session_retries.remove(&id).is_none() {
@@ -2203,7 +2231,7 @@ impl Service {
     fn next_tick(&self) -> Option<Duration> {
         if self.capture.is_some()
             || self.finalizing != 0
-            || self.running.is_some()
+            || !self.running.is_empty()
             || !self.waiting.is_empty()
             || self.label_worker.is_some()
             || !self.label_queue.is_empty()

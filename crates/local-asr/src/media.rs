@@ -318,9 +318,11 @@ impl CrispAsr {
         mut frames: Option<u64>,
         observe: Option<&(dyn Fn(Duration) + Sync)>,
     ) -> Result<String, AsrError> {
+        self.wait_for_background()?;
         let mut text = String::new();
         let mut consumed = 0_u64;
         decode(file, &self.cancellation, |window| {
+            self.wait_for_background()?;
             let window = if let Some(left) = frames.as_mut() {
                 let length = (*left).min(window.len() as u64) as usize;
                 *left -= length as u64;

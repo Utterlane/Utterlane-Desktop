@@ -37,6 +37,7 @@ pub struct Settings {
     pub auto_copy: bool,
     /// Automatically insert global-shortcut dictation at a verified original field.
     pub auto_paste: bool,
+    pub background_jobs: u8,
     /// Preserve the original setting name and existing users' transcript opt-out.
     pub keep_history: bool,
     #[serde(default)]
@@ -73,6 +74,7 @@ impl Default for Settings {
             auto_hud: true,
             auto_copy: true,
             auto_paste: true,
+            background_jobs: 1,
             keep_history: true,
             text_retention: RetentionWindow::ThirtyDays,
             keep_audio: true,
@@ -89,6 +91,12 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub const BACKGROUND_JOB_CHOICES: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+    pub fn background_jobs(&self) -> u8 {
+        self.background_jobs.clamp(1, 8)
+    }
+
     pub fn speech_model_idle(&self) -> Option<u32> {
         if SPEECH_MODEL_IDLE_CHOICES.contains(&self.idle_unload_minutes) {
             self.idle_unload_minutes

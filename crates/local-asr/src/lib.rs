@@ -127,6 +127,7 @@ pub struct CrispAsr {
     model: PathBuf,
     backend: String,
     language: Option<String>,
+    background_paused: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(windows)]
     resident: Option<Arc<resident::Lease>>,
 }
@@ -234,6 +235,7 @@ impl CrispAsr {
             model,
             backend,
             language: None,
+            background_paused: None,
             #[cfg(windows)]
             resident,
         })
@@ -317,6 +319,7 @@ impl CrispAsr {
         progress: Option<ProgressObserver<'_>>,
         draft: bool,
     ) -> Result<String, AsrError> {
+        self.wait_for_background()?;
         // Recheck after settings selection: a removed model must never turn into a registry lookup or cached substitute. Windows also holds a read-sharing handle throughout inference.
         let _selected_model = open_gguf(&self.model)?;
         #[cfg(windows)]
@@ -344,6 +347,24 @@ impl CrispAsr {
         }
         let (stdout, _) = run_with_progress(command, input, "transcription", &self.cancellation, progress)?;
         transcript(&stdout)
+    }
+
+    /// Background imports cannot hold the resident decoder used by live speech across a transcription window.
+    pub fn for_background(mut self, paused: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.background_paused = Some(paused);
+        #[cfg(windows)]
+        {
+            self.resident = None;
+        }
+        self
+    }
+
+    fn wait_for_background(&self) -> Result<(), AsrError> {
+        while self.background_paused.as_ref().is_some_and(|pause| pause.load(std::sync::atomic::Ordering::Acquire)) {
+            self.cancellation.check().map_err(|error| AsrError::Io("Wait for live transcription", error))?;
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
     }
 
     fn inference_command(&self) -> Command {

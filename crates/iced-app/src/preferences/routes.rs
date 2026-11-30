@@ -63,6 +63,18 @@ fn change(value: CapturePreference) -> Message {
 }
 
 impl Preferences {
+    pub(super) fn background_jobs_control(&self) -> Element<'_, Message> {
+        let selected = self.routes.confirmed.as_ref().map(|prefs| prefs.background_jobs);
+        let choices = if self.writable == Some(true) && selected.is_some() {
+            utterlane_desktop::settings::Settings::BACKGROUND_JOB_CHOICES.as_slice()
+        } else {
+            &[]
+        };
+        iced::widget::pick_list(choices, selected, |limit| {
+            change(CapturePreference::BackgroundJobs(limit))
+        }).into()
+    }
+
     pub(super) fn auto_copy_control(&self) -> Element<'_, Message> {
         iced::widget::checkbox(self.routes.confirmed.as_ref().is_none_or(|prefs| prefs.auto_copy))
             .label("Copy final dictation to clipboard")

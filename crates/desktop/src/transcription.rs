@@ -15,6 +15,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool},
     thread::{self, JoinHandle},
     time::{Duration, SystemTime},
 };
@@ -499,6 +500,7 @@ pub struct JobStore {
     root: PathBuf,
     jobs: PathBuf,
     cancellation: Cancellation,
+    background_gate: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -521,12 +523,18 @@ impl JobStore {
             root,
             jobs,
             cancellation: Cancellation::default(),
+            background_gate: None,
         })
     }
 
     /// Bind recognition started through this store and its clones to the owning controller's lifetime. Independent store handles remain independent.
     pub fn with_cancellation(mut self, cancellation: Cancellation) -> Self {
         self.cancellation = cancellation;
+        self
+    }
+
+    pub fn with_background_gate(mut self, gate: Arc<AtomicBool>) -> Self {
+        self.background_gate = Some(gate);
         self
     }
 
@@ -926,7 +934,10 @@ impl JobStore {
             JobSource::File(_) => {
                 let original = manifest.import_reference().expect("file source");
                 let words = original.with_file(|file| {
-                    let engine = manifest.selection.engine(&self.cancellation)?;
+                    let mut engine = manifest.selection.engine(&self.cancellation)?;
+                    if let Some(gate) = &self.background_gate {
+                        engine = engine.for_background(gate.clone());
+                    }
                     let wav_only = is_wav(original.path()) && !local_asr::media::worker_available()?;
                     match (wav_only, progress) {
                         (true, Some(observe)) => engine.transcribe_wav_file_with_progress(

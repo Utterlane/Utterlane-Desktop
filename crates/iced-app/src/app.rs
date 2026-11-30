@@ -605,7 +605,8 @@ mod home_preview_tests {
 }
 
 fn import_is_pending(id: &str, stage: &str) -> bool {
-    !id.starts_with("take-") && matches!(stage, "Queued" | "Transcribing locally")
+    !id.starts_with("take-")
+        && matches!(stage, "Queued" | "Transcribing locally" | "Yielding to live transcription")
 }
 
 impl App {

@@ -32,6 +32,8 @@ pub enum CapturePreference {
     AutoPaste(bool),
     #[cfg(any(test, feature = "workspace-ui"))]
     AutoCopy(bool),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    BackgroundJobs(u8),
     /// Retained for standalone clients; requests are redirected to the shared retention settings.
     LectureTranscript(bool),
     LectureAudioTracks(bool),
@@ -51,6 +53,8 @@ pub struct CapturePreferences {
     pub auto_paste: bool,
     #[cfg(any(test, feature = "workspace-ui"))]
     pub auto_copy: bool,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub background_jobs: u8,
     /// Legacy readbacks mirror the corresponding global setting.
     pub lecture_keep_transcript: bool,
     pub lecture_keep_audio_tracks: bool,
@@ -393,6 +397,8 @@ impl Service {
             auto_paste: self.settings.auto_paste,
             #[cfg(any(test, feature = "workspace-ui"))]
             auto_copy: self.settings.auto_copy,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            background_jobs: self.settings.background_jobs(),
             lecture_keep_transcript: self.settings.keep_history,
             lecture_keep_audio_tracks: self.settings.keep_audio,
             meeting_speaker_labels: self.settings.meeting_speaker_labels,
@@ -421,6 +427,13 @@ impl Service {
             CapturePreference::AutoPaste(enabled) => next.auto_paste = enabled,
             #[cfg(any(test, feature = "workspace-ui"))]
             CapturePreference::AutoCopy(enabled) => next.auto_copy = enabled,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::BackgroundJobs(limit) => {
+                if !Settings::BACKGROUND_JOB_CHOICES.contains(&limit) {
+                    return Err(invalid("Choose one of the available background job limits."));
+                }
+                next.background_jobs = limit;
+            }
             CapturePreference::LectureTranscript(_) | CapturePreference::LectureAudioTracks(_) => {
                 return Err(invalid("Lecture follows the shared retention settings in Storage & privacy."));
             }

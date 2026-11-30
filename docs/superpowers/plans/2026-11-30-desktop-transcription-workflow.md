@@ -28,7 +28,8 @@
 
 - [x] Add and verify the compact Home queue summary from the ordinary catalog updates, excluding live takes and terminal rows. Reuse the import queue page as the drill-down.
 - [x] Route measured file progress keyed by job from `local-asr` through `desktop::transcription::JobStore` and the controller to the Imports list; verify unknown totals and stale IDs.
-- [ ] Introduce bounded background scheduling and capability-aware decoder limits; verify live priority, pause/resume and independent completion. Record the human-approved Desktop–Mobile concurrency difference when implemented.
+- [x] Introduce bounded background scheduling, verify live admission priority and record the human-approved Desktop–Mobile concurrency difference.
+- [ ] Expose capability-aware CrispASR thread and processor controls; verify configured command parameters and engine defaults.
 - [ ] Wire the confirmed-capture and result-ready cues and independent audio choices. Verify start failure and discard do not play a success cue.
 - [ ] Wire the active-take-only double-press shortcut and HUD warning, then verify false positives, new takes, rebinding and keeps of earlier results.
 - [x] Fix live delivery and add General controls; verify the four preference combinations and target loss in controller/adapter regressions. Keep isolated OS-level readback in `TODO.md`.
