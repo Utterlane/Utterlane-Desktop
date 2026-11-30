@@ -232,6 +232,10 @@ impl Preferences {
         })
     }
 
+    pub fn reminder_pending(&self) -> bool {
+        self.reminders.pending.is_some() || self.reminders.pending_hour.is_some()
+    }
+
     pub fn reminder_result(&mut self, sequence: u64, outcome: Outcome) {
         if self.reminders.pending_hour == Some(sequence) {
             self.reminders.pending_hour = None;

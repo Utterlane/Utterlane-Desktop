@@ -600,7 +600,11 @@ pub(crate) fn run_with_platform(
     service.startup();
     service.startup_complete = true;
     loop {
-        match inbox.recv_timeout(Duration::from_millis(100)) {
+        let request = match service.next_tick() {
+            Some(delay) => inbox.recv_timeout(delay),
+            None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match request {
             Ok(Request::Quit) | Err(RecvTimeoutError::Disconnected) => break,
             Ok(request) => {
                 if let Err(e) = service.handle(request) {
@@ -2182,6 +2186,33 @@ impl Service {
                 let _ = tx.send(WorkerCompletion::Speakers(id, result));
             }));
         }
+    }
+
+    /// While active, workers expose short snapshots rather than posting every audio block. While idle, sleep until a request or maintenance deadline.
+    fn next_tick(&self) -> Option<Duration> {
+        if self.capture.is_some()
+            || self.finalizing != 0
+            || self.running.is_some()
+            || !self.waiting.is_empty()
+            || self.label_worker.is_some()
+            || !self.label_queue.is_empty()
+            || !self.helpers.is_empty()
+            || self.recovery_reading.is_some()
+            || !self.recovery_exports.is_empty()
+            || !self.archiving.is_empty()
+            || !self.compressing.is_empty()
+            || !self.releasing.is_empty()
+        {
+            return Some(Duration::from_millis(100));
+        }
+        // History deadlines are wall-clock times. Recheck occasionally if the system clock or calendar changes.
+        let expiry = self.expiries.first().map(|(end, _)| {
+            Duration::from_secs(end.saturating_sub(history::now()).min(30))
+        });
+        #[cfg(windows)]
+        return expiry.into_iter().chain(local_asr::resident::next_idle_check()).min();
+        #[cfg(not(windows))]
+        expiry
     }
 }
 

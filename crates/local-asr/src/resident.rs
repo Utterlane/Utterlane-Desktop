@@ -133,6 +133,25 @@ fn expired(since: Instant, now: Instant, minutes: u32) -> bool {
         && now.saturating_duration_since(since) >= Duration::from_secs(u64::from(minutes) * 60)
 }
 
+/// The controller can block until the resident model's actual deadline when it has no other work.
+pub fn next_idle_check() -> Option<Duration> {
+    let minutes = IDLE.load(Ordering::Relaxed);
+    if minutes == NEVER {
+        return None;
+    }
+    let slot = match SESSION.try_lock() {
+        Ok(slot) => slot,
+        Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(TryLockError::WouldBlock) => return Some(Duration::from_millis(100)),
+    };
+    let session = slot.as_ref()?;
+    if ACTIVE.load(Ordering::Acquire) != 0 || WORK_PENDING.load(Ordering::Acquire) {
+        // A currently held lease could release without another controller request.
+        return Some(Duration::from_secs(1));
+    }
+    Some(Duration::from_secs(u64::from(minutes) * 60).saturating_sub(session.last_used.elapsed()))
+}
+
 #[derive(Debug)]
 pub(super) struct Lease {
     paths: Paths,

@@ -1,10 +1,11 @@
 use crate::{launch, models, preferences, surfaces, workspace};
+use iced::futures::channel::mpsc as async_mpsc;
 use iced::{Element, Size, Subscription, Task, Theme, keyboard, window};
 use platform_actions::{Intent, PlatformActions, PlatformEvent, PointerAnchor, Shortcut, Target};
 use std::{
     io,
     path::PathBuf,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -37,6 +38,29 @@ mod manual_label_tests;
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+
+    #[test]
+    fn idle_workspace_has_no_periodic_ui_subscription() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        assert_eq!(app.subscriptions().units(), 5, "only window, theme and input events are needed while idle");
+    }
+
+    #[test]
+    fn a_burst_wakes_the_ui_and_drains_in_order_before_disconnect() {
+        use iced::futures::{StreamExt, executor::block_on};
+        let (wake, signals) = async_mpsc::channel(0);
+        let (send, receive) = wake_on_input("test-events", wake).unwrap();
+        for value in 0..256 {
+            send.send(value).unwrap();
+        }
+        drop(send);
+        let wakes = block_on(signals.count());
+        assert!(wakes > 0);
+        assert!(receive.into_iter().eq(0..256));
+    }
 
     #[test]
     fn closing_to_an_available_tray_does_not_stop_the_current_take() {
@@ -140,10 +164,11 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn open(data: AppData, options: &launch::Options) -> io::Result<Self> {
+    fn open(data: AppData, options: &launch::Options) -> io::Result<(Self, Task<Message>)> {
         let (tx, rx) = mpsc::channel();
-        let (out, updates) = mpsc::channel();
-        let (send_intent, intents) = mpsc::channel();
+        let (wake, wakes) = async_mpsc::channel(0);
+        let (out, updates) = wake_on_input("workspace-events", wake.clone())?;
+        let (send_intent, intents) = wake_on_input("desktop-events", wake)?;
         let sender = tx.clone();
         let worker = thread::Builder::new()
             .name("utterlane-workspace".into())
@@ -155,15 +180,35 @@ impl Runtime {
             },
             send_intent,
         ));
-        Ok(Self {
+        Ok((Self {
             tx,
             updates,
             intents,
             registration,
             platform: None,
             worker: Some(worker),
-        })
+        }, Task::run(wakes, |()| Message::Tick)))
     }
+}
+
+/// Keep the service and platform's synchronous APIs. A blocked forwarder costs no periodic wake, and its single pending signal can cover a whole burst.
+fn wake_on_input<T: Send + 'static>(
+    name: &str,
+    mut wake: async_mpsc::Sender<()>,
+) -> io::Result<(Sender<T>, Receiver<T>)> {
+    let (input, source) = mpsc::channel();
+    let (output, destination) = mpsc::channel();
+    thread::Builder::new().name(name.into()).stack_size(128 * 1024).spawn(move || {
+        for event in source {
+            if output.send(event).is_err() || wake.try_send(()).is_err_and(|e| e.is_disconnected()) {
+                return;
+            }
+        }
+        // On service shutdown, observe channel closure after its last update, even if no Quit event was sent.
+        drop(output);
+        let _ = wake.try_send(());
+    })?;
+    Ok((input, destination))
 }
 
 impl Drop for Runtime {
@@ -493,6 +538,7 @@ impl App {
         let mut workspace = workspace::ViewState::default();
         let mut prefs = preferences::Preferences::default();
         let mut runtime = None;
+        let mut runtime_events = Task::none();
         let mut root = PathBuf::new();
         let result: io::Result<()> = (|| {
             root = match &options.root {
@@ -503,7 +549,9 @@ impl App {
             let load_err = load.as_ref().err().map(ToString::to_string);
             prefs = load.unwrap_or_default();
             let data = AppData::open(&root)?;
-            runtime = Some(Runtime::open(data, options)?);
+            let (service, events) = Runtime::open(data, options)?;
+            runtime = Some(service);
+            runtime_events = events;
             if let Some(reason) = load_err {
                 return Err(io::Error::other(reason));
             }
@@ -579,6 +627,7 @@ impl App {
                 open.map(move |_| Message::MainOpened(launch_options.clone())),
                 iced::system::theme().map(Message::Theme),
                 load_speaker,
+                runtime_events,
             ]),
         )
     }
@@ -665,8 +714,13 @@ impl App {
         }
     }
     fn subscriptions(&self) -> Subscription<Message> {
+        let periodic = (self.transfer.is_some() || self.prefs.reminder_pending())
+            .then_some(Duration::from_millis(120))
+            .or_else(|| self.hud_poll_period());
         Subscription::batch([
-            iced::time::every(Duration::from_millis(120)).map(|_| Message::Tick),
+            periodic.map_or_else(Subscription::none, |period| {
+                iced::time::every(period).map(|_| Message::Tick)
+            }),
             window::close_requests().map(Message::Close),
             window::close_events().map(Message::Closed),
             window::resize_events().map(|(id, size)| Message::Resize(id, size)),
@@ -1368,9 +1422,18 @@ impl App {
         let Some(runtime) = &self.runtime else {
             return self.sync_hud();
         };
-        let finished = runtime.worker.as_ref().is_some_and(|w| w.is_finished());
-        let updates: Vec<_> = runtime.updates.try_iter().take(64).collect();
-        if finished && updates.is_empty() {
+        let mut updates = Vec::new();
+        let mut finished = false;
+        while updates.len() < 64 {
+            match runtime.updates.try_recv() {
+                Ok(update) => updates.push(update),
+                Err(TryRecvError::Disconnected) => { finished = true; break; }
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        let intents: Vec<_> = runtime.intents.try_iter().take(16).collect();
+        let more = updates.len() == 64 || intents.len() == 16 || (finished && (!updates.is_empty() || !intents.is_empty()));
+        if finished && updates.is_empty() && intents.is_empty() {
             // The worker may unwind after accepting Quit. First drain its existing messages, including the outcome of any explicit export.
             if self.quitting {
                 return iced::exit();
@@ -1386,12 +1449,14 @@ impl App {
                 "Workspace service stopped. Reopen to inspect saved audio.".into();
             return self.sync_hud();
         }
-        let intents: Vec<_> = runtime.intents.try_iter().take(16).collect();
         let mut tasks: Vec<_> = updates.into_iter().map(|u| self.service_event(u)).collect();
         tasks.extend(intents.into_iter().map(|i| self.platform_event(i)));
         #[cfg(target_os = "macos")]
         tasks.extend(self.mac_panel_updates());
         tasks.push(self.sync_hud());
+        if more {
+            tasks.push(Task::done(Message::Tick));
+        }
         Task::batch(tasks)
     }
     fn pick(&self, kind: Pick) -> Task<Message> {

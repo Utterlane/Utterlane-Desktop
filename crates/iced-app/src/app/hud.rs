@@ -235,6 +235,24 @@ pub(super) fn theme(dark: bool) -> iced::Theme {
 }
 
 impl App {
+    pub(super) fn hud_poll_period(&self) -> Option<Duration> {
+        if self.hud.is_none() || !self.hud_state.ready {
+            return None;
+        }
+        let state = &self.hud_state;
+        let now = Instant::now();
+        if state.gesture.is_some()
+            || state.linger_until > now
+            || state.current.is_some_and(|frame| frame.collapsed)
+                && state.hover_since.is_some_and(|since| now.duration_since(since) < Duration::from_millis(230))
+        {
+            Some(Duration::from_millis(60))
+        } else {
+            // Even on an otherwise idle HUD, recheck the monitor occasionally for changes without a move or DPI event.
+            Some(Duration::from_secs(3))
+        }
+    }
+
     pub(super) fn hud_scale(&self) -> f32 {
         self.hud_state
             .current
