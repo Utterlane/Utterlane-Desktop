@@ -3,6 +3,7 @@ use iced::futures::channel::mpsc as async_mpsc;
 use iced::{Element, Size, Subscription, Task, Theme, keyboard, window};
 use platform_actions::{Intent, PlatformActions, PlatformEvent, PointerAnchor, Shortcut, Target};
 use std::{
+    collections::HashMap,
     io,
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
@@ -10,7 +11,7 @@ use std::{
     time::Duration,
 };
 use utterlane_controller::service::{self, CaptureOrigin, RecordingSetup, Request, Row, Update};
-use utterlane_desktop::{app_data::AppData, notes::Destination};
+use utterlane_desktop::{app_data::AppData, notes::Destination, transcription::JobProgress};
 use workspace::{Action, Page};
 
 const RECORDING_SETUP_CANCEL: &str = "recording-setup-cancel";
@@ -452,6 +453,7 @@ pub struct App {
     pub recovery: Recovery,
     pub detail: Option<Detail>,
     pub queue: Vec<Row>,
+    pub import_progress: HashMap<String, JobProgress>,
     pub skipped_imports: Vec<String>,
     pub skipped_import_page: usize,
     pub session_results: Vec<(String, String)>,
@@ -540,6 +542,36 @@ mod home_preview_tests {
     }
 
     #[test]
+    fn import_progress_follows_the_file_and_clears_when_it_leaves_the_queue() {
+        let blocked = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(blocked.path().to_owned()),
+            tray: false,
+            shortcuts: false,
+            startup: false,
+            help: false,
+        });
+        let catalog = |stage: &str| Update::Catalog {
+            completed: vec![],
+            queue: vec![
+                ("first".into(), "First file".into(), stage.into()),
+                ("second".into(), "Second file".into(), "Transcribing locally".into()),
+            ],
+        };
+        let first = JobProgress::MediaProcessed(Duration::from_secs(12));
+        let second = JobProgress::Decoder(local_asr::DecodeProgress { completed: 1, total: 4 });
+        let _ = app.service_event(catalog("Transcribing locally"));
+        let _ = app.service_event(Update::ImportProgress { id: "first".into(), progress: first });
+        let _ = app.service_event(Update::ImportProgress { id: "second".into(), progress: second });
+        assert_eq!(app.import_progress.get("first"), Some(&first));
+        assert_eq!(app.import_progress.get("second"), Some(&second));
+        let _ = app.service_event(catalog("Completed"));
+        let _ = app.service_event(Update::ImportProgress { id: "first".into(), progress: first });
+        assert!(!app.import_progress.contains_key("first"));
+        assert_eq!(app.import_progress.get("second"), Some(&second));
+    }
+
+    #[test]
     fn home_appends_segments_and_keeps_them_through_status_changes_until_final_text() {
         let blocked = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
@@ -570,6 +602,10 @@ mod home_preview_tests {
         assert!(app.workspace.home_text.is_empty());
         assert!(!app.workspace.home_finished);
     }
+}
+
+fn import_is_pending(id: &str, stage: &str) -> bool {
+    !id.starts_with("take-") && matches!(stage, "Queued" | "Transcribing locally")
 }
 
 impl App {
@@ -652,6 +688,7 @@ impl App {
                 recovery: Recovery::default(),
                 detail: None,
                 queue: vec![],
+                import_progress: HashMap::new(),
                 skipped_imports: vec![],
                 skipped_import_page: 0,
                 session_results: vec![],
@@ -1162,6 +1199,22 @@ impl App {
             Update::HudFinishing { id, caption } => self.hud_finishing.start(id, caption),
             Update::HudProgress { id, progress, at } => self.hud_finishing.progress(&id, progress, at),
             Update::HudFinished(id) => self.hud_finishing.finish(&id),
+            Update::ImportProgress { id, progress } => {
+                if self.import_progress.contains_key(&id)
+                    || self.queue.iter().any(|(job, _, stage)| job == &id && import_is_pending(job, stage))
+                {
+                    match progress {
+                        JobProgress::Decoder(sample) if sample == local_asr::DecodeProgress::RESET => {
+                            self.import_progress.remove(&id);
+                        }
+                        JobProgress::Decoder(sample)
+                            if sample.total == 0 || sample.completed > sample.total => {}
+                        _ => {
+                            self.import_progress.insert(id, progress);
+                        }
+                    }
+                }
+            }
             Update::HomeFinal { id, text, copied } => {
                 self.home_result = Some(id);
                 self.workspace.home_finished = true;
@@ -1241,10 +1294,18 @@ impl App {
             }
             Update::Catalog { completed, queue } => {
                 self.hud_state.catalog(&queue);
-                self.workspace.imports_remaining = queue
-                    .iter()
-                    .filter(|(id, _, stage)| !id.starts_with("take-") && matches!(stage.as_str(), "Queued" | "Transcribing locally"))
-                    .count();
+                let mut progress = HashMap::with_capacity(self.import_progress.len());
+                let mut remaining = 0;
+                for (id, _, stage) in &queue {
+                    if import_is_pending(id, stage) {
+                        remaining += 1;
+                        if let Some(sample) = self.import_progress.remove(id) {
+                            progress.insert(id.clone(), sample);
+                        }
+                    }
+                }
+                self.workspace.imports_remaining = remaining;
+                self.import_progress = progress;
                 if self.workspace.page == Page::Statistics {
                     self.send(Request::Statistics);
                 }
@@ -1508,6 +1569,7 @@ impl App {
             self.hud_finishing = hud::Finishing::default();
             self.hud_state.catalog(&[]);
             self.workspace.imports_remaining = 0;
+            self.import_progress.clear();
             self.workspace.notice =
                 "Workspace service stopped. Reopen to inspect saved audio.".into();
             #[cfg(target_os = "macos")]

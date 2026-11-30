@@ -189,6 +189,8 @@ pub enum Update {
     HudProgress { id: String, progress: local_asr::DecodeProgress, at: std::time::Instant },
     #[cfg(any(test, feature = "workspace-ui"))]
     HudFinished(String),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    ImportProgress { id: String, progress: transcription::JobProgress },
     Meter {
         levels: Vec<u8>,
         #[cfg(any(test, feature = "workspace-ui"))]
@@ -2133,6 +2135,15 @@ impl Service {
                             });
                         });
                     }
+                    #[cfg(any(test, feature = "workspace-ui"))]
+                    {
+                        let ui = self.ui.clone();
+                        let file = id.clone();
+                        return self.store()?.spawn_with_job_progress(&id, v, retry_policy, move |progress| {
+                            let _ = ui.send(Update::ImportProgress { id: file.clone(), progress });
+                        });
+                    }
+                    #[cfg(not(any(test, feature = "workspace-ui")))]
                     match retry_policy {
                         Some(policy) => self.store()?.spawn_with_retention(&id, v, policy),
                         None => self.store()?.spawn(&id, v),

@@ -8,7 +8,7 @@ use crate::{
 use capture_store::{State, Store, Tail};
 use local_asr::{Cancellation, CrispAsr, DecodeProgress, MODEL_CATALOG, ModelArtifact, ModelKind, SpeakerSegment};
 
-type ProgressObserver = dyn Fn(DecodeProgress) + Send + Sync;
+type ProgressObserver = dyn Fn(JobProgress) + Send + Sync;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -16,7 +16,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     thread::{self, JoinHandle},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 #[cfg(test)]
@@ -46,6 +46,13 @@ impl EngineSelection {
 pub enum JobSource {
     File(PathBuf),
     Take(String),
+}
+
+/// File decoding may have an exact decoder total or only a count of audio already processed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobProgress {
+    Decoder(DecodeProgress),
+    MediaProcessed(Duration),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -920,11 +927,17 @@ impl JobStore {
                 let original = manifest.import_reference().expect("file source");
                 let words = original.with_file(|file| {
                     let engine = manifest.selection.engine(&self.cancellation)?;
-                    if is_wav(original.path()) && !local_asr::media::worker_available()? {
-                        engine.transcribe_wav_file(file).map_err(io::Error::other)
-                    } else {
-                        engine.transcribe_media_file(file).map_err(io::Error::other)
-                    }
+                    let wav_only = is_wav(original.path()) && !local_asr::media::worker_available()?;
+                    match (wav_only, progress) {
+                        (true, Some(observe)) => engine.transcribe_wav_file_with_progress(
+                            file, &|sample| observe(JobProgress::Decoder(sample)),
+                        ),
+                        (true, None) => engine.transcribe_wav_file(file),
+                        (false, Some(observe)) => engine.transcribe_media_file_with_progress(
+                            file, &|time| observe(JobProgress::MediaProcessed(time)),
+                        ),
+                        (false, None) => engine.transcribe_media_file(file),
+                    }.map_err(io::Error::other)
                 })?;
                 (words, None)
             }
@@ -994,7 +1007,9 @@ impl JobStore {
                     recovered.write_wav(wav.as_file_mut())?;
                     drop(recovered);
                     let raw = match progress {
-                        Some(observe) => engine.transcribe_wav_with_progress(wav.path(), observe),
+                        Some(observe) => engine.transcribe_wav_with_progress(
+                            wav.path(), &|sample| observe(JobProgress::Decoder(sample)),
+                        ),
                         None => engine.transcribe_wav(wav.path()),
                     }.map_err(io::Error::other)?;
                     wav.close()?;
@@ -1068,6 +1083,20 @@ impl JobStore {
         vocabulary: Vocabulary,
         policy: Option<RetentionPolicy>,
         observe: impl Fn(DecodeProgress) + Send + Sync + 'static,
+    ) -> io::Result<JoinHandle<io::Result<JobResult>>> {
+        self.spawn_with_job_progress(id, vocabulary, policy, move |progress| {
+            if let JobProgress::Decoder(sample) = progress {
+                observe(sample);
+            }
+        })
+    }
+
+    pub fn spawn_with_job_progress(
+        &self,
+        id: &str,
+        vocabulary: Vocabulary,
+        policy: Option<RetentionPolicy>,
+        observe: impl Fn(JobProgress) + Send + Sync + 'static,
     ) -> io::Result<JoinHandle<io::Result<JobResult>>> {
         if let Some(policy) = policy {
             policy.validate()?;

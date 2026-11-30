@@ -6,7 +6,8 @@ use iced::advanced::{
     widget::{Id, Operation, Tree, operate, operation, tree},
 };
 use iced::widget::{
-    Column, Text, button, column, container, row, scrollable, space, svg, text, text_input, tooltip,
+    Column, Text, button, column, container, progress_bar, row, scrollable, space, svg, text,
+    text_input, tooltip,
 };
 use iced::{
     Border, Center, Color, Element, Fill, Font, Length, Rectangle, Renderer, Size, Task, Theme,
@@ -14,6 +15,7 @@ use iced::{
 };
 use std::borrow::Cow;
 use std::sync::LazyLock;
+use utterlane_desktop::transcription::JobProgress;
 
 fn strong<'a>(value: impl Into<Cow<'a, str>>, size: f32) -> Text<'a> {
     text(value.into()).size(size).font(Font {
@@ -605,15 +607,40 @@ pub fn imports(app: &App) -> Element<'_, Message> {
                     .then(|| Message::Retry(id.clone())),
             )
         };
+        let mut description = column![
+            strong(name.as_str(), 15.).wrapping(text::Wrapping::WordOrGlyph),
+            muted(queue_stage(stage)).size(13)
+        ]
+        .width(Fill)
+        .spacing(4);
+        if stage == "Transcribing locally" {
+            description = match app.import_progress.get(id) {
+                Some(JobProgress::Decoder(sample)) => {
+                    let fraction = sample.completed as f64 / sample.total as f64;
+                    let message = if sample.completed == sample.total {
+                        String::from("Finishing…")
+                    } else {
+                        format!("{}% decoded", (100. * fraction).floor().min(99.) as u32)
+                    };
+                    description
+                        .push(muted(message).size(12))
+                        .push(progress_bar(0.0..=1.0, fraction as f32).girth(5))
+                }
+                Some(JobProgress::MediaProcessed(duration)) => {
+                    let seconds = duration.as_secs();
+                    description.push(muted(format!(
+                        "{}:{:02} of audio processed",
+                        seconds / 60,
+                        seconds % 60
+                    )).size(12))
+                }
+                None => description.push(muted("Progress unavailable").size(12)),
+            };
+        }
         jobs = jobs.push(divider()).push(
             row![
                 icon!("audio", 17),
-                column![
-                    strong(name.as_str(), 15.).wrapping(text::Wrapping::WordOrGlyph),
-                    muted(queue_stage(stage)).size(13)
-                ]
-                .width(Fill)
-                .spacing(3),
+                description,
                 action
             ]
             .align_y(Center)

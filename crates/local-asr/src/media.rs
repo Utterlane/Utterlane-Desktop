@@ -299,28 +299,50 @@ impl CrispAsr {
     }
 
     /// The decoded stream is still consumed to EOF to observe decoder failures. A retained AAC track supplies its original frame clock so trailing packet padding is not passed to recognition.
-    pub fn transcribe_media_prefix(&self, file: File, mut frames: Option<u64>) -> Result<String, AsrError> {
+    pub fn transcribe_media_prefix(&self, file: File, frames: Option<u64>) -> Result<String, AsrError> {
+        self.transcribe_media_inner(file, frames, None)
+    }
+
+    /// Report verified audio time after each recognition window. The container does not always declare a reliable duration.
+    pub fn transcribe_media_file_with_progress(
+        &self,
+        file: File,
+        observe: &(dyn Fn(Duration) + Sync),
+    ) -> Result<String, AsrError> {
+        self.transcribe_media_inner(file, None, Some(observe))
+    }
+
+    fn transcribe_media_inner(
+        &self,
+        file: File,
+        mut frames: Option<u64>,
+        observe: Option<&(dyn Fn(Duration) + Sync)>,
+    ) -> Result<String, AsrError> {
         let mut text = String::new();
+        let mut consumed = 0_u64;
         decode(file, &self.cancellation, |window| {
             let window = if let Some(left) = frames.as_mut() {
                 let length = (*left).min(window.len() as u64) as usize;
                 *left -= length as u64;
                 &window[..length]
             } else { window };
-            if window.iter().all(|&s| s == 0) {
-                return Ok(());
-            }
-            match self.transcribe_pcm16(window, RATE as u32, 1) {
-                Ok(words) => {
-                    if !text.is_empty() {
-                        text.push(' ');
+            if window.iter().any(|&sample| sample != 0) {
+                match self.transcribe_pcm16(window, RATE as u32, 1) {
+                    Ok(words) => {
+                        if !text.is_empty() {
+                            text.push(' ');
+                        }
+                        text.push_str(&words);
                     }
-                    text.push_str(&words);
-                    Ok(())
+                    Err(AsrError::NoTranscript) => {}
+                    Err(error) => return Err(error),
                 }
-                Err(AsrError::NoTranscript) => Ok(()),
-                Err(error) => Err(error),
             }
+            if let Some(observe) = observe {
+                consumed += window.len() as u64;
+                observe(Duration::from_millis(consumed / (RATE as u64 / 1000)));
+            }
+            Ok(())
         })?;
         if text.is_empty() {
             Err(AsrError::NoTranscript)

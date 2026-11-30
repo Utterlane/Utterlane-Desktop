@@ -273,6 +273,15 @@ impl CrispAsr {
         self.transcribe(Input::Wav(validate_wav(file)?))
     }
 
+    /// Observe decoder work on a verified descriptor without reopening the imported pathname.
+    pub fn transcribe_wav_file_with_progress(
+        &self,
+        file: File,
+        observe: ProgressObserver<'_>,
+    ) -> Result<String, AsrError> {
+        self.transcribe_inner(Input::Wav(validate_wav(file)?), Some(observe), false)
+    }
+
     /// Transcribe one window of interleaved signed PCM16. Pass the decoded sample rate (Hz) and channel count; CrispASR handles mixing and resampling. No intermediate audio file is written. A response exceeding 8 KiB (including CLI framing) fails the window without returning a partial caption. Use `transcribe_wav` for complete files.
     pub fn transcribe_pcm16(
         &self,
