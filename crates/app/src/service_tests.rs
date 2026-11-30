@@ -226,6 +226,7 @@ impl Session {
             worker: Some(worker),
         }
     }
+    #[track_caller]
     fn until(&self, mut check: impl FnMut(Update) -> bool) {
         loop {
             if check(
@@ -415,7 +416,7 @@ fn recovery_first_enqueue_uses_start_consent_even_with_different_current_setting
             audio_retention: OneHour,
             ..Settings::default()
         }
-        .retention_policy(false);
+        .retention_policy();
         let group = root.join(format!("trackset-{id}"));
         fs::create_dir(&group).unwrap();
         fs::write(group.join("routes.json"), serde_json::to_vec(&serde_json::json!({
@@ -455,7 +456,7 @@ fn recovery_first_enqueue_uses_start_consent_even_with_different_current_setting
         drop(s);
         let retried = JobStore::open(root).unwrap().get(&job.id).unwrap();
         let mut expected = original;
-        expected.restrict(changed.retention_policy(false));
+        expected.restrict(changed.retention_policy());
         assert_eq!(retried.retention, Some(expected));
         assert_eq!(retried.selection.model, changed.model.unwrap());
         assert_eq!(retried.selection.language.as_deref(), Some("fr"));
@@ -487,7 +488,7 @@ fn integrated_recovery_first_enqueue_uses_start_consent() {
             audio_retention: OneHour,
             ..Settings::default()
         }
-        .retention_policy(false);
+        .retention_policy();
         let group = root.join(format!("trackset-{id}"));
         fs::create_dir(&group).unwrap();
         fs::write(group.join("routes.json"), serde_json::to_vec(&serde_json::json!({
@@ -1117,7 +1118,7 @@ fn expired_managed_job_stays_completed_but_cannot_reappear_as_a_legacy_result() 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let store = JobStore::open(root).unwrap();
-    let policy = Settings::default().retention_policy(false);
+    let policy = Settings::default().retention_policy();
     let job = store
         .enqueue_take_with_retention(
             "dictation-52",
@@ -1197,7 +1198,7 @@ fn quit_drains_accepted_track_exports_behind_a_blocked_history_read() {
         keep_audio: true,
         ..Default::default()
     }
-    .retention_policy(false);
+    .retention_policy();
     let id = JobStore::open(root)
         .unwrap()
         .enqueue_take_with_retention(
@@ -1342,7 +1343,7 @@ fn recovery_export_cannot_be_overtaken_by_discard() {
 fn sealed_export_fixture(root: &Path, take: &str, keep_history: bool) -> (String, utterlane_desktop::transcription::JobResult) {
     use utterlane_desktop::{recording::tracks::release, retention, transcription::JobResult};
     let policy = Settings { keep_history, keep_audio: false, ..Default::default() }
-        .retention_policy(false);
+        .retention_policy();
     release::synthetic_stopped_take(root, take, policy);
     let store = JobStore::open(root).unwrap();
     let selection = EngineSelection {
@@ -1541,6 +1542,13 @@ fn completed_lecture_meeting_and_notes_follow_independent_history_retention() {
                 ..Settings::default()
             };
             settings.save(&root).unwrap();
+            if mode == "lecture" {
+                let path = root.join("settings.json");
+                let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                old["lecture_keep_transcript"] = serde_json::Value::Bool(false);
+                old["lecture_keep_audio_tracks"] = serde_json::Value::Bool(false);
+                fs::write(path, serde_json::to_vec(&old).unwrap()).unwrap();
+            }
             let notebook = root.join("test.md");
             if mode == "notes" {
                 fs::write(&notebook, "Existing note").unwrap();
@@ -1551,16 +1559,23 @@ fn completed_lecture_meeting_and_notes_follow_independent_history_retention() {
                 ).unwrap();
                 notes::prepare(&root, &take, std::time::SystemTime::now(), &prefs).unwrap();
             }
-            let policy = settings.retention_policy(mode == "lecture");
+            let policy = Settings::load(&root).unwrap().retention_policy();
             release::synthetic_stopped_take(&root, &take, policy);
 
             let session = Session::open(&root);
-            session.until(|event| matches!(event, Update::Ready));
-            session.until(|event| matches!(event, Update::Recovery { id, can_transcribe: true, .. } if id == take));
+            // Startup may advertise the take while its journal release is still being checked.
+            session.until(|event| matches!(event, Update::Recovery {
+                id, can_transcribe: true, busy: false, ..
+            } if id == take));
             session.tx.send(Request::Transcribe(take.clone())).unwrap();
-            session.until(|event| matches!(event, Update::Notice(message) if
-                if mode == "notes" { message.starts_with("Note delivered to ") } else { message.starts_with("Transcript ready ") }
-            ));
+            session.until(|event| match event {
+                Update::Notice(message) if message.starts_with("Transcript ready ") => mode != "notes",
+                Update::Notice(message) if message.starts_with("Note delivered to ") => mode == "notes",
+                Update::Notice(message) if message.starts_with(&format!("take-{take}:"))
+                    || message.contains("recovery selection changed or is busy") =>
+                    panic!("{mode} text={keep_text} audio={keep_audio}: {message}"),
+                _ => false,
+            });
             drop(session);
 
             let id = format!("take-{take}");
@@ -1809,7 +1824,7 @@ fn quit_before_private_queue_presentation_can_retry_after_verified_archive_relea
     let vocabulary = Vocabulary::new(&[]).unwrap();
     for keep_history in [true, false] {
         let take = if keep_history { "dictation-v2-101" } else { "dictation-v2-102" };
-        let policy = Settings { keep_history, keep_audio: true, ..Default::default() }.retention_policy(false);
+        let policy = Settings { keep_history, keep_audio: true, ..Default::default() }.retention_policy();
         release::synthetic_stopped_take(root, take, policy);
         let journal = root.join(format!("capture-{take}.ulc"));
         assert!(journal.is_file());
@@ -1875,7 +1890,7 @@ fn completed_text_off_journal_reopens_for_explicit_session_only_recovery() {
     let journal = root.join(format!("capture-{id}.ulc"));
     let before = fs::read(&journal).unwrap();
     let cfg = configure_synthetic_frame_counter(root);
-    let policy = Settings { keep_history: false, keep_audio: true, ..Default::default() }.retention_policy(false);
+    let policy = Settings { keep_history: false, keep_audio: true, ..Default::default() }.retention_policy();
     let store = JobStore::open(root).unwrap();
     let job = store.enqueue_take_with_retention(id, &cfg, policy).unwrap();
     // Equivalent durable boundary to the worker finishing after Quit: the completion exists, but the process never offered its RAM result.
@@ -1920,7 +1935,7 @@ fn audio_only_history_opens_and_exports_the_original_without_appearing_in_recent
         keep_audio: true,
         ..Default::default()
     }
-    .retention_policy(false);
+    .retention_policy();
     let job = store
         .enqueue_take_with_retention(
             "meeting-16",
@@ -2178,7 +2193,7 @@ fn released_primary_retains_its_measured_writing_duration_after_relaunch() {
     use utterlane_desktop::{retention, transcription::JobResult};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let policy = Settings::default().retention_policy(false);
+    let policy = Settings::default().retention_policy();
     let job = JobStore::open(root)
         .unwrap()
         .enqueue_take_with_retention(
@@ -2261,7 +2276,7 @@ fn controller_resumes_owned_release_after_a_real_post_unlink_exit() {
         session.until(|e| matches!(e, Update::Ready));
     }
     assert!(remaining.is_file() && marker.is_file());
-    let policy = Settings::default().retention_policy(false);
+    let policy = Settings::default().retention_policy();
     let job = JobStore::open(root)
         .unwrap()
         .enqueue_take_with_retention(

@@ -130,7 +130,7 @@ fn discovery_does_not_authorize_a_replacement_at_enqueue() {
     fs::rename(&path, &moved).unwrap();
     fs::copy(moved, &path).unwrap();
     let jobs = JobStore::open(root).unwrap();
-    let policy = Settings::default().retention_policy(false);
+    let policy = Settings::default().retention_policy();
     let result = jobs.enqueue_discovered_with_retention(&selected, &selection(root), policy);
     assert!(
         result.is_err(),

@@ -830,7 +830,7 @@ mod tests {
             keep_audio: true,
             ..Default::default()
         }
-        .retention_policy(false);
+        .retention_policy();
         let group = Prepared::new_with_retention(
             root.path(),
             id,

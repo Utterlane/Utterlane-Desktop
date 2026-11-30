@@ -61,7 +61,7 @@ fn one_hour_text_policy_expires_without_touching_recovery_or_legacy() {
         keep_audio: false,
         ..Default::default()
     }
-    .retention_policy(false);
+    .retention_policy();
     retention::publish_result(root, id, policy, 100, &result()).unwrap();
     assert_eq!(
         retention::read_text(root, id, 3699).unwrap(),
@@ -110,7 +110,7 @@ fn importing_with_live_audio_retention_never_publishes_or_deletes_audio() {
         keep_audio: true,
         ..Default::default()
     }
-    .retention_policy(false);
+    .retention_policy();
     retention::publish_result(root, id, policy, 10, &result()).unwrap();
     assert_eq!(
         retention::archive_import(root, id, 10, &original).unwrap(),
@@ -238,30 +238,29 @@ fn cli_import_retry_honors_the_shorter_text_window_without_archiving_audio() {
 }
 
 #[test]
-fn lecture_choices_narrow_global_retention_and_live_audio_ignores_import_caps() {
+fn lecture_tracks_follow_global_audio_retention_and_ignore_import_caps() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let mut settings = Settings {
-        keep_audio: true,
+        keep_history: false,
+        keep_audio: false,
         audio_retention: RetentionWindow::OneHour,
-        lecture_keep_transcript: false,
-        lecture_keep_audio_tracks: false,
         import_max_seconds: Some(0.0),
         import_max_mb: Some(0.0),
         ..Default::default()
     };
     let id = "take-lecture-private";
     job(root, id);
-    retention::publish_result(root, id, settings.retention_policy(true), 20, &result()).unwrap();
+    retention::publish_result(root, id, settings.retention_policy(), 20, &result()).unwrap();
     assert_eq!(retention::read_text(root, id, 20).unwrap(), None);
     assert_eq!(
         retention::archive_live_track(root, id, 0, 20, |_| panic!("lecture audio off")).unwrap(),
         ArchiveOutcome::NotRetained
     );
-    settings.lecture_keep_audio_tracks = true;
+    settings.keep_audio = true;
     let id = "take-lecture-tracks";
     job(root, id);
-    retention::publish_result(root, id, settings.retention_policy(true), 20, &result()).unwrap();
+    retention::publish_result(root, id, settings.retention_policy(), 20, &result()).unwrap();
     for i in [0, 1] {
         retention::archive_live_track(root, id, i, 20, |out| out.write_all(&[i as u8])).unwrap();
     }
@@ -295,7 +294,7 @@ fn speaker_ranges_share_the_managed_text_deadline_and_cannot_be_republished() {
         text_retention: RetentionWindow::OneHour,
         ..Default::default()
     }
-    .retention_policy(false);
+    .retention_policy();
     let labels = vec![(0u32, 21u32, 1u32)];
     retention::publish_result(root, id, policy, 1, &result()).unwrap();
     let worker = fs::File::create_new(dir.join("speaker.lock")).unwrap();
@@ -347,11 +346,11 @@ fn audio_expires_first_and_pending_consent_can_only_narrow() {
         audio_retention: RetentionWindow::NinetyDays,
         ..Default::default()
     };
-    let mut snapshot = settings.retention_policy(false);
+    let mut snapshot = settings.retention_policy();
     settings.audio_retention = RetentionWindow::OneHour;
-    snapshot.restrict(settings.retention_policy(false));
+    snapshot.restrict(settings.retention_policy());
     settings.audio_retention = RetentionWindow::Forever;
-    snapshot.restrict(settings.retention_policy(false));
+    snapshot.restrict(settings.retention_policy());
     retention::publish_result(root, id, snapshot, 8, &result()).unwrap();
     retention::archive_live_track(root, id, 0, 12, |out| out.write_all(b"audio")).unwrap();
     retention::expire(root, id, 3608).unwrap();
@@ -374,7 +373,7 @@ fn invalid_receipts_and_job_directory_links_do_not_grant_deletion_authority() {
     retention::publish_result(
         &root,
         id,
-        Settings::default().retention_policy(false),
+        Settings::default().retention_policy(),
         1,
         &result(),
     )
@@ -416,7 +415,7 @@ fn archive_failure_is_retryable_and_does_not_expose_partial_audio_or_damage_text
         keep_audio: true,
         ..Default::default()
     }
-    .retention_policy(false);
+    .retention_policy();
     retention::publish_result(root, id, policy, 10, &result()).unwrap();
     let failed = retention::archive_live_track(root, id, 1, 10, |out| {
         out.write_all(b"incomplete")?;
@@ -442,13 +441,12 @@ fn settings_round_trip_and_invalid_limits_preserve_the_last_saved_policy() {
     let root = sandbox.path();
     fs::write(root.join("settings.json"), br#"{"keep_history":false}"#).unwrap();
     let mut settings = Settings::load(root).unwrap();
-    assert_eq!(settings.retention_policy(false).text, None);
-    assert_eq!(settings.retention_policy(false).audio, None);
+    assert_eq!(settings.retention_policy().text, None);
+    assert_eq!(settings.retention_policy().audio, None);
     settings.keep_audio = true;
     settings.text_retention = RetentionWindow::ThirtyDays;
     settings.audio_retention = RetentionWindow::SevenDays;
     settings.import_max_mb = Some(0.5);
-    settings.lecture_keep_audio_tracks = true;
     settings.save(root).unwrap();
     let saved = Settings::load(root).unwrap();
     assert_eq!(saved, settings);
@@ -466,14 +464,14 @@ fn interrupted_publication_retries_with_narrower_consent_and_preserves_an_unowne
     let sidecar = dir.join("speaker-labels.json");
     fs::write(&sidecar, b"pre-existing metadata").unwrap();
     let mut settings = Settings::default();
-    retention::publish_result(root, id, settings.retention_policy(false), 1, &result()).unwrap();
+    retention::publish_result(root, id, settings.retention_policy(), 1, &result()).unwrap();
     // Model a process loss after text.json was durable but before the completed marker was published.
     let state = dir.join("retention-v1");
     fs::remove_file(state.join("completed")).unwrap();
     assert!(!retention::status(root, id, 2).unwrap().unwrap().completed);
     assert!(retention::read_text(root, id, 2).unwrap().is_none());
     settings.keep_history = false;
-    retention::publish_result(root, id, settings.retention_policy(false), 3, &result()).unwrap();
+    retention::publish_result(root, id, settings.retention_policy(), 3, &result()).unwrap();
     assert!(!state.join("text.json").exists());
     let status = retention::status(root, id, 4).unwrap().unwrap();
     assert!(status.completed && !status.has_text && status.audio_tracks.is_empty());

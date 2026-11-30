@@ -281,19 +281,7 @@ impl Preferences {
             "Lecture" => card(
                 "Lecture",
                 column![
-                    option(
-                        state.lecture_keep_transcript,
-                        "Keep transcript",
-                        CapturePreference::LectureTranscript
-                    ),
-                    option(
-                        state.lecture_keep_audio_tracks,
-                        "Keep separate audio tracks",
-                        CapturePreference::LectureAudioTracks
-                    ),
-                    hint(
-                        "Each asset is kept in History only when also enabled in Storage & privacy."
-                    ),
+                    hint("Lecture uses the same transcript and audio retention as other modes."),
                     action(
                         "Storage & privacy",
                         Message::Navigate(Section::Storage),
@@ -328,6 +316,20 @@ impl Preferences {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn lecture_points_to_global_storage_without_separate_retention_controls() {
+        let mut prefs = Preferences {
+            writable: Some(true),
+            mode: "Lecture".into(),
+            ..Default::default()
+        };
+        prefs.routes.observe(&CapturePreferences::default());
+        let words = crate::surfaces::surface_words(prefs.mode_options_view().map(crate::app::Message::Preferences));
+        assert!(words.iter().any(|word| word == "Storage & privacy"));
+        assert!(words.iter().any(|word| word == "Lecture uses the same transcript and audio retention as other modes."));
+        assert!(!words.iter().any(|word| word == "Keep transcript" || word == "Keep separate audio tracks"));
+    }
 
     #[test]
     fn changing_edited_mode_does_not_change_recording_mode_or_forward_a_stale_toggle() {

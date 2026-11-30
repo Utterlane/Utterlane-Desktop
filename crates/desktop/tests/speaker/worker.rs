@@ -18,7 +18,7 @@ fn completed_managed_job_never_resurrects_expired_text_from_a_legacy_filename() 
         corrected: "corrected".into(),
         recovery_warning: None,
     };
-    let policy = Settings::default().retention_policy(false);
+    let policy = Settings::default().retention_policy();
     retention::publish_result(temp.path(), &job.id, policy, 100, &result).unwrap();
     assert_eq!(jobs.get(&job.id).unwrap().status, JobStatus::Completed);
     let dir = jobs.directory(&job.id).unwrap();
@@ -201,7 +201,7 @@ fn speaker_worker_only_enriches_its_published_raw_words_and_preserves_both_input
         assert_eq!(fs::read(&journal).unwrap(), original_journal);
     }
     // Consent is recorded before work starts; neither a restart nor a broader worker preference may resurrect disabled text.
-    let default_policy = Settings::default().retention_policy(false);
+    let default_policy = Settings::default().retention_policy();
     let mut transient = default_policy;
     transient.text = None;
     let forgotten = jobs

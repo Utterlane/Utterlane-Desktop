@@ -1154,7 +1154,7 @@ impl Service {
             vocabulary: self.settings.vocabulary.clone(),
         });
         self.send(Update::RetentionPolicy(
-            self.settings.retention_policy(false),
+            self.settings.retention_policy(),
         ));
         self.publish_capture_preferences();
     }
@@ -1786,7 +1786,7 @@ impl Service {
         let cfg = self.selection().ok_or_else(|| {
             problem("Check the CrispASR selection in Engine and the speech model in Models. The take is retained.")
         })?;
-        let policy = self.settings.retention_policy(id.starts_with("lecture-"));
+        let policy = self.settings.retention_policy();
         let store = self.store()?;
         let job = match store.get(&format!("take-{id}")) {
             Ok(job) => {
@@ -2560,7 +2560,7 @@ impl Service {
                     )
                 })?;
                 let store = self.store()?.clone();
-                let policy = self.settings.retention_policy(false);
+                let policy = self.settings.retention_policy();
                 let tx = self.tx.clone();
                 self.importing = Some(policy);
                 self.notice("Inspecting local audio files…");
@@ -2778,12 +2778,7 @@ impl Service {
             Request::RetryJob(id) => {
                 let job = self.store()?.get(&id)?;
                 if !self.busy(&id) && job.status != JobStatus::Completed {
-                    self.retry_policies.insert(
-                        id.clone(),
-                        self.settings.retention_policy(
-                            matches!(&job.source,JobSource::Take(t) if t.starts_with("lecture-")),
-                        ),
-                    );
+                    self.retry_policies.insert(id.clone(), self.settings.retention_policy());
                 }
                 let cfg = self
                     .selection()

@@ -28,6 +28,7 @@ pub enum CapturePreference {
     FinalDecode(bool),
     #[cfg(any(test, feature = "workspace-ui"))]
     AutoPaste(bool),
+    /// Retained for standalone clients; requests are redirected to the shared retention settings.
     LectureTranscript(bool),
     LectureAudioTracks(bool),
     MeetingSpeakerLabels(bool),
@@ -42,6 +43,7 @@ pub struct CapturePreferences {
     pub final_decode: bool,
     #[cfg(any(test, feature = "workspace-ui"))]
     pub auto_paste: bool,
+    /// Legacy readbacks mirror the corresponding global setting.
     pub lecture_keep_transcript: bool,
     pub lecture_keep_audio_tracks: bool,
     pub meeting_speaker_labels: bool,
@@ -303,8 +305,7 @@ impl TakeSnapshot {
                     model: model.clone(),
                     language: language.clone(),
                 });
-        let lecture = mode == "Lecture";
-        let retention = settings.retention_policy(lecture);
+        let retention = settings.retention_policy();
         Ok(Self {
             final_decode: settings.final_decode,
             preferences: TakePreferences {
@@ -380,8 +381,8 @@ impl Service {
             final_decode: self.settings.final_decode,
             #[cfg(any(test, feature = "workspace-ui"))]
             auto_paste: self.settings.auto_paste,
-            lecture_keep_transcript: self.settings.lecture_keep_transcript,
-            lecture_keep_audio_tracks: self.settings.lecture_keep_audio_tracks,
+            lecture_keep_transcript: self.settings.keep_history,
+            lecture_keep_audio_tracks: self.settings.keep_audio,
             meeting_speaker_labels: self.settings.meeting_speaker_labels,
         }));
     }
@@ -399,9 +400,8 @@ impl Service {
             CapturePreference::FinalDecode(enabled) => next.final_decode = enabled,
             #[cfg(any(test, feature = "workspace-ui"))]
             CapturePreference::AutoPaste(enabled) => next.auto_paste = enabled,
-            CapturePreference::LectureTranscript(enabled) => next.lecture_keep_transcript = enabled,
-            CapturePreference::LectureAudioTracks(enabled) => {
-                next.lecture_keep_audio_tracks = enabled
+            CapturePreference::LectureTranscript(_) | CapturePreference::LectureAudioTracks(_) => {
+                return Err(invalid("Lecture follows the shared retention settings in Storage & privacy."));
             }
             CapturePreference::MeetingSpeakerLabels(enabled) => {
                 next.meeting_speaker_labels = enabled
@@ -547,8 +547,7 @@ mod tests {
             recognition_language: Some("fr".into()),
             meeting_speaker_labels: true,
             keep_audio: true,
-            lecture_keep_transcript: false,
-            lecture_keep_audio_tracks: true,
+            keep_history: false,
             ..Default::default()
         };
         for output in ["Speakers", "Headphones"] {
@@ -565,7 +564,7 @@ mod tests {
         settings.final_decode = true;
         settings.recognition_language = Some("en".into());
         settings.model = None;
-        settings.lecture_keep_audio_tracks = false;
+        settings.keep_audio = false;
         settings.capture_routes.clear();
         let cfg = take.selection.as_ref().unwrap();
         assert_eq!(cfg.model, PathBuf::from("not-installed.gguf"));
@@ -653,12 +652,10 @@ mod tests {
         assert_eq!(selected(&saved, "Lecture"), [output]);
         assert_eq!(selected(&saved, "Meeting"), [AudioRoute::Input(None)]);
         assert_eq!(saved.recognition_language.as_deref(), Some("fr"));
-        assert!(
-            saved.lecture_keep_transcript
-                && !saved.lecture_keep_audio_tracks
-                && saved.meeting_speaker_labels
-        );
-        assert!(events.try_iter().any(|update| matches!(update, Update::Capture { mode, can_start: true, .. } if mode == "Lecture")));
+        assert!(saved.keep_history && saved.keep_audio && saved.meeting_speaker_labels);
+        let updates: Vec<_> = events.try_iter().collect();
+        assert!(updates.iter().any(|update| matches!(update, Update::Capture { mode, can_start: true, .. } if mode == "Lecture")));
+        assert!(updates.iter().any(|update| matches!(update, Update::Notice(text) if text.contains("shared retention settings"))));
     }
 
     #[test]

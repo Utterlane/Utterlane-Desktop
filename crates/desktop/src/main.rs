@@ -104,7 +104,7 @@ fn record(
         vec![source],
         None,
         settings.recognition_language.as_deref(),
-        settings.retention_policy(false),
+        settings.retention_policy(),
     )?;
     // Group setup also returns per-route open failures. A microphone that never opened must not reserve a notebook position.
     if let Some(primary) = take.primary() {

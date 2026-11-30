@@ -90,7 +90,7 @@ fn only_successful_explicit_retries_preserve_then_replace_the_damaged_legacy_res
         // This sidecar has the right job ID and byte lengths but described the *previous* voice assignment.
         fs::write(dir.join("speaker-labels.json"), format!(r#"{{"job_id":"{}","spans":[{{"start_ms":0,"end_ms":100,"speaker":2,"text_bytes":18}}]}}"#,job.id)).unwrap();
         let result = store
-            .run_with_retention(&job.id, &vocab, Settings::default().retention_policy(false))
+            .run_with_retention(&job.id, &vocab, Settings::default().retention_policy())
             .unwrap();
         assert_eq!(result.raw, "Bonjour. 世界。");
         assert_eq!(store.get(&job.id).unwrap().status, JobStatus::Completed);
@@ -112,7 +112,7 @@ fn malformed_managed_text_is_visible_as_damage_only_while_eligible_and_is_never_
     let root = temp.path();
     let cfg = missing_engine(root);
     let store = JobStore::open(root).unwrap();
-    let policy = Settings::default().retention_policy(false);
+    let policy = Settings::default().retention_policy();
     let job = store
         .enqueue_take_with_retention("meeting", &cfg, policy)
         .unwrap();
@@ -183,7 +183,7 @@ fn imported_results_restore_the_source_path_without_trusting_a_substitute_or_unv
         keep_audio: true,
         ..Settings::default()
     }
-    .retention_policy(false);
+    .retention_policy();
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()

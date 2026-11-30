@@ -1617,7 +1617,7 @@ pub fn run_command(
                         settings.require_history()?;
                     }
                     // Pending legacy jobs have no snapshot. The same managed retry path consults their capture receipt or permits neither asset.
-                    retry_policy = Some(settings.retention_policy(id.starts_with("lecture-")));
+                    retry_policy = Some(settings.retention_policy());
                     pending.push(current_selection_for_retry(&jobs, job, settings)?);
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -1639,7 +1639,7 @@ pub fn run_command(
             }
         }
         ("import", [path]) => {
-            retry_policy = Some(settings.retention_policy(false).for_import());
+            retry_policy = Some(settings.retention_policy().for_import());
             let discovered = discover_imports(Path::new(path))?;
             for (path, why) in discovered.skipped {
                 eprintln!("Skipped {}: {why}", path.display());
@@ -1655,7 +1655,7 @@ pub fn run_command(
                         jobs.enqueue_discovered_with_retention(
                             &file,
                             &config,
-                            settings.retention_policy(false),
+                            settings.retention_policy(),
                         )
                     }),
                 };

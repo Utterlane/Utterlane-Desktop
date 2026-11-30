@@ -501,7 +501,7 @@ fn storage_settings_explain_external_originals_instead_of_offering_copy_limits()
     let mut prefs = Preferences::default();
     prefs.observe(&options(true, &[]));
     prefs.observe(&Update::RetentionPolicy(
-        utterlane_desktop::settings::Settings::default().retention_policy(false),
+        utterlane_desktop::settings::Settings::default().retention_policy(),
     ));
     prefs.show(Section::Storage);
     let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));

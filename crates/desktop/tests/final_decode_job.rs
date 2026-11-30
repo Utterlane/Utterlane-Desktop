@@ -90,7 +90,7 @@ fn stopped_jobs_reuse_verified_text_or_decode_all_samples_and_publish_normally()
             .enqueue_stopped_take(
                 id,
                 &requested,
-                Settings::default().retention_policy(false),
+                Settings::default().retention_policy(),
                 if reuse { candidate } else { None },
             )
             .unwrap();

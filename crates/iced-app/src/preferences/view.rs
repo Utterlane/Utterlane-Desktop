@@ -605,7 +605,7 @@ impl Preferences {
         let description = match self.mode.as_str() {
             "Notes" => "Deliver the final transcript to a Markdown destination chosen below.",
             "Lecture" => {
-                "Lecture uses the sources you select. With both retention choices off, live captions stay in memory and disappear when you stop. There is no saved recording to recover."
+                "Lecture uses the sources you select. When transcript and audio retention are both off in Storage & privacy, live captions stay in memory and disappear when you stop."
             }
             "Agentic" => "Uses plain dictation. No agent is contacted.",
             _ => "Review the audio sources for this mode in Audio routes.",

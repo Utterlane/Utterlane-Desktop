@@ -1207,7 +1207,7 @@ mod tests {
             keep_audio: true,
             ..Settings::default()
         }
-        .retention_policy(false);
+        .retention_policy();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

@@ -109,7 +109,7 @@ fn relaunch_recovers_only_the_registered_assets_and_retry_can_only_tighten() {
             settings.save(&root).unwrap();
             outcome = cli(&root, &id);
             let mut restricted = original;
-            restricted.restrict(settings.retention_policy(false));
+            restricted.restrict(settings.retention_policy());
             assert_eq!(manifest(&root, &id), restricted);
         }
         assert!(
@@ -199,7 +199,7 @@ fn existing_managed_job_keeps_its_snapshot_and_cannot_be_widened_on_retry() {
         language: None,
     };
     let jobs = JobStore::open(root).unwrap();
-    let mut original = Settings::default().retention_policy(false);
+    let mut original = Settings::default().retention_policy();
     original.text = None;
     original.audio = Some(SixHours);
     let id = "meeting-legacy-managed";
@@ -416,7 +416,6 @@ fn pending_legacy_take_retry_does_not_adopt_a_new_modes_text_or_audio_preference
     Settings {
         keep_history: false,
         keep_audio: true,
-        lecture_keep_audio_tracks: true,
         ..Settings::default()
     }
     .save(&root)
@@ -429,8 +428,6 @@ fn pending_legacy_take_retry_does_not_adopt_a_new_modes_text_or_audio_preference
     let changed = Settings {
         keep_history: true,
         keep_audio: true,
-        lecture_keep_transcript: true,
-        lecture_keep_audio_tracks: true,
         ..Settings::default()
     };
     changed.save(&root).unwrap();
@@ -439,7 +436,7 @@ fn pending_legacy_take_retry_does_not_adopt_a_new_modes_text_or_audio_preference
         .spawn_with_retention(
             &job.id,
             Vocabulary::new(&[]).unwrap(),
-            Settings::load(&root).unwrap().retention_policy(true),
+            Settings::load(&root).unwrap().retention_policy(),
         )
         .unwrap()
         .join()
@@ -492,7 +489,7 @@ fn missing_job_policy_can_only_use_the_verified_capture_receipt_on_managed_retry
         audio_retention: OneHour,
         ..Settings::default()
     }
-    .retention_policy(false);
+    .retention_policy();
     assert!(
         jobs.run_with_retention(&job.id, &Vocabulary::new(&[]).unwrap(), requested)
             .is_err()

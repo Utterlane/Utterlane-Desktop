@@ -42,11 +42,6 @@ pub struct Settings {
     pub audio_retention: RetentionWindow,
     pub import_max_seconds: Option<f64>,
     pub import_max_mb: Option<f64>,
-    /// Older settings omitted these opt-ins or saved them as off. Do not broaden existing consent.
-    #[serde(default)]
-    pub lecture_keep_transcript: bool,
-    #[serde(default)]
-    pub lecture_keep_audio_tracks: bool,
     /// Retain older saved preferences. The process-per-call adapter always unloads immediately; it cannot honor a resident interval.
     pub idle_unload_minutes: Option<u32>,
     /// Force a new pass after Stop even when the entire durable input is accounted for by committed live recognition.
@@ -75,8 +70,6 @@ impl Default for Settings {
             audio_retention: RetentionWindow::SevenDays,
             import_max_seconds: None,
             import_max_mb: None,
-            lecture_keep_transcript: true,
-            lecture_keep_audio_tracks: true,
             idle_unload_minutes: Some(0),
             final_decode: false,
             vocabulary: Vec::new(),
@@ -98,12 +91,11 @@ impl Settings {
         Ok(())
     }
 
-    pub fn retention_policy(&self, lecture: bool) -> RetentionPolicy {
+    /// All modes use the same retention settings. Obsolete Lecture fields are ignored when reading settings.
+    pub fn retention_policy(&self) -> RetentionPolicy {
         RetentionPolicy {
-            text: (self.keep_history && (!lecture || self.lecture_keep_transcript))
-                .then_some(self.text_retention),
-            audio: (self.keep_audio && (!lecture || self.lecture_keep_audio_tracks))
-                .then_some(self.audio_retention),
+            text: self.keep_history.then_some(self.text_retention),
+            audio: self.keep_audio.then_some(self.audio_retention),
             import_max_seconds: self.import_max_seconds,
             import_max_mb: self.import_max_mb,
         }
@@ -113,7 +105,7 @@ impl Settings {
         match fs::File::open(root.join("settings.json")) {
             Ok(file) => {
                 let settings: Self = serde_json::from_reader(file)?;
-                settings.retention_policy(false).validate()?;
+                settings.retention_policy().validate()?;
                 Ok(settings)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
@@ -122,7 +114,7 @@ impl Settings {
     }
 
     pub fn save(&self, root: &Path) -> io::Result<()> {
-        self.retention_policy(false).validate()?;
+        self.retention_policy().validate()?;
         // Never truncate the only copy of a user's dictionary. Publish the fully
         // written replacement in the same directory, avoiding cross-volume moves.
         let mut next = tempfile::NamedTempFile::new_in(root)?;
@@ -155,27 +147,45 @@ mod tests {
     }
 
     #[test]
-    fn fresh_lecture_follows_global_retention_and_saved_lecture_opt_outs_stay_off() {
+    fn lecture_uses_global_retention_even_with_old_lecture_settings() {
         let root = tempfile::tempdir().unwrap();
         let fresh = Settings::load(root.path()).unwrap();
-        assert_eq!(fresh.retention_policy(true).text, Some(RetentionWindow::ThirtyDays));
-        assert_eq!(fresh.retention_policy(true).audio, Some(RetentionWindow::SevenDays));
+        assert_eq!(fresh.retention_policy().text, Some(RetentionWindow::ThirtyDays));
+        assert_eq!(fresh.retention_policy().audio, Some(RetentionWindow::SevenDays));
         let path = root.path().join("settings.json");
-        for settings in [
-            br#"{"keep_history":true,"keep_audio":true}"#.as_slice(),
-            br#"{"keep_history":true,"keep_audio":true,"lecture_keep_transcript":false,"lecture_keep_audio_tracks":false}"#,
+        for (settings, text, audio) in [
+            (
+                br#"{"keep_history":true,"text_retention":"OneDay","keep_audio":true,"audio_retention":"SevenDays","lecture_keep_transcript":false,"lecture_keep_audio_tracks":false}"#.as_slice(),
+                Some(RetentionWindow::OneDay),
+                Some(RetentionWindow::SevenDays),
+            ),
+            (
+                br#"{"keep_history":false,"keep_audio":true,"audio_retention":"OneHour","lecture_keep_transcript":true,"lecture_keep_audio_tracks":false}"#,
+                None,
+                Some(RetentionWindow::OneHour),
+            ),
+            (
+                br#"{"keep_history":true,"keep_audio":false,"lecture_keep_transcript":false,"lecture_keep_audio_tracks":true}"#,
+                Some(RetentionWindow::OneHour),
+                None,
+            ),
+            (
+                br#"{"keep_history":false,"keep_audio":false,"lecture_keep_transcript":true,"lecture_keep_audio_tracks":true}"#,
+                None,
+                None,
+            ),
         ] {
             fs::write(&path, settings).unwrap();
-            let policy = Settings::load(root.path()).unwrap().retention_policy(true);
-            assert_eq!(policy.text, None);
-            assert_eq!(policy.audio, None);
+            let policy = Settings::load(root.path()).unwrap().retention_policy();
+            assert_eq!(policy.text, text);
+            assert_eq!(policy.audio, audio);
         }
     }
 
     #[test]
     fn fresh_workspaces_use_separate_text_and_audio_retention_defaults() {
         let root = tempfile::tempdir().unwrap();
-        let policy = Settings::load(root.path()).unwrap().retention_policy(false);
+        let policy = Settings::load(root.path()).unwrap().retention_policy();
         assert_eq!(policy.text, Some(RetentionWindow::ThirtyDays));
         assert_eq!(policy.audio, Some(RetentionWindow::SevenDays));
     }
@@ -190,17 +200,17 @@ mod tests {
         )
         .unwrap();
         let saved = Settings::load(root.path()).unwrap();
-        assert_eq!(saved.retention_policy(false).text, Some(RetentionWindow::OneHour));
-        assert_eq!(saved.retention_policy(false).audio, None);
+        assert_eq!(saved.retention_policy().text, Some(RetentionWindow::OneHour));
+        assert_eq!(saved.retention_policy().audio, None);
         assert_eq!(saved.audio_retention, RetentionWindow::OneDay);
 
         fs::write(&path, br#"{"keep_history":true,"keep_audio":true}"#).unwrap();
-        let legacy = Settings::load(root.path()).unwrap().retention_policy(false);
+        let legacy = Settings::load(root.path()).unwrap().retention_policy();
         assert_eq!(legacy.text, Some(RetentionWindow::OneHour));
         assert_eq!(legacy.audio, Some(RetentionWindow::OneHour));
 
         fs::write(&path, br#"{"keep_history":false}"#).unwrap();
-        let legacy = Settings::load(root.path()).unwrap().retention_policy(false);
+        let legacy = Settings::load(root.path()).unwrap().retention_policy();
         assert_eq!(legacy.text, None);
         assert_eq!(legacy.audio, None);
     }
