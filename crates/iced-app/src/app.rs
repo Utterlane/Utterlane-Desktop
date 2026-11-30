@@ -416,11 +416,20 @@ mod home_preview_tests {
 
 impl App {
     fn boot(options: &launch::Options) -> (Self, Task<Message>) {
+        let logo = image::load_from_memory_with_format(
+            include_bytes!("workspace/assets/utterlane-icon.png"),
+            image::ImageFormat::Png,
+        ).ok().and_then(|image| {
+            let rgba = image.into_rgba8();
+            let (width, height) = rgba.dimensions();
+            window::icon::from_rgba(rgba.into_raw(), width, height).ok()
+        });
         let (main, open) = window::open(window::Settings {
             size: Size::new(1150.0, 760.0),
             min_size: Some(Size::new(340.0, 320.0)),
             exit_on_close_request: false,
             position: window::Position::Centered,
+            icon: logo,
             ..Default::default()
         });
         let mut workspace = workspace::ViewState::default();

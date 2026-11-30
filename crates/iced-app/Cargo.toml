@@ -10,6 +10,10 @@ publish = false
 # The executable statically links the GPL-3.0-only platform-actions adapter.
 binary-license = "GPL-3.0-only"
 
+[build-dependencies]
+embed-resource = "=3.0.11"
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+
 [dependencies]
 iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "x11", "wayland", "thread-pool", "svg", "image-without-codecs", "tokio", "advanced"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

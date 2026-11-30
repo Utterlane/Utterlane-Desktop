@@ -686,13 +686,18 @@ fn emit(intent: Intent) {
 }
 
 fn tray_icon(hwnd: HWND, action: u32) -> bool {
+    // The graphical host embeds the Utterlane mark as resource 1. Standalone consumers may omit it.
+    let mut mark = unsafe { LoadIconW(GetModuleHandleW(null()), 1usize as *const u16) };
+    if mark.is_null() {
+        mark = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+    }
     let mut icon = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: 1,
         uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
         uCallbackMessage: TRAY_MESSAGE,
-        hIcon: unsafe { LoadIconW(null_mut(), IDI_APPLICATION) },
+        hIcon: mark,
         ..Default::default()
     };
     // NOTIFYICONDATAW is packed on 32-bit Windows; build the array separately instead of borrowing a potentially unaligned field.
