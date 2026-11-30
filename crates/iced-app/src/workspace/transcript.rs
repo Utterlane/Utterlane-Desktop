@@ -248,7 +248,10 @@ struct ResizeGrip {
 }
 
 #[derive(Default)]
-struct ResizeDrag(Option<(f32, f32)>);
+struct ResizeDrag {
+    pointer_y: Option<f32>,
+    start: Option<(f32, f32)>,
+}
 
 impl Widget<Action, Theme, Renderer> for ResizeGrip {
     fn tag(&self) -> tree::Tag {
@@ -280,7 +283,7 @@ impl Widget<Action, Theme, Renderer> for ResizeGrip {
     }
 
     fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, _: &Renderer) -> mouse::Interaction {
-        if tree.state.downcast_ref::<ResizeDrag>().0.is_some()
+        if tree.state.downcast_ref::<ResizeDrag>().start.is_some()
             || (cursor.is_over(layout.bounds()) && cursor.is_over(*viewport))
         {
             mouse::Interaction::ResizingVertically
@@ -290,24 +293,24 @@ impl Widget<Action, Theme, Renderer> for ResizeGrip {
     }
 
     fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, _: &Renderer, _: &mut dyn Clipboard, shell: &mut Shell<'_, Action>, viewport: &Rectangle) {
-        let drag = &mut tree.state.downcast_mut::<ResizeDrag>().0;
+        let drag = tree.state.downcast_mut::<ResizeDrag>();
         match event {
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-                if cursor.is_over(*viewport) && let Some(point) = cursor.position_over(layout.bounds()) =>
-            {
-                *drag = Some((point.y, self.height));
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                drag.pointer_y = Some(position.y);
+                let Some((start, height)) = drag.start else { return };
+                // CursorMoved stays in window coordinates even after the pointer leaves the outer workspace viewport.
+                shell.publish(Action::ResizeHome(height + position.y - start));
             }
-            Event::Mouse(mouse::Event::CursorMoved { .. })
-                if let Some((start, height)) = *drag && let Some(point) = cursor.position() =>
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                if cursor.is_over(*viewport) && cursor.is_over(layout.bounds()) =>
             {
-                // Use cursor coordinates translated into the scrollable content; the grip itself moves on every resize.
-                shell.publish(Action::ResizeHome(height + point.y - start));
+                drag.start = drag.pointer_y.map(|y| (y, self.height));
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
                 | Event::Mouse(mouse::Event::CursorLeft)
-                | Event::Window(iced::window::Event::Unfocused) if drag.is_some() =>
+                | Event::Window(iced::window::Event::Unfocused) if drag.start.is_some() =>
             {
-                *drag = None;
+                drag.start = None;
             }
             _ => return,
         }
@@ -366,12 +369,17 @@ mod tests {
             &mut tree, &renderer, &layout::Limits::new(Size::ZERO, Size::new(320., 720.)),
         );
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(320., 720.));
-        let mut send = |event, x, y| {
+        let mut send = |event, x, y: f32| {
             let mut actions = Vec::new();
             let mut shell = Shell::new(&mut actions);
+            let cursor = if y.is_finite() {
+                mouse::Cursor::Available(Point::new(x, y))
+            } else {
+                mouse::Cursor::Unavailable
+            };
             widget.as_widget_mut().update(
                 &mut tree, &Event::Mouse(event), Layout::new(&node),
-                mouse::Cursor::Available(Point::new(x, y)), &renderer,
+                cursor, &renderer,
                 &mut iced::advanced::clipboard::Null, &mut shell, &bounds,
             );
             let captured = shell.is_event_captured();
@@ -380,10 +388,11 @@ mod tests {
         assert!(matches!(send(mouse::Event::WheelScrolled {
             delta: mouse::ScrollDelta::Lines { x: 0., y: -1. },
         }, 100., 30.), (true, actions) if matches!(actions.as_slice(), [Action::HomeScroll(false)])));
+        let _ = send(mouse::Event::CursorMoved { position: Point::new(307., 90.) }, 307., 90.);
         assert!(send(mouse::Event::ButtonPressed(mouse::Button::Left), 307., 90.).0);
         assert!(matches!(send(mouse::Event::CursorMoved {
             position: Point::new(307., 140.),
-        }, 307., 140.), (true, actions) if matches!(actions.as_slice(), [Action::ResizeHome(132.)])));
+        }, 307., f32::NAN), (true, actions) if matches!(actions.as_slice(), [Action::ResizeHome(132.)])));
         let _ = send(mouse::Event::ButtonReleased(mouse::Button::Left), 307., 140.);
         assert!(send(mouse::Event::CursorMoved {
             position: Point::new(307., 150.),
