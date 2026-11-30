@@ -16,6 +16,9 @@ use utterlane_desktop::{
 
 pub const MODES: [&str; 5] = ["Dictation", "Notes", "Meeting", "Lecture", "Agentic"];
 
+#[cfg(any(test, feature = "workspace-ui"))]
+pub use utterlane_audio_input::cue::Kind as CueKind;
+
 #[derive(Clone, Debug)]
 pub enum CapturePreference {
     Route {
@@ -34,6 +37,10 @@ pub enum CapturePreference {
     AutoCopy(bool),
     #[cfg(any(test, feature = "workspace-ui"))]
     BackgroundJobs(u8),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    CueEnabled(CueKind, bool),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    CueFile(CueKind, Option<std::path::PathBuf>),
     /// Retained for standalone clients; requests are redirected to the shared retention settings.
     LectureTranscript(bool),
     LectureAudioTracks(bool),
@@ -55,6 +62,10 @@ pub struct CapturePreferences {
     pub auto_copy: bool,
     #[cfg(any(test, feature = "workspace-ui"))]
     pub background_jobs: u8,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub start_cue: (bool, Option<std::path::PathBuf>),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub completion_cue: (bool, Option<std::path::PathBuf>),
     /// Legacy readbacks mirror the corresponding global setting.
     pub lecture_keep_transcript: bool,
     pub lecture_keep_audio_tracks: bool,
@@ -399,6 +410,10 @@ impl Service {
             auto_copy: self.settings.auto_copy,
             #[cfg(any(test, feature = "workspace-ui"))]
             background_jobs: self.settings.background_jobs(),
+            #[cfg(any(test, feature = "workspace-ui"))]
+            start_cue: (self.settings.start_cue, self.settings.start_cue_file.clone()),
+            #[cfg(any(test, feature = "workspace-ui"))]
+            completion_cue: (self.settings.completion_cue, self.settings.completion_cue_file.clone()),
             lecture_keep_transcript: self.settings.keep_history,
             lecture_keep_audio_tracks: self.settings.keep_audio,
             meeting_speaker_labels: self.settings.meeting_speaker_labels,
@@ -433,6 +448,28 @@ impl Service {
                     return Err(invalid("Choose one of the available background job limits."));
                 }
                 next.background_jobs = limit;
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::CueEnabled(kind, enabled) => match kind {
+                CueKind::Started => next.start_cue = enabled,
+                CueKind::Completed => next.completion_cue = enabled,
+            },
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::CueFile(kind, path) => {
+                if let Some(path) = &path {
+                    utterlane_audio_input::cue::validate_custom(path)?;
+                }
+                let enable = path.is_some();
+                match kind {
+                    CueKind::Started => {
+                        next.start_cue |= enable;
+                        next.start_cue_file = path;
+                    }
+                    CueKind::Completed => {
+                        next.completion_cue |= enable;
+                        next.completion_cue_file = path;
+                    }
+                }
             }
             CapturePreference::LectureTranscript(_) | CapturePreference::LectureAudioTracks(_) => {
                 return Err(invalid("Lecture follows the shared retention settings in Storage & privacy."));

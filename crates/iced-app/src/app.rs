@@ -420,6 +420,7 @@ pub(crate) enum ModelTarget {
 #[derive(Clone, Debug)]
 enum Pick {
     Engine,
+    Cue(service::capture_preferences::CueKind),
     Notebook,
     NotesFolder,
     Files,
@@ -1666,6 +1667,16 @@ impl App {
                             Request::Export(id, path)
                         }
                     }
+                    Pick::Cue(kind) => {
+                        let path = dialog
+                            .set_title("Choose a short PCM WAV cue")
+                            .add_filter("WAV audio", &["wav"])
+                            .pick_file()
+                            .await?
+                            .path()
+                            .to_owned();
+                        Request::CapturePreference(service::capture_preferences::CapturePreference::CueFile(kind, Some(path)))
+                    }
                     Pick::Engine => {
                         let dialog = dialog.set_title("Choose trusted local CrispASR executable");
                         #[cfg(windows)]
@@ -2026,6 +2037,7 @@ impl App {
                     return self.pick_local_model(models::LocalKind::CustomSpeech);
                 }
                 Ok(preferences::Effect::PickEngine) => return self.pick(Pick::Engine),
+                Ok(preferences::Effect::PickCue(kind)) => return self.pick(Pick::Cue(kind)),
                 Ok(preferences::Effect::PickSpeakerModel) => {
                     return self.pick_local_model(models::LocalKind::Speaker);
                 }

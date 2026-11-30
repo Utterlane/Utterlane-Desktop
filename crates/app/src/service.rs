@@ -2065,6 +2065,26 @@ impl Service {
         pause
     }
 
+    #[cfg(all(feature = "workspace-ui", not(test)))]
+    fn play_cue(&self, kind: utterlane_audio_input::cue::Kind) {
+        use utterlane_audio_input::cue::{self, Kind};
+        use utterlane_desktop::settings::AudioRoute;
+
+        // The system's playback endpoint could also be an active Lecture input, including when an earlier take finishes.
+        if self.active_preferences.as_ref().is_some_and(|take| {
+            take.routes.iter().any(|route| matches!(route, AudioRoute::Playback(_)))
+        }) {
+            return;
+        }
+        let (enabled, custom) = match kind {
+            Kind::Started => (self.settings.start_cue, &self.settings.start_cue_file),
+            Kind::Completed => (self.settings.completion_cue, &self.settings.completion_cue_file),
+        };
+        if enabled {
+            cue::play(kind, custom.clone());
+        }
+    }
+
     fn tick(&mut self) {
         #[cfg(windows)]
         local_asr::resident::maintain(
@@ -2082,6 +2102,8 @@ impl Service {
             match take.status() {
                 InputStatus::Ready if !self.capture_ready => {
                     self.capture_ready = true;
+                    #[cfg(all(feature = "workspace-ui", not(test)))]
+                    self.play_cue(utterlane_audio_input::cue::Kind::Started);
                     self.publish_capture();
                     // Showing a new native window can activate it. Keep a shortcut-captured insertion target undisturbed.
                     if self.settings.auto_hud && !self.delivery.protects_focus() {
@@ -2105,7 +2127,7 @@ impl Service {
         }
         while let Some(id) = self.running.iter().find_map(|(id, worker)| worker.is_finished().then(|| id.clone())) {
             let w = self.running.remove(&id).expect("finished worker");
-            self.live_jobs.remove(&id);
+            let live = self.live_jobs.remove(&id);
             #[cfg(any(test, feature = "workspace-ui"))]
             let completed_take = id.clone();
             let session_retry = self.session_retries.remove(&id).is_some();
@@ -2120,7 +2142,15 @@ impl Service {
                     } else { self.notice("No words were recognized in the saved audio."); }
                 }
                 Err(error) if session_retry => self.notice(format!("Session recovery failed: {error}")),
-                Ok(result) => self.finish_transcription(id, result, true),
+                Ok(result) => {
+                    #[cfg(all(feature = "workspace-ui", not(test)))]
+                    if live && !result.corrected.trim().is_empty() && result.recovery_warning.is_none() {
+                        self.play_cue(utterlane_audio_input::cue::Kind::Completed);
+                    }
+                    #[cfg(not(all(feature = "workspace-ui", not(test))))]
+                    let _ = live;
+                    self.finish_transcription(id, result, true);
+                }
                 Err(e) => {
                     self.job_speakers.remove(&id);
                     self.delivery.terminal(&id, false, &self.ui, self.copy);

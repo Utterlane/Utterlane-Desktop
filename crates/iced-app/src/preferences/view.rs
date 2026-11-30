@@ -350,6 +350,14 @@ impl Preferences {
                         true
                     )
                 ]
+            ),
+            card(
+                "Recording sounds",
+                column![
+                    self.cue_control(utterlane_controller::service::capture_preferences::CueKind::Started),
+                    self.cue_control(utterlane_controller::service::capture_preferences::CueKind::Completed),
+                    hint("Use short PCM WAV files under 0.2 seconds. Cues are skipped while recording computer playback.")
+                ].spacing(10)
             )
         ]
         .spacing(12)

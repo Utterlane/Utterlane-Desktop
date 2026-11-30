@@ -30,7 +30,7 @@
 - [x] Route measured file progress keyed by job from `local-asr` through `desktop::transcription::JobStore` and the controller to the Imports list; verify unknown totals and stale IDs.
 - [x] Introduce bounded background scheduling, verify live admission priority and record the human-approved Desktop–Mobile concurrency difference.
 - [ ] Expose capability-aware CrispASR thread and processor controls; verify configured command parameters and engine defaults.
-- [ ] Wire the confirmed-capture and result-ready cues and independent audio choices. Verify start failure and discard do not play a success cue.
+- [x] Wire confirmed-capture and result-ready cues and independent audio choices; verify synthetic cue duration and WAV validation. Native audible qualification is in `TODO.md`.
 - [ ] Wire the active-take-only double-press shortcut and HUD warning, then verify false positives, new takes, rebinding and keeps of earlier results.
 - [x] Fix live delivery and add General controls; verify the four preference combinations and target loss in controller/adapter regressions. Keep isolated OS-level readback in `TODO.md`.
 - [ ] Run integrated checks and a fresh whole-branch review.

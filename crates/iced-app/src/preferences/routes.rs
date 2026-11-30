@@ -10,7 +10,7 @@ use iced::{
 };
 use std::{collections::BTreeSet, fmt, io};
 use utterlane_controller::service::capture_preferences::{
-    AudioRoute, CapturePreference, CapturePreferences, MODES, route_label,
+    AudioRoute, CapturePreference, CapturePreferences, CueKind, MODES, route_label,
 };
 
 #[derive(Clone, Debug)]
@@ -63,6 +63,30 @@ fn change(value: CapturePreference) -> Message {
 }
 
 impl Preferences {
+    pub(super) fn cue_control(&self, kind: CueKind) -> Element<'_, Message> {
+        let current = self.routes.confirmed.as_ref().map(|prefs| match kind {
+            CueKind::Started => &prefs.start_cue,
+            CueKind::Completed => &prefs.completion_cue,
+        });
+        let custom = current.and_then(|(_, path)| path.as_ref());
+        let writable = self.writable == Some(true) && current.is_some();
+        let label = match kind {
+            CueKind::Started => "Play a cue when recording starts",
+            CueKind::Completed => "Play a cue when the transcript is ready",
+        };
+        column![
+            checkbox(current.is_none_or(|(enabled, _)| *enabled)).label(label)
+                .on_toggle_maybe(writable.then_some(move |enabled| change(CapturePreference::CueEnabled(kind, enabled)))),
+            hint(custom.and_then(|path| path.file_name()).map_or_else(
+                || "Built-in cue".into(), |name| name.to_string_lossy().into_owned(),
+            )),
+            iced::widget::row![
+                action("Choose WAV…", Message::PickCue(kind), writable),
+                action("Use built-in", change(CapturePreference::CueFile(kind, None)), writable && custom.is_some()),
+            ].spacing(8).wrap(),
+        ].spacing(5).into()
+    }
+
     pub(super) fn background_jobs_control(&self) -> Element<'_, Message> {
         let selected = self.routes.confirmed.as_ref().map(|prefs| prefs.background_jobs);
         let choices = if self.writable == Some(true) && selected.is_some() {
