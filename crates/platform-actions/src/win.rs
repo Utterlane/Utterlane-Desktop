@@ -306,13 +306,13 @@ fn send(hwnd: HWND, message: u32, wp: usize, lp: isize) -> Option<usize> {
 }
 
 fn eligible_edit(class: &[u16], style: i32, enabled: bool, text: &str) -> bool {
-    const EDIT_CLASSES: [&str; 4] = ["Edit", "RichEdit20W", "RICHEDIT50W", "RichEditD2DPT"];
+    const NATIVE_EDIT: &[u16] = &[b'E' as u16, b'd' as u16, b'i' as u16, b't' as u16];
     const UNSUITABLE: i32 =
         ES_PASSWORD | ES_READONLY | ES_NUMBER | ES_UPPERCASE | ES_LOWERCASE | ES_OEMCONVERT;
-    enabled
+    class == NATIVE_EDIT
+        && enabled
         && style & UNSUITABLE == 0
         && (style & ES_MULTILINE != 0 || !text.contains(['\r', '\n']))
-        && EDIT_CLASSES.into_iter().any(|name| class.iter().copied().eq(name.encode_utf16()))
 }
 
 fn accepts_text(hwnd: HWND, text: &str) -> bool {
@@ -334,7 +334,7 @@ fn collapsed_offset(selection: usize) -> Option<u32> {
         .then_some(selection & 0xffff)
 }
 
-/// Address an unchanged native Unicode Edit or RichEdit control at a collapsed selection. Unsupported or ambiguous destinations fall back to explicit Copy. Run off the UI thread.
+/// Address an unchanged native Unicode Win32 `Edit` control at a collapsed selection. Rich or browser editors may reuse a control between documents; fall back to Copy if the original document cannot be verified. Run off the UI thread.
 pub fn insert_text(target: &Target, text: &str) -> Insertion {
     if text.is_empty() || text.contains('\0') {
         return Insertion::Fallback(Fallback::InvalidText);
@@ -628,16 +628,6 @@ mod tests {
     }
 
     #[test]
-    fn native_unicode_rich_edit_controls_can_receive_dictation() {
-        for class in ["RichEdit20W", "RICHEDIT50W", "RichEditD2DPT"] {
-            let class: Vec<_> = class.encode_utf16().collect();
-            assert!(eligible_edit(&class, ES_MULTILINE, true, "two\nlines"));
-            assert!(!eligible_edit(&class, ES_MULTILINE | ES_READONLY, true, "two\nlines"));
-            assert!(!eligible_edit(&class, ES_MULTILINE | ES_PASSWORD, true, "two\nlines"));
-        }
-    }
-
-    #[test]
     fn edit_controls_that_would_transform_or_hide_text_must_fall_back() {
         let edit: Vec<_> = "Edit".encode_utf16().collect();
         assert!(eligible_edit(&edit, ES_MULTILINE, true, "two\nlines"));
@@ -653,14 +643,10 @@ mod tests {
             assert!(!eligible_edit(&edit, style, true, "Abc"));
         }
         assert!(!eligible_edit(&edit, 0, false, "Abc"));
-        assert!(!eligible_edit(
-            &"Chrome_RenderWidgetHostHWND"
-                .encode_utf16()
-                .collect::<Vec<_>>(),
-            0,
-            true,
-            "Abc"
-        ));
+        for name in ["Chrome_RenderWidgetHostHWND", "RichEdit20W", "RICHEDIT50W", "RichEditD2DPT"] {
+            let class: Vec<_> = name.encode_utf16().collect();
+            assert!(!eligible_edit(&class, 0, true, "Abc"));
+        }
     }
 }
 
