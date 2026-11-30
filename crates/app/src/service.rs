@@ -19,7 +19,7 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread::{self, JoinHandle},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use utterlane_desktop::{
     app_data::AppData,
@@ -72,6 +72,8 @@ pub enum Request {
     FixtureCompleted(String, transcription::JobResult),
     #[cfg(test)]
     FixtureQueueDestination(String),
+    #[cfg(test)]
+    FixtureStoppedArchives(String, Vec<retention::compressed::PendingTrack>),
     ChooseOverlap {
         earlier: String,
         later: String,
@@ -212,8 +214,12 @@ pub enum Update {
         id: String,
         tracks: Vec<u16>,
         #[cfg(any(test, feature = "workspace-ui"))]
+        compressed_tracks: Vec<u16>,
+        #[cfg(any(test, feature = "workspace-ui"))]
         session_retry: bool,
     },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    ArchiveCapability(bool),
     QueuedDetail {
         #[cfg(any(test, feature = "workspace-ui"))]
         original: Option<OriginalFile>,
@@ -457,6 +463,8 @@ pub(crate) fn run_with_platform(
                     id,
                     live_coverage: None,
                     preferences: None,
+                    archives: Vec::new(),
+                    archive_ready: false,
                     primary_ready: false,
                     takes: vec![],
                     notices: vec![
@@ -569,6 +577,8 @@ pub(crate) fn run_with_platform(
         retry_policies: BTreeMap::new(),
         reader: read_tx,
         archiver: Some(archive_tx),
+        archive_shutdown: Default::default(),
+        compressing: Default::default(),
         archiving: BTreeSet::new(),
         recovery_exports: BTreeSet::new(),
         release_keys: BTreeMap::new(),
@@ -602,6 +612,7 @@ pub(crate) fn run_with_platform(
         service.tick();
     }
     stopped.store(true, Ordering::Relaxed);
+    let _ = service.archive_shutdown.set(Instant::now() + Duration::from_secs(3));
     // No more ticks may dispatch queued ASR. Cancel probes, final recognition and speaker inference before joining; pending manifests and capture journals remain recoverable.
     service.recognition.cancel();
     service.notice("Closing: releasing microphone and waiting for active local work.");
@@ -700,6 +711,8 @@ struct Service {
     retry_policies: BTreeMap<String, RetentionPolicy>,
     reader: Sender<(JobStore, ReadRequest)>,
     archiver: Option<Sender<ArchiveWork>>,
+    archive_shutdown: Arc<std::sync::OnceLock<Instant>>,
+    compressing: BTreeSet<String>,
     archiving: BTreeSet<String>,
     recovery_exports: BTreeSet<String>,
     // Keys only come from an owned live handle or verified enrollment. A recovered pathname is never sufficient authority.
@@ -732,9 +745,12 @@ struct StopWork {
     key: Option<ReleaseKey>,
     id: String,
     preferences: Option<capture_preferences::TakeSnapshot>,
+    stopped_at: u64,
 }
 
 struct Stopped {
+    archives: Vec<retention::compressed::PendingTrack>,
+    archive_ready: bool,
     id: String,
     live_coverage: Option<utterlane_desktop::live::StoppedLiveCoverage>,
     preferences: Option<capture_preferences::TakeSnapshot>,
@@ -746,6 +762,8 @@ struct Stopped {
 impl StopWork {
     fn finish(self, root: &Path) -> Stopped {
         let mut done = Stopped {
+            archives: Vec::new(),
+            archive_ready: false,
             id: self.id,
             live_coverage: None,
             preferences: self.preferences,
@@ -754,7 +772,8 @@ impl StopWork {
             notices: vec![],
         };
         let outcomes = match self.capture {
-            Capture::Durable(handle) => {
+            Capture::Durable(mut handle) => {
+                done.archives = handle.take_archives();
                 let monitor = handle.primary().and_then(|take| take.live_monitor());
                 let outcomes = handle.stop();
                 done.live_coverage = done.preferences.as_ref().and_then(|preferences| {
@@ -813,6 +832,17 @@ impl StopWork {
                 }
             }
         }
+        if !done.takes.is_empty() && done.preferences.as_ref().is_some_and(|snapshot| {
+            snapshot.retention.audio.is_some()
+                && snapshot.retention.audio_format == retention::AudioFormat::M4aAacLc
+        }) {
+            match retention::begin_compressed_audio(root, &done.id, self.stopped_at) {
+                Ok(()) => done.archive_ready = true,
+                Err(error) => done.notices.push(format!(
+                    "Could not initialize live History audio: {error}. Recoverable WAV parts kept."
+                )),
+            }
+        }
         done
     }
 }
@@ -823,6 +853,7 @@ enum WorkerCompletion {
     RecoveryText(Take, Result<String, String>),
     RecoveryExport(String, PathBuf, io::Result<()>),
     Archive(String, history::ArchiveReport),
+    Compressed(String, history::ArchiveReport),
     Speakers(String, io::Result<Vec<(u64, u64, Option<u8>, String)>>),
     Release(ReleaseKey, io::Result<Progress>),
 }
@@ -1003,6 +1034,14 @@ impl Service {
         self.send(Update::Notice(text.to_string()));
     }
     fn startup(&mut self) {
+        #[cfg(any(test, feature = "workspace-ui"))]
+        {
+            let root = self.root().to_owned();
+            let ui = self.ui.clone();
+            self.helpers.push(thread::spawn(move || {
+                let _ = ui.send(Update::ArchiveCapability(retention::compressed::qualify(&root)));
+            }));
+        }
         let root = self.root().to_owned();
         let ui = self.ui.clone();
         self.helpers.push(thread::spawn(move || {
@@ -1039,6 +1078,10 @@ impl Service {
                     Err(e) => self.notice(format!("Could not read all jobs: {e}")),
                 }
                 self.jobs = Some(store.with_cancellation(self.recognition.clone()));
+                match retention::independent_audio_jobs(self.root()) {
+                    Ok(ids) => for id in ids { self.refresh_assets(&id,history::now()); },
+                    Err(e) => self.notice(format!("Could not inspect independent audio archives: {e}")),
+                }
             }
             Err(e) => self.notice(format!("Transcription queue unavailable: {e}")),
         }
@@ -1279,6 +1322,7 @@ impl Service {
     fn journal_busy(&self, id: &str) -> bool {
         self.recovery_exports.contains(id)
             || self.recovery_reading.as_deref() == Some(id)
+            || self.compressing.contains(&format!("take-{}", possible_group(id)))
             || self.busy(&format!("take-{id}"))
             || self.busy(&format!("take-{}", possible_group(id)))
     }
@@ -1353,7 +1397,8 @@ impl Service {
     }
 
     fn archive_completed(&mut self, id: &str) {
-        if let (Some(job), Some(sender)) = (self.catalog.get(id), &self.archiver)
+        if !self.compressing.contains(id)
+            && let (Some(job), Some(sender)) = (self.catalog.get(id), &self.archiver)
             && let JobSource::Take(take) = &job.source
             && self.archiving.insert(id.to_owned())
         {
@@ -1383,6 +1428,25 @@ impl Service {
             *self.releasing.entry(job.to_owned()).or_default() += 1;
         } else {
             self.notice("Journal release unavailable. Recovery data remains protected.");
+        }
+    }
+
+    fn archive_finished(&mut self, id: &str, report: history::ArchiveReport) {
+        if !report.stored.is_empty() {
+            self.advance_release(
+                id,
+                report
+                    .stored
+                    .into_iter()
+                    .map(|ordinal| Confirmation::ArchiveStored { ordinal })
+                    .collect(),
+            );
+        }
+        self.refresh_assets(id, history::now());
+        self.history_entries = None;
+        self.publish_catalog();
+        for warning in report.warnings {
+            self.notice(warning);
         }
     }
 
@@ -1420,24 +1484,13 @@ impl Service {
                         ))),
                     }
                 }
+                WorkerCompletion::Compressed(id, report) => {
+                    self.compressing.remove(&id);
+                    self.archive_finished(&id, report);
+                }
                 WorkerCompletion::Archive(id, report) => {
                     self.archiving.remove(&id);
-                    if !report.stored.is_empty() {
-                        self.advance_release(
-                            &id,
-                            report
-                                .stored
-                                .into_iter()
-                                .map(|ordinal| Confirmation::ArchiveStored { ordinal })
-                                .collect(),
-                        );
-                    }
-                    self.refresh_assets(&id, history::now());
-                    self.history_entries = None;
-                    self.publish_catalog();
-                    for warning in report.warnings {
-                        self.notice(warning);
-                    }
+                    self.archive_finished(&id, report);
                 }
                 WorkerCompletion::Speakers(id, result) => {
                     self.speakers_running.remove(&id);
@@ -1519,6 +1572,9 @@ impl Service {
                                 .is_some_and(|s| !s.audio_tracks.is_empty()),
                         }
                     })
+                    .chain(self.managed.iter().filter(|(_, s)| !s.completed && !s.audio_tracks.is_empty()).map(|(id,_)| Entry {
+                        id:id.clone(), title:format!("Live recording · {id}"), imported:false, personal:false, seconds:None, day:None, has_audio:true,
+                    }))
                     .collect()
             })
             .clone()
@@ -1887,6 +1943,7 @@ impl Service {
                 key,
                 id,
                 preferences,
+                stopped_at: history::now(),
             })
             .map_err(|_| {
                 problem("Finalization worker stopped. Review retained recovery journals.")
@@ -1900,8 +1957,30 @@ impl Service {
         Ok(())
     }
 
+    fn schedule_compression(&mut self, take: &str, tracks: Vec<retention::compressed::PendingTrack>) {
+        let id = format!("take-{take}");
+        self.refresh_assets(&id, history::now());
+        let root = self.root().to_owned();
+        let take = take.to_owned();
+        let shutdown = self.archive_shutdown.clone();
+        let completed = self.completed_tx.clone();
+        let job = id.clone();
+        match thread::Builder::new().name("history-publish-audio".into()).spawn(move || {
+            let report = history::archive_compressed(&root, &take, tracks, &shutdown);
+            let _ = completed.send(WorkerCompletion::Compressed(job, report));
+        }) {
+            Ok(worker) => {
+                self.helpers.push(worker);
+                self.compressing.insert(id);
+            }
+            Err(error) => self.notice(format!("M4A archiver unavailable: {error}. Recoverable WAV parts kept.")),
+        }
+    }
+
     fn stopped(&mut self, stopped: Stopped) -> io::Result<()> {
         let Stopped {
+            archives,
+            archive_ready,
             id,
             live_coverage,
             preferences,
@@ -1909,6 +1988,9 @@ impl Service {
             takes,
             notices,
         } = stopped;
+        if archive_ready {
+            self.schedule_compression(&id, archives);
+        }
         for message in notices {
             self.notice(message);
         }
@@ -2366,6 +2448,11 @@ impl Service {
         );
         match request {
             #[cfg(test)]
+            Request::FixtureStoppedArchives(id, archives) => {
+                retention::begin_compressed_audio(self.root(), &id, history::now())?;
+                self.schedule_compression(&id, archives);
+            }
+            #[cfg(test)]
             Request::FixtureRoute(released, drain) => {
                 self.fixture_routes.push_back((released, drain))
             }
@@ -2470,6 +2557,7 @@ impl Service {
                 let mut next = self.settings.clone();
                 next.keep_history = policy.text.is_some();
                 next.keep_audio = policy.audio.is_some();
+                next.audio_format = policy.audio_format;
                 if let Some(window) = policy.text {
                     next.text_retention = window;
                 }
@@ -2701,7 +2789,9 @@ impl Service {
                     });
                     return Ok(());
                 }
-                let title = source_title(self.completed_job(&id)?);
+                let title = if !queued_result && self.managed.get(&id).is_some_and(|s| !s.completed && !s.audio_tracks.is_empty()) {
+                    format!("Live recording · {id}")
+                } else { source_title(self.completed_job(&id)?) };
                 let session_text = if queued_result { self.immediate.get(&id).cloned() } else { None };
                 self.read(ReadRequest::Open { id, title, queued: queued_result, session_text })?;
             }
@@ -2777,9 +2867,7 @@ impl Service {
                 track,
                 destination,
             } => {
-                if let Err(e) = self.completed_job(&id).and_then(|_| {
-                    self.read(ReadRequest::ExportTrack { id, track, destination })
-                }) {
+                if let Err(e) = self.read(ReadRequest::ExportTrack { id, track, destination }) {
                     self.send(Update::track_export_error(format!("Could not start audio export: {e}")));
                 }
             }
@@ -2885,6 +2973,7 @@ impl Service {
                     self.notice(format!("Audio discarded; recovery metadata remains: {e}"));
                 }
                 self.discarded_group_member(&id);
+                self.advance_release(&format!("take-{}", possible_group(&id)), vec![]);
                 self.delivery
                     .terminal(&format!("take-{id}"), true, &self.ui, self.copy);
                 if id.starts_with("notes-")

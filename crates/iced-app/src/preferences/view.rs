@@ -23,6 +23,7 @@ const SECTIONS: [(Section, &str); 10] = [
 ];
 
 type Pane<'a> = Element<'a, Message>;
+pub(crate) const SETTINGS_FOCUS_SCOPE: &str = "settings-focus-scope";
 
 pub(super) fn heading(label: &str, size: u16) -> Text<'_> {
     text(label).size(f32::from(size)).font(Font {
@@ -169,9 +170,10 @@ impl Preferences {
             row![
                 heading("Settings", 21),
                 space().width(Fill),
-                button(text("Close").size(14))
-                    .style(button::secondary)
-                    .on_press(Message::Close)
+                crate::workspace::action_button(
+                    button(text("Close").size(14)).style(button::secondary),
+                    Some(Message::Close),
+                )
             ]
             .align_y(Alignment::Center)
             .spacing(12),
@@ -185,7 +187,8 @@ impl Preferences {
                 .add_stop(1.0, pair(theme, color!(0xE3F6FF), color!(0x153349)));
             paper(theme).background(gradient)
         });
-        column![header, responsive(|size| self.columns(size.width))]
+        container(column![header, responsive(|size| self.columns(size.width))])
+            .id(SETTINGS_FOCUS_SCOPE)
             .width(Fill)
             .height(Fill)
             .into()
@@ -205,7 +208,7 @@ impl Preferences {
                 content = content.push(glyph(section));
             }
             content = content.push(heading(label, if compact { 13 } else { 14 }));
-            navigation = navigation.push(
+            navigation = navigation.push(crate::workspace::action_button(
                 button(content)
                     .width(Fill)
                     .padding(if compact { 7 } else { 10 })
@@ -226,9 +229,9 @@ impl Preferences {
                         } else {
                             button::subtle(theme, status)
                         }
-                    })
-                    .on_press(Message::Navigate(section)),
-            );
+                    }),
+                Some(Message::Navigate(section)),
+            ));
         }
         let nav = container(scrollable(navigation.padding(if compact { 5 } else { 8 })))
             .width((width * 0.24).clamp(106.0, 200.0))
@@ -738,13 +741,26 @@ impl Preferences {
         let summarize = |window: Option<RetentionWindow>| {
             window.map_or_else(|| "Off".into(), |w| WindowChoice(w).to_string())
         };
+        let audio_description = saved.audio.map_or_else(
+            || "Off".into(),
+            |window| format!("{} · {}", WindowChoice(window), saved.audio_format.extension().to_ascii_uppercase()),
+        );
+        let edit_compression = writable && editor.audio && (editor.can_compress || editor.compress);
         column![
             card("History retention", column![
-                hint(format!("Saved policy · Text: {} · Audio: {}", summarize(saved.text), summarize(saved.audio))),
+                hint(format!("Saved policy · Text: {} · Audio: {audio_description}", summarize(saved.text))),
                 history_asset("Keep transcripts in History", editor.text, editor.text_window, writable, RetentionMessage::Text, RetentionMessage::TextWindow),
                 history_asset("Keep audio from live recordings", editor.audio, editor.audio_window, writable, RetentionMessage::Audio, RetentionMessage::AudioWindow),
+                iced::widget::checkbox(editor.compress)
+                    .label("Compress retained live audio (M4A / AAC-LC)")
+                    .on_toggle_maybe(edit_compression.then_some(|on| Message::Retention(RetentionMessage::Compress(on)))),
+                hint(if editor.can_compress {
+                    "New recordings only. The audio retention window starts at Stop. Capture uses lossless WAV, which History keeps if compression fails."
+                } else {
+                    "M4A unavailable in this installation. New recordings use WAV."
+                }),
                 hint("Imported files stay in their original location. Only their transcripts can be added to History."),
-                hint("Each retention window starts when a result enters History. Expiry of one asset does not remove the other. Saving these choices does not delete existing History entries.")
+                hint("Text and audio expire independently. Saving these choices does not delete existing History entries.")
             ]),
             row![
                 action("Save retention settings", Message::Retention(RetentionMessage::Save), writable && editor.dirty),

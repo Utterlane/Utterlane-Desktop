@@ -4,7 +4,7 @@
 pub mod release;
 
 use super::{
-    CaptureSource, EngineSelection, HourlyReminder, InputError, InputFormat, InputStatus, PcmSink,
+    CaptureArchive, CaptureSource, EngineSelection, HourlyReminder, InputError, InputFormat, InputStatus, PcmSink,
     RecordingAwareness, RunningTake, Take, publish_new,
 };
 use crate::retention::RetentionPolicy;
@@ -363,6 +363,8 @@ fn write_observation(dir: &Path, index: usize, event: &TimingEvent) -> io::Resul
 }
 
 struct Prepared {
+    compress: bool,
+    archives: std::sync::Mutex<Vec<crate::retention::compressed::PendingTrack>>,
     dir: PathBuf,
     _owner: File,
     epoch: Instant,
@@ -467,6 +469,8 @@ impl Prepared {
             })
             .ok();
         Ok(Self {
+            compress: retention.is_some_and(|p| p.audio.is_some() && p.audio_format == crate::retention::AudioFormat::M4aAacLc) && crate::retention::compressed::available(),
+            archives: Default::default(),
             dir,
             _owner: owner,
             epoch,
@@ -498,7 +502,23 @@ impl Prepared {
         let mut sink =
             PcmSink::with_selection(root, &self.receipt.tracks[index].journal_id, selection)?;
         sink.standalone_root = None;
+        if self.compress {
+            let (result, cancel, pending) = crate::retention::compressed::pending_archive();
+            let ordinal = index as u16;
+            sink.archive = Some(CaptureArchive {
+                root: root.to_owned(),
+                job: format!("take-{}", self.receipt.take_id),
+                ordinal,
+                result,
+                cancel,
+            });
+            self.archives.lock().unwrap().push((ordinal, pending));
+        }
         Ok(sink)
+    }
+
+    fn take_archives(&mut self) -> Vec<crate::retention::compressed::PendingTrack> {
+        std::mem::take(self.archives.get_mut().unwrap())
     }
 
     fn end_observer(&self, index: usize) -> impl FnOnce(u64, TrackEnd) + Send + 'static {
@@ -675,6 +695,10 @@ impl MultiTrackTake {
         &self.group.receipt
     }
 
+    pub fn take_archives(&mut self) -> Vec<crate::retention::compressed::PendingTrack> {
+        self.group.take_archives()
+    }
+
     pub fn primary(&self) -> Option<&RunningTake> {
         self.handles.first()?.as_ref().ok()
     }
@@ -820,6 +844,142 @@ mod tests {
     use super::*;
     use crate::recording::{self, InputFormat, PcmSink};
     use std::sync::Barrier;
+
+    #[test]
+    #[ignore = "run beside the qualified packaged codec and libraries"]
+    fn live_aac_tracks_require_their_own_pcm_and_unexpired_consent() {
+        use crate::{retention, settings::Settings, transcription::JobResult};
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let id = "meeting-v2-777";
+        assert!(retention::compressed::qualify(root));
+        let policy = Settings {
+            keep_audio: true,
+            audio_retention: retention::RetentionWindow::OneHour,
+            audio_format: retention::AudioFormat::M4aAacLc,
+            ..Default::default()
+        }.retention_policy();
+        let mut group = Prepared::new_with_retention(root, id, &[
+            CaptureSource::Input(None), CaptureSource::Input(Some("second".into())), CaptureSource::Input(Some("third".into())),
+        ], None, Some(policy)).unwrap();
+        let mut sinks: Vec<_> = (0..3).map(|i| group.sink(root, i, None).unwrap()).collect();
+        let frames = 123_457usize;
+        for (i, sink) in sinks.iter_mut().enumerate() {
+            let samples: Vec<_> = (0..frames).map(|n| (12000. * ((n as f64) * (0.11 + (i / 2) as f64)).sin()) as i16).collect();
+            for block in samples.chunks(3200) {
+                sink.accept(InputFormat { channels: 1, sample_rate: 16000 }, block).unwrap();
+            }
+        }
+        let jobs = group.take_archives();
+        assert_eq!(jobs.len(), 3, "each track has an independent encoder before Stop");
+        // Track 2 remains live throughout publication and expiry of track 0. Track 1 is sealed, so it can reveal a wrong source digest rather than a busy-reader error.
+        sinks.remove(0).finish().unwrap();
+        sinks.remove(0).finish().unwrap();
+        let job = format!("take-{id}");
+        let folder = root.join("transcription-jobs").join(&job);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        retention::begin_compressed_audio(root, id, now).unwrap();
+        let mut jobs = jobs.into_iter();
+        let (ordinal, first) = jobs.next().unwrap();
+        assert_eq!(ordinal, 0);
+        let mut first = first.recv().unwrap().unwrap();
+        assert_eq!(first.publish(root, &job, 1).unwrap_err().kind(), io::ErrorKind::InvalidData, "identical audio does not transfer ownership between tracks");
+        assert!(retention::open_audio(root,&job,1,now).unwrap().is_none());
+        assert_eq!(first.publish(root,&job,0).unwrap(), retention::ArchiveOutcome::Stored);
+        let file = retention::open_audio(root,&job,0,now).unwrap().unwrap();
+        let size = file.metadata().unwrap().len();
+        drop(file);
+        assert!(size < frames as u64 * 2);
+        assert!(!retention::status(root,&job,now).unwrap().unwrap().completed, "audio publication is independent of transcription");
+        assert!(!folder.join("job.json").exists());
+        retention::publish_result(root, &job, policy, now+100, &JobResult { raw:"fixture".into(),corrected:"fixture".into(),recovery_warning:None }).unwrap();
+        eprintln!("123457 frames · mono 16000 Hz · WAV {} bytes · M4A {} bytes", frames*2+44, size);
+        retention::expire(root,&job,now+3600).unwrap();
+        sinks.remove(0).finish().unwrap();
+        for (i, pending) in jobs {
+            assert_eq!(pending.recv().unwrap().unwrap().publish(root,&job,i).unwrap(), retention::ArchiveOutcome::NotRetained);
+        }
+        assert!(retention::open_audio(root,&job,0,now).unwrap().is_none());
+        assert!(retention::read_text(root,&job,now+3600).unwrap().is_some(), "text has its own publication clock");
+        for route in &group.receipt.tracks {
+            assert_eq!(recording::inspect(root,&route.journal_id).unwrap().summary.unwrap().frames, frames as u64);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the qualified Windows codec"]
+    fn unsupported_aac_layout_preserves_every_lossless_frame() {
+        use crate::{retention, settings::Settings};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert!(retention::compressed::qualify(root));
+        let policy = Settings { keep_audio:true, audio_format:retention::AudioFormat::M4aAacLc,..Default::default() }.retention_policy();
+        let id = "meeting-v2-888";
+        let mut group = Prepared::new_with_retention(root,id,&[CaptureSource::Input(None)],None,Some(policy)).unwrap();
+        let mut capture = group.sink(root,0,None).unwrap();
+        let format = InputFormat { channels:9, sample_rate:48000 };
+        for _ in 0..5 { capture.accept(format,&[234;900]).unwrap(); }
+        capture.finish().unwrap();
+        assert!(group.take_archives().remove(0).1.recv().unwrap().is_err());
+        let mut wav = File::create(root.join("verified.wav")).unwrap();
+        recording::write_wav(root,id,&mut wav).unwrap();
+        assert_eq!(&fs::read(root.join("verified.wav")).unwrap()[44..], 234i16.to_le_bytes().repeat(4500));
+    }
+
+    #[test]
+    #[ignore = "requires the qualified Windows codec"]
+    fn overlapping_live_encoders_cannot_republish_a_discarded_take() {
+        use crate::{retention, settings::Settings};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert!(retention::compressed::qualify(root));
+        let policy = Settings {
+            audio_format: retention::AudioFormat::M4aAacLc,
+            ..Default::default()
+        }.retention_policy();
+        let route = [CaptureSource::Input(None)];
+        let mut early = Prepared::new_with_retention(root, "meeting-v2-610", &route, None, Some(policy)).unwrap();
+        let mut late = Prepared::new_with_retention(root, "meeting-v2-611", &route, None, Some(policy)).unwrap();
+        let mut first = early.sink(root, 0, None).unwrap();
+        let mut second = late.sink(root, 0, None).unwrap();
+        let format = InputFormat { channels: 1, sample_rate: 16000 };
+        let feed = |sink: &mut PcmSink, frames: usize, frequency: f64| {
+            let pcm: Vec<_> = (0..frames).map(|i| (9000. * (i as f64 * frequency).sin()) as i16).collect();
+            sink.accept(format, &pcm).unwrap();
+        };
+        feed(&mut first, 56_981, 0.11);
+        feed(&mut second, 48_011, 0.21);
+        let (_, discard_pending) = early.take_archives().remove(0);
+        let (_, keep_pending) = late.take_archives().remove(0);
+        first.finish().unwrap();
+        let mut discarded = discard_pending.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        retention::begin_compressed_audio(root, "meeting-v2-610", now).unwrap();
+        recording::discard(root, "meeting-v2-610").unwrap();
+        assert!(discarded.publish(root, "take-meeting-v2-610", 0).is_err());
+        assert!(retention::open_asset(root, "take-meeting-v2-610", 0, now).unwrap().is_none());
+
+        feed(&mut second, 32_003, 0.21);
+        second.finish().unwrap();
+        let mut kept = keep_pending.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        retention::begin_compressed_audio(root, "meeting-v2-611", now).unwrap();
+        assert_eq!(kept.publish(root, "take-meeting-v2-611", 0).unwrap(), retention::ArchiveOutcome::Stored);
+        let (format, file) = retention::open_asset(root, "take-meeting-v2-611", 0, now).unwrap().unwrap();
+        assert_eq!(format, retention::AudioFormat::M4aAacLc);
+        let frames = local_asr::media::decoded_frames_16k(file).unwrap();
+        assert!((80_014..=81_039).contains(&frames), "decoded {frames} frames");
+
+        let archive = root.join("transcription-jobs/take-meeting-v2-611/retention-v1/track-0.m4a");
+        // A valid archive from a different take must not be exported or recognized under this receipt.
+        let wrong = root.join("wrong.m4a");
+        let mut wrong_file = File::create_new(&wrong).unwrap();
+        local_asr::media::encode_m4a(&mut wrong_file, 16_000, 1, |input| {
+            input.write_all(&[0; 65_536])
+        }).unwrap();
+        drop(wrong_file);
+        fs::copy(wrong, archive).unwrap();
+        assert!(retention::open_asset(root, "take-meeting-v2-611", 0, now).is_err());
+    }
 
     #[test]
     fn versioned_registration_freezes_consent_before_the_first_frame() {

@@ -3,6 +3,11 @@ use crate::{PcmFormat, State, Summary, Tail, check_file, invalid, journal};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
 
 const WAV_HEADER: u64 = 44;
 pub(super) const DISCARD_MARK: &str = "discarded-index.ulc";
@@ -64,6 +69,20 @@ pub(super) struct Writer {
 }
 
 impl Writer {
+    pub(super) fn follow(&self, committed: u64) -> (Watermark, impl Read + Send + use<>) {
+        let bytes = Arc::new(AtomicU64::new(committed));
+        let (wake, receiver) = mpsc::sync_channel(1);
+        let reader = Follower {
+            dir: self.dir.clone(),
+            bytes: bytes.clone(),
+            receiver,
+            consumed: 0,
+            part: 0,
+            file: None,
+        };
+        (Watermark { bytes, wake }, reader)
+    }
+
     pub(super) fn create(dir: PathBuf, format: PcmFormat) -> io::Result<Self> {
         fs::create_dir(&dir)?;
         // Rotate at about a minute (at most 16 MiB). Keep each already-bounded input block whole so that acknowledging it needs only one index checkpoint.
@@ -116,6 +135,68 @@ impl Writer {
         record[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
         record[8..].copy_from_slice(&journal::checksum(&[data]).to_le_bytes());
         Ok(record)
+    }
+}
+
+pub(super) struct Watermark {
+    bytes: Arc<AtomicU64>,
+    wake: mpsc::SyncSender<()>,
+}
+
+impl Watermark {
+    pub(super) fn advance(&self, committed: u64) {
+        self.bytes.store(committed, Ordering::Release);
+        let _ = self.wake.try_send(());
+    }
+}
+
+struct Follower {
+    dir: PathBuf,
+    bytes: Arc<AtomicU64>,
+    receiver: mpsc::Receiver<()>,
+    consumed: u64,
+    part: u32,
+    file: Option<File>,
+}
+
+impl Read for Follower {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let available = self.bytes.load(Ordering::Acquire) - self.consumed;
+            if available == 0 {
+                if self.receiver.recv().is_err()
+                    && self.bytes.load(Ordering::Acquire) == self.consumed
+                {
+                    return Ok(0);
+                }
+                continue;
+            }
+            if self.file.is_none() {
+                let path = self.dir.join(part_name(self.part));
+                if !directory_exists(&self.dir)? {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                check_file(&path)?;
+                let mut file = File::open(path)?;
+                file.seek(SeekFrom::Start(WAV_HEADER))?;
+                self.file = Some(file);
+            }
+            let limit = available.min(buf.len() as u64) as usize;
+            let read = self.file.as_mut().unwrap().read(&mut buf[..limit])?;
+            if read != 0 {
+                self.consumed += read as u64;
+                return Ok(read);
+            }
+            // The writer published more bytes after syncing them. EOF here therefore means rotation, not a reason to wait on the capture writer.
+            self.part = self
+                .part
+                .checked_add(1)
+                .ok_or_else(|| invalid("too many WAV parts"))?;
+            self.file = None;
+        }
     }
 }
 

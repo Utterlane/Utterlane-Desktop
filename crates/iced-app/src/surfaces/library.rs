@@ -788,9 +788,9 @@ pub fn detail(app: &App) -> Element<'_, Message> {
     }
     if has_audio {
         let mut tracks = row![].spacing(8);
-        for &track in &app.audio_tracks {
+        for &(track,format) in &app.audio_tracks {
             tracks = tracks.push(command(
-                format!("Save retained audio · track {}…", u32::from(track) + 1),
+                format!("Save {} · track {}…", format.extension().to_ascii_uppercase(),u32::from(track) + 1),
                 Look::Secondary,
                 Some(Message::SaveTrack(d.id.clone(), track)),
             ));

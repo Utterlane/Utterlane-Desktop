@@ -206,7 +206,7 @@ fn publish_new(
 
 /// Explicit user action only. Leaving recovery or failing export does not call this.
 pub fn discard(root: &Path, id: &str) -> io::Result<()> {
-    Store::open(root)?.discard(id)
+    tracks::release::discard_member(root, id)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -297,8 +297,17 @@ impl HourlyReminder {
     }
 }
 
+struct CaptureArchive {
+    root: PathBuf,
+    job: String,
+    ordinal: u16,
+    result: std::sync::mpsc::Sender<io::Result<crate::retention::compressed::EncodedTrack>>,
+    cancel: local_asr::Cancellation,
+}
+
 /// Writable end of one take. The first real PCM block supplies its format. There is no synthetic rate, silence, extra queue, or finish-on-drop.
 pub struct PcmSink {
+    archive: Option<CaptureArchive>,
     store: Store,
     // Standalone writers check group reservations under the namespace lock when creating their first journal. An owning track group has already reserved its exact IDs.
     standalone_root: Option<PathBuf>,
@@ -315,6 +324,7 @@ pub struct PcmSink {
 impl PcmSink {
     pub fn new(root: &Path, id: &str) -> io::Result<Self> {
         Ok(Self {
+            archive: None,
             store: Store::open(root)?,
             standalone_root: Some(root.canonicalize()?),
             id: id.to_owned(),
@@ -405,6 +415,16 @@ impl PcmSink {
             ));
         }
         self.frames = recorder.append_pcm(samples)?;
+        if let Some(archive) = self.archive.take() {
+            let reader = recorder.follow_pcm();
+            // After this first acknowledged block the storage worker only advances a watermark. Encoder startup, pipe writes and final validation belong to the archive worker.
+            let _ = std::thread::Builder::new().name("history-aac".into()).spawn(move || {
+                let result = crate::retention::compressed::encode(
+                    &archive.root, archive.job, archive.ordinal, format, reader, &archive.cancel,
+                );
+                let _ = archive.result.send(result);
+            });
+        }
         Ok(())
     }
 

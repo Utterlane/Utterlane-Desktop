@@ -1686,15 +1686,160 @@ fn copied_speech_model_is_published_only_after_validation() {
 }
 
 #[test]
+#[ignore = "run beside the qualified Windows audio codec"]
+fn retained_rf64_uses_its_original_clock_for_session_recognition() {
+    use std::io::Write;
+    use utterlane_desktop::{retention, transcription::{JobResult, SessionAudio}, vocabulary::Vocabulary};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut cfg = configure_synthetic_frame_counter(root);
+    cfg.model = root.join("count-decoded.gguf");
+    fs::write(&cfg.model, b"GGUF").unwrap();
+    let take = "meeting-4322"; // A retained legacy WAV need not have a v2 capture receipt.
+    let frames = 32014_u64;
+    let policy = Settings { keep_history:false, keep_audio:true, ..Default::default() }.retention_policy();
+    let store = JobStore::open(root).unwrap();
+    let job = store.enqueue_take_with_retention(take,&cfg,policy).unwrap().id;
+    let now = crate::history::now();
+    retention::publish_result(root,&job,policy,now,&JobResult {raw:"private".into(),corrected:"private".into(),recovery_warning:None}).unwrap();
+    retention::archive_live_track(root,&job,0,now,|file| {
+        file.write_all(b"RF64\xff\xff\xff\xffWAVEds64\x1c\0\0\0")?;
+        file.write_all(&(72 + frames * 2).to_le_bytes())?;
+        file.write_all(&(frames * 2).to_le_bytes())?;
+        file.write_all(&frames.to_le_bytes())?;
+        file.write_all(b"\0\0\0\0fmt \x10\0\0\0\x01\0\x01\0")?;
+        file.write_all(&32000u32.to_le_bytes())?;
+        file.write_all(&64000u32.to_le_bytes())?;
+        file.write_all(b"\x02\0\x10\0data\xff\xff\xff\xff")?;
+        file.write_all(&234i16.to_le_bytes().repeat(frames as usize))
+    }).unwrap();
+    let result = store.recover_session_audio(&job,&Vocabulary::new(&[]).unwrap(),&cfg,SessionAudio::RetainedPrimary).unwrap();
+    assert_eq!(result.corrected,"16007 decoded frames");
+    assert!(store.result(&job).unwrap().is_none());
+    assert!(!root.join("transcription-jobs").join(job).join("working.wav").exists());
+}
+
+#[test]
+#[ignore = "run beside the qualified Windows audio codec"]
+fn compressed_stop_drains_on_quit_and_audio_only_history_reopens_in_its_actual_format() {
+    use utterlane_desktop::{recording::tracks::release, retention::{self, AudioFormat}, transcription::JobResult};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let take = "meeting-v2-4321";
+    let job = format!("take-{take}");
+    let policy = Settings { keep_history:false, keep_audio:true, audio_format:AudioFormat::M4aAacLc, ..Default::default() }.retention_policy();
+    let samples: Vec<_> = (0..32007).map(|n| (10000.0 * (n as f64 * 0.15).sin()) as i16).collect();
+    let pending = release::synthetic_stopped_pcm(root,take,policy,16000,&samples);
+    let session = Session::open(root);
+    session.until(|e| matches!(e,Update::Ready));
+    session.tx.send(Request::FixtureStoppedArchives(take.into(),pending)).unwrap();
+    drop(session);
+    let m4a = root.join("transcription-jobs").join(&job).join("retention-v1/track-0.m4a");
+    let bytes = fs::read(&m4a).unwrap();
+    assert_eq!(&bytes[4..8], b"ftyp");
+    assert!(root.join(format!("capture-{take}.ulc")).exists());
+    let session = Session::open(root);
+    session.until(|e| matches!(e,Update::Ready));
+    session.tx.send(Request::SearchLibrary { request_id:89, query:String::new(), offset:0, limit:10, imports_only:false }).unwrap();
+    session.until(|e| matches!(e, Update::HistoryPage { request_id:89,rows,.. } if rows.iter().any(|row| row.0 == job)));
+    session.tx.send(Request::Open(job.clone())).unwrap();
+    session.until(|e| matches!(e,Update::Detail{id,text,..} if id==job && text.is_empty()));
+    for ext in ["wav","3gp","m4a"] {
+        let dest = root.join(format!("export.{ext}"));
+        session.tx.send(Request::ExportTrack { id:job.clone(),track:0,destination:dest.clone() }).unwrap();
+        if ext=="m4a" {
+            session.until(|e| matches!(e,Update::Notice(s) if s.contains("exported")));
+            assert_eq!(fs::read(dest).unwrap(),bytes);
+        } else {
+            session.until(|e| matches!(e,Update::TrackExportError(_)));
+            assert!(!dest.exists());
+        }
+    }
+    drop(session);
+    let mut cfg = configure_synthetic_frame_counter(root);
+    cfg.model = root.join("count-decoded.gguf");
+    fs::write(&cfg.model,b"GGUF").unwrap();
+    let store = JobStore::open(root).unwrap();
+    store.enqueue_take_with_retention(take,&cfg,policy).unwrap();
+    retention::publish_result(root,&job,policy,crate::history::now(),&JobResult {raw:"private".into(),corrected:"private".into(),recovery_warning:None}).unwrap();
+    let words = store.recover_session_audio(&job,&utterlane_desktop::vocabulary::Vocabulary::new(&[]).unwrap(),&cfg,utterlane_desktop::transcription::SessionAudio::RetainedPrimary).unwrap();
+    assert_eq!(words.corrected,"32007 decoded frames");
+    assert!(store.result(&job).unwrap().is_none());
+}
+
+#[test]
+#[ignore = "run beside the qualified Windows audio codec"]
+fn failed_live_encoder_keeps_a_wav_in_history_without_waiting_for_recognition() {
+    use utterlane_desktop::{recording::tracks::release, retention::{self, AudioFormat}};
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let take = "meeting-v2-4327";
+    let policy = Settings {
+        keep_history: false,
+        audio_format: AudioFormat::M4aAacLc,
+        ..Default::default()
+    }.retention_policy();
+    let pcm = [478; 48_037];
+    drop(release::synthetic_stopped_pcm(root, take, policy, 16_000, &pcm));
+
+    let session = Session::open(root);
+    session.until(|event| matches!(event, Update::Ready));
+    let (encoder, _, pending) = retention::compressed::pending_archive();
+    encoder.send(Err(std::io::Error::other("synthetic encoder failure"))).unwrap();
+    session.tx.send(Request::FixtureStoppedArchives(take.into(), vec![(0, pending)])).unwrap();
+    drop(session);
+
+    let job = format!("take-{take}");
+    let (format, mut audio) = retention::open_asset(root, &job, 0, crate::history::now())
+        .unwrap().expect("failed compression should still publish retained audio");
+    assert_eq!(format, AudioFormat::Wav);
+    let mut bytes = vec![];
+    std::io::Read::read_to_end(&mut audio, &mut bytes).unwrap();
+    assert_eq!(&bytes[44..], 478i16.to_le_bytes().repeat(pcm.len()));
+    assert!(!root.join("transcription-jobs").join(job).join("job.json").exists());
+}
+
+#[test]
+fn a_stalled_archive_does_not_block_recovery_export_or_quit() {
+    use utterlane_desktop::retention::{self, AudioFormat};
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    interrupted_export_fixture(root);
+    let take = "meeting-v2-4328";
+    let policy = Settings {
+        keep_history: false,
+        audio_format: AudioFormat::M4aAacLc,
+        ..Default::default()
+    }.retention_policy();
+    utterlane_desktop::recording::tracks::release::synthetic_stopped_take(root, take, policy);
+    let session = Session::open(root);
+    session.until(|event| matches!(event, Update::Ready));
+    let (_held_encoder, cancelled, pending) = retention::compressed::pending_archive();
+    session.tx.send(Request::FixtureStoppedArchives(take.into(), vec![(0, pending)])).unwrap();
+    let destination = root.join("recovered.wav");
+    session.tx.send(Request::ExportAudio("interrupted".into(), destination.clone())).unwrap();
+    session.until(|event| matches!(event, Update::Notice(message) if message.starts_with("Verified audio exported")));
+    assert!(destination.is_file());
+
+    let quit = std::time::Instant::now();
+    drop(session);
+    assert!(quit.elapsed() < Duration::from_secs(6));
+    assert!(cancelled.check().is_err());
+    assert_eq!(recording::inspect(root, take).unwrap().summary.unwrap().frames, 3);
+    assert!(retention::open_asset(root, &format!("take-{take}"), 0, crate::history::now()).unwrap().is_none());
+}
+
+#[test]
 fn import_queue_keeps_words_without_an_owned_recording() {
     let external = tempfile::tempdir().unwrap();
     let mut sink = PcmSink::new(external.path(), "source").unwrap();
+    // Exercise a supported PCM clock both with and without a packaged worker next to the test binary.
     sink.accept(
         InputFormat {
             channels: 1,
-            sample_rate: 10,
+            sample_rate: 16_000,
         },
-        &[2, 3, 4],
+        &[234; 4096],
     )
     .unwrap();
     sink.finish().unwrap();
@@ -1705,7 +1850,9 @@ fn import_queue_keeps_words_without_an_owned_recording() {
     let mut read_only = permissions.clone();
     read_only.set_readonly(true);
     fs::set_permissions(&wav, read_only).unwrap();
-    let cfg = configure_synthetic_frame_counter(external.path());
+    let mut cfg = configure_synthetic_frame_counter(external.path());
+    cfg.model = external.path().join("count-import.gguf");
+    fs::write(&cfg.model, b"GGUF").unwrap();
     for keep_history in [true, false] {
         let app = tempfile::tempdir().unwrap();
         let root = app.path();
@@ -1729,11 +1876,14 @@ fn import_queue_keeps_words_without_an_owned_recording() {
                 id = queue[0].0.clone();
                 true
             }
+            Update::Catalog { queue, .. } if queue.iter().any(|row| row.2.starts_with("Pending retry")) => {
+                panic!("synthetic import could not be recognized: {queue:?}");
+            }
             _ => false,
         });
         session.tx.send(Request::OpenQueued(id.clone())).unwrap();
         session.until(|u| matches!(u, Update::QueuedDetail { text, original: Some(original), session_only, .. }
-            if text == "3 frames ending in 4" && session_only != keep_history && original.reference.path() == wav && original.available));
+            if text == "4096 frames ending in 234" && session_only != keep_history && original.reference.path() == wav && original.available));
         session
             .tx
             .send(Request::SearchLibrary {
@@ -1851,7 +2001,7 @@ fn quit_before_private_queue_presentation_can_retry_after_verified_archive_relea
         session.until(|e| matches!(e, Update::Ready));
         session.tx.send(Request::Open(job.id.clone())).unwrap();
         session.until(|e| matches!(e, Update::Detail { id, text, .. } if id == job.id && text.is_empty()));
-        session.until(|e| matches!(e, Update::HistoryAudio { id, tracks, session_retry: true } if id == job.id && tracks == [0]));
+        session.until(|e| matches!(e, Update::HistoryAudio { id, tracks, session_retry: true,.. } if id == job.id && tracks == [0]));
         session.tx.send(Request::RecoverArchived(job.id.clone())).unwrap();
         session.tx.send(Request::RecoverArchived(job.id.clone())).unwrap();
         session.until(|e| match e {

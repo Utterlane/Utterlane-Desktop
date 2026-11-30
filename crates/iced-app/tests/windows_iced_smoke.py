@@ -126,6 +126,8 @@ def drive(name, pid, phase, directory, ocr):
 
         if phase.endswith("-setup"):
             return check_recording_setup(d, hwnd, phase.removesuffix("-setup"))
+        if phase.endswith("-storage"):
+            return check_storage(d, hwnd, phase.removesuffix("-storage"))
         if phase.startswith("launch-"):
             if phase.endswith("-on"):
                 hud = d.window(HUD)
@@ -191,6 +193,18 @@ def check_recording_setup(d, home, theme):
     d.dismiss_on_escape(settings, SETTINGS)
 
 
+def check_storage(d, home, theme):
+    seen = d.observe(home, HOME, "home-initial", theme, ["Settings"])
+    d.keyboard_activate(home, HOME, seen["Settings"], theme, "open-settings")
+    settings = d.window(SETTINGS)
+    seen = d.observe(settings, SETTINGS, "settings-general", theme, ["Storage", "Appearance"])
+    d.keyboard_activate(settings, SETTINGS, seen["Storage"], theme, "open-storage")
+    d.observe(settings, SETTINGS, "settings-storage", theme, [
+        "History retention", "7 days", "WAV", "Compress retained live audio", "New recordings only",
+    ])
+    d.dismiss_on_escape(settings, SETTINGS)
+
+
 def run_phase(exe, ocr, desktop, scratch, phase):
     directory = scratch / phase
     directory.mkdir()
@@ -214,6 +228,18 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         command = [exe, "--data-dir", data, "--no-shortcuts", "--no-tray"]
         if phase.startswith("launch-login-"):
             command.append("--startup")
+    elif phase.endswith("-storage"):
+        data = directory / "workspace"
+        data.mkdir()
+        # A pre-existing partial settings file uses legacy defaults. Seed a saved copy of the current retention choices, without opting into compression.
+        (data / "settings.json").write_text(json.dumps({
+            "onboarding_complete": True, "keep_history": True, "text_retention": "ThirtyDays",
+            "keep_audio": True, "audio_retention": "SevenDays",
+        }), encoding="utf-8")
+        (data / "ui-preferences.json").write_text(json.dumps({
+            "appearance": phase.removesuffix("-storage"), "open_hud_at_launch": False,
+        }), encoding="utf-8")
+        command = [exe, "--data-dir", data, "--no-shortcuts", "--no-tray"]
     elif phase.endswith("-setup"):
         data = directory / "workspace"
         data.mkdir()
@@ -264,7 +290,7 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         if list(data.glob("capture-*")) or any((data / "transcription-jobs").glob("*/job.json")):
             raise RuntimeError("Blocked recording produced a capture journal or speech job")
         print("SETUP opened the correct Settings section without opening a capture", flush=True)
-    elif phase != "probe" and not phase.startswith("launch-"):
+    elif phase != "probe" and not phase.startswith("launch-") and not phase.endswith("-storage"):
         # Reviewing an item may take it out of the deferred set. Check persistence immediately after the defer action (in the driver) and check source integrity after ordinary close here.
         if journal.read_bytes() != original:
             raise RuntimeError(f"{phase}: interrupted PCM or committed transcript changed")
@@ -283,9 +309,10 @@ def main():
     journey = parser.add_mutually_exclusive_group()
     journey.add_argument("--recording-setup", action="store_true", help="exercise missing model and engine dialogs with an unavailable input")
     journey.add_argument("--launch", action="store_true", help="verify normal and login launch with the default/disabled HUD and the no-tray workspace fallback")
+    journey.add_argument("--storage-retention", action="store_true", help="verify the qualified M4A option and default WAV policy in both themes")
     args = parser.parse_args()
-    if args.self_test and (args.recording_setup or args.launch):
-        parser.error("--recording-setup and --launch need an app executable")
+    if args.self_test and (args.recording_setup or args.launch or args.storage_retention):
+        parser.error("this journey needs an app executable")
     exe = args.exe.resolve() if args.exe else None
     if exe and not exe.is_file():
         parser.error(f"missing Iced executable: {exe}")
@@ -314,6 +341,8 @@ def main():
             phases = ["light-setup", "dark-setup"]
         if args.launch:
             phases = [f"launch-{kind}-{hud}" for kind in ("normal", "login") for hud in ("on", "off")]
+        if args.storage_retention:
+            phases = ["light-storage", "dark-storage"]
         for phase in phases:
             try:
                 run_phase(exe, ocr, name, scratch, phase)

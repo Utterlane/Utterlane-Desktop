@@ -1,4 +1,4 @@
-use crate::retention::{RetentionPolicy, RetentionWindow};
+use crate::retention::{AudioFormat, RetentionPolicy, RetentionWindow};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -44,6 +44,7 @@ pub struct Settings {
     pub keep_audio: bool,
     #[serde(default)]
     pub audio_retention: RetentionWindow,
+    pub audio_format: AudioFormat,
     pub import_max_seconds: Option<f64>,
     pub import_max_mb: Option<f64>,
     /// Minutes after the last recognition work. `None` means explicitly keep the model resident. Legacy process-per-call builds wrote an ineffective `idle_unload_minutes` value.
@@ -73,6 +74,7 @@ impl Default for Settings {
             text_retention: RetentionWindow::ThirtyDays,
             keep_audio: true,
             audio_retention: RetentionWindow::SevenDays,
+            audio_format: AudioFormat::Wav,
             import_max_seconds: None,
             import_max_mb: None,
             idle_unload_minutes: Some(20),
@@ -109,6 +111,7 @@ impl Settings {
         RetentionPolicy {
             text: self.keep_history.then_some(self.text_retention),
             audio: self.keep_audio.then_some(self.audio_retention),
+            audio_format: self.audio_format,
             import_max_seconds: self.import_max_seconds,
             import_max_mb: self.import_max_mb,
         }

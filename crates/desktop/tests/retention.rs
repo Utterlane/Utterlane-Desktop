@@ -19,6 +19,31 @@ fn result() -> JobResult {
     }
 }
 
+#[test]
+fn wav_receipt_never_adopts_or_expires_compressed_names() {
+    let root = tempfile::tempdir().unwrap();
+    let id = "take-older";
+    let dir = job(root.path(), id).join("retention-v1");
+    let policy = Settings {
+        audio_retention: RetentionWindow::OneHour,
+        ..Default::default()
+    }.retention_policy();
+    retention::publish_result(root.path(), id, policy, 1, &result()).unwrap();
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("receipt.json")).unwrap()).unwrap();
+    for field in ["audio_published", "awaiting_text"] {
+        assert!(receipt.get(field).is_none(), "0.5.0 cannot read a WAV receipt containing {field}");
+    }
+    assert!(receipt["policy"].get("audio_format").is_none());
+    fs::write(dir.join("track-0.m4a"), b"not receipt-owned").unwrap();
+    fs::write(dir.join("track-0.aac.json"), b"not a descriptor").unwrap();
+    assert!(retention::status(root.path(), id, 2).unwrap().unwrap().audio_tracks.is_empty());
+    retention::expire(root.path(), id, 3601).unwrap();
+    assert!(dir.join("audio-expired").is_file());
+    assert_eq!(fs::read(dir.join("track-0.m4a")).unwrap(), b"not receipt-owned");
+    assert_eq!(fs::read(dir.join("track-0.aac.json")).unwrap(), b"not a descriptor");
+}
+
 fn wave(root: &Path) -> std::path::PathBuf {
     // Two seconds of mono, 8-bit PCM at 8 kHz; whole-file size is 16,044 bytes.
     let path = root.join("original.wav");

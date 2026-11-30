@@ -306,7 +306,7 @@ enum Pick {
     ImportFolder,
     Audio(String),
     Text { id: String, queued: bool },
-    Track(String, u16),
+    Track(String, u16, utterlane_desktop::retention::AudioFormat),
 }
 
 pub struct App {
@@ -354,7 +354,7 @@ pub struct App {
     model_picker: Option<window::Id>,
     speaker_model: Option<PathBuf>,
     pub speaker_labels: Vec<local_asr::SpeakerSegment>,
-    pub audio_tracks: Vec<u16>,
+    pub audio_tracks: Vec<(u16, utterlane_desktop::retention::AudioFormat)>,
     pub labeling: Option<String>,
     system_dark: bool,
     quitting: bool,
@@ -1168,9 +1168,11 @@ impl App {
                     self.workspace.notice = reason;
                 }
             }
-            Update::HistoryAudio { id, tracks, session_retry } => {
+            Update::ArchiveCapability(_) => (),
+            Update::HistoryAudio { id, tracks, compressed_tracks, session_retry } => {
                 if let Some(detail) = self.detail.as_mut().filter(|d| d.id == id) {
-                    self.audio_tracks = tracks;
+                    use utterlane_desktop::retention::AudioFormat;
+                    self.audio_tracks = tracks.into_iter().map(|track| (track,if compressed_tracks.contains(&track) { AudioFormat::M4aAacLc } else { AudioFormat::Wav })).collect();
                     detail.can_retry_archive = session_retry;
                 }
             }
@@ -1354,12 +1356,12 @@ impl App {
                             .path()
                             .into(),
                     ),
-                    Pick::Track(id, track) => Request::ExportTrack {
+                    Pick::Track(id, track, format) => Request::ExportTrack {
                         id,
                         track,
                         destination: dialog
-                            .set_file_name(format!("track-{}.wav", u32::from(track) + 1))
-                            .add_filter("WAV", &["wav"])
+                            .set_file_name(format!("track-{}.{}", u32::from(track) + 1, format.extension()))
+                            .add_filter(format.extension().to_ascii_uppercase(), &[format.extension()])
                             .save_file()
                             .await?
                             .path()
@@ -1634,6 +1636,15 @@ impl App {
                     if self.picker == Some(id) {
                         return surfaces::focus_recents(mods.shift()).chain(workspace::reveal_focus());
                     }
+                    if self.settings == Some(id) {
+                        use iced::advanced::widget::{Id, operate, operation};
+                        let scope = Id::from(preferences::SETTINGS_FOCUS_SCOPE);
+                        return if mods.shift() {
+                            operate(operation::scope(scope, operation::focusable::focus_previous()))
+                        } else {
+                            operate(operation::scope(scope, operation::focusable::focus_next()))
+                        }.chain(workspace::reveal_focus());
+                    }
                     let focus = if mods.shift() {
                         iced::widget::operation::focus_previous()
                     } else {
@@ -1903,7 +1914,11 @@ impl App {
             }
             Message::HudShown(id,Ok(())) if self.hud==Some(id) => return self.hud_event(id,hud::Event::Ready),
             Message::HudShown(..) => {}
-            Message::SaveTrack(id, track) => return self.pick(Pick::Track(id, track)),
+            Message::SaveTrack(id, track) => {
+                if let Some((_,format)) = self.audio_tracks.iter().find(|(index,_)| *index == track) {
+                    return self.pick(Pick::Track(id,track,*format));
+                }
+            }
             Message::OpenQueued(id) => self.send(Request::OpenQueued(id)),
             Message::OpenOriginal(id) => {
                 if !self.quitting

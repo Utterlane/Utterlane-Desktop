@@ -56,6 +56,8 @@ fn present_policy<'de, D: Deserializer<'de>>(
         text: Option<RetentionWindow>,
         #[serde(deserialize_with = "Deserialize::deserialize")]
         audio: Option<RetentionWindow>,
+        #[serde(default)]
+        audio_format: crate::retention::AudioFormat,
         #[serde(deserialize_with = "Deserialize::deserialize")]
         import_max_seconds: Option<f64>,
         #[serde(deserialize_with = "Deserialize::deserialize")]
@@ -64,12 +66,14 @@ fn present_policy<'de, D: Deserializer<'de>>(
     let ExplicitPolicy {
         text,
         audio,
+        audio_format,
         import_max_seconds,
         import_max_mb,
     } = ExplicitPolicy::deserialize(reader)?;
     let policy = RetentionPolicy {
         text,
         audio,
+        audio_format,
         import_max_seconds,
         import_max_mb,
     };

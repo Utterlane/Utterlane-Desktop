@@ -1,6 +1,7 @@
 //! Independent History assets for newly managed transcription jobs. Only the private, versioned directory under an existing job is writable here. Its content-free receipt survives expiry, so a completed job never becomes pending again. Callers hold the normal AppData instance lock and run disk work off the UI thread.
 
 use crate::transcription::JobResult;
+pub mod compressed;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -35,11 +36,30 @@ impl RetentionWindow {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum AudioFormat {
+    #[default]
+    Wav,
+    M4aAacLc,
+}
+
+impl AudioFormat {
+    fn is_wav(&self) -> bool {
+        *self == Self::Wav
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self { Self::Wav => "wav", Self::M4aAacLc => "m4a" }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetentionPolicy {
     pub text: Option<RetentionWindow>,
     pub audio: Option<RetentionWindow>,
+    #[serde(default, skip_serializing_if = "AudioFormat::is_wav")]
+    pub audio_format: AudioFormat,
     pub import_max_seconds: Option<f64>,
     /// Decimal MB, including the file header; None means unlimited and zero is a real cap.
     pub import_max_mb: Option<f64>,
@@ -48,7 +68,13 @@ pub struct RetentionPolicy {
 impl RetentionPolicy {
     /// Import preferences control only the lifetime of the text. Leave already-published receipts and their independently owned legacy tracks alone.
     pub(crate) fn for_import(self) -> Self {
-        Self { audio: None, import_max_seconds: None, import_max_mb: None, ..self }
+        Self {
+            audio: None,
+            audio_format: AudioFormat::Wav,
+            import_max_seconds: None,
+            import_max_mb: None,
+            ..self
+        }
     }
 
     /// Intersect a pending job's snapshot with subsequent settings; a more permissive setting cannot grant retention retroactively.
@@ -103,6 +129,10 @@ struct Receipt {
     version: u8,
     id: String,
     published: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio_published: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    awaiting_text: bool,
     policy: RetentionPolicy,
     /// An older sidecar already present at first publication is never adopted.
     #[serde(default)]
@@ -110,6 +140,10 @@ struct Receipt {
 }
 
 impl Receipt {
+    fn audio_deadline(&self) -> Option<u64> {
+        Some(self.audio_published.unwrap_or(self.published).saturating_add(self.policy.audio?.seconds()?))
+    }
+
     fn deadline(&self, window: Option<RetentionWindow>) -> Option<u64> {
         window?.seconds().map(|s| self.published.saturating_add(s))
     }
@@ -125,7 +159,7 @@ impl Receipt {
     }
 
     fn allows_audio(&self, dir: &Path, now: u64) -> io::Result<bool> {
-        Ok(self.eligible(self.policy.audio, now) && !exists(&dir.join("audio-expired"), false)?)
+        Ok(self.policy.audio.is_some() && self.audio_deadline().is_none_or(|end| now < end) && !exists(&dir.join("audio-expired"), false)?)
     }
 }
 
@@ -217,7 +251,7 @@ fn new_file(path: &Path) -> io::Result<File> {
     opts.open(path)
 }
 
-fn initialize(dir: &Path, id: &str, policy: RetentionPolicy, now: u64) -> io::Result<Receipt> {
+fn initialize(dir: &Path, id: &str, policy: RetentionPolicy, now: u64, audio_first: bool) -> io::Result<Receipt> {
     let job = dir.parent().unwrap();
     if exists(&job.join("result.json"), false)? {
         return Err(invalid(
@@ -236,6 +270,8 @@ fn initialize(dir: &Path, id: &str, policy: RetentionPolicy, now: u64) -> io::Re
         version: 1,
         id: id.into(),
         published: now,
+        audio_published: audio_first.then_some(now),
+        awaiting_text: audio_first,
         policy,
         manage_speaker_labels,
     };
@@ -259,6 +295,45 @@ fn initialize(dir: &Path, id: &str, policy: RetentionPolicy, now: u64) -> io::Re
     }
 }
 
+/// A live encoder can finish without a configured recognizer. Claim only the capture's original grant. A future speech job uses the same private namespace.
+pub fn begin_compressed_audio(root: &Path, take: &str, now: u64) -> io::Result<()> {
+    let policy = crate::recording::capture_consent::read(root, take)?.ok_or_else(|| invalid("Missing live audio consent."))?;
+    if policy.audio.is_none() || policy.audio_format != AudioFormat::M4aAacLc {
+        return Err(invalid("This capture did not opt in to compressed audio."));
+    }
+    let id = format!("take-{take}");
+    let parent = root.join("transcription-jobs");
+    for directory in [&parent, &parent.join(&id)] {
+        if !exists(directory,true)? {
+            match fs::create_dir(directory) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && exists(directory,true)? => (),
+                result => result?,
+            }
+            sync_dir(directory.parent().unwrap())?;
+        }
+    }
+    initialize(&managed_dir(root,&id)?,&id,policy,now,true)?;
+    Ok(())
+}
+
+/// Audio-only entries without a speech job also need expiry and a place in History after restart.
+pub fn independent_audio_jobs(root: &Path) -> io::Result<Vec<String>> {
+    let mut jobs = Vec::new();
+    let parent = root.join("transcription-jobs");
+    if !exists(&parent,true)? { return Ok(jobs); }
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(id) = name.to_str().filter(|s| s.starts_with("take-"))
+            && let Ok(dir) = managed_dir(root,id)
+            && let Ok(Some(r)) = read_receipt(&dir,id)
+            && r.audio_published.is_some() {
+            jobs.push(id.to_owned());
+        }
+    }
+    Ok(jobs)
+}
+
 fn writer(dir: &Path, name: &str) -> io::Result<File> {
     let path = dir.join(name);
     if !exists(&path, false)? {
@@ -267,6 +342,10 @@ fn writer(dir: &Path, name: &str) -> io::Result<File> {
     let lock = OpenOptions::new().read(true).write(true).open(path)?;
     lock.lock()?;
     Ok(lock)
+}
+
+pub(crate) fn lock_audio(root: &Path, id: &str) -> io::Result<File> {
+    writer(&managed_dir(root, id)?, "audio.lock")
 }
 
 fn remove_regular(path: &Path) -> io::Result<()> {
@@ -325,7 +404,7 @@ pub fn publish_result(
     let dir = managed_dir(root, id)?;
     policy.validate()?;
     let policy = if id.starts_with("file-") { policy.for_import() } else { policy };
-    initialize(&dir, id, policy, now)?;
+    initialize(&dir, id, policy, now, false)?;
     let _guard = writer(&dir, "text.lock")?;
     if exists(&dir.join("completed"), false)? {
         return Ok(());
@@ -333,7 +412,19 @@ pub fn publish_result(
     let mut receipt =
         read_receipt(&dir, id)?.ok_or_else(|| invalid("Missing retention receipt."))?;
     let old = receipt.policy;
+    let first_text = receipt.awaiting_text;
+    if first_text {
+        receipt.published = now;
+        receipt.awaiting_text = false;
+    }
     receipt.policy.restrict(policy);
+    let _audio_guard = if old.audio != receipt.policy.audio {
+        let guard = writer(&dir, "audio.lock")?;
+        if !receipt.allows_audio(&dir,now)? {
+            expire_audio(&dir,receipt.policy.audio_format)?;
+        }
+        Some(guard)
+    } else { None };
     let keep_text = receipt.eligible(receipt.policy.text, now)
         && !exists(&dir.join("text-expired"), false)?
         && !result.corrected.trim().is_empty();
@@ -343,7 +434,7 @@ pub fn publish_result(
         remove_regular(&dir.join("text.json"))?;
         sync_dir(&dir)?;
     }
-    if old != receipt.policy {
+    if old != receipt.policy || first_text {
         let file = tempfile::NamedTempFile::new_in(&dir)?;
         serde_json::to_writer(file.as_file(), &receipt)?;
         file.as_file().sync_all()?;
@@ -363,7 +454,7 @@ fn track_name(track: u16) -> String {
     format!("track-{track}.wav")
 }
 
-fn tracks(dir: &Path) -> io::Result<Vec<u16>> {
+fn track_entries(dir: &Path, format: AudioFormat) -> io::Result<Vec<(u16, String)>> {
     let mut tracks = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -371,15 +462,26 @@ fn tracks(dir: &Path) -> io::Result<Vec<u16>> {
         let Some(name) = name.to_str() else { continue };
         if let Some(index) = name
             .strip_prefix("track-")
-            .and_then(|s| s.strip_suffix(".wav"))
+            .and_then(|s| s.split_once('.').map(|(ordinal, _)| ordinal))
             .and_then(|s| s.parse::<u16>().ok())
-            && name == track_name(index)
+            && (name == track_name(index) || (format == AudioFormat::M4aAacLc && (name == format!("track-{index}.m4a") || name == format!("track-{index}.aac.json"))))
             && exists(&entry.path(), false)?
         {
-            tracks.push(index);
+            tracks.push((index, name.to_owned()));
         }
     }
     tracks.sort_unstable();
+    Ok(tracks)
+}
+
+fn tracks(dir: &Path, format: AudioFormat) -> io::Result<Vec<u16>> {
+    let mut tracks = Vec::new();
+    for (index, name) in track_entries(dir,format)? {
+        if name == track_name(index) || (name.ends_with(".m4a") && exists(&dir.join(format!("track-{index}.aac.json")), false)?) {
+            tracks.push(index);
+        }
+    }
+    tracks.dedup();
     Ok(tracks)
 }
 
@@ -425,12 +527,12 @@ pub fn status_with_consent(root: &Path, id: &str, now: u64) -> io::Result<Option
     let assets = RetainedStatus {
         completed,
         has_text: completed && r.has_text(&dir, now)?,
-        audio_tracks: if completed && r.allows_audio(&dir, now)? {
-            tracks(&dir)?
+        audio_tracks: if (completed || r.audio_published.is_some()) && r.allows_audio(&dir, now)? {
+            tracks(&dir,r.policy.audio_format)?
         } else {
             vec![]
         },
-        next_expiry: [r.deadline(r.policy.text), r.deadline(r.policy.audio)]
+        next_expiry: [(!r.awaiting_text).then(|| r.deadline(r.policy.text)).flatten(), r.audio_deadline()]
             .into_iter()
             .flatten()
             .filter(|end| *end > now)
@@ -454,15 +556,58 @@ pub fn read_text(root: &Path, id: &str, now: u64) -> io::Result<Option<JobResult
 }
 
 pub fn open_audio(root: &Path, id: &str, track: u16, now: u64) -> io::Result<Option<File>> {
-    let dir = managed_dir(root, id)?;
-    let Some(r) = completed_receipt(&dir, id)? else {
+    Ok(open_asset(root,id,track,now)?.map(|(_, file)| file))
+}
+
+pub fn open_asset(root: &Path, id: &str, track: u16, now: u64) -> io::Result<Option<(AudioFormat, File)>> {
+    Ok(verified_asset(root, id, track, now)?.map(|(format, file, _)| (format, file)))
+}
+
+pub fn asset_format(root: &Path, id: &str, track: u16, now: u64) -> io::Result<Option<AudioFormat>> {
+    Ok(open_asset_candidate(root, id, track, now)?.map(|(format, _, _)| format))
+}
+
+pub(crate) fn verified_asset(root: &Path, id: &str, track: u16, now: u64) -> io::Result<Option<(AudioFormat, File, Option<u64>)>> {
+    let Some((format, mut file, descriptor)) = open_asset_candidate(root, id, track, now)? else {
         return Ok(None);
     };
-    let path = dir.join(track_name(track));
-    if !r.allows_audio(&dir, now)? || !exists(&path, false)? {
+    let frames = if let Some(descriptor) = descriptor {
+        descriptor.verify_asset(&mut file)?;
+        Some(descriptor.recognition_frames()?)
+    } else {
+        None
+    };
+    Ok(Some((format, file, frames)))
+}
+
+pub(crate) fn open_asset_candidate(
+    root: &Path, id: &str, track: u16, now: u64,
+) -> io::Result<Option<(AudioFormat, File, Option<compressed::Descriptor>)>> {
+    let dir = managed_dir(root, id)?;
+    let Some(r) = read_receipt(&dir, id)? else {
+        return Ok(None);
+    };
+    if (!exists(&dir.join("completed"),false)? && r.audio_published.is_none()) || !r.allows_audio(&dir, now)? {
         return Ok(None);
     }
-    Ok(Some(File::open(path)?))
+    // An independently saved lossless fallback takes precedence over a failed compressed publication.
+    let wav = dir.join(track_name(track));
+    if exists(&wav, false)? {
+        return Ok(Some((AudioFormat::Wav, File::open(wav)?, None)));
+    }
+    let m4a = dir.join(format!("track-{track}.m4a"));
+    if r.policy.audio_format != AudioFormat::M4aAacLc || !exists(&m4a, false)? {
+        return Ok(None);
+    }
+    let descriptor = compressed::read_descriptor(&dir, id, track)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1 | 4); // Deny in-place writes; an authorized expiry may still unlink the name.
+    }
+    Ok(Some((AudioFormat::M4aAacLc, options.open(m4a)?, Some(descriptor))))
 }
 
 fn archive(
@@ -472,19 +617,27 @@ fn archive(
     now: u64,
     write: impl FnOnce(&mut File, RetentionPolicy) -> io::Result<ArchiveOutcome>,
 ) -> io::Result<ArchiveOutcome> {
+    let started = std::time::Instant::now();
     let dir = managed_dir(root, id)?;
-    let Some(r) = completed_receipt(&dir, id)? else {
-        return Ok(ArchiveOutcome::NotRetained);
-    };
-    if !r.eligible(r.policy.audio, now) {
+    if !exists(&dir, true)? {
         return Ok(ArchiveOutcome::NotRetained);
     }
     let _guard = writer(&dir, "audio.lock")?;
-    if exists(&dir.join("audio-expired"), false)? {
+    let Some(r) = read_receipt(&dir, id)? else {
+        return Ok(ArchiveOutcome::NotRetained);
+    };
+    if (r.audio_published.is_none() && !exists(&dir.join("completed"), false)?)
+        || !r.allows_audio(&dir, now)?
+    {
         return Ok(ArchiveOutcome::NotRetained);
     }
     payload(&dir, "audio.part", &dir.join(track_name(track)), |file| {
-        write(file, r.policy)
+        let outcome = write(file, r.policy)?;
+        if r.allows_audio(&dir, now.saturating_add(started.elapsed().as_secs()))? {
+            Ok(outcome)
+        } else {
+            Ok(ArchiveOutcome::NotRetained)
+        }
     })
 }
 
@@ -570,8 +723,8 @@ pub fn expire(root: &Path, id: &str, now: u64) -> io::Result<()> {
     let Some(r) = read_receipt(&dir, id)? else {
         return Ok(());
     };
-    let text_due = r.deadline(r.policy.text).is_some_and(|end| now >= end);
-    let audio_due = r.deadline(r.policy.audio).is_some_and(|end| now >= end);
+    let text_due = !r.awaiting_text && r.deadline(r.policy.text).is_some_and(|end| now >= end);
+    let audio_due = r.audio_deadline().is_some_and(|end| now >= end);
     let text = (|| -> io::Result<()> {
         if !text_due {
             return Ok(());
@@ -605,12 +758,15 @@ pub fn expire(root: &Path, id: &str, now: u64) -> io::Result<()> {
     // A text cleanup error must not keep an independent audio copy alive.
     if audio_due {
         let _guard = writer(&dir, "audio.lock")?;
-        mark(&dir, "audio-expired")?;
-        remove_regular(&dir.join("audio.part"))?;
-        for track in tracks(&dir)? {
-            remove_regular(&dir.join(track_name(track)))?;
-        }
-        sync_dir(&dir)?;
+        expire_audio(&dir,r.policy.audio_format)?;
     }
     text
+}
+
+fn expire_audio(dir: &Path, format: AudioFormat) -> io::Result<()> {
+    mark(dir, "audio-expired")?;
+    remove_regular(&dir.join("audio.part"))?;
+    if format == AudioFormat::M4aAacLc { remove_regular(&dir.join("descriptor.part"))?; }
+    for (_, name) in track_entries(dir,format)? { remove_regular(&dir.join(name))?; }
+    sync_dir(dir)
 }

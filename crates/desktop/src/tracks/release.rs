@@ -206,6 +206,19 @@ struct Sealed {
     end: EndReceipt,
 }
 
+impl Sealed {
+    fn check_part(&self, part: Option<u32>, path: &Path) -> io::Result<()> {
+        let expected = match part {
+            Some(n) => self.parts.get(n as usize).ok_or_else(invalid)?,
+            None => &self.journal,
+        };
+        if Stamp::read(path)? != *expected {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
@@ -219,6 +232,11 @@ struct Plan {
     speakers_done: bool,
     #[serde(deserialize_with = "bounded_vec::<_, _, MAX_ROUTES>")]
     archives: Vec<Option<Stamp>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    descriptors: std::collections::BTreeMap<usize, Stamp>,
+    // Explicit discard of one sealed route is not authority to discard its siblings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "bounded_vec::<_, _, MAX_ROUTES>")]
+    discarded: Vec<usize>,
     #[serde(default, deserialize_with = "sealed_routes")]
     sealed: Option<Vec<Sealed>>,
     /// next is the number of confirmed removals. Only an explicitly armed ordinal can be missing across a crash.
@@ -241,7 +259,10 @@ impl Plan {
         self.sealed.is_some()
             && self.text_delivered
             && (!self.speakers_requested || self.speakers_done)
-            && (!self.archive_requested || self.archives.iter().all(Option::is_some))
+            && (!self.archive_requested
+                || self.archives.iter().enumerate().all(|(i, stamp)| {
+                    stamp.is_some() || self.discarded.contains(&i)
+                }))
     }
 
     fn validate(&self, key: &ReleaseKey) -> io::Result<()> {
@@ -249,6 +270,8 @@ impl Plan {
             || &self.key != key
             || !(1..=MAX_ROUTES).contains(&self.count)
             || self.archives.len() != self.count
+            || self.discarded.iter().any(|&i| i >= self.count)
+            || self.descriptors.keys().any(|&i| i >= self.count || self.archives[i].is_none())
             || self.sealed.as_ref().is_some_and(|s| {
                 s.len() != self.count
                     || s.iter().map(|track| track.parts.len()).sum::<usize>() > MAX_PLAN_PARTS
@@ -430,6 +453,8 @@ fn enroll(
         text_delivered: false,
         speakers_done: false,
         archives: vec![None; count],
+        descriptors: Default::default(),
+        discarded: Vec::new(),
         sealed: None,
         next: 0,
         armed: false,
@@ -670,12 +695,13 @@ impl Write for Compare {
     }
 }
 
-fn archive(root: &Path, key: &ReleaseKey, ordinal: usize) -> io::Result<File> {
+fn archive(root: &Path, key: &ReleaseKey, ordinal: usize) -> io::Result<(retention::AudioFormat,File)> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_secs();
-    retention::open_audio(root, &format!("take-{}", key.id), ordinal as u16, now)?
+    retention::open_asset_candidate(root, &format!("take-{}", key.id), ordinal as u16, now)?
+        .map(|(format, file, _)| (format, file))
         .ok_or_else(invalid)
 }
 
@@ -694,7 +720,7 @@ pub fn confirm(root: &Path, key: &ReleaseKey, event: Confirmation) -> io::Result
         Confirmation::ArchiveStored { ordinal }
             if plan.archive_requested && ordinal < plan.count =>
         {
-            let file = archive(root, key, ordinal)?;
+            let (format, mut file) = archive(root, key, ordinal)?;
             let archive_stamp = Stamp::from_file(&file)?;
             if let Some(existing) = &plan.archives[ordinal] {
                 return if *existing == archive_stamp {
@@ -707,12 +733,23 @@ pub fn confirm(root: &Path, key: &ReleaseKey, event: Confirmation) -> io::Result
             if stamp != sealed[ordinal] {
                 return Err(invalid());
             }
-            let mut cmp = Compare(file);
-            source.write_wav(&mut cmp)?;
-            if cmp.0.read(&mut [0])? != 0 {
-                return Err(invalid());
+            match format {
+                retention::AudioFormat::Wav => {
+                    let mut cmp = Compare(file);
+                    source.write_wav(&mut cmp)?;
+                    if cmp.0.read(&mut [0])? != 0 { return Err(invalid()); }
+                    file = cmp.0;
+                }
+                retention::AudioFormat::M4aAacLc => {
+                    let job = format!("take-{}",key.id);
+                    let path = retention::compressed::descriptor_path(root,&job,ordinal as u16)?;
+                    let before = Stamp::read(&path)?;
+                    retention::compressed::verify(root,&job,ordinal as u16,&mut file,&mut source)?;
+                    if Stamp::read(&path)? != before { return Err(invalid()); }
+                    plan.descriptors.insert(ordinal,before);
+                }
             }
-            if Stamp::from_file(&cmp.0)? != archive_stamp {
+            if Stamp::from_file(&file)? != archive_stamp {
                 return Err(invalid());
             }
             plan.archives[ordinal] = Some(archive_stamp);
@@ -781,6 +818,39 @@ fn check_entries(dir: &Path, names: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+/// Explicitly discard one route, recording the veto before unlinking the journal. Unsealed or legacy journals have no automatic release to resume.
+pub(in crate::recording) fn discard_member(root: &Path, id: &str) -> io::Result<()> {
+    let group_id = id.strip_prefix("aux-")
+        .and_then(|rest| rest.split_once('-'))
+        .filter(|(ordinal, _)| ordinal.parse::<u16>().is_ok())
+        .map_or(id, |(_, group)| group);
+    let store = Store::open(root)?;
+    // Validate names before constructing release paths.
+    let Ok(dir) = super::group_dir(root, group_id) else { return store.discard(id) };
+    let path = root.join(format!("{PREFIX}{group_id}.json"));
+    let _namespace = namespace_lock(root)?;
+    let Ok(mut plan) = verified_plan(&path) else { return store.discard(id) };
+    if plan.key.take_id() != group_id {
+        return store.discard(id);
+    }
+    let _owner = owner(&dir)?;
+    let group = plan.group(root, &dir)?;
+    let Some(ordinal) = group.tracks.iter().position(|route| route.journal_id == id) else {
+        return store.discard(id);
+    };
+    let Some(expected) = plan.sealed.as_ref().map(|routes| routes[ordinal].clone()) else {
+        return store.discard(id);
+    };
+    store.discard_checked_bounded(id, expected.parts.len(), |part, file| {
+        expected.check_part(part, file)?;
+        if part.is_none() && !plan.discarded.contains(&ordinal) {
+            plan.discarded.push(ordinal);
+            save(&path, &plan)?;
+        }
+        Ok(())
+    })
+}
+
 /// Crash replay: first preflight the whole group, then persist intent for one ordinal before calling the capture store's lock-aware explicit discard. Only that ordinal may be absent when replaying intent.
 pub fn resume(root: &Path, key: &ReleaseKey) -> io::Result<Progress> {
     let (path, dir, tomb) = key.paths(root)?;
@@ -805,13 +875,9 @@ pub fn resume(root: &Path, key: &ReleaseKey) -> io::Result<Progress> {
         check_entries(&dir, &names)?;
         let sealed = plan.sealed.as_ref().ok_or_else(invalid)?;
         for (i, route) in group.tracks.iter().enumerate() {
-            if let Some(expected) = &plan.archives[i]
-                && Stamp::from_file(&archive(root, key, i)?)? != *expected
-            {
-                return Err(invalid());
-            }
+            let discarded = plan.discarded.contains(&i);
             let exists = present(&journal_path(root, &route.journal_id), false)?;
-            if !exists && (i < plan.next || (plan.armed && i == plan.next)) {
+            if !exists && (discarded || i < plan.next || (plan.armed && i == plan.next)) {
                 continue;
             }
             if !exists
@@ -821,7 +887,27 @@ pub fn resume(root: &Path, key: &ReleaseKey) -> io::Result<Progress> {
                 return Err(invalid());
             }
         }
-        // Lengthy journal scans and the archive comparison never hold the global capture-start lock. Recheck identities under that lock immediately before the short name operations.
+        // Serialize the final eligibility check and unlink with retention expiry. Do not acquire the global capture-start lock while waiting for an archive writer.
+        let job = format!("take-{}", key.id);
+        let _audio_guard = if plan.archives.iter().enumerate().any(|(i, stamp)| {
+            stamp.is_some() && !plan.discarded.contains(&i)
+        }) {
+            Some(retention::lock_audio(root, &job)?)
+        } else {
+            None
+        };
+        for (i, stamp) in plan.archives.iter().enumerate() {
+            let Some(expected) = stamp.as_ref().filter(|_| !plan.discarded.contains(&i)) else { continue };
+            if Stamp::from_file(&archive(root, key, i)?.1)? != *expected {
+                return Err(invalid());
+            }
+            if let Some(descriptor) = plan.descriptors.get(&i)
+                && Stamp::read(&retention::compressed::descriptor_path(root, &job, i as u16)?)? != *descriptor
+            {
+                return Err(invalid());
+            }
+        }
+        // Lengthy scans never hold the global capture-start lock.
         namespace = Some(namespace_lock(root)?);
         // A save may have been accepted during preflight. This check and journal removal share the lock used to publish the veto.
         if export_held(root, key.take_id(), plan.count)? {
@@ -832,7 +918,7 @@ pub fn resume(root: &Path, key: &ReleaseKey) -> io::Result<Progress> {
             let id = &group.tracks[plan.next].journal_id;
             let journal = journal_path(root, id);
             let exists = present(&journal, false)?;
-            if !exists && !plan.armed {
+            if !exists && !plan.armed && !plan.discarded.contains(&plan.next) {
                 return Err(invalid());
             }
             if !plan.armed {
@@ -841,16 +927,7 @@ pub fn resume(root: &Path, key: &ReleaseKey) -> io::Result<Progress> {
             }
             if exists || present(&journal.with_extension("parts"), true)? {
                 let expected = &plan.sealed.as_ref().ok_or_else(invalid)?[plan.next];
-                store.discard_checked_bounded(id, expected.parts.len(), |part, path| {
-                    let stamp = match part {
-                        Some(n) => expected.parts.get(n as usize).ok_or_else(invalid)?,
-                        None => &expected.journal,
-                    };
-                    if Stamp::read(path)? != *stamp {
-                        return Err(invalid());
-                    }
-                    Ok(())
-                })?;
+                store.discard_checked_bounded(id, expected.parts.len(), |part, path| expected.check_part(part, path))?;
             }
             plan.next += 1;
             plan.armed = false;
@@ -909,19 +986,29 @@ pub fn resume(root: &Path, key: &ReleaseKey) -> io::Result<Progress> {
 /// Produce a genuinely sealed, single-route capture without opening a device.
 #[cfg(feature = "controller-test-fixtures")]
 pub fn synthetic_stopped_take(root: &Path, id: &str, policy: retention::RetentionPolicy) {
+    let _ = synthetic_stopped_pcm(root,id,policy,10,&[12,3,4]);
+}
+
+#[cfg(feature = "controller-test-fixtures")]
+pub fn synthetic_stopped_pcm(root: &Path,id: &str,policy: retention::RetentionPolicy,rate:u32,pcm:&[i16]) -> Vec<retention::compressed::PendingTrack> {
     use crate::recording::{CaptureSource, InputFormat};
-    let group = Prepared::new_with_retention(root, id, &[CaptureSource::Input(None)], None, Some(policy)).unwrap();
+    if policy.audio_format == retention::AudioFormat::M4aAacLc {
+        let _ = retention::compressed::qualify(root);
+    }
+    let mut group = Prepared::new_with_retention(root, id, &[CaptureSource::Input(None)], None, Some(policy)).unwrap();
     let key = enroll(root, &group, policy.audio.is_some(), false).unwrap();
     let outcomes = group.open(|i, _, mut timeline| {
         let mut sink = group.sink(root, i, None)?;
-        let format = InputFormat { sample_rate: 10, channels: 1 };
-        sink.accept(format, &[12, 3, 4])?;
-        timeline.block(format, 3, std::time::Instant::now(), None);
-        group.end_observer(i)(3, TrackEnd::Drained);
+        let format = InputFormat { sample_rate: rate, channels: 1 };
+        sink.accept(format, pcm)?;
+        timeline.block(format, pcm.len() as u64, std::time::Instant::now(), None);
+        group.end_observer(i)(pcm.len() as u64, TrackEnd::Drained);
         Ok(TrackOutcome { journal_id: id.to_owned(), result: Ok(sink.finish()?), metadata_error: None })
     });
+    let archives = group.take_archives();
     drop(group);
     seal(root, &key, &outcomes.into_iter().map(Result::unwrap).collect::<Vec<_>>()).unwrap();
+    archives
 }
 
 #[cfg(test)]
@@ -988,6 +1075,25 @@ mod tests {
         assert_eq!(resume(root, &reopened[0]).unwrap(), Progress::Waiting);
         confirm(root, &key, Confirmation::TextDelivered).unwrap();
         assert_eq!(resume(root, &key).unwrap(), Progress::Released);
+        assert!(Store::open(root).unwrap().discover().unwrap().is_empty());
+    }
+
+    #[test]
+    fn explicit_discard_does_not_strand_the_sibling_route_after_relaunch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (key, outcomes) = fixture(root, false, false);
+        seal(root, &key, &outcomes).unwrap();
+        let first = &outcomes[0].journal_id;
+        let second = &outcomes[1].journal_id;
+
+        recording::discard(root, first).unwrap();
+        assert_eq!(Store::open(root).unwrap().discover().unwrap(), [second.clone()]);
+
+        let reopened = pending(root).unwrap().remove(0);
+        assert_eq!(resume(root, &reopened).unwrap(), Progress::Waiting);
+        confirm(root, &reopened, Confirmation::TextDelivered).unwrap();
+        assert_eq!(resume(root, &reopened).unwrap(), Progress::Released);
         assert!(Store::open(root).unwrap().discover().unwrap().is_empty());
     }
 
@@ -1193,7 +1299,13 @@ mod tests {
         assert_eq!(recording::discover(root).unwrap().len(), 2);
     }
 
-    fn verify_archives(damage_after_confirmation: bool) {
+    enum ArchiveChange {
+        None,
+        Damage,
+        Expiry,
+    }
+
+    fn verify_archives(change: ArchiveChange) {
         use crate::{settings::Settings, transcription::JobResult};
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -1244,7 +1356,26 @@ mod tests {
         )
         .unwrap();
         confirm(root, &key, Confirmation::ArchiveStored { ordinal: 1 }).unwrap();
-        if damage_after_confirmation {
+        if matches!(change, ArchiveChange::Expiry) {
+            let guard = retention::lock_audio(root, &id).unwrap();
+            let (started, ready) = std::sync::mpsc::channel();
+            let (complete, result) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    started.send(()).unwrap();
+                    complete.send(resume(root, &key)).unwrap();
+                });
+                ready.recv().unwrap();
+                let waited = result.recv_timeout(std::time::Duration::from_millis(250));
+                // Publish the same sticky veto as expiry, under the real retention lock.
+                let expired = File::create_new(folder.join("audio-expired"));
+                drop(guard);
+                expired.unwrap().sync_all().unwrap();
+                assert!(matches!(waited, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+                assert!(result.recv().unwrap().is_err());
+            });
+            assert_eq!(recording::discover(root).unwrap().len(), 2);
+        } else if matches!(change, ArchiveChange::Damage) {
             fs::write(folder.join("track-0.wav"), b"damaged").unwrap();
             assert!(resume(root, &key).is_err());
             assert_eq!(recording::discover(root).unwrap().len(), 2);
@@ -1261,8 +1392,54 @@ mod tests {
 
     #[test]
     fn archive_must_match_each_ordinal_and_remain_intact_until_release() {
-        verify_archives(true);
-        verify_archives(false);
+        verify_archives(ArchiveChange::Damage);
+        verify_archives(ArchiveChange::None);
+    }
+
+    #[test]
+    fn expiry_during_release_preflight_preserves_the_pcm() {
+        verify_archives(ArchiveChange::Expiry);
+    }
+
+    #[test]
+    #[ignore = "requires the packaged Windows audio codec"]
+    fn only_intact_source_bound_aac_can_release_a_sealed_track() {
+        for damage in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let id = "meeting-v2-211";
+            assert!(retention::compressed::qualify(root));
+            let policy = crate::settings::Settings { keep_audio: true, audio_format: retention::AudioFormat::M4aAacLc, ..Default::default() }.retention_policy();
+            let mut group = Prepared::new_with_retention(root,id,&[CaptureSource::Input(None)],None,Some(policy)).unwrap();
+            let key = enroll(root,&group,true,false).unwrap();
+            let outcomes = group.open(|i, _, mut timeline| {
+                let mut sink = group.sink(root,i,None)?;
+                let format = InputFormat { sample_rate: 16000, channels: 1 };
+                sink.accept(format, &[111;16384])?;
+                timeline.block(format,16384,std::time::Instant::now(),None);
+                let take = sink.finish()?;
+                group.end_observer(i)(16384,super::super::TrackEnd::Drained);
+                Ok(TrackOutcome { journal_id:id.into(), result:Ok(take),metadata_error:None })
+            }).into_iter().collect::<io::Result<Vec<_>>>().unwrap();
+            let jobs = group.take_archives();
+            drop(group);
+            seal(root,&key,&outcomes).unwrap();
+            let job = format!("take-{id}");
+            retention::begin_compressed_audio(root,id, SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()).unwrap();
+            for (i, rx) in jobs {
+                rx.recv().unwrap().unwrap().publish(root,&job,i).unwrap();
+            }
+            confirm(root,&key,Confirmation::ArchiveStored {ordinal:0}).unwrap();
+            assert_eq!(resume(root,&key).unwrap(), Progress::Waiting);
+            confirm(root,&key,Confirmation::TextDelivered).unwrap();
+            if damage {
+                fs::write(root.join("transcription-jobs").join(job).join("retention-v1/track-0.m4a"), b"wrong audio").unwrap();
+                assert!(resume(root,&key).is_err());
+                assert_eq!(Store::open(root).unwrap().recover(id).unwrap().summary().frames, 16384);
+            } else {
+                assert_eq!(resume(root,&key).unwrap(), Progress::Released);
+            }
+        }
     }
 
     #[test]

@@ -65,6 +65,7 @@ fn relaunch_recovers_only_the_registered_assets_and_retry_can_only_tighten() {
         let original = RetentionPolicy {
             text,
             audio,
+            audio_format: utterlane_desktop::retention::AudioFormat::M4aAacLc,
             import_max_seconds: None,
             import_max_mb: None,
         };
