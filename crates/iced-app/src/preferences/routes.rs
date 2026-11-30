@@ -63,6 +63,16 @@ fn change(value: CapturePreference) -> Message {
 }
 
 impl Preferences {
+    pub(super) fn auto_copy_control(&self) -> Element<'_, Message> {
+        iced::widget::checkbox(self.routes.confirmed.as_ref().is_none_or(|prefs| prefs.auto_copy))
+            .label("Copy final dictation to clipboard")
+            .on_toggle_maybe(
+                (self.writable == Some(true) && self.routes.confirmed.is_some())
+                    .then_some(|enabled| change(CapturePreference::AutoCopy(enabled))),
+            )
+            .into()
+    }
+
     pub(super) fn auto_paste_control(&self) -> Element<'_, Message> {
         iced::widget::checkbox(self.routes.confirmed.as_ref().is_none_or(|prefs| prefs.auto_paste))
             .label("Paste after shortcut dictation")

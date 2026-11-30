@@ -1222,7 +1222,7 @@ impl App {
                 self.workspace.home_status = if copied {
                     "Copied to clipboard"
                 } else {
-                    "Transcript ready · select Copy to retry"
+                    "Transcript ready · select Copy"
                 }
                 .into();
             }

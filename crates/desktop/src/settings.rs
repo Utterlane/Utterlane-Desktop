@@ -33,6 +33,8 @@ pub struct Settings {
     pub onboarding_complete: bool,
     pub start_cue: bool,
     pub auto_hud: bool,
+    /// Copy a successful live Dictation or Agentic final independently of verified insertion.
+    pub auto_copy: bool,
     /// Automatically insert global-shortcut dictation at a verified original field.
     pub auto_paste: bool,
     /// Preserve the original setting name and existing users' transcript opt-out.
@@ -69,6 +71,7 @@ impl Default for Settings {
             onboarding_complete: false,
             start_cue: true,
             auto_hud: true,
+            auto_copy: true,
             auto_paste: true,
             keep_history: true,
             text_retention: RetentionWindow::ThirtyDays,
@@ -165,17 +168,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn automatic_dictation_paste_defaults_on_and_preserves_the_opt_out() {
+    fn automatic_dictation_copy_and_paste_default_on_and_preserve_independent_opt_outs() {
         let root = tempfile::tempdir().unwrap();
         assert!(Settings::load(root.path()).unwrap().auto_paste);
+        assert!(Settings::load(root.path()).unwrap().auto_copy);
         let path = root.path().join("settings.json");
         fs::write(&path, br#"{"keep_history":true}"#).unwrap();
         assert!(Settings::load(root.path()).unwrap().auto_paste);
         fs::write(&path, br#"{"auto_paste":false}"#).unwrap();
         let settings = Settings::load(root.path()).unwrap();
         assert!(!settings.auto_paste);
+        assert!(settings.auto_copy);
         settings.save(root.path()).unwrap();
         assert!(!Settings::load(root.path()).unwrap().auto_paste);
+        fs::write(&path, br#"{"auto_copy":false}"#).unwrap();
+        let settings = Settings::load(root.path()).unwrap();
+        assert!(!settings.auto_copy && settings.auto_paste);
+        settings.save(root.path()).unwrap();
+        assert!(!Settings::load(root.path()).unwrap().auto_copy);
     }
 
     #[test]

@@ -328,8 +328,9 @@ impl Preferences {
             card(
                 "Voice input",
                 column![
+                    self.auto_copy_control(),
                     self.auto_paste_control(),
-                    hint("Insert into the field where shortcut dictation started, when Utterlane can verify that the field is still active."),
+                    hint("Copy works independently of paste. Paste inserts shortcut dictation only when Utterlane can verify the original field is still active."),
                     action(
                         "Keyboard shortcuts",
                         Message::Navigate(Section::Hotkeys),
