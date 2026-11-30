@@ -511,6 +511,35 @@ mod home_preview_tests {
     use super::*;
 
     #[test]
+    fn home_queue_counts_only_unfinished_imports() {
+        let blocked = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(blocked.path().to_owned()),
+            tray: false,
+            shortcuts: false,
+            startup: false,
+            help: false,
+        });
+        let jobs = [
+            ("file-queued", "Queued"),
+            ("file-active", "Transcribing locally"),
+            ("file-retry", "Pending retry · interrupted"),
+            ("file-done", "Completed"),
+            ("take-live", "Queued"),
+        ];
+        let rows = |jobs: &[(&str, &str)]| {
+            jobs.iter()
+                .map(|(id, stage)| (id.to_string(), "Synthetic audio".into(), stage.to_string()))
+                .collect()
+        };
+        let _ = app.service_event(Update::Catalog { completed: vec![], queue: rows(&jobs) });
+        assert_eq!(app.workspace.imports_remaining, 2);
+
+        let _ = app.service_event(Update::Catalog { completed: vec![], queue: rows(&jobs[2..]) });
+        assert_eq!(app.workspace.imports_remaining, 0);
+    }
+
+    #[test]
     fn home_appends_segments_and_keeps_them_through_status_changes_until_final_text() {
         let blocked = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
@@ -1212,6 +1241,10 @@ impl App {
             }
             Update::Catalog { completed, queue } => {
                 self.hud_state.catalog(&queue);
+                self.workspace.imports_remaining = queue
+                    .iter()
+                    .filter(|(id, _, stage)| !id.starts_with("take-") && matches!(stage.as_str(), "Queued" | "Transcribing locally"))
+                    .count();
                 if self.workspace.page == Page::Statistics {
                     self.send(Request::Statistics);
                 }
@@ -1474,6 +1507,7 @@ impl App {
             self.workspace.active = false;
             self.hud_finishing = hud::Finishing::default();
             self.hud_state.catalog(&[]);
+            self.workspace.imports_remaining = 0;
             self.workspace.notice =
                 "Workspace service stopped. Reopen to inspect saved audio.".into();
             #[cfg(target_os = "macos")]

@@ -107,6 +107,7 @@ pub struct ViewState {
     pub home_finished: bool,
     /// Newest first: (stable result ID, title, short detail).
     pub history: Vec<(String, String, String)>,
+    pub imports_remaining: usize,
     pub notice: String,
     /// False until the first successful catalog snapshot, so startup does not claim an empty History.
     pub history_loaded: bool,
@@ -139,6 +140,7 @@ impl Default for ViewState {
             home_height: transcript::LIVE_DEFAULT,
             home_finished: false,
             history: Vec::new(),
+            imports_remaining: 0,
             notice: String::new(),
             history_loaded: false,
             can_tray: false,

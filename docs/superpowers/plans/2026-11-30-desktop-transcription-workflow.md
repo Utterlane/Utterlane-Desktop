@@ -1,0 +1,35 @@
+# Desktop Transcription Workflow Implementation Plan
+
+> **For agentic workers:** Use `executing-plans` inline. Verify and commit each user-visible slice independently.
+
+**Goal:** Make background work visible and subordinate to live speech, give live recording audible and reversible feedback, and make final copy and paste independent.
+
+**Architecture:** Keep import scheduling and delivery policy in the existing Rust controller, with keyed incremental UI events and Iced settings. Reuse the existing native capture, discard, target validation, local decoder and audio output paths where their capabilities meet the contract.
+
+**Tech Stack:** Rust, Iced, CrispASR, FFmpeg audio worker, native platform actions.
+
+**Spec:** [Desktop transcription workflow](../specs/2026-11-30-desktop-transcription-workflow-design.md).
+
+## Global constraints
+
+- Default to one background job and make a higher number opt-in. Jobs and the decoder's CPU threads are separate controls.
+- Preserve known original audio identity, recovery and result-delivery guarantees. Use synthetic audio and isolated app data for Windows verification.
+- Test native capabilities where available and record unverified paths in `TODO.md`; do not gate solely on missing test coverage.
+
+## Review focus
+
+- Imports with unknown duration must not acquire an invented percentage; progress and terminal state belong to the correct file across retries.
+- Starting live recognition with multiple active imports must stop competition at the safe boundary without losing completed words, creating duplicate results or blocking capture.
+- Old settings must load with the requested defaults while preserving existing opt-outs.
+- Two deliberate key presses must be distinguished from key repeat, late presses and a newly started take.
+- A switched insertion target must never receive text. Copy-only, paste-only, both and neither must each retain the result and report what actually happened.
+
+## Tasks
+
+- [x] Add and verify the compact Home queue summary from the ordinary catalog updates, excluding live takes and terminal rows. Reuse the import queue page as the drill-down.
+- [ ] Route measured file progress keyed by job from `local-asr` through `desktop::transcription::JobStore` and the controller to the Imports list; verify unknown totals and stale IDs.
+- [ ] Introduce bounded background scheduling and capability-aware decoder limits; verify live priority, pause/resume and independent completion. Record the human-approved Desktop–Mobile concurrency difference when implemented.
+- [ ] Wire the confirmed-capture and result-ready cues and independent audio choices. Verify start failure and discard do not play a success cue.
+- [ ] Wire the active-take-only double-press shortcut and HUD warning, then verify false positives, new takes, rebinding and keeps of earlier results.
+- [ ] Fix live delivery and add General controls; verify all four preference combinations and focus changes against isolated synthetic fields.
+- [ ] Run integrated checks and a fresh whole-branch review.

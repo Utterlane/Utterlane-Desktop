@@ -584,15 +584,11 @@ pub fn imports(app: &App) -> Element<'_, Message> {
     ].spacing(12));
     let mut jobs = Column::new().width(Fill).spacing(8);
     let mut count = 0;
-    let mut running = 0;
     for (id, name, stage) in &app.queue {
         if id.starts_with("take-") {
             continue;
         }
         count += 1;
-        if matches!(stage.as_str(), "Queued" | "Transcribing locally") {
-            running += 1;
-        }
         let action = if stage.starts_with("Completed") {
             command(
                 "Open result",
@@ -629,10 +625,11 @@ pub fn imports(app: &App) -> Element<'_, Message> {
             "No files in the import queue. Add a file or folder to begin.",
         ));
     }
-    let status = if running == 0 {
+    let remaining = app.workspace.imports_remaining;
+    let status = if remaining == 0 {
         "Ready".to_owned()
     } else {
-        format!("{running} in progress")
+        format!("{remaining} remaining")
     };
     let queue = card(
         column![
