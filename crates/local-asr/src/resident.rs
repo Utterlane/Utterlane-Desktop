@@ -109,8 +109,17 @@ fn reap_idle() {
     if ACTIVE.load(Ordering::Acquire) != 0 || WORK_PENDING.load(Ordering::Acquire) {
         return;
     }
-    if let Ok(mut slot) = SESSION.try_lock()
-        && slot.as_ref().is_some_and(|session| {
+    let mut slot = match SESSION.try_lock() {
+        Ok(slot) => slot,
+        Err(TryLockError::Poisoned(error)) => {
+            let mut slot = error.into_inner();
+            slot.take();
+            SESSION.clear_poison();
+            return;
+        }
+        Err(TryLockError::WouldBlock) => return,
+    };
+    if slot.as_ref().is_some_and(|session| {
             let deselected = SELECTED
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
