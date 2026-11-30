@@ -319,7 +319,7 @@ impl Widget<Action, Theme, Renderer> for ResizeGrip {
 mod tests {
     use super::*;
     use iced::advanced::widget::{Id, operation::Scrollable};
-    use iced::{Font, Pixels, Vector};
+    use iced::{Font, Pixels, Point, Vector};
 
     #[test]
     fn long_live_text_has_one_scroll_viewport_with_overflow() {
@@ -354,5 +354,39 @@ mod tests {
         widget = field(&longer, Colors::new(true), 160.);
         tree.diff(widget.as_widget());
         assert!(matches!(inspect(&mut widget, &mut tree, false).as_slice(), [(160., content, 60.)] if *content > 160.));
+    }
+
+    #[test]
+    fn wheel_and_corner_drag_are_handled_by_the_live_field() {
+        let words = "One two three four five six seven eight nine ten. ".repeat(32);
+        let mut widget = field(&words, Colors::new(false), 82.);
+        let renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+        let mut tree = Tree::new(widget.as_widget());
+        let node = widget.as_widget_mut().layout(
+            &mut tree, &renderer, &layout::Limits::new(Size::ZERO, Size::new(320., 720.)),
+        );
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(320., 720.));
+        let mut send = |event, x, y| {
+            let mut actions = Vec::new();
+            let mut shell = Shell::new(&mut actions);
+            widget.as_widget_mut().update(
+                &mut tree, &Event::Mouse(event), Layout::new(&node),
+                mouse::Cursor::Available(Point::new(x, y)), &renderer,
+                &mut iced::advanced::clipboard::Null, &mut shell, &bounds,
+            );
+            let captured = shell.is_event_captured();
+            (captured, actions)
+        };
+        assert!(matches!(send(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0., y: -1. },
+        }, 100., 30.), (true, actions) if matches!(actions.as_slice(), [Action::HomeScroll(false)])));
+        assert!(send(mouse::Event::ButtonPressed(mouse::Button::Left), 307., 90.).0);
+        assert!(matches!(send(mouse::Event::CursorMoved {
+            position: Point::new(307., 140.),
+        }, 307., 140.), (true, actions) if matches!(actions.as_slice(), [Action::ResizeHome(132.)])));
+        let _ = send(mouse::Event::ButtonReleased(mouse::Button::Left), 307., 140.);
+        assert!(send(mouse::Event::CursorMoved {
+            position: Point::new(307., 150.),
+        }, 307., 150.).1.is_empty());
     }
 }
