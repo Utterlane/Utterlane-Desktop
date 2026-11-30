@@ -6,9 +6,11 @@ use std::{
     time::{Duration, Instant},
 };
 use utterlane_desktop::{
-    live::LivePhase,
+    live::{LivePhase, StoppedLiveCoverage},
     recording::{InputFormat, PcmSink},
-    transcription::EngineSelection,
+    settings::Settings,
+    transcription::{EngineSelection, JobStore},
+    vocabulary::Vocabulary,
 };
 
 const FORMAT: InputFormat = InputFormat {
@@ -90,6 +92,15 @@ fn actual_live_captions_commit_on_the_original_frame_clock_before_finish() -> io
         model: path("UTTERLANE_TEST_GGUF"),
         language: None,
     };
+    #[cfg(windows)]
+    let resident = env::var_os("UTTERLANE_TEST_RESIDENT_ASR").is_some();
+    #[cfg(not(windows))]
+    let resident = false;
+    #[cfg(windows)]
+    if resident {
+        local_asr::resident::enable();
+        assert!(local_asr::resident::available(), "run this fixture beside the packaged worker and engine");
+    }
     let wav = fs::read(path("UTTERLANE_TEST_JFK_WAV"))?;
     let data = wav.windows(4).position(|b| b == b"data").unwrap();
     let n = u32::from_le_bytes(wav[data + 4..data + 8].try_into().unwrap()) as usize;
@@ -100,18 +111,26 @@ fn actual_live_captions_commit_on_the_original_frame_clock_before_finish() -> io
     pcm.extend(std::iter::repeat_n(0, 16_000)); // A genuine quiet boundary, supplied to the same sink a microphone uses.
     pcm.extend_from_within(..); // Keep dictating a second utterance while the first is recognized.
     let dir = tempfile::tempdir()?;
-    let mut sink = PcmSink::new_with_live(dir.path(), "speaker", config)?;
+    let mut sink = PcmSink::new_with_live(dir.path(), "speaker", config.clone())?;
     let monitor = sink.live_monitor().unwrap();
     let start = Instant::now();
     let mut fed = 0;
     let mut first_commit = None;
+    let mut first_draft = None;
     for chunk in pcm.chunks(512) {
         fed += chunk.len();
         let due = Duration::from_secs_f64(fed as f64 / 16_000.0);
         thread::sleep(due.saturating_sub(start.elapsed()));
         sink.accept(FORMAT, chunk)?;
-        if first_commit.is_none() && monitor.snapshot().latest.is_some() {
+        let snapshot = monitor.snapshot();
+        if first_commit.is_none() && snapshot.latest.is_some() {
             first_commit = Some(start.elapsed());
+        }
+        if first_draft.is_none() && snapshot.tentative.as_ref().is_some_and(|caption| {
+            let text = caption.text.to_lowercase();
+            text.contains("so") || text.contains("fellow")
+        }) {
+            first_draft = Some(start.elapsed());
         }
     }
     // Continue ordinary callbacks, rather than requesting a special test-only commit or ending the take to flush results.
@@ -130,6 +149,13 @@ fn actual_live_captions_commit_on_the_original_frame_clock_before_finish() -> io
     let latest = live.latest.unwrap();
     assert!(latest.start_frame < latest.end_frame && latest.end_frame <= pcm.len() as u64);
     let first_commit = first_commit.unwrap_or_else(|| start.elapsed());
+    if resident {
+        assert!(
+            first_draft.is_some_and(|at| at < Duration::from_secs(6)),
+            "no intelligible one-second-cadence preview before the old commit boundary: {first_draft:?}",
+        );
+        eprintln!("Public JFK first useful draft: {first_draft:.2?}");
+    }
     let stop = Instant::now();
     let take = sink.finish()?;
     assert_eq!(take.summary.unwrap().frames, pcm.len() as u64);
@@ -178,5 +204,21 @@ fn actual_live_captions_commit_on_the_original_frame_clock_before_finish() -> io
         recovered_pcm,
         pcm.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>()
     );
+    let jobs = JobStore::open(dir.path())?;
+    let coverage = StoppedLiveCoverage::from_stop(
+        dir.path(), "speaker", &config, &monitor, take.summary.unwrap(),
+    );
+    if resident {
+        assert!(coverage.is_some(), "a queued durable window accounts for all remaining speech");
+    }
+    let job = jobs.enqueue_stopped_take("speaker", &config, Settings::default().retention_policy(), coverage)?;
+    let final_text = jobs.run(&job.id, &Vocabulary::new(&[]).unwrap())?.raw.to_lowercase();
+    assert_eq!(final_text.matches("fellow americans").count(), 2, "{final_text}");
+    assert_eq!(final_text.matches("your country").count(), 4, "{final_text}");
+    eprintln!("Public JFK Stop to persisted final transcript: {:.2?}", stop.elapsed());
+    #[cfg(windows)]
+    if resident {
+        local_asr::resident::shutdown();
+    }
     Ok(())
 }

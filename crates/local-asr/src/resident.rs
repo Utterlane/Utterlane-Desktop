@@ -1,0 +1,732 @@
+//! Owned Windows pipe session for the version-matched bundled CrispASR. External CLI selections never load a companion DLL.
+use super::{
+    AsrError, Cancellation, DecodeProgress, Input, OwnedChild, ProgressObserver,
+    bundled_executable, command, transcript, write_pcm,
+};
+use std::{
+    fs::File,
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    os::windows::io::{AsHandle, AsRawHandle, OwnedHandle},
+    path::{Path, PathBuf},
+    process::{ChildStdin, Stdio},
+    sync::{
+        Mutex, TryLockError,
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const NEVER: u32 = u32::MAX;
+const MAX_SAMPLES: u32 = 32_000_000;
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static WORK_PENDING: AtomicBool = AtomicBool::new(false);
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static IDLE: AtomicU32 = AtomicU32::new(20);
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+static CONTROL: Mutex<Option<OwnedHandle>> = Mutex::new(None);
+static SELECTED: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn TerminateProcess(process: std::os::windows::io::RawHandle, exit_code: u32) -> i32;
+}
+
+pub fn enable() {
+    ENABLED.store(true, Ordering::Release);
+}
+
+pub fn set_idle_minutes(minutes: Option<u32>) {
+    IDLE.store(minutes.unwrap_or(NEVER), Ordering::Relaxed);
+    reap_idle();
+}
+
+pub fn maintain(work_pending: bool) {
+    WORK_PENDING.store(work_pending, Ordering::Release);
+    reap_idle();
+}
+
+/// None represents an external or unset model. A queued request retains its original selection until it drains.
+pub fn select(model: Option<PathBuf>) {
+    *SELECTED.lock().unwrap_or_else(|error| error.into_inner()) =
+        Some(model.and_then(|path| path.canonicalize().ok()));
+    reap_idle();
+}
+
+pub fn shutdown() {
+    ENABLED.store(false, Ordering::Release);
+    WORK_PENDING.store(false, Ordering::Release);
+    // The controller can interrupt even a blocked PCM write. Never wait for the request mutex before stopping its child.
+    interrupt_child();
+    SESSION
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+}
+
+fn interrupt_child() {
+    if let Some(handle) = CONTROL
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+    {
+        // This independently owned handle names our child even if it exits during the call.
+        unsafe { TerminateProcess(handle.as_raw_handle(), 1) };
+    }
+}
+
+struct ChildControl;
+
+impl ChildControl {
+    fn attach(child: &OwnedChild) -> io::Result<Self> {
+        let mut control = CONTROL.lock().unwrap_or_else(|error| error.into_inner());
+        if !ENABLED.load(Ordering::Acquire) {
+            return Err(super::cancelled_error());
+        }
+        *control = Some(child.0.as_handle().try_clone_to_owned()?);
+        Ok(Self)
+    }
+}
+
+impl Drop for ChildControl {
+    fn drop(&mut self) {
+        CONTROL
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+    }
+}
+
+pub fn available() -> bool {
+    ENABLED.load(Ordering::Acquire)
+        && bundled_executable()
+            .and_then(|engine| paths(&engine))
+            .is_some()
+}
+
+fn reap_idle() {
+    if ACTIVE.load(Ordering::Acquire) != 0 || WORK_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    if let Ok(mut slot) = SESSION.try_lock()
+        && slot.as_ref().is_some_and(|session| {
+            let deselected = SELECTED
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .is_some_and(|selected| selected.as_ref() != Some(&session.model));
+            deselected
+                || expired(
+                    session.last_used,
+                    Instant::now(),
+                    IDLE.load(Ordering::Relaxed),
+                )
+        })
+    {
+        slot.take();
+    }
+}
+
+fn expired(since: Instant, now: Instant, minutes: u32) -> bool {
+    minutes != NEVER
+        && now.saturating_duration_since(since) >= Duration::from_secs(u64::from(minutes) * 60)
+}
+
+#[derive(Debug)]
+pub(super) struct Lease {
+    paths: Paths,
+    active: AtomicBool,
+    usable: AtomicBool,
+}
+
+impl Lease {
+    pub(super) fn for_engine(executable: &Path, backend: &str) -> Option<Self> {
+        if backend != "parakeet"
+            || !ENABLED.load(Ordering::Acquire)
+            || bundled_executable().as_deref() != Some(executable)
+        {
+            return None;
+        }
+        let paths = paths(executable)?;
+        Some(Self {
+            paths,
+            active: AtomicBool::new(false),
+            usable: AtomicBool::new(true),
+        })
+    }
+
+    pub(super) fn transcribe(
+        &self,
+        model: &Path,
+        model_file: &File,
+        input: &mut Input<'_>,
+        language: Option<&str>,
+        cancel: &Cancellation,
+        progress: Option<ProgressObserver<'_>>,
+        draft: bool,
+    ) -> Result<Option<String>, AsrError> {
+        if !self.usable.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let Some(pcm) = request(input).map_err(|e| AsrError::Io("Read resident audio", e))? else {
+            return Ok(None);
+        };
+        if !self.active.swap(true, Ordering::AcqRel) {
+            ACTIVE.fetch_add(1, Ordering::AcqRel);
+        }
+        let mut slot = loop {
+            cancel
+                .check()
+                .map_err(|e| AsrError::Io("Wait for speech session", e))?;
+            if !ENABLED.load(Ordering::Acquire) {
+                return Err(AsrError::Io(
+                    "Wait for speech session",
+                    super::cancelled_error(),
+                ));
+            }
+            match SESSION.try_lock() {
+                Ok(slot) => break slot,
+                Err(TryLockError::Poisoned(error)) => break error.into_inner(),
+                Err(TryLockError::WouldBlock) if draft => return Ok(None),
+                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        if slot.as_ref().is_some_and(|session| session.model != model) {
+            slot.take();
+        }
+        if slot.is_none() {
+            match Session::open(&self.paths, model, model_file, cancel) {
+                Ok(session) => *slot = Some(session),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    return Err(AsrError::Io("Start resident speech worker", error));
+                }
+                // An older or incomplete bundle can still use its checked CLI, before any PCM was sent.
+                Err(_) => {
+                    self.usable.store(false, Ordering::Release);
+                    return Ok(None);
+                }
+            }
+        }
+        let session = slot.as_mut().unwrap();
+        let result = session.decode(input, pcm, language, cancel, progress);
+        match result {
+            Ok(bytes) => {
+                session.last_used = Instant::now();
+                cancel
+                    .check()
+                    .map_err(|e| AsrError::Io("Resident speech worker", e))?;
+                transcript(&bytes).map(Some)
+            }
+            Err(error) => {
+                slot.take();
+                if error.kind() == io::ErrorKind::Interrupted || !ENABLED.load(Ordering::Acquire) {
+                    return Err(AsrError::Io("Resident speech worker", error));
+                }
+                self.usable.store(false, Ordering::Release);
+                if let Some(observe) = progress {
+                    observe(DecodeProgress::RESET);
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if self.active.load(Ordering::Acquire) {
+            ACTIVE.fetch_sub(1, Ordering::AcqRel);
+        }
+        reap_idle();
+    }
+}
+
+#[derive(Debug)]
+struct Paths {
+    worker: PathBuf,
+    dll: PathBuf,
+}
+
+fn paths(engine: &Path) -> Option<Paths> {
+    let dll = engine.with_file_name("crispasr.dll");
+    let worker = engine.with_file_name("utterlane-speech-worker.exe");
+    // Do not start a redirected file and do not search PATH, the working directory, or a model directory.
+    (dll.is_file()
+        && worker.is_file()
+        && dll.canonicalize().ok()? == dll
+        && worker.canonicalize().ok()? == worker)
+        .then_some(Paths { worker, dll })
+}
+
+#[derive(Clone, Copy)]
+struct Pcm {
+    samples: u32,
+    rate: u32,
+    channels: u16,
+}
+
+impl Pcm {
+    fn supported(self) -> bool {
+        (8_000..=384_000).contains(&self.rate)
+            && self.channels != 0
+            && (1..=MAX_SAMPLES).contains(&self.samples)
+            && self.samples.is_multiple_of(u32::from(self.channels))
+            && (u64::from(self.samples / u32::from(self.channels)) * 16_000)
+                .div_ceil(u64::from(self.rate))
+                <= u64::from(MAX_SAMPLES)
+    }
+}
+
+fn request(input: &mut Input<'_>) -> io::Result<Option<Pcm>> {
+    match input {
+        Input::None => Ok(None),
+        Input::Pcm { header, samples } => {
+            let channels = u16::from_le_bytes(header[22..24].try_into().unwrap());
+            let rate = u32::from_le_bytes(header[24..28].try_into().unwrap());
+            Ok(u32::try_from(samples.len())
+                .ok()
+                .map(|samples| Pcm {
+                    samples,
+                    rate,
+                    channels,
+                })
+                .filter(|pcm| pcm.supported()))
+        }
+        Input::Wav(file) => wav_pcm(file),
+    }
+}
+
+fn wav_pcm(file: &mut File) -> io::Result<Option<Pcm>> {
+    let mut header = [0; 12];
+    file.read_exact(&mut header)?;
+    if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
+        return Ok(None);
+    }
+    let file_length = file.metadata()?.len();
+    let mut format = None;
+    while file.stream_position()?.saturating_add(8) <= file_length {
+        file.read_exact(&mut header[..8])?;
+        let length = u32::from_le_bytes(header[4..8].try_into().unwrap());
+        let position = file.stream_position()?;
+        let end = position + u64::from(length);
+        if end > file_length {
+            return Ok(None);
+        }
+        match &header[..4] {
+            b"fmt " if length >= 16 => {
+                let mut bytes = [0; 16];
+                file.read_exact(&mut bytes)?;
+                let code = u16::from_le_bytes(bytes[..2].try_into().unwrap());
+                let channels = u16::from_le_bytes(bytes[2..4].try_into().unwrap());
+                let rate = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                let frame_bytes = u16::from_le_bytes(bytes[12..14].try_into().unwrap());
+                let bits = u16::from_le_bytes(bytes[14..16].try_into().unwrap());
+                if code != 1
+                    || bits != 16
+                    || channels == 0
+                    || !matches!(rate, 8_000..=384_000)
+                    || channels.checked_mul(2) != Some(frame_bytes)
+                {
+                    return Ok(None);
+                }
+                format = Some((rate, channels, u32::from(frame_bytes)));
+            }
+            b"data" => {
+                return Ok(format.and_then(|(rate, channels, frame_bytes)| {
+                    let pcm = Pcm {
+                        samples: length / 2,
+                        rate,
+                        channels,
+                    };
+                    (length.is_multiple_of(frame_bytes) && pcm.supported()).then_some(pcm)
+                }));
+            }
+            _ => (),
+        }
+        file.seek(SeekFrom::Start(end + u64::from(length % 2)))?;
+    }
+    Ok(None)
+}
+
+struct Session {
+    _child: OwnedChild,
+    _control: ChildControl,
+    _model: File,
+    model: PathBuf,
+    stdin: ChildStdin,
+    output: Receiver<io::Result<Event>>,
+    last_used: Instant,
+}
+
+enum Event {
+    Ready,
+    Progress(DecodeProgress),
+    Text(Vec<u8>),
+}
+
+impl Session {
+    fn open(paths: &Paths, model: &Path, handle: &File, cancel: &Cancellation) -> io::Result<Self> {
+        let mut cmd = command(&paths.worker);
+        cmd.args([
+            paths.dll.as_os_str(),
+            model.as_os_str(),
+            std::ffi::OsStr::new("parakeet"),
+        ])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null());
+        let mut child = cancel.spawn(&mut cmd).map_err(io::Error::other)?;
+        let control = ChildControl::attach(&child)?;
+        let stdin = child.0.stdin.take().expect("piped session input");
+        let stdout = child.0.stdout.take().expect("piped session output");
+        let (send, output) = mpsc::sync_channel(8);
+        thread::Builder::new()
+            .name("utterlane-speech-pipe".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let parsed = read_event(&mut reader);
+                    let done = parsed.is_err();
+                    if send.send(parsed).is_err() || done {
+                        break;
+                    }
+                }
+            })?;
+        let session = Self {
+            _child: child,
+            _control: control,
+            _model: handle.try_clone()?,
+            model: model.to_owned(),
+            stdin,
+            output,
+            last_used: Instant::now(),
+        };
+        if !matches!(
+            receive(
+                &session.output,
+                Duration::from_secs(45),
+                cancel,
+                Duration::ZERO
+            )?,
+            Event::Ready
+        ) {
+            return Err(io::Error::other("Unexpected speech worker handshake"));
+        }
+        Ok(session)
+    }
+
+    fn decode(
+        &mut self,
+        input: &mut Input<'_>,
+        pcm: Pcm,
+        language: Option<&str>,
+        cancel: &Cancellation,
+        progress: Option<ProgressObserver<'_>>,
+    ) -> io::Result<Vec<u8>> {
+        let live = matches!(input, Input::Pcm { .. });
+        let stdin = &mut self.stdin;
+        let output = &self.output;
+        thread::scope(|scope| {
+            // Drain while sending, including on a stalled pipe. Close the owning child before any scoped join on failed I/O.
+            let writer = scope.spawn(move || write_request(stdin, input, pcm, language));
+            let result = (|| {
+                loop {
+                    let timeout = Duration::from_secs(120);
+                    // A live Stop gives an already-running bounded request a short chance to return warm.
+                    match receive(output, timeout, cancel, Duration::from_secs(3))? {
+                        Event::Text(bytes) => {
+                            if live && bytes.len() > 8 * 1024 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "Speech response exceeded the live PCM limit",
+                                ));
+                            }
+                            return Ok(bytes);
+                        }
+                        Event::Progress(sample) => {
+                            if let Some(observe) = progress {
+                                observe(sample);
+                            }
+                        }
+                        Event::Ready => {
+                            return Err(io::Error::other("Unexpected speech worker handshake"));
+                        }
+                    }
+                }
+            })();
+            // A valid child can only send a result after reading the full payload. Bound a broken child that replies too soon.
+            let writer_deadline = Instant::now() + Duration::from_secs(1);
+            while result.is_ok() && !writer.is_finished() && Instant::now() < writer_deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if result.is_err() || !writer.is_finished() {
+                let _ = self._child.terminate_and_reap();
+            }
+            let written = writer
+                .join()
+                .map_err(|_| io::Error::other("Speech input writer stopped"))?;
+            let bytes = result?;
+            written?;
+            Ok(bytes)
+        })
+    }
+}
+
+fn receive(
+    output: &Receiver<io::Result<Event>>,
+    timeout: Duration,
+    cancel: &Cancellation,
+    grace: Duration,
+) -> io::Result<Event> {
+    let end = Instant::now() + timeout;
+    let mut cancelled = None;
+    loop {
+        if cancel.check().is_err()
+            && Instant::now() >= *cancelled.get_or_insert_with(|| Instant::now() + grace)
+        {
+            return Err(super::cancelled_error());
+        }
+        if !ENABLED.load(Ordering::Acquire) {
+            return Err(super::cancelled_error());
+        }
+        match output.recv_timeout(Duration::from_millis(50)) {
+            Ok(event) => return event,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Speech worker exited",
+                ));
+            }
+            Err(RecvTimeoutError::Timeout) if Instant::now() >= end => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Speech worker did not respond",
+                ));
+            }
+            Err(RecvTimeoutError::Timeout) => (),
+        }
+    }
+}
+
+fn write_request(
+    stdin: &mut ChildStdin,
+    input: &mut Input<'_>,
+    pcm: Pcm,
+    language: Option<&str>,
+) -> io::Result<()> {
+    let language = language.unwrap_or("").as_bytes();
+    stdin.write_all(&pcm.samples.to_le_bytes())?;
+    stdin.write_all(&pcm.rate.to_le_bytes())?;
+    stdin.write_all(&pcm.channels.to_le_bytes())?;
+    stdin.write_all(&[
+        language.len() as u8,
+        u8::from(matches!(input, Input::Wav(_))),
+    ])?;
+    stdin.write_all(language)?;
+    match input {
+        Input::Wav(file) => {
+            let bytes = u64::from(pcm.samples) * 2;
+            if io::copy(&mut file.take(bytes), stdin)? != bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "WAV ended inside resident audio",
+                ));
+            }
+        }
+        Input::Pcm { samples, .. } => write_pcm(&mut *stdin, &[], samples)?,
+        Input::None => unreachable!("resident requests always have PCM"),
+    }
+    stdin.flush()
+}
+
+fn read_event(reader: &mut impl BufRead) -> io::Result<Event> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unexpected resident speech response",
+        )
+    };
+    let mut header = Vec::new();
+    if reader.take(96).read_until(b'\n', &mut header)? == 0 || !header.ends_with(b"\n") {
+        return Err(invalid());
+    }
+    let text = std::str::from_utf8(&header)
+        .map_err(|_| invalid())?
+        .trim_end();
+    if text == "READY 1" {
+        return Ok(Event::Ready);
+    }
+    if let Some(length) = text.strip_prefix("TEXT ") {
+        let length = length.parse::<usize>().map_err(|_| invalid())?;
+        if length > 1024 * 1024 {
+            return Err(invalid());
+        }
+        let mut bytes = vec![0; length];
+        reader.read_exact(&mut bytes)?;
+        return Ok(Event::Text(bytes));
+    }
+    if let Some(values) = text.strip_prefix("PROGRESS ") {
+        let (completed, total) = values.split_once(' ').ok_or_else(invalid)?;
+        let completed = completed.parse::<u64>().map_err(|_| invalid())?;
+        let total = total.parse::<u64>().map_err(|_| invalid())?;
+        if completed <= total && total > 0 {
+            return Ok(Event::Progress(DecodeProgress { completed, total }));
+        }
+    }
+    Err(invalid())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_expiry_follows_the_last_use_and_never_needs_a_synthetic_deadline() {
+        let last = Instant::now();
+        assert!(!expired(last, last + Duration::from_secs(1199), 20));
+        assert!(expired(last, last + Duration::from_secs(1200), 20));
+        assert!(expired(last, last, 0));
+        assert!(!expired(last, last + Duration::from_secs(172_800), NEVER));
+    }
+
+    #[test]
+    fn speech_protocol_is_framed_even_when_the_text_contains_newlines() {
+        let mut bytes = &b"READY 1\nPROGRESS 2 4\nTEXT 8\na\nb testTEXT 0\n"[..];
+        assert!(matches!(read_event(&mut bytes).unwrap(), Event::Ready));
+        assert!(matches!(
+            read_event(&mut bytes).unwrap(),
+            Event::Progress(DecodeProgress {
+                completed: 2,
+                total: 4
+            })
+        ));
+        assert!(
+            matches!(read_event(&mut bytes).unwrap(), Event::Text(data) if data == b"a\nb test")
+        );
+        assert!(matches!(read_event(&mut bytes).unwrap(), Event::Text(data) if data.is_empty()));
+        assert!(read_event(&mut bytes).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the deliberately stalled Windows worker fixture executable"]
+    fn quit_unblocks_a_full_pcm_pipe_before_waiting_for_the_session() {
+        let worker = std::env::var_os("UTTERLANE_TEST_STALLED_WORKER")
+            .unwrap()
+            .into();
+        let model = PathBuf::from(std::env::var_os("UTTERLANE_TEST_GGUF").unwrap());
+        let (ready, started) = mpsc::sync_channel(0);
+        let (closed, finished) = mpsc::sync_channel(0);
+        enable();
+        let work = thread::spawn(move || {
+            let paths = Paths {
+                worker,
+                dll: PathBuf::new(),
+            };
+            let cancel = Cancellation::default();
+            let mut slot = SESSION.lock().unwrap();
+            let handle = File::open(&model).unwrap();
+            let mut session = Session::open(&paths, &model, &handle, &cancel).unwrap();
+            ready.send(session._child.0.id()).unwrap();
+            let pcm = Pcm {
+                samples: 1_000_000,
+                rate: 16_000,
+                channels: 1,
+            };
+            let samples = vec![1; pcm.samples as usize];
+            let mut input = Input::Pcm {
+                header: super::super::pcm_header(samples.len(), pcm.rate, pcm.channels).unwrap(),
+                samples: &samples,
+            };
+            assert!(
+                session
+                    .decode(&mut input, pcm, None, &cancel, None)
+                    .is_err()
+            );
+            *slot = None;
+        });
+        assert!(started.recv_timeout(Duration::from_secs(4)).is_ok());
+        assert!(SESSION.try_lock().is_err(), "the request owns the session");
+        let quit = thread::spawn(move || {
+            shutdown();
+            closed.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(3))
+            .expect("Quit must kill the owned stalled child without the request lock");
+        quit.join().unwrap();
+        work.join().unwrap();
+        assert!(CONTROL.lock().unwrap().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires the packaged Windows worker, its pinned CrispASR DLL, and the vetted Ultra/JFK fixtures"]
+    fn bundled_model_is_reused_then_actually_released_and_reloaded() {
+        let model = std::env::var_os("UTTERLANE_TEST_GGUF").unwrap();
+        let wav = std::env::var_os("UTTERLANE_TEST_JFK_WAV").unwrap();
+        let pid = || {
+            SESSION
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|session| session._child.0.id())
+        };
+        let run = || {
+            let engine =
+                super::super::CrispAsr::new(bundled_executable().unwrap(), &model).unwrap();
+            assert!(engine.has_resident_session());
+            let text = engine.transcribe_wav(Path::new(&wav)).unwrap();
+            assert!(text.to_lowercase().contains("your country"), "{text}");
+        };
+        enable();
+        set_idle_minutes(Some(20));
+        run();
+        let first = pid().expect("native child remains loaded past its request");
+        run();
+        assert_eq!(
+            pid(),
+            Some(first),
+            "the second request reused the first process"
+        );
+        maintain(true);
+        set_idle_minutes(Some(0));
+        assert_eq!(
+            pid(),
+            Some(first),
+            "pending final recognition must keep the model"
+        );
+        maintain(false);
+        assert_eq!(pid(), None, "expired process has exited and been reaped");
+        set_idle_minutes(Some(20));
+        run();
+        assert!(
+            pid().is_some_and(|next| next != first),
+            "next request reopened the model"
+        );
+        if let Some(long) = std::env::var_os("UTTERLANE_TEST_LONG_WAV") {
+            let samples = Mutex::new(Vec::new());
+            let engine =
+                super::super::CrispAsr::new(bundled_executable().unwrap(), &model).unwrap();
+            let text = engine
+                .transcribe_wav_with_progress(long, &|sample| samples.lock().unwrap().push(sample))
+                .unwrap();
+            assert!(
+                text.to_lowercase().matches("your country").count() >= 8,
+                "long fixture lost speech"
+            );
+            let samples = samples.into_inner().unwrap();
+            eprintln!("Actual worker progress: {samples:?}");
+            assert!(
+                samples
+                    .iter()
+                    .any(|sample| sample.completed > 0 && sample.completed < sample.total)
+            );
+            assert!(
+                samples
+                    .last()
+                    .is_some_and(|sample| sample.completed == sample.total)
+            );
+        }
+        shutdown();
+        assert_eq!(pid(), None, "shutdown leaves no speech worker");
+    }
+}

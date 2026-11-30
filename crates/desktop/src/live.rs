@@ -6,10 +6,11 @@ use std::{
     io,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
-        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
     },
     thread,
+    time::Duration,
 };
 use utterlane_audio_input::InputFormat;
 
@@ -49,6 +50,8 @@ pub struct LiveStatus {
     /// True until the owned decoder exits. The capture finalizer joins it after native device release.
     pub worker_running: bool,
     pub latest: Option<LiveSegment>,
+    /// Replaceable preview of the current window. Only `latest` and its coverage were committed.
+    pub tentative: Option<LiveSegment>,
     pub committed_segments: u64,
     pub captured_frames: u64,
     /// Total covered frames, not the end of the latest segment: windows may have been skipped between commits.
@@ -69,6 +72,7 @@ struct MonitorState {
     selection: Option<EngineSelection>,
     /// On the same frame clock as the journal; updated by the sole audio consumer before Stop completes.
     last_nonzero_end: AtomicU64,
+    preview_enabled: AtomicBool,
 }
 
 impl LiveMonitor {
@@ -76,10 +80,12 @@ impl LiveMonitor {
         Self(Arc::new(MonitorState {
             selection: selection.cloned(),
             last_nonzero_end: AtomicU64::new(0),
+            preview_enabled: AtomicBool::new(false),
             status: Mutex::new(LiveStatus {
                 phase: LivePhase::Preparing,
                 worker_running: true,
                 latest: None,
+                tentative: None,
                 committed_segments: 0,
                 captured_frames: 0,
                 committed_frames: 0,
@@ -166,11 +172,13 @@ struct Window {
     start: u64,
     end: u64,
     pcm: Vec<i16>,
+    preview: bool,
 }
 
 enum Outcome {
     Recognized(LiveSegment),
     Skipped(u64, u64, &'static str),
+    Preview(Option<LiveSegment>),
 }
 
 pub(crate) struct Live {
@@ -182,6 +190,10 @@ pub(crate) struct Live {
     partial: Vec<i16>,
     quiet_frames: usize,
     has_signal: bool,
+    draft: Arc<Mutex<Option<Window>>>,
+    preview_pending: bool,
+    previewed_frames: usize,
+    submitted_end: u64,
 }
 
 impl Live {
@@ -190,6 +202,8 @@ impl Live {
         let (send_result, results) = mpsc::sync_channel(2);
         let monitor = LiveMonitor::new(Some(&selection));
         let observer = monitor.clone();
+        let draft = Arc::new(Mutex::new(None));
+        let worker_draft = Arc::clone(&draft);
         let cancellation = Cancellation::default();
         let decoder = cancellation.clone();
         // Even probing the selected CLI is asynchronous. Failure to start this optional worker never vetoes the recording.
@@ -204,7 +218,7 @@ impl Live {
                 }
                 let _exited = Exited(&observer);
                 // Keep the channels alive until the specific error is published; a concurrent drain must not replace it with a generic disconnection.
-                if let Err(e) = recognize(selection, &work, &send_result, &observer, decoder) {
+                if let Err(e) = recognize(selection, &work, &worker_draft, &send_result, &observer, decoder) {
                     observer.fail(e.to_string());
                 }
             });
@@ -223,6 +237,10 @@ impl Live {
             partial: Vec::new(),
             quiet_frames: 0,
             has_signal: false,
+            draft,
+            preview_pending: false,
+            previewed_frames: 0,
+            submitted_end: 0,
         }
     }
 
@@ -267,9 +285,16 @@ impl Live {
                         start,
                         end: frame_end,
                         pcm: std::mem::take(&mut self.partial),
+                        preview: false,
                     };
-                    if let Err(e) = self.sender.as_ref().unwrap().try_send(window) {
-                        let (window, why) = match e {
+                    // A draft has a separate replaceable slot and cannot consume the durable queue.
+                    if self.draft.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+                        self.preview_pending = false;
+                    }
+                    match self.sender.as_ref().unwrap().try_send(window) {
+                        Ok(()) => self.submitted_end = frame_end,
+                        Err(e) => {
+                            let (window, why) = match e {
                             TrySendError::Full(w) => (
                                 w,
                                 "Live recognition backlog full; saved audio remains available.",
@@ -277,9 +302,10 @@ impl Live {
                             TrySendError::Disconnected(w) => {
                                 (w, "Live recognition worker unavailable.")
                             }
-                        };
-                        self.partial = window.pcm;
-                        self.monitor.skip(start, frame_end, why);
+                            };
+                            self.partial = window.pcm;
+                            self.monitor.skip(start, frame_end, why);
+                        }
                     }
                 } else {
                     self.monitor.skip(
@@ -291,10 +317,31 @@ impl Live {
                 self.partial.clear();
                 self.quiet_frames = 0;
                 self.has_signal = false;
+                self.previewed_frames = 0;
                 frames = 0;
             }
         }
         self.partial.extend_from_slice(&pcm[copied..]);
+        // VoiceTypr's Parakeet cadence is one second with the model already loaded. Re-decode the current bounded context; never make a one-second preview a durable cut.
+        if self.monitor.0.preview_enabled.load(Ordering::Relaxed)
+            && !self.preview_pending && self.has_signal && frames.saturating_sub(self.previewed_frames) >= hz
+            // Near the hard cut, save the decoder for the impending durable window rather than run two nearly identical passes.
+            && frames.saturating_add(hz.saturating_mul(2)) < hard_cap
+        {
+            self.previewed_frames = frames;
+            // A bounded tail keeps repeated tentative decoding inexpensive; the committed request still sees the whole window.
+            let context = frames.min(hz.saturating_mul(4));
+            let first_sample = self.partial.len() - context * channels;
+            let preview = Window {
+                format,
+                start: end - context as u64,
+                end,
+                pcm: self.partial[first_sample..].to_vec(),
+                preview: true,
+            };
+            *self.draft.lock().unwrap_or_else(|e| e.into_inner()) = Some(preview);
+            self.preview_pending = true;
+        }
         if let Some(end) = last_nonzero {
             self.monitor
                 .0
@@ -319,7 +366,19 @@ impl Live {
                     let mut s = self.monitor.state();
                     s.committed_segments += 1;
                     s.committed_frames += segment.end_frame - segment.start_frame;
+                    if s.tentative.as_ref().is_some_and(|preview| preview.end_frame <= segment.end_frame) {
+                        s.tentative = None;
+                    }
                     s.latest = Some(segment);
+                }
+                Ok(Outcome::Preview(preview)) => {
+                    self.preview_pending = false;
+                    if let Some(preview) = preview {
+                        let mut state = self.monitor.state();
+                        if state.latest.as_ref().is_none_or(|saved| saved.end_frame < preview.end_frame) {
+                            state.tentative = Some(preview);
+                        }
+                    }
                 }
                 Ok(Outcome::Skipped(start, end, why)) => self.monitor.skip(start, end, why),
                 Err(TryRecvError::Empty) => break,
@@ -330,6 +389,18 @@ impl Live {
                 }
             }
         }
+    }
+
+    pub(crate) fn draining_can_cover_all_speech(&self) -> bool {
+        if self.sender.is_none() || !self.monitor.0.preview_enabled.load(Ordering::Relaxed) {
+            return false;
+        }
+        let status = self.monitor.state();
+        status.skipped_frames == 0
+            && status.worker_running
+            && status.error.is_none()
+            && status.committed_frames < self.submitted_end
+            && self.monitor.0.last_nonzero_end.load(Ordering::Relaxed) <= self.submitted_end
     }
 
     fn disable(&mut self) {
@@ -357,6 +428,7 @@ impl Drop for Live {
 fn recognize(
     selection: EngineSelection,
     windows: &Receiver<Window>,
+    drafts: &Mutex<Option<Window>>,
     results: &SyncSender<Outcome>,
     monitor: &LiveMonitor,
     cancellation: Cancellation,
@@ -366,10 +438,20 @@ fn recognize(
     if let Some(language) = selection.language {
         engine = engine.with_language(&language)?;
     }
+    monitor.0.preview_enabled.store(engine.has_resident_session(), Ordering::Relaxed);
     if !monitor.stage(LivePhase::Ready) {
         return Ok(());
     }
-    for window in windows {
+    loop {
+        // Wait for durable work first. The timeout is only the maximum delay before checking the optional single draft slot.
+        let window = match windows.recv_timeout(Duration::from_millis(20)) {
+            Ok(window) => window,
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                let Some(draft) = drafts.lock().unwrap_or_else(|e| e.into_inner()).take() else { continue };
+                draft
+            }
+        };
         // A new capture does not wait for the preceding finalizer to reap its decoder.
         static LIVE_ENGINE: Mutex<()> = Mutex::new(());
         let _slot = match LIVE_ENGINE.try_lock() {
@@ -377,11 +459,11 @@ fn recognize(
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
                 if results
-                    .send(Outcome::Skipped(
+                    .send(if window.preview { Outcome::Preview(None) } else { Outcome::Skipped(
                         window.start,
                         window.end,
                         "Another live inference is still running.",
-                    ))
+                    )})
                     .is_err()
                 {
                     break;
@@ -392,22 +474,20 @@ fn recognize(
         if !monitor.stage(LivePhase::Recognizing) {
             break;
         }
-        let outcome = match engine.transcribe_pcm16(
-            &window.pcm,
-            window.format.sample_rate,
-            window.format.channels,
-        ) {
-            Ok(text) => Outcome::Recognized(LiveSegment {
-                start_frame: window.start,
-                end_frame: window.end,
-                text,
-            }),
-            Err(AsrError::NoTranscript) => Outcome::Skipped(
-                window.start,
-                window.end,
-                WORDLESS_WINDOW,
-            ),
-            Err(e) => return Err(e),
+        let decoded = if window.preview {
+            engine.draft_pcm16(&window.pcm, window.format.sample_rate, window.format.channels)
+        } else {
+            engine.transcribe_pcm16(&window.pcm, window.format.sample_rate, window.format.channels)
+        };
+        let segment = |text| LiveSegment { start_frame: window.start, end_frame: window.end, text };
+        let outcome = if window.preview {
+            Outcome::Preview(decoded.ok().map(segment))
+        } else {
+            match decoded {
+                Ok(text) => Outcome::Recognized(segment(text)),
+                Err(AsrError::NoTranscript) => Outcome::Skipped(window.start, window.end, WORDLESS_WINDOW),
+                Err(e) => return Err(e),
+            }
         };
         drop(_slot);
         if results.send(outcome).is_err() || !monitor.stage(LivePhase::Ready) {
@@ -420,6 +500,48 @@ fn recognize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_second_drafts_do_not_commit_or_replace_the_original_pcm_window() {
+        let (tx, windows) = mpsc::sync_channel(1);
+        let (reply, results) = mpsc::sync_channel(2);
+        let monitor = LiveMonitor::new(None);
+        monitor.0.preview_enabled.store(true, Ordering::Relaxed);
+        let mut live = Live {
+            monitor: monitor.clone(),
+            sender: Some(tx),
+            results: Some(results),
+            cancellation: Cancellation::default(),
+            worker: None,
+            partial: Vec::new(),
+            quiet_frames: 0,
+            has_signal: false,
+            draft: Arc::new(Mutex::new(None)),
+            preview_pending: false,
+            previewed_frames: 0,
+            submitted_end: 0,
+        };
+        let format = InputFormat { sample_rate: 10, channels: 1 };
+        live.offer(format, 9, &[1_000; 9]);
+        assert!(windows.try_recv().is_err());
+        live.offer(format, 10, &[1_000]);
+        assert!(windows.try_recv().is_err());
+        let draft = live.draft.lock().unwrap().take().unwrap();
+        assert!(draft.preview);
+        assert_eq!((draft.start, draft.end, draft.pcm.len()), (0, 10, 10));
+        reply.send(Outcome::Preview(Some(LiveSegment {
+            start_frame: 0, end_frame: 10, text: "Draft words".into(),
+        }))).unwrap();
+        live.drain(|_| panic!("draft captions are never persisted"));
+        let state = monitor.snapshot();
+        assert_eq!(state.tentative.unwrap().text, "Draft words");
+        assert_eq!((state.committed_frames, state.pending_frames), (0, 10));
+        live.offer(format, 20, &[0; 10]);
+        let commit = windows.try_recv().unwrap();
+        assert!(!commit.preview);
+        assert_eq!(&commit.pcm[..10], &[1_000; 10]);
+        assert_eq!(&commit.pcm[10..], &[0; 10]);
+    }
 
     #[test]
     fn stalled_consumer_skips_only_live_work_and_never_joins_on_drop() {
@@ -436,6 +558,10 @@ mod tests {
             partial: Vec::new(),
             quiet_frames: 0,
             has_signal: false,
+            draft: Arc::new(Mutex::new(None)),
+            preview_pending: false,
+            previewed_frames: 0,
+            submitted_end: 0,
         };
         let format = InputFormat {
             sample_rate: 10,

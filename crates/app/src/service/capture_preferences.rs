@@ -27,6 +27,8 @@ pub enum CapturePreference {
     #[cfg(any(test, feature = "workspace-ui"))]
     FinalDecode(bool),
     #[cfg(any(test, feature = "workspace-ui"))]
+    ModelIdle(Option<u32>),
+    #[cfg(any(test, feature = "workspace-ui"))]
     AutoPaste(bool),
     /// Retained for standalone clients; requests are redirected to the shared retention settings.
     LectureTranscript(bool),
@@ -41,6 +43,8 @@ pub struct CapturePreferences {
     pub language: Option<String>,
     #[cfg(any(test, feature = "workspace-ui"))]
     pub final_decode: bool,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub model_idle: Option<u32>,
     #[cfg(any(test, feature = "workspace-ui"))]
     pub auto_paste: bool,
     /// Legacy readbacks mirror the corresponding global setting.
@@ -380,6 +384,8 @@ impl Service {
             #[cfg(any(test, feature = "workspace-ui"))]
             final_decode: self.settings.final_decode,
             #[cfg(any(test, feature = "workspace-ui"))]
+            model_idle: self.settings.speech_model_idle(),
+            #[cfg(any(test, feature = "workspace-ui"))]
             auto_paste: self.settings.auto_paste,
             lecture_keep_transcript: self.settings.keep_history,
             lecture_keep_audio_tracks: self.settings.keep_audio,
@@ -398,6 +404,13 @@ impl Service {
             CapturePreference::Language(code) => next.recognition_language = language_code(code)?,
             #[cfg(any(test, feature = "workspace-ui"))]
             CapturePreference::FinalDecode(enabled) => next.final_decode = enabled,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::ModelIdle(limit) => {
+                if !utterlane_desktop::settings::SPEECH_MODEL_IDLE_CHOICES.contains(&limit) {
+                    return Err(invalid("Choose one of the listed model idle durations."));
+                }
+                next.idle_unload_minutes = limit;
+            }
             #[cfg(any(test, feature = "workspace-ui"))]
             CapturePreference::AutoPaste(enabled) => next.auto_paste = enabled,
             CapturePreference::LectureTranscript(_) | CapturePreference::LectureAudioTracks(_) => {

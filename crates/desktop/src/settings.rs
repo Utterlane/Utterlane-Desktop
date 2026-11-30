@@ -7,6 +7,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const SPEECH_MODEL_IDLE_CHOICES: [Option<u32>; 7] = [
+    Some(0), Some(5), Some(20), Some(60), Some(180), Some(1440), None,
+];
+
 /// `None` follows the system default for this source kind. An output is never silently replaced by a microphone.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -42,7 +46,8 @@ pub struct Settings {
     pub audio_retention: RetentionWindow,
     pub import_max_seconds: Option<f64>,
     pub import_max_mb: Option<f64>,
-    /// Retain older saved preferences. The process-per-call adapter always unloads immediately; it cannot honor a resident interval.
+    /// Minutes after the last recognition work. `None` means explicitly keep the model resident. Legacy process-per-call builds wrote an ineffective `idle_unload_minutes` value.
+    #[serde(rename = "model_idle_minutes")]
     pub idle_unload_minutes: Option<u32>,
     /// Force a new pass after Stop even when the entire durable input is accounted for by committed live recognition.
     pub final_decode: bool,
@@ -70,7 +75,7 @@ impl Default for Settings {
             audio_retention: RetentionWindow::SevenDays,
             import_max_seconds: None,
             import_max_mb: None,
-            idle_unload_minutes: Some(0),
+            idle_unload_minutes: Some(20),
             final_decode: false,
             vocabulary: Vec::new(),
             notes: None,
@@ -79,6 +84,14 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn speech_model_idle(&self) -> Option<u32> {
+        if SPEECH_MODEL_IDLE_CHOICES.contains(&self.idle_unload_minutes) {
+            self.idle_unload_minutes
+        } else {
+            Some(20)
+        }
+    }
+
     pub fn speech_engine(&self) -> Option<PathBuf> {
         self.engine.clone().or_else(local_asr::bundled_executable)
     }
@@ -125,6 +138,22 @@ impl Settings {
         #[cfg(unix)]
         fs::File::open(root)?.sync_all()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod speech_model_idle_tests {
+    use super::*;
+
+    #[test]
+    fn the_legacy_fixed_immediate_value_does_not_override_the_new_default() {
+        let legacy: Settings = serde_json::from_str(r#"{"idle_unload_minutes":0}"#).unwrap();
+        assert_eq!(legacy.speech_model_idle(), Some(20));
+        for limit in SPEECH_MODEL_IDLE_CHOICES {
+            let explicit = Settings { idle_unload_minutes: limit, ..Settings::default() };
+            let reopened: Settings = serde_json::from_slice(&serde_json::to_vec(&explicit).unwrap()).unwrap();
+            assert_eq!(reopened.speech_model_idle(), limit);
+        }
     }
 }
 

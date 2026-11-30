@@ -97,7 +97,7 @@ impl Primary {
         let snapshot = monitor.snapshot();
         TransientCaption {
             phase: Some(snapshot.phase),
-            text: snapshot.latest.map(|s| s.text).unwrap_or_default(),
+            text: snapshot.tentative.or(snapshot.latest).map(|s| s.text).unwrap_or_default(),
         }
     }
 }

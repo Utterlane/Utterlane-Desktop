@@ -141,6 +141,7 @@ pub struct Preferences {
     system_startup: Option<bool>,
     engine: Option<PathBuf>,
     bundled_engine: bool,
+    bundled_resident: bool,
     model: Option<PathBuf>,
     microphone: Option<String>,
     job_store: bool,
@@ -175,6 +176,8 @@ impl Preferences {
         Ok(Self {
             saved: UiSettings::read(root)?,
             bundled_engine: local_asr::bundled_executable().is_some(),
+            #[cfg(windows)]
+            bundled_resident: local_asr::resident::available(),
             ..Self::default()
         })
     }

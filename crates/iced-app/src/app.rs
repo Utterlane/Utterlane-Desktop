@@ -66,6 +66,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("utterlane [--data-dir DIR] [--startup] [--no-tray] [--no-shortcuts]");
         return Ok(());
     }
+    #[cfg(windows)]
+    local_asr::resident::enable();
     iced::daemon(move || App::boot(&options), App::update, App::view)
         .title(App::title)
         .subscription(App::subscriptions)
@@ -449,10 +451,10 @@ impl App {
                 Some(p) => p.clone(),
                 None => AppData::default_location()?,
             };
-            let data = AppData::open(&root)?;
             let load = preferences::Preferences::load(&root);
             let load_err = load.as_ref().err().map(ToString::to_string);
             prefs = load.unwrap_or_default();
+            let data = AppData::open(&root)?;
             runtime = Some(Runtime::open(data, options)?);
             if let Some(reason) = load_err {
                 return Err(io::Error::other(reason));
@@ -1563,7 +1565,7 @@ impl App {
                 } else {
                     Task::none()
                 };
-                let hud = if self.prefs.open_hud_at_launch() {
+                let hud = if self.runtime.is_some() && self.prefs.open_hud_at_launch() {
                     self.open_hud()
                 } else {
                     Task::none()

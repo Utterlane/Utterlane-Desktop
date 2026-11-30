@@ -204,7 +204,10 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         (data / "settings.json").write_text(json.dumps({
             "onboarding_complete": True, "keep_history": False, "keep_audio": False,
         }), encoding="utf-8")
-        preferences = {"appearance": "light" if phase.endswith("-on") else "dark", "collapse_hud": False}
+        preferences = {
+            "appearance": "dark" if phase in ("launch-normal-off", "launch-login-on") else "light",
+            "collapse_hud": False,
+        }
         if phase.endswith("-off"):
             preferences["open_hud_at_launch"] = False
         (data / "ui-preferences.json").write_text(json.dumps(preferences), encoding="utf-8")

@@ -252,6 +252,29 @@ fn ordinary_and_login_launches_both_follow_the_saved_hud_preference() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn a_second_instance_reads_the_saved_preference_without_creating_an_unusable_hud() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut prefs = crate::preferences::Preferences::load(root).unwrap();
+    prefs.update(crate::preferences::Message::OpenHudAtLaunch(false), root).unwrap();
+    let options = crate::launch::Options {
+        root: Some(root.to_owned()),
+        tray: false,
+        shortcuts: false,
+        startup: false,
+        help: false,
+    };
+    let (first, _) = App::boot(&options);
+    assert!(first.runtime.is_some());
+    let (mut duplicate, _) = App::boot(&options);
+    assert!(duplicate.runtime.is_none());
+    assert!(!duplicate.prefs.open_hud_at_launch());
+    let _ = duplicate.update(Message::MainOpened(options));
+    assert!(duplicate.hud.is_none());
+}
+
 #[test]
 fn finalizing_hud_uses_the_newest_stopped_take_and_learns_from_measured_work() {
     let mut finishing = Finishing::default();
@@ -272,6 +295,8 @@ fn finalizing_hud_uses_the_newest_stopped_take_and_learns_from_measured_work() {
         now + Duration::from_secs(4),
     );
     assert_eq!(finishing.visible(false).unwrap().measurement(), "50% · About 8 s left");
+    finishing.progress("take-next", local_asr::DecodeProgress::RESET, now);
+    assert_eq!(finishing.visible(false).unwrap().measurement(), "Time remaining unavailable");
     finishing.finish("take-next");
     assert!(finishing.visible(false).is_none());
 }

@@ -27,6 +27,12 @@ impl Finishing {
         let Some(take) = self.0.as_mut().filter(|take| take.id == id) else {
             return;
         };
+        if sample == DecodeProgress::RESET {
+            take.progress = None;
+            take.first_measurement = None;
+            take.remaining = None;
+            return;
+        }
         if sample.completed == 0 || sample.total <= 1 || sample.completed > sample.total
             || take.progress.is_some_and(|prior| {
                 sample.total != prior.total || sample.completed <= prior.completed

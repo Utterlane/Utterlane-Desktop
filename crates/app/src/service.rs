@@ -381,8 +381,9 @@ fn source_title(job: &Job) -> String {
 
 pub(crate) fn live_view(status: &LiveStatus) -> (String, String) {
     let text = status
-        .latest
+        .tentative
         .as_ref()
+        .or(status.latest.as_ref())
         .map(|s| s.text.clone())
         .unwrap_or_default();
     let mut info = match status.phase {
@@ -399,6 +400,9 @@ pub(crate) fn live_view(status: &LiveStatus) -> (String, String) {
             .map(|e| format!("Live recognition failed: {e}"))
             .unwrap_or_else(|| "Live recognition stopped".into()),
     };
+    if status.tentative.is_some() {
+        info.insert_str(0, "Draft caption · ");
+    }
     if status.skipped_frames > 0 {
         info.push_str(&format!(
             " · {} audio frames skipped by live recognition",
@@ -605,6 +609,8 @@ pub(crate) fn run_with_platform(
     if let Err(e) = service.stop(false) {
         service.notice(e);
     }
+    #[cfg(windows)]
+    local_asr::resident::shutdown();
     drop(service.finalizer.take());
     let _ = finalizer.join();
     service.worker_completions();
@@ -1061,6 +1067,10 @@ impl Service {
         match Settings::load(self.root()) {
             Ok(settings) => {
                 self.settings = settings;
+                #[cfg(windows)]
+                local_asr::resident::select(self.settings.engine.is_none().then(|| self.settings.model.clone()).flatten());
+                #[cfg(windows)]
+                local_asr::resident::set_idle_minutes(self.settings.speech_model_idle());
                 self.writable = true;
             }
             Err(e) => self.notice(format!(
@@ -1171,7 +1181,13 @@ impl Service {
             ));
         }
         next.save(self.root())?;
+        #[cfg(windows)]
+        if self.settings.engine != next.engine || self.settings.model != next.model {
+            local_asr::resident::select(next.engine.is_none().then(|| next.model.clone()).flatten());
+        }
         self.settings = next;
+        #[cfg(windows)]
+        local_asr::resident::set_idle_minutes(self.settings.speech_model_idle());
         self.publish_options();
         self.publish_capture();
         self.publish_recovery();
@@ -1943,6 +1959,10 @@ impl Service {
         Ok(())
     }
     fn tick(&mut self) {
+        #[cfg(windows)]
+        local_asr::resident::maintain(
+            self.capture.is_some() || self.finalizing > 0 || self.running.is_some() || !self.waiting.is_empty(),
+        );
         #[cfg(any(test, feature = "workspace-ui"))]
         self.delivery.flush_home_segments(&self.ui);
         self.expire_due();
@@ -1978,7 +1998,7 @@ impl Service {
         if self.running.as_ref().is_some_and(|(_, w)| w.is_finished()) {
             let (id, w) = self.running.take().unwrap();
             #[cfg(any(test, feature = "workspace-ui"))]
-            self.send(Update::HudFinished(id.clone()));
+            let completed_take = id.clone();
             let session_retry = self.session_retries.remove(&id).is_some();
             match w
                 .join()
@@ -2003,6 +2023,8 @@ impl Service {
             }
             self.publish_catalog();
             self.publish_recovery();
+            #[cfg(any(test, feature = "workspace-ui"))]
+            self.send(Update::HudFinished(completed_take));
         }
         if self.running.is_none()
             && let Some(id) = self.waiting.pop_front()

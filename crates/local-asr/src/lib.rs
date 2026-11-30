@@ -14,6 +14,8 @@ use std::{
 
 mod catalog;
 pub mod media;
+#[cfg(windows)]
+pub mod resident;
 mod speaker;
 pub use catalog::{MODEL_CATALOG, ModelArtifact, ModelKind};
 pub use speaker::SpeakerSegment;
@@ -125,6 +127,8 @@ pub struct CrispAsr {
     model: PathBuf,
     backend: String,
     language: Option<String>,
+    #[cfg(windows)]
+    resident: Option<Arc<resident::Lease>>,
 }
 
 /// Completed work reported by the decoder itself. Indivisible passes may report no intermediate slices.
@@ -132,6 +136,11 @@ pub struct CrispAsr {
 pub struct DecodeProgress {
     pub completed: u64,
     pub total: u64,
+}
+
+impl DecodeProgress {
+    /// An optional resident attempt failed. The CLI still has the original input and starts a new measurement.
+    pub const RESET: Self = Self { completed: 0, total: 0 };
 }
 
 type ProgressObserver<'a> = &'a (dyn Fn(DecodeProgress) + Sync);
@@ -217,12 +226,16 @@ impl CrispAsr {
             .arg(&model);
         let (_, diagnostic) = run(command, Input::None, "model probe", &cancellation)?;
         let backend = speech_backend(&diagnostic, &model)?.to_owned();
+        #[cfg(windows)]
+        let resident = resident::Lease::for_engine(&executable, &backend).map(Arc::new);
         Ok(Self {
             cancellation,
             executable,
             model,
             backend,
             language: None,
+            #[cfg(windows)]
+            resident,
         })
     }
 
@@ -252,7 +265,7 @@ impl CrispAsr {
         path: impl AsRef<Path>,
         observe: ProgressObserver<'_>,
     ) -> Result<String, AsrError> {
-        self.transcribe_inner(Input::Wav(open_wav(path.as_ref())?), Some(observe))
+        self.transcribe_inner(Input::Wav(open_wav(path.as_ref())?), Some(observe), false)
     }
 
     /// Decode the already opened local file (e.g. an expiry-checked archive) without reopening its pathname or making a temporary audio copy.
@@ -271,17 +284,50 @@ impl CrispAsr {
         self.transcribe(Input::Pcm { header, samples })
     }
 
+    /// Whether preview requests can reuse the bundled model rather than starting a fresh CLI each time.
+    pub fn has_resident_session(&self) -> bool {
+        #[cfg(windows)]
+        { self.resident.is_some() }
+        #[cfg(not(windows))]
+        false
+    }
+
+    /// An optional early draft never waits behind final work and never launches a fallback CLI.
+    pub fn draft_pcm16(&self, samples: &[i16], sample_rate: u32, channels: u16) -> Result<String, AsrError> {
+        let header = pcm_header(samples.len(), sample_rate, channels)?;
+        self.transcribe_inner(Input::Pcm { header, samples }, None, true)
+    }
+
     fn transcribe(&self, input: Input<'_>) -> Result<String, AsrError> {
-        self.transcribe_inner(input, None)
+        self.transcribe_inner(input, None, false)
     }
 
     fn transcribe_inner(
         &self,
         input: Input<'_>,
         progress: Option<ProgressObserver<'_>>,
+        draft: bool,
     ) -> Result<String, AsrError> {
         // Recheck after settings selection: a removed model must never turn into a registry lookup or cached substitute. Windows also holds a read-sharing handle throughout inference.
         let _selected_model = open_gguf(&self.model)?;
+        #[cfg(windows)]
+        let mut input = input;
+        #[cfg(windows)]
+        if let Some(resident) = &self.resident {
+            if let Some(text) = resident.transcribe(
+                &self.model, &_selected_model, &mut input, self.language.as_deref(),
+                &self.cancellation, progress, draft,
+            )? {
+                return Ok(text);
+            }
+            if let Input::Wav(file) = &mut input {
+                file.rewind().map_err(|e| AsrError::Io("Rewind checked audio", e))?;
+            }
+        }
+        if draft {
+            return Err(AsrError::NoTranscript);
+        }
+        let progress = progress.filter(|_| bundled_executable().as_deref() == Some(&self.executable));
         let mut command = self.inference_command();
         command.args(["--no-prints", "--no-timestamps"]);
         if progress.is_some() {
@@ -649,7 +695,7 @@ fn pcm_header(count: usize, rate: u32, channels: u16) -> Result<[u8; 44], AsrErr
     Ok(h)
 }
 
-fn write_pcm(mut sink: impl Write, header: &[u8; 44], samples: &[i16]) -> io::Result<()> {
+fn write_pcm(mut sink: impl Write, header: &[u8], samples: &[i16]) -> io::Result<()> {
     sink.write_all(header)?;
     let mut bytes = [0; 8192];
     for chunk in samples.chunks(bytes.len() / 2) {

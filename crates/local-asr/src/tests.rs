@@ -84,6 +84,8 @@ fn speaker_labeling_rejects_a_truncated_wav_before_launching_the_engine() {
         backend: "parakeet".into(),
         language: None,
         cancellation: Cancellation::default(),
+        #[cfg(windows)]
+        resident: None,
     };
     let result = engine.label_wav(&wav, &model, "Prior transcript");
     fs::remove_file(wav).unwrap();

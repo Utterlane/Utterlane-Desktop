@@ -1,6 +1,6 @@
 use std::{io, os::windows::ffi::OsStrExt, path::Path};
 use windows_sys::Win32::{
-    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
+    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS},
     System::Registry::{
         HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
         RegSetKeyValueW,
@@ -14,7 +14,9 @@ fn names() -> (Vec<u16>, Vec<u16>) {
 
 pub fn system_startup() -> io::Result<bool> {
     let (key, value) = names();
-    let mut bytes = 0;
+    let expected = command(&std::env::current_exe()?)?;
+    let mut registered = [0u16; 260];
+    let mut bytes = (registered.len() * size_of::<u16>()) as u32;
     // Query our value only, without reading or modifying any other login entry.
     let status = unsafe {
         RegGetValueW(
@@ -23,13 +25,13 @@ pub fn system_startup() -> io::Result<bool> {
             value.as_ptr(),
             RRF_RT_REG_SZ,
             std::ptr::null_mut(),
-            std::ptr::null_mut(),
+            registered.as_mut_ptr().cast(),
             &mut bytes,
         )
     };
     match status {
-        ERROR_SUCCESS => Ok(true),
-        ERROR_FILE_NOT_FOUND => Ok(false),
+        ERROR_SUCCESS => Ok(registered.get(..bytes as usize / size_of::<u16>()) == Some(expected.as_slice())),
+        ERROR_FILE_NOT_FOUND | ERROR_MORE_DATA => Ok(false),
         code => Err(io::Error::from_raw_os_error(code as i32)),
     }
 }

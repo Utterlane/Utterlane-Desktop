@@ -524,6 +524,7 @@ fn integrated_recovery_first_enqueue_uses_start_consent() {
 fn live_status_keeps_failures_and_skips_out_of_caption_text() {
     use utterlane_desktop::live::{LivePhase, LiveSegment, LiveStatus};
     let mut status = LiveStatus {
+        tentative: None,
         phase: LivePhase::Failed,
         worker_running: false,
         latest: None,
