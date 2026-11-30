@@ -1590,6 +1590,17 @@ fn completed_lecture_meeting_and_notes_follow_independent_history_retention() {
                 }
                 _ => false,
             });
+            reopened.tx.send(Request::SearchLibrary {
+                request_id: 43, query: String::new(), offset: 0, limit: 8, imports_only: false,
+            }).unwrap();
+            reopened.until(|event| match event {
+                Update::HistoryPage { request_id: 43, rows, unavailable: 0, .. } => {
+                    assert_eq!(rows.len(), 1, "{mode}");
+                    assert_eq!(rows[0].0, id, "{mode}");
+                    true
+                }
+                _ => false,
+            });
             if mode == "notes" {
                 assert_eq!(fs::read_to_string(&notebook).unwrap(), "Existing note\n3 frames ending in 4");
             }
