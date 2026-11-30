@@ -389,18 +389,28 @@ fn finalizing_hud_uses_the_newest_stopped_take_and_learns_from_measured_work() {
     finishing.progress("take-first", local_asr::DecodeProgress { completed: 3, total: 4 }, now);
     assert_eq!(finishing.visible(false).unwrap().caption, "current caption");
     assert!(finishing.visible(true).is_none());
-    assert_eq!(finishing.visible(false).unwrap().measurement(), "Time remaining unavailable");
+    assert_eq!(finishing.visible(false).unwrap().measurement(false), "Time unavailable");
+    assert_eq!(finishing.visible(false).unwrap().fraction(), None);
 
     finishing.progress("take-next", local_asr::DecodeProgress { completed: 1, total: 4 }, now);
-    assert_eq!(finishing.visible(false).unwrap().measurement(), "25% · Estimating time");
+    assert_eq!(finishing.visible(false).unwrap().measurement(false), "Estimating…");
+    assert_eq!(finishing.visible(false).unwrap().fraction(), Some(0.25));
     finishing.progress(
         "take-next",
         local_asr::DecodeProgress { completed: 2, total: 4 },
         now + Duration::from_secs(4),
     );
-    assert_eq!(finishing.visible(false).unwrap().measurement(), "50% · About 8 s left");
+    assert_eq!(finishing.visible(false).unwrap().measurement(false), "≈ 8 s left");
+    assert_eq!(finishing.visible(false).unwrap().measurement(true), "≈8s");
+    finishing.progress(
+        "take-next",
+        local_asr::DecodeProgress { completed: 4, total: 4 },
+        now + Duration::from_secs(12),
+    );
+    assert_eq!(finishing.visible(false).unwrap().measurement(false), "Finishing…");
+    assert_eq!(finishing.visible(false).unwrap().fraction(), Some(1.0));
     finishing.progress("take-next", local_asr::DecodeProgress::RESET, now);
-    assert_eq!(finishing.visible(false).unwrap().measurement(), "Time remaining unavailable");
+    assert_eq!(finishing.visible(false).unwrap().measurement(false), "Time unavailable");
     finishing.finish("take-next");
     assert!(finishing.visible(false).is_none());
 }

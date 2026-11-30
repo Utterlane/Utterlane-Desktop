@@ -96,6 +96,7 @@ The graphical entry point is [Utterlane 0.1.1](crates/iced-app/Cargo.toml). See 
 
 - [ ] Verify close-to-tray, tray Restore and the final **Quit Utterlane** item against the real Windows Explorer tray, a Linux StatusNotifier host and the macOS menu bar. Include an active take and confirm that hiding preserves it, cancelling Quit keeps it running, and confirmed Quit preserves recoverable audio. On Windows, compare idle CPU with the normal tray, HUD and shortcut setup in addition to the private-desktop benchmark.
 - [ ] Verify the HUD move-grip scale menu with a physical right-click and an external target in the foreground on Windows, and on a native macOS build. Check light and dark, 50% and 300%, cancellation and uninterrupted Stop access during a synthetic take. On Linux, exercise the same menu once the nonactivating HUD adapter is available.
+- [ ] Verify the soft-striped transcription bar in a real Stop-to-result journey with synthetic audio. Check known and unavailable estimates, 100% finishing, reduced motion, compact widths, caption retention, and starting the next take. Exercise the native AppKit panel on macOS; Linux uses the shared Iced view once its nonactivating HUD adapter is available.
 
 **Checks to retain for each source release:** Record the passing evidence on the integrated candidate before publishing it. Physical capture, external insertion, other operating systems and installed builds require their own qualification.
 

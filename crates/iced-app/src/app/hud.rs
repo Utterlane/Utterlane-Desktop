@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 mod finishing;
 pub(super) use finishing::Finishing;
+mod progress_bar;
 mod view;
 mod waveform;
 pub(crate) use view::view;
@@ -268,12 +269,21 @@ impl App {
     }
 
     fn hud_has_output(&self) -> bool {
-        self.hud_finishing.visible(self.workspace.can_stop).is_some()
-            || (self.workspace.active && (!self.caption.trim().is_empty() || !self.caption_status.is_empty()))
+        self.hud_caption().is_some()
+            || (self.workspace.active && !self.caption_status.is_empty())
             || self.warning.is_some()
             || self.reminder.is_some()
             || !self.overlaps.is_empty()
             || self.hud_state.modes
+    }
+
+    fn hud_caption(&self) -> Option<&str> {
+        let caption = match self.hud_finishing.visible(self.workspace.can_stop) {
+            Some(take) => take.caption.as_str(),
+            None if self.workspace.active => self.caption.as_str(),
+            None => return None,
+        };
+        (!caption.trim().is_empty()).then_some(caption)
     }
 
     pub(super) fn sync_hud(&mut self) -> Task<Message> {
@@ -416,6 +426,8 @@ impl App {
             Event::Area(area) => {
                 s.querying = false;
                 s.area = area;
+                // Reuse the visible HUD's existing work-area refresh to pick up OS motion changes.
+                self.animate_meter = meter_animation_enabled();
             }
             Event::Moved(pos) => {
                 if s.gesture.is_some() {

@@ -63,6 +63,33 @@ mod shutdown_tests {
     }
 
     #[test]
+    fn disconnected_workspace_clears_a_partially_decoded_hud_take() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let (updates, receiver) = mpsc::channel();
+        let id = String::from("take-test");
+        updates.send(Update::HudFinishing { id: id.clone(), caption: "Last words".into() }).unwrap();
+        updates.send(Update::HudProgress {
+            id,
+            progress: local_asr::DecodeProgress { completed: 2, total: 4 },
+            at: std::time::Instant::now(),
+        }).unwrap();
+        app.runtime = Some(Runtime {
+            tx: mpsc::channel().0, updates: receiver, intents: mpsc::channel().1,
+            registration: None, platform: None, worker: None,
+        });
+        let _ = app.tick();
+        let take = app.hud_finishing.visible(false).unwrap();
+        assert_eq!(take.fraction(), Some(0.5));
+        assert_eq!(take.caption, "Last words");
+        drop(updates);
+        let _ = app.tick();
+        assert!(app.hud_finishing.visible(false).is_none());
+    }
+
+    #[test]
     fn closing_to_an_available_tray_does_not_stop_the_current_take() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
@@ -1445,8 +1472,12 @@ impl App {
             self.workspace.can_start = false;
             self.workspace.can_stop = false;
             self.workspace.active = false;
+            self.hud_finishing = hud::Finishing::default();
+            self.hud_state.catalog(&[]);
             self.workspace.notice =
                 "Workspace service stopped. Reopen to inspect saved audio.".into();
+            #[cfg(target_os = "macos")]
+            self.sync_mac_hud_presentation(false);
             return self.sync_hud();
         }
         let mut tasks: Vec<_> = updates.into_iter().map(|u| self.service_event(u)).collect();
@@ -1724,6 +1755,8 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let prior_hud_scale = matches!(&message, Message::Preferences(_)).then(|| self.prefs.hud_scale());
+        #[cfg(target_os = "macos")]
+        let prior_dark = self.dark();
         match message {
             Message::Idle => {}
             Message::MainOpened(options) => {
@@ -2233,8 +2266,16 @@ impl App {
         }
         if prior_hud_scale.is_some_and(|prior| prior != self.prefs.hud_scale()) {
             #[cfg(target_os = "macos")]
-            self.sync_mac_hud_scale();
+            {
+                self.sync_mac_hud_scale();
+                return Task::done(Message::Tick);
+            }
+            #[cfg(not(target_os = "macos"))]
             return self.sync_hud();
+        }
+        #[cfg(target_os = "macos")]
+        if prior_dark != self.dark() {
+            return Task::done(Message::Tick);
         }
         Task::none()
     }
