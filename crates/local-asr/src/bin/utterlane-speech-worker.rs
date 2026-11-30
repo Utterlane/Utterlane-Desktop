@@ -1,0 +1,864 @@
+//! Windows CrispASR child process. Protocol v1 runs one request at a time over stdin/stdout, keeping the same model until the parent closes stdin or terminates the worker.
+//!
+//! Request: LE u32 interleaved PCM16 sample count, LE u32 sample rate, LE u16 channels, u8 language byte count, u8 mode, then language bytes and LE i16 samples. Mode 0 is ordinary transcription; mode 1 adds native progress when available.
+//! Response: READY 1 at startup, then zero or more PROGRESS lines and a terminal TEXT line (followed by exactly its declared UTF-8 bytes) or ERROR line. A bad/incomplete request ends the process; ERROR after a complete request leaves it synchronized.
+
+#[cfg(not(windows))]
+fn main() -> std::process::ExitCode {
+    eprintln!("utterlane-speech-worker requires Windows");
+    std::process::ExitCode::FAILURE
+}
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    windows::run()
+}
+
+#[cfg(any(windows, test))]
+mod protocol {
+    use std::{
+        ffi::{c_int, c_void},
+        io::{self, Read, Write},
+    };
+
+    const MAX_SAMPLE_COUNT: u32 = 32_000_000;
+    pub(super) const PARAKEET_RATE: u32 = 16_000;
+    pub(super) const MAX_TEXT_BYTES: usize = 1024 * 1024;
+
+    pub(super) fn use_chunked(full: bool, mono_samples: usize) -> bool {
+        full && mono_samples > 30 * PARAKEET_RATE as usize
+    }
+
+    pub(super) struct Request {
+        pub(super) rate: u32,
+        pub(super) resampled_count: usize,
+        pub(super) progress: bool,
+        pub(super) language: [u8; 4],
+        pub(super) pcm: Vec<f32>,
+    }
+
+    pub(super) fn invalid_input(message: &'static str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, message)
+    }
+
+    pub(super) fn read_request(input: &mut impl Read) -> io::Result<Option<Request>> {
+        let mut header = [0; 12];
+        loop {
+            match input.read(&mut header[..1]) {
+                Ok(0) => return Ok(None),
+                Ok(_) => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        input.read_exact(&mut header[1..])?;
+        let samples = u32::from_le_bytes(header[..4].try_into().unwrap());
+        let rate = u32::from_le_bytes(header[4..8].try_into().unwrap());
+        let channels = u32::from(u16::from_le_bytes(header[8..10].try_into().unwrap()));
+        let language_len = usize::from(header[10]);
+        let mode = header[11];
+
+        if samples == 0 || samples > MAX_SAMPLE_COUNT {
+            return Err(invalid_input(
+                "PCM sample count is zero or exceeds the worker limit",
+            ));
+        }
+        if channels == 0 || samples % channels != 0 {
+            return Err(invalid_input("PCM sample count does not align to channels"));
+        }
+        if !(8_000..=384_000).contains(&rate) {
+            return Err(invalid_input("PCM rate outside 8000..=384000 Hz"));
+        }
+        let frames = samples / channels;
+        let resampled_count =
+            (u64::from(frames) * u64::from(PARAKEET_RATE)).div_ceil(u64::from(rate));
+        if resampled_count > u64::from(MAX_SAMPLE_COUNT) {
+            return Err(invalid_input(
+                "resampled PCM would exceed the worker sample limit",
+            ));
+        }
+        if !matches!(language_len, 0 | 2 | 3) || mode > 1 {
+            return Err(invalid_input(
+                "invalid language length or transcription mode",
+            ));
+        }
+        let mut language = [0; 4];
+        let language_bytes = &mut language[..language_len];
+        input.read_exact(language_bytes)?;
+        if !language_bytes.iter().all(u8::is_ascii_alphabetic) {
+            return Err(invalid_input("language must contain only ASCII letters"));
+        }
+        language_bytes.make_ascii_lowercase();
+
+        // Convert straight from fixed-size reads; do not retain an interleaved copy. The sum of at most u16::MAX i16 samples fits in i32, and a frame can span reads.
+        let mut pcm = Vec::new();
+        pcm.try_reserve_exact(frames as usize)
+            .map_err(io::Error::other)?;
+        let scale = 1.0 / (32_768.0 * channels as f32);
+        let mut bytes = [0; 16 * 1024];
+        let mut remaining = samples as usize * 2;
+        let mut sum = 0_i32;
+        let mut in_frame = 0;
+        while remaining > 0 {
+            let count = remaining.min(bytes.len());
+            input.read_exact(&mut bytes[..count])?;
+            for sample in bytes[..count].chunks_exact(2) {
+                sum += i32::from(i16::from_le_bytes([sample[0], sample[1]]));
+                in_frame += 1;
+                if in_frame == channels {
+                    pcm.push(sum as f32 * scale);
+                    sum = 0;
+                    in_frame = 0;
+                }
+            }
+            remaining -= count;
+        }
+
+        Ok(Some(Request {
+            rate,
+            resampled_count: resampled_count as usize,
+            progress: mode == 1,
+            language,
+            pcm,
+        }))
+    }
+
+    pub(super) enum DecodeError {
+        Native(io::Error),
+        Output(io::Error),
+    }
+
+    impl From<io::Error> for DecodeError {
+        fn from(error: io::Error) -> Self {
+            Self::Native(error)
+        }
+    }
+
+    pub(super) fn diagnostic(error: &io::Error) {
+        let _ = writeln!(io::stderr().lock(), "utterlane-speech-worker: {error}");
+    }
+
+    pub(super) fn report_error(output: &mut dyn Write, error: &io::Error) -> io::Result<()> {
+        let sent = send_error(output);
+        diagnostic(error);
+        sent
+    }
+
+    fn send_error(output: &mut dyn Write) -> io::Result<()> {
+        output.write_all(b"ERROR\n")?;
+        output.flush()
+    }
+
+    pub(super) fn serve(
+        input: &mut impl Read,
+        output: &mut dyn Write,
+        mut decode: impl FnMut(Request, &mut dyn Write) -> Result<String, DecodeError>,
+    ) -> io::Result<()> {
+        output.write_all(b"READY 1\n")?;
+        output.flush()?;
+        loop {
+            let request = match read_request(input) {
+                Ok(Some(request)) => request,
+                Ok(None) => return Ok(()),
+                Err(error) => {
+                    send_error(output)?;
+                    return Err(error);
+                }
+            };
+            let text = match decode(request, output) {
+                Ok(text) if text.len() <= MAX_TEXT_BYTES => text,
+                Ok(_) => {
+                    report_error(output, &invalid_input("transcript exceeds 1 MiB"))?;
+                    continue;
+                }
+                Err(DecodeError::Native(error)) => {
+                    report_error(output, &error)?;
+                    continue;
+                }
+                // The pipe may contain a partial frame; never append another frame after a write failure.
+                Err(DecodeError::Output(error)) => return Err(error),
+            };
+            writeln!(output, "TEXT {}", text.len())?;
+            output.write_all(text.as_bytes())?;
+            output.flush()?;
+        }
+    }
+
+    pub(super) struct Progress<'a> {
+        output: &'a mut dyn Write,
+        pub(super) error: Option<io::Error>,
+    }
+
+    impl<'a> Progress<'a> {
+        pub(super) fn new(output: &'a mut dyn Write) -> Self {
+            Self {
+                output,
+                error: None,
+            }
+        }
+
+        pub(super) fn user_data(&mut self) -> *mut c_void {
+            std::ptr::from_mut(self).cast()
+        }
+    }
+
+    pub(super) unsafe extern "C" fn on_progress(completed: c_int, total: c_int, data: *mut c_void) {
+        // The pinned ABI invokes this synchronously on the calling thread. The caller clears the callback before this stack context leaves scope.
+        let progress = unsafe { &mut *data.cast::<Progress<'_>>() };
+        if progress.error.is_none() {
+            progress.error = writeln!(progress.output, "PROGRESS {completed} {total}")
+                .and_then(|()| progress.output.flush())
+                .err();
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::protocol::*;
+    use std::{
+        env,
+        ffi::{CStr, CString, c_char, c_int, c_void},
+        fs::File,
+        io::{self, Read, Write},
+        os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::FromRawHandle},
+        path::{Component, Path, Prefix},
+        process::ExitCode,
+        ptr::{self, NonNull},
+    };
+
+    type Handle = *mut c_void;
+    const STD_OUTPUT_HANDLE: u32 = -11_i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12_i32 as u32;
+    const DUPLICATE_SAME_ACCESS: u32 = 2;
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    const FILE_SHARE_READ: u32 = 1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> Handle;
+        fn GetStdHandle(kind: u32) -> Handle;
+        fn SetStdHandle(kind: u32, handle: Handle) -> i32;
+        fn DuplicateHandle(
+            source_process: Handle,
+            source: Handle,
+            target_process: Handle,
+            target: *mut Handle,
+            access: u32,
+            inherit: i32,
+            options: u32,
+        ) -> i32;
+        fn SetDefaultDllDirectories(flags: u32) -> i32;
+        fn LoadLibraryExW(path: *const u16, file: Handle, flags: u32) -> Handle;
+        fn GetProcAddress(module: Handle, name: *const c_char) -> *const c_void;
+        fn FreeLibrary(module: Handle) -> i32;
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+
+    unsafe extern "C" {
+        fn _dup2(source: c_int, destination: c_int) -> c_int;
+    }
+
+    fn protocol_output() -> io::Result<File> {
+        // Keep a non-inheritable copy of the original stdout pipe. Redirect both the process stdout handle and MSVC's already-initialized CRT stdout before any DLL code can run.
+        unsafe {
+            let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+            let stderr = GetStdHandle(STD_ERROR_HANDLE);
+            let process = GetCurrentProcess();
+            let mut pipe = ptr::null_mut();
+            if DuplicateHandle(
+                process,
+                stdout,
+                process,
+                &mut pipe,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let output = File::from_raw_handle(pipe);
+            if _dup2(2, 1) != 0 {
+                return Err(io::Error::other(
+                    "could not redirect native CRT stdout to stderr",
+                ));
+            }
+            if SetStdHandle(STD_OUTPUT_HANDLE, stderr) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(output)
+        }
+    }
+
+    fn checked_path(path: &Path) -> io::Result<std::path::PathBuf> {
+        fn require_local_disk(path: &Path) -> io::Result<()> {
+            if path.is_absolute()
+                && let Some(Component::Prefix(prefix)) = path.components().next()
+                && let Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) = prefix.kind()
+            {
+                let root = [u16::from(drive), b':' as u16, b'\\' as u16, 0];
+                // DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_CDROM or DRIVE_RAMDISK. This also rejects mapped network drives.
+                if matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3 | 5 | 6) {
+                    return Ok(());
+                }
+            }
+            Err(invalid_input("expected an absolute local disk path"))
+        }
+        require_local_disk(path)?;
+        let path = path.canonicalize()?;
+        require_local_disk(&path)?;
+        Ok(path)
+    }
+
+    struct Library(NonNull<c_void>);
+
+    impl Library {
+        fn load(path: &Path) -> io::Result<Self> {
+            let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            // Imported libraries resolve beside this DLL or in System32. A later native load without explicit flags is also denied the default application/CWD/PATH search.
+            unsafe {
+                if SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                NonNull::new(LoadLibraryExW(
+                    path.as_ptr(),
+                    ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                ))
+                .map(Self)
+                .ok_or_else(io::Error::last_os_error)
+            }
+        }
+
+        fn symbol(&self, name: &CStr) -> io::Result<*const c_void> {
+            self.find_symbol(name).ok_or_else(|| {
+                io::Error::other(format!(
+                    "missing CrispASR export {}: {}",
+                    name.to_string_lossy(),
+                    io::Error::last_os_error()
+                ))
+            })
+        }
+
+        fn find_symbol(&self, name: &CStr) -> Option<*const c_void> {
+            let address = unsafe { GetProcAddress(self.0.as_ptr(), name.as_ptr()) };
+            (!address.is_null()).then_some(address)
+        }
+    }
+
+    impl Drop for Library {
+        fn drop(&mut self) {
+            unsafe { FreeLibrary(self.0.as_ptr()) };
+        }
+    }
+
+    type ProgressCallback = unsafe extern "C" fn(c_int, c_int, *mut c_void);
+    type SegmentCallback = unsafe extern "C" fn(*const c_char, i64, i64, c_int, *mut c_void);
+    type TokenCallback = unsafe extern "C" fn(*const c_char, c_int, *mut c_void);
+    type TranscribeChunkedLang =
+        unsafe extern "C" fn(Handle, *const f32, c_int, c_int, c_int, *const c_char) -> Handle;
+
+    // Signatures are from CrispASR 1e244ee include/crispasr_session.h and include/crispasr.h; Win32 loader functions use the separate system ABI.
+    macro_rules! crispasr_api {
+        ($($name:ident: $signature:ty),+ $(,)?) => {
+            struct Api {
+                $($name: $signature,)+
+                session_transcribe_chunked_lang: Option<TranscribeChunkedLang>,
+                _library: Library,
+            }
+
+            impl Api {
+                fn load(library: Library) -> io::Result<Self> {
+                    Ok(Self {
+                        $($name: {
+                            let symbol = CStr::from_bytes_with_nul(
+                                concat!("crispasr_", stringify!($name), "\0").as_bytes()
+                            ).unwrap();
+                            let address = library.symbol(symbol)?;
+                            // The bundled DLL implements the named C ABI; keep it loaded for the lifetime of every pointer.
+                            unsafe { std::mem::transmute::<*const c_void, $signature>(address) }
+                        },)+
+                        session_transcribe_chunked_lang: library
+                            .find_symbol(c"crispasr_session_transcribe_chunked_lang")
+                            .map(|address| unsafe {
+                                std::mem::transmute::<*const c_void, TranscribeChunkedLang>(address)
+                            }),
+                        _library: library,
+                    })
+                }
+            }
+        };
+    }
+
+    crispasr_api! {
+        session_open_explicit: unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> Handle,
+        session_close: unsafe extern "C" fn(Handle),
+        session_input_sample_rate: unsafe extern "C" fn(Handle) -> c_int,
+        session_set_progress_callback: unsafe extern "C" fn(Handle, Option<ProgressCallback>, *mut c_void),
+        session_set_segment_callback: unsafe extern "C" fn(Handle, Option<SegmentCallback>, *mut c_void),
+        session_set_token_callback: unsafe extern "C" fn(Handle, Option<TokenCallback>, *mut c_void),
+        session_transcribe_lang: unsafe extern "C" fn(Handle, *const f32, c_int, *const c_char) -> Handle,
+        session_result_n_segments: unsafe extern "C" fn(Handle) -> c_int,
+        session_result_segment_text: unsafe extern "C" fn(Handle, c_int) -> *const c_char,
+        session_result_free: unsafe extern "C" fn(Handle),
+        audio_resample: unsafe extern "C" fn(*const f32, c_int, c_int, c_int, *mut *mut f32, *mut c_int) -> c_int,
+        audio_free: unsafe extern "C" fn(*mut f32),
+    }
+
+    struct Native<T> {
+        pointer: NonNull<T>,
+        release: unsafe extern "C" fn(*mut T),
+    }
+
+    impl<T> Native<T> {
+        fn new(pointer: *mut T, release: unsafe extern "C" fn(*mut T)) -> Option<Self> {
+            NonNull::new(pointer).map(|pointer| Self { pointer, release })
+        }
+
+        fn as_ptr(&self) -> *mut T {
+            self.pointer.as_ptr()
+        }
+    }
+
+    impl<T> Drop for Native<T> {
+        fn drop(&mut self) {
+            unsafe { (self.release)(self.as_ptr()) };
+        }
+    }
+
+    // The ABI registers Dart polling buffers by default. This worker reads only the returned result, so avoid accumulating a second copy of tokens/segments across requests.
+    unsafe extern "C" fn ignore_segment(
+        _: *const c_char,
+        _: i64,
+        _: i64,
+        _: c_int,
+        _: *mut c_void,
+    ) {
+    }
+    unsafe extern "C" fn ignore_token(_: *const c_char, _: c_int, _: *mut c_void) {}
+
+    struct Session<'a> {
+        handle: Native<c_void>,
+        api: &'a Api,
+        _model_file: File,
+    }
+
+    impl<'a> Session<'a> {
+        fn open(api: &'a Api, model: &Path) -> io::Result<Self> {
+            let mut file = File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(model)?;
+            let mut magic = [0; 4];
+            if !file.metadata()?.is_file()
+                || file.read_exact(&mut magic).is_err()
+                || &magic != b"GGUF"
+            {
+                return Err(invalid_input("model is not a readable GGUF file"));
+            }
+            let model = model
+                .to_str()
+                .ok_or_else(|| invalid_input("model path is not valid Unicode"))?;
+            let model = CString::new(model).map_err(io::Error::other)?;
+            // A checked explicit local path cannot trigger an automatic model selection or download. Zero threads selects CrispASR's existing default.
+            let raw =
+                unsafe { (api.session_open_explicit)(model.as_ptr(), c"parakeet".as_ptr(), 0) };
+            let handle = Native::new(raw, api.session_close).ok_or_else(|| {
+                io::Error::other("CrispASR could not open the local Parakeet model")
+            })?;
+            let rate = unsafe { (api.session_input_sample_rate)(handle.as_ptr()) };
+            if rate != PARAKEET_RATE as c_int {
+                return Err(io::Error::other(format!(
+                    "unsupported Parakeet input rate: {rate} Hz"
+                )));
+            }
+            unsafe {
+                (api.session_set_segment_callback)(
+                    handle.as_ptr(),
+                    Some(ignore_segment),
+                    ptr::null_mut(),
+                );
+                (api.session_set_token_callback)(
+                    handle.as_ptr(),
+                    Some(ignore_token),
+                    ptr::null_mut(),
+                );
+            }
+            Ok(Self {
+                handle,
+                api,
+                _model_file: file,
+            })
+        }
+
+        fn decode(&self, request: Request, output: &mut dyn Write) -> Result<String, DecodeError> {
+            let Request {
+                rate,
+                pcm,
+                resampled_count,
+                language,
+                progress,
+            } = request;
+            let resampled;
+            let samples = if rate == PARAKEET_RATE {
+                pcm.as_slice()
+            } else {
+                resampled = self.api.resample(&pcm, rate, resampled_count)?;
+                drop(pcm);
+                // The resampler reported exactly this many initialized float samples.
+                unsafe { std::slice::from_raw_parts(resampled.as_ptr(), resampled_count) }
+            };
+            let language = if language[0] == 0 {
+                ptr::null()
+            } else {
+                language.as_ptr().cast()
+            };
+            let mut state = Progress::new(output);
+            let session = self.handle.as_ptr();
+            let raw = unsafe {
+                if progress {
+                    (self.api.session_set_progress_callback)(
+                        session,
+                        Some(on_progress),
+                        state.user_data(),
+                    );
+                }
+                // A long full request opts into the conservative Parakeet path. The pinned ABI defines 0/-1 as model/default overlap and restores these per-call options before returning.
+                let result = match self.api.session_transcribe_chunked_lang {
+                    Some(chunked) if use_chunked(progress, samples.len()) => chunked(
+                        session,
+                        samples.as_ptr(),
+                        samples.len() as c_int,
+                        0,
+                        -1,
+                        language,
+                    ),
+                    _ => (self.api.session_transcribe_lang)(
+                        session,
+                        samples.as_ptr(),
+                        samples.len() as c_int,
+                        language,
+                    ),
+                };
+                if progress {
+                    (self.api.session_set_progress_callback)(session, None, ptr::null_mut());
+                }
+                result
+            };
+            let result = Native::new(raw, self.api.session_result_free);
+            if let Some(error) = state.error {
+                return Err(DecodeError::Output(error));
+            }
+            let result = result.ok_or_else(|| io::Error::other("CrispASR transcription failed"))?;
+            Ok(self.api.result_text(&result)?)
+        }
+    }
+
+    impl Api {
+        fn resample(&self, pcm: &[f32], rate: u32, expected: usize) -> io::Result<Native<f32>> {
+            let mut output = ptr::null_mut();
+            let mut count = 0;
+            let status = unsafe {
+                (self.audio_resample)(
+                    pcm.as_ptr(),
+                    pcm.len() as c_int,
+                    rate as c_int,
+                    PARAKEET_RATE as c_int,
+                    &mut output,
+                    &mut count,
+                )
+            };
+            let output = Native::new(output, self.audio_free);
+            if status != 0 || count as usize != expected {
+                return Err(io::Error::other(format!(
+                    "CrispASR resampling failed: status {status}, samples {count} (expected {expected})"
+                )));
+            }
+            output.ok_or_else(|| io::Error::other("CrispASR returned no resampled audio"))
+        }
+
+        fn result_text(&self, result: &Native<c_void>) -> io::Result<String> {
+            let result = result.as_ptr();
+            let count = unsafe { (self.session_result_n_segments)(result) };
+            let mut text = String::new();
+            for segment in 0..count {
+                let ptr =
+                    unsafe { (self.session_result_segment_text)(result, segment) }.cast::<u8>();
+                if ptr.is_null() {
+                    return Err(invalid_input("CrispASR returned a null segment"));
+                }
+                // Each native segment is a NUL-terminated UTF-8 string owned by `result`. Stop at the response budget rather than scanning or copying an oversized segment.
+                let budget = MAX_TEXT_BYTES - text.len();
+                let len = (0..=budget)
+                    .find(|&i| unsafe { *ptr.add(i) == 0 })
+                    .ok_or_else(|| invalid_input("transcript exceeds 1 MiB"))?;
+                let segment = str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) })
+                    .map_err(io::Error::other)?
+                    .trim();
+                if segment.is_empty() {
+                    continue;
+                }
+                let separator = usize::from(!text.is_empty());
+                let len = text.len() + separator + segment.len();
+                if len > MAX_TEXT_BYTES {
+                    return Err(invalid_input("transcript exceeds 1 MiB"));
+                }
+                if len > text.capacity() {
+                    let capacity = len.max(text.capacity() * 2).min(MAX_TEXT_BYTES);
+                    text.try_reserve_exact(capacity - text.len())
+                        .map_err(io::Error::other)?;
+                }
+                if separator != 0 {
+                    text.push(' ');
+                }
+                text.push_str(segment);
+            }
+            Ok(text)
+        }
+    }
+
+    fn paths() -> io::Result<(std::path::PathBuf, std::path::PathBuf)> {
+        let mut args = env::args_os().skip(1);
+        match (args.next(), args.next(), args.next(), args.next()) {
+            (Some(dll), Some(model), Some(backend), None) if backend == "parakeet" => Ok((
+                checked_path(Path::new(&dll))?,
+                checked_path(Path::new(&model))?,
+            )),
+            _ => Err(invalid_input(
+                "usage: utterlane-speech-worker <absolute bundled DLL> <absolute checked local GGUF> parakeet",
+            )),
+        }
+    }
+
+    pub(super) fn run() -> ExitCode {
+        let mut output = match protocol_output() {
+            Ok(output) => output,
+            Err(error) => {
+                diagnostic(&error);
+                return ExitCode::FAILURE;
+            }
+        };
+        let startup = (|| {
+            let (dll, model) = paths()?;
+            Ok((Api::load(Library::load(&dll)?)?, model))
+        })();
+        let (api, model) = match startup {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = report_error(&mut output, &error);
+                return ExitCode::FAILURE;
+            }
+        };
+        let session = match Session::open(&api, &model) {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = report_error(&mut output, &error);
+                return ExitCode::FAILURE;
+            }
+        };
+        let result = serve(&mut io::stdin().lock(), &mut output, |request, output| {
+            session.decode(request, output)
+        });
+        match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                if error.kind() != io::ErrorKind::BrokenPipe {
+                    diagnostic(&error);
+                }
+                ExitCode::FAILURE
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::process::Command;
+
+        #[test]
+        fn protocol_pipe_isolates_native_stdout() {
+            const CHILD: &str = "UTTERLANE_TEST_STDOUT_CHILD";
+            if env::var_os(CHILD).is_some() {
+                unsafe extern "C" {
+                    fn puts(text: *const c_char) -> c_int;
+                    fn fflush(stream: Handle) -> c_int;
+                }
+
+                let mut output = protocol_output().unwrap();
+                unsafe {
+                    assert!(puts(c"native diagnostic".as_ptr()) >= 0);
+                    assert_eq!(fflush(ptr::null_mut()), 0);
+                }
+                writeln!(io::stdout().lock(), "Win32 diagnostic").unwrap();
+                output.write_all(b"protocol\n").unwrap();
+                return;
+            }
+
+            let result = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "windows::tests::protocol_pipe_isolates_native_stdout",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8(result.stdout).unwrap();
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            assert!(result.status.success(), "{stdout}\n{stderr}");
+            assert!(stdout.ends_with("protocol\n"), "{stdout}");
+            for diagnostic in ["native diagnostic", "Win32 diagnostic"] {
+                assert!(!stdout.contains(diagnostic), "{stdout}");
+                assert!(stderr.contains(diagnostic), "{stderr}");
+            }
+        }
+
+        #[test]
+        #[ignore = "requires the pinned local Windows CPU CrispASR DLL; does not run inference"]
+        fn staged_dll_loads_and_resamples_without_model() {
+            let path = env::var_os("UTTERLANE_TEST_CRISPASR_DLL").unwrap();
+            let path = checked_path(Path::new(&path)).unwrap();
+            let api = Api::load(Library::load(&path).unwrap()).unwrap();
+            assert!(api.session_transcribe_chunked_lang.is_some());
+            let resampled = api.resample(&[0.25; 48_000], 48_000, 16_000).unwrap();
+            let center = unsafe { *resampled.as_ptr().add(8_000) };
+            assert!((center - 0.25).abs() < 0.001, "{center}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::protocol::*;
+
+    fn header(samples: u32, rate: u32, channels: u16, language_len: u8, mode: u8) -> Vec<u8> {
+        let mut bytes = samples.to_le_bytes().to_vec();
+        bytes.extend(rate.to_le_bytes());
+        bytes.extend(channels.to_le_bytes());
+        bytes.extend([language_len, mode]);
+        bytes
+    }
+
+    #[test]
+    fn repeated_requests_keep_utf8_payloads_and_modes_framed() {
+        let mut bytes = header(4, 48_000, 2, 2, 1);
+        bytes.extend(b"EN");
+        for sample in [i16::MIN, 0, 16_384, 16_384] {
+            bytes.extend(sample.to_le_bytes());
+        }
+        bytes.extend(header(1, 16_000, 1, 0, 0));
+        bytes.extend(0_i16.to_le_bytes());
+
+        let mut output = Vec::new();
+        let mut requests = 0;
+        serve(&mut bytes.as_slice(), &mut output, |request, output| {
+            requests += 1;
+            if requests == 1 {
+                assert_eq!(request.language, *b"en\0\0");
+                assert_eq!(request.rate, 48_000);
+                assert_eq!(request.resampled_count, 1);
+                assert_eq!(request.pcm, [-0.5, 0.5]);
+                assert!(request.progress);
+                let mut progress = Progress::new(output);
+                unsafe { on_progress(1, 2, progress.user_data()) };
+                assert!(progress.error.is_none());
+                Ok("café\noui".to_owned())
+            } else {
+                assert_eq!(request.language, [0; 4]);
+                assert_eq!(request.pcm, [0.0]);
+                assert!(!request.progress);
+                Ok(String::new())
+            }
+        })
+        .unwrap();
+        assert_eq!(requests, 2);
+        assert_eq!(
+            output,
+            "READY 1\nPROGRESS 1 2\nTEXT 9\ncafé\nouiTEXT 0\n".as_bytes()
+        );
+    }
+
+    #[test]
+    fn malformed_headers_fail_before_reading_pcm() {
+        for bytes in [
+            header(32_000_001, 16_000, 1, 0, 0),
+            header(0, 16_000, 1, 0, 0),
+            header(1, 16_000, 0, 0, 0),
+            header(3, 16_000, 2, 0, 0),
+            header(1, 0, 1, 0, 0),
+            header(1, 384_001, 1, 0, 0),
+            header(32_000_000, 8_000, 1, 0, 0),
+            header(1, 16_000, 1, 1, 0),
+            header(1, 16_000, 1, 4, 0),
+            header(1, 16_000, 1, 0, 2),
+        ] {
+            let error = read_request(&mut bytes.as_slice()).err().unwrap();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn rejects_nonletters_in_language_before_reading_pcm() {
+        for code in [b"e\0", b"e1", b"\xc3\xa9"] {
+            let mut bytes = header(1, 16_000, 1, 2, 0);
+            bytes.extend(code);
+            let error = read_request(&mut bytes.as_slice()).err().unwrap();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn eof_only_succeeds_at_an_exchange_boundary() {
+        assert!(read_request(&mut [].as_slice()).unwrap().is_none());
+        let mut partial_pcm = header(1, 16_000, 1, 0, 0);
+        partial_pcm.push(42);
+        for mut bytes in [&[1][..], partial_pcm.as_slice()] {
+            let error = read_request(&mut bytes).err().unwrap();
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+    }
+
+    #[test]
+    fn downmixes_frames_crossing_the_input_buffer_boundary() {
+        let mut bytes = header(8193, 16_000, 3, 0, 0);
+        bytes.resize(12 + 8190 * 2, 0);
+        for sample in [i16::MIN, i16::MIN, i16::MIN] {
+            bytes.extend(sample.to_le_bytes());
+        }
+        let request = read_request(&mut bytes.as_slice()).unwrap().unwrap();
+        assert_eq!(request.pcm.len(), 2731);
+        assert_eq!(request.pcm[2729..], [0.0, -1.0]);
+    }
+
+    #[test]
+    fn only_full_transcription_above_thirty_seconds_requests_chunking() {
+        assert!(!use_chunked(false, 480_001));
+        assert!(!use_chunked(true, 480_000));
+        assert!(use_chunked(true, 480_001));
+    }
+
+    #[test]
+    fn oversized_or_failed_result_leaves_next_request_in_sync() {
+        let mut bytes = Vec::new();
+        for _ in 0..3 {
+            bytes.extend(header(1, 16_000, 1, 0, 0));
+            bytes.extend(0_i16.to_le_bytes());
+        }
+        let mut output = Vec::new();
+        let mut requests = 0;
+        serve(&mut bytes.as_slice(), &mut output, |_, _| {
+            requests += 1;
+            match requests {
+                1 => Err(DecodeError::Native(std::io::Error::other(
+                    "native decoder failure",
+                ))),
+                2 => Ok("x".repeat(1_048_577)),
+                _ => Ok("ok".to_owned()),
+            }
+        })
+        .unwrap();
+        assert_eq!(output, b"READY 1\nERROR\nERROR\nTEXT 2\nok");
+    }
+}
