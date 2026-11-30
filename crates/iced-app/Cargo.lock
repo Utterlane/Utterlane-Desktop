@@ -2530,7 +2530,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "platform-actions"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "arboard",
  "objc2 0.6.5",
@@ -3695,7 +3695,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "utterlane"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "ashpd",
  "embed-resource",
@@ -3733,7 +3733,7 @@ dependencies = [
 
 [[package]]
 name = "utterlane-desktop"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "capture-store",
  "chrono",
