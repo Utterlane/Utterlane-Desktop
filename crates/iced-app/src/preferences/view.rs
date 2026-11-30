@@ -429,7 +429,15 @@ impl Preferences {
                     );
             }
         }
-        card("App shortcuts", controls)
+        card("App shortcuts", controls
+            .push(heading("Double-press to discard a recording", 15))
+            .push(self.discard_key_control())
+            .push(hint("Press once to show the warning, then press again within two seconds to stop and discard only the active recording."))
+            .push(hint(if cfg!(windows) {
+                "With global shortcuts enabled and the HUD open, this also works outside Utterlane."
+            } else {
+                "This shortcut works while Utterlane has keyboard focus."
+            })))
     }
 
     fn models(&self) -> Pane<'_> {

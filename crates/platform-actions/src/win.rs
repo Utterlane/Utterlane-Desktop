@@ -370,6 +370,7 @@ pub fn insert_text(target: &Target, text: &str) -> Insertion {
 const TRAY_MESSAGE: u32 = WM_APP + 37;
 const EXIT_MESSAGE: u32 = WM_APP + 38;
 const REBIND_MESSAGE: u32 = WM_APP + 39;
+const DISCARD_KEY_MESSAGE: u32 = WM_APP + 40;
 
 // Reserve the replacement before releasing the old shortcut. Two IDs per command let both coexist during that transaction.
 struct Hotkeys {
@@ -656,6 +657,57 @@ struct Dispatch {
     pending: Arc<Mutex<Mailbox>>,
     taskbar_created: u32,
     tray_enabled: bool,
+    discard: Option<DiscardKeyHook>,
+}
+
+struct DiscardKeyHook {
+    handle: HHOOK,
+    key: u32,
+    generation: u32,
+    down: bool,
+}
+
+impl Drop for DiscardKeyHook {
+    fn drop(&mut self) {
+        unsafe { UnhookWindowsHookEx(self.handle) };
+    }
+}
+
+unsafe extern "system" fn discard_key_hook(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let event = unsafe { &*(data as *const KBDLLHOOKSTRUCT) };
+        let _ = DISPATCH.try_with(|slot| {
+            let Ok(mut slot) = slot.try_borrow_mut() else { return };
+            let Some(dispatch) = slot.as_mut() else { return };
+            let Some(hook) = &mut dispatch.discard else { return };
+            if event.vkCode != hook.key || event.flags & LLKHF_INJECTED != 0 {
+                return;
+            }
+            match message as u32 {
+                WM_KEYUP | WM_SYSKEYUP => hook.down = false,
+                WM_KEYDOWN if !std::mem::replace(&mut hook.down, true) => {
+                    let outside_workspace = unsafe {
+                        let mut process = 0;
+                        GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
+                        process != 0 && process != GetCurrentProcessId()
+                    };
+                    let modified = [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+                        .into_iter()
+                        .any(|key| unsafe { GetAsyncKeyState(i32::from(key)) < 0 });
+                    if outside_workspace && !modified {
+                        dispatch.sender.send(PlatformEvent::RecordingDiscard {
+                            generation: hook.generation,
+                            key: hook.key as u16,
+                        });
+                    }
+                }
+                WM_SYSKEYDOWN => hook.down = true,
+                _ => (),
+            }
+        });
+    }
+    // The foreign app retains its ordinary keyboard input. No other key event is retained or forwarded by Utterlane.
+    unsafe { CallNextHookEx(null_mut(), code, message, data) }
 }
 
 struct Rebind {
@@ -667,10 +719,11 @@ struct Rebind {
 #[derive(Default)]
 struct Mailbox {
     request: Option<Rebind>,
+    discard_request: Option<Option<(u16, u32)>>,
     closed: bool,
 }
 
-// RegisterHotKey targets our own hidden window. The receiver only queues discrete configured shortcuts/tray commands; there is no keyboard hook.
+// Ordinary shortcuts use RegisterHotKey. The pass-through discard-key observer only exists while a live HUD can display its warning.
 thread_local! { static DISPATCH: RefCell<Option<Dispatch>> = const { RefCell::new(None) }; }
 
 fn emit(intent: Intent) {
@@ -774,6 +827,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
             }
         }),
+        DISCARD_KEY_MESSAGE => DISPATCH.with_borrow_mut(|state| {
+            if let Some(state) = state {
+                let request = state.pending.lock().unwrap_or_else(|error| error.into_inner())
+                    .discard_request.take();
+                let Some(binding) = request else { return };
+                state.discard.take();
+                let Some((key, generation)) = binding else { return };
+                let handle = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(discard_key_hook), GetModuleHandleW(null()), 0) };
+                if handle.is_null() {
+                    state.sender.send(PlatformEvent::RecordingDiscardUnavailable(generation));
+                } else {
+                    state.discard = Some(DiscardKeyHook {
+                        handle, key: u32::from(key), generation,
+                        down: unsafe { GetAsyncKeyState(i32::from(key)) < 0 },
+                    });
+                }
+            }
+        }),
         TRAY_MESSAGE if wp == 1 => match lp as u32 {
             WM_LBUTTONUP => emit(Intent::Restore),
             WM_RBUTTONUP => tray_menu(hwnd),
@@ -808,6 +879,7 @@ pub struct PlatformActions {
     worker: Option<JoinHandle<io::Result<()>>>,
     shortcuts_enabled: bool,
     pending: Arc<Mutex<Mailbox>>,
+    requested_discard: Option<(u16, u32)>,
 }
 
 impl PlatformActions {
@@ -862,6 +934,7 @@ impl PlatformActions {
                 worker: Some(worker),
                 shortcuts_enabled: options.shortcuts,
                 pending,
+                requested_discard: None,
             }),
             Err(_) => Err(worker
                 .join()
@@ -869,6 +942,24 @@ impl PlatformActions {
                 .err()
                 .unwrap_or_else(|| io::Error::other("platform actions did not start"))),
         }
+    }
+
+    /// Observe only the selected unmodified key while the live HUD can give a confirmation warning.
+    pub fn watch_recording_discard(&mut self, binding: Option<(u16, u32)>) -> io::Result<()> {
+        if !self.shortcuts_enabled || self.requested_discard == binding {
+            return Ok(());
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|error| error.into_inner());
+        if pending.closed {
+            return Err(io::Error::other("Shortcut service stopped"));
+        }
+        let previous = pending.discard_request.replace(binding);
+        if unsafe { PostMessageW(self.window as HWND, DISCARD_KEY_MESSAGE, 0, 0) } == 0 {
+            pending.discard_request = previous;
+            return Err(io::Error::last_os_error());
+        }
+        self.requested_discard = binding;
+        Ok(())
     }
 
     /// A failed edit leaves the existing registration active. Serialize settings requests on a controller worker; never use unacknowledged edits to refresh the displayed shortcut.
@@ -990,6 +1081,7 @@ fn run(
             pending: pending.clone(),
             tray_enabled: options.tray,
             taskbar_created,
+            discard: None,
         }));
         let tray_available = taskbar_created != 0 && tray_icon(hwnd, NIM_ADD);
         let report = Availability {

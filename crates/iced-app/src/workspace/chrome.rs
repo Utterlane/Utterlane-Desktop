@@ -328,9 +328,13 @@ pub fn shell<'a, M: Clone + 'a>(
     } else {
         viewport.into()
     };
-    let pane = column![toolbar(s, l, c).map(map), page]
-        .width(Fill)
-        .height(Fill);
+    let mut pane = column![toolbar(s, l, c).map(map)].width(Fill).height(Fill);
+    if let Some(warning) = &s.discard_warning {
+        pane = pane.push(container(text(warning).size(14).color(c.warning))
+            .width(Fill)
+            .padding([9, 13]));
+    }
+    let pane = pane.push(page);
     let root: Element<M> = if l.sidebar > 0. && !l.drawer {
         row![sidebar(s, l, c).map(map), pane]
             .width(Fill)

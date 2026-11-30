@@ -27,6 +27,34 @@ impl DecodeResources {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum DiscardKey {
+    Off,
+    #[default]
+    Escape,
+    F8,
+    F9,
+    F10,
+    F11,
+}
+
+impl DiscardKey {
+    pub const OPTIONS: [Self; 6] = [Self::Off, Self::Escape, Self::F8, Self::F9, Self::F10, Self::F11];
+}
+
+impl std::fmt::Display for DiscardKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Off => "Off",
+            Self::Escape => "Esc",
+            Self::F8 => "F8",
+            Self::F9 => "F9",
+            Self::F10 => "F10",
+            Self::F11 => "F11",
+        })
+    }
+}
+
 /// `None` follows the system default for this source kind. An output is never silently replaced by a microphone.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -58,6 +86,7 @@ pub struct Settings {
     pub auto_paste: bool,
     pub background_jobs: u8,
     pub decoder_resources: DecodeResources,
+    pub discard_key: DiscardKey,
     /// Preserve the original setting name and existing users' transcript opt-out.
     pub keep_history: bool,
     #[serde(default)]
@@ -99,6 +128,7 @@ impl Default for Settings {
             auto_paste: true,
             background_jobs: 1,
             decoder_resources: DecodeResources::default(),
+            discard_key: DiscardKey::default(),
             keep_history: true,
             text_retention: RetentionWindow::ThirtyDays,
             keep_audio: true,

@@ -100,6 +100,7 @@ pub struct ViewState {
     pub can_stop: bool,
     pub can_start: bool,
     pub capture_status: String,
+    pub discard_warning: Option<String>,
     /// Only a Home-originating take belongs in this field.
     pub home_text: String,
     pub home_height: f32,
@@ -136,6 +137,7 @@ impl Default for ViewState {
             can_stop: false,
             can_start: false,
             capture_status: String::new(),
+            discard_warning: None,
             home_text: String::new(),
             home_height: transcript::LIVE_DEFAULT,
             home_finished: false,

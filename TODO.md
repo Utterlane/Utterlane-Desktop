@@ -100,6 +100,7 @@ The graphical entry point is [Utterlane 0.1.1](crates/iced-app/Cargo.toml). See 
 - [ ] Verify automatic copy and paste independently with a synthetic live take and a fully isolated clipboard and original field. Check both on, both off, one at a time, an unsupported target, and changing focus after Start. Windows clipboard-history exclusion may suppress clipboard manager notifications; verify the value directly in the owned session.
 - [ ] Qualify concurrent imports and live priority with a real local decoder on all three desktop platforms. Check queue order, repeated Start/Stop, memory with multiple loaded jobs, and the longest non-preemptible decoder window. The standalone WAV fallback with no packaged codec can only yield at whole-file recognition boundaries.
 - [ ] Listen to the built-in start and transcript-ready cues on each desktop platform, check custom WAV playback and disabled settings, and confirm output capture does not record the cues.
+- [ ] Verify double-press recording discard with a physical key on Windows while the original external editor stays focused. Check that holding the key, hiding the HUD, changing the binding, or starting another take cannot confirm. Qualify focused-workspace cancellation on macOS and Linux; they do not currently provide a background discard-key observer.
 
 **Checks to retain for each source release:** Record the passing evidence on the integrated candidate before publishing it. Physical capture, external insertion, other operating systems and installed builds require their own qualification.
 

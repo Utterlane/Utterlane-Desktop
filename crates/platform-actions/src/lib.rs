@@ -52,6 +52,8 @@ impl EventSink {
                     PlatformEvent::Action(intent) => intent,
                     PlatformEvent::HistoryPicker { .. } => Intent::Recents,
                     PlatformEvent::ShortcutStatus(_) => return,
+                    #[cfg(windows)]
+                    PlatformEvent::RecordingDiscard { .. } | PlatformEvent::RecordingDiscardUnavailable(_) => return,
                     #[cfg(target_os = "linux")]
                     PlatformEvent::TrayAvailable => return,
                 });
@@ -93,6 +95,10 @@ pub enum Intent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlatformEvent {
     Action(Intent),
+    #[cfg(windows)]
+    RecordingDiscard { generation: u32, key: u16 },
+    #[cfg(windows)]
+    RecordingDiscardUnavailable(u32),
     HistoryPicker {
         target: Option<Target>,
         pointer: Option<PointerAnchor>,

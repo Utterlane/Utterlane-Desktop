@@ -59,6 +59,48 @@ fn unconfigured_start_does_not_open_an_input_route() {
 }
 
 #[test]
+fn discard_shortcut_cannot_stop_a_different_live_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("fixture-crispasr.exe");
+    let model = dir.path().join("fixture.gguf");
+    fs::write(&engine, b"not executed by the fixture route").unwrap();
+    fs::write(&model, b"not loaded by the fixture route").unwrap();
+    Settings { engine: Some(engine), model: Some(model), ..Settings::default() }
+        .save(dir.path()).unwrap();
+    let session = Session::with_inputs(dir.path(), || Ok(vec!["Fixture mic".into()]), |_| {
+        panic!("discard must not publish clipboard text")
+    });
+    session.until(|event| matches!(event, Update::Ready));
+    let (released, release) = mpsc::channel();
+    let (done, drain) = mpsc::channel();
+    session.tx.send(Request::FixtureRoute(released, drain)).unwrap();
+    session.tx.send(Request::Start).unwrap();
+    let mut generation = None;
+    session.until(|event| {
+        if let Update::CaptureGeneration(Some(value)) = event {
+            generation = Some(value);
+        }
+        generation.is_some()
+    });
+    let generation = generation.unwrap();
+    session.tx.send(Request::DiscardActive(generation.wrapping_sub(1))).unwrap();
+    session.tx.send(Request::RefreshInputs).unwrap();
+    session.until(|event| match event {
+        Update::CaptureGeneration(current) => {
+            assert_eq!(current, Some(generation));
+            true
+        }
+        _ => false,
+    });
+    assert!(release.try_recv().is_err());
+    session.tx.send(Request::DiscardActive(generation)).unwrap();
+    release.recv_timeout(Duration::from_secs(2)).unwrap();
+    session.until(|event| matches!(event, Update::CaptureGeneration(None)));
+    done.send(()).unwrap();
+    assert!(recording::discover(dir.path()).unwrap().is_empty());
+}
+
+#[test]
 fn reselecting_speech_components_works_when_both_saved_paths_have_moved() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

@@ -72,6 +72,20 @@ impl fmt::Display for ResourceCount {
 }
 
 impl Preferences {
+    pub(crate) fn discard_key(&self) -> utterlane_desktop::settings::DiscardKey {
+        self.routes.confirmed.as_ref().map_or_else(Default::default, |prefs| prefs.discard_key)
+    }
+
+    pub(super) fn discard_key_control(&self) -> Element<'_, Message> {
+        use utterlane_desktop::settings::DiscardKey;
+        let options = if self.writable == Some(true) && self.routes.confirmed.is_some() {
+            DiscardKey::OPTIONS.as_slice()
+        } else {
+            &[]
+        };
+        pick_list(options, Some(self.discard_key()), |key| change(CapturePreference::DiscardKey(key))).into()
+    }
+
     pub(super) fn speech_resource_control(&self, threads: bool) -> Element<'_, Message> {
         use utterlane_desktop::settings::DecodeResources;
 

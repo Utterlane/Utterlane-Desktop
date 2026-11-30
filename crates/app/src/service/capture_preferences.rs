@@ -14,7 +14,7 @@ use utterlane_desktop::{
     transcription::EngineSelection,
 };
 #[cfg(any(test, feature = "workspace-ui"))]
-use utterlane_desktop::settings::DecodeResources;
+use utterlane_desktop::settings::{DecodeResources, DiscardKey};
 
 pub const MODES: [&str; 5] = ["Dictation", "Notes", "Meeting", "Lecture", "Agentic"];
 
@@ -44,6 +44,8 @@ pub enum CapturePreference {
     #[cfg(any(test, feature = "workspace-ui"))]
     SpeechProcessors(u16),
     #[cfg(any(test, feature = "workspace-ui"))]
+    DiscardKey(DiscardKey),
+    #[cfg(any(test, feature = "workspace-ui"))]
     CueEnabled(CueKind, bool),
     #[cfg(any(test, feature = "workspace-ui"))]
     CueFile(CueKind, Option<std::path::PathBuf>),
@@ -70,6 +72,8 @@ pub struct CapturePreferences {
     pub background_jobs: u8,
     #[cfg(any(test, feature = "workspace-ui"))]
     pub decoder_resources: DecodeResources,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub discard_key: DiscardKey,
     #[cfg(any(test, feature = "workspace-ui"))]
     pub start_cue: (bool, Option<std::path::PathBuf>),
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -422,6 +426,8 @@ impl Service {
             #[cfg(any(test, feature = "workspace-ui"))]
             decoder_resources: self.settings.decode_resources(),
             #[cfg(any(test, feature = "workspace-ui"))]
+            discard_key: self.settings.discard_key,
+            #[cfg(any(test, feature = "workspace-ui"))]
             start_cue: (self.settings.start_cue, self.settings.start_cue_file.clone()),
             #[cfg(any(test, feature = "workspace-ui"))]
             completion_cue: (self.settings.completion_cue, self.settings.completion_cue_file.clone()),
@@ -474,6 +480,8 @@ impl Service {
                 }
                 next.decoder_resources.processors = (value > 0).then_some(value);
             }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::DiscardKey(key) => next.discard_key = key,
             #[cfg(any(test, feature = "workspace-ui"))]
             CapturePreference::CueEnabled(kind, enabled) => match kind {
                 CueKind::Started => next.start_cue = enabled,

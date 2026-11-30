@@ -13,6 +13,7 @@ use std::{
 use utterlane_controller::service::{self, CaptureOrigin, RecordingSetup, Request, Row, Update};
 use utterlane_desktop::{app_data::AppData, notes::Destination, transcription::JobProgress};
 use workspace::{Action, Page};
+mod discard;
 
 const RECORDING_SETUP_CANCEL: &str = "recording-setup-cancel";
 const RECORDING_SETUP_OPEN: &str = "recording-setup-open";
@@ -437,6 +438,8 @@ pub struct App {
     hud: Option<window::Id>,
     hud_state: hud::State,
     animate_meter: bool,
+    capture_generation: Option<u32>,
+    discard_confirmation: discard::Confirmation,
     #[cfg(target_os = "macos")]
     mac_hud: Option<mac_hud::FloatingPanel>,
     settings: Option<window::Id>,
@@ -673,6 +676,8 @@ impl App {
                 hud: None,
                 hud_state: hud::State::default(),
                 animate_meter: hud::meter_animation_enabled(),
+                capture_generation: None,
+                discard_confirmation: discard::Confirmation::default(),
                 #[cfg(target_os = "macos")]
                 mac_hud: None,
                 settings: None,
@@ -811,7 +816,8 @@ impl App {
     fn subscriptions(&self) -> Subscription<Message> {
         let periodic = (self.transfer.is_some() || self.prefs.reminder_pending())
             .then_some(Duration::from_millis(120))
-            .or_else(|| self.hud_poll_period());
+            .or_else(|| self.hud_poll_period())
+            .or_else(|| self.discard_confirmation.deadline().map(|_| Duration::from_millis(120)));
         Subscription::batch([
             periodic.map_or_else(Subscription::none, |period| {
                 iced::time::every(period).map(|_| Message::Tick)
@@ -823,8 +829,10 @@ impl App {
             iced::event::listen_with(|event, _, id| match event {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                    repeat: false,
+                    modifiers,
                     ..
-                }) => Some(Message::Escape(id)),
+                }) if modifiers.is_empty() => Some(Message::Escape(id)),
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key,
                     modifiers,
@@ -1132,6 +1140,9 @@ impl App {
             }
         } else if self.hud == Some(id) {
             self.hud = None;
+            self.clear_discard_prompt();
+            #[cfg(windows)]
+            self.sync_discard_key();
         } else if id == self.main {
             return if self.workspace.can_tray && !self.quitting {
                 window::set_mode(self.main, window::Mode::Hidden)
@@ -1142,7 +1153,11 @@ impl App {
         window::close(id)
     }
     fn service_event(&mut self, event: Update) -> Task<Message> {
+        let previous_discard_key = self.prefs.discard_key();
         self.prefs.observe(&event);
+        if previous_discard_key != self.prefs.discard_key() {
+            self.clear_discard_prompt();
+        }
         match event {
             Update::Ready => self.send(Request::HourlyReminders(self.prefs.hourly_reminders())),
             Update::Guide => self.workspace.navigate(Page::Guide),
@@ -1293,6 +1308,12 @@ impl App {
                 self.workspace.can_stop = can_stop;
                 self.workspace.can_start = can_start;
                 self.workspace.capture_status = status;
+            }
+            Update::CaptureGeneration(generation) => {
+                if self.capture_generation != generation {
+                    self.capture_generation = generation;
+                    self.clear_discard_prompt();
+                }
             }
             Update::Catalog { completed, queue } => {
                 self.hud_state.catalog(&queue);
@@ -1503,6 +1524,22 @@ impl App {
             return Task::none();
         }
         let event = match event {
+            #[cfg(windows)]
+            PlatformEvent::RecordingDiscard { generation, key } => {
+                if self.hud.is_some() && self.capture_generation == Some(generation)
+                    && discard::virtual_key(self.prefs.discard_key()) == Some(key)
+                {
+                    return self.discard_pressed(generation);
+                }
+                return Task::none();
+            }
+            #[cfg(windows)]
+            PlatformEvent::RecordingDiscardUnavailable(generation) => {
+                if self.capture_generation == Some(generation) {
+                    self.platform_notice = "Global recording discard is unavailable. The shortcut works while Utterlane is focused.".into();
+                }
+                return Task::none();
+            }
             #[cfg(target_os = "linux")]
             PlatformEvent::TrayAvailable => {
                 self.workspace.can_tray = true;
@@ -1533,6 +1570,11 @@ impl App {
         Task::none()
     }
     fn tick(&mut self) -> Task<Message> {
+        if self.discard_confirmation.deadline().is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            self.clear_discard_prompt();
+            #[cfg(target_os = "macos")]
+            self.sync_mac_hud_presentation(false);
+        }
         if let Some(client) = &self.reminder_client {
             for (sequence, outcome) in client.results() {
                 self.prefs.reminder_result(sequence, outcome);
@@ -1568,6 +1610,8 @@ impl App {
             self.workspace.can_start = false;
             self.workspace.can_stop = false;
             self.workspace.active = false;
+            self.capture_generation = None;
+            self.clear_discard_prompt();
             self.hud_finishing = hud::Finishing::default();
             self.hud_state.catalog(&[]);
             self.workspace.imports_remaining = 0;
@@ -1587,6 +1631,30 @@ impl App {
             tasks.push(Task::done(Message::Tick));
         }
         Task::batch(tasks)
+    }
+
+    fn clear_discard_prompt(&mut self) {
+        self.discard_confirmation.clear();
+        self.workspace.discard_warning = None;
+    }
+
+    fn discard_pressed(&mut self, generation: u32) -> Task<Message> {
+        use utterlane_desktop::settings::DiscardKey;
+        let key = self.prefs.discard_key();
+        if self.capture_generation != Some(generation) || key == DiscardKey::Off {
+            self.clear_discard_prompt();
+        } else if self.discard_confirmation.press(generation, std::time::Instant::now()) {
+            self.clear_discard_prompt();
+            self.send(Request::DiscardActive(generation));
+        } else {
+            self.workspace.discard_warning = Some(format!(
+                "Press {} twice to stop & discard this recording. Press again to confirm.",
+                key.to_string().to_uppercase(),
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        self.sync_mac_hud_presentation(false);
+        self.sync_hud()
     }
     fn pick(&self, kind: Pick) -> Task<Message> {
         let Some(runtime) = &self.runtime else {
@@ -1938,6 +2006,14 @@ impl App {
                 }
             }
             Message::Key(id, key, mods) => {
+                if mods.is_empty()
+                    && (id == self.main || self.hud == Some(id))
+                    && self.prefs.discard_key() != utterlane_desktop::settings::DiscardKey::Escape
+                    && discard::named(self.prefs.discard_key()).is_some_and(|expected| key == keyboard::Key::Named(expected))
+                    && let Some(generation) = self.capture_generation
+                {
+                    return self.discard_pressed(generation);
+                }
                 if let Some(task) = self.hud_key(id,&key,mods) { return task; }
                 if key == keyboard::Key::Named(keyboard::key::Named::Tab) {
                     if self.quit_dialog == Some(id) {
@@ -1988,6 +2064,17 @@ impl App {
             Message::Escape(id) => {
                 if let Some(task) = self.dismiss_hud_scale_menu(id) {
                     return task;
+                }
+                if id == self.main && self.workspace.close_drawer() {
+                    return Task::none();
+                }
+                if (id == self.main || self.hud == Some(id))
+                    && self.prefs.discard_key() == utterlane_desktop::settings::DiscardKey::Escape
+                    && self.recovery.confirming.is_none()
+                    && self.detail.is_none()
+                    && let Some(generation) = self.capture_generation
+                {
+                    return self.discard_pressed(generation);
                 }
                 if self.settings == Some(id) && (self.prefs.cancel_model_import() || self.prefs.cancel_hotkey()) {
                 } else if id != self.main {
@@ -2157,6 +2244,12 @@ impl App {
                 self.send(Request::Open(id));
             }
             Message::Closed(id) => {
+                if self.hud == Some(id) {
+                    self.hud = None;
+                    self.clear_discard_prompt();
+                    #[cfg(windows)]
+                    self.sync_discard_key();
+                }
                 if self
                     .after_close
                     .as_ref()

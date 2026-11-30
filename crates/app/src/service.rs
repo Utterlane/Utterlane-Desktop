@@ -63,6 +63,8 @@ pub enum CaptureOrigin {
 }
 
 pub enum Request {
+    #[cfg(any(test, feature = "workspace-ui"))]
+    DiscardActive(u32),
     #[cfg(test)]
     FixtureRoute(Sender<()>, Receiver<()>),
     #[cfg(test)]
@@ -167,6 +169,8 @@ enum SpeechChange {
 }
 
 pub enum Update {
+    #[cfg(any(test, feature = "workspace-ui"))]
+    CaptureGeneration(Option<u32>),
     /// Explicit, current-process access only. Contains take identifiers/titles, never transcript previews.
     #[cfg(any(test, feature = "workspace-ui"))]
     SessionResults(Vec<(String, String)>),
@@ -460,6 +464,7 @@ pub(crate) fn run_with_platform(
         thread::spawn(move || {
             for work in stop_rx {
                 let id = work.id.clone();
+                let discarded = work.discard;
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.finish(&root)));
                 let done = result.unwrap_or_else(|_| Stopped {
@@ -470,6 +475,7 @@ pub(crate) fn run_with_platform(
                     archive_ready: false,
                     primary_ready: false,
                     takes: vec![],
+                    discarded,
                     notices: vec![
                         "Capture finalization failed. Review the private journals on relaunch."
                             .into(),
@@ -558,6 +564,7 @@ pub(crate) fn run_with_platform(
         meter: RecordingAwareness::default(),
         hourly_reminders: true,
         capture: None,
+        capture_generation: 0,
         capture_ready: false,
         #[cfg(test)]
         fixture_routes: VecDeque::new(),
@@ -673,6 +680,7 @@ pub(crate) fn run_with_platform(
 }
 
 struct Service {
+    capture_generation: u32,
     workspace: AppData,
     ui: Sender<Update>,
     tx: Sender<Request>,
@@ -757,6 +765,7 @@ struct StopWork {
     id: String,
     preferences: Option<capture_preferences::TakeSnapshot>,
     stopped_at: u64,
+    discard: bool,
 }
 
 struct Stopped {
@@ -768,6 +777,7 @@ struct Stopped {
     primary_ready: bool,
     takes: Vec<Take>,
     notices: Vec<String>,
+    discarded: bool,
 }
 
 impl StopWork {
@@ -781,10 +791,16 @@ impl StopWork {
             primary_ready: false,
             takes: vec![],
             notices: vec![],
+            discarded: self.discard,
         };
         let outcomes = match self.capture {
             Capture::Durable(mut handle) => {
-                done.archives = handle.take_archives();
+                let archives = handle.take_archives();
+                if !self.discard {
+                    done.archives = archives;
+                } else {
+                    drop(archives);
+                }
                 let monitor = handle.primary().and_then(|take| take.live_monitor());
                 let outcomes = handle.stop();
                 done.live_coverage = done.preferences.as_ref().and_then(|preferences| {
@@ -796,6 +812,9 @@ impl StopWork {
                 if handle.stop().into_iter().any(|route| route.result.is_err()) {
                     done.notices.push("Lecture ended with a source unavailable. No audio or captions were retained.".into());
                 }
+                if self.discard {
+                    done.notices.push("Recording discarded.".into());
+                }
                 return done;
             }
             #[cfg(test)]
@@ -804,6 +823,23 @@ impl StopWork {
                 return done;
             }
         };
+        if self.discard {
+            for track in outcomes {
+                let journal = track.journal_id;
+                if let Err(error) = recording::discard(root, &journal)
+                    && error.kind() != io::ErrorKind::NotFound
+                {
+                    done.notices.push(format!("Could not discard route {journal}: {error}. Check Recovery for any remaining audio."));
+                    if let Ok(take) = recording::inspect(root, &journal) && take.summary.is_some() {
+                        done.takes.push(take);
+                    }
+                }
+            }
+            if done.notices.is_empty() {
+                done.notices.push("Recording discarded.".into());
+            }
+            return done;
+        }
         if let Some(key) = self.key
             && outcomes.iter().all(|track| {
                 track.metadata_error.is_none()
@@ -1323,6 +1359,8 @@ impl Service {
             can_start: self.can_start(),
             status,
         });
+        #[cfg(any(test, feature = "workspace-ui"))]
+        self.send(Update::CaptureGeneration(self.capture.is_some().then_some(self.capture_generation)));
     }
     fn busy(&self, job: &str) -> bool {
         self.running.contains_key(job)
@@ -1915,6 +1953,10 @@ impl Service {
         Ok(())
     }
     fn stop(&mut self, transcribe: bool) -> io::Result<()> {
+        self.stop_capture(transcribe, false)
+    }
+
+    fn stop_capture(&mut self, transcribe: bool, discard: bool) -> io::Result<()> {
         let Some((id, handle)) = self.capture.take() else {
             return Ok(());
         };
@@ -1952,6 +1994,13 @@ impl Service {
         };
         self.delivery
             .caption((String::new(), warning.unwrap_or_default()), &self.ui);
+        if discard {
+            let job = format!("take-{id}");
+            #[cfg(any(test, feature = "workspace-ui"))]
+            self.send(Update::HomeDiscarded(job.clone()));
+            self.delivery.terminal(&job, true, &self.ui, self.copy);
+            self.job_speakers.remove(&job);
+        }
         self.finalizer
             .as_ref()
             .ok_or_else(|| problem("Stop worker unavailable"))?
@@ -1961,6 +2010,7 @@ impl Service {
                 id,
                 preferences,
                 stopped_at: history::now(),
+                discard,
             })
             .map_err(|_| {
                 problem("Finalization worker stopped. Review retained recovery journals.")
@@ -2004,7 +2054,26 @@ impl Service {
             primary_ready,
             takes,
             notices,
+            discarded,
         } = stopped;
+        if discarded {
+            let job = format!("take-{id}");
+            self.release_keys.remove(&job);
+            self.live_destinations.remove(&job);
+            if id.starts_with("notes-") && let Err(error) = notes::skip(self.root(), &id)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                self.notice(format!("Could not clear the discarded take’s Notes slot: {error}"));
+            }
+            for take in takes {
+                self.takes.insert(take.id.clone(), take);
+            }
+            for notice in notices {
+                self.notice(notice);
+            }
+            self.publish_recovery();
+            return Ok(());
+        }
         if archive_ready {
             self.schedule_compression(&id, archives);
         }
@@ -2421,6 +2490,7 @@ impl Service {
             )?;
             self.delivery.started("", "Lecture", origin, None, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
             self.active_preferences = Some(preferences);
+            self.capture_generation = self.capture_generation.wrapping_add(1);
             self.capture = Some((String::new(), Capture::Lecture(handle)));
             self.publish_capture();
             return Ok(());
@@ -2437,6 +2507,7 @@ impl Service {
             self.delivery
                 .started(&id, &self.mode, origin, target, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
             self.active_preferences = Some(preferences);
+            self.capture_generation = self.capture_generation.wrapping_add(1);
             self.capture = Some((id, Capture::Fixture(released, drain)));
             self.publish_capture();
             return Ok(());
@@ -2536,6 +2607,7 @@ impl Service {
             }
         }
         self.active_preferences = Some(preferences);
+        self.capture_generation = self.capture_generation.wrapping_add(1);
         self.capture = Some((id, Capture::Durable(handle)));
         self.publish_capture();
         Ok(())
@@ -2672,6 +2744,12 @@ impl Service {
                 self.refresh_inputs()?;
             }
             Request::Stop => self.stop(true)?,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            Request::DiscardActive(generation) => {
+                if self.capture_generation == generation && self.settings.discard_key != utterlane_desktop::settings::DiscardKey::Off {
+                    self.stop_capture(false, true)?;
+                }
+            }
             Request::Toggle(target) => {
                 if self.capture.is_some() {
                     self.stop(true)?;

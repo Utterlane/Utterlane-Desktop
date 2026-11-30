@@ -31,6 +31,6 @@
 - [x] Introduce bounded background scheduling, verify live admission priority and record the human-approved Desktop–Mobile concurrency difference.
 - [x] Expose CrispASR thread and processor controls, verify explicit CLI parameters and omission under Auto, and carry the Start selection into the resident decoder.
 - [x] Wire confirmed-capture and result-ready cues and independent audio choices; verify synthetic cue duration and WAV validation. Native audible qualification is in `TODO.md`.
-- [ ] Wire the active-take-only double-press shortcut and HUD warning, then verify false positives, new takes, rebinding and keeps of earlier results.
+- [x] Wire the active-take-only double-press shortcut, HUD warning, and generation-validated discard. Verify the confirmation timing and stale-generation rejection; physical key coverage is in `TODO.md`.
 - [x] Fix live delivery and add General controls; verify the four preference combinations and target loss in controller/adapter regressions. Keep isolated OS-level readback in `TODO.md`.
 - [ ] Run integrated checks and a fresh whole-branch review.
