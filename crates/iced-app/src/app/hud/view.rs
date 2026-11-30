@@ -141,23 +141,30 @@ impl Widget<Message, Theme, Renderer> for Signal<'_> {
         }
         let step = bounds.width / count as f32;
         let frame = tree.state.downcast_ref::<Waveform>().frame(Instant::now());
-        for age in 0..count {
-            let Some(level) = frame.at_age(age) else { break };
-            let height = (bounds.height * level / 100.).max(1.);
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: Rectangle {
-                        x: bounds.x + bounds.width - step * (age as f32 + 0.5) - 1.,
-                        y: bounds.y + (bounds.height - height) * 0.5,
-                        width: 2.,
-                        height,
+        renderer.with_layer(bounds, |renderer| {
+            // At a fractional offset one column can enter on the right before the oldest column has left on the left.
+            for age in 0..=count {
+                let Some((offset, level)) = frame.column(age) else { break };
+                let x = bounds.x + bounds.width - step * (offset + 0.5) - 1.;
+                if x >= bounds.x + bounds.width || x + 2. <= bounds.x {
+                    continue;
+                }
+                let height = (bounds.height * level / 100.).max(1.);
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x,
+                            y: bounds.y + (bounds.height - height) * 0.5,
+                            width: 2.,
+                            height,
+                        },
+                        border: Border::default().rounded(1.),
+                        ..renderer::Quad::default()
                     },
-                    border: Border::default().rounded(1.),
-                    ..renderer::Quad::default()
-                },
-                Color::WHITE,
-            );
-        }
+                    Color::WHITE,
+                );
+            }
+        });
     }
 }
 
@@ -166,6 +173,41 @@ mod waveform_widget_tests {
     use super::*;
     use iced::advanced::{clipboard, renderer::Headless};
     use iced::{Font, Pixels, window::RedrawRequest};
+
+    #[test]
+    fn a_measured_peak_moves_between_columns_without_losing_height() {
+        let mut signal = Signal { sequence: 4, levels: &[0, 100, 0, 0], animate: true };
+        let mut tree = Tree::new(&signal as &dyn Widget<Message, Theme, Renderer>);
+        let size = Size::new(192., 22.);
+        let viewport = Rectangle::with_size(size);
+        let paint = |signal: &mut Signal<'_>, tree: &mut Tree| {
+            let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+            let node = signal.layout(tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+            signal.draw(
+                tree,
+                &mut renderer,
+                &theme(false),
+                &renderer::Style::default(),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &viewport,
+            );
+            let pixels = renderer.screenshot(Size::new(768, 88), 4., Color::BLACK);
+            pixels[20 * 768 * 4..21 * 768 * 4]
+                .chunks_exact(4)
+                .position(|pixel| pixel == [255, 255, 255, 255])
+                .expect("the measured peak must remain tall while it scrolls")
+        };
+
+        let initial = paint(&mut signal, &mut tree);
+        tree.state.downcast_mut::<Waveform>().observe(
+            5,
+            &[0, 100, 0, 0, 0],
+            Instant::now() - Duration::from_millis(60),
+        );
+        let between = paint(&mut signal, &mut tree);
+        assert!(initial - 12 < between && between < initial);
+    }
 
     #[test]
     fn visible_waveform_draws_measured_columns_and_requests_frames_only_until_settled() {
@@ -301,6 +343,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         let grip=hint(named_action_button(GRIP,button(grip).width(width).height(28).padding(0).style(button::text),
             Some(event(Event::Reveal))),"Drag or use arrows to move; Shift + arrows to resize");
         let w=&app.workspace;
+        let finishing = app.hud_finishing.visible(w.can_stop);
         let record = container(space()).width(14).height(14).style(move |t: &Theme| {
             shape(t.palette().danger, if w.can_stop { 3. } else { 7. })
         });
@@ -322,7 +365,12 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         } else {
             Signal { sequence: 0, levels: &[], animate: app.animate_meter }
         };
-        let wave=container(row![Element::new(signal),mode].align_y(Center).spacing(4))
+        let signal: Element<'_, Message> = if finishing.is_some() {
+            container(text("Transcribing").size(12).color(Color::WHITE)).center_x(Fill).into()
+        } else {
+            row![Element::new(signal), mode].align_y(Center).spacing(4).into()
+        };
+        let wave=container(signal)
             .padding([0,6]).width(Fill).height(28).align_y(Center).style(gradient_bar);
         let recents=icon!(include_bytes!("../../workspace/assets/history.svg").as_slice(),ink);
         let settings=icon!(include_bytes!("../../workspace/assets/settings.svg").as_slice(),ink);
@@ -335,11 +383,15 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         let mut body=column![bar];
         if app.hud_has_output() {
             let mut output=column![].spacing(4).padding([0,8]).width(Fill);
-            if w.active && !app.caption.trim().is_empty() {
+            if let Some(take) = finishing {
+                output = output.push(text(take.measurement()).size(12));
+            }
+            let caption = finishing.map_or_else(|| if w.active { app.caption.as_str() } else { "" }, |take| take.caption.as_str());
+            if !caption.trim().is_empty() {
                 let font=if w.mode=="Lecture"{18.}else{15.};
                 let line=1.4*font;
                 // Bottom-anchored native text layout keeps the newest two wrapped lines, including CJK, instead of guessing line breaks from character count.
-                output=output.push(container(scrollable(text(crate::caption::tail(&app.caption,512)).size(font)
+                output=output.push(container(scrollable(text(crate::caption::tail(caption,512)).size(font)
                     .line_height(iced::widget::text::LineHeight::Absolute(line.into())).width(Fill))
                     .anchor_bottom().height(Length::Shrink)).max_height(2.*line).clip(true));
             }

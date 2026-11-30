@@ -181,6 +181,12 @@ pub enum Update {
     #[cfg(any(test, feature = "workspace-ui"))]
     HomeDiscarded(String),
     HudLive(String, String),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    HudFinishing { id: String, caption: String },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    HudProgress { id: String, progress: local_asr::DecodeProgress, at: std::time::Instant },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    HudFinished(String),
     Meter {
         levels: Vec<u8>,
         #[cfg(any(test, feature = "workspace-ui"))]
@@ -375,8 +381,9 @@ fn source_title(job: &Job) -> String {
 
 pub(crate) fn live_view(status: &LiveStatus) -> (String, String) {
     let text = status
-        .latest
+        .tentative
         .as_ref()
+        .or(status.latest.as_ref())
         .map(|s| s.text.clone())
         .unwrap_or_default();
     let mut info = match status.phase {
@@ -393,6 +400,9 @@ pub(crate) fn live_view(status: &LiveStatus) -> (String, String) {
             .map(|e| format!("Live recognition failed: {e}"))
             .unwrap_or_else(|| "Live recognition stopped".into()),
     };
+    if status.tentative.is_some() {
+        info.insert_str(0, "Draft caption · ");
+    }
     if status.skipped_frames > 0 {
         info.push_str(&format!(
             " · {} audio frames skipped by live recognition",
@@ -599,6 +609,8 @@ pub(crate) fn run_with_platform(
     if let Err(e) = service.stop(false) {
         service.notice(e);
     }
+    #[cfg(windows)]
+    local_asr::resident::shutdown();
     drop(service.finalizer.take());
     let _ = finalizer.join();
     service.worker_completions();
@@ -1055,6 +1067,10 @@ impl Service {
         match Settings::load(self.root()) {
             Ok(settings) => {
                 self.settings = settings;
+                #[cfg(windows)]
+                local_asr::resident::select(self.settings.engine.is_none().then(|| self.settings.model.clone()).flatten());
+                #[cfg(windows)]
+                local_asr::resident::set_idle_minutes(self.settings.speech_model_idle());
                 self.writable = true;
             }
             Err(e) => self.notice(format!(
@@ -1165,7 +1181,13 @@ impl Service {
             ));
         }
         next.save(self.root())?;
+        #[cfg(windows)]
+        if self.settings.engine != next.engine || self.settings.model != next.model {
+            local_asr::resident::select(next.engine.is_none().then(|| next.model.clone()).flatten());
+        }
         self.settings = next;
+        #[cfg(windows)]
+        local_asr::resident::set_idle_minutes(self.settings.speech_model_idle());
         self.publish_options();
         self.publish_capture();
         self.publish_recovery();
@@ -1831,6 +1853,13 @@ impl Service {
             ));
         }
         let preferences = self.active_preferences.take().filter(|_| transcribe);
+        #[cfg(any(test, feature = "workspace-ui"))]
+        let finishing = preferences.as_ref().and_then(|prefs| {
+            (!id.is_empty() && prefs.selection.is_some()).then(|| Update::HudFinishing {
+                id: format!("take-{id}"),
+                caption: handle.caption().map(|(caption, _)| caption).unwrap_or_default(),
+            })
+        });
         let key = preferences
             .as_ref()
             .and_then(|_| self.release_keys.get(&format!("take-{id}")).cloned());
@@ -1863,6 +1892,10 @@ impl Service {
                 problem("Finalization worker stopped. Review retained recovery journals.")
             })?;
         self.finalizing += 1;
+        #[cfg(any(test, feature = "workspace-ui"))]
+        if let Some(finishing) = finishing {
+            self.send(finishing);
+        }
         self.publish_capture();
         Ok(())
     }
@@ -1897,6 +1930,8 @@ impl Service {
                 })
                 .and_then(|job| self.queue(job, cfg));
             if let Err(error) = enqueued {
+                #[cfg(any(test, feature = "workspace-ui"))]
+                self.send(Update::HudFinished(format!("take-{id}")));
                 self.delivery
                     .terminal(&format!("take-{id}"), false, &self.ui, self.copy);
                 self.job_speakers.remove(&format!("take-{id}"));
@@ -1905,6 +1940,8 @@ impl Service {
             self.publish_catalog();
             self.publish_recovery();
         } else {
+            #[cfg(any(test, feature = "workspace-ui"))]
+            self.send(Update::HudFinished(format!("take-{id}")));
             self.delivery
                 .terminal(&format!("take-{id}"), false, &self.ui, self.copy);
             self.job_speakers.remove(&format!("take-{id}"));
@@ -1922,6 +1959,10 @@ impl Service {
         Ok(())
     }
     fn tick(&mut self) {
+        #[cfg(windows)]
+        local_asr::resident::maintain(
+            self.capture.is_some() || self.finalizing > 0 || self.running.is_some() || !self.waiting.is_empty(),
+        );
         #[cfg(any(test, feature = "workspace-ui"))]
         self.delivery.flush_home_segments(&self.ui);
         self.expire_due();
@@ -1956,6 +1997,8 @@ impl Service {
         }
         if self.running.as_ref().is_some_and(|(_, w)| w.is_finished()) {
             let (id, w) = self.running.take().unwrap();
+            #[cfg(any(test, feature = "workspace-ui"))]
+            let completed_take = id.clone();
             let session_retry = self.session_retries.remove(&id).is_some();
             match w
                 .join()
@@ -1980,6 +2023,8 @@ impl Service {
             }
             self.publish_catalog();
             self.publish_recovery();
+            #[cfg(any(test, feature = "workspace-ui"))]
+            self.send(Update::HudFinished(completed_take));
         }
         if self.running.is_none()
             && let Some(id) = self.waiting.pop_front()
@@ -1991,13 +2036,27 @@ impl Service {
                     let store = self.store()?.clone();
                     let job = id.clone();
                     thread::Builder::new().name("utterlane-session-recovery".into()).spawn(move || store.recover_session_audio(&job, &v, &selection, source))
-                } else { match retry_policy {
-                    Some(policy) => self.store()?.spawn_with_retention(&id, v, policy),
-                    None => self.store()?.spawn(&id, v),
-                }});
+                } else {
+                    #[cfg(any(test, feature = "workspace-ui"))]
+                    if id.starts_with("take-") {
+                        let ui = self.ui.clone();
+                        let take = id.clone();
+                        return self.store()?.spawn_with_progress(&id, v, retry_policy, move |progress| {
+                            let _ = ui.send(Update::HudProgress {
+                                id: take.clone(), progress, at: std::time::Instant::now(),
+                            });
+                        });
+                    }
+                    match retry_policy {
+                        Some(policy) => self.store()?.spawn_with_retention(&id, v, policy),
+                        None => self.store()?.spawn(&id, v),
+                    }
+                });
             match started {
                 Ok(worker) => self.running = Some((id, worker)),
                 Err(e) => {
+                    #[cfg(any(test, feature = "workspace-ui"))]
+                    self.send(Update::HudFinished(id.clone()));
                     if self.session_retries.remove(&id).is_none() {
                         self.delivery.terminal(&id, false, &self.ui, self.copy);
                     }

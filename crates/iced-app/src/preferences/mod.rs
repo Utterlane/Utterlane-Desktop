@@ -57,6 +57,8 @@ pub enum Message {
     Theme(ThemeChoice),
     HudScale(u16),
     CollapseHud(bool),
+    OpenHudAtLaunch(bool),
+    StartAtSystemStartup(bool),
     HourlyReminders(bool),
     Reminder(ReminderAction),
     EditHotkey(Shortcut),
@@ -98,6 +100,7 @@ pub enum Effect {
     ClearDesktopReminder,
     ClearTestReminder,
     Close,
+    SetSystemStartup(bool),
     CopyDiagnostics(String),
     ExportDiagnostics(String),
     Request(Request),
@@ -135,8 +138,10 @@ pub struct Preferences {
     saved: Option<UiSettings>,
     ui_draft: Option<UiSettings>,
     writable: Option<bool>,
+    system_startup: Option<bool>,
     engine: Option<PathBuf>,
     bundled_engine: bool,
+    bundled_resident: bool,
     model: Option<PathBuf>,
     microphone: Option<String>,
     job_store: bool,
@@ -171,6 +176,8 @@ impl Preferences {
         Ok(Self {
             saved: UiSettings::read(root)?,
             bundled_engine: local_asr::bundled_executable().is_some(),
+            #[cfg(windows)]
+            bundled_resident: local_asr::resident::available(),
             ..Self::default()
         })
     }
@@ -189,6 +196,17 @@ impl Preferences {
 
     pub fn collapse_hud(&self) -> bool {
         self.ui_choice().collapse_hud
+    }
+
+    pub fn open_hud_at_launch(&self) -> bool {
+        self.saved.unwrap_or_default().open_hud_at_launch
+    }
+
+    pub fn set_system_startup(&mut self, result: io::Result<bool>) {
+        match result {
+            Ok(enabled) => self.system_startup = Some(enabled),
+            Err(error) => self.error = Some(format!("Could not change Windows startup: {error}")),
+        }
     }
 
     pub fn hourly_reminders(&self) -> bool {
@@ -416,6 +434,17 @@ impl Preferences {
                 let mut next = self.ui_choice();
                 next.collapse_hud = enabled;
                 return self.save_ui(next, root);
+            }
+            Message::OpenHudAtLaunch(enabled) => {
+                let mut next = self.ui_choice();
+                next.open_hud_at_launch = enabled;
+                return self.save_ui(next, root);
+            }
+            Message::StartAtSystemStartup(enabled) => {
+                self.require_write()?;
+                if self.system_startup.is_some() {
+                    return Ok(Effect::SetSystemStartup(enabled));
+                }
             }
             Message::HudScale(scale) => {
                 if !storage::SCALES.contains(&scale) {

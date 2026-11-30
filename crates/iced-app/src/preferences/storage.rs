@@ -35,6 +35,7 @@ pub(super) struct UiSettings {
     pub appearance: ThemeChoice,
     pub hud_percent: u16,
     pub collapse_hud: bool,
+    pub open_hud_at_launch: bool,
     pub hourly_reminders: bool,
     pub desktop_reminders: bool,
     #[serde(with = "hotkeys")]
@@ -47,6 +48,7 @@ impl Default for UiSettings {
             appearance: ThemeChoice::System,
             hud_percent: 100,
             collapse_hud: true,
+            open_hud_at_launch: true,
             hourly_reminders: true,
             desktop_reminders: false,
             bindings: platform_actions::Bindings::default(),

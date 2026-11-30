@@ -41,6 +41,7 @@ mod tests {
             root: Some(file.path().to_owned()),
             tray: false,
             shortcuts: false,
+            startup: false,
             help: false,
         });
         assert!(app.runtime.is_none());

@@ -264,6 +264,42 @@ impl Preferences {
             .into()
     }
 
+    pub(super) fn model_idle_view(&self) -> Element<'_, Message> {
+        #[derive(Clone, Copy, PartialEq)]
+        struct Idle(Option<u32>);
+        impl std::fmt::Display for Idle {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self.0 {
+                    Some(0) => f.write_str("Immediate"),
+                    Some(minutes @ 1..=59) => write!(f, "{minutes} min"),
+                    Some(minutes) => write!(f, "{} h", minutes / 60),
+                    None => f.write_str("Never"),
+                }
+            }
+        }
+        let available = self.bundled_resident && self.engine.is_none();
+        let Some(state) = &self.routes.confirmed else {
+            return hint("Waiting for speech model settings…");
+        };
+        let choices = if available && self.writable == Some(true) {
+            pick_list(
+                utterlane_desktop::settings::SPEECH_MODEL_IDLE_CHOICES.map(Idle),
+                Some(Idle(state.model_idle)),
+                |limit| change(CapturePreference::ModelIdle(limit.0)),
+            ).into()
+        } else {
+            hint(Idle(state.model_idle).to_string())
+        };
+        column![
+            choices,
+            hint(if available {
+                "For Parakeet with the bundled engine. The timer starts after recognition finishes."
+            } else {
+                "Your choice applies with a compatible bundled session worker. The command-line engine releases its model after each call."
+            })
+        ].spacing(6).into()
+    }
+
     pub(super) fn mode_options_view(&self) -> Element<'_, Message> {
         let Some(state) = &self.routes.confirmed else {
             return hint("Waiting for mode preferences…");

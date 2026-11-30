@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 import zlib
 
@@ -31,6 +32,7 @@ from owned_window import Driver, assert_private, desktop_name, until
 
 HOME = "Utterlane · Home"
 SETTINGS = "Utterlane · Settings"
+HUD = "Utterlane · Floating controls"
 RECORDING_SETUP = "Utterlane · Recording setup required"
 TAKE = "gui-recovery"
 WORDS = "Amber river meets silver lake"
@@ -124,6 +126,20 @@ def drive(name, pid, phase, directory, ocr):
 
         if phase.endswith("-setup"):
             return check_recording_setup(d, hwnd, phase.removesuffix("-setup"))
+        if phase.startswith("launch-"):
+            if phase.endswith("-on"):
+                hud = d.window(HUD)
+                d.capture(hud, HUD).save(directory / "hud.png")
+            else:
+                # Main is visible and the daemon can now complete startup callbacks. Check a bounded quiet period for an unwanted HUD.
+                deadline = time.monotonic() + 1.5
+                while time.monotonic() < deadline:
+                    for window in d.desktop.EnumDesktopWindows():
+                        if (win32process.GetWindowThreadProcessId(window)[1] == pid
+                                and win32gui.GetWindowText(window) == HUD):
+                            raise RuntimeError("HUD was created despite the saved off preference")
+                    time.sleep(0.1)
+            return
 
         # Only the displayed committed sentence and frame count witness recognition of this particular journal.
         evidence = ["Home", "Interrupted take", "20000 frames", "16000 Hz", "Engine and Models", WORDS, "Keep for later"]
@@ -182,6 +198,22 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         encoded = base64.b64encode(PROBE.encode("utf-16le")).decode()
         command = [shell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+    elif phase.startswith("launch-"):
+        data = directory / "workspace"
+        data.mkdir()
+        (data / "settings.json").write_text(json.dumps({
+            "onboarding_complete": True, "keep_history": False, "keep_audio": False,
+        }), encoding="utf-8")
+        preferences = {
+            "appearance": "dark" if phase in ("launch-normal-off", "launch-login-on") else "light",
+            "collapse_hud": False,
+        }
+        if phase.endswith("-off"):
+            preferences["open_hud_at_launch"] = False
+        (data / "ui-preferences.json").write_text(json.dumps(preferences), encoding="utf-8")
+        command = [exe, "--data-dir", data, "--no-shortcuts", "--no-tray"]
+        if phase.startswith("launch-login-"):
+            command.append("--startup")
     elif phase.endswith("-setup"):
         data = directory / "workspace"
         data.mkdir()
@@ -232,7 +264,7 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         if list(data.glob("capture-*")) or any((data / "transcription-jobs").glob("*/job.json")):
             raise RuntimeError("Blocked recording produced a capture journal or speech job")
         print("SETUP opened the correct Settings section without opening a capture", flush=True)
-    elif phase != "probe":
+    elif phase != "probe" and not phase.startswith("launch-"):
         # Reviewing an item may take it out of the deferred set. Check persistence immediately after the defer action (in the driver) and check source integrity after ordinary close here.
         if journal.read_bytes() != original:
             raise RuntimeError(f"{phase}: interrupted PCM or committed transcript changed")
@@ -248,10 +280,12 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--self-test", action="store_true", help="exercise isolation, pixel capture, OCR, targeted click and close on an owned WinForms probe")
     mode.add_argument("exe", nargs="?", type=Path)
-    parser.add_argument("--recording-setup", action="store_true", help="exercise missing model and engine dialogs with an unavailable input")
+    journey = parser.add_mutually_exclusive_group()
+    journey.add_argument("--recording-setup", action="store_true", help="exercise missing model and engine dialogs with an unavailable input")
+    journey.add_argument("--launch", action="store_true", help="verify normal and login launch with the default/disabled HUD and the no-tray workspace fallback")
     args = parser.parse_args()
-    if args.self_test and args.recording_setup:
-        parser.error("--recording-setup needs an app executable")
+    if args.self_test and (args.recording_setup or args.launch):
+        parser.error("--recording-setup and --launch need an app executable")
     exe = args.exe.resolve() if args.exe else None
     if exe and not exe.is_file():
         parser.error(f"missing Iced executable: {exe}")
@@ -278,6 +312,8 @@ def main():
         phases = ["probe"] if args.self_test else ["light", "dark"]
         if args.recording_setup:
             phases = ["light-setup", "dark-setup"]
+        if args.launch:
+            phases = [f"launch-{kind}-{hud}" for kind in ("normal", "login") for hud in ("on", "off")]
         for phase in phases:
             try:
                 run_phase(exe, ocr, name, scratch, phase)

@@ -6,7 +6,9 @@ use crate::{
     vocabulary::Vocabulary,
 };
 use capture_store::{State, Store, Tail};
-use local_asr::{Cancellation, CrispAsr, MODEL_CATALOG, ModelArtifact, ModelKind, SpeakerSegment};
+use local_asr::{Cancellation, CrispAsr, DecodeProgress, MODEL_CATALOG, ModelArtifact, ModelKind, SpeakerSegment};
+
+type ProgressObserver = dyn Fn(DecodeProgress) + Send + Sync;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -814,7 +816,7 @@ impl JobStore {
 
     /// Blocking worker entry point. A duplicate concurrent run gets WouldBlock. A retry after publication simply reads the original result.
     pub fn run(&self, id: &str, vocabulary: &Vocabulary) -> io::Result<JobResult> {
-        self.run_inner(id, vocabulary, None, None)
+        self.run_inner(id, vocabulary, None, None, None)
     }
 
     pub fn run_with_retention(
@@ -824,7 +826,7 @@ impl JobStore {
         policy: RetentionPolicy,
     ) -> io::Result<JobResult> {
         policy.validate()?;
-        self.run_inner(id, vocabulary, Some(policy), None)
+        self.run_inner(id, vocabulary, Some(policy), None, None)
     }
 
     fn run_inner(
@@ -833,6 +835,7 @@ impl JobStore {
         vocabulary: &Vocabulary,
         requested: Option<RetentionPolicy>,
         session_model: Option<(&EngineSelection, SessionAudio)>,
+        progress: Option<&ProgressObserver>,
     ) -> io::Result<JobResult> {
         self.cancellation.check()?;
         let dir = self.directory(id)?;
@@ -975,9 +978,10 @@ impl JobStore {
                         .tempfile_in(&dir)?;
                     recovered.write_wav(wav.as_file_mut())?;
                     drop(recovered);
-                    let raw = engine
-                        .transcribe_wav(wav.path())
-                        .map_err(io::Error::other)?;
+                    let raw = match progress {
+                        Some(observe) => engine.transcribe_wav_with_progress(wav.path(), observe),
+                        None => engine.transcribe_wav(wav.path()),
+                    }.map_err(io::Error::other)?;
                     wav.close()?;
                     raw
                 };
@@ -1020,7 +1024,7 @@ impl JobStore {
     }
 
     pub fn recover_session_audio(&self, id: &str, vocabulary: &Vocabulary, selection: &EngineSelection, source: SessionAudio) -> io::Result<JobResult> {
-        self.run_inner(id, vocabulary, None, Some((selection, source)))
+        self.run_inner(id, vocabulary, None, Some((selection, source)), None)
     }
 
     /// Explicitly start a detached-from-capture worker. Retain the handle to receive its result or error; dropping a handle does not cancel a job.
@@ -1029,7 +1033,7 @@ impl JobStore {
         id: &str,
         vocabulary: Vocabulary,
     ) -> io::Result<JoinHandle<io::Result<JobResult>>> {
-        self.spawn_inner(id, vocabulary, None)
+        self.spawn_inner(id, vocabulary, None, None)
     }
 
     pub fn spawn_with_retention(
@@ -1039,7 +1043,21 @@ impl JobStore {
         policy: RetentionPolicy,
     ) -> io::Result<JoinHandle<io::Result<JobResult>>> {
         policy.validate()?;
-        self.spawn_inner(id, vocabulary, Some(policy))
+        self.spawn_inner(id, vocabulary, Some(policy), None)
+    }
+
+    /// Observe only actual decoder work in the final pass, never speculative or replayed live captions.
+    pub fn spawn_with_progress(
+        &self,
+        id: &str,
+        vocabulary: Vocabulary,
+        policy: Option<RetentionPolicy>,
+        observe: impl Fn(DecodeProgress) + Send + Sync + 'static,
+    ) -> io::Result<JoinHandle<io::Result<JobResult>>> {
+        if let Some(policy) = policy {
+            policy.validate()?;
+        }
+        self.spawn_inner(id, vocabulary, policy, Some(Box::new(observe)))
     }
 
     fn spawn_inner(
@@ -1047,12 +1065,13 @@ impl JobStore {
         id: &str,
         vocabulary: Vocabulary,
         policy: Option<RetentionPolicy>,
+        progress: Option<Box<ProgressObserver>>,
     ) -> io::Result<JoinHandle<io::Result<JobResult>>> {
         let store = self.clone();
         let id = id.to_owned();
         thread::Builder::new()
             .name("utterlane-transcription".into())
-            .spawn(move || store.run_inner(&id, &vocabulary, policy, None))
+            .spawn(move || store.run_inner(&id, &vocabulary, policy, None, progress.as_deref()))
     }
 
     /// Read optional labels for this job's retained raw result, without scanning, repairing, or starting a worker. An error here does not invalidate the separately readable plain result.

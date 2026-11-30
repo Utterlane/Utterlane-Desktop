@@ -125,6 +125,19 @@ fn local_model_storage_cancel_never_submits_and_a_choice_submits_once() {
 }
 
 #[test]
+fn open_hud_at_launch_defaults_on_and_remembers_being_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join(storage::FILE), br#"{"collapse_hud":false}"#).unwrap();
+    let mut prefs = Preferences::load(root).unwrap();
+    assert!(prefs.open_hud_at_launch());
+    prefs.update(Message::OpenHudAtLaunch(false), root).unwrap();
+    let reopened = Preferences::load(root).unwrap();
+    assert!(!reopened.open_hud_at_launch());
+    assert!(!reopened.collapse_hud());
+}
+
+#[test]
 fn appearance_and_hud_size_survive_restart_without_touching_controller_settings() {
     let dir = tempdir().unwrap();
     let root = dir.path();

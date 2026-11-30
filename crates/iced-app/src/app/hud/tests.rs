@@ -89,6 +89,7 @@ fn real_hud_grip_and_stop_are_separate_tab_stops_and_caption_layout_measures_wra
         root: Some(blocked.path().to_owned()),
         tray: false,
         shortcuts: false,
+        startup: false,
         help: false,
     });
     assert!(app.runtime.is_none());
@@ -222,4 +223,80 @@ fn real_hud_grip_and_stop_are_separate_tab_stops_and_caption_layout_measures_wra
         heights[0] < heights[1] && heights[1] - heights[0] <= 22.,
         "one or two caption lines: {heights:?}"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn ordinary_and_login_launches_both_follow_the_saved_hud_preference() {
+    for startup in [false, true] {
+        for open in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let mut prefs = crate::preferences::Preferences::load(root).unwrap();
+            if !open {
+                prefs
+                    .update(crate::preferences::Message::OpenHudAtLaunch(false), root)
+                    .unwrap();
+            }
+            let options = crate::launch::Options {
+                root: Some(root.to_owned()),
+                tray: false,
+                shortcuts: false,
+                startup,
+                help: false,
+            };
+            let (mut app, _unexecuted) = App::boot(&options);
+            let _unexecuted = app.update(Message::MainOpened(options));
+            assert_eq!(app.hud.is_some(), open);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_second_instance_reads_the_saved_preference_without_creating_an_unusable_hud() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut prefs = crate::preferences::Preferences::load(root).unwrap();
+    prefs.update(crate::preferences::Message::OpenHudAtLaunch(false), root).unwrap();
+    let options = crate::launch::Options {
+        root: Some(root.to_owned()),
+        tray: false,
+        shortcuts: false,
+        startup: false,
+        help: false,
+    };
+    let (first, _) = App::boot(&options);
+    assert!(first.runtime.is_some());
+    let (mut duplicate, _) = App::boot(&options);
+    assert!(duplicate.runtime.is_none());
+    assert!(!duplicate.prefs.open_hud_at_launch());
+    let _ = duplicate.update(Message::MainOpened(options));
+    assert!(duplicate.hud.is_none());
+}
+
+#[test]
+fn finalizing_hud_uses_the_newest_stopped_take_and_learns_from_measured_work() {
+    let mut finishing = Finishing::default();
+    let now = Instant::now();
+    finishing.start("take-first".into(), "older caption".into());
+    finishing.start("take-next".into(), "current caption".into());
+    finishing.finish("take-first");
+    finishing.progress("take-first", local_asr::DecodeProgress { completed: 3, total: 4 }, now);
+    assert_eq!(finishing.visible(false).unwrap().caption, "current caption");
+    assert!(finishing.visible(true).is_none());
+    assert_eq!(finishing.visible(false).unwrap().measurement(), "Time remaining unavailable");
+
+    finishing.progress("take-next", local_asr::DecodeProgress { completed: 1, total: 4 }, now);
+    assert_eq!(finishing.visible(false).unwrap().measurement(), "25% · Estimating time");
+    finishing.progress(
+        "take-next",
+        local_asr::DecodeProgress { completed: 2, total: 4 },
+        now + Duration::from_secs(4),
+    );
+    assert_eq!(finishing.visible(false).unwrap().measurement(), "50% · About 8 s left");
+    finishing.progress("take-next", local_asr::DecodeProgress::RESET, now);
+    assert_eq!(finishing.visible(false).unwrap().measurement(), "Time remaining unavailable");
+    finishing.finish("take-next");
+    assert!(finishing.visible(false).is_none());
 }

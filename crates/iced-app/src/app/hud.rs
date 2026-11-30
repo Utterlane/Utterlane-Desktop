@@ -3,6 +3,8 @@ use super::{App, Message};
 use iced::{Element, Point, Rectangle, Size, Task, Vector, keyboard, mouse, window};
 use std::time::{Duration, Instant};
 
+mod finishing;
+pub(super) use finishing::Finishing;
 mod view;
 mod waveform;
 pub(crate) use view::view;
@@ -240,7 +242,8 @@ impl App {
     }
 
     fn hud_has_output(&self) -> bool {
-        (self.workspace.active && (!self.caption.trim().is_empty() || !self.caption_status.is_empty()))
+        self.hud_finishing.visible(self.workspace.can_stop).is_some()
+            || (self.workspace.active && (!self.caption.trim().is_empty() || !self.caption_status.is_empty()))
             || self.warning.is_some()
             || self.reminder.is_some()
             || !self.overlaps.is_empty()
@@ -266,6 +269,7 @@ impl App {
         }
         let busy = self.workspace.can_stop
             || self.hud_state.finishing
+            || self.hud_finishing.visible(self.workspace.can_stop).is_some()
             || self.reminder.is_some()
             || !self.overlaps.is_empty()
             || self.hud_state.modes;
