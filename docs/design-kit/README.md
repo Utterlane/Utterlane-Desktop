@@ -91,7 +91,7 @@ Start from Home, the HUD or the recording shortcut; use the same take and state 
 
 HUD design target for this revision. Mobile’s [`WaveformButton.kt`](https://github.com/lrq3000/Utterlane/blob/ac53f2da37714af3a418e7598e92cdc08616e2bc/app/src/main/java/io/github/lrq3000/utterlane/ui/WaveformButton.kt) retains the latest 64 PCM levels and paints rounded white strokes. The browser uses sample animation; a production meter must represent actual capture. Desktop gives Stop its own control so moving or resizing the HUD cannot stop a take.
 
-The Iced waveform follows [Mobile’s separation of sampling and visual refresh](https://github.com/lrq3000/Utterlane/commit/79b1c2bc033269b23247b12d1df066b0240b0c2d). Desktop keeps 25 ms RMS measurements on the audio clock and scrolls between snapshots with interpolated columns from those measurements. Animation redraws only the visible HUD, at roughly 60 frames per second during a transition. It settles on a fixed snapshot and stops requesting frames at idle, on missing input, or when Windows animations are disabled.
+The Iced waveform follows [Mobile’s separation of sampling and visual refresh](https://github.com/lrq3000/Utterlane/commit/79b1c2bc033269b23247b12d1df066b0240b0c2d). Desktop keeps 25 ms RMS measurements on the audio clock and interpolates the horizontal scroll position between snapshots. Each measured bar retains its height as it moves; incoming and outgoing bars are clipped at the waveform edges. Animation redraws only the visible HUD, at roughly 60 frames per second during a transition. It settles on a fixed snapshot and stops requesting frames at idle, on missing input, or when Windows animations are disabled.
 
 | Surface | Approved mockup behavior | Native translation |
 | --- | --- | --- |

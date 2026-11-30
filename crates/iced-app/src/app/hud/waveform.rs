@@ -80,25 +80,17 @@ pub(super) struct Frame<'a> {
 }
 
 impl Frame<'_> {
-    pub(super) fn at_age(&self, age: usize) -> Option<f32> {
-        let position = self.point - age as f64;
-        if position < 1.0 || self.waveform.current.levels.is_empty() {
-            return None;
-        }
-        let before = position.floor() as u64;
-        let fraction = position.fract() as f32;
-        let level = |sequence| {
-            self.waveform.current.level(sequence).or_else(|| {
-                if self.moving {
-                    self.waveform.previous.level(sequence)
-                } else {
-                    None
-                }
-            })
-        };
-        let left = level(before)?;
-        let right = level(before + 1).unwrap_or(left);
-        Some(left + (right - left) * fraction)
+    /// A fixed measurement travels left as the audio clock advances. The newest column can start just beyond the right edge and enter through the clip.
+    pub(super) fn column(&self, age: usize) -> Option<(f32, f32)> {
+        let sequence = (self.point.ceil() as u64).checked_sub(age as u64)?;
+        let level = self.waveform.current.level(sequence).or_else(|| {
+            if self.moving {
+                self.waveform.previous.level(sequence)
+            } else {
+                None
+            }
+        })?;
+        Some(((self.point - sequence as f64) as f32, level))
     }
 }
 
@@ -115,15 +107,15 @@ mod tests {
 
         let halfway = waveform.frame(start + Duration::from_millis(60));
         assert!(halfway.moving);
-        assert_eq!(halfway.at_age(0), Some(70.0));
+        assert_eq!(halfway.column(0), Some((0.0, 70.0)));
         let between = waveform.frame(start + Duration::from_millis(30));
-        assert_eq!(between.at_age(0), Some(60.0));
-        assert_eq!(between.at_age(1), Some(40.0));
+        assert_eq!(between.column(0), Some((-0.5, 70.0)));
+        assert_eq!(between.column(1), Some((0.5, 50.0)));
 
         let done = waveform.frame(start + Duration::from_secs(1));
         assert!(!done.moving);
-        assert_eq!(done.at_age(0), Some(90.0));
-        assert_eq!(done.at_age(5), None);
+        assert_eq!(done.column(0), Some((0.0, 90.0)));
+        assert_eq!(done.column(5), None);
     }
 
     #[test]
@@ -133,15 +125,15 @@ mod tests {
         waveform.observe(2, &[10, 20], start);
         waveform.observe(4, &[10, 20, 30, 40], start);
         let now = start + Duration::from_millis(30);
-        assert_eq!(waveform.frame(now).at_age(0), Some(25.0));
+        assert_eq!(waveform.frame(now).column(0), Some((-0.5, 30.0)));
         waveform.observe(5, &[10, 20, 30, 40, 50], now);
-        assert_eq!(waveform.frame(now).at_age(0), Some(25.0));
+        assert_eq!(waveform.frame(now).column(0), Some((-0.5, 30.0)));
         waveform.observe(0, &[], now);
-        assert_eq!(waveform.frame(now).at_age(0), None);
+        assert_eq!(waveform.frame(now).column(0), None);
         assert!(!waveform.frame(now).moving);
 
         waveform.observe(1, &[15], now);
-        assert_eq!(waveform.frame(now).at_age(0), Some(15.0));
+        assert_eq!(waveform.frame(now).column(0), Some((0.0, 15.0)));
         assert!(!waveform.frame(now).moving);
     }
 
@@ -151,9 +143,9 @@ mod tests {
         let mut waveform = Waveform::new(true);
         waveform.observe(64, &[80; 64], start);
         waveform.observe(130, &[20, 30], start);
-        assert_eq!(waveform.frame(start).at_age(0), Some(30.0));
-        assert_eq!(waveform.frame(start).at_age(1), Some(20.0));
-        assert_eq!(waveform.frame(start).at_age(2), None);
+        assert_eq!(waveform.frame(start).column(0), Some((0.0, 30.0)));
+        assert_eq!(waveform.frame(start).column(1), Some((1.0, 20.0)));
+        assert_eq!(waveform.frame(start).column(2), None);
         assert!(!waveform.frame(start).moving);
     }
 
@@ -163,7 +155,7 @@ mod tests {
         let mut waveform = Waveform::new(true);
         waveform.observe(64, &[20; 64], start);
         waveform.observe(68, &[20; 64], start);
-        assert_eq!(waveform.frame(start).at_age(63), Some(20.0));
+        assert_eq!(waveform.frame(start).column(63), Some((63.0, 20.0)));
         assert!(!waveform.frame(start).moving);
     }
 
@@ -173,7 +165,7 @@ mod tests {
         let mut waveform = Waveform::new(false);
         waveform.observe(2, &[10, 20], start);
         waveform.observe(3, &[10, 20, 50], start);
-        assert_eq!(waveform.frame(start).at_age(0), Some(50.0));
+        assert_eq!(waveform.frame(start).column(0), Some((0.0, 50.0)));
         assert!(!waveform.frame(start).moving);
     }
 }
