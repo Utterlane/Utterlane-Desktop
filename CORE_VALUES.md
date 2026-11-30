@@ -49,6 +49,7 @@ including during long recordings and resource contention.
 - Minimize synchronous blocking, unnecessary dependencies, repeated computation,
   and data copying. Overlap capture, model preparation, transcription, and other
   independent work; keep expensive operations off the interactive path.
+- **Stay lightweight at idle.** Aim for under 0.01% CPU across Utterlane and its helpers when no work is running. Keep idle RAM low apart from the resident speech model, and unload it when the configured idle timeout expires, if enabled.
 - Protect timely microphone capture and interface interaction when background
   inference competes for CPU or memory. More concurrency is useful only if it
   improves the overall experience without starving essential work.
@@ -190,6 +191,7 @@ one or two actions at most, sharing should be one, etc).
 - Use clear setup guidance, sensible defaults, understandable status messages, and
   accessible, localized controls. Keep advanced tuning available without making
   it a prerequisite for ordinary use.
+- **Make Utterlane processes recognizable.** Give every process Utterlane launches its icon, including `utterlane-speech-worker.exe`, so users can identify it in graphical process managers. Omit the icon only if it materially increases resource use at launch or while running.
 - Base user interface and user experience decisions on typical and common user journeys,
   apply the pareto rule: aim to fulfill with minimal burden/user actions 80% of the
   users' common needs, but implement options to support the more advanced/customized
