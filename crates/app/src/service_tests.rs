@@ -1686,7 +1686,7 @@ fn copied_speech_model_is_published_only_after_validation() {
 }
 
 #[test]
-#[ignore = "run beside the qualified Windows audio codec"]
+#[ignore = "requires the packaged audio codec and matching libraries"]
 fn retained_rf64_uses_its_original_clock_for_session_recognition() {
     use std::io::Write;
     use utterlane_desktop::{retention, transcription::{JobResult, SessionAudio}, vocabulary::Vocabulary};
@@ -1720,7 +1720,7 @@ fn retained_rf64_uses_its_original_clock_for_session_recognition() {
 }
 
 #[test]
-#[ignore = "run beside the qualified Windows audio codec"]
+#[ignore = "requires the packaged audio codec and matching libraries"]
 fn compressed_stop_drains_on_quit_and_audio_only_history_reopens_in_its_actual_format() {
     use utterlane_desktop::{recording::tracks::release, retention::{self, AudioFormat}, transcription::JobResult};
     let dir = tempfile::tempdir().unwrap();
@@ -1768,7 +1768,7 @@ fn compressed_stop_drains_on_quit_and_audio_only_history_reopens_in_its_actual_f
 }
 
 #[test]
-#[ignore = "run beside the qualified Windows audio codec"]
+#[ignore = "requires the packaged audio codec and matching libraries"]
 fn failed_live_encoder_keeps_a_wav_in_history_without_waiting_for_recognition() {
     use utterlane_desktop::{recording::tracks::release, retention::{self, AudioFormat}};
     let scratch = tempfile::tempdir().unwrap();

@@ -907,7 +907,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the qualified Windows codec"]
+    #[ignore = "requires the packaged audio codec and matching libraries"]
     fn unsupported_aac_layout_preserves_every_lossless_frame() {
         use crate::{retention, settings::Settings};
         let temp = tempfile::tempdir().unwrap();
@@ -927,7 +927,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the qualified Windows codec"]
+    #[ignore = "requires the packaged audio codec and matching libraries"]
     fn overlapping_live_encoders_cannot_republish_a_discarded_take() {
         use crate::{retention, settings::Settings};
         let temp = tempfile::tempdir().unwrap();

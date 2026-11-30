@@ -20,7 +20,7 @@ cargo run --locked --manifest-path crates/iced-app/Cargo.toml
 
 This starts the `utterlane` Iced application. Add `--offline` before Cargo's `--manifest-path` when the pinned dependencies are already cached. To use a separate workspace, append `-- --data-dir "PATH/TO/PRIVATE-DIR"`. The recorder CLI below is a different executable. The [M4 ledger](TODO.md#m4-native-workspace-source-and-validation) records what has been verified through the graphical entry point. This is a source milestone; no downloadable application binary or installer is provided.
 
-For compressed media imports or explicit M4A recovery exports, [build the audio codec worker](native/audio-codec/README.md#build-and-exercise) and put it and its matching shared libraries beside the executable you run. The application does not search for a system installation of FFmpeg. Without the worker, supported PCM WAV imports and lossless recording remain available.
+For compressed media imports, explicit M4A recovery exports, or optional M4A compression of live History, [build the audio codec worker](native/audio-codec/README.md#build-and-exercise) and put it and its matching shared libraries beside the executable you run. In the graphical app on Windows, Linux and macOS, **Storage & privacy** offers compression for new live recordings when the local encode/decode check passes. WAV remains the default and the fallback. The application does not search for a system installation of FFmpeg.
 
 ## Native recorder and recovery CLI
 
