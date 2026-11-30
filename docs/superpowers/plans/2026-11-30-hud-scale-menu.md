@@ -14,6 +14,6 @@
 
 The actual grip must respond to right-click without dispatching a drag or a capture command. Keep Stop reachable with the menu open; clamp geometry near work-area edges. The next step comes from the saved preset even if a small monitor constrains the rendered scale.
 
-- [ ] Add regression checks for the grip routing, adjacent unequal presets, persisted choice, and both endpoints. Run them against the baseline.
-- [ ] Add the Iced context menu, shared preset step, and corresponding macOS contextual menu. Reuse normal HUD geometry and preference persistence.
-- [ ] Verify the Iced and platform suites and the isolated Windows HUD journey; record native evidence gaps. Commit the feature with the design-kit update.
+- [x] Add regression checks for the grip routing, adjacent unequal presets, persisted choice, and both endpoints. The baseline grip test failed on the missing right-click action.
+- [x] Add the Iced context menu, shared preset step, and corresponding macOS contextual menu. Reuse normal HUD geometry and preference persistence.
+- [x] Verify the Iced and platform suites, the isolated Windows launch journey, and menu input with the actual Iced view. Record remaining native checks in `TODO.md`: the private desktop did not sustain pointer input for the menu, and the macOS adapter received a host-side type check only.

@@ -27,6 +27,9 @@ pub(super) fn meter_animation_enabled() -> bool {
 }
 
 const GRIP: &str = "floating-controls-grip";
+const SCALE_UP: &str = "floating-controls-scale-up";
+const SCALE_DOWN: &str = "floating-controls-scale-down";
+const SCALE_MENU_HEIGHT: f32 = 68.;
 pub(super) const RECORD_ID: &str = "floating-controls-record";
 const GRACE: Duration = Duration::from_millis(350);
 
@@ -48,6 +51,9 @@ pub(crate) enum Event {
     Output(f32),
     ToggleModes,
     Mode(&'static str),
+    ToggleScaleMenu(bool),
+    DismissScaleMenu,
+    StepScale(bool),
     Area(Option<Rectangle>),
 }
 
@@ -82,6 +88,7 @@ pub(super) struct State {
     querying: bool,
     output: f32,
     modes: bool,
+    scale_menu: bool,
     finishing: bool,
 }
 
@@ -105,6 +112,7 @@ impl Default for State {
             querying: false,
             output: 0.,
             modes: false,
+            scale_menu: false,
             finishing: false,
         }
     }
@@ -275,11 +283,14 @@ impl App {
         if !self.hud_state.ready {
             return Task::none();
         }
-        let output = if self.hud_has_output() {
+        let mut output = if self.hud_has_output() {
             self.hud_state.output.max(24.)
         } else {
             0.
         };
+        if self.hud_state.scale_menu {
+            output += SCALE_MENU_HEIGHT;
+        }
         let now = Instant::now();
         let pref = self.prefs.hud_scale();
         if self.workspace.can_stop {
@@ -290,7 +301,8 @@ impl App {
             || self.hud_finishing.visible(self.workspace.can_stop).is_some()
             || self.reminder.is_some()
             || !self.overlaps.is_empty()
-            || self.hud_state.modes;
+            || self.hud_state.modes
+            || self.hud_state.scale_menu;
         let s = &mut self.hud_state;
         let mut tasks = Vec::new();
         if s.gesture.is_some() {
@@ -382,11 +394,15 @@ impl App {
                 s.hover_since = inside.then_some(now);
                 if !inside {
                     s.linger_until = now + GRACE;
+                    s.scale_menu = false;
                 }
             }
             Event::Keyboard(focused) => {
                 s.keyboard = focused;
                 s.linger_until = now + GRACE;
+                if !focused {
+                    s.scale_menu = false;
+                }
             }
             Event::Reveal => {
                 s.dot_press = false;
@@ -440,6 +456,7 @@ impl App {
             }
             Event::StartMove | Event::StartResize(_) => {
                 s.keyboard = false;
+                s.scale_menu = false;
                 s.gesture_last = now;
                 if let Event::StartResize(dir) = event {
                     s.gesture = Some(Gesture::Resize);
@@ -466,6 +483,7 @@ impl App {
                 }
             }
             Event::ToggleModes => {
+                s.scale_menu = false;
                 if !self.workspace.can_stop {
                     s.modes = !s.modes;
                 }
@@ -475,6 +493,38 @@ impl App {
                 if !self.workspace.can_stop {
                     return self.workspace_action(super::Action::Mode(mode.into()));
                 }
+            }
+            Event::ToggleScaleMenu(keyboard) => {
+                s.scale_menu = !s.scale_menu;
+                s.modes = false;
+                if keyboard {
+                    let target = if !s.scale_menu {
+                        GRIP
+                    } else if self.prefs.next_hud_scale(true).is_some() {
+                        SCALE_UP
+                    } else {
+                        SCALE_DOWN
+                    };
+                    return self.sync_hud().chain(iced::widget::operation::focus(target));
+                }
+            }
+            Event::DismissScaleMenu => {
+                s.scale_menu = false;
+            }
+            Event::StepScale(increase) => {
+                if !s.scale_menu {
+                    return Task::none();
+                }
+                s.scale_menu = false;
+                s.linger_until = now + GRACE;
+                let keyboard = s.keyboard;
+                let changed = self.step_hud_scale(increase);
+                let task = Task::batch([changed, self.sync_hud()]);
+                return if keyboard {
+                    task.chain(iced::widget::operation::focus(GRIP))
+                } else {
+                    task
+                };
             }
         }
         self.sync_hud()
@@ -519,6 +569,15 @@ impl App {
         if mods.control() || mods.alt() || mods.logo() {
             return None;
         }
+        if *key == Named::ContextMenu || (*key == Named::F10 && mods.shift()) {
+            return Some(iced::widget::operation::is_focused(GRIP).then(move |focused| {
+                if focused {
+                    Task::done(Message::HudEvent(id, Event::ToggleScaleMenu(true)))
+                } else {
+                    Task::none()
+                }
+            }));
+        }
         let step = match key {
             Named::ArrowUp => Vector::new(0., -12.),
             Named::ArrowDown => Vector::new(0., 12.),
@@ -535,5 +594,12 @@ impl App {
                 }
             }),
         )
+    }
+
+    pub(super) fn dismiss_hud_scale_menu(&mut self, id: window::Id) -> Option<Task<Message>> {
+        (self.hud == Some(id) && self.hud_state.scale_menu).then(|| {
+            self.hud_event(id, Event::DismissScaleMenu)
+                .chain(iced::widget::operation::focus(GRIP))
+        })
     }
 }

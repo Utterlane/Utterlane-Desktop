@@ -339,9 +339,12 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         let width=if size.width<=265. {24.} else {28.};
         let ink=app.theme().palette().text;
         let grip_icon=icon!(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-linecap="round" stroke-width="3.4" stroke-dasharray=".1 5" d="M9 6v13m6-13v13"/></svg>"#.as_slice(),ink);
-        let grip=mouse_area(container(grip_icon).center_x(Fill).center_y(Fill)).on_press(event(Event::StartMove)).interaction(mouse::Interaction::Grab);
+        let grip=mouse_area(container(grip_icon).center_x(Fill).center_y(Fill))
+            .on_press(event(Event::StartMove))
+            .on_right_press(event(Event::ToggleScaleMenu(false)))
+            .interaction(mouse::Interaction::Grab);
         let grip=hint(named_action_button(GRIP,button(grip).width(width).height(28).padding(0).style(button::text),
-            Some(event(Event::Reveal))),"Drag or use arrows to move; Shift + arrows to resize");
+            Some(event(Event::Reveal))),"Drag to move; right-click for size; Shift + arrows to resize");
         let w=&app.workspace;
         let finishing = app.hud_finishing.visible(w.can_stop);
         let record = container(space()).width(14).height(14).style(move |t: &Theme| {
@@ -381,6 +384,21 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             tool(restore,"Show main window",Some(Message::Restore),width),tool(close,"Hide floating controls",Some(Message::HideHud),width)]
             .padding([6,8]).width(Fill).height(state.current.map_or(40.,|f|f.bar)).align_y(Center);
         let mut body=column![bar];
+        if state.scale_menu {
+            let item = |name, label, increase| {
+                named_action_button(
+                    name,
+                    button(text(label).size(13)).width(Fill).height(28).style(button::secondary),
+                    app.prefs.next_hud_scale(increase).map(|_| event(Event::StepScale(increase))),
+                )
+            };
+            let menu = column![
+                item(SCALE_UP, "+ font size", true),
+                item(SCALE_DOWN, "- font size", false),
+            ].spacing(2).padding(4);
+            body = body.push(container(container(menu).width(150).style(container::rounded_box))
+                .height(SCALE_MENU_HEIGHT).padding([0, 8]));
+        }
         if app.hud_has_output() {
             let mut output=column![].spacing(4).padding([0,8]).width(Fill);
             if let Some(take) = finishing {
@@ -415,6 +433,10 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         }
         let paper=container(body).width(Fill).height(Fill).style(|t:&Theme|shape(t.extended_palette().secondary.base.color,18.)
             .border(Border::default().width(1).rounded(18).color(t.extended_palette().background.strong.color)));
+        let mut paper = mouse_area(paper);
+        if state.scale_menu {
+            paper = paper.on_press(event(Event::DismissScaleMenu));
+        }
         let mut layers=stack![paper];
         for (dir,rect,cursor) in edges(size) {
             let handle=mouse_area(space().width(rect.width).height(rect.height)).on_press(event(Event::StartResize(dir))).interaction(cursor);

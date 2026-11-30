@@ -160,6 +160,26 @@ fn appearance_and_hud_size_survive_restart_without_touching_controller_settings(
 }
 
 #[test]
+fn hud_menu_steps_through_saved_presets_without_wrapping() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut prefs = Preferences::load(root).unwrap();
+    for (current, down, up) in [
+        (50, None, Some(55)),
+        (100, Some(90), Some(120)),
+        (175, Some(150), Some(200)),
+        (300, Some(250), None),
+    ] {
+        prefs.update(Message::HudScale(current), root).unwrap();
+        assert_eq!(prefs.next_hud_scale(false), down);
+        assert_eq!(prefs.next_hud_scale(true), up);
+    }
+    let smaller = prefs.next_hud_scale(false).unwrap();
+    prefs.update(Message::HudScale(smaller), root).unwrap();
+    assert_eq!(Preferences::load(root).unwrap().hud_scale(), 2.5);
+}
+
+#[test]
 fn fallback_after_bad_load_never_replaces_unrecognized_or_broken_preferences() {
     for contents in [
         "{",

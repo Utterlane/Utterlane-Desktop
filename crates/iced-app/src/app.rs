@@ -1715,7 +1715,15 @@ impl App {
         Task::none()
     }
 
+    fn step_hud_scale(&mut self, increase: bool) -> Task<Message> {
+        match self.prefs.next_hud_scale(increase) {
+            Some(percent) => self.update(Message::Preferences(preferences::Message::HudScale(percent))),
+            None => Task::none(),
+        }
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
+        let prior_hud_scale = matches!(&message, Message::Preferences(_)).then(|| self.prefs.hud_scale());
         match message {
             Message::Idle => {}
             Message::MainOpened(options) => {
@@ -1837,6 +1845,9 @@ impl App {
                 }
             }
             Message::Escape(id) => {
+                if let Some(task) = self.dismiss_hud_scale_menu(id) {
+                    return task;
+                }
                 if self.settings == Some(id) && (self.prefs.cancel_model_import() || self.prefs.cancel_hotkey()) {
                 } else if id != self.main {
                     return self.close(id);
@@ -2219,6 +2230,11 @@ impl App {
                     }
                 }
             }
+        }
+        if prior_hud_scale.is_some_and(|prior| prior != self.prefs.hud_scale()) {
+            #[cfg(target_os = "macos")]
+            self.sync_mac_hud_scale();
+            return self.sync_hud();
         }
         Task::none()
     }

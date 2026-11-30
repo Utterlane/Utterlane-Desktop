@@ -192,7 +192,18 @@ fn real_hud_grip_and_stop_are_separate_tab_stops_and_caption_layout_measures_wra
             .as_slice(),
             [Message::HudStop]
         ));
+        let right = IcedEvent::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right));
+        let grip = mouse::Cursor::Available(Point::new(20., 20.));
+        assert!(matches!(
+            send(&right, None, grip).as_slice(),
+            [Message::HudEvent(_, Event::ToggleScaleMenu(false))]
+        ));
+        assert!(send(&right, None, mouse::Cursor::Available(Point::new(45., 20.))).is_empty());
         let press = IcedEvent::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        assert!(matches!(
+            send(&press, None, grip).as_slice(),
+            [Message::HudEvent(_, Event::StartMove)]
+        ));
         assert!(matches!(
             send(
                 &press,
@@ -223,6 +234,99 @@ fn real_hud_grip_and_stop_are_separate_tab_stops_and_caption_layout_measures_wra
         heights[0] < heights[1] && heights[1] - heights[0] <= 22.,
         "one or two caption lines: {heights:?}"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn selecting_a_hud_step_resizes_the_active_hud_and_saves_only_ui_preferences() {
+    use iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
+    use iced::{Font, Pixels, Renderer};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let (mut app, _unexecuted) = App::boot(&crate::launch::Options {
+        root: Some(root.to_owned()),
+        tray: false,
+        shortcuts: false,
+        startup: false,
+        help: false,
+    });
+    let id = window::Id::unique();
+    app.hud = Some(id);
+    app.hud_state.ready = true;
+    app.hud_state.next_area = Instant::now() + Duration::from_secs(5);
+    app.workspace.active = true;
+    app.workspace.can_stop = true;
+    app.caption = "A caption from the active take.".into();
+    let _ = app.sync_hud();
+    let before = app.hud_state.current.unwrap();
+    let _ = app.update(Message::HudEvent(id, Event::ToggleScaleMenu(false)));
+    let open = app.hud_state.current.unwrap();
+    assert!(open.rect.height > before.rect.height);
+    assert_eq!(open.rect.width, before.rect.width);
+
+    let click_in_menu = |app: &App, point: Point| {
+        let mut ui = view(app);
+        let mut tree = Tree::new(ui.as_widget());
+        let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+        let frame = app.hud_state.current.unwrap();
+        let size = Size::new(frame.rect.width / frame.scale, frame.rect.height / frame.scale);
+        let node = ui.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+        let bounds = Rectangle::with_size(size);
+        for dark in [false, true] {
+            ui.as_widget().draw(
+                &tree, &mut renderer, &theme(dark), &iced::advanced::renderer::Style::default(),
+                Layout::new(&node), mouse::Cursor::Unavailable, &bounds,
+            );
+        }
+        let mut messages = Vec::new();
+        for press in [true, false] {
+            let button = mouse::Button::Left;
+            let event = if press { mouse::Event::ButtonPressed(button) } else { mouse::Event::ButtonReleased(button) };
+            ui.as_widget_mut().update(
+                &mut tree, &iced::Event::Mouse(event), Layout::new(&node),
+                mouse::Cursor::Available(point), &renderer,
+                &mut clipboard::Null, &mut Shell::new(&mut messages),
+                &bounds,
+            );
+        }
+        messages
+    };
+    let messages = click_in_menu(&app, Point::new(65., 57.));
+    assert!(matches!(messages.as_slice(), [Message::HudEvent(_, Event::StepScale(true))]));
+    for message in messages {
+        let _ = app.update(message);
+    }
+    let after = app.hud_state.current.unwrap();
+    assert!(!app.hud_state.scale_menu);
+    assert!(after.rect.width > before.rect.width);
+    assert_eq!(after.scale, 1.2);
+    assert!(app.workspace.active && app.workspace.can_stop);
+    assert_eq!(app.caption, "A caption from the active take.");
+    assert_eq!(crate::preferences::Preferences::load(root).unwrap().hud_scale(), 1.2);
+
+    let _ = app.update(Message::HudEvent(id, Event::StepScale(true)));
+    assert_eq!(app.prefs.hud_scale(), 1.2, "ignore an action from a dismissed menu");
+    let _ = app.update(Message::HudEvent(id, Event::ToggleScaleMenu(false)));
+    let _ = app.update(Message::Escape(id));
+    assert!(!app.hud_state.scale_menu);
+    assert_eq!(app.hud, Some(id));
+
+    let path = root.join("ui-preferences.json");
+    let original = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"{").unwrap();
+    let _ = app.update(Message::Preferences(crate::preferences::Message::HudScale(300)));
+    assert_eq!(app.hud_scale(), 1.2);
+    std::fs::write(&path, original).unwrap();
+    let _ = app.update(Message::Preferences(crate::preferences::Message::RetryUi));
+    assert_eq!(app.hud_scale(), 3.);
+    assert_eq!(crate::preferences::Preferences::load(root).unwrap().hud_scale(), 3.);
+
+    let _ = app.update(Message::HudEvent(id, Event::ToggleScaleMenu(false)));
+    let disabled = click_in_menu(&app, Point::new(65., 57.));
+    assert!(!disabled.iter().any(|message| matches!(message, Message::HudEvent(_, Event::StepScale(_)))));
+    let smaller = click_in_menu(&app, Point::new(65., 86.));
+    assert!(matches!(smaller.as_slice(), [Message::HudEvent(_, Event::StepScale(false))]));
 }
 
 #[cfg(windows)]

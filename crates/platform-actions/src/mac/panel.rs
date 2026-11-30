@@ -10,8 +10,8 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSButton, NSControl, NSEvent, NSFloatingWindowLevel, NSResponder, NSScreen,
-    NSView, NSWindow, NSWindowStyleMask,
+    NSApplication, NSButton, NSControl, NSEvent, NSFloatingWindowLevel, NSMenu, NSMenuItem,
+    NSResponder, NSScreen, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, NSString, ns_string};
 use std::{io, sync::mpsc::Sender};
@@ -69,6 +69,28 @@ define_class!(
 );
 
 define_class!(
+    #[unsafe(super(HudButton))]
+    #[name = "UtterlaneHudMoveGrip"]
+    struct HudGrip;
+
+    impl HudGrip {
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            if let Some(window) = self.window() {
+                window.performWindowDragWithEvent(event);
+            }
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            if let Some(menu) = self.menu() {
+                NSMenu::popUpContextMenu_withEvent_forView(&menu, event, self);
+            }
+        }
+    }
+);
+
+define_class!(
     #[unsafe(super(NSObject))]
     #[name = "UtterlaneHudButtonTarget"]
     #[thread_kind = MainThreadOnly]
@@ -90,13 +112,23 @@ define_class!(
             }
             let _ = self.ivars().send(action);
         }
+
+        #[unsafe(method(utterlaneHudStepScale:))]
+        fn step_scale(&self, sender: &NSMenuItem) {
+            if sender.isEnabled() {
+                let _ = self.ivars().send(HudAction::StepScale(sender.tag() > 0));
+            }
+        }
     }
 );
 
 /// The workspace owns one panel, drains its actions, and supplies authoritative capture state. An explicit Restore action can focus the workspace; the panel itself never requests keyboard focus.
 pub struct MacHudPanel {
     window: Retained<HudWindow>,
+    content: Retained<NSView>,
+    grip: Retained<HudGrip>,
     buttons: Vec<Retained<HudButton>>,
+    scale_items: [Retained<NSMenuItem>; 2],
     status: Retained<NSTextField>,
     // AppKit controls do not retain their action target.
     _target: Retained<ButtonTarget>,
@@ -126,11 +158,37 @@ impl MacHudPanel {
         window.setMovableByWindowBackground(true);
         window.setIgnoresMouseEvents(false);
         window.setTitle(&NSString::from_str("Utterlane floating controls"));
-        let content = window
+        let window_content = window
             .contentView()
             .ok_or_else(|| io::Error::other("HUD content view unavailable"))?;
+        let content = NSView::initWithFrame(mtm.alloc(), NSRect::ZERO);
+        window_content.addSubview(&content);
         let target: Retained<ButtonTarget> =
             unsafe { msg_send![super(mtm.alloc::<ButtonTarget>().set_ivars(actions)), init] };
+        let grip: Retained<HudGrip> = unsafe {
+            msg_send![super(mtm.alloc::<HudGrip>().set_ivars(())), initWithFrame: NSRect::ZERO]
+        };
+        grip.setTitle(ns_string!("⠿"));
+        grip.setToolTip(Some(ns_string!("Drag to move; right-click for size")));
+        grip.setRefusesFirstResponder(true);
+        grip.sizeToFit();
+        let menu = NSMenu::new(mtm);
+        menu.setAutoenablesItems(false);
+        let scale_items = [(true, "+ font size"), (false, "- font size")].map(|(up, label)| {
+            // AppKit invokes the retained target above with this menu item as its sole argument.
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(), &NSString::from_str(label), Some(sel!(utterlaneHudStepScale:)),
+                    ns_string!(""),
+                )
+            };
+            item.setTag(isize::from(up));
+            unsafe { item.setTarget(Some(&target)) };
+            menu.addItem(&item);
+            item
+        });
+        unsafe { grip.setMenu(Some(&menu)) };
+        content.addSubview(&grip);
         let mut buttons = Vec::with_capacity(BUTTONS.len());
         for (index, &(action, title)) in BUTTONS.iter().enumerate() {
             // Only these NSButtons address the selector; ButtonTarget remains alive through window close.
@@ -155,7 +213,10 @@ impl MacHudPanel {
         content.addSubview(&status);
         Ok(Self {
             window,
+            content,
+            grip,
             buttons,
+            scale_items,
             status,
             _target: target,
             positioned: false,
@@ -173,54 +234,14 @@ impl MacHudPanel {
         self.status.setStringValue(&NSString::from_str(text));
     }
 
+    pub fn set_scale_actions(&self, up: bool, down: bool) {
+        self.scale_items[0].setEnabled(up);
+        self.scale_items[1].setEnabled(down);
+    }
+
     /// Show on the pointer's display at first use; preserve a user's drag on subsequent shows. Work in AppKit points throughout, including on mixed-scale displays.
-    pub fn show(&mut self, state: HudCaptureState) -> io::Result<()> {
-        let point = NSEvent::mouseLocation();
-        let mtm = main_thread()?;
-        let screen = self
-            .positioned
-            .then(|| self.window.screen())
-            .flatten()
-            .or_else(|| super::screen_at(&NSScreen::screens(mtm), point))
-            .ok_or_else(|| io::Error::other("Cannot locate a display for the floating controls"))?;
-        let area = screen.visibleFrame();
-        let old = self.window.frame();
-        let top_left = if self.positioned {
-            [old.origin.x, old.origin.y + old.size.height]
-        } else {
-            [point.x, point.y]
-        };
-        let sizes = self.buttons.iter().map(|button| {
-            let size = button.frame().size;
-            [size.width, size.height]
-        });
-        let status_height = self.status.frame().size.height;
-        let layout = PanelLayout::fit(
-            [
-                area.origin.x,
-                area.origin.y,
-                area.size.width,
-                area.size.height,
-            ],
-            top_left,
-            sizes,
-            status_height,
-        )
-        .ok_or_else(|| {
-            io::Error::other("The display work area cannot fit the floating controls")
-        })?;
-        let [x, y, width, height] = layout.frame;
-        self.window.setFrame_display(
-            NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)),
-            false,
-        );
-        for (button, [x, y]) in self.buttons.iter().zip(layout.buttons) {
-            button.setFrameOrigin(NSPoint::new(x, y));
-        }
-        self.status.setFrame(NSRect::new(
-            NSPoint::new(GAP, GAP),
-            NSSize::new(width - 2.0 * GAP, status_height),
-        ));
+    pub fn show(&mut self, state: HudCaptureState, scale: f64) -> io::Result<()> {
+        self.resize(scale)?;
         self.set_capture_state(state);
         if !self
             .window
@@ -243,6 +264,58 @@ impl MacHudPanel {
             ));
         }
         self.positioned = true;
+        Ok(())
+    }
+
+    pub fn resize(&self, scale: f64) -> io::Result<()> {
+        let point = NSEvent::mouseLocation();
+        let mtm = main_thread()?;
+        let screen = self
+            .positioned
+            .then(|| self.window.screen())
+            .flatten()
+            .or_else(|| super::screen_at(&NSScreen::screens(mtm), point))
+            .ok_or_else(|| io::Error::other("Cannot locate a display for the floating controls"))?;
+        let area = screen.visibleFrame();
+        let old = self.window.frame();
+        let top_left = if self.positioned {
+            [old.origin.x, old.origin.y + old.size.height]
+        } else {
+            [point.x, point.y]
+        };
+        let controls = std::iter::once(&**self.grip).chain(self.buttons.iter().map(|button| &**button));
+        let sizes: Vec<_> = controls.clone().map(|button| {
+            let size = button.frame().size;
+            [size.width, size.height]
+        }).collect();
+        let status_height = self.status.frame().size.height;
+        let (layout, scale) = PanelLayout::scaled(
+            [
+                area.origin.x,
+                area.origin.y,
+                area.size.width,
+                area.size.height,
+            ],
+            top_left,
+            &sizes,
+            status_height,
+            scale,
+        )
+        .ok_or_else(|| {
+            io::Error::other("The display work area cannot fit the floating controls")
+        })?;
+        let [x, y, width, height] = layout.frame;
+        let size = NSSize::new(width, height);
+        self.window.setFrame_display(NSRect::new(NSPoint::new(x, y), size), false);
+        self.content.setFrameSize(size);
+        self.content.setBoundsSize(NSSize::new(width / scale, height / scale));
+        for (button, [x, y]) in controls.zip(layout.buttons) {
+            button.setFrameOrigin(NSPoint::new(x, y));
+        }
+        self.status.setFrame(NSRect::new(
+            NSPoint::new(GAP, GAP),
+            NSSize::new(width / scale - 2.0 * GAP, status_height),
+        ));
         Ok(())
     }
 

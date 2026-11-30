@@ -195,6 +195,15 @@ impl Preferences {
         f32::from(self.saved.unwrap_or_default().hud_percent) / 100.0
     }
 
+    pub fn next_hud_scale(&self, increase: bool) -> Option<u16> {
+        let current = self.saved.unwrap_or_default().hud_percent;
+        if increase {
+            storage::SCALES.into_iter().find(|&scale| scale > current)
+        } else {
+            storage::SCALES.into_iter().rev().find(|&scale| scale < current)
+        }
+    }
+
     pub fn collapse_hud(&self) -> bool {
         self.ui_choice().collapse_hud
     }

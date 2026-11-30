@@ -39,9 +39,9 @@ impl FloatingPanel {
         }
     }
 
-    fn show(&mut self, state: HudCaptureState, status: &str) -> io::Result<()> {
+    fn show(&mut self, state: HudCaptureState, status: &str, scale: f64) -> io::Result<()> {
         self.update(state, status);
-        self.panel.show(state)?;
+        self.panel.show(state, scale)?;
         self.visible = true;
         Ok(())
     }
@@ -60,13 +60,18 @@ impl App {
 
     pub(super) fn open_hud(&mut self) -> Task<Message> {
         let state = self.mac_capture_state();
+        let scale = f64::from(self.prefs.hud_scale());
+        let up = self.prefs.next_hud_scale(true).is_some();
+        let down = self.prefs.next_hud_scale(false).is_some();
         let mut show = || -> io::Result<Task<Message>> {
             if let Some(hud) = &mut self.mac_hud {
-                hud.show(state, &self.workspace.capture_status)?;
+                hud.panel.set_scale_actions(up, down);
+                hud.show(state, &self.workspace.capture_status, scale)?;
                 return Ok(Task::none());
             }
             let (mut panel, events) = FloatingPanel::new()?;
-            panel.show(state, &self.workspace.capture_status)?;
+            panel.panel.set_scale_actions(up, down);
+            panel.show(state, &self.workspace.capture_status, scale)?;
             self.mac_hud = Some(panel);
             Ok(events)
         };
@@ -78,6 +83,17 @@ impl App {
                 );
                 Task::none()
             }
+        }
+    }
+
+    pub(super) fn sync_mac_hud_scale(&mut self) {
+        let Some(hud) = &self.mac_hud else { return };
+        hud.panel.set_scale_actions(
+            self.prefs.next_hud_scale(true).is_some(),
+            self.prefs.next_hud_scale(false).is_some(),
+        );
+        if hud.visible && let Err(error) = hud.panel.resize(f64::from(self.prefs.hud_scale())) {
+            self.workspace.notice = format!("Could not resize floating controls: {error}");
         }
     }
 
@@ -117,6 +133,7 @@ impl App {
                 HudAction::Recents => tasks.push(self.open_picker(false, None, None)),
                 HudAction::Settings => tasks.push(self.open_settings()),
                 HudAction::Restore => tasks.push(self.restore()),
+                HudAction::StepScale(increase) => tasks.push(self.step_hud_scale(increase)),
                 HudAction::Hide => {
                     if let Some(hud) = &mut self.mac_hud {
                         hud.visible = false;
