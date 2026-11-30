@@ -15,7 +15,7 @@ use workspace::{Action, Page};
 const RECORDING_SETUP_CANCEL: &str = "recording-setup-cancel";
 const RECORDING_SETUP_OPEN: &str = "recording-setup-open";
 const RECENTS_WIDTH: u32 = 416;
-const RECENTS_HEIGHT: u32 = 318;
+const RECENTS_HEIGHT: u32 = 340;
 
 struct RecordingSetupDialog {
     id: window::Id,
@@ -148,6 +148,9 @@ pub enum Message {
     ImportFolder,
     Search(bool, String),
     More(bool),
+    OlderRecents(window::Id),
+    RecentsScrolled(window::Id, bool),
+    RecentsAdvanced(window::Id, Option<bool>),
     Filter(bool),
     Recent(bool, String),
     Closed(window::Id),
@@ -218,6 +221,7 @@ pub struct Search {
     pub has_more: bool,
     pub unavailable: usize,
     pub first_older: Option<usize>,
+    pub recents_hidden_rows: Option<bool>,
     pending: Option<u64>,
     append: bool,
 }
@@ -240,6 +244,7 @@ impl Search {
         self.rows.extend(rows);
         self.has_more = has_more;
         self.unavailable = unavailable;
+        self.recents_hidden_rows = None;
         self.first_older.is_some()
     }
 }
@@ -708,6 +713,7 @@ impl App {
             search.rows.clear();
             search.first_older = None;
             search.has_more = false;
+            search.recents_hidden_rows = None;
         }
         let request_id = self.sequence;
         let query = search.query.clone();
@@ -1596,6 +1602,9 @@ impl App {
                             RECORDING_SETUP_CANCEL
                         });
                     }
+                    if self.picker == Some(id) {
+                        return surfaces::focus_recents(mods.shift()).chain(workspace::reveal_focus());
+                    }
                     let focus = if mods.shift() {
                         iced::widget::operation::focus_previous()
                     } else {
@@ -1732,6 +1741,23 @@ impl App {
                 self.refresh_search(false, false);
             }
             Message::More(picker) => self.refresh_search(picker, true),
+            Message::OlderRecents(id) if self.picker == Some(id) => {
+                return surfaces::advance_recents().map(move |result| Message::RecentsAdvanced(id, result));
+            }
+            Message::RecentsScrolled(id, hidden) if self.picker == Some(id) => {
+                self.recents.recents_hidden_rows = Some(hidden);
+            }
+            Message::RecentsAdvanced(id, result) if self.picker == Some(id) => {
+                if let Some(hidden) = result {
+                    self.recents.recents_hidden_rows = Some(hidden);
+                } else {
+                    self.recents.recents_hidden_rows = Some(false);
+                    if self.recents.has_more && !self.recents.loading() {
+                        self.refresh_search(true, true);
+                    }
+                }
+            }
+            Message::OlderRecents(_) | Message::RecentsScrolled(..) | Message::RecentsAdvanced(..) => {}
             Message::CompletedImports => {
                 self.history.imports_only = true;
                 return self.workspace_action(Action::Navigate(Page::History));

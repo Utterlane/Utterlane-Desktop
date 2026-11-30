@@ -280,6 +280,35 @@ fn history_and_picker_can_focus_the_first_new_match_by_id_without_delivering_it(
 }
 
 #[test]
+fn picker_close_button_targets_only_its_own_window() {
+    let state = Search::default();
+    let id = iced::window::Id::unique();
+    let mut surface = Surface::new(search(&state, Some((id, false))));
+    surface.focus(operation::focusable::focus("recents-close".into()));
+    assert!(matches!(surface.press(Named::Enter, false).as_slice(), [Message::Close(closed)] if *closed == id));
+}
+
+#[test]
+fn picker_offers_the_older_arrow_for_loaded_rows_below_the_viewport() {
+    let mut state = Search::default();
+    state.rows = (0..8)
+        .map(|n| (format!("file-{n}"), "Title".into(), "Preview".into()))
+        .collect();
+    assert!(!state.has_more);
+    let popup = Some((iced::window::Id::unique(), false));
+    assert!(surface_words(search(&state, popup)).iter().any(|word| word == "↓"));
+    let mut surface = Surface::new(search(&state, popup));
+    let mut advance = super::library::advance_recents_operation();
+    surface.view.as_widget_mut().operate(
+        &mut surface.tree,
+        Layout::new(&surface.node),
+        &surface.renderer,
+        &mut operation::black_box(&mut advance),
+    );
+    assert!(matches!(advance.finish(), operation::Outcome::Some(Some(false))));
+}
+
+#[test]
 fn tabbing_to_an_older_match_reveals_it_above_the_bottom_of_the_picker() {
     use iced::advanced::widget::{
         Id,
@@ -316,8 +345,9 @@ fn tabbing_to_an_older_match_reveals_it_above_the_bottom_of_the_picker() {
     state.rows = (0..30)
         .map(|n| (format!("file-{n}"), format!("File {n}"), "Preview".into()))
         .collect();
+    state.first_older = Some(29);
     let mut picker = Surface::new(search(&state, Some((iced::window::Id::unique(), false))));
-    picker.focus(operation::focusable::focus_previous()); // Last match, initially outside the viewport.
+    picker.focus(operation::focusable::focus("recents-first-older".into()));
     picker.focus(crate::workspace::reveal_operation());
     let mut position = Position::default();
     picker.view.as_widget_mut().operate(

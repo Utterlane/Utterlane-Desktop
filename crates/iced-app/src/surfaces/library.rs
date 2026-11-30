@@ -3,14 +3,14 @@ use super::{Action, App, Message, Search, action_button, named_action_button};
 use iced::advanced::text::{self as shaping, Paragraph};
 use iced::advanced::{
     Layout, Widget, layout, mouse, renderer,
-    widget::{Operation, Tree, tree},
+    widget::{Id, Operation, Tree, operate, operation, tree},
 };
 use iced::widget::{
     Column, Text, button, column, container, row, scrollable, space, svg, text, text_input, tooltip,
 };
 use iced::{
-    Border, Center, Color, Element, Fill, Font, Length, Rectangle, Renderer, Size, Theme, color,
-    font, window,
+    Border, Center, Color, Element, Fill, Font, Length, Rectangle, Renderer, Size, Task, Theme,
+    Vector, color, font, window,
 };
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -178,6 +178,61 @@ fn document<'a>(id: &'static str, body: Column<'a, Message>) -> Element<'a, Mess
 
 type Para = <Renderer as shaping::Renderer>::Paragraph;
 
+const RECENTS_PANE: &str = "recents-pane";
+const RECENTS_RESULTS: &str = "recents-results";
+const RECENT_ROW_HEIGHT: f32 = 37.;
+const RECENT_VISIBLE_ROWS: usize = 5;
+
+pub fn focus_recents(backwards: bool) -> Task<Message> {
+    use operation::focusable::{focus_next, focus_previous};
+    let id = Id::from(RECENTS_PANE);
+    if backwards {
+        operate(operation::scope(id, focus_previous()))
+    } else {
+        operate(operation::scope(id, focus_next()))
+    }
+}
+
+/// The arrow advances past the visible rows before requesting anything from the search worker.
+pub fn advance_recents() -> Task<Option<bool>> {
+    operate(advance_recents_operation())
+}
+
+pub(super) fn advance_recents_operation() -> impl Operation<Option<bool>> {
+    use operation::{Outcome, Scrollable, scrollable::AbsoluteOffset};
+    #[derive(Default)]
+    struct Advance(Option<bool>);
+
+    impl Operation<Option<bool>> for Advance {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<Option<bool>>)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            viewport: Rectangle,
+            content: Rectangle,
+            offset: Vector,
+            state: &mut dyn Scrollable,
+        ) {
+            if id != Some(&Id::from(RECENTS_RESULTS)) {
+                return;
+            }
+            let end = (content.height - viewport.height).max(0.);
+            if offset.y + 0.5 < end {
+                let next_row = ((offset.y + viewport.height) / RECENT_ROW_HEIGHT).floor();
+                let y = (next_row * RECENT_ROW_HEIGHT).min(end);
+                state.scroll_to(AbsoluteOffset { x: None, y: Some(y) });
+                self.0 = Some(y + 0.5 < end);
+            }
+        }
+        fn finish(&self) -> Outcome<Option<bool>> {
+            Outcome::Some(self.0)
+        }
+    }
+    Advance::default()
+}
+
 fn preview_format(value: &str) -> shaping::Text<&str> {
     shaping::Text {
         content: value,
@@ -336,6 +391,7 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
         };
         let button = button(entry)
             .padding(if picker { [8, 8] } else { [10, 4] })
+            .height(if picker { Length::Fixed(RECENT_ROW_HEIGHT - 1.) } else { Length::Shrink })
             .width(Fill)
             .clip(true)
             .style(button_style(Look::List));
@@ -398,20 +454,26 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
                 .size(12)
                 .width(Fill)
         ].align_y(Center);
-        if search.has_more {
-            let older = command("↓", Look::Secondary, more);
+        if search.has_more || search.recents_hidden_rows.unwrap_or(search.rows.len() > RECENT_VISIBLE_ROWS) {
+            let older = command("↓", Look::Secondary, (!search.loading()).then_some(Message::OlderRecents(id)));
             footer = footer.push(tooltip(older, "Older matching transcripts", tooltip::Position::Top));
         }
         return container(
             column![
                 heading,
                 field,
-                scrollable(list).id("recents-results").height(Fill),
-                footer,
+                scrollable(list)
+                    .id(RECENTS_RESULTS)
+                    .height(RECENT_ROW_HEIGHT * RECENT_VISIBLE_ROWS as f32)
+                    .on_scroll(move |viewport| Message::RecentsScrolled(id,
+                        viewport.absolute_offset().y + viewport.bounds().height + 0.5 < viewport.content_bounds().height
+                    )),
+                footer.height(34),
             ]
             .spacing(8),
         )
         .padding(14)
+        .id(RECENTS_PANE)
         .height(Fill)
         .width(Fill)
         .style(|theme: &Theme| {

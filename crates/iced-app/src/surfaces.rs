@@ -2,7 +2,7 @@ use crate::{app::{App, Message, Recovery, Search}, workspace::{Action, action_bu
 use iced::{Element, Fill, widget::{button, column, container, row, scrollable, text}};
 
 mod library;
-pub use library::{detail, imports, search, session_results};
+pub use library::{advance_recents, detail, focus_recents, imports, search, session_results};
 
 #[cfg(test)]
 mod keyboard_tests;
