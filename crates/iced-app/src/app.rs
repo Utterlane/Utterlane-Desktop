@@ -14,6 +14,8 @@ use workspace::{Action, Page};
 
 const RECORDING_SETUP_CANCEL: &str = "recording-setup-cancel";
 const RECORDING_SETUP_OPEN: &str = "recording-setup-open";
+const QUIT_CANCEL: &str = "quit-cancel";
+const QUIT_CONFIRM: &str = "quit-confirm";
 const RECENTS_WIDTH: u32 = 416;
 const RECENTS_HEIGHT: u32 = 340;
 
@@ -35,6 +37,50 @@ mod manual_label_tests;
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+
+    #[test]
+    fn closing_to_an_available_tray_does_not_stop_the_current_take() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let (tx, requests) = mpsc::channel();
+        app.runtime = Some(Runtime {
+            tx, updates: mpsc::channel().1, intents: mpsc::channel().1,
+            registration: None, platform: None, worker: None,
+        });
+        app.workspace.can_tray = true;
+        app.workspace.active = true;
+        assert!(app.close(app.main).units() > 0);
+        assert!(requests.try_recv().is_err(), "hiding the workspace must not send Quit");
+        assert!(!app.quitting && app.workspace.active);
+    }
+
+    #[test]
+    fn sidebar_and_tray_quit_wait_for_confirmation() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let (tx, requests) = mpsc::channel();
+        app.runtime = Some(Runtime {
+            tx, updates: mpsc::channel().1, intents: mpsc::channel().1,
+            registration: None, platform: None, worker: None,
+        });
+        let _ = app.workspace_action(Action::Quit);
+        let dialog = app.quit_dialog.unwrap();
+        let _ = app.platform_event(PlatformEvent::Action(Intent::Quit));
+        assert_eq!(app.quit_dialog, Some(dialog));
+        assert!(requests.try_recv().is_err());
+        let _ = app.update(Message::Escape(dialog));
+        assert!(app.quit_dialog.is_none());
+        let _ = app.update(Message::ConfirmQuit);
+        assert!(requests.try_recv().is_err());
+        let _ = app.platform_event(PlatformEvent::Action(Intent::Quit));
+        let _ = app.update(Message::ConfirmQuit);
+        assert!(matches!(requests.try_recv(), Ok(Request::Quit)));
+        assert!(app.quitting && app.quit_dialog.is_none());
+    }
 
     #[test]
     fn quit_exits_even_if_the_service_ends_without_its_final_event() {
@@ -142,6 +188,7 @@ pub enum Message {
     Theme(iced::theme::Mode),
     Resize(window::Id, Size),
     Close(window::Id),
+    ConfirmQuit,
     Escape(window::Id),
     Key(window::Id, keyboard::Key, keyboard::Modifiers),
     Workspace(Action),
@@ -357,6 +404,7 @@ pub struct App {
     pub audio_tracks: Vec<(u16, utterlane_desktop::retention::AudioFormat)>,
     pub labeling: Option<String>,
     system_dark: bool,
+    quit_dialog: Option<window::Id>,
     quitting: bool,
 }
 
@@ -524,6 +572,7 @@ impl App {
                 audio_tracks: vec![],
                 labeling: None,
                 system_dark: false,
+                quit_dialog: None,
                 quitting: false,
             },
             Task::batch([
@@ -588,7 +637,9 @@ impl App {
         workspace::theme(self.dark())
     }
     fn title(&self, id: window::Id) -> String {
-        if self.recording_setup.as_ref().is_some_and(|dialog| dialog.id == id) {
+        if self.quit_dialog == Some(id) {
+            "Quit Utterlane".into()
+        } else if self.recording_setup.as_ref().is_some_and(|dialog| dialog.id == id) {
             "Utterlane · Recording setup required".into()
         } else if self.hud == Some(id) {
             "Utterlane · Floating controls".into()
@@ -643,6 +694,22 @@ impl App {
         ])
     }
     fn view(&self, id: window::Id) -> Element<'_, Message> {
+        if self.quit_dialog == Some(id) {
+            use iced::widget::{button, column, container, row, text};
+            let cancel = workspace::named_action_button(
+                QUIT_CANCEL, button("Cancel").padding([7, 12]).style(button::secondary),
+                Some(Message::Close(id)),
+            );
+            let quit = workspace::named_action_button(
+                QUIT_CONFIRM, button("Quit Utterlane").padding([7, 12]).style(button::danger),
+                Some(Message::ConfirmQuit),
+            );
+            return container(column![
+                text("Quit Utterlane?").size(22),
+                text("Any active recording will stop. Recoverable audio is kept according to your settings."),
+                container(row![cancel, quit].spacing(8)).id("quit-controls"),
+            ].spacing(15)).padding(22).into();
+        }
         if let Some(dialog) = &self.recording_setup
             && id == dialog.id
         {
@@ -857,6 +924,23 @@ impl App {
             .chain(window::minimize(self.main, false))
             .chain(window::gain_focus(self.main))
     }
+    fn request_quit(&mut self) -> Task<Message> {
+        if self.quitting {
+            return Task::none();
+        }
+        if let Some(dialog) = self.quit_dialog {
+            return window::gain_focus(dialog);
+        }
+        let (id, open) = window::open(window::Settings {
+            size: Size::new(460., 162.),
+            position: window::Position::Centered,
+            resizable: false,
+            exit_on_close_request: false,
+            ..Default::default()
+        });
+        self.quit_dialog = Some(id);
+        open.then(|_| iced::widget::operation::focus(QUIT_CANCEL))
+    }
     fn quit(&mut self) -> Task<Message> {
         if self.quitting {
             return Task::none();
@@ -874,6 +958,10 @@ impl App {
         }
     }
     fn close(&mut self, id: window::Id) -> Task<Message> {
+        if self.quit_dialog == Some(id) {
+            self.quit_dialog = None;
+            return window::close(id).chain(iced::widget::operation::focus(workspace::QUIT_BUTTON_ID));
+        }
         if self.recording_setup.as_ref().is_some_and(|dialog| dialog.id == id) {
             let dialog = self.recording_setup.take().unwrap();
             let restore = match dialog.origin {
@@ -896,7 +984,11 @@ impl App {
         } else if self.hud == Some(id) {
             self.hud = None;
         } else if id == self.main {
-            return self.quit();
+            return if self.workspace.can_tray && !self.quitting {
+                window::set_mode(self.main, window::Mode::Hidden)
+            } else {
+                self.quit()
+            };
         }
         window::close(id)
     }
@@ -1258,7 +1350,7 @@ impl App {
                 self.platform_notice = "Tray unavailable. Use the workspace controls.".into();
                 return self.restore();
             }
-            Intent::Quit => return self.quit(),
+            Intent::Quit => return self.request_quit(),
         }
         Task::none()
     }
@@ -1502,6 +1594,7 @@ impl App {
             Action::ToggleRail => self.workspace.expanded = !self.workspace.expanded,
             Action::Settings => return self.open_settings(),
             Action::Hud => return self.open_hud(),
+            Action::Quit => return self.request_quit(),
             Action::Tray => {
                 let has_tray = self.workspace.can_tray;
                 return if has_tray {
@@ -1619,9 +1712,23 @@ impl App {
                 }
             }
             Message::Close(id) => return self.close(id),
+            Message::ConfirmQuit => {
+                if let Some(id) = self.quit_dialog.take() {
+                    return window::close(id).chain(self.quit());
+                }
+            }
             Message::Key(id, key, mods) => {
                 if let Some(task) = self.hud_key(id,&key,mods) { return task; }
                 if key == keyboard::Key::Named(keyboard::key::Named::Tab) {
+                    if self.quit_dialog == Some(id) {
+                        use iced::advanced::widget::{Id, operate, operation};
+                        let scope = Id::from("quit-controls");
+                        return if mods.shift() {
+                            operate(operation::scope(scope, operation::focusable::focus_previous()))
+                        } else {
+                            operate(operation::scope(scope, operation::focusable::focus_next()))
+                        };
+                    }
                     if let Some(dialog) = &mut self.recording_setup
                         && dialog.id == id
                     {

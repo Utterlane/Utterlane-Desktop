@@ -162,7 +162,8 @@ unsafe extern "C" fn method(
                     (0, "children-display") => "'submenu'",
                     (1, "label") => "'Restore Utterlane'",
                     (2, "label") => "'Show HUD'",
-                    (0..=2, "visible" | "enabled") => "true",
+                    (3, "label") => "'Quit Utterlane'",
+                    (0..=3, "visible" | "enabled") => "true",
                     _ => return Err(bad()),
                 };
                 Ok(format!("(<{value}>,)"))
@@ -179,6 +180,7 @@ unsafe extern "C" fn method(
                     "(0, {'children-display': <'submenu'>})",
                     "(1, {'label': <'Restore Utterlane'>})",
                     "(2, {'label': <'Show HUD'>})",
+                    "(3, {'label': <'Quit Utterlane'>})",
                 ];
                 let rows: Vec<_> = entries
                     .into_iter()
@@ -193,13 +195,15 @@ unsafe extern "C" fn method(
                 let depth = unsafe { (item.g.g_variant_get_int32)(args.child(1)?.1) };
                 let restore = "(1, {'label': <'Restore Utterlane'>}, @av [])";
                 let hud = "(2, {'label': <'Show HUD'>}, @av [])";
+                let quit = "(3, {'label': <'Quit Utterlane'>}, @av [])";
                 let row = match id {
                     0 if depth != 0 => {
-                        format!("(0, {{'children-display': <'submenu'>}}, [<{restore}>,<{hud}>])")
+                        format!("(0, {{'children-display': <'submenu'>}}, [<{restore}>,<{hud}>,<{quit}>])")
                     }
                     0 => "(0, {'children-display': <'submenu'>}, @av [])".into(),
                     1 => restore.into(),
                     2 => hud.into(),
+                    3 => quit.into(),
                     _ => return Err(bad()),
                 };
                 Ok(format!("(uint32 1,{row})"))
@@ -209,6 +213,7 @@ unsafe extern "C" fn method(
                 let action = match id {
                     1 => Some(Intent::Restore),
                     2 => Some(Intent::ShowHud),
+                    3 => Some(Intent::Quit),
                     _ => None,
                 };
                 if item.ready.get()

@@ -27,7 +27,7 @@ macro_rules! glyphs {
 glyphs! {
     Home:"home", History:"history", Folder:"folder", Statistics:"statistics", Settings:"settings", Guide:"guide", Rail:"rail", Hud:"overlay",
     Monitor:"monitor", Mic:"mic", Note:"note", Meeting:"meeting", Lecture:"lecture", Agent:"agent", Copy:"copy", Layers:"layers", Shield:"shield",
-    Arrow:"arrow", Chevron:"chevron", Stop:"stop", Upload:"upload", Book:"book", Audio:"audio",
+    Arrow:"arrow", Chevron:"chevron", Stop:"stop", Upload:"upload", Book:"book", Audio:"audio", Logoff:"logoff",
 }
 
 pub(super) fn landscape() -> Svg<'static> {

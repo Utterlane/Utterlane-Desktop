@@ -58,7 +58,7 @@ impl Tray {
         let allocated = mtm.alloc::<MenuTarget>().set_ivars(sender);
         let target: Retained<MenuTarget> = unsafe { msg_send![super(allocated), init] };
         let menu = NSMenu::new(mtm);
-        for (tag, title) in [(1, "Restore Utterlane"), (2, "Show HUD"), (3, "Quit")] {
+        for (tag, title) in [(1, "Restore Utterlane"), (2, "Show HUD"), (3, "Quit Utterlane")] {
             // The action is defined above with exactly one NSMenuItem sender. The retained target and menu outlive these entries.
             let entry = unsafe {
                 NSMenuItem::initWithTitle_action_keyEquivalent(

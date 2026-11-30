@@ -7,6 +7,7 @@ mod focus;
 mod guide;
 mod home;
 pub(crate) const HOME_RECORD_ID: &str = "home-record";
+pub(crate) const QUIT_BUTTON_ID: &str = "workspace-quit";
 mod statistics;
 mod style;
 mod transcript;
@@ -70,6 +71,7 @@ pub enum Action {
     Settings,
     Hud,
     Tray,
+    Quit,
     Start,
     Stop,
     Mode(String),
