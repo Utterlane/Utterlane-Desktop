@@ -350,6 +350,35 @@ pub struct App {
     quitting: bool,
 }
 
+#[cfg(test)]
+mod home_preview_tests {
+    use super::*;
+
+    #[test]
+    fn home_appends_segments_and_keeps_them_through_status_changes_until_final_text() {
+        let blocked = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, help: false,
+        });
+        let _ = app.service_event(Update::Live(String::new(), String::new()));
+        for words in ["Word one.", "Words two."] {
+            let _ = app.service_event(Update::HomeLive { append: words.into(), status: None });
+        }
+        let _ = app.service_event(Update::HomeLive { append: String::new(), status: Some("Finishing".into()) });
+        assert_eq!(app.workspace.home_text, "Word one. Words two.");
+        assert_eq!(app.workspace.home_status, "Finishing");
+        let _ = app.service_event(Update::HomeFinal {
+            id: "take-test".into(), text: "Revised final text.".into(), copied: false,
+        });
+        assert_eq!(app.workspace.home_text, "Revised final text.");
+        assert!(app.workspace.home_finished);
+
+        let _ = app.service_event(Update::Live(String::new(), String::new()));
+        assert!(app.workspace.home_text.is_empty());
+        assert!(!app.workspace.home_finished);
+    }
+}
+
 impl App {
     fn boot(options: &launch::Options) -> (Self, Task<Message>) {
         let (main, open) = window::open(window::Settings {
@@ -840,6 +869,17 @@ impl App {
                 self.workspace.home_finished = false;
                 self.workspace.home_status = status;
                 self.workspace.home_text = text;
+            }
+            Update::HomeLive { append, status } => {
+                if !append.is_empty() {
+                    if !self.workspace.home_text.is_empty() {
+                        self.workspace.home_text.push(' ');
+                    }
+                    self.workspace.home_text.push_str(&append);
+                }
+                if let Some(status) = status {
+                    self.workspace.home_status = status;
+                }
             }
             Update::HudLive(text, status) => {
                 self.caption = text;

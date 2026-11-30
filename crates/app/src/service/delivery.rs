@@ -14,6 +14,8 @@ use std::{
     io,
     sync::mpsc::Sender,
 };
+#[cfg(any(test, feature = "workspace-ui"))]
+use std::sync::mpsc::Receiver;
 
 /// Exact ASR job keys, never field tickets. A missing shortcut target is an unmet requirement, not a successful private delivery.
 #[derive(Debug, PartialEq, Eq)]
@@ -35,6 +37,8 @@ pub(super) struct TakeDelivery<T = Target> {
     external_jobs: BTreeSet<String>,
     last_live: (String, String),
     home_preview: Option<String>,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    home_segments: Option<Receiver<String>>,
     confirmed_jobs: Vec<String>,
     // Source IDs only: a failed joined delivery must be reconstructible without retaining another copy of private or expiring text.
     pub(super) fallback_groups: BTreeMap<String, Vec<String>>,
@@ -56,6 +60,8 @@ impl<T: Clone + Eq> TakeDelivery<T> {
             external_jobs: BTreeSet::new(),
             last_live: Default::default(),
             home_preview: None,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            home_segments: None,
             confirmed_jobs: Vec::new(),
             fallback_groups: BTreeMap::new(),
         }
@@ -85,6 +91,7 @@ impl<T: Clone + Eq> TakeDelivery<T> {
         } else {
             StartedDelivery::NoDestination
         };
+        self.clear_home_preview();
         self.home_preview = match &requirement {
             StartedDelivery::HomeClipboard(job) => Some(job.clone()),
             _ => None,
@@ -108,10 +115,53 @@ impl<T: Clone + Eq> TakeDelivery<T> {
             return;
         }
         if self.home_preview.is_some() {
+            #[cfg(any(test, feature = "workspace-ui"))]
+            if self.home_segments.is_some() {
+                if self.last_live.1 != view.1 {
+                    let _ = ui.send(Update::HomeLive { append: String::new(), status: Some(view.1.clone()) });
+                }
+            } else {
+                let _ = ui.send(Update::Live(view.0.clone(), view.1.clone()));
+            }
+            #[cfg(not(any(test, feature = "workspace-ui")))]
             let _ = ui.send(Update::Live(view.0.clone(), view.1.clone()));
         }
         let _ = ui.send(Update::HudLive(view.0.clone(), view.1.clone()));
         self.last_live = view;
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub(super) fn watch_home_segments(&mut self, committed: Option<Receiver<String>>) {
+        if self.home_preview.is_some() {
+            self.home_segments = committed;
+        }
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub(super) fn flush_home_segments(&self, ui: &Sender<Update>) {
+        let Some(committed) = &self.home_segments else { return };
+        let mut append = String::new();
+        for segment in committed.try_iter().take(64) {
+            let text = segment.trim();
+            if text.is_empty() {
+                continue;
+            }
+            if !append.is_empty() {
+                append.push(' ');
+            }
+            append.push_str(text);
+        }
+        if !append.is_empty() {
+            let _ = ui.send(Update::HomeLive { append, status: None });
+        }
+    }
+
+    fn clear_home_preview(&mut self) {
+        self.home_preview = None;
+        #[cfg(any(test, feature = "workspace-ui"))]
+        {
+            self.home_segments = None;
+        }
     }
 
     /// An undecided external group still owns its original ticket after its microphone has stopped.
@@ -141,7 +191,7 @@ impl<T: Clone + Eq> TakeDelivery<T> {
         // Do not reload a retained result here. The supplied final can be session-only, or intentionally contain blank lines.
         // This capture can no longer own a live preview. Even a silent final can release an older, nonempty Home result.
         if self.home_preview.as_deref() == Some(job) {
-            self.home_preview = None;
+            self.clear_home_preview();
         }
         let commands = self.overlap.finish(job, text);
         self.update_focus_guard(job);
@@ -194,7 +244,7 @@ impl<T: Clone + Eq> TakeDelivery<T> {
             self.overlap.failed(job)
         };
         if self.home_preview.as_deref() == Some(job) {
-            self.home_preview = None;
+            self.clear_home_preview();
         }
         self.update_focus_guard(job);
         self.publish_choices(ui, false);
@@ -242,7 +292,7 @@ impl<T: Clone + Eq> TakeDelivery<T> {
                         .as_ref()
                         .is_none_or(|current| jobs.contains(current));
                     if owns_field {
-                        self.home_preview = None;
+                        self.clear_home_preview();
                         let id = if jobs.len() == 1 {
                             jobs[0].clone()
                         } else {
@@ -294,6 +344,48 @@ mod tests {
     }
     fn no_copy(_: &str) -> io::Result<()> {
         panic!("unexpected clipboard write")
+    }
+
+    #[test]
+    fn home_preview_receives_every_commit_even_when_hud_only_sees_the_last_caption() {
+        let mut delivery = TakeDelivery::new(no_insert);
+        let (ui, events) = mpsc::channel();
+        let (segments, committed) = mpsc::channel();
+        delivery.started("first", "Dictation", CaptureOrigin::Home, None, &ui);
+        delivery.watch_home_segments(Some(committed));
+        segments.send("First words.".into()).unwrap();
+        delivery.flush_home_segments(&ui);
+        segments.send("Same words.".into()).unwrap();
+        segments.send("Same words.".into()).unwrap();
+        delivery.caption(("Same words.".into(), "Recognizing".into()), &ui);
+        delivery.flush_home_segments(&ui);
+        delivery.caption((String::new(), "Finishing".into()), &ui);
+        delivery.flush_home_segments(&ui);
+
+        let mut appends = Vec::new();
+        let mut statuses = Vec::new();
+        let mut hud = Vec::new();
+        for event in events.try_iter() {
+            match event {
+                Update::HomeLive { append, status } => {
+                    if !append.is_empty() {
+                        appends.push(append);
+                    }
+                    statuses.extend(status);
+                }
+                Update::HudLive(text, _) if !text.is_empty() => hud.push(text),
+                Update::Live(text, _) if !text.is_empty() => panic!("Home received a replacing caption: {text}"),
+                _ => (),
+            }
+        }
+        assert_eq!(appends, ["First words.", "Same words. Same words."]);
+        assert_eq!(statuses, ["Recognizing", "Finishing"]);
+        assert_eq!(hud, ["Same words."]);
+
+        delivery.started("second", "Dictation", CaptureOrigin::Hud, None, &ui);
+        assert!(segments.send("Late text.".into()).is_err());
+        delivery.flush_home_segments(&ui);
+        assert!(!events.try_iter().any(|event| matches!(event, Update::HomeLive { .. })));
     }
 
     #[test]

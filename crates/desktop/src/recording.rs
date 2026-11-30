@@ -18,6 +18,7 @@ use std::{
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
+        mpsc::Sender,
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -234,17 +235,16 @@ pub fn recording_warning(
     levels: &[u8],
     wordless_decode: bool,
 ) -> Option<RecordingWarning> {
-    // Missing or stale samples are not evidence of silence. Wait for 300 ms of measurements so ordinary short gaps do not flash a warning.
-    let recent = levels.get(levels.len().checked_sub(12)?..)?;
-    let overdue = elapsed.saturating_sub(last_word.unwrap_or_default()) >= Duration::from_secs(5);
+    if elapsed.saturating_sub(last_word.unwrap_or_default()) < Duration::from_secs(30) {
+        return None;
+    }
+    // Require a full second of measured quiet. Missing samples and short pauses within speech are not evidence of silence.
+    let recent = levels.get(levels.len().checked_sub(40)?..)?;
     if recent.iter().all(|&level| level <= 33) {
-        if !overdue && last_word.is_none() {
-            return None;
-        }
         return Some(RecordingWarning::LowVolume);
     }
     // Audio may still be accumulating before the first inference. Report missing words only after the engine has actually returned an empty result.
-    (overdue && wordless_decode).then_some(RecordingWarning::NoWords)
+    wordless_decode.then_some(RecordingWarning::NoWords)
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -308,6 +308,7 @@ pub struct PcmSink {
     segments: u64,
     failed: bool,
     live: Option<Live>,
+    live_text: Option<Sender<String>>,
     words: Arc<WordClock>,
 }
 
@@ -322,6 +323,7 @@ impl PcmSink {
             segments: 0,
             failed: false,
             live: None,
+            live_text: None,
             words: Arc::new(WordClock::default()),
         })
     }
@@ -420,6 +422,10 @@ impl PcmSink {
         self.segments += 1;
         if text.chars().any(char::is_alphanumeric) {
             self.words.received();
+        }
+        // Only publish durable commits. A closed preview must never make capture or recovery fail.
+        if let Some(preview) = &self.live_text {
+            let _ = preview.send(text.to_owned());
         }
         Ok(())
     }
@@ -635,14 +641,14 @@ mod awareness_tests {
 
     #[test]
     fn audible_input_without_words_is_not_reported_as_microphone_silence() {
-        let warning = recording_warning(Duration::from_secs(5), None, &[80; 12], true).unwrap();
+        let warning = recording_warning(Duration::from_secs(30), None, &[80; 40], true).unwrap();
         assert!(!warning.message().contains("No sound detected"));
     }
 
     #[test]
     fn a_long_first_audio_window_should_not_be_mistaken_for_a_wordless_decode() {
         assert_eq!(
-            recording_warning(Duration::from_secs(11), None, &[80; 12], false),
+            recording_warning(Duration::from_secs(30), None, &[80; 40], false),
             None,
         );
     }
@@ -651,22 +657,17 @@ mod awareness_tests {
     fn only_new_words_reset_the_deadline_and_only_measured_quiet_triggers_low_volume() {
         let secs = Duration::from_secs;
         let warning = |time, last, levels: &[u8]| recording_warning(time, last, levels, true);
-        assert_eq!(warning(secs(4), None, &[0; 12]), None);
-        assert_eq!(
-            warning(secs(5), None, &[100; 12]),
-            Some(RecordingWarning::NoWords)
-        );
-        assert_eq!(
-            warning(secs(9), Some(secs(5)), &[15; 12]),
-            Some(RecordingWarning::LowVolume)
-        );
-        assert_eq!(warning(secs(9), Some(secs(5)), &[]), None);
-        assert_eq!(warning(secs(5), None, &[15; 12]), Some(RecordingWarning::LowVolume));
-        assert_eq!(warning(secs(5), None, &[15; 11]), None);
-        assert_eq!(
-            warning(secs(10), Some(secs(5)), &[100; 12]),
-            Some(RecordingWarning::NoWords)
-        );
+        for levels in [[0; 40], [80; 40]] {
+            assert_eq!(warning(secs(29), None, &levels), None);
+            assert_eq!(warning(secs(59), Some(secs(30)), &levels), None);
+        }
+        assert_eq!(warning(secs(30), None, &[15; 40]), Some(RecordingWarning::LowVolume));
+        assert_eq!(warning(secs(30), None, &[15; 39]), None);
+        assert_eq!(warning(secs(60), Some(secs(30)), &[]), None);
+        assert_eq!(warning(secs(60), Some(secs(30)), &[80; 40]), Some(RecordingWarning::NoWords));
+        let mut short_pause = [0; 40];
+        short_pause[10] = 80;
+        assert_eq!(recording_warning(secs(60), None, &short_pause, false), None);
     }
 
     #[test]
@@ -687,6 +688,22 @@ mod awareness_tests {
         assert_eq!(sink.words.last_word(), None);
         sink.commit_segment(8, 16, "発話").unwrap();
         assert!(sink.words.last_word().is_some());
+    }
+
+    #[test]
+    fn preview_observes_only_successfully_committed_segments_and_cannot_break_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = PcmSink::new(dir.path(), "home-preview").unwrap();
+        let (sender, segments) = std::sync::mpsc::channel();
+        sink.live_text = Some(sender);
+        sink.accept(InputFormat { sample_rate: 16_000, channels: 1 }, &[10; 32]).unwrap();
+        sink.commit_segment(0, 8, "First").unwrap();
+        assert!(sink.commit_segment(8, 40, "Outside the audio").is_err());
+        sink.commit_segment(8, 16, "Second").unwrap();
+        assert_eq!(segments.try_iter().collect::<Vec<_>>(), ["First", "Second"]);
+        drop(segments);
+        sink.commit_segment(16, 24, "Still saving").unwrap();
+        assert_eq!(sink.finish().unwrap().summary.unwrap().segments, 3);
     }
 
     #[test]

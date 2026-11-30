@@ -171,6 +171,11 @@ pub enum Update {
     Ready,
     Guide,
     Live(String, String),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    HomeLive {
+        append: String,
+        status: Option<String>,
+    },
     HudLive(String, String),
     Meter {
         levels: Vec<u8>,
@@ -1913,6 +1918,8 @@ impl Service {
         Ok(())
     }
     fn tick(&mut self) {
+        #[cfg(any(test, feature = "workspace-ui"))]
+        self.delivery.flush_home_segments(&self.ui);
         self.expire_due();
         self.worker_completions();
         if let Some(view) = self.capture.as_ref().and_then(|(_, take)| take.caption()) {
@@ -2207,13 +2214,25 @@ impl Service {
         } else {
             false
         };
-        let handle = MultiTrackTake::start_with_retention(
+        #[cfg(any(test, feature = "workspace-ui"))]
+        let (live_text, home_segments) = if origin == CaptureOrigin::Home
+            && matches!(preferences.mode.as_str(), "Dictation" | "Agentic")
+        {
+            let (send, receive) = mpsc::channel();
+            (Some(send), Some(receive))
+        } else {
+            (None, None)
+        };
+        #[cfg(not(any(test, feature = "workspace-ui")))]
+        let live_text = None;
+        let handle = MultiTrackTake::start_with_retention_and_live_text(
             self.root(),
             &id,
             preferences.native_sources(),
             preferences.selection.clone(),
             preferences.language.as_deref(),
             preferences.retention,
+            live_text,
         );
         let handle = match handle {
             Ok(handle) => handle,
@@ -2234,6 +2253,8 @@ impl Service {
         let delivery = self
             .delivery
             .started(&id, &self.mode, origin, target, &self.ui);
+        #[cfg(any(test, feature = "workspace-ui"))]
+        self.delivery.watch_home_segments(home_segments);
         let job = format!("take-{id}");
         if self.release_keys.contains_key(&job) {
             match delivery {

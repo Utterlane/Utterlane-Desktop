@@ -604,7 +604,7 @@ impl MultiTrackTake {
             &sources,
             selection.as_ref().and_then(|s| s.language.as_deref()),
         )?;
-        Self::open_group(root, group, selection)
+        Self::open_group(root, group, selection, None)
     }
 
     /// Publish retention and the ordered routes in the same create-only operation, before any device can deliver a frame. The language is frozen even when no model is ready.
@@ -616,20 +616,38 @@ impl MultiTrackTake {
         language: Option<&str>,
         retention: RetentionPolicy,
     ) -> io::Result<Self> {
+        Self::start_with_retention_and_live_text(root, id, sources, selection, language, retention, None)
+    }
+
+    /// An optional Home preview receives committed primary segments in order, without polling or reopening the audio journal.
+    pub fn start_with_retention_and_live_text(
+        root: &Path,
+        id: &str,
+        sources: Vec<CaptureSource>,
+        selection: Option<EngineSelection>,
+        language: Option<&str>,
+        retention: RetentionPolicy,
+        live_text: Option<std::sync::mpsc::Sender<String>>,
+    ) -> io::Result<Self> {
         let group = Prepared::new_with_retention(root, id, &sources, language, Some(retention))?;
-        Self::open_group(root, group, selection)
+        Self::open_group(root, group, selection, live_text)
     }
 
     fn open_group(
         root: &Path,
         group: Prepared,
         selection: Option<EngineSelection>,
+        live_text: Option<std::sync::mpsc::Sender<String>>,
     ) -> io::Result<Self> {
         let handles = group.open(|index, route, mut timeline| {
             let ended = group.end_observer(index);
             let selection = if index == 0 { selection.clone() } else { None };
+            let mut sink = group.sink(root, index, selection)?;
+            if index == 0 {
+                sink.live_text = live_text.clone();
+            }
             RunningTake::start_observed(
-                group.sink(root, index, selection)?,
+                sink,
                 route.source.clone(),
                 move |format, frames, at, endpoint| timeline.block(format, frames, at, endpoint),
                 move |frames, error| {
