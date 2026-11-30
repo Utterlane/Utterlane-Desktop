@@ -40,7 +40,7 @@ mod shutdown_tests {
     fn quit_exits_even_if_the_service_ends_without_its_final_event() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
-            root: Some(file.path().to_owned()), tray: false, shortcuts: false, help: false,
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
         });
         assert!(app.runtime.is_none());
         let (tx, requests) = mpsc::channel();
@@ -63,7 +63,7 @@ mod shutdown_tests {
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let options = launch::Options::parse(std::env::args_os().skip(1))?;
     if options.help {
-        println!("utterlane [--data-dir DIR] [--no-tray] [--no-shortcuts]");
+        println!("utterlane [--data-dir DIR] [--startup] [--no-tray] [--no-shortcuts]");
         return Ok(());
     }
     iced::daemon(move || App::boot(&options), App::update, App::view)
@@ -133,7 +133,7 @@ impl Drop for Runtime {
 #[derive(Clone, Debug)]
 pub enum Message {
     Tick,
-    MainOpened,
+    MainOpened(launch::Options),
     InsertionFinished(String, String, platform_actions::Insertion),
     SpeakerRestored(Result<Option<PathBuf>, String>),
     Idle,
@@ -368,6 +368,7 @@ mod recent_picker_tests {
             root: Some(blocked.path().to_owned()),
             tray: false,
             shortcuts: false,
+            startup: false,
             help: false,
         });
         let _ = app.open_picker(true, None, None);
@@ -390,7 +391,7 @@ mod home_preview_tests {
     fn home_appends_segments_and_keeps_them_through_status_changes_until_final_text() {
         let blocked = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
-            root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, help: false,
+            root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
         });
         let _ = app.service_event(Update::HomeStarted("take-test".into()));
         for words in ["Word one.", "Words two."] {
@@ -432,6 +433,7 @@ impl App {
         let (main, open) = window::open(window::Settings {
             size: Size::new(1150.0, 760.0),
             min_size: Some(Size::new(340.0, 320.0)),
+            visible: options.show_workspace(options.tray),
             exit_on_close_request: false,
             position: window::Position::Centered,
             icon: logo,
@@ -469,6 +471,7 @@ impl App {
         } else {
             Task::none()
         };
+        let launch_options = options.clone();
         (
             Self {
                 runtime,
@@ -520,7 +523,7 @@ impl App {
                 quitting: false,
             },
             Task::batch([
-                open.map(|_| Message::MainOpened),
+                open.map(move |_| Message::MainOpened(launch_options.clone())),
                 iced::system::theme().map(Message::Theme),
                 load_speaker,
             ]),
@@ -1542,7 +1545,26 @@ impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Idle => {}
-            Message::MainOpened => self.register_platform(),
+            Message::MainOpened(options) => {
+                self.register_platform();
+                // Keep isolated launches and a second instance away from the host's startup registration.
+                if self.runtime.is_some() && options.root.is_none() && options.tray
+                    && let Ok(enabled) = launch::system_startup()
+                {
+                    self.prefs.set_system_startup(Ok(enabled));
+                }
+                let workspace = if options.startup && options.tray && options.show_workspace(self.workspace.can_tray) {
+                    self.restore()
+                } else {
+                    Task::none()
+                };
+                let hud = if self.prefs.open_hud_at_launch() {
+                    self.open_hud()
+                } else {
+                    Task::none()
+                };
+                return Task::batch([workspace, hud]);
+            }
             Message::InsertionFinished(id, text, result) => {
                 self.inserting = false;
                 self.workspace.notice=match result {
@@ -1640,6 +1662,9 @@ impl App {
             }
             Message::Preferences(msg) => match self.prefs.update(msg, &self.root) {
                 Ok(preferences::Effect::None) => {}
+                Ok(preferences::Effect::SetSystemStartup(enabled)) => {
+                    self.prefs.set_system_startup(launch::set_system_startup(enabled));
+                }
                 Ok(preferences::Effect::Close) => {
                     if let Some(id) = self.settings {
                         return self.close(id);

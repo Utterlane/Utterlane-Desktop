@@ -26,8 +26,9 @@
 
 ## Milestones
 
-- [ ] **Continuous measured motion:** In `crates/iced-app/src/app/hud/{view,waveform}.rs`, assert advancing horizontal geometry between RMS snapshots; preserve latest measured levels, clipping, discontinuities and reduced motion. Run the waveform regression and Iced tests, then inspect the native HUD on a private desktop.
+- [x] **Continuous measured motion:** Measured bars move horizontally without losing peak height. A raster regression failed against the old implementation and passed with the change; 86 Iced tests passed on Windows. Native visual qualification remains part of the integrated check.
 - [ ] **Launch and tray:** In `crates/iced-app/src/{launch,app,preferences}` and the Windows adapter, pin normal vs login behavior, failed tray fallback, persisted HUD defaults, and exact round-trip of the owned quoted Windows login command. Verify with isolated state and existing tray restoration.
+- [ ] **Speech model residency:** Verify reuse through the bundled CrispASR runtime. Preserve active recognition and apply the Mobile timeout choices from the last transcription, with 20 min as the default. Test warm reuse, immediate/deadline release, and reload after idle.
 - [ ] **Faster live text:** Reproduce the current Windows timing with the existing verified local model. Measure a profile informed by VoiceTypr’s one-second Parakeet preview. Implement only a profile preserving the full final result and compare paced timing and correctness. Update the Desktop–Mobile differences when the supported profile is established.
 - [ ] **Post-Stop feedback:** Pin take-scoped progress in the controller and priority in the HUD. Exercise changing measurable work, missing ETA, failure and terminal cleanup. Use the bundled decoder’s verified signals or completed audio units. Test a new capture while an older take finishes.
 - [ ] **Integrated Windows check:** Replay the full journey in both themes and rerun affected automated suites. Record the candidate hash, evidence and remaining qualification gaps.

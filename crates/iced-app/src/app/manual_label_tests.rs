@@ -30,6 +30,7 @@ fn restored_import_detail_displays_its_absolute_source_even_after_it_moves() {
         root: Some(app_dir.path().into()),
         tray: false,
         shortcuts: false,
+        startup: false,
         help: false,
     });
     for moved in [false, true] {
@@ -75,6 +76,7 @@ fn manual_label_button_uses_controller_retries_and_ignores_clicks_during_quit() 
         root: Some(file.path().to_owned()),
         tray: false,
         shortcuts: false,
+        startup: false,
         help: false,
     });
     assert!(app.runtime.is_none());
