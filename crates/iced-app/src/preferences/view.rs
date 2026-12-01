@@ -338,7 +338,7 @@ impl Preferences {
                 column![
                     self.auto_copy_control(),
                     self.auto_paste_control(),
-                    hint("Copy works independently of paste. Paste inserts shortcut dictation only when Utterlane can verify the original field is still active."),
+                     hint("Auto-paste copies shortcut dictation and sends Paste to the field focused when transcription finishes. The separate Copy setting also applies when no paste is requested."),
                     action(
                         "Keyboard shortcuts",
                         Message::Navigate(Section::Hotkeys),

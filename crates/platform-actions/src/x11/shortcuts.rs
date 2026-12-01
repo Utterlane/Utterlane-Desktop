@@ -12,6 +12,7 @@ use x11rb::{
 };
 
 mod layout;
+pub(super) use layout::paste_keys;
 use layout::Layout;
 #[cfg(target_os = "linux")]
 mod worker;
@@ -144,10 +145,9 @@ fn action(
     pointer: impl FnOnce() -> Option<crate::PointerAnchor>,
 ) -> PlatformEvent {
     match command {
-        Shortcut::Record => PlatformEvent::Action(Intent::ToggleRecording(None)),
+        Shortcut::Record => PlatformEvent::Action(Intent::ToggleRecording),
         Shortcut::Notes => PlatformEvent::Action(Intent::Notes),
         Shortcut::Recents => PlatformEvent::HistoryPicker {
-            target: None,
             pointer: pointer(),
         },
     }
@@ -447,7 +447,7 @@ mod tests {
     fn events_do_not_claim_a_verified_foreign_text_field() {
         assert_eq!(
             action(Shortcut::Record, || unreachable!()),
-            PlatformEvent::Action(Intent::ToggleRecording(None))
+            PlatformEvent::Action(Intent::ToggleRecording)
         );
         assert_eq!(
             action(Shortcut::Notes, || unreachable!()),
@@ -456,7 +456,6 @@ mod tests {
         assert_eq!(
             action(Shortcut::Recents, || None),
             PlatformEvent::HistoryPicker {
-                target: None,
                 pointer: None
             }
         );

@@ -6,7 +6,6 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{
@@ -15,10 +14,6 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::*;
-use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows_sys::Win32::UI::Controls::{
-    EM_GETLIMITTEXT, EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL,
-};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
@@ -81,24 +76,35 @@ pub fn copy_text(text: &str) -> io::Result<()> {
         .map_err(io::Error::other)
 }
 
-fn process_birth(pid: u32) -> Option<u64> {
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return None;
-        }
-        let mut times = [FILETIME::default(); 4];
-        let [created, exit, kernel, user] = &mut times;
-        let ok = GetProcessTimes(handle, created, exit, kernel, user);
-        CloseHandle(handle);
-        (ok != 0)
-            .then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
-    }
+/// Send Windows' ordinary paste chord to the foreground input queue. The receiving app decides what to do with it.
+pub fn paste_clipboard() -> Insertion {
+    send_paste_chord(|inputs| unsafe {
+        SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32)
+    })
 }
 
-/// Snapshot only the foreign foreground control; never activate a window, inspect field text, or attach input queues.
-pub fn capture_target() -> io::Result<Option<Target>> {
-    Ok(snapshot(""))
+fn send_paste_chord(mut send: impl FnMut(&[INPUT]) -> u32) -> Insertion {
+    let inputs = [(VK_CONTROL, false), (b'V' as u16, false), (b'V' as u16, true), (VK_CONTROL, true)]
+        .map(|(key, release)| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: key,
+                    dwFlags: if release { KEYEVENTF_KEYUP } else { 0 },
+                    ..Default::default()
+                },
+            },
+        });
+    match send(&inputs) {
+        4 => Insertion::Submitted,
+        0 => Insertion::Fallback(Fallback::InputBlocked),
+        // Never repeat V after a partial submission; release only the keys this batch pressed.
+        n => {
+            let remaining = if n == 1 { &inputs[3..] } else { &inputs[n.max(2) as usize..] };
+            send(remaining);
+            Insertion::Unconfirmed
+        }
+    }
 }
 
 pub fn pointer_anchor() -> io::Result<PointerAnchor> {
@@ -224,161 +230,6 @@ fn position_popup(hwnd: HWND, anchor: PointerAnchor, width: u32, height: u32) ->
     }
 }
 
-fn snapshot(text: &str) -> Option<Target> {
-    unsafe {
-        let window = GetForegroundWindow();
-        let mut process = 0;
-        let thread = GetWindowThreadProcessId(window, &mut process);
-        if window.is_null() || thread == 0 || process == GetCurrentProcessId() {
-            return None;
-        }
-        let mut info = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        if GetGUIThreadInfo(thread, &mut info) == 0
-            || info.hwndActive != window
-            || info.hwndFocus.is_null()
-            || info.hwndCaret != info.hwndFocus
-            || info.flags & !GUI_CARETBLINKING != 0
-            || GetAncestor(info.hwndFocus, GA_ROOT) != window
-        {
-            return None;
-        }
-        let mut focus_pid = 0;
-        if GetWindowThreadProcessId(info.hwndFocus, &mut focus_pid) != thread
-            || focus_pid != process
-        {
-            return None;
-        }
-        let birth = process_birth(process)?;
-        // A caret can have identical screen coordinates at different offsets in a scrolled field. Only the original collapsed selection is an insertion destination.
-        if !accepts_text(info.hwndFocus, text) {
-            return None;
-        }
-        let selection = collapsed_offset(send(info.hwndFocus, EM_GETSEL, 0, 0)?)?;
-        let rect = info.rcCaret;
-        let mut after = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        // A slow Edit message may coincide with a focus change within the same window. Recheck the actual focused control and caret after all cross-process probes.
-        if GetGUIThreadInfo(thread, &mut after) == 0
-            || after.hwndActive != window
-            || after.hwndFocus != info.hwndFocus
-            || after.hwndCaret != info.hwndFocus
-            || after.flags & !GUI_CARETBLINKING != 0
-            || [
-                after.rcCaret.left,
-                after.rcCaret.top,
-                after.rcCaret.right,
-                after.rcCaret.bottom,
-            ] != [rect.left, rect.top, rect.right, rect.bottom]
-            || GetForegroundWindow() != window
-        {
-            return None;
-        }
-        Some(Target {
-            window: window as usize,
-            focus: info.hwndFocus as usize,
-            thread,
-            process,
-            birth,
-            caret: [rect.left, rect.top, rect.right, rect.bottom],
-            selection,
-            change_epoch: None,
-            text_length: None,
-        })
-    }
-}
-
-// All messages are documented system messages below WM_USER, marshalled by Windows across processes. Never send a pointer-bearing message to another thread of this process.
-fn send(hwnd: HWND, message: u32, wp: usize, lp: isize) -> Option<usize> {
-    let mut result = 0;
-    let ok = unsafe {
-        SendMessageTimeoutW(
-            hwnd,
-            message,
-            wp,
-            lp,
-            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
-            150,
-            &mut result,
-        )
-    };
-    (ok != 0).then_some(result)
-}
-
-fn eligible_edit(class: &[u16], style: i32, enabled: bool, text: &str) -> bool {
-    const NATIVE_EDIT: &[u16] = &[b'E' as u16, b'd' as u16, b'i' as u16, b't' as u16];
-    const UNSUITABLE: i32 =
-        ES_PASSWORD | ES_READONLY | ES_NUMBER | ES_UPPERCASE | ES_LOWERCASE | ES_OEMCONVERT;
-    class == NATIVE_EDIT
-        && enabled
-        && style & UNSUITABLE == 0
-        && (style & ES_MULTILINE != 0 || !text.contains(['\r', '\n']))
-}
-
-fn accepts_text(hwnd: HWND, text: &str) -> bool {
-    unsafe {
-        let mut class = [0u16; 64];
-        let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
-        let style = GetWindowLongW(hwnd, GWL_STYLE);
-        let enabled =
-            IsWindowVisible(hwnd) != 0 && IsWindowEnabled(hwnd) != 0 && IsWindowUnicode(hwnd) != 0;
-        style != 0
-            && eligible_edit(&class[..len as usize], style, enabled, text)
-            && send(hwnd, EM_GETPASSWORDCHAR, 0, 0) == Some(0)
-    }
-}
-
-fn collapsed_offset(selection: usize) -> Option<u32> {
-    let selection = selection as u32;
-    (selection != u32::MAX && (selection & 0xffff) == (selection >> 16))
-        .then_some(selection & 0xffff)
-}
-
-/// Address an unchanged native Unicode Win32 `Edit` control at a collapsed selection. Rich or browser editors may reuse a control between documents; fall back to Copy if the original document cannot be verified. Run off the UI thread.
-pub fn insert_text(target: &Target, text: &str) -> Insertion {
-    if text.is_empty() || text.contains('\0') {
-        return Insertion::Fallback(Fallback::InvalidText);
-    }
-    let current = || {
-        let mut current = snapshot(text)?;
-        if target.text_length.is_some() {
-            current.text_length = Some(send(current.focus as HWND, WM_GETTEXTLENGTH, 0, 0)?);
-        }
-        current.change_epoch = target.change_epoch.map(|_| TARGET_CHANGES.load(Ordering::Acquire));
-        Some(current)
-    };
-    route(target, current().as_ref(), |original| {
-        let hwnd = original.focus as HWND;
-        let denied = Insertion::Fallback(Fallback::UnsupportedControl);
-        let normalized = text
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\n', "\r\n");
-        let encoded: Vec<u16> = normalized.encode_utf16().chain(Some(0)).collect();
-        let (Some(length), Some(limit)) = (
-            send(hwnd, WM_GETTEXTLENGTH, 0, 0),
-            send(hwnd, EM_GETLIMITTEXT, 0, 0),
-        ) else {
-            return denied;
-        };
-        if encoded.len() - 1 > limit.saturating_sub(length) {
-            return denied;
-        }
-        // Perform all potentially slow probes first, then recheck identity immediately before the addressed message. No SendInput, focus restoration, WM_PASTE or clipboard writes.
-        route(original, current().as_ref(), |_| {
-            if send(hwnd, EM_REPLACESEL, 1, encoded.as_ptr() as isize).is_some() {
-                Insertion::Submitted
-            } else {
-                Insertion::Unconfirmed
-            }
-        })
-    })
-}
-
 const TRAY_MESSAGE: u32 = WM_APP + 37;
 const EXIT_MESSAGE: u32 = WM_APP + 38;
 const REBIND_MESSAGE: u32 = WM_APP + 39;
@@ -493,89 +344,48 @@ fn rebind_native(
 
 fn shortcut_event(
     shortcut: Shortcut,
-    capture: impl FnOnce() -> Option<Target>,
     pointer: impl FnOnce() -> Option<PointerAnchor>,
 ) -> PlatformEvent {
     match shortcut {
-        Shortcut::Record => PlatformEvent::Action(Intent::ToggleRecording(capture())),
+        Shortcut::Record => PlatformEvent::Action(Intent::ToggleRecording),
         Shortcut::Notes => PlatformEvent::Action(Intent::Notes),
         Shortcut::Recents => PlatformEvent::HistoryPicker {
-            target: capture(),
             pointer: pointer(),
         },
-    }
-}
-
-fn fresh_trigger(trigger: u32, last_input: u32, now: u32) -> bool {
-    // Windows message/input clocks are 32-bit millisecond ticks. A delayed trigger still opens the picker or toggles recording, but cannot acquire an insertion ticket.
-    now.wrapping_sub(trigger) <= 200 && (last_input.wrapping_sub(trigger) as i32) <= 0
-}
-
-fn shortcut_target(track_changes: bool) -> Option<Target> {
-    unsafe {
-        let time = GetMessageTime() as u32;
-        let epoch = TARGET_CHANGES.load(Ordering::Acquire);
-        let mut target = snapshot("")?;
-        if track_changes {
-            if !DISPATCH.try_with(|slot| slot.borrow().as_ref().is_some_and(|dispatch| dispatch.target_events.is_some())).ok()? {
-                return None;
-            }
-            target.text_length = Some(send(target.focus as HWND, WM_GETTEXTLENGTH, 0, 0)?);
-            target.change_epoch = Some(epoch);
-        }
-        let mut input = LASTINPUTINFO {
-            cbSize: size_of::<LASTINPUTINFO>() as u32,
-            dwTime: 0,
-        };
-        // Only the last input timestamp, never the key value or text.
-        (InSendMessage() == 0
-            && GetLastInputInfo(&mut input) != 0
-            && fresh_trigger(time, input.dwTime, GetTickCount()))
-        .then_some(target)
-    }
-}
-
-static TARGET_CHANGES: AtomicU64 = AtomicU64::new(0);
-
-struct TargetEvents(Vec<HWINEVENTHOOK>);
-
-impl TargetEvents {
-    fn register() -> Option<Self> {
-        let mut hooks = Self(Vec::new());
-        for event in [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_FOCUS, EVENT_OBJECT_VALUECHANGE] {
-            // Observe changes only. Never query, store or forward foreign text or keys.
-            let hook = unsafe {
-                SetWinEventHook(event, event, null_mut(), Some(on_target_change), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
-            };
-            if hook.is_null() {
-                return None;
-            }
-            hooks.0.push(hook);
-        }
-        Some(hooks)
-    }
-}
-
-impl Drop for TargetEvents {
-    fn drop(&mut self) {
-        for hook in self.0.drain(..) {
-            unsafe { UnhookWinEvent(hook) };
-        }
-        TARGET_CHANGES.fetch_add(1, Ordering::Release);
-    }
-}
-
-unsafe extern "system" fn on_target_change(
-    _: HWINEVENTHOOK, event: u32, window: HWND, _: i32, _: i32, _: u32, _: u32,
-) {
-    if event != EVENT_OBJECT_VALUECHANGE || unsafe { GetAncestor(window, GA_ROOT) == GetForegroundWindow() } {
-        TARGET_CHANGES.fetch_add(1, Ordering::Release);
     }
 }
 
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
+    #[test]
+    fn paste_submits_one_chord_and_never_resends_a_partial_keypress() {
+        use super::*;
+
+        for (sent, expected, cleanup) in [
+            (4, Insertion::Submitted, &[][..]),
+            (0, Insertion::Fallback(Fallback::InputBlocked), &[][..]),
+            (1, Insertion::Unconfirmed, &[VK_CONTROL][..]),
+            (2, Insertion::Unconfirmed, &[b'V' as u16, VK_CONTROL][..]),
+            (3, Insertion::Unconfirmed, &[VK_CONTROL][..]),
+        ] {
+            let mut calls = Vec::new();
+            let result = send_paste_chord(|inputs| {
+                calls.push(inputs.iter().map(|event| {
+                    let key = unsafe { event.Anonymous.ki };
+                    (key.wVk, key.dwFlags)
+                }).collect::<Vec<_>>());
+                if calls.len() == 1 { sent } else { inputs.len() as u32 }
+            });
+            assert_eq!(result, expected);
+            assert_eq!(calls[0], [(VK_CONTROL, 0), (b'V' as u16, 0), (b'V' as u16, KEYEVENTF_KEYUP), (VK_CONTROL, KEYEVENTF_KEYUP)]);
+            assert_eq!(calls.len(), if cleanup.is_empty() { 1 } else { 2 });
+            if let Some(keys) = calls.get(1) {
+                assert_eq!(*keys, cleanup.iter().map(|&key| (key, KEYEVENTF_KEYUP)).collect::<Vec<_>>());
+            }
+        }
+    }
+
     #[test]
     fn hud_work_area_matches_iced_signed_window_scale() {
         let rect = super::RECT {
@@ -655,8 +465,7 @@ mod tests {
     }
 
     #[test]
-    fn history_carries_the_trigger_target_and_pointer_in_a_single_event() {
-        let ticket = crate::tests::target();
+    fn history_carries_the_pointer_in_a_single_event() {
         let pointer = PointerAnchor {
             x: 91,
             y: 92,
@@ -666,47 +475,26 @@ mod tests {
             bottom: 300,
         };
         assert_eq!(
-            shortcut_event(Shortcut::Recents, || Some(ticket.clone()), || Some(pointer)),
+            shortcut_event(Shortcut::Recents, || Some(pointer)),
             PlatformEvent::HistoryPicker {
-                target: Some(ticket),
                 pointer: Some(pointer)
             }
         );
         assert_eq!(
-            shortcut_event(Shortcut::Notes, || panic!(), || panic!()),
+            shortcut_event(Shortcut::Notes, || panic!()),
             PlatformEvent::Action(Intent::Notes)
         );
     }
 
     #[test]
-    fn stale_queued_shortcut_never_targets_the_new_foreground_application() {
-        assert!(fresh_trigger(100, 99, 106));
-        assert!(fresh_trigger(u32::MAX - 2, u32::MAX - 3, 8));
-        assert!(!fresh_trigger(100, 101, 106)); // Later user input; the focused app could have changed.
-        assert!(!fresh_trigger(100, 99, 2_000)); // UI thread stalled with the trigger still queued.
+    fn recording_shortcut_does_not_inspect_the_focused_field() {
+        assert_eq!(
+            shortcut_event(Shortcut::Record, || panic!("pointer query")),
+            PlatformEvent::Action(Intent::ToggleRecording)
+        );
     }
 
-    #[test]
-    fn edit_controls_that_would_transform_or_hide_text_must_fall_back() {
-        let edit: Vec<_> = "Edit".encode_utf16().collect();
-        assert!(eligible_edit(&edit, ES_MULTILINE, true, "two\nlines"));
-        assert!(!eligible_edit(&edit, 0, true, "two\nlines"));
-        for style in [
-            ES_PASSWORD,
-            ES_READONLY,
-            ES_NUMBER,
-            ES_UPPERCASE,
-            ES_LOWERCASE,
-            ES_OEMCONVERT,
-        ] {
-            assert!(!eligible_edit(&edit, style, true, "Abc"));
-        }
-        assert!(!eligible_edit(&edit, 0, false, "Abc"));
-        for name in ["Chrome_RenderWidgetHostHWND", "RichEdit20W", "RICHEDIT50W", "RichEditD2DPT"] {
-            let class: Vec<_> = name.encode_utf16().collect();
-            assert!(!eligible_edit(&class, 0, true, "Abc"));
-        }
-    }
+
 }
 
 struct Dispatch {
@@ -716,7 +504,6 @@ struct Dispatch {
     taskbar_created: u32,
     tray_enabled: bool,
     discard: Option<DiscardKeyHook>,
-    target_events: Option<TargetEvents>,
 }
 
 struct DiscardKeyHook {
@@ -868,7 +655,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let shortcut =
                 DISPATCH.with_borrow(|s| s.as_ref().and_then(|s| s.keys.resolve(wp, lp)));
             if let Some(shortcut) = shortcut {
-                let event = shortcut_event(shortcut, || shortcut_target(shortcut == Shortcut::Record), || pointer_anchor().ok());
+                let event = shortcut_event(shortcut, || pointer_anchor().ok());
                 DISPATCH.with_borrow(|s| {
                     if let Some(s) = s {
                         s.sender.send(event)
@@ -1145,7 +932,6 @@ fn run(
             tray_enabled: options.tray,
             taskbar_created,
             discard: None,
-            target_events: options.shortcuts.then(TargetEvents::register).flatten(),
         }));
         let tray_available = taskbar_created != 0 && tray_icon(hwnd, NIM_ADD);
         let report = Availability {

@@ -80,9 +80,9 @@ pub struct Settings {
     pub completion_cue: bool,
     pub completion_cue_file: Option<PathBuf>,
     pub auto_hud: bool,
-    /// Copy a successful live Dictation or Agentic final independently of verified insertion.
+    /// Copy a successful live Dictation or Agentic final even when no paste is requested.
     pub auto_copy: bool,
-    /// Automatically insert global-shortcut dictation at a verified original field.
+    /// Copy and paste global-shortcut dictation into the currently focused field.
     pub auto_paste: bool,
     pub background_jobs: u8,
     pub decoder_resources: DecodeResources,

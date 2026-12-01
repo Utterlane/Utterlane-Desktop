@@ -92,7 +92,7 @@ pub enum Request {
     #[cfg(any(test, feature = "workspace-ui"))]
     LabelSpeakers(String),
     Stop,
-    Toggle(Option<platform_actions::Target>),
+    Toggle,
     Notes,
     NoteDestination(Destination),
     NoteFormat(String, String),
@@ -115,7 +115,7 @@ pub enum Request {
     OpenQueued(String),
     CopyQueued(String),
     ExportQueued(String, PathBuf),
-    /// Read only. The picker binds this ticket to an explicit selection and its original target.
+    /// Read the transcript from an explicit picker selection. The picker pastes only after it has closed.
     PickTranscript {
         request_id: u64,
         id: String,
@@ -1018,7 +1018,7 @@ mod delivery_tests {
     fn private_take_does_not_send_home_caption_or_copy_and_earlier_home_ticket_remains_bound() {
         let (ui, events) = mpsc::channel();
         let mut delivery = TakeDelivery::default();
-        delivery.started("a", "Agentic", CaptureOrigin::Home, None, true, true, &ui);
+        delivery.started("a", "Agentic", CaptureOrigin::Home, true, true, &ui);
         delivery.caption(("at home".into(), "".into()), &ui);
         assert!(
             events
@@ -1031,7 +1031,7 @@ mod delivery_tests {
             (CaptureOrigin::Home, "Meeting"),
             (CaptureOrigin::Home, "Notes"),
         ] {
-            delivery.started("b", mode, origin, None, false, true, &ui);
+            delivery.started("b", mode, origin, false, origin != CaptureOrigin::Shortcut, &ui);
             delivery.caption(("local caption".into(), "".into()), &ui);
             delivery.finished("take-b", "private final".into(), &ui, |_| {
                 panic!("private clipboard write")
@@ -2197,8 +2197,7 @@ impl Service {
                         self.start_cue_requested = Some(Instant::now());
                     }
                     self.publish_capture();
-                    // Showing a new native window can activate it. Keep a shortcut-captured insertion target undisturbed.
-                    if self.settings.auto_hud && !self.delivery.protects_focus() {
+                    if self.settings.auto_hud {
                         self.send(Update::ShowHud);
                     }
                 }
@@ -2489,7 +2488,6 @@ impl Service {
     fn start(
         &mut self,
         origin: CaptureOrigin,
-        target: Option<platform_actions::Target>,
     ) -> io::Result<()> {
         if self.capture.is_some() {
             return Ok(());
@@ -2529,7 +2527,7 @@ impl Service {
                 preferences.native_sources(),
                 preferences.selection.clone(),
             )?;
-            self.delivery.started("", "Lecture", origin, None, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
+            self.delivery.started("", "Lecture", origin, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
             self.active_preferences = Some(preferences);
             self.cue_playback_block = cue_playback_block;
             self.capture_generation = self.capture_generation.wrapping_add(1);
@@ -2547,7 +2545,7 @@ impl Service {
         #[cfg(test)]
         if let Some((released, drain)) = self.fixture_routes.pop_front() {
             self.delivery
-                .started(&id, &self.mode, origin, target, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
+                .started(&id, &self.mode, origin, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
             self.active_preferences = Some(preferences);
             self.cue_playback_block = cue_playback_block;
             self.capture_generation = self.capture_generation.wrapping_add(1);
@@ -2612,7 +2610,7 @@ impl Service {
         }
         let delivery = self
             .delivery
-            .started(&id, &self.mode, origin, target, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
+            .started(&id, &self.mode, origin, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
         #[cfg(any(test, feature = "workspace-ui"))]
         if let Some(home_segments) = home_segments {
             self.delivery.watch_home_segments(home_segments);
@@ -2621,8 +2619,7 @@ impl Service {
         if self.release_keys.contains_key(&job) {
             match delivery {
                 StartedDelivery::Clipboard(bound)
-                | StartedDelivery::OriginalField(bound)
-                | StartedDelivery::MissingOriginalField(bound)
+                | StartedDelivery::CurrentFocus(bound)
                     if bound == job =>
                 {
                     self.live_destinations
@@ -2733,8 +2730,8 @@ impl Service {
                 self.notice(format!("Note delivered to {}", path.display()));
                 self.confirm_text(&id, TextDestination::Notebook);
             }
-            Request::Start => self.start(CaptureOrigin::Hud, None)?,
-            Request::StartFrom(origin) => self.start(origin, None)?,
+            Request::Start => self.start(CaptureOrigin::Hud)?,
+            Request::StartFrom(origin) => self.start(origin)?,
             Request::HourlyReminders(enabled) => self.hourly_reminders = enabled,
             Request::RecheckJob(id) => {
                 if let Ok(current) = self.store()?.get(&id)
@@ -2798,18 +2795,18 @@ impl Service {
                     self.stop_capture(false, true)?;
                 }
             }
-            Request::Toggle(target) => {
+            Request::Toggle => {
                 if self.capture.is_some() {
                     self.stop(true)?;
                 } else {
-                    self.start(CaptureOrigin::Shortcut, target)?;
+                    self.start(CaptureOrigin::Shortcut)?;
                 }
             }
             Request::Notes => {
                 if self.capture.is_none() {
                     self.mode = "Notes".into();
                     self.publish_capture();
-                    self.start(CaptureOrigin::Shortcut, None)?;
+                    self.start(CaptureOrigin::Shortcut)?;
                 } else if self.mode == "Notes" {
                     self.stop(true)?;
                 } else {

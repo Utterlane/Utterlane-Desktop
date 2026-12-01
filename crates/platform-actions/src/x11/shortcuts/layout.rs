@@ -1,5 +1,21 @@
 use super::*;
 
+pub(in super::super) fn paste_keys(conn: &RustConnection) -> io::Result<(u8, u8)> {
+    let layout = Layout::read(conn)?;
+    let keycode = |symbols: &[u32], mods| {
+        layout.keys.iter().enumerate().find_map(|(index, key)| {
+            symbols.contains(&layout.symbol(key, mods)?)
+                .then(|| layout.first.checked_add(u8::try_from(index).ok()?))
+                .flatten()
+        })
+    };
+    const CONTROL: &[u32] = &[0xffe3, 0xffe4];
+    let mask = layout.modifier(CONTROL);
+    let control = keycode(CONTROL, 0);
+    let letter = keycode(&[u32::from(b'v'), u32::from(b'V')], mask);
+    control.zip(letter).ok_or_else(|| io::Error::other("Paste chord unavailable in the active X11 layout"))
+}
+
 pub(super) struct Layout {
     pub(super) group: u8,
     first: u8,

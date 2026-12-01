@@ -79,10 +79,9 @@ impl Grants {
             return None;
         }
         Some(match cmd {
-            Shortcut::Record => PlatformEvent::Action(Intent::ToggleRecording(None)),
+            Shortcut::Record => PlatformEvent::Action(Intent::ToggleRecording),
             Shortcut::Notes => PlatformEvent::Action(Intent::Notes),
             Shortcut::Recents => PlatformEvent::HistoryPicker {
-                target: None,
                 pointer: None,
             },
         })
@@ -155,7 +154,7 @@ mod tests {
         assert!(state.activation("/session/a", "notes", true).is_none());
         assert_eq!(
             state.activation("/session/a", "record", true),
-            Some(PlatformEvent::Action(Intent::ToggleRecording(None)))
+            Some(PlatformEvent::Action(Intent::ToggleRecording))
         );
         assert!(state.activation("/session/a", "record", true).is_none());
         assert!(state.activation("/session/a", "record", false).is_none());

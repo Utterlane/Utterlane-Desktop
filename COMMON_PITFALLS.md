@@ -21,3 +21,7 @@ Keep this list focused on verified, recurring mistakes. For each entry, record w
 ## A completion sound can swallow the next start beep
 
 The [cue player](crates/audio-input/src/cue.rs) allows only one output stream at a time. When a previous take's ready cue owns it, keep the new start request briefly rather than dropping it or opening a second stream. Request the start cue after the first successful audio write, preserve its original deadline across attempts, and clear a pending request on Stop. Never make microphone capture wait for playback. The cue unit tests exercise the busy slot and deadline without sounding an actual device; also listen to consecutive real takes before qualifying a package.
+
+## Copy succeeds but shortcut paste never arrives
+
+The old Win32 path accepted only native `Edit` controls and rejected browser and RichEdit fields before delivery. The approved behavior on every desktop platform is to copy the transcript and send the usual paste shortcut to whatever has focus at delivery time. Do not query, compare, or restore a destination. [VoiceTypr’s Windows implementation](https://github.com/ideaplexa/voicetypr/blob/70c904a17b82c118701ad715411222107ed14790/src-tauri/src/commands/text.rs#L849-L918) demonstrates clipboard delivery with a batched `Ctrl+V`. Verify text in several real editors, including after switching focus. A successful input submission only confirms the shortcut was sent, and a failed clipboard write must never paste the previous clipboard contents.
