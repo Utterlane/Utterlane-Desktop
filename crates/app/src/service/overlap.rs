@@ -125,7 +125,9 @@ impl Overlap {
         if origin != CaptureOrigin::Home || !matches!(mode, "Dictation" | "Agentic") {
             return Begin::Ineligible;
         }
-        let predecessor = self.takes.back().map(|take| take.order);
+        let predecessor = self.takes.back()
+            .filter(|take| take.text.is_none())
+            .map(|take| take.order);
         self.takes.push_back(Take {
             job: job.to_owned(),
             order,
@@ -147,7 +149,8 @@ impl Overlap {
 
     pub fn pending(&self) -> Vec<Pair> {
         self.takes.iter().zip(self.takes.iter().skip(1))
-            .filter(|(_, later)| later.link == Link::Ask)
+            // Hold the pairing from Start, but ask only once the later transcript is ready.
+            .filter(|(_, later)| later.link == Link::Ask && later.text.is_some())
             .map(|(earlier, later)| Pair { earlier: earlier.order, later: later.order })
             .collect()
     }
@@ -212,13 +215,27 @@ impl Overlap {
         self.remove(pos)
     }
 
+    #[must_use = "execute released deliveries exactly once"]
+    pub fn expire(&mut self, jobs: &[String]) -> Vec<Delivery> {
+        for job in jobs {
+            if let Some(pos) = self.find_job(job) {
+                self.detach(pos);
+            }
+        }
+        self.release_ready()
+    }
+
     fn remove(&mut self, pos: usize) -> Vec<Delivery> {
+        self.detach(pos);
+        self.release_ready()
+    }
+
+    fn detach(&mut self, pos: usize) {
         self.takes.remove(pos);
         if let Some(successor) = self.takes.get_mut(pos) {
             // Its prompt or consent named the removed take, not the new neighbor.
             successor.link = Link::Separate;
         }
-        self.release_ready()
     }
 
     fn release_ready(&mut self) -> Vec<Delivery> {

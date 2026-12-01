@@ -513,21 +513,41 @@ fn only_explicit_catalog_actions_request_a_transfer_and_speaker_selection_is_sep
     ));
     assert!(
         prefs
-            .update(Message::DownloadModel("removed-id".into()), root)
+            .update(Message::ActivateCatalogModel("removed-id".into()), root)
             .is_err()
     );
     assert!(
-        matches!(prefs.update(Message::DownloadModel("speaker-q8".into()), root).unwrap(), Effect::DownloadModel(id) if id == "speaker-q8")
+        matches!(prefs.update(Message::ActivateCatalogModel("speaker-q8".into()), root).unwrap(),
+            Effect::ActivateCatalogModel(id) if id == "speaker-q8"),
     );
+    let confirm = || Message::ConfirmModelDownload("speaker-q8".into());
+    assert!(matches!(prefs.update(confirm(), root).unwrap(), Effect::None));
+    prefs.offer_model_download("speaker-q8".into());
+    assert!(prefs.cancel_model_import());
+    assert!(matches!(prefs.update(confirm(), root).unwrap(), Effect::None));
+    prefs.offer_model_download("speaker-q8".into());
+    assert!(matches!(prefs.update(Message::ConfirmModelDownload("another-id".into()), root).unwrap(), Effect::None));
     assert!(
-        prefs
-            .update(Message::ImportModel("removed-id".into()), root)
-            .is_err()
+        matches!(prefs.update(confirm(), root).unwrap(),
+            Effect::DownloadModel(id) if id == "speaker-q8"),
     );
-    assert!(
-        matches!(prefs.update(Message::ImportModel("speaker-q8".into()), root).unwrap(), Effect::ImportModel(id) if id == "speaker-q8")
-    );
+    assert!(matches!(prefs.update(confirm(), root).unwrap(), Effect::None));
     assert!(prefs.speaker.is_none() && prefs.model.is_none());
+}
+
+#[test]
+fn model_setup_blocks_new_choices_until_the_controller_replies() {
+    let root = Path::new(".");
+    let mut prefs = Preferences::default();
+    prefs.observe(&options(true, &[]));
+    prefs.record_transfer(TransferStage::Started);
+    for action in [Message::PickModel, Message::PickEngine, Message::UseBundledEngine] {
+        assert!(matches!(prefs.update(action, root).unwrap(), Effect::None));
+    }
+    prefs.observe(&Update::SpeechModelSelectionFinished { applied: false });
+    prefs.record_transfer(TransferStage::Verifying); // A queued local status must not relock the controls.
+    assert!(matches!(prefs.update(Message::PickModel, root).unwrap(), Effect::PickModel));
+    assert!(matches!(prefs.update(Message::PickEngine, root).unwrap(), Effect::PickEngine));
 }
 
 #[test]

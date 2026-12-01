@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "utterlane-desktop"
-version = "0.13.3"
+version = "0.14.3"
 dependencies = [
  "capture-store",
  "chrono",

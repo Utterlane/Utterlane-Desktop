@@ -167,7 +167,18 @@ def drive(name, pid, phase, directory, ocr):
         settings = d.window(SETTINGS)
         seen = d.observe(settings, SETTINGS, "settings", phase, ["Appearance", "Theme", phase.capitalize(), "Voice input", "About"])
         d.keyboard_activate(settings, SETTINGS, seen["About"], phase, "settings-about")
-        d.observe(settings, SETTINGS, "about", phase, ["Utterlane Desktop", "Version", "GitHub repository", "GPL-3.0-only", "CrispASR"])
+        seen = d.observe(settings, SETTINGS, "about", phase, ["Utterlane Desktop", "Version", "GitHub repository", "GPL-3.0-only", "CrispASR", "Models"])
+        d.keyboard_activate(settings, SETTINGS, seen["Models"], phase, "settings-models")
+        seen = d.observe(settings, SETTINGS, "models", phase, [
+            "Speech models", "Parakeet Ultra", "Parakeet Redux", "674 MB", "402 MB", "Choose custom speech model",
+        ])
+        # A compact radio row has less vertical padding than the ordinary action buttons.
+        d.keyboard_activate(settings, SETTINGS, seen["Parakeet Ultra"], phase, "choose-catalog-model", min_ring_distance=5)
+        d.observe(settings, SETTINGS, "models-download-confirmation", phase, ["Download model?", "Parakeet Ultra", "674 MB", "Cancel"])
+        d.escape(settings, SETTINGS)
+        d.observe(settings, SETTINGS, "models-after-cancel", phase, ["Speech models", "No speech model selected", "Choose custom speech model"])
+        if (directory / "workspace/models").exists():
+            raise RuntimeError("Canceling model acquisition created a managed model store or started a download")
         d.dismiss_on_escape(settings, SETTINGS)
         d.observe(hwnd, HOME, "home-return", phase, evidence)
     finally:
@@ -187,7 +198,7 @@ def drive(name, pid, phase, directory, ocr):
 
 def check_recording_setup(d, home, theme):
     action = "Open Models" if theme == "light" else "Open Engine"
-    expected = "Selected local model" if theme == "light" else "CrispASR"
+    expected = "Speech models" if theme == "light" else "CrispASR"
     # The route name comes from the controller, so use it to gate the first tab traversal.
     seen = d.observe(home, HOME, "home-initial", theme, ["Start recording", "QA unavailable"])
     d.keyboard_activate(home, HOME, seen["Start recording"], theme, "start-unconfigured")

@@ -78,10 +78,18 @@ fn recovery_panel(r: &Recovery) -> Element<'_, Message> {
 }
 
 pub(crate) fn overlap_choice(earlier:&str,later:&str)->Element<'static,Message> {
-    let choose=|append|Message::ChooseOverlap{earlier:earlier.to_owned(),later:later.to_owned(),append};
-    row![text(format!("Take {later}")).size(14),
-        command(text(format!("Append to take {earlier}")), choose(true)),
-        command("Keep separate", choose(false))].spacing(6).wrap().into()
+    let choose = |append| Message::ChooseOverlap {
+        earlier: earlier.to_owned(),
+        later: later.to_owned(),
+        append,
+    };
+    column![
+        text(format!("Take {later} is ready")).size(14),
+        row![
+            command(text(format!("Append to take {earlier}")), choose(true)),
+            command("Keep separate", choose(false)),
+        ].spacing(6).wrap(),
+    ].spacing(6).into()
 }
 
 pub fn hud(app:&App) -> Element<'_,Message> {

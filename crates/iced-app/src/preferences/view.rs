@@ -2,7 +2,7 @@ use super::*;
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Theme, color, font, gradient,
     widget::{
-        Column, Text, button, column, container, pick_list, responsive, row, scrollable, space,
+        Column, Text, button, column, container, pick_list, radio, responsive, row, scrollable, space,
         svg, text, text_input,
     },
 };
@@ -37,6 +37,24 @@ pub(super) fn hint<'a>(value: impl Into<std::borrow::Cow<'a, str>>) -> Pane<'a> 
     text(value.into())
         .size(14)
         .style(|theme: &Theme| iced::widget::text::Style {
+            color: Some(pair(theme, color!(0x617088), color!(0xADBAD0))),
+        })
+        .into()
+}
+
+fn model_size(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.2} GB", bytes as f64 / 1_000_000_000.0)
+    } else {
+        format!("{:.0} MB", bytes as f64 / 1_000_000.0)
+    }
+}
+
+fn local_model_path(path: &std::path::Path) -> Pane<'static> {
+    text(format!("Selected file · {}", path.display()))
+        .size(12)
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        .style(|theme| iced::widget::text::Style {
             color: Some(pair(theme, color!(0x617088), color!(0xADBAD0))),
         })
         .into()
@@ -465,6 +483,22 @@ impl Preferences {
     }
 
     fn models(&self) -> Pane<'_> {
+        if let Some(entry) = self.pending_download.as_ref()
+            .and_then(|id| self.catalog.iter().find(|entry| &entry.id == id))
+        {
+            return card(
+                "Download model?",
+                column![
+                    heading(&entry.label, 15),
+                    hint(format!("{} · Download and verify before selecting.", model_size(entry.bytes))),
+                    text(&entry.source).size(12).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                    row![
+                        action("Download and select", Message::ConfirmModelDownload(entry.id.clone()), self.model_controls_enabled()),
+                        action("Cancel", Message::CancelModelImport, true),
+                    ].spacing(8).wrap(),
+                ],
+            );
+        }
         if let Some(model) = &self.pending_model {
             return card(
                 "Where should Utterlane keep this model?",
@@ -479,48 +513,39 @@ impl Preferences {
                 ],
             );
         }
+        let speech_path = self.model.as_deref().filter(|_| {
+            !self.catalog.iter().any(|entry| !entry.speaker && self.catalog_selected(entry))
+        });
         let current = match (self.writable, self.model.as_deref()) {
-            (None, _) => "Waiting for model settings…".into(),
-            (Some(false), _) => "Model selection could not be read.".into(),
-            (_, Some(path)) => path.display().to_string(),
-            _ => "No local speech model selected.".into(),
+            (None, _) => Some("Waiting for model settings…"),
+            (Some(false), _) => Some("Model selection could not be read."),
+            (_, None) => Some("No speech model selected."),
+            _ => None,
         };
-        let speech = column![
-            heading("Selected local model", 14),
-            text(current).size(14),
-            hint(
-                "Choose a catalog model or a compatible local speech GGUF. This keeps the selected CrispASR engine and existing transcripts."
-            ),
-            action(
-                "Choose custom speech model…",
-                Message::PickModel,
-                self.writable == Some(true)
-            )
-        ];
-        let speaker = column![
-            hint(
-                "An optional diarization model can distinguish voices. Plain transcription does not need it. Selecting this file does not change the speech model."
-            ),
-            heading("Local speaker model", 14),
-            text(
-                self.speaker
-                    .as_deref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "No speaker model reported.".into())
-            )
-            .size(14),
-            action(
-                "Choose local speaker model…",
-                Message::PickSpeakerModel,
-                self.writable == Some(true)
-            )
-        ];
+        let mut speech = column![hint("Choose the speech model for new recordings.")];
+        if let Some(current) = current {
+            speech = speech.push(hint(current));
+        }
+        let speech = self.catalog_rows(speech, false).push(action(
+            "Choose custom speech model…", Message::PickModel, self.model_controls_enabled(),
+        ));
+        let speech = if let Some(path) = speech_path {
+            speech.push(local_model_path(path))
+        } else {
+            speech
+        };
+        let mut speaker = column![hint("Optional. Adds speaker labels without changing your speech model.")];
+        if let Some(path) = self.speaker.as_deref()
+            && !self.catalog.iter().any(|entry| entry.speaker && self.catalog_selected(entry))
+        {
+            speaker = speaker.push(local_model_path(path));
+        }
+        let speaker = self.catalog_rows(speaker, true).push(action(
+            "Choose local speaker model…", Message::PickSpeakerModel, self.model_controls_enabled(),
+        ));
         column![
-            card("Speech models", self.catalog_rows(speech, false)),
-            card(
-                "Multi-speaker diarization",
-                self.catalog_rows(speaker, true)
-            ),
+            card("Speech models", speech),
+            card("Multi-speaker diarization", speaker),
             card(
                 "Speech recognition",
                 column![
@@ -551,31 +576,41 @@ impl Preferences {
         mut body: Column<'a, Message>,
         speaker: bool,
     ) -> Column<'a, Message> {
+        let enabled = self.model_controls_enabled();
         for entry in self.catalog.iter().filter(|entry| entry.speaker == speaker) {
-            body = body
-                .push(heading(&entry.label, 15))
-                .push(hint(format!(
-                    "{} · {} bytes · {}",
-                    entry.filename, entry.bytes, entry.source
-                )))
-                .push(
-                    row![
-                        action(
-                            if speaker { "Import matching local file…" } else { "Import and select…" },
-                            Message::ImportModel(entry.id.clone()),
-                            self.writable == Some(true)
-                        ),
-                        action(
-                            "Download and select…",
-                            Message::DownloadModel(entry.id.clone()),
-                            self.writable == Some(true)
-                        )
-                    ]
-                    .spacing(8)
-                    .wrap(),
-                );
+            let selected = self.catalog_selected(entry);
+            let msg = Message::ActivateCatalogModel(entry.id.clone());
+            let option = radio(&entry.label, true, Some(selected), |_| msg.clone())
+                .width(Fill)
+                .text_size(15)
+                .style(move |theme, status| {
+                    if enabled {
+                        radio::default(theme, status)
+                    } else {
+                        let muted = pair(theme, color!(0x617088), color!(0xADBAD0));
+                        radio::Style {
+                            dot_color: muted,
+                            border_color: muted,
+                            text_color: Some(muted),
+                            ..radio::default(theme, radio::Status::Active { is_selected: selected })
+                        }
+                    }
+                });
+            let size = model_size(entry.bytes);
+            let summary = if selected { format!("Selected · {size}") } else { size };
+            body = body.push(container(column![
+                crate::workspace::keyboard_choice(option.into(), enabled.then_some(msg)),
+                container(text(summary).size(12).style(|theme| iced::widget::text::Style {
+                    color: Some(pair(theme, color!(0x617088), color!(0xADBAD0))),
+                }))
+                    .padding(iced::Padding { left: 24.0, ..Default::default() }),
+            ].spacing(3)).padding([4, 0]).width(Fill));
         }
         body
+    }
+
+    fn model_controls_enabled(&self) -> bool {
+        self.writable == Some(true) && !self.model_busy
     }
 
     fn engine(&self) -> Pane<'_> {
@@ -635,9 +670,9 @@ impl Preferences {
                 heading("Executable", 14),
                 text(path).size(14),
                 row![
-                    action("Choose external CrispASR…", Message::PickEngine, self.writable == Some(true)),
+                    action("Choose external CrispASR…", Message::PickEngine, self.model_controls_enabled()),
                     action("Use Utterlane’s CrispASR", Message::UseBundledEngine,
-                        self.writable == Some(true) && self.bundled_engine && self.engine.is_some()
+                         self.model_controls_enabled() && self.bundled_engine && self.engine.is_some()
                     ),
                 ].spacing(8).wrap(),
                 hint("Changing engines keeps the selected speech model. Only choose an executable you trust."),

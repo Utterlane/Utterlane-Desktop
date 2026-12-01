@@ -1714,11 +1714,13 @@ fn speech_choices_update_only_the_selected_path_and_reject_invalid_replacement()
     session.until(|update| matches!(update, Update::Options {
         engine: Some(engine), model: Some(selected), ..
     } if engine == initial.executable && selected == model));
+    session.until(|update| matches!(update, Update::SpeechModelSelectionFinished { applied: true }));
     session.tx.send(Request::SelectEngine(Some(executable.clone()))).unwrap();
     session.until(|update| matches!(update, Update::Options {
         engine: Some(engine), model: Some(selected), ..
     } if engine == executable && selected == model));
     session.tx.send(Request::SelectSpeechModel(invalid)).unwrap();
+    session.until(|update| matches!(update, Update::SpeechModelSelectionFinished { applied: false }));
     session.until(|update| matches!(update, Update::Notice(message) if message.contains("GGUF")));
     drop(session);
 
@@ -1741,6 +1743,7 @@ fn copied_speech_model_is_published_only_after_validation() {
     let session = Session::open(root);
     session.until(|event| matches!(event, Update::Ready));
     session.tx.send(Request::SelectCopiedSpeechModel(staged, destination.clone())).unwrap();
+    session.until(|event| matches!(event, Update::SpeechModelSelectionFinished { applied: false }));
     session.until(|event| matches!(event, Update::Notice(message) if message.contains("GGUF")));
     assert!(!temporary.exists());
     assert!(!destination.exists());
@@ -1752,6 +1755,7 @@ fn copied_speech_model_is_published_only_after_validation() {
     session.until(|event| matches!(event, Update::Options {
         model: Some(path), ..
     } if path == destination));
+    session.until(|event| matches!(event, Update::SpeechModelSelectionFinished { applied: true }));
     drop(session);
     assert_eq!(fs::read(&destination).unwrap(), b"GGUF");
     assert_eq!(Settings::load(root).unwrap().model, Some(destination));

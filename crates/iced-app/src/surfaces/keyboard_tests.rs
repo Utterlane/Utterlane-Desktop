@@ -89,6 +89,37 @@ impl<'a> Surface<'a> {
 }
 
 #[test]
+fn narrow_settings_catalog_radio_activates_from_the_keyboard() {
+    use crate::preferences::{self, Section};
+    let mut preferences = preferences::Preferences::default();
+    preferences.set_model_catalog(crate::models::catalog());
+    preferences.show(Section::Models);
+    preferences.observe(&utterlane_controller::service::Update::Options {
+        writable: true,
+        history: true,
+        job_store: true,
+        engine: None,
+        model: None,
+        mic: None,
+        vocabulary: Vec::new(),
+    });
+    let mut surface = Surface::at_size(preferences.view().map(Message::Preferences), Size::new(440., 560.));
+    for _ in 0..28 {
+        surface.focus(operation::scope(
+            iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
+            operation::focusable::focus_next(),
+        ));
+        if matches!(surface.press(Named::Space, false).as_slice(),
+            [Message::Preferences(preferences::Message::ActivateCatalogModel(id))] if id == "parakeet-ultra-q8_0")
+        {
+            assert!(surface.press(Named::Space, true).is_empty());
+            return;
+        }
+    }
+    panic!("Tab and Space could not activate the first Models radio at a narrow width");
+}
+
+#[test]
 fn settings_storage_is_reachable_by_keyboard() {
     use crate::preferences::{self, Section};
     let preferences = preferences::Preferences::default();

@@ -28,7 +28,6 @@ pub(crate) enum Storage {
 #[derive(Clone, Debug)]
 pub(crate) enum LocalKind {
     CustomSpeech,
-    Catalog(String),
     Speaker,
 }
 
@@ -75,6 +74,40 @@ pub(crate) fn download_model(
     download_artifact(root, entry, progress, download)
 }
 
+pub(crate) fn activate_installed(
+    root: &Path,
+    id: &str,
+    progress: impl FnMut(Progress),
+) -> io::Result<Option<AcquiredModel>> {
+    let entry = MODEL_CATALOG.iter().find(|entry| entry.id == id)
+        .ok_or_else(|| invalid("This model is not in the pinned catalog."))?;
+    activate_artifact(root, entry, progress)
+}
+
+fn activate_artifact(
+    root: &Path,
+    entry: &ModelArtifact,
+    mut progress: impl FnMut(Progress),
+) -> io::Result<Option<AcquiredModel>> {
+    let directory = models_directory(root)?;
+    match check_directory(&directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let path = directory.join(entry.filename);
+    if !regular_file_exists(&path)? {
+        return Ok(None);
+    }
+    progress(Progress::Verifying);
+    let path = match verify(entry, &path) {
+        Ok(path) => path,
+        Err(error) if matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::NotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    complete_catalog_selection(root, entry, path, Storage::Copy).map(Some)
+}
+
 fn download_artifact(
     root: &Path,
     entry: &ModelArtifact,
@@ -92,17 +125,29 @@ pub(crate) fn import_local(
     progress: impl FnMut(Progress),
 ) -> io::Result<AcquiredModel> {
     match &model.kind {
-        LocalKind::CustomSpeech => import_custom(root, &model.path, storage, progress),
-        LocalKind::Catalog(id) => {
-            let entry = MODEL_CATALOG.iter().find(|entry| entry.id == id)
-                .ok_or_else(|| invalid("This model is not in the pinned catalog."))?;
-            let path = import_artifact(root, entry, &model.path, storage, progress)?;
-            complete_catalog_selection(root, entry, path, storage)
-        }
+        LocalKind::CustomSpeech => import_speech(MODEL_CATALOG, root, &model.path, storage, progress),
         LocalKind::Speaker => select_speaker_with_storage(
             MODEL_CATALOG, root, &model.path, storage, progress,
         ).map(AcquiredModel::Speaker),
     }
+}
+
+fn import_speech(
+    catalog: &[ModelArtifact],
+    root: &Path,
+    source: &Path,
+    storage: Storage,
+    progress: impl FnMut(Progress),
+) -> io::Result<AcquiredModel> {
+    let file_name = source.file_name().and_then(|name| name.to_str());
+    if let Some(entry) = catalog.iter().find(|entry| {
+        entry.kind == ModelKind::Speech
+            && file_name.is_some_and(|name| name.eq_ignore_ascii_case(entry.filename))
+    }) {
+        let path = import_artifact(root, entry, source, storage, progress)?;
+        return Ok(AcquiredModel::Speech(path));
+    }
+    import_custom(root, source, storage, progress)
 }
 
 fn complete_catalog_selection(
@@ -302,7 +347,7 @@ fn check_local_path(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn models_directory(root: &Path) -> io::Result<PathBuf> {
+pub(crate) fn models_directory(root: &Path) -> io::Result<PathBuf> {
     // --data-dir also accepts relative roots. Reject remote/device prefixes before resolving them or accessing their contents.
     let root = std::path::absolute(root)?;
     check_local_path(&root)?;
@@ -607,6 +652,58 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(restore_speaker_from(&[FIXTURE], root.path()).unwrap(), Some(selected));
         assert!(!root.path().join("models/catalog.gguf").exists());
+    }
+
+    #[test]
+    fn shared_picker_does_not_treat_a_corrupt_catalog_filename_as_custom() {
+        let app = tempfile::tempdir().unwrap();
+        let entry = MODEL_CATALOG.iter().find(|entry| entry.kind == ModelKind::Speech).unwrap();
+        let source = app.path().join(entry.filename);
+        let bytes = [b"GGUF".as_slice(), &3u32.to_le_bytes(), &1u64.to_le_bytes(), &1u64.to_le_bytes(), b"fixture"].concat();
+        fs::write(&source, &bytes).unwrap();
+        let model = LocalModel { kind: LocalKind::CustomSpeech, path: source };
+
+        assert!(import_local(app.path(), &model, Storage::Reference, |_| {}).is_err());
+        assert!(!app.path().join("models").exists());
+        assert!(import_local(app.path(), &model, Storage::Copy, |_| {}).is_err());
+        assert!(!app.path().join("models").join(entry.filename).exists());
+        assert_eq!(fs::read(&model.path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn shared_picker_verifies_catalog_reference_and_copies_to_the_managed_name() {
+        let app = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let entry = ModelArtifact { kind: ModelKind::Speech, ..FIXTURE };
+        let source = outside.path().join(entry.filename);
+        fs::write(&source, fixture()).unwrap();
+
+        assert!(matches!(import_speech(&[entry], app.path(), &source, Storage::Reference, |_| {}).unwrap(),
+            AcquiredModel::Speech(path) if path == source.canonicalize().unwrap()));
+        assert!(!app.path().join("models").exists());
+        assert!(matches!(import_speech(&[entry], app.path(), &source, Storage::Copy, |_| {}).unwrap(),
+            AcquiredModel::Speech(path) if path == app.path().join("models/catalog.gguf").canonicalize().unwrap()));
+        assert_eq!(fs::read(source).unwrap(), fixture());
+    }
+
+    #[test]
+    fn catalog_activation_reuses_only_verified_installed_bytes() {
+        let app = tempfile::tempdir().unwrap();
+        let entry = ModelArtifact { kind: ModelKind::Speech, ..FIXTURE };
+        assert!(activate_artifact(app.path(), &entry, |_| panic!("no file to verify")).unwrap().is_none());
+        assert!(!app.path().join("models").exists());
+        let installed = download_artifact(app.path(), &entry, |_| {}, |_, file, _| file.write_all(&fixture())).unwrap();
+        let AcquiredModel::Speech(path) = installed else { panic!("expected installed speech") };
+        let mut events = Vec::new();
+        assert!(matches!(activate_artifact(app.path(), &entry, |event| events.push(event)).unwrap(),
+            Some(AcquiredModel::Speech(selected)) if selected == path));
+        assert_eq!(events, vec![Progress::Verifying]);
+
+        let mut bytes = fixture();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        assert!(activate_artifact(app.path(), &entry, |_| {}).unwrap().is_none());
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
     #[test]

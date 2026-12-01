@@ -228,7 +228,7 @@ class Driver:
         self.post(hwnd, title, wc.WM_KEYDOWN, wc.VK_ESCAPE, scan | 1)
         until("Escape did not close Settings", lambda: not gui.IsWindow(hwnd))
 
-    def keyboard_activate(self, hwnd, title, hits, theme, stage, *, default_focus=False, half_width=12):
+    def keyboard_activate(self, hwnd, title, hits, theme, stage, *, default_focus=False, half_width=12, min_ring_distance=9):
         """Press Enter only when both horizontal edges of a visible focus ring bracket the OCR-verified control text."""
         if len(hits) != 1 or self.observation is None or self.observation[:2] != (hwnd, title):
             raise RuntimeError("Keyboard target lacks a unique current observation")
@@ -243,7 +243,7 @@ class Driver:
             above, below = set(), set()
             for row in range(patch.height):
                 distance = row - (y - target[1])
-                if not 9 * dpi < abs(distance) < 25 * dpi:
+                if not min_ring_distance * dpi < abs(distance) < 25 * dpi:
                     continue
                 ink = patch.getpixel((0, row))
                 if default_focus:
