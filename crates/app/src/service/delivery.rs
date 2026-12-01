@@ -2,7 +2,7 @@
 
 use super::overlap::{Begin, Choice, DecisionError, Delivery, Overlap, Pair};
 use super::{CaptureOrigin, Update};
-use platform_actions::Insertion;
+use platform_actions::{Fallback, Insertion};
 use std::{
     collections::BTreeMap,
     io,
@@ -31,7 +31,7 @@ struct ClipboardRequest {
 
 pub(super) struct TakeDelivery {
     overlap: Overlap,
-    paste: fn() -> Insertion,
+    paste_text: fn(&str) -> Insertion,
     order: u64,
     choices: Vec<Pair>,
     clipboard: BTreeMap<String, ClipboardRequest>,
@@ -49,17 +49,17 @@ pub(super) struct TakeDelivery {
 impl Default for TakeDelivery {
     fn default() -> Self {
         #[cfg(not(test))]
-        return Self::new(platform_actions::paste_clipboard);
+        return Self::new(platform_actions::paste_text);
         #[cfg(test)]
-        Self::new(|| panic!("an automatic test must supply its own paste action"))
+        Self::new(|_| panic!("an automatic test must supply its own paste action"))
     }
 }
 
 impl TakeDelivery {
-    fn new(paste: fn() -> Insertion) -> Self {
+    fn new(paste_text: fn(&str) -> Insertion) -> Self {
         Self {
             overlap: Overlap::default(),
-            paste,
+            paste_text,
             order: 0,
             choices: Vec::new(),
             clipboard: BTreeMap::new(),
@@ -217,22 +217,23 @@ impl TakeDelivery {
             if text.trim().is_empty() {
                 return String::new();
             }
-            let (mut feedback, copied) = if request.paste_current {
-                // Every requested paste must use this take's text, even if a newer take finished first.
-                self.write_clipboard(request.order, &text, &mut copy)
-            } else {
-                self.copy_automatic(Some(request.order), &text, &mut copy)
-            };
             if request.paste_current {
-                if copied {
-                    feedback.push_str(match (self.paste)() {
-                        Insertion::Submitted => " Paste shortcut sent.",
-                        Insertion::Fallback(_) => " The desktop did not accept the paste shortcut. Paste manually from the clipboard.",
-                        Insertion::Unconfirmed => " Paste shortcut was not fully sent. Check the focused field before pasting manually.",
-                    });
+                // Every requested paste must use this take's text, even if a newer take finished first.
+                let result = (self.paste_text)(&text);
+                if result == Insertion::Fallback(Fallback::ClipboardUnavailable) {
+                    return " Clipboard unavailable. Select or save the transcript manually.".into();
                 }
-                // Sending an input event does not confirm that the receiving app inserted the text.
-            } else if copied {
+                // Confirm the clipboard write only; the destination may process the keyboard event later or ignore it.
+                self.last_clipboard_order = self.last_clipboard_order.max(request.order);
+                self.confirmed_jobs.push(job.to_owned());
+                return match result {
+                    Insertion::Submitted => " Copied to clipboard. Paste shortcut sent.",
+                    Insertion::Fallback(_) => " The desktop did not accept the paste shortcut. Paste manually from the clipboard.",
+                    Insertion::Unconfirmed => " Paste shortcut was not fully sent. Check the focused field before pasting manually.",
+                }.into();
+            }
+            let (feedback, copied) = self.copy_automatic(Some(request.order), &text, &mut copy);
+            if copied {
                 self.confirmed_jobs.push(job.to_owned());
             }
             return feedback;
@@ -401,7 +402,7 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
-    fn no_paste() -> Insertion {
+    fn no_paste(_: &str) -> Insertion {
         panic!("unexpected paste")
     }
     fn no_copy(_: &str) -> io::Result<()> {
@@ -412,36 +413,39 @@ mod tests {
     fn clipboard_paste_uses_this_takes_text_even_without_an_original_field() {
         use std::cell::RefCell;
         thread_local! { static ACTIONS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; }
-        let paste = || {
-            ACTIONS.with_borrow_mut(|actions| actions.push("paste".into()));
-            Insertion::Submitted
-        };
         let (ui, _) = mpsc::channel();
         let copy = |text: &str| {
             ACTIONS.with_borrow_mut(|actions| actions.push(text.into()));
             Ok(())
         };
-        let mut service = TakeDelivery::new(paste);
+        let mut service = TakeDelivery::new(|text| {
+            if text == "Unavailable" {
+                return Insertion::Fallback(Fallback::ClipboardUnavailable);
+            }
+            ACTIONS.with_borrow_mut(|actions| actions.extend([text.into(), "paste".into()]));
+            Insertion::Submitted
+        });
 
         service.started("without-ticket", "Dictation", CaptureOrigin::Shortcut, false, true, &ui);
-        service.finished("take-without-ticket", "Final words".into(), &ui, copy);
+        service.finished("take-without-ticket", "Final words".into(), &ui, no_copy);
         service.finished("take-without-ticket", "Duplicate".into(), &ui, no_copy);
         assert_eq!(ACTIONS.take(), ["Final words", "paste"]);
+        assert_eq!(service.drain_confirmed_jobs(), ["take-without-ticket"]);
 
         service.started("copy-only", "Dictation", CaptureOrigin::Shortcut, true, false, &ui);
         service.finished("take-copy-only", "Copy only".into(), &ui, copy);
         assert_eq!(ACTIONS.take(), ["Copy only"]);
+        assert_eq!(service.drain_confirmed_jobs(), ["take-copy-only"]);
 
         service.started("failed-copy", "Dictation", CaptureOrigin::Shortcut, true, true, &ui);
-        service.finished("take-failed-copy", "Never paste old clipboard contents".into(), &ui, |_| {
-            Err(io::Error::other("clipboard unavailable"))
-        });
+        service.finished("take-failed-copy", "Unavailable".into(), &ui, no_copy);
         assert!(ACTIONS.take().is_empty());
+        assert!(service.drain_confirmed_jobs().is_empty());
 
         service.started("older", "Dictation", CaptureOrigin::Shortcut, false, true, &ui);
         service.started("newer", "Agentic", CaptureOrigin::Shortcut, false, true, &ui);
-        service.finished("take-newer", "Newer".into(), &ui, copy);
-        service.finished("take-older", "Older".into(), &ui, copy);
+        service.finished("take-newer", "Newer".into(), &ui, no_copy);
+        service.finished("take-older", "Older".into(), &ui, no_copy);
         assert_eq!(ACTIONS.take(), ["Newer", "paste", "Older", "paste"]);
     }
 

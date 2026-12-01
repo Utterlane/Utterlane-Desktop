@@ -317,7 +317,7 @@ pub enum Message {
         later: String,
         append: bool,
     },
-    HomeCopied(Result<(), String>),
+    TranscriptCopied(Result<(), String>),
     DiagnosticResult(Result<Option<&'static str>, String>),
     CloseDetail,
     PickRecents,
@@ -1393,11 +1393,7 @@ impl App {
                     self.inserting = true;
                     return Task::perform(
                         async move {
-                            let result = if platform_actions::copy_text(&text).is_ok() {
-                                platform_actions::paste_clipboard()
-                            } else {
-                                platform_actions::Insertion::Fallback(platform_actions::Fallback::ClipboardUnavailable)
-                            };
+                            let result = platform_actions::paste_text(&text);
                             (id, text, result)
                         },
                         |(id, text, result)| Message::InsertionFinished(id, text, result),
@@ -1921,7 +1917,7 @@ impl App {
                     let text = self.workspace.home_text.clone();
                     return Task::perform(
                         async move { platform_actions::copy_text(&text).map_err(|e| e.to_string()) },
-                        Message::HomeCopied,
+                        Message::TranscriptCopied,
                     );
                 }
             }
@@ -1975,7 +1971,7 @@ impl App {
                 self.workspace.notice=match result {
                     platform_actions::Insertion::Submitted => return Task::none(),
                     platform_actions::Insertion::Unconfirmed => "The paste shortcut may have been partly sent. Check the focused field before pasting manually.",
-                    platform_actions::Insertion::Fallback(platform_actions::Fallback::ClipboardUnavailable) => "Clipboard unavailable. Choose Copy to try again.",
+                    platform_actions::Insertion::Fallback(platform_actions::Fallback::ClipboardUnavailable) => "Clipboard unavailable. Select or save the transcript below.",
                     platform_actions::Insertion::Fallback(_) => "This desktop did not accept the paste shortcut. The transcript was copied.",
                 }.into();
                 self.detail = Some(Detail {
@@ -2281,7 +2277,16 @@ impl App {
                     }
                 }
             }
-            Message::CopyText(text) => return iced::clipboard::write(text),
+            Message::CopyText(text) => {
+                return Task::future(async move { (platform_actions::copy_text(&text), text) })
+                    .then(|(result, text)| {
+                        // Keep the window's native clipboard for recovery on desktops without the platform adapter (e.g. Wayland).
+                        if result.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::Unsupported) {
+                            return iced::clipboard::write(text);
+                        }
+                        Task::done(Message::TranscriptCopied(result.map_err(|e| e.to_string())))
+                    });
+            }
             Message::Retry(id) => self.send(Request::RetryJob(id)),
             Message::RecoveryReview => self.send(Request::Review),
             Message::RecoveryTranscribe(id) => self.send(Request::Transcribe(id)),
@@ -2313,11 +2318,11 @@ impl App {
                 later,
                 append,
             }),
-            Message::HomeCopied(result) => {
+            Message::TranscriptCopied(result) => {
                 self.workspace.notice = match result {
                     Ok(()) => "Transcript copied.".into(),
                     Err(reason) => format!(
-                        "Could not copy the transcript: {reason}. The text is still available on Home."
+                        "Could not copy the transcript: {reason}. The text is still available."
                     ),
                 }
             }

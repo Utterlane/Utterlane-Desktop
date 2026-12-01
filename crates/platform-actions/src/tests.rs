@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn clipboard_write_is_exclusive_through_paste_submission() {
+    let assert_exclusive = || {
+        assert!(matches!(
+            CLIPBOARD_WRITER.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+    };
+    let submitted = copy_and_paste(
+        "Selected transcript",
+        |text| {
+            assert_exclusive();
+            assert_eq!(text, "Selected transcript");
+            Ok(())
+        },
+        || {
+            assert_exclusive();
+            Insertion::Submitted
+        },
+    );
+    assert_eq!(submitted, Insertion::Submitted);
+
+    let failed = copy_and_paste(
+        "Unavailable transcript",
+        |_| Err(io::Error::other("clipboard unavailable")),
+        || panic!("cannot paste after a failed clipboard write"),
+    );
+    assert_eq!(failed, Insertion::Fallback(Fallback::ClipboardUnavailable));
+}
+
+#[test]
 fn editable_bindings_detect_conflicts_by_command_without_overwriting_the_previous_chord() {
     let mut bindings = Bindings::default();
     assert_eq!(bindings.get(Shortcut::Recents).to_string(), "Alt+Shift+V");

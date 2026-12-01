@@ -1,7 +1,7 @@
 //! Desktop intents, clipboard actions, and transcript delivery. Shortcut registration is opt-in.
 
 use std::io;
-use std::sync::mpsc::Sender;
+use std::sync::{Mutex, mpsc::Sender};
 
 mod bindings;
 mod pointer;
@@ -13,13 +13,16 @@ pub use pointer::PointerAnchor;
 mod win;
 #[cfg(windows)]
 pub use win::{
-    PlatformActions, configure_hud, copy_text, hud_work_area,
-    paste_clipboard, place_picker, pointer_anchor, show_hud,
+    PlatformActions, configure_hud, hud_work_area, place_picker, pointer_anchor, show_hud,
 };
+#[cfg(windows)]
+use win as native;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
-pub use mac::{HudAction, HudCaptureState, MacHudPanel, PlatformActions, copy_text, paste_clipboard, place_picker, pointer_anchor};
+pub use mac::{HudAction, HudCaptureState, MacHudPanel, PlatformActions, place_picker, pointer_anchor};
+#[cfg(target_os = "macos")]
+use mac as native;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "mac/hud_controls.rs"]
 mod mac_hud_controls;
@@ -34,11 +37,47 @@ mod x11;
 #[cfg(target_os = "linux")]
 pub use linux::PlatformActions;
 #[cfg(target_os = "linux")]
-pub use x11::{copy_text, paste_clipboard, pointer_anchor};
+pub use x11::pointer_anchor;
+#[cfg(target_os = "linux")]
+use x11 as native;
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-pub fn paste_clipboard() -> Insertion {
-    Insertion::Fallback(Fallback::UnsupportedPlatform)
+mod native {
+    use super::*;
+
+    pub(super) fn copy_text(_: &str) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    pub(super) fn paste_clipboard() -> Insertion {
+        Insertion::Fallback(Fallback::UnsupportedPlatform)
+    }
+}
+
+// Keep other application-owned clipboard commands out of the interval between writing the text and sending Paste. The desktop can still read the clipboard asynchronously.
+static CLIPBOARD_WRITER: Mutex<()> = Mutex::new(());
+
+pub fn copy_text(text: &str) -> io::Result<()> {
+    let _writer = CLIPBOARD_WRITER.lock().map_err(|_| io::Error::other("Clipboard service stopped"))?;
+    native::copy_text(text)
+}
+
+pub fn paste_text(text: &str) -> Insertion {
+    copy_and_paste(text, native::copy_text, native::paste_clipboard)
+}
+
+fn copy_and_paste(
+    text: &str,
+    copy: impl FnOnce(&str) -> io::Result<()>,
+    paste: impl FnOnce() -> Insertion,
+) -> Insertion {
+    let Ok(_writer) = CLIPBOARD_WRITER.lock() else {
+        return Insertion::Fallback(Fallback::ClipboardUnavailable);
+    };
+    if copy(text).is_err() {
+        return Insertion::Fallback(Fallback::ClipboardUnavailable);
+    }
+    paste()
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -213,10 +252,5 @@ fn unsupported() -> io::Error {
         "This native desktop action is unavailable on this platform",
     )
 }
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-pub fn copy_text(_: &str) -> io::Result<()> {
-    Err(unsupported())
-}
-
 #[cfg(test)]
 mod tests;

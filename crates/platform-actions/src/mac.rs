@@ -240,7 +240,7 @@ pub fn place_picker(
     Ok(())
 }
 
-pub fn copy_text(text: &str) -> io::Result<()> {
+pub(super) fn copy_text(text: &str) -> io::Result<()> {
     if text.contains('\0') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -255,7 +255,7 @@ pub fn copy_text(text: &str) -> io::Result<()> {
         .map_err(io::Error::other)
 }
 
-pub fn paste_clipboard() -> crate::Insertion {
+pub(super) fn paste_clipboard() -> crate::Insertion {
     use crate::{Fallback, Insertion};
     use std::ffi::c_void;
 

@@ -59,8 +59,8 @@ fn logical_work_area(rect: RECT, dpi: u32) -> io::Result<[f32; 4]> {
     .map(|n| (n * scale) as f32))
 }
 
-/// Replace the clipboard only when the user explicitly chooses Copy. Do not retrieve, back up, or restore unrelated clipboard data.
-pub fn copy_text(text: &str) -> io::Result<()> {
+/// Replace the clipboard without reading or retaining unrelated clipboard data.
+pub(super) fn copy_text(text: &str) -> io::Result<()> {
     if text.contains('\0') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -77,7 +77,7 @@ pub fn copy_text(text: &str) -> io::Result<()> {
 }
 
 /// Send Windows' ordinary paste chord to the foreground input queue. The receiving app decides what to do with it.
-pub fn paste_clipboard() -> Insertion {
+pub(super) fn paste_clipboard() -> Insertion {
     send_paste_chord(|inputs| unsafe {
         SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32)
     })

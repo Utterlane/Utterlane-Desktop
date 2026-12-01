@@ -150,7 +150,7 @@ impl App {
             match action {
                 HudAction::Record => self.send(Request::StartFrom(CaptureOrigin::Hud)),
                 HudAction::Stop => self.send(Request::Stop),
-                HudAction::Recents => tasks.push(self.open_picker(false, None, None)),
+                HudAction::Recents => tasks.push(self.open_picker(false, None)),
                 HudAction::Settings => tasks.push(self.open_settings()),
                 HudAction::Restore => tasks.push(self.restore()),
                 HudAction::StepScale(increase) => tasks.push(self.step_hud_scale(increase)),

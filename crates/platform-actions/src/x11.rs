@@ -196,13 +196,17 @@ fn anchor_for(
 
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn paste_clipboard() -> crate::Insertion {
+pub(super) fn paste_clipboard() -> crate::Insertion {
     use crate::{Fallback, Insertion};
-    use x11rb::protocol::{xkb, xproto, xtest::ConnectionExt as _};
+    use x11rb::connection::RequestConnection;
+    use x11rb::protocol::{xkb, xproto, xtest::{self, ConnectionExt as _}};
 
     let Some((conn, screen)) = display().ok().and_then(|name| x11rb::connect(Some(&name)).ok()) else {
         return Insertion::Fallback(Fallback::UnsupportedPlatform);
     };
+    if !matches!(conn.extension_information(xtest::X11_EXTENSION_NAME), Ok(Some(_))) {
+        return Insertion::Fallback(Fallback::InputBlocked);
+    }
     if xkb::use_extension(&conn, 1, 0).ok().and_then(|cookie| cookie.reply().ok()).is_none_or(|reply| !reply.supported) {
         return Insertion::Fallback(Fallback::InputBlocked);
     }
@@ -231,7 +235,7 @@ pub fn paste_clipboard() -> crate::Insertion {
 }
 
 #[cfg(target_os = "linux")]
-pub fn copy_text(text: &str) -> io::Result<()> {
+pub(super) fn copy_text(text: &str) -> io::Result<()> {
     use arboard::{Clipboard, SetExtLinux};
     use std::sync::Mutex;
     display()?;
