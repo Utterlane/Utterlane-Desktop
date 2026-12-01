@@ -39,17 +39,14 @@ slowing down the processing.
 
 ## 2. Intrinsic speed and efficiency: do less work, overlap what can run independently
 
-**Intent:** Responsiveness must be supported by genuinely fast processing, not
-merely the appearance of speed. Minimize end-to-end latency and resource use so
-that local transcription remains practical on the devices people already own,
-including during long recordings and resource contention.
+**Intent:** Responsiveness must be supported by genuinely fast processing. Minimize end-to-end latency, CPU use, RAM use, disk activity, and disk footprint at all times so that local transcription remains practical on the devices people already own, including during long recordings and resource contention. Resource consumption should be negligible when Utterlane is idle.
 
 **In practice:**
 
 - Minimize synchronous blocking, unnecessary dependencies, repeated computation,
   and data copying. Overlap capture, model preparation, transcription, and other
   independent work; keep expensive operations off the interactive path.
-- **Stay lightweight at idle.** Aim for under 0.01% CPU across Utterlane and its helpers when no work is running. Keep idle RAM low apart from the resident speech model, and unload it when the configured idle timeout expires, if enabled.
+- **Make idle resource use negligible.** With no work running, aim for under 0.01% CPU across Utterlane and its helpers, keep their combined RAM footprint negligible apart from a speech model deliberately kept resident, and avoid recurring disk reads or writes and idle disk growth. Unload the model when its configured idle timeout expires, if enabled. Keep the disk footprint limited to necessary application files, selected models, and data required by the user's retention and recovery choices.
 - Protect timely microphone capture and interface interaction when background
   inference competes for CPU or memory. More concurrency is useful only if it
   improves the overall experience without starving essential work.
