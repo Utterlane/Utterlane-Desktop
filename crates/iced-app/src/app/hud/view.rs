@@ -371,7 +371,22 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         let wave: Element<'_, Message> = if let Some(take) = finishing {
             super::progress_bar::view(take, size.width - 16. - 6. * width, app.animate_meter)
         } else {
-            container(row![Element::new(signal), mode].align_y(Center).spacing(4))
+            let mut contents = row![Element::new(signal)].align_y(Center).spacing(4);
+            if let Some(elapsed) = app.recording_elapsed() {
+                let clock = container(text(elapsed).size(11).wrapping(text::Wrapping::None).color(color!(0xD6E5FF)))
+                    .padding([0, 4]).style(|_| shape(color!(0x233954), 5.));
+                if size.width - 16. - 6. * width < 145. {
+                    contents = contents.push(column![
+                        text(&w.mode).size(11).line_height(iced::widget::text::LineHeight::Absolute(12.0.into())).color(Color::WHITE),
+                        clock,
+                    ].align_x(Center));
+                } else {
+                    contents = contents.push(mode).push(clock);
+                }
+            } else {
+                contents = contents.push(mode);
+            }
+            container(contents)
                 .padding([0,6]).width(Fill).height(28).align_y(Center).style(gradient_bar).into()
         };
         let recents=icon!(include_bytes!("../../workspace/assets/history.svg").as_slice(),ink);

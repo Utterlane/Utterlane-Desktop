@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use utterlane_controller::service::{self, CaptureOrigin, RecordingSetup, Request, Row, Update};
 use utterlane_desktop::{app_data::AppData, notes::Destination, transcription::JobProgress};
@@ -50,6 +50,28 @@ mod shutdown_tests {
             root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
         });
         assert_eq!(app.subscriptions().units(), 5, "only window, theme and input events are needed while idle");
+    }
+
+    #[test]
+    fn recording_clock_follows_live_input_across_stop_and_restart() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let capture = |active, can_stop| Update::Capture {
+            mode: "Dictation".into(), active, can_stop, can_start: !can_stop,
+            can_edit_notes: !can_stop, status: String::new(),
+        };
+        let _ = app.service_event(capture(false, true));
+        assert!(app.recording_started.is_none(), "opening the device does not count");
+        let _ = app.service_event(capture(true, true));
+        let start = app.recording_started.unwrap();
+        let _ = app.service_event(capture(true, true));
+        assert_eq!(app.recording_started, Some(start), "ordinary Stop still captures its tail");
+        let _ = app.service_event(capture(false, false));
+        assert!(app.recording_started.is_none(), "finalization does not count");
+        let _ = app.service_event(capture(true, true));
+        assert!(app.recording_started.unwrap() >= start);
     }
 
     #[test]
@@ -276,6 +298,7 @@ impl Drop for Runtime {
 
 #[derive(Clone, Debug)]
 pub enum Message {
+    RecordingClock,
     Tick,
     MainOpened(launch::Options),
     InsertionFinished(String, String, platform_actions::Insertion),
@@ -468,6 +491,7 @@ pub struct App {
     hud_state: hud::State,
     animate_meter: bool,
     capture_generation: Option<u32>,
+    recording_started: Option<Instant>,
     discard_confirmation: discard::Confirmation,
     #[cfg(target_os = "macos")]
     mac_hud: Option<mac_hud::FloatingPanel>,
@@ -709,6 +733,7 @@ impl App {
                 hud_state: hud::State::default(),
                 animate_meter: hud::meter_animation_enabled(),
                 capture_generation: None,
+                recording_started: None,
                 discard_confirmation: discard::Confirmation::default(),
                 #[cfg(target_os = "macos")]
                 mac_hud: None,
@@ -856,6 +881,11 @@ impl App {
             periodic.map_or_else(Subscription::none, |period| {
                 iced::time::every(period).map(|_| Message::Tick)
             }),
+            if self.recording_started.is_some() && self.recording_clock_visible() {
+                iced::time::every(Duration::from_secs(1)).map(|_| Message::RecordingClock)
+            } else {
+                Subscription::none()
+            },
             window::close_requests().map(Message::Close),
             window::close_events().map(Message::Closed),
             window::resize_events().map(|(id, size)| Message::Resize(id, size)),
@@ -1336,6 +1366,11 @@ impl App {
                 if !active && self.workspace.active {
                     self.clear_reminder();
                 }
+                if active {
+                    self.recording_started.get_or_insert_with(Instant::now);
+                } else {
+                    self.recording_started = None;
+                }
                 self.prefs.reminder_capture(active);
                 if let Some(routes) = self.prefs.selected_route_label(&mode) {
                     self.workspace.route_name = routes;
@@ -1680,6 +1715,7 @@ impl App {
             self.workspace.can_start = false;
             self.workspace.can_stop = false;
             self.workspace.active = false;
+            self.recording_started = None;
             self.capture_generation = None;
             self.clear_discard_prompt();
             self.hud_finishing = hud::Finishing::default();
@@ -2079,6 +2115,10 @@ impl App {
                 }
             }
             Message::Tick => return self.tick(),
+            Message::RecordingClock => {
+                #[cfg(target_os = "macos")]
+                self.sync_mac_hud_presentation(false);
+            }
             Message::Theme(mode) => self.system_dark = mode == iced::theme::Mode::Dark,
             Message::Resize(id, size) => {
                 if self.hud == Some(id) { self.hud_resized(size); }

@@ -13,6 +13,7 @@ pub(super) struct FloatingPanel {
     visible: bool,
     state: Option<HudCaptureState>,
     status: String,
+    recording_elapsed: Option<String>,
     transcription: Option<(Option<f64>, String, String, bool)>,
 }
 
@@ -26,6 +27,7 @@ impl FloatingPanel {
             visible: false,
             state: None,
             status: String::new(),
+            recording_elapsed: None,
             transcription: None,
         }, Task::run(signals, |()| Message::Tick)))
     }
@@ -49,6 +51,10 @@ impl FloatingPanel {
 }
 
 impl App {
+    pub(super) fn mac_hud_visible(&self) -> bool {
+        self.mac_hud.as_ref().is_some_and(|hud| hud.visible)
+    }
+
     fn mac_capture_state(&self) -> HudCaptureState {
         if self.workspace.can_stop {
             HudCaptureState::Recording
@@ -106,6 +112,7 @@ impl App {
         let state = self.mac_capture_state();
         let dark = self.dark();
         let finishing = self.hud_finishing.visible(self.workspace.can_stop);
+        let recording_elapsed = self.recording_elapsed();
         let scale = f64::from(self.prefs.hud_scale());
         let Some(hud) = self.mac_hud.as_mut().filter(|hud| hud.visible || include_hidden) else {
             return;
@@ -123,6 +130,12 @@ impl App {
             .or(recognition)
             .unwrap_or(&self.workspace.capture_status);
         hud.update(state, status);
+        if hud.recording_elapsed != recording_elapsed {
+            match hud.panel.set_recording_elapsed(recording_elapsed.as_deref(), scale) {
+                Ok(()) => hud.recording_elapsed = recording_elapsed,
+                Err(error) => self.workspace.notice = format!("Could not resize floating controls: {error}"),
+            }
+        }
         let transcription = finishing.map(|take| (take.fraction(), take.measurement(false), take.measurement(true), dark));
         if hud.transcription != transcription {
             let labels = transcription.as_ref().map(|(_, normal, compact, _)| (normal.as_str(), compact.as_str()));
