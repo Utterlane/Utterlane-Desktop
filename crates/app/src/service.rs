@@ -566,6 +566,8 @@ pub(crate) fn run_with_platform(
         capture: None,
         capture_generation: 0,
         cue_playback_block: None,
+        #[cfg(all(feature = "workspace-ui", not(test)))]
+        start_cue_requested: None,
         capture_ready: false,
         #[cfg(test)]
         fixture_routes: VecDeque::new(),
@@ -683,6 +685,8 @@ pub(crate) fn run_with_platform(
 struct Service {
     capture_generation: u32,
     cue_playback_block: Option<utterlane_audio_input::cue::PlaybackBlock>,
+    #[cfg(all(feature = "workspace-ui", not(test)))]
+    start_cue_requested: Option<Instant>,
     workspace: AppData,
     ui: Sender<Update>,
     tx: Sender<Request>,
@@ -1992,6 +1996,10 @@ impl Service {
             None
         };
         self.capture_ready = false;
+        #[cfg(all(feature = "workspace-ui", not(test)))]
+        {
+            self.start_cue_requested = None;
+        }
         publish_meter(&mut self.meter, RecordingAwareness::default(), &self.ui);
         let warning = match &handle {
             Capture::Durable(t) => t.primary().and_then(|p| p.live_monitor()).and_then(|m| {
@@ -2149,7 +2157,7 @@ impl Service {
     }
 
     #[cfg(all(feature = "workspace-ui", not(test)))]
-    fn play_cue(&self, kind: utterlane_audio_input::cue::Kind) {
+    fn try_cue(&self, kind: utterlane_audio_input::cue::Kind, requested: Instant) -> bool {
         use utterlane_audio_input::cue::{self, Kind};
         use utterlane_desktop::settings::AudioRoute;
 
@@ -2157,15 +2165,13 @@ impl Service {
         if self.active_preferences.as_ref().is_some_and(|take| {
             take.routes.iter().any(|route| matches!(route, AudioRoute::Playback(_)))
         }) {
-            return;
+            return true;
         }
         let (enabled, custom) = match kind {
             Kind::Started => (self.settings.start_cue, &self.settings.start_cue_file),
             Kind::Completed => (self.settings.completion_cue, &self.settings.completion_cue_file),
         };
-        if enabled {
-            cue::play(kind, custom.clone());
-        }
+        !enabled || cue::try_play(kind, custom.as_deref(), requested)
     }
 
     fn tick(&mut self) {
@@ -2186,7 +2192,10 @@ impl Service {
                 InputStatus::Ready if !self.capture_ready => {
                     self.capture_ready = true;
                     #[cfg(all(feature = "workspace-ui", not(test)))]
-                    self.play_cue(utterlane_audio_input::cue::Kind::Started);
+                    {
+                        // Ready follows the storage consumer's first successful PCM write. A prior take's completion sound must not silently swallow this cue.
+                        self.start_cue_requested = Some(Instant::now());
+                    }
                     self.publish_capture();
                     // Showing a new native window can activate it. Keep a shortcut-captured insertion target undisturbed.
                     if self.settings.auto_hud && !self.delivery.protects_focus() {
@@ -2199,6 +2208,12 @@ impl Service {
                 }
                 _ => (),
             }
+        }
+        #[cfg(all(feature = "workspace-ui", not(test)))]
+        if let Some(requested) = self.start_cue_requested
+            && self.try_cue(utterlane_audio_input::cue::Kind::Started, requested)
+        {
+            self.start_cue_requested = None;
         }
         if self.capture_ready
             && let Some((_, take)) = &mut self.capture
@@ -2228,7 +2243,7 @@ impl Service {
                 Ok(result) => {
                     #[cfg(all(feature = "workspace-ui", not(test)))]
                     if live && !result.corrected.trim().is_empty() && result.recovery_warning.is_none() {
-                        self.play_cue(utterlane_audio_input::cue::Kind::Completed);
+                        let _ = self.try_cue(utterlane_audio_input::cue::Kind::Completed, Instant::now());
                     }
                     #[cfg(not(all(feature = "workspace-ui", not(test))))]
                     let _ = live;
@@ -2348,6 +2363,10 @@ impl Service {
 
     /// While active, workers expose short snapshots rather than posting every audio block. While idle, sleep until a request or maintenance deadline.
     fn next_tick(&self) -> Option<Duration> {
+        #[cfg(all(feature = "workspace-ui", not(test)))]
+        if self.capture.is_some() && (!self.capture_ready || self.start_cue_requested.is_some()) {
+            return Some(Duration::from_millis(20));
+        }
         if self.capture.is_some()
             || self.finalizing != 0
             || !self.running.is_empty()
