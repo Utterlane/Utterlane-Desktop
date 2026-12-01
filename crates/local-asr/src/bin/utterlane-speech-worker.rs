@@ -1,6 +1,6 @@
 //! Windows CrispASR child process. Runs one request at a time over stdin/stdout, keeping the same model until the parent closes stdin or terminates the worker.
 //!
-//! Request: LE u32 interleaved PCM16 sample count, LE u32 sample rate, LE u16 channels, u8 language byte count, u8 mode, then language bytes and LE i16 samples. Mode bit 0 selects full-source decoding; bit 1 requests captions and native progress. With READY 3, bit 2 adds a half-open range (two LE u32 source frame indices) after language and before PCM.
+//! Request: LE u32 interleaved PCM16 sample count, LE u32 sample rate, LE u16 channels, u8 language byte count, u8 mode, then language bytes and LE i16 samples. Mode bit 0 selects full-source decoding; bit 1 requests captions and native progress. With READY 4, bit 2 adds a half-open range (two LE u32 source frame indices) after language and before PCM, and TEXT carries framed word starts and text.
 //! Response: READY 1 at startup (READY 2 when the parent requests caption support through the environment). Each decode emits zero or more PROGRESS lines and CAPTION frames, then a terminal TEXT frame or ERROR line. A CAPTION or TEXT header declares the exact UTF-8 byte length of its payload. A bad/incomplete request ends the process; ERROR after a complete request leaves it synchronized.
 
 #[cfg(not(windows))]
@@ -24,7 +24,7 @@ mod ownership;
 
 #[cfg(any(windows, test))]
 mod protocol {
-    use super::speech_protocol::{CAPTIONS, FULL_SOURCE, MAX_CAPTION_BYTES, OWNED_FRAMES};
+    use super::speech_protocol::{CAPTIONS, FULL_SOURCE, MAX_CAPTION_BYTES, OWNED_FRAMES, TIMED_WORD_PROTOCOL};
     use std::{
         ffi::{c_char, c_int, c_void},
         io::{self, Read, Write},
@@ -96,7 +96,7 @@ mod protocol {
         if !matches!(language_len, 0 | 2 | 3)
             || mode & !(FULL_SOURCE | CAPTIONS | OWNED_FRAMES) != 0
             || (captions && version < 2)
-            || (ownership && (version < 3 || mode != OWNED_FRAMES || resampled_count > 192_000))
+            || (ownership && (version < TIMED_WORD_PROTOCOL || mode != OWNED_FRAMES || resampled_count > 192_000))
         {
             return Err(invalid_input(
                 "invalid language length or transcription mode",
@@ -486,9 +486,9 @@ mod windows {
             // These exports are optional; an older library can still serve ordinary requests.
             unsafe {
                 Some(Self {
-                    count: std::mem::transmute::<_, TokenCount>(library.find_symbol(c"crispasr_session_result_n_tokens")?),
-                    text: std::mem::transmute::<_, TokenText>(library.find_symbol(c"crispasr_session_result_token_text")?),
-                    start: std::mem::transmute::<_, TokenStart>(library.find_symbol(c"crispasr_session_result_token_t0")?),
+                    count: std::mem::transmute::<_, TokenCount>(library.find_symbol(c"crispasr_session_result_n_words")?),
+                    text: std::mem::transmute::<_, TokenText>(library.find_symbol(c"crispasr_session_result_word_text")?),
+                    start: std::mem::transmute::<_, TokenStart>(library.find_symbol(c"crispasr_session_result_word_t0")?),
                 })
             }
         }
@@ -733,7 +733,7 @@ mod windows {
                     if ptr.is_null() {
                         return Err(invalid_input("missing native token"));
                     }
-                    // The pinned ABI provides NUL-terminated bytes, which may split a UTF-8 character.
+                    // This ABI exposes complete native words; enforce the live response budget before borrowing bytes.
                     let len = (0..=remaining).find(|&i| unsafe { *ptr.add(i) == 0 })
                         .ok_or_else(|| invalid_input("native token text exceeds the live limit"))?;
                     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
@@ -852,9 +852,9 @@ mod windows {
             }
         };
         let version = if api.timed_tokens.is_some()
-            && env::var(super::speech_protocol::OWNERSHIP_PROTOCOL_ENV).as_deref() == Ok("1")
+            && env::var(super::speech_protocol::OWNERSHIP_PROTOCOL_ENV).as_deref() == Ok("2")
         {
-            3
+            super::speech_protocol::TIMED_WORD_PROTOCOL
         } else if env::var(super::speech_protocol::CAPTION_PROTOCOL_ENV).as_deref() == Ok("1") {
             2
         } else {
@@ -950,10 +950,10 @@ mod tests {
         bytes.extend(4_u32.to_le_bytes());
         bytes.extend([0; 16]);
         assert!(read_request(&mut bytes.as_slice(), 2).is_err());
-        let request = read_request(&mut bytes.as_slice(), 3).unwrap().unwrap();
+        let request = read_request(&mut bytes.as_slice(), 4).unwrap().unwrap();
         assert_eq!(request.owned, Some(1..4));
         bytes[16..20].copy_from_slice(&5_u32.to_le_bytes());
-        assert!(read_request(&mut bytes.as_slice(), 3).is_err());
+        assert!(read_request(&mut bytes.as_slice(), 4).is_err());
     }
 
     #[test]
@@ -1112,6 +1112,16 @@ mod tests {
             let error = read_request(&mut bytes.as_slice(), 1).err().unwrap();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         }
+    }
+
+    #[test]
+    fn structured_words_are_never_sent_under_the_plain_text_ownership_protocol() {
+        let mut bytes = header(1, 16_000, 1, 0, 4);
+        bytes.extend(0_u32.to_le_bytes());
+        bytes.extend(1_u32.to_le_bytes());
+        bytes.extend(1_i16.to_le_bytes());
+        assert!(read_request(&mut bytes.as_slice(), 3).is_err());
+        assert_eq!(read_request(&mut bytes.as_slice(), 4).unwrap().unwrap().owned, Some(0..1));
     }
 
     #[test]

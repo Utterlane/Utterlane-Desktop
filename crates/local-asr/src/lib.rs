@@ -415,31 +415,31 @@ impl CrispAsr {
         self.transcribe_inner(Input::Pcm { header, samples }, None, true)
     }
 
-    /// Decode one contextual window and return only words starting in its owned source-frame range.
-    /// `None` means this backend cannot prove word ownership; `Some("")` is a successfully decoded empty range.
-    pub fn transcribe_owned_pcm16(
+    /// Decode one contextual window and return verified word starts on the source frame clock.
+    /// `None` means this backend cannot prove word ownership; an empty vector is a successful wordless result.
+    pub fn transcribe_timed_pcm16(
         &self,
         samples: &[i16],
         sample_rate: u32,
         channels: u16,
-        owned: std::ops::Range<u32>,
-    ) -> Result<Option<String>, AsrError> {
+    ) -> Result<Option<Vec<TimedWord>>, AsrError> {
         #[cfg(windows)]
         if let Some(resident) = &self.resident {
             let header = pcm_header(samples.len(), sample_rate, channels)?;
             let frames = samples.len() / usize::from(channels);
-            if owned.start >= owned.end || owned.end as usize > frames
-                || (frames as u64 * 16_000).div_ceil(u64::from(sample_rate)) > 192_000
+            if (frames as u64 * 16_000).div_ceil(u64::from(sample_rate)) > 192_000
             {
                 return Err(AsrError::Io("Validate owned audio", io::ErrorKind::InvalidInput.into()));
             }
             let selected_model = open_gguf(&self.model)?;
-            return resident.transcribe(
+            let result = resident.transcribe(
                 &self.model, &selected_model, &mut Input::Pcm { header, samples }, self.language.as_deref(),
-                &self.cancellation, None, false, self.threads, Some(owned),
-            );
+                &self.cancellation, None, false, self.threads, Some(0..frames as u32),
+            )?;
+            return result.map(|text| parse_timed_words(&text, frames as u32))
+                .transpose().map_err(|error| AsrError::Io("Read timed speech result", error));
         }
-        let _ = (samples, sample_rate, channels, owned);
+        let _ = (samples, sample_rate, channels);
         Ok(None)
     }
 
@@ -528,6 +528,33 @@ impl CrispAsr {
         }
         command
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TimedWord {
+    pub start_frame: u32,
+    pub text: String,
+}
+
+#[cfg(windows)]
+fn parse_timed_words(mut data: &str, frames: u32) -> io::Result<Vec<TimedWord>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid timed word frame");
+    let mut words = Vec::new();
+    let mut previous = 0;
+    while !data.is_empty() {
+        let (header, bytes) = data.split_once('\n').ok_or_else(invalid)?;
+        let (start, length) = header.split_once(' ').ok_or_else(invalid)?;
+        let start = start.parse().map_err(|_| invalid())?;
+        let length: usize = length.parse().map_err(|_| invalid())?;
+        if start < previous || start >= frames || length == 0 {
+            return Err(invalid());
+        }
+        let text = bytes.get(..length).ok_or_else(invalid)?;
+        words.push(TimedWord { start_frame: start, text: text.to_owned() });
+        previous = start;
+        data = &bytes[length..];
+    }
+    Ok(words)
 }
 
 fn open_wav(path: &Path) -> Result<File, AsrError> {

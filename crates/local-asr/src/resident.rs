@@ -1,7 +1,7 @@
 //! Owned Windows pipe session for the version-matched bundled CrispASR. External CLI selections never load a companion DLL.
 use super::speech_protocol::{
     CAPTION_PROTOCOL_ENV, CAPTIONS, FULL_SOURCE, MAX_CAPTION_BYTES, OWNED_FRAMES,
-    OWNERSHIP_PROTOCOL_ENV,
+    OWNERSHIP_PROTOCOL_ENV, TIMED_WORD_PROTOCOL,
 };
 use super::{
     AsrError, Cancellation, DecodeEvent, DecodeObserver, DecodeProgress, Input, OwnedChild,
@@ -245,7 +245,7 @@ impl Lease {
         }
         let session = slot.as_mut().unwrap();
         let owns_frames = owned.is_some();
-        if owns_frames && session.protocol < 3 {
+        if owns_frames && session.protocol < TIMED_WORD_PROTOCOL {
             return Ok(None);
         }
         let result = session.decode(input, pcm, language, cancel, observer, owned);
@@ -422,7 +422,7 @@ impl Session {
             std::ffi::OsStr::new("parakeet"),
         ])
         .env(CAPTION_PROTOCOL_ENV, "1")
-        .env(OWNERSHIP_PROTOCOL_ENV, "1")
+        .env(OWNERSHIP_PROTOCOL_ENV, "2")
         .stdin(Stdio::piped())
         .stderr(Stdio::null());
         if let Some(threads) = threads {
@@ -472,6 +472,7 @@ impl Session {
     ) -> io::Result<Vec<u8>> {
         let live = matches!(input, Input::Pcm { .. });
         let captions = self.protocol >= 2 && matches!(observer, Some(DecodeObserver::Events(_)));
+        let live_limit = if owned.is_some() { 128 * 1024 } else { 8 * 1024 };
         let stdin = &mut self.stdin;
         let output = &self.output;
         thread::scope(|scope| {
@@ -483,7 +484,7 @@ impl Session {
                     // A live Stop gives an already-running bounded request a short chance to return warm.
                     match receive(output, timeout, cancel, Duration::from_secs(3))? {
                         Event::Text(bytes) => {
-                            if live && bytes.len() > 8 * 1024 {
+                            if live && bytes.len() > live_limit {
                                 return Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
                                     "Speech response exceeded the live PCM limit",
@@ -618,7 +619,7 @@ fn read_event(reader: &mut impl BufRead) -> io::Result<Event> {
     let text = std::str::from_utf8(&header)
         .map_err(|_| invalid())?
         .trim_end();
-    if let Some(version @ ("1" | "2" | "3")) = text.strip_prefix("READY ") {
+    if let Some(version @ ("1" | "2" | "3" | "4")) = text.strip_prefix("READY ") {
         return Ok(Event::Ready(version.as_bytes()[0] - b'0'));
     }
     if let Some(length) = text.strip_prefix("CAPTION ") {
