@@ -8,6 +8,8 @@ use std::{
     io::{self, ErrorKind, Read},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
+    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    task::Poll,
     thread,
     time::Duration,
 };
@@ -127,7 +129,10 @@ pub fn decoded_frames_16k_cancellable(file: File, cancel: &Cancellation) -> io::
         Ok::<_, io::Error>((status?, bytes))
     })?;
     if !status.success() || bytes == 0 || bytes % 2 != 0 {
-        return Err(io::Error::new(ErrorKind::InvalidData, "Incomplete AAC decode."));
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "The audio worker did not decode a complete PCM track.",
+        ));
     }
     Ok(bytes / 2)
 }
@@ -156,6 +161,162 @@ fn probe_status(status: ExitStatus) -> io::Result<()> {
             ErrorKind::InvalidData,
             "FFmpeg could not decode an audio track in this file.",
         ))
+    }
+}
+
+/// Sample clock of the packaged worker's raw mono PCM output.
+pub const PLAYBACK_PCM_RATE: u32 = RATE as u32;
+
+/// Verify that the opened file contains supported audio. Playback of retained media can use its original recording duration instead of measuring codec padding.
+pub fn probe_playback(file: File, cancel: &Cancellation) -> io::Result<()> {
+    probe_file_cancellable(file, cancel)
+}
+
+/// A bounded streaming decode of an already verified file for playback. One stream per file description: `File::try_clone` shares the file cursor with the decoder.
+pub struct PlaybackPcm {
+    cancel: Cancellation,
+    blocks: Option<Receiver<Vec<i16>>>,
+    result: Receiver<io::Result<()>>,
+    supervisor: Option<thread::JoinHandle<()>>,
+    finished: bool,
+}
+
+impl PlaybackPcm {
+    /// Begin decoding at a PCM frame. Retained M4A can try the newer codec worker's indexed seek; older helpers and unsupported seeks replay and discard the prefix in bounded memory.
+    pub fn start(file: File, skip_frames: u64, retained_m4a: bool) -> io::Result<Self> {
+        let cancel = Cancellation::default();
+        let watch = cancel.clone();
+        let (send_blocks, blocks) = mpsc::sync_channel(4);
+        let (send_result, result) = mpsc::sync_channel(1);
+        let supervisor = thread::Builder::new()
+            .name("playback-codec".into())
+            .spawn(move || {
+                let result = (|| {
+                    if retained_m4a
+                        && (2 * RATE as u64 + 1..=i64::MAX as u64).contains(&skip_frames)
+                        && decode_playback(&file, skip_frames, true, &watch, &send_blocks)?
+                    {
+                        return Ok(());
+                    }
+                    decode_playback(&file, skip_frames, false, &watch, &send_blocks).map(|_| ())
+                })();
+                let _ = send_result.send(result);
+            })?;
+        Ok(Self {
+            cancel,
+            blocks: Some(blocks),
+            result,
+            supervisor: Some(supervisor),
+            finished: false,
+        })
+    }
+
+    /// Never wait for the pipe or child. Decoder success is reported only after draining all blocks and observing its exit status.
+    pub fn poll(&mut self) -> Poll<io::Result<Option<Vec<i16>>>> {
+        if self.finished {
+            return Poll::Ready(Ok(None));
+        }
+        match self.blocks.as_ref().expect("live PCM receiver").try_recv() {
+            Ok(block) => return Poll::Ready(Ok(Some(block))),
+            Err(TryRecvError::Empty) => return Poll::Pending,
+            Err(TryRecvError::Disconnected) => {}
+        }
+        let result = match self.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return Poll::Pending,
+            Err(TryRecvError::Disconnected) => Err(io::Error::other("The audio worker stopped unexpectedly.")),
+        };
+        self.finished = true;
+        Poll::Ready(result.map(|()| None))
+    }
+}
+
+impl Drop for PlaybackPcm {
+    fn drop(&mut self) {
+        // Release backpressure and terminate a blocked pipe read; join before the app can reuse the same file cursor for another decoder.
+        self.cancel.cancel();
+        self.blocks.take();
+        if let Some(supervisor) = self.supervisor.take() {
+            let _ = supervisor.join();
+        }
+    }
+}
+
+/// `false` means an older helper or an unavailable indexed seek; no PCM was published and the cursor is safe to reuse.
+fn decode_playback(
+    file: &File,
+    skip_frames: u64,
+    native_seek: bool,
+    cancel: &Cancellation,
+    send: &SyncSender<Vec<i16>>,
+) -> io::Result<bool> {
+    let mode = if native_seek { "decode-from" } else { "decode" };
+    let mut cmd = worker(mode, file.try_clone()?)?;
+    if native_seek {
+        cmd.arg(skip_frames.to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000 | 0x00004000);
+    }
+    cancel.check()?;
+    let mut child = OwnedChild(cmd.stdout(Stdio::piped()).spawn()?);
+    let stdout = child.0.stdout.take().expect("piped PCM output");
+    thread::scope(|scope| {
+        let skip = if native_seek { 0 } else { skip_frames };
+        let reader = scope.spawn(move || read_playback_pcm(stdout, skip, send));
+        let status = wait_codec(&mut child, cancel);
+        let decoded = reader
+            .join()
+            .map_err(|_| io::Error::other("PCM reader stopped unexpectedly."))??;
+        let status = status?;
+        if native_seek && decoded == 0 && matches!(status.code(), Some(2 | 4)) {
+            return Ok(false);
+        }
+        probe_status(status)?;
+        if decoded == 0 && skip == 0 {
+            return Err(io::Error::new(ErrorKind::InvalidData, "The audio track is empty."));
+        }
+        Ok(true)
+    })
+}
+
+fn read_playback_pcm(
+    mut reader: impl Read,
+    skip_frames: u64,
+    send: &SyncSender<Vec<i16>>,
+) -> io::Result<u64> {
+    let skip = skip_frames.checked_mul(2).ok_or_else(|| {
+        io::Error::new(ErrorKind::InvalidInput, "The audio seek offset is too large.")
+    })?;
+    if skip != 0 && io::copy(&mut reader.by_ref().take(skip), &mut io::sink())? != skip {
+        return Err(io::Error::new(ErrorKind::UnexpectedEof, "The audio ended before the seek position."));
+    }
+    let mut total = 0u64;
+    let mut bytes = [0; 4096];
+    loop {
+        let mut filled = 0;
+        while filled < bytes.len() {
+            match reader.read(&mut bytes[filled..]) {
+                Ok(0) => break,
+                Ok(count) => filled += count,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        if filled % 2 != 0 {
+            return Err(io::Error::new(ErrorKind::InvalidData, "The audio worker returned an incomplete PCM frame."));
+        }
+        if filled == 0 {
+            return Ok(total);
+        }
+        let block = bytes[..filled]
+            .chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        send.send(block).map_err(|_| io::Error::new(ErrorKind::BrokenPipe, "The PCM receiver closed."))?;
+        total += (filled / 2) as u64;
     }
 }
 
@@ -357,6 +518,31 @@ impl CrispAsr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_discards_only_the_requested_prefix_across_short_pipe_reads() {
+        let samples: Vec<i16> = (0..4_200).collect();
+        let bytes: Vec<u8> = samples.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let (send, receive) = std::sync::mpsc::sync_channel(4);
+        let frames = read_playback_pcm(OddReads(&bytes), 123, &send).unwrap();
+        drop(send);
+        let decoded: Vec<_> = receive.into_iter().flatten().collect();
+        assert_eq!(frames, 4_077);
+        assert_eq!(decoded, samples[123..]);
+    }
+
+    #[test]
+    fn playback_distinguishes_incomplete_pcm_and_a_seek_beyond_eof() {
+        let (send, _receive) = std::sync::mpsc::sync_channel(4);
+        assert_eq!(
+            read_playback_pcm(&[12, 0, 1][..], 0, &send).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read_playback_pcm(&[12, 0][..], 2, &send).unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+    }
 
     /// OS pipe reads need not end on a PCM sample boundary.
     struct OddReads<'a>(&'a [u8]);

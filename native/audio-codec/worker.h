@@ -16,7 +16,7 @@
 
 int make_file_io(AVIOContext **io, FILE *file, int output);
 void free_file_io(AVIOContext **io);
-int decode_audio(int probe_only);
+int decode_audio(int probe_only, int64_t seek_frame);
 int encode_m4a(int rate, int channels);
 
 /* FFmpeg's sample formats are native endian; the process interface is always little endian. */

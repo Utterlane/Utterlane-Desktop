@@ -73,6 +73,33 @@ class Protocol(unittest.TestCase):
             header = adts.read_bytes()[:7]
             self.assertEqual((header[0], header[1] >> 4, header[2] >> 6, (header[2] >> 2) & 15), (255, 15, 1, 8))
 
+    def test_seek_retained_aac_agrees_with_a_sequential_decode(self):
+        for rate in (16000, 44100, 48000):
+            with self.subTest(rate=rate):
+                media = self.root / f"seek-{rate}.m4a"
+                raw = b"".join(struct.pack("<h", round(9000 * math.sin(2 * math.pi * (220 * t + 32 * t * t))))
+                               for t in (i / rate for i in range(10 * rate + 123)))
+                with media.open("wb") as output:
+                    encode = run([WORKER, "encode-m4a", str(rate), "1"], input=raw, stdout=output)
+                self.assertEqual(encode.returncode, 0, encode.stderr)
+                reference = self.decoded(media)
+                position = 119467  # Between AAC packet and native-resampler frame boundaries.
+                with media.open("rb") as source:
+                    result = run([WORKER, "decode-from", str(position)], stdin=source, stdout=subprocess.PIPE)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = list(struct.iter_unpack("<h", reference[2 * position:]))
+                actual = list(struct.iter_unpack("<h", result.stdout))
+                self.assertLessEqual(abs(len(expected) - len(actual)), 1)
+                error = sum((x - y) ** 2 for (x,), (y,) in zip(expected, actual))
+                energy = sum(x * x for x, in expected)
+                self.assertLess(error, energy * 0.01)
+
+    def test_native_seek_leaves_fallback_formats_to_the_caller(self):
+        with self.wav.open("rb") as source:
+            result = run([WORKER, "decode-from", "46500"], stdin=source, stdout=subprocess.PIPE)
+        self.assertEqual((result.returncode, result.stdout), (4, b""), result.stderr)
+        self.assertEqual(self.decoded(self.wav), self.raw)
+
     def test_m4a_fragment_is_written_before_input_stops(self):
         media = self.root / "still-recording.m4a"
         raw = self.raw * 7

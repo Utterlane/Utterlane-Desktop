@@ -76,25 +76,41 @@ static int positive_arg(const char *arg, int maximum) {
     return *arg >= '0' && *arg <= '9' && !*end && n > 0 && n <= maximum ? (int)n : 0;
 }
 
+static int64_t seek_arg(const char *arg) {
+    char *end;
+    errno = 0;
+    unsigned long long value = strtoull(arg, &end, 10);
+    return *arg >= '0' && *arg <= '9' && !*end && !errno && value <= INT64_MAX
+           ? (int64_t)value : -1;
+}
+
 int main(int argc, char **argv) {
     av_log_set_level(AV_LOG_QUIET);
 #ifdef _WIN32
     if (_setmode(_fileno(stdin), _O_BINARY) < 0 || _setmode(_fileno(stdout), _O_BINARY) < 0)
         return 1;
 #endif
-    int result;
+    int result, seeking = 0;
     if (argc == 2 && (!strcmp(argv[1], "probe") || !strcmp(argv[1], "decode"))) {
-        result = decode_audio(!strcmp(argv[1], "probe"));
+        result = decode_audio(!strcmp(argv[1], "probe"), 0);
+    } else if (argc == 3 && !strcmp(argv[1], "decode-from")) {
+        int64_t frame = seek_arg(argv[2]);
+        seeking = 1;
+        result = frame >= 0 ? decode_audio(0, frame) : AVERROR(EINVAL);
     } else if (argc == 4 && !strcmp(argv[1], "encode-m4a")) {
         int rate = positive_arg(argv[2], 768000);
         int channels = positive_arg(argv[3], 8);
         result = rate && channels ? encode_m4a(rate, channels) : AVERROR(EINVAL);
     } else {
-        fputs("Expected probe, decode, or encode-m4a RATE CHANNELS.\n", stderr);
+        fputs("Expected probe, decode, decode-from FRAME, or encode-m4a RATE CHANNELS.\n", stderr);
         return 2;
     }
     if (result >= 0 && fflush(stdout) != 0) result = AVERROR(EIO);
     if (result >= 0) return 0;
+    if (seeking && result == AVERROR(ENOSYS)) {
+        fputs("This audio requires sequential seeking.\n", stderr);
+        return 4;
+    }
     if (result == AVERROR_STREAM_NOT_FOUND) {
         fputs("No supported audio track.\n", stderr);
         return 3;
