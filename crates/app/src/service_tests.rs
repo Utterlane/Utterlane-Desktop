@@ -37,7 +37,7 @@ fn unconfigured_start_does_not_open_an_input_route() {
         session.until(|event| matches!(event, Update::Ready));
         let (released, _release) = mpsc::channel();
         let (_unblock, drain) = mpsc::channel();
-        session.tx.send(Request::FixtureRoute(released, drain)).unwrap();
+        session.tx.send(Request::FixtureRoute(released, drain, None)).unwrap();
         for request in [
             Request::StartFrom(service::CaptureOrigin::Home),
             Request::Start,
@@ -73,7 +73,7 @@ fn discard_shortcut_cannot_stop_a_different_live_generation() {
     session.until(|event| matches!(event, Update::Ready));
     let (released, release) = mpsc::channel();
     let (done, drain) = mpsc::channel();
-    session.tx.send(Request::FixtureRoute(released, drain)).unwrap();
+    session.tx.send(Request::FixtureRoute(released, drain, None)).unwrap();
     session.tx.send(Request::Start).unwrap();
     let mut generation = None;
     session.until(|event| {
@@ -115,8 +115,10 @@ fn discard_shortcut_cannot_stop_a_different_live_generation() {
         fresh.is_some()
     });
     assert!(release.try_recv().is_err());
+    session.tx.send(Request::Stop).unwrap();
+    session.until(|event| matches!(event, Update::Capture { active: true, status, .. } if status == "Recording · finishing capture…"));
     session.tx.send(discard(fresh.unwrap(), DiscardKey::Escape, std::time::Instant::now())).unwrap();
-    release.recv_timeout(Duration::from_secs(2)).unwrap();
+    release.recv_timeout(Duration::from_millis(350)).unwrap();
     session.until(|event| matches!(event, Update::CaptureGeneration(None)));
     done.send(()).unwrap();
     assert!(recording::discover(dir.path()).unwrap().is_empty());
@@ -152,7 +154,7 @@ fn reselecting_speech_components_works_when_both_saved_paths_have_moved() {
 }
 
 #[test]
-fn next_start_is_accepted_while_a_released_take_is_still_finalizing() {
+fn stop_keeps_the_input_open_and_accepts_a_next_start_during_the_tail() {
     let dir = tempfile::tempdir().unwrap();
     let engine = dir.path().join("fixture-crispasr.exe");
     let model = dir.path().join("fixture.gguf");
@@ -188,11 +190,11 @@ fn next_start_is_accepted_while_a_released_take_is_still_finalizing() {
     // Declare gates after the session, so even a failed assertion unblocks shutdown before joining the service.
     session
         .tx
-        .send(Request::FixtureRoute(released, old_verification))
+        .send(Request::FixtureRoute(released, old_verification, None))
         .unwrap();
     session
         .tx
-        .send(Request::FixtureRoute(second_released, second_verification))
+        .send(Request::FixtureRoute(second_released, second_verification, None))
         .unwrap();
     session.tx.send(Request::Start).unwrap();
     session.until(|e| {
@@ -207,15 +209,84 @@ fn next_start_is_accepted_while_a_released_take_is_still_finalizing() {
         )
     });
     session.until(|e| matches!(e, Update::Capture { active: true, .. }));
+    let stop = std::time::Instant::now();
     session.tx.send(Request::Stop).unwrap();
-    release.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(matches!(
+        release.recv_timeout(Duration::from_millis(150)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    session.tx.send(Request::Stop).unwrap();
     session.tx.send(Request::Start).unwrap();
-    // Neither a Ready event for the previous take nor an optimistic idle label can satisfy this: the previous active event was consumed and its hardware release has been observed.
+    release.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(
+        stop.elapsed() >= Duration::from_millis(500),
+        "input released before the capture tail elapsed"
+    );
+    // The old take reports active during the tail. Wait for its generation to close before accepting an active event for the new take.
+    session.until(|e| matches!(e, Update::CaptureGeneration(None)));
     session.until(|e| matches!(e, Update::Capture { active: true, .. }));
     session.tx.send(Request::Stop).unwrap();
     second_release.recv_timeout(Duration::from_secs(2)).unwrap();
     second_done.send(()).unwrap();
     unblock.send(()).unwrap();
+}
+
+#[test]
+fn repeated_stop_shortcut_does_not_reopen_the_input() {
+    check_stop_does_not_reopen_input(false);
+}
+
+#[test]
+fn quitting_during_device_release_cancels_the_queued_start() {
+    check_stop_does_not_reopen_input(true);
+}
+
+fn check_stop_does_not_reopen_input(quit_during_release: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("fixture-crispasr.exe");
+    let model = dir.path().join("fixture.gguf");
+    fs::write(&engine, b"fixture engine").unwrap();
+    fs::write(&model, b"fixture model").unwrap();
+    Settings { engine: Some(engine), model: Some(model), ..Settings::default() }
+        .save(dir.path()).unwrap();
+
+    let session = Session::with_inputs(dir.path(), || Ok(vec!["Fixture mic".into()]), |_| {
+        panic!("unexpected clipboard")
+    });
+    session.until(|event| matches!(event, Update::Ready));
+    let (releasing, release_started) = mpsc::channel();
+    let (release, release_gate) = mpsc::channel();
+    let (finish, finalizer_gate) = mpsc::channel();
+    let (extra, extra_release) = mpsc::channel();
+    let (extra_finish, extra_finalizer) = mpsc::channel();
+    session.tx.send(Request::FixtureRoute(releasing, finalizer_gate, Some(release_gate))).unwrap();
+    session.tx.send(Request::FixtureRoute(extra, extra_finalizer, None)).unwrap();
+    session.tx.send(Request::Toggle).unwrap();
+    session.until(|event| matches!(event, Update::Capture { active: true, .. }));
+    session.tx.send(Request::Toggle).unwrap();
+    session.until(|event| matches!(event, Update::Capture { active: true, status, .. } if status == "Recording · finishing capture…"));
+    session.tx.send(if quit_during_release { Request::Start } else { Request::Toggle }).unwrap();
+    release_started.recv_timeout(Duration::from_secs(2)).unwrap();
+    if quit_during_release {
+        session.tx.send(Request::Quit).unwrap();
+    }
+    release.send(()).unwrap();
+    finish.send(()).unwrap();
+    session.until(|event| matches!(event, Update::CaptureGeneration(None)));
+    if !quit_during_release {
+        session.until(|event| match event {
+            Update::Capture { active: true, .. } => panic!("a second Stop reopened the input"),
+            Update::Capture { can_start: true, .. } => true,
+            _ => false,
+        });
+        session.tx.send(Request::Quit).unwrap();
+    }
+    extra_finish.send(()).unwrap();
+    session.until(|event| {
+        assert!(!matches!(event, Update::CaptureGeneration(Some(_))), "a new recording opened after Stop or Quit");
+        matches!(event, Update::Quit)
+    });
+    assert!(extra_release.try_recv().is_err(), "unexpected input had to be closed again");
 }
 
 #[test]

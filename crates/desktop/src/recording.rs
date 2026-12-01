@@ -25,6 +25,9 @@ use std::{
 pub use utterlane_audio_input::{CaptureSource, InputFormat, InputStatus};
 use utterlane_audio_input::{InputError, InputSession, start_source_timed};
 
+/// Keep live inputs open briefly after an ordinary Stop so the last word can finish.
+pub const STOP_TAIL: Duration = Duration::from_millis(500);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Evidence {
     Completed,

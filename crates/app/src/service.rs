@@ -74,7 +74,7 @@ pub enum Request {
     #[cfg(any(test, feature = "workspace-ui"))]
     DiscardActive { generation: u32, key: utterlane_desktop::settings::DiscardKey, at: Instant },
     #[cfg(test)]
-    FixtureRoute(Sender<()>, Receiver<()>),
+    FixtureRoute(Sender<()>, Receiver<()>, Option<Receiver<()>>),
     #[cfg(test)]
     FixtureLabelGate(Sender<()>, Receiver<()>),
     #[cfg(test)]
@@ -92,6 +92,8 @@ pub enum Request {
     },
     Start,
     StartFrom(CaptureOrigin),
+    #[doc(hidden)]
+    StartAfterRelease { generation: u32, origin: CaptureOrigin },
     HourlyReminders(bool),
     RecheckJob(String),
     CapturePreference(capture_preferences::CapturePreference),
@@ -595,6 +597,7 @@ pub(crate) fn run_with_platform(
         meter: RecordingAwareness::default(),
         hourly_reminders: true,
         capture: None,
+        stop_tail: None,
         capture_generation: 0,
         cue_playback_block: None,
         #[cfg(all(feature = "workspace-ui", not(test)))]
@@ -750,9 +753,10 @@ struct Service {
     meter: RecordingAwareness,
     hourly_reminders: bool,
     capture: Option<(String, Capture)>,
+    stop_tail: Option<StopTail>,
     capture_ready: bool,
     #[cfg(test)]
-    fixture_routes: VecDeque<(Sender<()>, Receiver<()>)>,
+    fixture_routes: VecDeque<Capture>,
     finalizer: Option<Sender<StopWork>>,
     finalizing: usize,
     device_release_failed: bool,
@@ -801,7 +805,12 @@ enum Capture {
     Durable(MultiTrackTake),
     Lecture(TransientLecture),
     #[cfg(test)]
-    Fixture(Sender<()>, Receiver<()>),
+    Fixture(Sender<()>, Receiver<()>, Option<Receiver<()>>),
+}
+
+struct StopTail {
+    deadline: Instant,
+    next: Option<CaptureOrigin>,
 }
 
 struct StopWork {
@@ -873,7 +882,7 @@ impl StopWork {
                 return done;
             }
             #[cfg(test)]
-            Capture::Fixture(_, drain) => {
+            Capture::Fixture(_, drain, _) => {
                 let _ = drain.recv();
                 return done;
             }
@@ -1003,8 +1012,11 @@ impl Capture {
             Self::Durable(t) => t.release_devices(),
             Self::Lecture(t) => t.release_devices(),
             #[cfg(test)]
-            Self::Fixture(released, _) => {
+            Self::Fixture(released, _, gate) => {
                 let _ = released.send(());
+                if let Some(gate) = gate {
+                    let _ = gate.recv();
+                }
                 Ok(())
             }
         }
@@ -1415,6 +1427,8 @@ impl Service {
     fn publish_capture(&self) {
         let status = if self.device_release_failed {
             "Native input release is unconfirmed. Restart before recording again.".into()
+        } else if self.stop_tail.is_some() {
+            "Recording · finishing capture…".into()
         } else if self.finalizing >= 4 {
             "Finishing four previous takes. Start will be available when one finishes.".into()
         } else if matches!(&self.capture, Some((_, Capture::Lecture(_)))) {
@@ -2105,7 +2119,30 @@ impl Service {
         self.stop_capture(transcribe, false)
     }
 
+    fn request_stop(&mut self) -> io::Result<()> {
+        if self.stop_tail.is_some() {
+            return Ok(());
+        }
+        if !self.capture_ready {
+            return self.stop(true);
+        }
+        self.stop_tail = Some(StopTail {
+            deadline: Instant::now() + recording::STOP_TAIL,
+            next: None,
+        });
+        #[cfg(all(feature = "workspace-ui", not(test)))]
+        {
+            self.start_cue_requested = None;
+            if let Some(cancel) = self.start_cue_cancel.take() {
+                cancel.cancel();
+            }
+        }
+        self.publish_capture();
+        Ok(())
+    }
+
     fn stop_capture(&mut self, transcribe: bool, discard: bool) -> io::Result<()> {
+        self.stop_tail = None;
         let Some((id, handle)) = self.capture.take() else {
             return Ok(());
         };
@@ -2346,6 +2383,21 @@ impl Service {
     }
 
     fn tick(&mut self) {
+        if self.stop_tail.as_ref().is_some_and(|tail| Instant::now() >= tail.deadline)
+            && self.capture.as_ref().is_some_and(|(_, take)| !matches!(take.status(), InputStatus::Failed(_)))
+        {
+            // A surviving route may still be opening if a ready route failed. Do not extend the deadline for it.
+            let next = self.stop_tail.take().and_then(|tail| tail.next);
+            if let Err(e) = self.stop(true) {
+                self.notice(e);
+            } else if let Some(origin) = next.filter(|_| !self.device_release_failed) {
+                // Quit may already be queued from while the device was closing. Let the inbox honor that before opening input again.
+                let _ = self.tx.send(Request::StartAfterRelease {
+                    generation: self.capture_generation,
+                    origin,
+                });
+            }
+        }
         #[cfg(windows)]
         local_asr::resident::maintain(
             self.capture.is_some() || self.finalizing > 0 || !self.running.is_empty() || !self.waiting.is_empty(),
@@ -2396,7 +2448,7 @@ impl Service {
             && let Some((_, take)) = &mut self.capture
         {
             publish_meter(&mut self.meter, take.awareness(), &self.ui);
-            if let Some(hour) = take.take_hourly_reminder(self.hourly_reminders) {
+            if let Some(hour) = take.take_hourly_reminder(self.hourly_reminders && self.stop_tail.is_none()) {
                 self.send(Update::HourlyReminder(hour));
             }
         }
@@ -2556,6 +2608,9 @@ impl Service {
 
     /// While active, workers expose short snapshots rather than posting every audio block. While idle, sleep until a request or maintenance deadline.
     fn next_tick(&self) -> Option<Duration> {
+        if let Some(tail) = &self.stop_tail {
+            return Some(tail.deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(20)));
+        }
         #[cfg(all(feature = "workspace-ui", not(test)))]
         if (self.capture.is_some() && (!self.capture_ready || self.start_cue_requested.is_some()))
             || !self.completion_cues.is_empty()
@@ -2685,6 +2740,10 @@ impl Service {
         &mut self,
         origin: CaptureOrigin,
     ) -> io::Result<()> {
+        if let Some(tail) = &mut self.stop_tail {
+            tail.next.get_or_insert(origin);
+            return Ok(());
+        }
         if self.capture.is_some() {
             return Ok(());
         }
@@ -2739,13 +2798,13 @@ impl Service {
             .as_nanos();
         let id = format!("{mode}-v2-{now}");
         #[cfg(test)]
-        if let Some((released, drain)) = self.fixture_routes.pop_front() {
+        if let Some(capture) = self.fixture_routes.pop_front() {
             self.delivery
                 .started(&id, &self.mode, origin, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
             self.active_preferences = Some(preferences);
             self.cue_playback_block = cue_playback_block;
             self.capture_generation = self.capture_generation.wrapping_add(1);
-            self.capture = Some((id, Capture::Fixture(released, drain)));
+            self.capture = Some((id, capture));
             self.publish_capture();
             return Ok(());
         }
@@ -2863,8 +2922,8 @@ impl Service {
                 self.schedule_compression(&id, archives);
             }
             #[cfg(test)]
-            Request::FixtureRoute(released, drain) => {
-                self.fixture_routes.push_back((released, drain))
+            Request::FixtureRoute(released, drain, gate) => {
+                self.fixture_routes.push_back(Capture::Fixture(released, drain, gate));
             }
             #[cfg(test)]
             Request::FixtureQueueDestination(id) => {
@@ -2929,6 +2988,11 @@ impl Service {
             }
             Request::Start => self.start(CaptureOrigin::Hud)?,
             Request::StartFrom(origin) => self.start(origin)?,
+            Request::StartAfterRelease { generation, origin } => {
+                if self.capture.is_none() && self.capture_generation == generation {
+                    self.start(origin)?;
+                }
+            }
             Request::HourlyReminders(enabled) => self.hourly_reminders = enabled,
             Request::RecheckJob(id) => {
                 if let Ok(current) = self.store()?.get(&id)
@@ -2981,7 +3045,7 @@ impl Service {
                 self.save(next)?;
                 self.refresh_inputs()?;
             }
-            Request::Stop => self.stop(true)?,
+            Request::Stop => self.request_stop()?,
             #[cfg(any(test, feature = "workspace-ui"))]
             Request::DiscardActive { generation, key, at } => {
                 if self.capture_generation == generation
@@ -2994,7 +3058,7 @@ impl Service {
             }
             Request::Toggle => {
                 if self.capture.is_some() {
-                    self.stop(true)?;
+                    self.request_stop()?;
                 } else {
                     self.start(CaptureOrigin::Shortcut)?;
                 }
@@ -3005,7 +3069,7 @@ impl Service {
                     self.publish_capture();
                     self.start(CaptureOrigin::Shortcut)?;
                 } else if self.mode == "Notes" {
-                    self.stop(true)?;
+                    self.request_stop()?;
                 } else {
                     return Err(problem("Stop the current take before starting Notes."));
                 }
