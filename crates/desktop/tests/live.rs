@@ -1,4 +1,5 @@
 use capture_store::{Record, Store};
+use sha2::{Digest, Sha256};
 use std::{
     env, fs, io,
     path::PathBuf,
@@ -19,13 +20,24 @@ const FORMAT: InputFormat = InputFormat {
 };
 
 fn jfk_pcm(path: PathBuf) -> io::Result<Vec<i16>> {
+    let (samples, rate, _) = public_speech_pcm(path)?;
+    assert_eq!(rate, FORMAT.sample_rate);
+    Ok(samples)
+}
+
+fn public_speech_pcm(path: PathBuf) -> io::Result<(Vec<i16>, u32, String)> {
     let wav = fs::read(path)?;
     let data = wav.windows(4).position(|b| b == b"data").unwrap();
     let n = u32::from_le_bytes(wav[data + 4..data + 8].try_into().unwrap()) as usize;
-    Ok(wav[data + 8..data + 8 + n]
+    assert_eq!(&wav[..4], b"RIFF");
+    assert_eq!(&wav[8..16], b"WAVEfmt ");
+    assert_eq!(&wav[20..24], &[1, 0, 1, 0], "PCM16 mono fixture required");
+    assert_eq!(&wav[34..36], &[16, 0]);
+    let rate = u32::from_le_bytes(wav[24..28].try_into().unwrap());
+    Ok((wav[data + 8..data + 8 + n]
         .chunks_exact(2)
         .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
-        .collect())
+        .collect(), rate, format!("{:x}", Sha256::digest(&wav))))
 }
 
 fn await_state(mut ready: impl FnMut() -> bool) {
@@ -321,5 +333,143 @@ fn resident_stop_decodes_the_spoken_tail_without_reprocessing_the_prefix() -> io
     assert_eq!(streamed_text.matches("your country").count(), 8, "{streamed_text}");
     eprintln!("Public JFK twice: ETA {eta:.2?}; seal {sealed:.2?}; optimized Stop to final {finished:.2?}; warm complete-source recognition and publication {full_elapsed:.2?}. JFK four times: streaming first words {first:.2?}, final {streamed_elapsed:.2?}");
     local_asr::resident::shutdown();
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "paced public-speech benchmark; requires the local Windows CrispASR bundle and model"]
+fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
+    use std::sync::{Arc, Mutex};
+    use utterlane_desktop::transcription::JobProgress;
+
+    let path = |key| PathBuf::from(env::var_os(key).unwrap());
+    let number = |key, default| env::var(key).ok().map_or(default, |s| s.parse::<u64>().unwrap());
+    let repetitions = number("UTTERLANE_BENCH_REPEATS", 4);
+    let gap_ms = number("UTTERLANE_BENCH_GAP_MS", 650);
+    let lead_ms = number("UTTERLANE_BENCH_LEAD_MS", 0);
+    let rate = number("UTTERLANE_BENCH_HZ", 48_000) as u32;
+    assert!(matches!(rate, 16_000 | 48_000));
+    let selection = EngineSelection {
+        executable: path("UTTERLANE_TEST_CRISPASR"),
+        model: path("UTTERLANE_TEST_GGUF"),
+        language: None,
+        resources: utterlane_desktop::settings::DecodeResources {
+            threads: env::var("UTTERLANE_BENCH_THREADS").ok().map(|s| s.parse().unwrap()),
+            ..Default::default()
+        },
+    };
+    local_asr::resident::enable();
+    assert!(local_asr::resident::available());
+    let (speech, source_rate, digest) = public_speech_pcm(path("UTTERLANE_TEST_JFK_WAV"))?;
+    let mobile_english = digest == "148b936b43ce7c546a866e64da059f0458aee2d65e617f16e9d94f06e8d99ed6";
+    let mobile_bilingual = digest == "d07376025bfae4d744909b20d4538f91cec8485fa462ceb5498717f7e46d5365";
+    let public_text_output = env::var_os("UTTERLANE_BENCH_PUBLIC_TEXT_OUT");
+    assert!(public_text_output.is_none() || mobile_english || mobile_bilingual,
+        "only verified public Mobile fixtures may export benchmark transcript text");
+    let speech: Vec<i16> = (0..speech.len() * rate as usize / source_rate as usize)
+        .map(|i| {
+            let position = i as f64 * f64::from(source_rate) / f64::from(rate);
+            let first = position.floor() as usize;
+            let a = f64::from(speech[first]);
+            let b = f64::from(speech[(first + 1).min(speech.len() - 1)]);
+            (a + (b - a) * position.fract()).round() as i16
+        }).collect();
+    let mut pcm = vec![0; (lead_ms * u64::from(rate) / 1000) as usize];
+    for repeat in 0..repetitions {
+        pcm.extend_from_slice(&speech);
+        if repeat + 1 < repetitions {
+            pcm.resize(pcm.len() + (gap_ms * u64::from(rate) / 1000) as usize, 0);
+        }
+    }
+
+    let root = tempfile::tempdir()?;
+    let mut sink = PcmSink::new_with_live(root.path(), "benchmark", selection.clone())?;
+    let monitor = sink.live_monitor().unwrap();
+    let to_seconds = |frames| frames as f64 / f64::from(rate);
+    let start = Instant::now();
+    let mut fed = 0;
+    let mut next_report = 10.0;
+    let mut first_draft = None;
+    let mut first_commit = None;
+    let mut skipped = 0;
+    for block in pcm.chunks((rate / 25) as usize) {
+        fed += block.len() as u64;
+        thread::sleep(Duration::from_secs_f64(to_seconds(fed)).saturating_sub(start.elapsed()));
+        sink.accept(InputFormat { sample_rate: rate, channels: 1 }, block)?;
+        let state = monitor.snapshot();
+        assert!(state.error.is_none(), "{state:?}");
+        if state.skipped_frames != skipped {
+            if let Some(range) = &state.last_skipped {
+                eprintln!("skipped [{:.2}s..{:.2}s): {}", to_seconds(range.start_frame), to_seconds(range.end_frame), range.reason);
+            }
+            skipped = state.skipped_frames;
+        }
+        if first_draft.is_none() && state.tentative.is_some() {
+            first_draft = Some(start.elapsed());
+        }
+        if first_commit.is_none() && state.latest.is_some() {
+            first_commit = Some(start.elapsed());
+        }
+        if to_seconds(fed) >= next_report || fed == pcm.len() as u64 {
+            let reusable = monitor.stop_estimate().map_or(0, |(work, _)| work.completed);
+            eprintln!("captured={:.2}s committed={:.2}s pending={:.2}s skipped={:.2}s reusable={:.2}s",
+                to_seconds(fed), to_seconds(state.committed_frames), to_seconds(state.pending_frames),
+                to_seconds(state.skipped_frames), to_seconds(reusable));
+            next_report += 10.0;
+        }
+    }
+    let stop = Instant::now();
+    let summary = sink.finish()?.summary.unwrap();
+    assert_eq!(summary.frames, pcm.len() as u64);
+    let sealed = stop.elapsed();
+    let coverage = StoppedLiveCoverage::from_stop(root.path(), "benchmark", &selection, &monitor, summary);
+    let offered_coverage = coverage.is_some();
+    let jobs = JobStore::open(root.path())?;
+    let job = jobs.enqueue_streamed_take("benchmark", &selection, Settings::default().retention_policy(), coverage, true)?;
+    let replay = Arc::new(Mutex::new(false));
+    let observed = Arc::clone(&replay);
+    let result = jobs.spawn_with_job_progress(&job.id, Vocabulary::new(&[]).unwrap(), None, move |event| {
+        if matches!(event, JobProgress::Decoder(local_asr::DecodeProgress::RESET)) {
+            *observed.lock().unwrap() = true;
+        }
+    })?.join().unwrap()?;
+    let finalized = stop.elapsed();
+    if let Some(output) = public_text_output {
+        fs::write(output, &result.raw)?;
+    }
+    let mut verified_frames = 0;
+    Store::open(root.path())?.recover("benchmark")?.visit(|record| {
+        if let Record::Pcm(bytes) = record {
+            let end = verified_frames + bytes.len() / 2;
+            assert!(bytes.chunks_exact(2).zip(&pcm[verified_frames..end])
+                .all(|(stored, &original)| stored == original.to_le_bytes()));
+            verified_frames = end;
+        }
+        Ok(())
+    })?;
+    assert_eq!(verified_frames, pcm.len());
+    let text = result.raw.to_lowercase();
+    let words: Vec<_> = text
+        .split(|c: char| !c.is_alphabetic() && c != '\'')
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mobile_phrase = ["ask", "not", "what", "your", "country", "can", "do", "for", "you",
+        "ask", "what", "you", "can", "do", "for", "your", "country"];
+    let complete_mobile_phrases = words.windows(mobile_phrase.len())
+        .filter(|window| *window == mobile_phrase).count();
+    eprintln!(
+        "first_draft={first_draft:.2?} first_commit={first_commit:.2?} seal={sealed:.2?} stop_to_final={:.2?} coverage={offered_coverage} replay={} words={} complete_mobile_phrases={}/{} your_country={}/{}",
+        finalized, *replay.lock().unwrap(), words.len(), complete_mobile_phrases, repetitions,
+        text.matches("your country").count(), repetitions * 2
+    );
+    local_asr::resident::shutdown();
+    assert!(!text.is_empty());
+    if mobile_english {
+        let expected = mobile_phrase.repeat(repetitions as usize);
+        assert_eq!(words.len(), expected.len(), "wrong total word count for the repeated Mobile fixture");
+        assert!(words.iter().zip(&expected).all(|(actual, expected)| actual == expected),
+            "the normalized Mobile phrase sequence changed");
+    }
     Ok(())
 }

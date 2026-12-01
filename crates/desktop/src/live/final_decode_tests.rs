@@ -32,7 +32,7 @@ fn final_decode_requires_ordered_commits_and_checks_the_real_stereo_tail() {
             .start(
                 id,
                 PcmFormat {
-                    sample_rate: 16_000,
+                    sample_rate: 10,
                     channels: 2,
                 },
             )
@@ -66,6 +66,7 @@ fn final_decode_requires_ordered_commits_and_checks_the_real_stereo_tail() {
             segments: 2,
             decoded_end: ranges[1].1,
             checked_joins: true,
+            quiet_join_ms: DEFAULT_QUIET_JOIN_MS,
         };
         let verified = proof.verified_live(&mut take).unwrap();
         assert_eq!(verified.as_ref().map(|value| value.text.as_str()), expected, "{id}");
@@ -74,4 +75,51 @@ fn final_decode_requires_ordered_commits_and_checks_the_real_stereo_tail() {
             assert_eq!(verified.tail, samples, "{id}");
         }
     }
+}
+
+#[test]
+fn short_pause_proof_requires_the_original_quiet_frames() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    let format = PcmFormat { sample_rate: 1_000, channels: 1 };
+    let mut recorder = store.start("short-pause", format).unwrap();
+    recorder.append_pcm(&[900; 350]).unwrap();
+    recorder.append_pcm(&[0; 150]).unwrap();
+    recorder.append_pcm(&[900; 10]).unwrap();
+    recorder.commit_segment(0, 500, "first").unwrap();
+    recorder.finish().unwrap();
+    let mut take = store.recover("short-pause").unwrap();
+    let selection = EngineSelection {
+        executable: root.path().join("unused.exe"),
+        model: root.path().join("unused.gguf"),
+        language: None,
+        resources: Default::default(),
+    };
+    let monitor = LiveMonitor::new(
+        Some(&selection),
+        crate::live::LiveTuning { short_pauses: true, draft_ms: 0 },
+    );
+    {
+        let mut state = monitor.state();
+        state.phase = LivePhase::Stopped;
+        state.captured_frames = 510;
+        state.committed_frames = 500;
+        state.committed_segments = 1;
+        state.skipped_frames = 10;
+    }
+    monitor.0.quiet_prefix.store(500, std::sync::atomic::Ordering::Relaxed);
+    let mut proof = StoppedLiveCoverage::from_stop(root.path(), "short-pause", &selection, &monitor, take.summary()).unwrap();
+    let serialized = serde_json::to_value(&proof).unwrap();
+    assert_eq!(serialized["checked_joins"], false, "older releases must reject the new proof");
+    let verified = proof.verified_live(&mut take).unwrap().unwrap();
+    assert_eq!(verified.text, "first");
+    assert_eq!(verified.tail, [900; 10]);
+    proof.quiet_join_ms = 0;
+    assert!(proof.verified_live(&mut take).unwrap().is_none());
+    let mut legacy = serialized;
+    legacy["checked_joins"] = true.into();
+    legacy.as_object_mut().unwrap().remove("quiet_join_ms");
+    let legacy: StoppedLiveCoverage = serde_json::from_value(legacy).unwrap();
+    assert_eq!(legacy.quiet_join_ms, 250);
+    assert!(legacy.verified_live(&mut take).unwrap().is_none(), "this recording does not have a legacy 250 ms quiet join");
 }

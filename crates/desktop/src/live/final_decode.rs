@@ -1,4 +1,4 @@
-use super::{LiveMonitor, LivePhase, QUIET_PEAK};
+use super::{DEFAULT_QUIET_JOIN_MS, LiveMonitor, LivePhase, QUIET_PEAK, SHORT_QUIET_JOIN_MS};
 use crate::recording::tracks::release::{Stamp, part_stamps};
 use crate::transcription::{EngineSelection, ImportVersion};
 use capture_store::{Record, Recovered, State, Summary, Tail};
@@ -26,6 +26,12 @@ pub struct StoppedLiveCoverage {
     decoded_end: u64,
     #[serde(default)]
     checked_joins: bool,
+    #[serde(default = "default_quiet_join_ms")]
+    quiet_join_ms: u16,
+}
+
+fn default_quiet_join_ms() -> u16 {
+    DEFAULT_QUIET_JOIN_MS
 }
 
 impl StoppedLiveCoverage {
@@ -60,7 +66,9 @@ impl StoppedLiveCoverage {
             frames: journal.frames,
             segments: journal.segments,
             decoded_end: end,
-            checked_joins: true,
+            // Older readers ignore the new duration. A false legacy flag forces their conservative full decode.
+            checked_joins: monitor.0.tuning.quiet_join_ms() == DEFAULT_QUIET_JOIN_MS,
+            quiet_join_ms: monitor.0.tuning.quiet_join_ms(),
         })
     }
 
@@ -74,7 +82,10 @@ impl StoppedLiveCoverage {
     /// Validate the complete committed prefix and preserve every unprocessed sample in the bounded suffix. Only exact digital zero in every channel can skip decoding that suffix.
     pub(crate) fn verified_live(&self, take: &mut Recovered) -> io::Result<Option<VerifiedLive>> {
         let summary = take.summary();
-        if !self.checked_joins
+        if !matches!(
+            (self.checked_joins, self.quiet_join_ms),
+            (true, DEFAULT_QUIET_JOIN_MS) | (false, SHORT_QUIET_JOIN_MS)
+        )
             || summary.state != State::Completed
             || summary.tail != Tail::Clean
             || summary.frames != self.frames
@@ -92,8 +103,9 @@ impl StoppedLiveCoverage {
         let mut covered = true;
         let mut silent = true;
         // A live window can reach its hard cap mid-word. Require a quiet boundary before trusting the two sides independently.
-        let boundary_start = self.decoded_end.saturating_sub(u64::from(summary.format.sample_rate).div_ceil(4));
-        let mut quiet_boundary = true;
+        let quiet_frames = (u64::from(summary.format.sample_rate) * u64::from(self.quiet_join_ms)).div_ceil(1000);
+        let boundary_start = self.decoded_end.saturating_sub(quiet_frames);
+        let mut quiet_boundary = self.decoded_end >= quiet_frames;
         let tail_samples = (self.frames - self.decoded_end).saturating_mul(u64::from(summary.format.channels));
         let mut tail = Vec::new();
         take.visit(|record| {

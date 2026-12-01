@@ -16,6 +16,38 @@ use utterlane_audio_input::InputFormat;
 
 const WORDLESS_WINDOW: &str = "Engine returned no text for this window.";
 const QUIET_PEAK: u16 = 256;
+const DEFAULT_QUIET_JOIN_MS: u16 = 250;
+const SHORT_QUIET_JOIN_MS: u16 = 150;
+
+#[derive(Clone, Copy, Debug)]
+struct LiveTuning {
+    short_pauses: bool,
+    draft_ms: u16,
+}
+
+impl Default for LiveTuning {
+    fn default() -> Self {
+        Self { short_pauses: false, draft_ms: 1000 }
+    }
+}
+
+impl LiveTuning {
+    fn from_environment() -> Self {
+        let draft_ms = match std::env::var("UTTERLANE_LIVE_DRAFT_MS").as_deref() {
+            Ok("0") => 0,
+            Ok("3000") => 3000,
+            _ => 1000,
+        };
+        Self {
+            short_pauses: std::env::var("UTTERLANE_LIVE_TRIAL").as_deref() == Ok("short-pauses"),
+            draft_ms,
+        }
+    }
+
+    fn quiet_join_ms(self) -> u16 {
+        if self.short_pauses { SHORT_QUIET_JOIN_MS } else { DEFAULT_QUIET_JOIN_MS }
+    }
+}
 
 mod final_decode;
 pub(crate) mod final_stream;
@@ -82,6 +114,7 @@ struct MonitorState {
     status: Mutex<LiveStatus>,
     draft_seconds_per_frame: Mutex<Option<f64>>,
     selection: Option<EngineSelection>,
+    tuning: LiveTuning,
     preview_enabled: AtomicBool,
     last_commit_quiet: AtomicBool,
     /// Once a committed join crosses continuous speech, keep only the prefix preceding that join.
@@ -90,9 +123,10 @@ struct MonitorState {
 }
 
 impl LiveMonitor {
-    fn new(selection: Option<&EngineSelection>) -> Self {
+    fn new(selection: Option<&EngineSelection>, tuning: LiveTuning) -> Self {
         Self(Arc::new(MonitorState {
             selection: selection.cloned(),
+            tuning,
             preview_enabled: AtomicBool::new(false),
             last_commit_quiet: AtomicBool::new(true),
             unsafe_join: AtomicBool::new(false),
@@ -274,9 +308,11 @@ pub(crate) struct Live {
 
 impl Live {
     pub(crate) fn start(selection: EngineSelection) -> Self {
-        let (sender, work) = mpsc::sync_channel(1);
+        let tuning = LiveTuning::from_environment();
+        // Shorter windows arrive more often. Absorb a brief CPU stall before falling back to the saved PCM.
+        let (sender, work) = mpsc::sync_channel(if tuning.short_pauses { 3 } else { 1 });
         let (send_result, results) = mpsc::sync_channel(2);
-        let monitor = LiveMonitor::new(Some(&selection));
+        let monitor = LiveMonitor::new(Some(&selection), tuning);
         let observer = monitor.clone();
         let draft = Arc::new(Mutex::new(None));
         let worker_draft = Arc::clone(&draft);
@@ -329,10 +365,12 @@ impl Live {
         }
         let channels = usize::from(format.channels);
         let hz = format.sample_rate as usize;
-        // Prefer a 550 ms quiet boundary after at least two seconds. Bound duration AND bytes, including on high-rate multichannel inputs.
+        // The trial admits shorter pauses but requires enough speech context before cutting. Always bound duration and bytes.
         let hard_cap = hz.saturating_mul(12).min(1_048_576 / channels).max(1);
-        let min_frames = hz.saturating_mul(2);
-        let silence = hz.saturating_mul(55).div_ceil(100).max(1);
+        let tuning = self.monitor.0.tuning;
+        let (minimum_seconds, quiet_ms) = if tuning.short_pauses { (3, SHORT_QUIET_JOIN_MS) } else { (2, 550) };
+        let min_frames = hz.saturating_mul(minimum_seconds);
+        let silence = hz.saturating_mul(usize::from(quiet_ms)).div_ceil(1000).max(1);
         let start_of_block = end - (pcm.len() / channels) as u64;
         let mut copied = 0;
         let mut frames = self.partial.len() / channels;
@@ -394,9 +432,11 @@ impl Live {
             }
         }
         self.partial.extend_from_slice(&pcm[copied..]);
-        // VoiceTypr's Parakeet cadence is one second with the model already loaded. Re-decode the current bounded context; never make a one-second preview a durable cut.
+        // Draft cadence is independent of durable cuts. Turning drafts off still lets resident work drain at Stop.
+        let draft_interval = hz.saturating_mul(usize::from(tuning.draft_ms)).div_ceil(1000);
         if self.monitor.0.preview_enabled.load(Ordering::Relaxed)
-            && !self.preview_pending && self.has_signal && frames.saturating_sub(self.previewed_frames) >= hz
+            && draft_interval > 0 && !self.preview_pending && self.has_signal
+            && frames.saturating_sub(self.previewed_frames) >= draft_interval
             // Near the hard cut, save the decoder for the impending durable window rather than run two nearly identical passes.
             && frames.saturating_add(hz.saturating_mul(2)) < hard_cap
         {
@@ -568,10 +608,13 @@ fn recognize(
         } else {
             match decoded {
                 Ok(text) => {
-                    let samples = (window.format.sample_rate.div_ceil(4) as usize)
+                    let samples = (u64::from(window.format.sample_rate) * u64::from(monitor.0.tuning.quiet_join_ms()))
+                        .div_ceil(1000) as usize;
+                    let samples = samples
                         .saturating_mul(usize::from(window.format.channels));
-                    let end = &window.pcm[window.pcm.len().saturating_sub(samples)..];
-                    let quiet = end.iter().all(|sample| sample.unsigned_abs() <= QUIET_PEAK);
+                    let quiet = window.pcm.len().checked_sub(samples).is_some_and(|start| {
+                        window.pcm[start..].iter().all(|sample| sample.unsigned_abs() <= QUIET_PEAK)
+                    });
                     Outcome::Recognized(segment(text), quiet)
                 }
                 Err(AsrError::NoTranscript) => Outcome::Skipped(window.start, window.end, WORDLESS_WINDOW),
@@ -591,8 +634,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn short_pause_trial_commits_where_the_default_keeps_waiting() {
+        let format = InputFormat { sample_rate: 1000, channels: 1 };
+        let speech = [900; 3000];
+        let gap = [0; 150];
+        for (tuning, expects_window) in [
+            (LiveTuning::default(), false),
+            (LiveTuning { short_pauses: true, draft_ms: 0 }, true),
+        ] {
+            let (sender, windows) = mpsc::sync_channel(1);
+            let (_reply, results) = mpsc::sync_channel(2);
+            let mut live = Live {
+                monitor: LiveMonitor::new(None, tuning),
+                sender: Some(sender),
+                results: Some(results),
+                cancellation: Cancellation::default(),
+                worker: None,
+                partial: Vec::new(),
+                quiet_frames: 0,
+                has_signal: false,
+                draft: Arc::new(Mutex::new(None)),
+                preview_pending: false,
+                previewed_frames: 0,
+                submitted_end: 0,
+            };
+            live.monitor.0.preview_enabled.store(true, Ordering::Relaxed);
+            live.offer(format, 3000, &speech);
+            if expects_window {
+                assert!(live.draft.lock().unwrap().is_none(), "disabled drafts must not enqueue inference");
+            }
+            live.offer(format, 3150, &gap);
+            assert_eq!(windows.try_recv().ok().map(|w| (w.start, w.end)), expects_window.then_some((0, 3150)));
+        }
+    }
+
+    #[test]
     fn a_measured_draft_can_estimate_a_full_pass_without_claiming_completed_work() {
-        let monitor = LiveMonitor::new(None);
+        let monitor = LiveMonitor::new(None, LiveTuning::default());
         monitor.state().captured_frames = 80;
         monitor.measure_draft(32, Duration::from_secs(2));
         let estimate = monitor.finishing_estimate(true).unwrap();
@@ -605,7 +683,7 @@ mod tests {
     fn one_second_drafts_do_not_commit_or_replace_the_original_pcm_window() {
         let (tx, windows) = mpsc::sync_channel(1);
         let (reply, results) = mpsc::sync_channel(2);
-        let monitor = LiveMonitor::new(None);
+        let monitor = LiveMonitor::new(None, LiveTuning::default());
         monitor.0.preview_enabled.store(true, Ordering::Relaxed);
         let mut live = Live {
             monitor: monitor.clone(),
@@ -650,7 +728,7 @@ mod tests {
         // Keep the worker's input channel full. No recognizer, real or simulated, supplies a transcript in this test.
         let (tx, rx) = mpsc::sync_channel(1);
         let (_replies, results) = mpsc::sync_channel(2);
-        let monitor = LiveMonitor::new(None);
+        let monitor = LiveMonitor::new(None, LiveTuning::default());
         let mut live = Live {
             monitor: monitor.clone(),
             sender: Some(tx),
@@ -694,7 +772,7 @@ mod tests {
     fn a_committed_nonquiet_join_cannot_seed_a_tail_only_estimate() {
         let (sender, _windows) = mpsc::sync_channel(1);
         let (reply, results) = mpsc::sync_channel(2);
-        let monitor = LiveMonitor::new(None);
+        let monitor = LiveMonitor::new(None, LiveTuning::default());
         let mut live = Live {
             monitor: monitor.clone(),
             sender: Some(sender),
