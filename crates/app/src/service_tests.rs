@@ -41,7 +41,7 @@ fn unconfigured_start_does_not_open_an_input_route() {
         for request in [
             Request::StartFrom(service::CaptureOrigin::Home),
             Request::Start,
-            Request::Toggle(None),
+            Request::Toggle,
             Request::Notes,
         ] {
             session.tx.send(request).unwrap();

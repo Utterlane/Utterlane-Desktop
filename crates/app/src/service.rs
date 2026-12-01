@@ -92,7 +92,7 @@ pub enum Request {
     #[cfg(any(test, feature = "workspace-ui"))]
     LabelSpeakers(String),
     Stop,
-    Toggle(Option<platform_actions::Target>),
+    Toggle,
     Notes,
     NoteDestination(Destination),
     NoteFormat(String, String),
@@ -115,7 +115,7 @@ pub enum Request {
     OpenQueued(String),
     CopyQueued(String),
     ExportQueued(String, PathBuf),
-    /// Read only. The picker binds this ticket to an explicit selection and its original target.
+    /// Read the transcript from an explicit picker selection. The picker pastes only after it has closed.
     PickTranscript {
         request_id: u64,
         id: String,
@@ -566,6 +566,8 @@ pub(crate) fn run_with_platform(
         capture: None,
         capture_generation: 0,
         cue_playback_block: None,
+        #[cfg(all(feature = "workspace-ui", not(test)))]
+        start_cue_requested: None,
         capture_ready: false,
         #[cfg(test)]
         fixture_routes: VecDeque::new(),
@@ -683,6 +685,8 @@ pub(crate) fn run_with_platform(
 struct Service {
     capture_generation: u32,
     cue_playback_block: Option<utterlane_audio_input::cue::PlaybackBlock>,
+    #[cfg(all(feature = "workspace-ui", not(test)))]
+    start_cue_requested: Option<Instant>,
     workspace: AppData,
     ui: Sender<Update>,
     tx: Sender<Request>,
@@ -1014,7 +1018,7 @@ mod delivery_tests {
     fn private_take_does_not_send_home_caption_or_copy_and_earlier_home_ticket_remains_bound() {
         let (ui, events) = mpsc::channel();
         let mut delivery = TakeDelivery::default();
-        delivery.started("a", "Agentic", CaptureOrigin::Home, None, true, true, &ui);
+        delivery.started("a", "Agentic", CaptureOrigin::Home, true, true, &ui);
         delivery.caption(("at home".into(), "".into()), &ui);
         assert!(
             events
@@ -1027,7 +1031,7 @@ mod delivery_tests {
             (CaptureOrigin::Home, "Meeting"),
             (CaptureOrigin::Home, "Notes"),
         ] {
-            delivery.started("b", mode, origin, None, false, true, &ui);
+            delivery.started("b", mode, origin, false, origin != CaptureOrigin::Shortcut, &ui);
             delivery.caption(("local caption".into(), "".into()), &ui);
             delivery.finished("take-b", "private final".into(), &ui, |_| {
                 panic!("private clipboard write")
@@ -1992,6 +1996,10 @@ impl Service {
             None
         };
         self.capture_ready = false;
+        #[cfg(all(feature = "workspace-ui", not(test)))]
+        {
+            self.start_cue_requested = None;
+        }
         publish_meter(&mut self.meter, RecordingAwareness::default(), &self.ui);
         let warning = match &handle {
             Capture::Durable(t) => t.primary().and_then(|p| p.live_monitor()).and_then(|m| {
@@ -2149,7 +2157,7 @@ impl Service {
     }
 
     #[cfg(all(feature = "workspace-ui", not(test)))]
-    fn play_cue(&self, kind: utterlane_audio_input::cue::Kind) {
+    fn try_cue(&self, kind: utterlane_audio_input::cue::Kind, requested: Instant) -> bool {
         use utterlane_audio_input::cue::{self, Kind};
         use utterlane_desktop::settings::AudioRoute;
 
@@ -2157,15 +2165,13 @@ impl Service {
         if self.active_preferences.as_ref().is_some_and(|take| {
             take.routes.iter().any(|route| matches!(route, AudioRoute::Playback(_)))
         }) {
-            return;
+            return true;
         }
         let (enabled, custom) = match kind {
             Kind::Started => (self.settings.start_cue, &self.settings.start_cue_file),
             Kind::Completed => (self.settings.completion_cue, &self.settings.completion_cue_file),
         };
-        if enabled {
-            cue::play(kind, custom.clone());
-        }
+        !enabled || cue::try_play(kind, custom.as_deref(), requested)
     }
 
     fn tick(&mut self) {
@@ -2186,10 +2192,12 @@ impl Service {
                 InputStatus::Ready if !self.capture_ready => {
                     self.capture_ready = true;
                     #[cfg(all(feature = "workspace-ui", not(test)))]
-                    self.play_cue(utterlane_audio_input::cue::Kind::Started);
+                    {
+                        // Ready follows the storage consumer's first successful PCM write. A prior take's completion sound must not silently swallow this cue.
+                        self.start_cue_requested = Some(Instant::now());
+                    }
                     self.publish_capture();
-                    // Showing a new native window can activate it. Keep a shortcut-captured insertion target undisturbed.
-                    if self.settings.auto_hud && !self.delivery.protects_focus() {
+                    if self.settings.auto_hud {
                         self.send(Update::ShowHud);
                     }
                 }
@@ -2199,6 +2207,12 @@ impl Service {
                 }
                 _ => (),
             }
+        }
+        #[cfg(all(feature = "workspace-ui", not(test)))]
+        if let Some(requested) = self.start_cue_requested
+            && self.try_cue(utterlane_audio_input::cue::Kind::Started, requested)
+        {
+            self.start_cue_requested = None;
         }
         if self.capture_ready
             && let Some((_, take)) = &mut self.capture
@@ -2228,7 +2242,7 @@ impl Service {
                 Ok(result) => {
                     #[cfg(all(feature = "workspace-ui", not(test)))]
                     if live && !result.corrected.trim().is_empty() && result.recovery_warning.is_none() {
-                        self.play_cue(utterlane_audio_input::cue::Kind::Completed);
+                        let _ = self.try_cue(utterlane_audio_input::cue::Kind::Completed, Instant::now());
                     }
                     #[cfg(not(all(feature = "workspace-ui", not(test))))]
                     let _ = live;
@@ -2348,6 +2362,10 @@ impl Service {
 
     /// While active, workers expose short snapshots rather than posting every audio block. While idle, sleep until a request or maintenance deadline.
     fn next_tick(&self) -> Option<Duration> {
+        #[cfg(all(feature = "workspace-ui", not(test)))]
+        if self.capture.is_some() && (!self.capture_ready || self.start_cue_requested.is_some()) {
+            return Some(Duration::from_millis(20));
+        }
         if self.capture.is_some()
             || self.finalizing != 0
             || !self.running.is_empty()
@@ -2470,7 +2488,6 @@ impl Service {
     fn start(
         &mut self,
         origin: CaptureOrigin,
-        target: Option<platform_actions::Target>,
     ) -> io::Result<()> {
         if self.capture.is_some() {
             return Ok(());
@@ -2510,7 +2527,7 @@ impl Service {
                 preferences.native_sources(),
                 preferences.selection.clone(),
             )?;
-            self.delivery.started("", "Lecture", origin, None, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
+            self.delivery.started("", "Lecture", origin, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
             self.active_preferences = Some(preferences);
             self.cue_playback_block = cue_playback_block;
             self.capture_generation = self.capture_generation.wrapping_add(1);
@@ -2528,7 +2545,7 @@ impl Service {
         #[cfg(test)]
         if let Some((released, drain)) = self.fixture_routes.pop_front() {
             self.delivery
-                .started(&id, &self.mode, origin, target, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
+                .started(&id, &self.mode, origin, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
             self.active_preferences = Some(preferences);
             self.cue_playback_block = cue_playback_block;
             self.capture_generation = self.capture_generation.wrapping_add(1);
@@ -2593,7 +2610,7 @@ impl Service {
         }
         let delivery = self
             .delivery
-            .started(&id, &self.mode, origin, target, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
+            .started(&id, &self.mode, origin, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
         #[cfg(any(test, feature = "workspace-ui"))]
         if let Some(home_segments) = home_segments {
             self.delivery.watch_home_segments(home_segments);
@@ -2602,8 +2619,7 @@ impl Service {
         if self.release_keys.contains_key(&job) {
             match delivery {
                 StartedDelivery::Clipboard(bound)
-                | StartedDelivery::OriginalField(bound)
-                | StartedDelivery::MissingOriginalField(bound)
+                | StartedDelivery::CurrentFocus(bound)
                     if bound == job =>
                 {
                     self.live_destinations
@@ -2714,8 +2730,8 @@ impl Service {
                 self.notice(format!("Note delivered to {}", path.display()));
                 self.confirm_text(&id, TextDestination::Notebook);
             }
-            Request::Start => self.start(CaptureOrigin::Hud, None)?,
-            Request::StartFrom(origin) => self.start(origin, None)?,
+            Request::Start => self.start(CaptureOrigin::Hud)?,
+            Request::StartFrom(origin) => self.start(origin)?,
             Request::HourlyReminders(enabled) => self.hourly_reminders = enabled,
             Request::RecheckJob(id) => {
                 if let Ok(current) = self.store()?.get(&id)
@@ -2779,18 +2795,18 @@ impl Service {
                     self.stop_capture(false, true)?;
                 }
             }
-            Request::Toggle(target) => {
+            Request::Toggle => {
                 if self.capture.is_some() {
                     self.stop(true)?;
                 } else {
-                    self.start(CaptureOrigin::Shortcut, target)?;
+                    self.start(CaptureOrigin::Shortcut)?;
                 }
             }
             Request::Notes => {
                 if self.capture.is_none() {
                     self.mode = "Notes".into();
                     self.publish_capture();
-                    self.start(CaptureOrigin::Shortcut, None)?;
+                    self.start(CaptureOrigin::Shortcut)?;
                 } else if self.mode == "Notes" {
                     self.stop(true)?;
                 } else {

@@ -26,16 +26,21 @@ pub fn validate_custom(path: &Path) -> io::Result<()> {
     Wav::parse(&read_custom(path)?).map(|_| ())
 }
 
-/// Dispatch a cue without waiting for the file or output device. An unreadable custom cue falls back to the built-in sound; a busy or unavailable output can drop the cue.
+/// Dispatch a best-effort cue without waiting for the file or audio device. A custom file that cannot be read falls back to the built-in sound.
 pub fn play(kind: Kind, custom: Option<PathBuf>) {
+    let _ = try_play(kind, custom.as_deref(), Instant::now());
+}
+
+/// Dispatch without waiting for the file or audio device. `false` means another cue is using the output and the caller may retry with the same request time. `true` means no retry, not that the cue was audible.
+pub fn try_play(kind: Kind, custom: Option<&Path>, requested: Instant) -> bool {
     let epoch = OUTPUT_EPOCH.load(Ordering::Acquire);
-    if !output_allowed(epoch) {
-        return;
+    if requested.elapsed() >= MAX_START_DELAY || !output_allowed(epoch) {
+        return true;
     }
     let Some(slot) = PlaybackSlot::claim() else {
-        return;
+        return false;
     };
-    let requested = Instant::now();
+    let custom = custom.map(Path::to_owned);
     let _ = thread::Builder::new()
         .name("audio-cue".into())
         .spawn(move || {
@@ -47,6 +52,7 @@ pub fn play(kind: Kind, custom: Option<PathBuf>) {
                 .unwrap_or_else(|| Clip::builtin(kind));
             play_clip(clip, requested, epoch);
         });
+    true
 }
 
 // No backlog or overlapping streams: even a blocked file or sound backend can occupy only one cue worker.
@@ -549,6 +555,14 @@ mod tests {
             clip.at_rate(16_000),
             [[0.0, 0.5], [0.25, 0.0], [0.5, -0.5], [0.5, -0.5]]
         );
+    }
+
+    #[test]
+    fn a_recent_cue_can_retry_a_busy_output_but_an_expired_cue_cannot() {
+        let _busy = PlaybackSlot::claim().expect("only this test uses the playback slot");
+        let now = Instant::now();
+        assert!(!try_play(Kind::Started, None, now));
+        assert!(try_play(Kind::Started, None, now - MAX_START_DELAY));
     }
 
     #[test]

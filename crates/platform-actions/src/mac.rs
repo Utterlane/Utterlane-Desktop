@@ -240,7 +240,7 @@ pub fn place_picker(
     Ok(())
 }
 
-pub fn copy_text(text: &str) -> io::Result<()> {
+pub(super) fn copy_text(text: &str) -> io::Result<()> {
     if text.contains('\0') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -253,4 +253,46 @@ pub fn copy_text(text: &str) -> io::Result<()> {
         .exclude_from_history()
         .text(text)
         .map_err(io::Error::other)
+}
+
+pub(super) fn paste_clipboard() -> crate::Insertion {
+    use crate::{Fallback, Insertion};
+    use std::ffi::c_void;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGPreflightPostEventAccess() -> bool;
+        fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> *mut c_void;
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
+        fn CGEventPost(tap: u32, event: *mut c_void);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(object: *const c_void);
+    }
+
+    const KEY_V: u16 = 9;
+    const COMMAND: u64 = 1 << 20;
+    const HID_TAP: u32 = 0;
+    unsafe {
+        if !CGPreflightPostEventAccess() {
+            return Insertion::Fallback(Fallback::InputBlocked);
+        }
+        let down = CGEventCreateKeyboardEvent(std::ptr::null(), KEY_V, true);
+        if down.is_null() {
+            return Insertion::Fallback(Fallback::InputBlocked);
+        }
+        let up = CGEventCreateKeyboardEvent(std::ptr::null(), KEY_V, false);
+        if up.is_null() {
+            CFRelease(down);
+            return Insertion::Fallback(Fallback::InputBlocked);
+        }
+        for event in [down, up] {
+            CGEventSetFlags(event, COMMAND);
+            CGEventPost(HID_TAP, event);
+            CFRelease(event);
+        }
+    }
+    Insertion::Submitted
 }

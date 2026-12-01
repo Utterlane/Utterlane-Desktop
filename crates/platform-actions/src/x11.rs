@@ -194,8 +194,48 @@ fn anchor_for(
     .ok_or_else(unavailable)
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn paste_clipboard() -> crate::Insertion {
+    use crate::{Fallback, Insertion};
+    use x11rb::connection::RequestConnection;
+    use x11rb::protocol::{xkb, xproto, xtest::{self, ConnectionExt as _}};
+
+    let Some((conn, screen)) = display().ok().and_then(|name| x11rb::connect(Some(&name)).ok()) else {
+        return Insertion::Fallback(Fallback::UnsupportedPlatform);
+    };
+    if !matches!(conn.extension_information(xtest::X11_EXTENSION_NAME), Ok(Some(_))) {
+        return Insertion::Fallback(Fallback::InputBlocked);
+    }
+    if xkb::use_extension(&conn, 1, 0).ok().and_then(|cookie| cookie.reply().ok()).is_none_or(|reply| !reply.supported) {
+        return Insertion::Fallback(Fallback::InputBlocked);
+    }
+    let Ok((control, v)) = shortcuts::paste_keys(&conn) else {
+        return Insertion::Fallback(Fallback::InputBlocked);
+    };
+    let root = conn.setup().roots[screen].root;
+    let events = [
+        (xproto::KEY_PRESS_EVENT, control),
+        (xproto::KEY_PRESS_EVENT, v),
+        (xproto::KEY_RELEASE_EVENT, v),
+        (xproto::KEY_RELEASE_EVENT, control),
+    ];
+    let mut replies = Vec::with_capacity(events.len());
+    for (event, key) in events {
+        let Ok(reply) = conn.xtest_fake_input(event, key, x11rb::CURRENT_TIME, root, 0, 0, 0) else {
+            return Insertion::Unconfirmed;
+        };
+        replies.push(reply);
+    }
+    let mut confirmed = true;
+    for reply in replies {
+        confirmed &= reply.check().is_ok();
+    }
+    if confirmed { Insertion::Submitted } else { Insertion::Unconfirmed }
+}
+
 #[cfg(target_os = "linux")]
-pub fn copy_text(text: &str) -> io::Result<()> {
+pub(super) fn copy_text(text: &str) -> io::Result<()> {
     use arboard::{Clipboard, SetExtLinux};
     use std::sync::Mutex;
     display()?;

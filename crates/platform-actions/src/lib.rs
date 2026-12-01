@@ -1,7 +1,7 @@
-//! Desktop intents and destination-bound transcript delivery. Registration is opt-in, and Copy is always a separate user action.
+//! Desktop intents, clipboard actions, and transcript delivery. Shortcut registration is opt-in.
 
 use std::io;
-use std::sync::mpsc::Sender;
+use std::sync::{Mutex, mpsc::Sender};
 
 mod bindings;
 mod pointer;
@@ -13,13 +13,16 @@ pub use pointer::PointerAnchor;
 mod win;
 #[cfg(windows)]
 pub use win::{
-    PlatformActions, capture_target, configure_hud, copy_text, hud_work_area, insert_text,
-    place_picker, pointer_anchor, show_hud,
+    PlatformActions, configure_hud, hud_work_area, place_picker, pointer_anchor, show_hud,
 };
+#[cfg(windows)]
+use win as native;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
-pub use mac::{HudAction, HudCaptureState, MacHudPanel, PlatformActions, copy_text, place_picker, pointer_anchor};
+pub use mac::{HudAction, HudCaptureState, MacHudPanel, PlatformActions, place_picker, pointer_anchor};
+#[cfg(target_os = "macos")]
+use mac as native;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "mac/hud_controls.rs"]
 mod mac_hud_controls;
@@ -34,7 +37,48 @@ mod x11;
 #[cfg(target_os = "linux")]
 pub use linux::PlatformActions;
 #[cfg(target_os = "linux")]
-pub use x11::{copy_text, pointer_anchor};
+pub use x11::pointer_anchor;
+#[cfg(target_os = "linux")]
+use x11 as native;
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+mod native {
+    use super::*;
+
+    pub(super) fn copy_text(_: &str) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    pub(super) fn paste_clipboard() -> Insertion {
+        Insertion::Fallback(Fallback::UnsupportedPlatform)
+    }
+}
+
+// Keep other application-owned clipboard commands out of the interval between writing the text and sending Paste. The desktop can still read the clipboard asynchronously.
+static CLIPBOARD_WRITER: Mutex<()> = Mutex::new(());
+
+pub fn copy_text(text: &str) -> io::Result<()> {
+    let _writer = CLIPBOARD_WRITER.lock().map_err(|_| io::Error::other("Clipboard service stopped"))?;
+    native::copy_text(text)
+}
+
+pub fn paste_text(text: &str) -> Insertion {
+    copy_and_paste(text, native::copy_text, native::paste_clipboard)
+}
+
+fn copy_and_paste(
+    text: &str,
+    copy: impl FnOnce(&str) -> io::Result<()>,
+    paste: impl FnOnce() -> Insertion,
+) -> Insertion {
+    let Ok(_writer) = CLIPBOARD_WRITER.lock() else {
+        return Insertion::Fallback(Fallback::ClipboardUnavailable);
+    };
+    if copy(text).is_err() {
+        return Insertion::Fallback(Fallback::ClipboardUnavailable);
+    }
+    paste()
+}
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[derive(Clone)]
@@ -80,8 +124,7 @@ pub enum Shortcut {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Intent {
-    /// Keep this ticket on the take being started. A subsequent Stop shortcut must not replace its destination.
-    ToggleRecording(Option<Target>),
+    ToggleRecording,
     Notes,
     Recents,
     Restore,
@@ -91,7 +134,7 @@ pub enum Intent {
     TrayUnavailable,
 }
 
-/// Extended receiver for the contextual history picker. The original focus ticket is never reconstructed from the foreground window after the picker opens.
+/// Extended receiver for the contextual history picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlatformEvent {
     Action(Intent),
@@ -100,7 +143,6 @@ pub enum PlatformEvent {
     #[cfg(windows)]
     RecordingDiscardUnavailable(u32),
     HistoryPicker {
-        target: Option<Target>,
         pointer: Option<PointerAnchor>,
     },
     /// Replaces the failure list after a keyboard-layout change or loss of the native shortcut service.
@@ -110,49 +152,21 @@ pub enum PlatformEvent {
     TrayAvailable,
 }
 
-/// An ephemeral snapshot; never persist it or use it after app restart. Contains no window titles or field contents.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Target {
-    window: usize,
-    focus: usize,
-    thread: u32,
-    process: u32,
-    birth: u64,
-    caret: [i32; 4],
-    selection: u32,
-    /// Automatic native delivery also fails closed on observed intervening focus or value events.
-    change_epoch: Option<u64>,
-    text_length: Option<usize>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fallback {
-    TargetChanged,
-    UnsupportedControl,
-    InvalidText,
     UnsupportedPlatform,
+    ClipboardUnavailable,
+    InputBlocked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Insertion {
-    /// The addressed control processed the replace-selection request. This is not a receipt that its application saved the edit.
+    /// The OS accepted the paste shortcut. This is not a receipt that the application inserted the text.
     Submitted,
     /// Nothing was sent. Keep the original transcript and offer explicit Copy.
     Fallback(Fallback),
     /// Delivery was attempted, but the receiver did not confirm processing. Do not automatically retry.
     Unconfirmed,
-}
-
-#[cfg(any(windows, test))]
-fn route(
-    original: &Target,
-    current: Option<&Target>,
-    submit: impl FnOnce(&Target) -> Insertion,
-) -> Insertion {
-    if current != Some(original) {
-        return Insertion::Fallback(Fallback::TargetChanged);
-    }
-    submit(original)
 }
 
 #[derive(Debug, Default)]
@@ -238,18 +252,5 @@ fn unsupported() -> io::Error {
         "This native desktop action is unavailable on this platform",
     )
 }
-#[cfg(not(windows))]
-pub fn capture_target() -> io::Result<Option<Target>> {
-    Err(unsupported())
-}
-#[cfg(not(windows))]
-pub fn insert_text(_: &Target, _: &str) -> Insertion {
-    Insertion::Fallback(Fallback::UnsupportedPlatform)
-}
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-pub fn copy_text(_: &str) -> io::Result<()> {
-    Err(unsupported())
-}
-
 #[cfg(test)]
 mod tests;

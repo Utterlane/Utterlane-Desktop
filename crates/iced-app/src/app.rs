@@ -1,7 +1,7 @@
 use crate::{launch, models, preferences, surfaces, workspace};
 use iced::futures::channel::mpsc as async_mpsc;
 use iced::{Element, Size, Subscription, Task, Theme, keyboard, window};
-use platform_actions::{Intent, PlatformActions, PlatformEvent, PointerAnchor, Shortcut, Target};
+use platform_actions::{Intent, PlatformActions, PlatformEvent, PointerAnchor, Shortcut};
 use std::{
     collections::HashMap,
     io,
@@ -317,7 +317,7 @@ pub enum Message {
         later: String,
         append: bool,
     },
-    HomeCopied(Result<(), String>),
+    TranscriptCopied(Result<(), String>),
     DiagnosticResult(Result<Option<&'static str>, String>),
     CloseDetail,
     PickRecents,
@@ -465,10 +465,9 @@ pub struct App {
     settings: Option<window::Id>,
     recording_setup: Option<RecordingSetupDialog>,
     picker: Option<window::Id>,
-    picker_target: Option<Target>,
     picker_global: bool,
-    after_close: Option<(window::Id, String, Option<Target>)>,
-    deliver_result: Option<(u64, String, Option<Target>)>,
+    after_close: Option<(window::Id, String)>,
+    deliver_result: Option<(u64, String)>,
     inserting: bool,
     home_result: Option<String>,
     pub overlaps: Vec<(String, String)>,
@@ -520,7 +519,7 @@ mod recent_picker_tests {
             startup: false,
             help: false,
         });
-        let _ = app.open_picker(true, None, None);
+        let _ = app.open_picker(true, None);
         let picker = app.picker.unwrap();
         let _ = app.update(Message::HudEvent(app.main, hud::Event::Keyboard(false)));
         assert_eq!(app.picker, Some(picker));
@@ -703,7 +702,6 @@ impl App {
                 settings: None,
                 recording_setup: None,
                 picker: None,
-                picker_target: None,
                 picker_global: false,
                 after_close: None,
                 deliver_result: None,
@@ -1057,7 +1055,6 @@ impl App {
     fn open_picker(
         &mut self,
         global: bool,
-        target: Option<Target>,
         pointer: Option<PointerAnchor>,
     ) -> Task<Message> {
         if self.picker.is_some()
@@ -1068,7 +1065,6 @@ impl App {
             return Task::none();
         }
         self.picker_global = global;
-        self.picker_target = target;
         self.recents = Search::default();
         self.refresh_search(true, false);
         let (id, open) = window::open(window::Settings {
@@ -1154,7 +1150,6 @@ impl App {
             self.settings = None;
         } else if self.picker == Some(id) {
             self.picker = None;
-            self.picker_target = None;
             if let Some(serial) = self.recents.pending.take() {
                 self.send(Request::CancelSearch(serial));
             }
@@ -1385,9 +1380,9 @@ impl App {
                 if self
                     .deliver_result
                     .as_ref()
-                    .is_some_and(|(serial, job, _)| *serial == request_id && job == &id)
+                    .is_some_and(|(serial, job)| *serial == request_id && job == &id)
                 {
-                    let target = self.deliver_result.take().and_then(|(_, _, t)| t);
+                    self.deliver_result = None;
                     let text = match result {
                         Ok(text) => text,
                         Err(err) => {
@@ -1398,12 +1393,7 @@ impl App {
                     self.inserting = true;
                     return Task::perform(
                         async move {
-                            let result = target.map_or(
-                                platform_actions::Insertion::Fallback(
-                                    platform_actions::Fallback::UnsupportedControl,
-                                ),
-                                |ticket| platform_actions::insert_text(&ticket, &text),
-                            );
+                            let result = platform_actions::paste_text(&text);
                             (id, text, result)
                         },
                         |(id, text, result)| Message::InsertionFinished(id, text, result),
@@ -1565,8 +1555,8 @@ impl App {
                 self.workspace.can_tray = true;
                 return Task::none();
             }
-            PlatformEvent::HistoryPicker { target, pointer } => {
-                return self.open_picker(true, target, pointer);
+            PlatformEvent::HistoryPicker { pointer } => {
+                return self.open_picker(true, pointer);
             }
             PlatformEvent::ShortcutStatus(failures) => {
                 self.update_shortcut_status(&failures);
@@ -1577,9 +1567,9 @@ impl App {
         match event {
             Intent::Restore => return self.restore(),
             Intent::ShowHud => return self.open_hud(),
-            Intent::ToggleRecording(target) => self.send(Request::Toggle(target)),
+            Intent::ToggleRecording => self.send(Request::Toggle),
             Intent::Notes => self.send(Request::Notes),
-            Intent::Recents => return self.open_picker(true, None, None),
+            Intent::Recents => return self.open_picker(true, None),
             Intent::TrayUnavailable => {
                 self.workspace.can_tray = false;
                 self.platform_notice = "Tray unavailable. Use the workspace controls.".into();
@@ -1927,7 +1917,7 @@ impl App {
                     let text = self.workspace.home_text.clone();
                     return Task::perform(
                         async move { platform_actions::copy_text(&text).map_err(|e| e.to_string()) },
-                        Message::HomeCopied,
+                        Message::TranscriptCopied,
                     );
                 }
             }
@@ -1980,8 +1970,9 @@ impl App {
                 self.inserting = false;
                 self.workspace.notice=match result {
                     platform_actions::Insertion::Submitted => return Task::none(),
-                    platform_actions::Insertion::Unconfirmed => "Insertion was attempted but not confirmed. Check the original field before copying.",
-                    platform_actions::Insertion::Fallback(_) => "The original field could not be verified. Choose Copy to deliver the transcript.",
+                    platform_actions::Insertion::Unconfirmed => "The paste shortcut may have been partly sent. Check the focused field before pasting manually.",
+                    platform_actions::Insertion::Fallback(platform_actions::Fallback::ClipboardUnavailable) => "Clipboard unavailable. Select or save the transcript below.",
+                    platform_actions::Insertion::Fallback(_) => "This desktop did not accept the paste shortcut. The transcript was copied.",
                 }.into();
                 self.detail = Some(Detail {
                     original: None,
@@ -2256,7 +2247,7 @@ impl App {
                         return Task::none();
                     };
                     if self.picker_global {
-                        self.after_close = Some((picker, id, self.picker_target.take()));
+                        self.after_close = Some((picker, id));
                     } else {
                         self.send(Request::Copy(id));
                     }
@@ -2274,11 +2265,11 @@ impl App {
                 if self
                     .after_close
                     .as_ref()
-                    .is_some_and(|(closed, _, _)| *closed == id)
+                    .is_some_and(|(closed, _)| *closed == id)
                 {
-                    if let Some((_, job, target)) = self.after_close.take() {
+                    if let Some((_, job)) = self.after_close.take() {
                         self.sequence += 1;
-                        self.deliver_result = Some((self.sequence, job.clone(), target));
+                        self.deliver_result = Some((self.sequence, job.clone()));
                         self.send(Request::PickTranscript {
                             request_id: self.sequence,
                             id: job,
@@ -2286,7 +2277,16 @@ impl App {
                     }
                 }
             }
-            Message::CopyText(text) => return iced::clipboard::write(text),
+            Message::CopyText(text) => {
+                return Task::future(async move { (platform_actions::copy_text(&text), text) })
+                    .then(|(result, text)| {
+                        // Keep the window's native clipboard for recovery on desktops without the platform adapter (e.g. Wayland).
+                        if result.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::Unsupported) {
+                            return iced::clipboard::write(text);
+                        }
+                        Task::done(Message::TranscriptCopied(result.map_err(|e| e.to_string())))
+                    });
+            }
             Message::Retry(id) => self.send(Request::RetryJob(id)),
             Message::RecoveryReview => self.send(Request::Review),
             Message::RecoveryTranscribe(id) => self.send(Request::Transcribe(id)),
@@ -2318,11 +2318,11 @@ impl App {
                 later,
                 append,
             }),
-            Message::HomeCopied(result) => {
+            Message::TranscriptCopied(result) => {
                 self.workspace.notice = match result {
                     Ok(()) => "Transcript copied.".into(),
                     Err(reason) => format!(
-                        "Could not copy the transcript: {reason}. The text is still available on Home."
+                        "Could not copy the transcript: {reason}. The text is still available."
                     ),
                 }
             }
@@ -2340,7 +2340,7 @@ impl App {
             Message::CloseDetail => self.detail = None,
             Message::PickRecents => {
                 let anchor = platform_actions::pointer_anchor().ok();
-                return self.open_picker(false, None, anchor);
+                return self.open_picker(false, anchor);
             }
             Message::HudEvent(id, hud::Event::Keyboard(false)) if self.picker == Some(id) => {
                 return self.close(id);

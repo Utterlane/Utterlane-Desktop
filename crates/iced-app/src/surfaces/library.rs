@@ -452,7 +452,7 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
             tooltip(close, "Close recent transcripts", tooltip::Position::Bottom),
         ].align_y(Center);
         let mut footer = row![
-            muted(if global { "Insert into original field" } else { "Copy transcript" })
+            muted(if global { "Paste into focused field" } else { "Copy transcript" })
                 .size(12)
                 .width(Fill)
         ].align_y(Center);
