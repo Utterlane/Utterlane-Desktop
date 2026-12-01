@@ -1,5 +1,8 @@
 //! Owned Windows pipe session for the version-matched bundled CrispASR. External CLI selections never load a companion DLL.
-use super::speech_protocol::{CAPTION_PROTOCOL_ENV, CAPTIONS, FULL_SOURCE, MAX_CAPTION_BYTES};
+use super::speech_protocol::{
+    CAPTION_PROTOCOL_ENV, CAPTIONS, FULL_SOURCE, MAX_CAPTION_BYTES, OWNED_FRAMES,
+    OWNERSHIP_PROTOCOL_ENV,
+};
 use super::{
     AsrError, Cancellation, DecodeEvent, DecodeObserver, DecodeProgress, Input, OwnedChild,
     bundled_executable, command, transcript, write_pcm,
@@ -7,6 +10,7 @@ use super::{
 use std::{
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    ops::Range,
     os::windows::io::{AsHandle, AsRawHandle, OwnedHandle},
     path::{Path, PathBuf},
     process::{ChildStdin, Stdio},
@@ -195,6 +199,7 @@ impl Lease {
         observer: Option<DecodeObserver<'_>>,
         draft: bool,
         threads: Option<u16>,
+        owned: Option<Range<u32>>,
     ) -> Result<Option<String>, AsrError> {
         if !self.usable.load(Ordering::Acquire) {
             return Ok(None);
@@ -239,14 +244,24 @@ impl Lease {
             }
         }
         let session = slot.as_mut().unwrap();
-        let result = session.decode(input, pcm, language, cancel, observer);
+        let owns_frames = owned.is_some();
+        if owns_frames && session.protocol < 3 {
+            return Ok(None);
+        }
+        let result = session.decode(input, pcm, language, cancel, observer, owned);
         match result {
             Ok(bytes) => {
                 session.last_used = Instant::now();
                 cancel
                     .check()
                     .map_err(|e| AsrError::Io("Resident speech worker", e))?;
-                transcript(&bytes).map(Some)
+                if owns_frames {
+                    String::from_utf8(bytes)
+                        .map(Some)
+                        .map_err(|error| AsrError::Io("Read timed speech result", io::Error::other(error)))
+                } else {
+                    transcript(&bytes).map(Some)
+                }
             }
             Err(error) => {
                 slot.take();
@@ -387,12 +402,12 @@ struct Session {
     threads: Option<u16>,
     stdin: ChildStdin,
     output: Receiver<io::Result<Event>>,
-    caption_protocol: bool,
+    protocol: u8,
     last_used: Instant,
 }
 
 enum Event {
-    Ready { captions: bool },
+    Ready(u8),
     Progress(DecodeProgress),
     Caption(String),
     Text(Vec<u8>),
@@ -407,6 +422,7 @@ impl Session {
             std::ffi::OsStr::new("parakeet"),
         ])
         .env(CAPTION_PROTOCOL_ENV, "1")
+        .env(OWNERSHIP_PROTOCOL_ENV, "1")
         .stdin(Stdio::piped())
         .stderr(Stdio::null());
         if let Some(threads) = threads {
@@ -429,7 +445,7 @@ impl Session {
                     }
                 }
             })?;
-        let Event::Ready { captions } = receive(&output, Duration::from_secs(45), cancel, Duration::ZERO)? else {
+        let Event::Ready(protocol) = receive(&output, Duration::from_secs(45), cancel, Duration::ZERO)? else {
             return Err(io::Error::other("Unexpected speech worker handshake"));
         };
         Ok(Self {
@@ -440,7 +456,7 @@ impl Session {
             threads,
             stdin,
             output,
-            caption_protocol: captions,
+            protocol,
             last_used: Instant::now(),
         })
     }
@@ -452,14 +468,15 @@ impl Session {
         language: Option<&str>,
         cancel: &Cancellation,
         observer: Option<DecodeObserver<'_>>,
+        owned: Option<Range<u32>>,
     ) -> io::Result<Vec<u8>> {
         let live = matches!(input, Input::Pcm { .. });
-        let captions = self.caption_protocol && matches!(observer, Some(DecodeObserver::Events(_)));
+        let captions = self.protocol >= 2 && matches!(observer, Some(DecodeObserver::Events(_)));
         let stdin = &mut self.stdin;
         let output = &self.output;
         thread::scope(|scope| {
             // Drain while sending, including on a stalled pipe. Close the owning child before any scoped join on failed I/O.
-            let writer = scope.spawn(move || write_request(stdin, input, pcm, language, captions));
+            let writer = scope.spawn(move || write_request(stdin, input, pcm, language, captions, owned));
             let result = (|| {
                 loop {
                     let timeout = Duration::from_secs(120);
@@ -486,7 +503,7 @@ impl Session {
                                 observe(DecodeEvent::Caption(text));
                             }
                         }
-                        Event::Ready { .. } => {
+                        Event::Ready(_) => {
                             return Err(io::Error::other("Unexpected speech worker handshake"));
                         }
                     }
@@ -556,6 +573,7 @@ fn write_request(
     pcm: Pcm,
     language: Option<&str>,
     captions: bool,
+    owned: Option<Range<u32>>,
 ) -> io::Result<()> {
     let language = language.unwrap_or("").as_bytes();
     stdin.write_all(&pcm.samples.to_le_bytes())?;
@@ -563,9 +581,13 @@ fn write_request(
     stdin.write_all(&pcm.channels.to_le_bytes())?;
     stdin.write_all(&[
         language.len() as u8,
-        request_mode(matches!(input, Input::Wav(_)), captions),
+        if owned.is_some() { OWNED_FRAMES } else { request_mode(matches!(input, Input::Wav(_)), captions) },
     ])?;
     stdin.write_all(language)?;
+    if let Some(owned) = owned {
+        stdin.write_all(&owned.start.to_le_bytes())?;
+        stdin.write_all(&owned.end.to_le_bytes())?;
+    }
     match input {
         Input::Wav(file) => {
             let bytes = u64::from(pcm.samples) * 2;
@@ -596,8 +618,8 @@ fn read_event(reader: &mut impl BufRead) -> io::Result<Event> {
     let text = std::str::from_utf8(&header)
         .map_err(|_| invalid())?
         .trim_end();
-    if matches!(text, "READY 1" | "READY 2") {
-        return Ok(Event::Ready { captions: text == "READY 2" });
+    if let Some(version @ ("1" | "2" | "3")) = text.strip_prefix("READY ") {
+        return Ok(Event::Ready(version.as_bytes()[0] - b'0'));
     }
     if let Some(length) = text.strip_prefix("CAPTION ") {
         let length = length.parse::<usize>().map_err(|_| invalid())?;
@@ -644,7 +666,7 @@ mod tests {
     #[test]
     fn speech_protocol_is_framed_even_when_the_text_contains_newlines() {
         let mut bytes = "READY 2\nPROGRESS 2 4\nCAPTION 9\ncafé\nouiTEXT 8\na\nb testTEXT 0\n".as_bytes();
-        assert!(matches!(read_event(&mut bytes).unwrap(), Event::Ready { captions: true }));
+        assert!(matches!(read_event(&mut bytes).unwrap(), Event::Ready(2)));
         assert!(matches!(
             read_event(&mut bytes).unwrap(),
             Event::Progress(DecodeProgress {
@@ -665,7 +687,8 @@ mod tests {
     #[test]
     fn older_worker_handshake_cannot_request_caption_frames() {
         let event = read_event(&mut &b"READY 1\n"[..]).unwrap();
-        let Event::Ready { captions } = event else { panic!("missing handshake") };
+        let Event::Ready(version) = event else { panic!("missing handshake") };
+        let captions = version >= 2;
         assert!(!captions);
         assert_eq!(request_mode(true, captions), 1);
         assert_eq!(request_mode(false, captions), 0);
@@ -710,7 +733,7 @@ mod tests {
             };
             assert!(
                 session
-                    .decode(&mut input, pcm, None, &cancel, None)
+                    .decode(&mut input, pcm, None, &cancel, None, None)
                     .is_err()
             );
             *slot = None;

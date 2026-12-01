@@ -1,6 +1,6 @@
 //! Windows CrispASR child process. Runs one request at a time over stdin/stdout, keeping the same model until the parent closes stdin or terminates the worker.
 //!
-//! Request: LE u32 interleaved PCM16 sample count, LE u32 sample rate, LE u16 channels, u8 language byte count, u8 mode, then language bytes and LE i16 samples. Mode bit 0 selects full-source decoding; bit 1 requests captions and native progress when available.
+//! Request: LE u32 interleaved PCM16 sample count, LE u32 sample rate, LE u16 channels, u8 language byte count, u8 mode, then language bytes and LE i16 samples. Mode bit 0 selects full-source decoding; bit 1 requests captions and native progress. With READY 3, bit 2 adds a half-open range (two LE u32 source frame indices) after language and before PCM.
 //! Response: READY 1 at startup (READY 2 when the parent requests caption support through the environment). Each decode emits zero or more PROGRESS lines and CAPTION frames, then a terminal TEXT frame or ERROR line. A CAPTION or TEXT header declares the exact UTF-8 byte length of its payload. A bad/incomplete request ends the process; ERROR after a complete request leaves it synchronized.
 
 #[cfg(not(windows))]
@@ -19,11 +19,16 @@ fn main() -> std::process::ExitCode {
 mod speech_protocol;
 
 #[cfg(any(windows, test))]
+#[path = "utterlane-speech-worker/ownership.rs"]
+mod ownership;
+
+#[cfg(any(windows, test))]
 mod protocol {
-    use super::speech_protocol::{CAPTIONS, FULL_SOURCE, MAX_CAPTION_BYTES};
+    use super::speech_protocol::{CAPTIONS, FULL_SOURCE, MAX_CAPTION_BYTES, OWNED_FRAMES};
     use std::{
         ffi::{c_char, c_int, c_void},
         io::{self, Read, Write},
+        ops::Range,
         sync::mpsc::{self, SyncSender, TrySendError},
         thread,
     };
@@ -43,13 +48,14 @@ mod protocol {
         pub(super) captions: bool,
         pub(super) language: [u8; 4],
         pub(super) pcm: Vec<f32>,
+        pub(super) owned: Option<Range<u32>>,
     }
 
     pub(super) fn invalid_input(message: &'static str) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidData, message)
     }
 
-    pub(super) fn read_request(input: &mut impl Read, caption_protocol: bool) -> io::Result<Option<Request>> {
+    pub(super) fn read_request(input: &mut impl Read, version: u8) -> io::Result<Option<Request>> {
         let mut header = [0; 12];
         loop {
             match input.read(&mut header[..1]) {
@@ -86,9 +92,11 @@ mod protocol {
             ));
         }
         let captions = mode & CAPTIONS != 0;
+        let ownership = mode & OWNED_FRAMES != 0;
         if !matches!(language_len, 0 | 2 | 3)
-            || mode & !(FULL_SOURCE | CAPTIONS) != 0
-            || (captions && !caption_protocol)
+            || mode & !(FULL_SOURCE | CAPTIONS | OWNED_FRAMES) != 0
+            || (captions && version < 2)
+            || (ownership && (version < 3 || mode != OWNED_FRAMES || resampled_count > 192_000))
         {
             return Err(invalid_input(
                 "invalid language length or transcription mode",
@@ -101,6 +109,18 @@ mod protocol {
             return Err(invalid_input("language must contain only ASCII letters"));
         }
         language_bytes.make_ascii_lowercase();
+        let owned = if ownership {
+            let mut range = [0; 8];
+            input.read_exact(&mut range)?;
+            let start = u32::from_le_bytes(range[..4].try_into().unwrap());
+            let end = u32::from_le_bytes(range[4..].try_into().unwrap());
+            if start >= end || end > frames {
+                return Err(invalid_input("ownership is outside the PCM window"));
+            }
+            Some(start..end)
+        } else {
+            None
+        };
 
         // Convert straight from fixed-size reads; do not retain an interleaved copy. The sum of at most u16::MAX i16 samples fits in i32, and a frame can span reads.
         let mut pcm = Vec::new();
@@ -133,6 +153,7 @@ mod protocol {
             captions,
             language,
             pcm,
+            owned,
         }))
     }
 
@@ -165,13 +186,13 @@ mod protocol {
     pub(super) fn serve(
         input: &mut impl Read,
         output: &mut (dyn Write + Send),
-        caption_protocol: bool,
+        version: u8,
         mut decode: impl FnMut(Request, &mut DecodeOutput<'_>) -> Result<String, DecodeError>,
     ) -> io::Result<()> {
-        output.write_all(if caption_protocol { b"READY 2\n" } else { b"READY 1\n" })?;
+        writeln!(output, "READY {version}")?;
         output.flush()?;
         loop {
-            let request = match read_request(input, caption_protocol) {
+            let request = match read_request(input, version) {
                 Ok(Some(request)) => request,
                 Ok(None) => return Ok(()),
                 Err(error) => {
@@ -450,6 +471,28 @@ mod windows {
     type TokenCallback = unsafe extern "C" fn(*const c_char, c_int, *mut c_void);
     type TranscribeChunkedLang =
         unsafe extern "C" fn(Handle, *const f32, c_int, c_int, c_int, *const c_char) -> Handle;
+    type TokenCount = unsafe extern "C" fn(Handle, c_int) -> c_int;
+    type TokenText = unsafe extern "C" fn(Handle, c_int, c_int) -> *const c_char;
+    type TokenStart = unsafe extern "C" fn(Handle, c_int, c_int) -> i64;
+
+    struct TimedTokens {
+        count: TokenCount,
+        text: TokenText,
+        start: TokenStart,
+    }
+
+    impl TimedTokens {
+        fn load(library: &Library) -> Option<Self> {
+            // These exports are optional; an older library can still serve ordinary requests.
+            unsafe {
+                Some(Self {
+                    count: std::mem::transmute::<_, TokenCount>(library.find_symbol(c"crispasr_session_result_n_tokens")?),
+                    text: std::mem::transmute::<_, TokenText>(library.find_symbol(c"crispasr_session_result_token_text")?),
+                    start: std::mem::transmute::<_, TokenStart>(library.find_symbol(c"crispasr_session_result_token_t0")?),
+                })
+            }
+        }
+    }
 
     // Signatures are from CrispASR 1e244ee include/crispasr_session.h and include/crispasr.h; Win32 loader functions use the separate system ABI.
     macro_rules! crispasr_api {
@@ -457,6 +500,7 @@ mod windows {
             struct Api {
                 $($name: $signature,)+
                 session_transcribe_chunked_lang: Option<TranscribeChunkedLang>,
+                timed_tokens: Option<TimedTokens>,
                 _library: Library,
             }
 
@@ -476,6 +520,7 @@ mod windows {
                             .map(|address| unsafe {
                                 std::mem::transmute::<*const c_void, TranscribeChunkedLang>(address)
                             }),
+                        timed_tokens: TimedTokens::load(&library),
                         _library: library,
                     })
                 }
@@ -592,7 +637,9 @@ mod windows {
                 language,
                 full,
                 captions,
+                owned,
             } = request;
+            let source_frames = pcm.len() as u32;
             let resampled;
             let samples = if rate == PARAKEET_RATE {
                 pcm.as_slice()
@@ -655,11 +702,49 @@ mod windows {
                 return Err(DecodeError::Output(error));
             }
             let result = result.ok_or_else(|| io::Error::other("CrispASR transcription failed"))?;
-            Ok(self.api.result_text(&result)?)
+            let text = self.api.result_text(&result)?;
+            match owned {
+                Some(owned) => Ok(self.api.owned_text(&result, &text, rate, source_frames, owned)?),
+                None => Ok(text),
+            }
         }
     }
 
     impl Api {
+        fn owned_text(
+            &self,
+            result: &Native<c_void>,
+            raw: &str,
+            rate: u32,
+            frames: u32,
+            owned: std::ops::Range<u32>,
+        ) -> io::Result<String> {
+            let timed = self.timed_tokens.as_ref().ok_or_else(|| invalid_input("native token timing unavailable"))?;
+            let mut pieces = Vec::new();
+            let mut remaining = 8192;
+            let handle = result.as_ptr();
+            for segment in 0..unsafe { (self.session_result_n_segments)(handle) } {
+                let count = unsafe { (timed.count)(handle, segment) };
+                if count < 0 || count as usize + pieces.len() > 8192 {
+                    return Err(invalid_input("too many native tokens"));
+                }
+                for token in 0..count {
+                    let ptr = unsafe { (timed.text)(handle, segment, token) }.cast::<u8>();
+                    if ptr.is_null() {
+                        return Err(invalid_input("missing native token"));
+                    }
+                    // The pinned ABI provides NUL-terminated bytes, which may split a UTF-8 character.
+                    let len = (0..=remaining).find(|&i| unsafe { *ptr.add(i) == 0 })
+                        .ok_or_else(|| invalid_input("native token text exceeds the live limit"))?;
+                    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+                    let time = unsafe { (timed.start)(handle, segment, token) };
+                    pieces.push((bytes, time));
+                    remaining -= len;
+                }
+            }
+            super::ownership::select(raw, pieces, rate, frames, owned)
+        }
+
         fn resample(&self, pcm: &[f32], rate: u32, expected: usize) -> io::Result<Native<f32>> {
             let mut output = ptr::null_mut();
             let mut count = 0;
@@ -766,8 +851,16 @@ mod windows {
                 return ExitCode::FAILURE;
             }
         };
-        let caption_protocol = env::var(super::speech_protocol::CAPTION_PROTOCOL_ENV).as_deref() == Ok("1");
-        let result = serve(&mut io::stdin().lock(), &mut output, caption_protocol, |request, output| {
+        let version = if api.timed_tokens.is_some()
+            && env::var(super::speech_protocol::OWNERSHIP_PROTOCOL_ENV).as_deref() == Ok("1")
+        {
+            3
+        } else if env::var(super::speech_protocol::CAPTION_PROTOCOL_ENV).as_deref() == Ok("1") {
+            2
+        } else {
+            1
+        };
+        let result = serve(&mut io::stdin().lock(), &mut output, version, |request, output| {
             session.decode(request, output)
         });
         match result {
@@ -851,6 +944,19 @@ mod tests {
     }
 
     #[test]
+    fn ownership_requires_a_negotiated_worker_and_valid_source_frames() {
+        let mut bytes = header(8, 48_000, 2, 0, 4);
+        bytes.extend(1_u32.to_le_bytes());
+        bytes.extend(4_u32.to_le_bytes());
+        bytes.extend([0; 16]);
+        assert!(read_request(&mut bytes.as_slice(), 2).is_err());
+        let request = read_request(&mut bytes.as_slice(), 3).unwrap().unwrap();
+        assert_eq!(request.owned, Some(1..4));
+        bytes[16..20].copy_from_slice(&5_u32.to_le_bytes());
+        assert!(read_request(&mut bytes.as_slice(), 3).is_err());
+    }
+
+    #[test]
     fn repeated_requests_keep_utf8_payloads_and_modes_framed() {
         let mut bytes = header(4, 48_000, 2, 2, 1);
         bytes.extend(b"EN");
@@ -862,7 +968,7 @@ mod tests {
 
         let mut output = Vec::new();
         let mut requests = 0;
-        serve(&mut bytes.as_slice(), &mut output, false, |request, state| {
+        serve(&mut bytes.as_slice(), &mut output, 1, |request, state| {
             requests += 1;
             if requests == 1 {
                 assert_eq!(request.language, *b"en\0\0");
@@ -900,7 +1006,7 @@ mod tests {
 
         let mut output = Vec::new();
         let mut flags = Vec::new();
-        serve(&mut bytes.as_slice(), &mut output, true, |request, state| {
+        serve(&mut bytes.as_slice(), &mut output, 2, |request, state| {
             flags.push((request.full, request.captions));
             if request.captions {
                 unsafe {
@@ -956,7 +1062,7 @@ mod tests {
         bytes.extend(0_i16.to_le_bytes());
         let (send, receive) = mpsc::channel();
         let mut pipe = Pipe { writes: Vec::new(), caption_flushed: Some(send) };
-        serve(&mut bytes.as_slice(), &mut pipe, true, |_, state| {
+        serve(&mut bytes.as_slice(), &mut pipe, 2, |_, state| {
             unsafe { on_segment(c"partial".as_ptr(), 0, 120, 0, state.user_data()) };
             receive.recv_timeout(Duration::from_secs(2)).expect("caption was held until decode completed");
             Ok("final".to_owned())
@@ -971,7 +1077,7 @@ mod tests {
         let mut bytes = header(1, 16_000, 1, 0, 3);
         bytes.extend(0_i16.to_le_bytes());
         let mut output = Vec::new();
-        serve(&mut bytes.as_slice(), &mut output, true, |_, state| {
+        serve(&mut bytes.as_slice(), &mut output, 2, |_, state| {
             unsafe { on_segment(caption.as_ptr(), 0, 120, 0, state.user_data()) };
             assert!(state.take_error().is_none());
             Ok(caption.to_str().unwrap().to_owned())
@@ -994,7 +1100,7 @@ mod tests {
             header(1, 16_000, 1, 4, 0),
             header(1, 16_000, 1, 0, 4),
         ] {
-            let error = read_request(&mut bytes.as_slice(), true).err().unwrap();
+            let error = read_request(&mut bytes.as_slice(), 2).err().unwrap();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         }
     }
@@ -1003,7 +1109,7 @@ mod tests {
     fn caption_modes_require_a_negotiated_protocol() {
         for mode in [2, 3] {
             let bytes = header(1, 16_000, 1, 0, mode);
-            let error = read_request(&mut bytes.as_slice(), false).err().unwrap();
+            let error = read_request(&mut bytes.as_slice(), 1).err().unwrap();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         }
     }
@@ -1013,18 +1119,18 @@ mod tests {
         for code in [b"e\0", b"e1", b"\xc3\xa9"] {
             let mut bytes = header(1, 16_000, 1, 2, 0);
             bytes.extend(code);
-            let error = read_request(&mut bytes.as_slice(), false).err().unwrap();
+            let error = read_request(&mut bytes.as_slice(), 1).err().unwrap();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         }
     }
 
     #[test]
     fn eof_only_succeeds_at_an_exchange_boundary() {
-        assert!(read_request(&mut [].as_slice(), false).unwrap().is_none());
+        assert!(read_request(&mut [].as_slice(), 1).unwrap().is_none());
         let mut partial_pcm = header(1, 16_000, 1, 0, 0);
         partial_pcm.push(42);
         for mut bytes in [&[1][..], partial_pcm.as_slice()] {
-            let error = read_request(&mut bytes, false).err().unwrap();
+            let error = read_request(&mut bytes, 1).err().unwrap();
             assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
         }
     }
@@ -1036,7 +1142,7 @@ mod tests {
         for sample in [i16::MIN, i16::MIN, i16::MIN] {
             bytes.extend(sample.to_le_bytes());
         }
-        let request = read_request(&mut bytes.as_slice(), false).unwrap().unwrap();
+        let request = read_request(&mut bytes.as_slice(), 1).unwrap().unwrap();
         assert_eq!(request.pcm.len(), 2731);
         assert_eq!(request.pcm[2729..], [0.0, -1.0]);
     }
@@ -1057,7 +1163,7 @@ mod tests {
         }
         let mut output = Vec::new();
         let mut requests = 0;
-        serve(&mut bytes.as_slice(), &mut output, false, |_, _| {
+        serve(&mut bytes.as_slice(), &mut output, 1, |_, _| {
             requests += 1;
             match requests {
                 1 => Err(DecodeError::Native(std::io::Error::other(

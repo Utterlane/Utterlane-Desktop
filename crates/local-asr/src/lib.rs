@@ -415,6 +415,34 @@ impl CrispAsr {
         self.transcribe_inner(Input::Pcm { header, samples }, None, true)
     }
 
+    /// Decode one contextual window and return only words starting in its owned source-frame range.
+    /// `None` means this backend cannot prove word ownership; `Some("")` is a successfully decoded empty range.
+    pub fn transcribe_owned_pcm16(
+        &self,
+        samples: &[i16],
+        sample_rate: u32,
+        channels: u16,
+        owned: std::ops::Range<u32>,
+    ) -> Result<Option<String>, AsrError> {
+        #[cfg(windows)]
+        if let Some(resident) = &self.resident {
+            let header = pcm_header(samples.len(), sample_rate, channels)?;
+            let frames = samples.len() / usize::from(channels);
+            if owned.start >= owned.end || owned.end as usize > frames
+                || (frames as u64 * 16_000).div_ceil(u64::from(sample_rate)) > 192_000
+            {
+                return Err(AsrError::Io("Validate owned audio", io::ErrorKind::InvalidInput.into()));
+            }
+            let selected_model = open_gguf(&self.model)?;
+            return resident.transcribe(
+                &self.model, &selected_model, &mut Input::Pcm { header, samples }, self.language.as_deref(),
+                &self.cancellation, None, false, self.threads, Some(owned),
+            );
+        }
+        let _ = (samples, sample_rate, channels, owned);
+        Ok(None)
+    }
+
     fn transcribe(&self, input: Input<'_>) -> Result<String, AsrError> {
         self.transcribe_inner(input, None, false)
     }
@@ -434,7 +462,7 @@ impl CrispAsr {
         if let Some(resident) = &self.resident {
             if let Some(text) = resident.transcribe(
                 &self.model, &_selected_model, &mut input, self.language.as_deref(),
-                &self.cancellation, observer, draft, self.threads,
+                &self.cancellation, observer, draft, self.threads, None,
             )? {
                 return Ok(text);
             }
