@@ -74,7 +74,7 @@ pub enum Request {
     #[cfg(any(test, feature = "workspace-ui"))]
     DiscardActive { generation: u32, key: utterlane_desktop::settings::DiscardKey, at: Instant },
     #[cfg(test)]
-    FixtureRoute(Sender<()>, Receiver<()>),
+    FixtureRoute(Sender<()>, Receiver<()>, Option<Receiver<()>>),
     #[cfg(test)]
     FixtureLabelGate(Sender<()>, Receiver<()>),
     #[cfg(test)]
@@ -92,6 +92,8 @@ pub enum Request {
     },
     Start,
     StartFrom(CaptureOrigin),
+    #[doc(hidden)]
+    StartAfterRelease { generation: u32, origin: CaptureOrigin },
     HourlyReminders(bool),
     RecheckJob(String),
     CapturePreference(capture_preferences::CapturePreference),
@@ -754,7 +756,7 @@ struct Service {
     stop_tail: Option<StopTail>,
     capture_ready: bool,
     #[cfg(test)]
-    fixture_routes: VecDeque<(Sender<()>, Receiver<()>)>,
+    fixture_routes: VecDeque<Capture>,
     finalizer: Option<Sender<StopWork>>,
     finalizing: usize,
     device_release_failed: bool,
@@ -803,17 +805,12 @@ enum Capture {
     Durable(MultiTrackTake),
     Lecture(TransientLecture),
     #[cfg(test)]
-    Fixture(Sender<()>, Receiver<()>),
+    Fixture(Sender<()>, Receiver<()>, Option<Receiver<()>>),
 }
 
 struct StopTail {
     deadline: Instant,
-    next: Option<NextTake>,
-}
-
-enum NextTake {
-    Capture(CaptureOrigin),
-    Notes,
+    next: Option<CaptureOrigin>,
 }
 
 struct StopWork {
@@ -885,7 +882,7 @@ impl StopWork {
                 return done;
             }
             #[cfg(test)]
-            Capture::Fixture(_, drain) => {
+            Capture::Fixture(_, drain, _) => {
                 let _ = drain.recv();
                 return done;
             }
@@ -1015,8 +1012,11 @@ impl Capture {
             Self::Durable(t) => t.release_devices(),
             Self::Lecture(t) => t.release_devices(),
             #[cfg(test)]
-            Self::Fixture(released, _) => {
+            Self::Fixture(released, _, gate) => {
                 let _ = released.send(());
+                if let Some(gate) = gate {
+                    let _ = gate.recv();
+                }
                 Ok(())
             }
         }
@@ -2141,15 +2141,6 @@ impl Service {
         Ok(())
     }
 
-    fn start_after_tail(&mut self, next: NextTake) -> bool {
-        let Some(tail) = &mut self.stop_tail else {
-            return false;
-        };
-        // Keep the first intent. Do not restart the timer or toggle the queued take off.
-        tail.next.get_or_insert(next);
-        true
-    }
-
     fn stop_capture(&mut self, transcribe: bool, discard: bool) -> io::Result<()> {
         self.stop_tail = None;
         let Some((id, handle)) = self.capture.take() else {
@@ -2397,13 +2388,14 @@ impl Service {
         {
             // A surviving route may still be opening if a ready route failed. Do not extend the deadline for it.
             let next = self.stop_tail.take().and_then(|tail| tail.next);
-            let result = self.stop(true).and_then(|_| match next {
-                Some(NextTake::Capture(origin)) => self.start(origin),
-                Some(NextTake::Notes) => self.handle(Request::Notes),
-                None => Ok(()),
-            });
-            if let Err(e) = result {
+            if let Err(e) = self.stop(true) {
                 self.notice(e);
+            } else if let Some(origin) = next.filter(|_| !self.device_release_failed) {
+                // Quit may already be queued from while the device was closing. Let the inbox honor that before opening input again.
+                let _ = self.tx.send(Request::StartAfterRelease {
+                    generation: self.capture_generation,
+                    origin,
+                });
             }
         }
         #[cfg(windows)]
@@ -2748,7 +2740,8 @@ impl Service {
         &mut self,
         origin: CaptureOrigin,
     ) -> io::Result<()> {
-        if self.start_after_tail(NextTake::Capture(origin)) {
+        if let Some(tail) = &mut self.stop_tail {
+            tail.next.get_or_insert(origin);
             return Ok(());
         }
         if self.capture.is_some() {
@@ -2805,13 +2798,13 @@ impl Service {
             .as_nanos();
         let id = format!("{mode}-v2-{now}");
         #[cfg(test)]
-        if let Some((released, drain)) = self.fixture_routes.pop_front() {
+        if let Some(capture) = self.fixture_routes.pop_front() {
             self.delivery
                 .started(&id, &self.mode, origin, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
             self.active_preferences = Some(preferences);
             self.cue_playback_block = cue_playback_block;
             self.capture_generation = self.capture_generation.wrapping_add(1);
-            self.capture = Some((id, Capture::Fixture(released, drain)));
+            self.capture = Some((id, capture));
             self.publish_capture();
             return Ok(());
         }
@@ -2929,8 +2922,8 @@ impl Service {
                 self.schedule_compression(&id, archives);
             }
             #[cfg(test)]
-            Request::FixtureRoute(released, drain) => {
-                self.fixture_routes.push_back((released, drain))
+            Request::FixtureRoute(released, drain, gate) => {
+                self.fixture_routes.push_back(Capture::Fixture(released, drain, gate));
             }
             #[cfg(test)]
             Request::FixtureQueueDestination(id) => {
@@ -2995,6 +2988,11 @@ impl Service {
             }
             Request::Start => self.start(CaptureOrigin::Hud)?,
             Request::StartFrom(origin) => self.start(origin)?,
+            Request::StartAfterRelease { generation, origin } => {
+                if self.capture.is_none() && self.capture_generation == generation {
+                    self.start(origin)?;
+                }
+            }
             Request::HourlyReminders(enabled) => self.hourly_reminders = enabled,
             Request::RecheckJob(id) => {
                 if let Ok(current) = self.store()?.get(&id)
@@ -3059,16 +3057,13 @@ impl Service {
                 }
             }
             Request::Toggle => {
-                if self.capture.is_some() && self.stop_tail.is_none() {
+                if self.capture.is_some() {
                     self.request_stop()?;
                 } else {
                     self.start(CaptureOrigin::Shortcut)?;
                 }
             }
             Request::Notes => {
-                if self.start_after_tail(NextTake::Notes) {
-                    return Ok(());
-                }
                 if self.capture.is_none() {
                     self.mode = "Notes".into();
                     self.publish_capture();
