@@ -115,8 +115,10 @@ fn discard_shortcut_cannot_stop_a_different_live_generation() {
         fresh.is_some()
     });
     assert!(release.try_recv().is_err());
+    session.tx.send(Request::Stop).unwrap();
+    session.until(|event| matches!(event, Update::Capture { active: true, status, .. } if status == "Recording · finishing capture…"));
     session.tx.send(discard(fresh.unwrap(), DiscardKey::Escape, std::time::Instant::now())).unwrap();
-    release.recv_timeout(Duration::from_secs(2)).unwrap();
+    release.recv_timeout(Duration::from_millis(350)).unwrap();
     session.until(|event| matches!(event, Update::CaptureGeneration(None)));
     done.send(()).unwrap();
     assert!(recording::discover(dir.path()).unwrap().is_empty());
@@ -152,7 +154,7 @@ fn reselecting_speech_components_works_when_both_saved_paths_have_moved() {
 }
 
 #[test]
-fn next_start_is_accepted_while_a_released_take_is_still_finalizing() {
+fn stop_keeps_the_input_open_and_accepts_a_next_start_during_the_tail() {
     let dir = tempfile::tempdir().unwrap();
     let engine = dir.path().join("fixture-crispasr.exe");
     let model = dir.path().join("fixture.gguf");
@@ -207,9 +209,19 @@ fn next_start_is_accepted_while_a_released_take_is_still_finalizing() {
         )
     });
     session.until(|e| matches!(e, Update::Capture { active: true, .. }));
+    let stop = std::time::Instant::now();
     session.tx.send(Request::Stop).unwrap();
-    release.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(matches!(
+        release.recv_timeout(Duration::from_millis(150)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    session.tx.send(Request::Stop).unwrap();
     session.tx.send(Request::Start).unwrap();
+    release.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(
+        stop.elapsed() >= Duration::from_millis(500),
+        "input released before the capture tail elapsed"
+    );
     // Neither a Ready event for the previous take nor an optimistic idle label can satisfy this: the previous active event was consumed and its hardware release has been observed.
     session.until(|e| matches!(e, Update::Capture { active: true, .. }));
     session.tx.send(Request::Stop).unwrap();

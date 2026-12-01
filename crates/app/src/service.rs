@@ -595,6 +595,7 @@ pub(crate) fn run_with_platform(
         meter: RecordingAwareness::default(),
         hourly_reminders: true,
         capture: None,
+        stop_tail: None,
         capture_generation: 0,
         cue_playback_block: None,
         #[cfg(all(feature = "workspace-ui", not(test)))]
@@ -750,6 +751,7 @@ struct Service {
     meter: RecordingAwareness,
     hourly_reminders: bool,
     capture: Option<(String, Capture)>,
+    stop_tail: Option<StopTail>,
     capture_ready: bool,
     #[cfg(test)]
     fixture_routes: VecDeque<(Sender<()>, Receiver<()>)>,
@@ -802,6 +804,16 @@ enum Capture {
     Lecture(TransientLecture),
     #[cfg(test)]
     Fixture(Sender<()>, Receiver<()>),
+}
+
+struct StopTail {
+    deadline: Instant,
+    next: Option<NextTake>,
+}
+
+enum NextTake {
+    Capture(CaptureOrigin),
+    Notes,
 }
 
 struct StopWork {
@@ -1415,6 +1427,8 @@ impl Service {
     fn publish_capture(&self) {
         let status = if self.device_release_failed {
             "Native input release is unconfirmed. Restart before recording again.".into()
+        } else if self.stop_tail.is_some() {
+            "Recording · finishing capture…".into()
         } else if self.finalizing >= 4 {
             "Finishing four previous takes. Start will be available when one finishes.".into()
         } else if matches!(&self.capture, Some((_, Capture::Lecture(_)))) {
@@ -2105,7 +2119,39 @@ impl Service {
         self.stop_capture(transcribe, false)
     }
 
+    fn request_stop(&mut self) -> io::Result<()> {
+        if self.stop_tail.is_some() {
+            return Ok(());
+        }
+        if !self.capture_ready {
+            return self.stop(true);
+        }
+        self.stop_tail = Some(StopTail {
+            deadline: Instant::now() + recording::STOP_TAIL,
+            next: None,
+        });
+        #[cfg(all(feature = "workspace-ui", not(test)))]
+        {
+            self.start_cue_requested = None;
+            if let Some(cancel) = self.start_cue_cancel.take() {
+                cancel.cancel();
+            }
+        }
+        self.publish_capture();
+        Ok(())
+    }
+
+    fn start_after_tail(&mut self, next: NextTake) -> bool {
+        let Some(tail) = &mut self.stop_tail else {
+            return false;
+        };
+        // Keep the first intent. Do not restart the timer or toggle the queued take off.
+        tail.next.get_or_insert(next);
+        true
+    }
+
     fn stop_capture(&mut self, transcribe: bool, discard: bool) -> io::Result<()> {
+        self.stop_tail = None;
         let Some((id, handle)) = self.capture.take() else {
             return Ok(());
         };
@@ -2346,6 +2392,20 @@ impl Service {
     }
 
     fn tick(&mut self) {
+        if self.stop_tail.as_ref().is_some_and(|tail| Instant::now() >= tail.deadline)
+            && self.capture.as_ref().is_some_and(|(_, take)| !matches!(take.status(), InputStatus::Failed(_)))
+        {
+            // A surviving route may still be opening if a ready route failed. Do not extend the deadline for it.
+            let next = self.stop_tail.take().and_then(|tail| tail.next);
+            let result = self.stop(true).and_then(|_| match next {
+                Some(NextTake::Capture(origin)) => self.start(origin),
+                Some(NextTake::Notes) => self.handle(Request::Notes),
+                None => Ok(()),
+            });
+            if let Err(e) = result {
+                self.notice(e);
+            }
+        }
         #[cfg(windows)]
         local_asr::resident::maintain(
             self.capture.is_some() || self.finalizing > 0 || !self.running.is_empty() || !self.waiting.is_empty(),
@@ -2396,7 +2456,7 @@ impl Service {
             && let Some((_, take)) = &mut self.capture
         {
             publish_meter(&mut self.meter, take.awareness(), &self.ui);
-            if let Some(hour) = take.take_hourly_reminder(self.hourly_reminders) {
+            if let Some(hour) = take.take_hourly_reminder(self.hourly_reminders && self.stop_tail.is_none()) {
                 self.send(Update::HourlyReminder(hour));
             }
         }
@@ -2556,6 +2616,9 @@ impl Service {
 
     /// While active, workers expose short snapshots rather than posting every audio block. While idle, sleep until a request or maintenance deadline.
     fn next_tick(&self) -> Option<Duration> {
+        if let Some(tail) = &self.stop_tail {
+            return Some(tail.deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(20)));
+        }
         #[cfg(all(feature = "workspace-ui", not(test)))]
         if (self.capture.is_some() && (!self.capture_ready || self.start_cue_requested.is_some()))
             || !self.completion_cues.is_empty()
@@ -2685,6 +2748,9 @@ impl Service {
         &mut self,
         origin: CaptureOrigin,
     ) -> io::Result<()> {
+        if self.start_after_tail(NextTake::Capture(origin)) {
+            return Ok(());
+        }
         if self.capture.is_some() {
             return Ok(());
         }
@@ -2981,7 +3047,7 @@ impl Service {
                 self.save(next)?;
                 self.refresh_inputs()?;
             }
-            Request::Stop => self.stop(true)?,
+            Request::Stop => self.request_stop()?,
             #[cfg(any(test, feature = "workspace-ui"))]
             Request::DiscardActive { generation, key, at } => {
                 if self.capture_generation == generation
@@ -2993,19 +3059,22 @@ impl Service {
                 }
             }
             Request::Toggle => {
-                if self.capture.is_some() {
-                    self.stop(true)?;
+                if self.capture.is_some() && self.stop_tail.is_none() {
+                    self.request_stop()?;
                 } else {
                     self.start(CaptureOrigin::Shortcut)?;
                 }
             }
             Request::Notes => {
+                if self.start_after_tail(NextTake::Notes) {
+                    return Ok(());
+                }
                 if self.capture.is_none() {
                     self.mode = "Notes".into();
                     self.publish_capture();
                     self.start(CaptureOrigin::Shortcut)?;
                 } else if self.mode == "Notes" {
-                    self.stop(true)?;
+                    self.request_stop()?;
                 } else {
                     return Err(problem("Stop the current take before starting Notes."));
                 }

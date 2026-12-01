@@ -6,7 +6,7 @@ use std::{
     process::ExitCode,
     sync::mpsc,
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use utterlane_audio_input::InputStatus;
 use utterlane_desktop::{
@@ -151,7 +151,17 @@ fn wait_for_stop(take: &recording::RunningTake, id: &str) -> io::Result<()> {
         }
         match input.recv_timeout(Duration::from_millis(100)) {
             Ok(read) => {
-                read?;
+                if read? > 0 && matches!(take.status(), InputStatus::Ready) {
+                    println!("Finishing capture…");
+                    let deadline = Instant::now() + recording::STOP_TAIL;
+                    while matches!(take.status(), InputStatus::Ready) {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        thread::sleep(remaining.min(Duration::from_millis(20)));
+                    }
+                }
                 break;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
