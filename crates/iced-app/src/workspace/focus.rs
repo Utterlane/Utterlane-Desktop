@@ -44,14 +44,14 @@ impl Operation<Vec<(Id, f32)>> for Find {
         self.parents.truncate(depth);
     }
 
-    fn focusable(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+    fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
         if !state.is_focused() {
             return;
         }
-        let mut parents = self.parents.iter().rev().peekable();
-        // A live transcript's editor is as tall as the full document. Reveal the fixed viewport instead so Tab leaves the user's reading position alone.
-        let bounds = if parents.peek().is_some_and(|parent| parent.id == Id::from(super::LIVE_SCROLL)) {
-            parents.next().unwrap().bounds
+        let mut parents = self.parents.iter().rev();
+        // A multiline editor lays out the whole document. Reveal its frame without scrolling its contents.
+        let bounds = if id == Some(&Id::from(super::multiline::FOCUS_ID)) {
+            parents.next().map_or(bounds, |parent| parent.bounds)
         } else {
             bounds
         };
@@ -129,7 +129,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        find.focusable(None, rect(280., 500.), &mut Focus);
+        find.focusable(Some(&Id::from(super::super::multiline::FOCUS_ID)), rect(280., 500.), &mut Focus);
         assert_eq!(find.scroll, vec![(workspace, 62.)]);
     }
 }

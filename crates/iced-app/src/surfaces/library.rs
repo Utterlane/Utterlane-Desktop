@@ -761,7 +761,7 @@ pub fn detail(app: &App) -> Element<'_, Message> {
     let mut transcript = column![strong("Transcript", 18.)].spacing(10);
     if has_text {
         transcript = transcript
-            .push(crate::workspace::result_transcript(&d.text, app.dark()).map(Message::Workspace));
+            .push(crate::workspace::result_transcript(&d.text).map(Message::Workspace));
     } else {
         transcript = transcript.push(muted(if audio_only {
             "Audio only. No transcript was retained. Copy, text export and speaker labeling are unavailable."
@@ -825,7 +825,7 @@ pub fn detail(app: &App) -> Element<'_, Message> {
     let mut audio = column![strong(if d.original.is_some() { "Original audio file" } else { "Audio" }, 18.)].spacing(8);
     if let Some(original) = &d.original {
         if let Some(path) = original.reference.path().to_str() {
-            audio = audio.push(crate::workspace::original_path(path, app.dark()).map(Message::Workspace));
+            audio = audio.push(crate::workspace::original_path(path).map(Message::Workspace));
         }
         audio = if original.available {
             let path = original.reference.path();

@@ -18,6 +18,12 @@ Keep this list focused on verified, recurring mistakes. For each entry, record w
 
 **Reference result.** At a 2274 × 1079 physical-pixel client size, the Windows probe moved Home through 30 controlled offsets per theme and build configuration. Median / p95 raster time changed from **34.2 / 52.3 ms to 22.7 / 35.4 ms** in light mode and **42.7 / 66.9 ms to 23.0 / 35.6 ms** in dark mode. Sampled screenshots were pixel-identical and the maintainer confirmed the test build felt responsive on the normal Windows desktop.
 
+## Fixed-height Iced text editors can jitter when scrolling
+
+The original Home fix gave wheel input to one clipped viewport. History still used a fixed-height editor whose own wheel handler sent internal scroll actions and invalidated text layout. Diagnostic logs used the raw editor too. Use the [shared multiline module](crates/iced-app/src/workspace/multiline.rs) for selectable multiline text. Only the viewport should scroll; the wrapped editor takes its full content height, and keyboard focus reveals the viewport rather than the whole document. Keep Home's follow-live and resize behavior outside the shared editor.
+
+To check a new field, use enough wrapped text to overflow. Verify that one wheel event changes only the viewport offset, that the scrollbar and wheel agree, and that Tab and Select All/Copy work without losing the reading position. Check both themes and narrow widths, and append text to Home while scrolled away from the latest caption. This is separate from measuring Tiny-Skia redraw cost.
+
 ## A completion sound can swallow the next start beep
 
 The [cue player](crates/audio-input/src/cue.rs) allows only one output stream at a time. When a previous take's ready cue owns it, keep the new start request briefly rather than dropping it or opening a second stream. Request the start cue after the first successful audio write, preserve its original deadline across attempts, and clear a pending request on Stop. Never make microphone capture wait for playback. The cue unit tests exercise the busy slot and deadline without sounding an actual device; also listen to consecutive real takes before qualifying a package.

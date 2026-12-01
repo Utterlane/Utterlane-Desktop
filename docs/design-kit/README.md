@@ -117,7 +117,7 @@ After Stop, replace the waveform background with the approved soft-striped progr
 
 **Close and quit:** When the system tray is available, closing the main window hides it without stopping an active take or closing the service. Restore reopens the same page. Without a tray, the window's ordinary close keeps the graceful shutdown path. Put a keyboard-focusable logoff icon labeled **Quit Utterlane** beside **Local workspace**, including on the collapsed rail. Keep **Quit Utterlane** last in the tray menu. Explicit Quit opens a confirmation with **Cancel** focused; Escape or closing the confirmation cancels. A confirmed Quit uses the normal shutdown and recovery path. These native controls extend the approved mockup.
 
-**Live dictation:** Keep the Home transcript selectable and read-only. Use one vertical scroll viewport with a thumb when wrapped text overflows, and keep the text and selection clipped inside it. Put a vertical resize grip in the lower-right corner, separate from the scrollbar, and preserve the chosen height while switching pages. Captions should stay readable as new segments arrive, including while reading earlier words.
+**Selectable multiline text:** Use one vertical scroll viewport with a thumb when wrapped text overflows, and keep the text and selection clipped inside it. Home, result details and diagnostics use the [same native field](../../crates/iced-app/src/workspace/multiline.rs). Keep these fields read-only. On Home, put a vertical resize grip in the lower-right corner, separate from the scrollbar, and preserve the chosen height while switching pages. Captions should stay readable as new segments arrive, including while reading earlier words.
 
 ### Imports and History
 

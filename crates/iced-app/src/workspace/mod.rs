@@ -6,6 +6,7 @@ mod controls;
 mod focus;
 mod guide;
 mod home;
+mod multiline;
 pub(crate) const HOME_RECORD_ID: &str = "home-record";
 pub(crate) const QUIT_BUTTON_ID: &str = "workspace-quit";
 mod statistics;
@@ -25,12 +26,20 @@ use iced::Element;
 use style::Colors;
 use utterlane_controller::service::WritingStatistics;
 
-pub(crate) fn result_transcript(value: &str, dark: bool) -> Element<'_, Action> {
-    transcript::result(value, Colors::new(dark), 200.)
+pub(crate) fn result_transcript(value: &str) -> Element<'_, Action> {
+    multiline::read_only(value, 200.)
 }
 
-pub(crate) fn original_path(value: &str, dark: bool) -> Element<'_, Action> {
-    transcript::result(value, Colors::new(dark), 56.)
+pub(crate) fn original_path(value: &str) -> Element<'_, Action> {
+    multiline::read_only(value, 56.)
+}
+
+pub(crate) fn diagnostic_log<'a, M: 'a>(
+    content: &'a iced::widget::text_editor::Content,
+    on_action: fn(iced::widget::text_editor::Action) -> M,
+    on_copy: fn() -> M,
+) -> Element<'a, M> {
+    multiline::controlled(content, 280., on_action, on_copy)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

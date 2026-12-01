@@ -615,21 +615,11 @@ impl Preferences {
 
     fn engine(&self) -> Pane<'_> {
         if let Some(content) = &self.reviewed_log {
-            use iced::widget::text_editor::Binding;
-            let editor = iced::widget::text_editor(content)
-                .size(14)
-                .height(280)
-                .on_action(Message::ReadDiagnostics)
-                .key_binding(|key| match Binding::from_key_press(key)? {
-                    Binding::Copy => Some(Binding::Custom(Message::CopyDiagnosticSelection)),
-                    binding @ (Binding::Move(_)
-                    | Binding::Select(_)
-                    | Binding::SelectAll
-                    | Binding::SelectWord
-                    | Binding::SelectLine
-                    | Binding::Unfocus) => Some(binding),
-                    _ => None,
-                });
+            let editor = crate::workspace::diagnostic_log(
+                content,
+                Message::ReadDiagnostics,
+                || Message::CopyDiagnosticSelection,
+            );
             return card("Session debug log", column![
                 hint("UTC timestamps · Oldest first · Latest 256 events. This view stays still as new events arrive. Refresh to review them."),
                 editor,
