@@ -418,10 +418,14 @@ fn finalizing_hud_uses_the_newest_stopped_take_and_learns_from_measured_work() {
 #[test]
 fn just_stopped_hud_uses_live_timing_before_the_first_final_decoder_event() {
     let mut finishing = Finishing::default();
-    finishing.start_estimated(
+    finishing.begin(
         "take-a".into(),
         "Last words".into(),
-        Some((local_asr::DecodeProgress { completed: 800, total: 1_000 }, Duration::from_secs(2))),
+        Some(utterlane_desktop::live::FinishingEstimate {
+            work: local_asr::DecodeProgress { completed: 800, total: 1_000 },
+            remaining: Duration::from_secs(2),
+            full_decode: Duration::from_secs(10),
+        }),
     );
     let take = finishing.visible(false).unwrap();
     assert_eq!(take.fraction(), Some(0.8));
@@ -430,4 +434,27 @@ fn just_stopped_hud_uses_live_timing_before_the_first_final_decoder_event() {
     // A verified fast path can finish as a single native work unit.
     finishing.progress("take-a", local_asr::DecodeProgress { completed: 1, total: 1 }, Instant::now());
     assert_eq!(finishing.visible(false).unwrap().measurement(false), "Finishing…");
+}
+
+#[test]
+fn a_full_pass_restarts_progress_with_live_timing_and_streams_only_the_current_take() {
+    let mut finishing = Finishing::default();
+    let now = Instant::now();
+    finishing.begin(
+        "take-a".into(), "Live words".into(),
+        Some(utterlane_desktop::live::FinishingEstimate {
+            work: local_asr::DecodeProgress { completed: 800, total: 1_000 },
+            remaining: Duration::from_secs(2),
+            full_decode: Duration::from_secs(10),
+        }),
+    );
+    finishing.progress("take-a", local_asr::DecodeProgress::RESET, now);
+    assert_eq!(finishing.visible(false).unwrap().measurement(false), "≈ 10 s left");
+    finishing.progress("take-a", local_asr::DecodeProgress { completed: 1, total: 4 }, now);
+    assert_eq!(finishing.visible(false).unwrap().measurement(false), "≈ 8 s left");
+    finishing.caption("older", "Unrelated speech".into());
+    assert_eq!(finishing.visible(false).unwrap().caption, "Live words");
+    finishing.caption("take-a", "New decoded words".into());
+    assert_eq!(finishing.visible(false).unwrap().caption, "New decoded words");
+    assert!(finishing.visible(true).is_none());
 }

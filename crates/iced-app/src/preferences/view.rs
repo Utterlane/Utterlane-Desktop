@@ -9,7 +9,7 @@ use iced::{
 use std::fmt;
 use utterlane_desktop::retention::RetentionWindow;
 
-const SECTIONS: [(Section, &str); 10] = [
+const SECTIONS: [(Section, &str); 11] = [
     (Section::General, "General"),
     (Section::Hotkeys, "Hotkeys"),
     (Section::Floating, "Floating controls"),
@@ -20,6 +20,7 @@ const SECTIONS: [(Section, &str); 10] = [
     (Section::Audio, "Audio routes"),
     (Section::Engine, "Engine"),
     (Section::Storage, "Storage & privacy"),
+    (Section::About, "About"),
 ];
 
 type Pane<'a> = Element<'a, Message>;
@@ -285,6 +286,7 @@ impl Preferences {
             Section::Audio => self.routes_view(),
             Section::Engine => self.engine(),
             Section::Storage => self.storage(),
+            Section::About => self.about(),
         });
         let pane = container(scrollable(body.padding(if compact { 10 } else { 20 })))
             .width(Fill)
@@ -293,6 +295,28 @@ impl Preferences {
                 paper(theme).background(pair(theme, color!(0xF1F5FB), color!(0x0E1727)))
             });
         row![nav, pane].height(Fill).into()
+    }
+
+    fn about(&self) -> Pane<'_> {
+        let link = |label, link| action(label, Message::OpenAboutLink(link), true);
+        column![
+            card("Utterlane Desktop", column![
+                hint(concat!("Version ", env!("CARGO_PKG_VERSION"))),
+                hint("Created by Stephen Karl Larroque and Utterlane contributors."),
+                row![
+                    link("GitHub repository", AboutLink::Repository),
+                    link("Official website", AboutLink::Website),
+                ].spacing(8).wrap(),
+            ]),
+            card("License", column![
+                hint("The desktop application is distributed under GPL-3.0-only. Original source code outside the platform adapter is licensed under Apache-2.0."),
+                link("Read the application license", AboutLink::License),
+            ]),
+            card("Technology", column![
+                hint("Built with Rust and Iced. CrispASR runs speech recognition locally."),
+                link("CrispASR speech engine", AboutLink::Engine),
+            ]),
+        ].spacing(12).into()
     }
 
     fn general(&self) -> Pane<'_> {
@@ -815,7 +839,7 @@ fn glyph(section: Section) -> iced::widget::Svg<'static> {
             concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">"#, $paths, "</svg>").as_bytes()
         };
     }
-    static HANDLES: std::sync::LazyLock<[svg::Handle; 10]> = std::sync::LazyLock::new(|| {
+    static HANDLES: std::sync::LazyLock<[svg::Handle; SECTIONS.len()]> = std::sync::LazyLock::new(|| {
         SECTIONS.map(|(section, _)| svg::Handle::from_memory(match section {
             Section::General => source!("settings"),
             Section::Hotkeys => paths!(r#"<rect x="2" y="6" width="20" height="13" rx="2"/><path d="M5 10h1m3 0h1m3 0h1m3 0h1M6 14h1m3 0h7"/>"#),
@@ -827,6 +851,7 @@ fn glyph(section: Section) -> iced::widget::Svg<'static> {
             Section::Audio => paths!(r#"<path d="M4 14v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="12" width="4" height="8" rx="2"/><rect x="17" y="12" width="4" height="8" rx="2"/>"#),
             Section::Engine => source!("monitor"),
             Section::Storage => source!("shield"),
+            Section::About => paths!(r#"<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>"#),
         }))
     });
     svg(HANDLES[section as usize].clone())

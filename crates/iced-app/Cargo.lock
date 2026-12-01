@@ -3695,7 +3695,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "utterlane"
-version = "0.13.0"
+version = "0.13.3"
 dependencies = [
  "ashpd",
  "embed-resource",
@@ -3708,6 +3708,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "utterlane-app-controller-tests",
+ "utterlane-audio-input",
  "utterlane-desktop",
  "windows-sys 0.61.2",
 ]
@@ -3733,7 +3734,7 @@ dependencies = [
 
 [[package]]
 name = "utterlane-desktop"
-version = "0.13.0"
+version = "0.13.3"
 dependencies = [
  "capture-store",
  "chrono",

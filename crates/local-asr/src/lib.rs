@@ -17,6 +17,8 @@ pub mod media;
 #[cfg(windows)]
 pub mod resident;
 mod speaker;
+#[cfg(windows)]
+mod speech_protocol;
 pub use catalog::{MODEL_CATALOG, ModelArtifact, ModelKind};
 pub use speaker::SpeakerSegment;
 
@@ -147,6 +149,40 @@ impl DecodeProgress {
 }
 
 type ProgressObserver<'a> = &'a (dyn Fn(DecodeProgress) + Sync);
+
+/// Optional information emitted by the current decode attempt. The returned transcript is authoritative.
+#[derive(Clone, Eq, PartialEq)]
+pub enum DecodeEvent {
+    Progress(DecodeProgress),
+    /// One recognized segment, when the engine emits it. Engines may emit none or emit them just before returning.
+    Caption(String),
+}
+
+impl std::fmt::Debug for DecodeEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Progress(sample) => f.debug_tuple("Progress").field(sample).finish(),
+            Self::Caption(_) => f.write_str("Caption(<redacted>)"),
+        }
+    }
+}
+
+type EventObserver<'a> = &'a (dyn Fn(DecodeEvent) + Sync);
+
+#[derive(Clone, Copy)]
+enum DecodeObserver<'a> {
+    Progress(ProgressObserver<'a>),
+    Events(EventObserver<'a>),
+}
+
+impl DecodeObserver<'_> {
+    fn progress(self, sample: DecodeProgress) {
+        match self {
+            Self::Progress(observe) => observe(sample),
+            Self::Events(observe) => observe(DecodeEvent::Progress(sample)),
+        }
+    }
+}
 
 /// A distribution may ship its own CrispASR in a private directory next to the host. Do not search PATH or an audio application's installation.
 pub fn bundled_executable() -> Option<PathBuf> {
@@ -282,7 +318,24 @@ impl CrispAsr {
         path: impl AsRef<Path>,
         observe: ProgressObserver<'_>,
     ) -> Result<String, AsrError> {
-        self.transcribe_inner(Input::Wav(open_wav(path.as_ref())?), Some(observe), false)
+        self.transcribe_inner(
+            Input::Wav(open_wav(path.as_ref())?),
+            Some(DecodeObserver::Progress(observe)),
+            false,
+        )
+    }
+
+    /// Observe actual decoder events while recognizing a finalized WAV. The observer may run on a worker thread and must return promptly. Captions are best effort and may be discarded on fallback; `Progress(DecodeProgress::RESET)` signals an abandoned attempt.
+    pub fn transcribe_wav_with_events(
+        &self,
+        path: impl AsRef<Path>,
+        observe: EventObserver<'_>,
+    ) -> Result<String, AsrError> {
+        self.transcribe_inner(
+            Input::Wav(open_wav(path.as_ref())?),
+            Some(DecodeObserver::Events(observe)),
+            false,
+        )
     }
 
     /// Decode the already opened local file (e.g. an expiry-checked archive) without reopening its pathname or making a temporary audio copy.
@@ -296,7 +349,24 @@ impl CrispAsr {
         file: File,
         observe: ProgressObserver<'_>,
     ) -> Result<String, AsrError> {
-        self.transcribe_inner(Input::Wav(validate_wav(file)?), Some(observe), false)
+        self.transcribe_inner(
+            Input::Wav(validate_wav(file)?),
+            Some(DecodeObserver::Progress(observe)),
+            false,
+        )
+    }
+
+    /// Like [`Self::transcribe_wav_with_events`], using an already opened descriptor.
+    pub fn transcribe_wav_file_with_events(
+        &self,
+        file: File,
+        observe: EventObserver<'_>,
+    ) -> Result<String, AsrError> {
+        self.transcribe_inner(
+            Input::Wav(validate_wav(file)?),
+            Some(DecodeObserver::Events(observe)),
+            false,
+        )
     }
 
     /// Transcribe one window of interleaved signed PCM16. Pass the decoded sample rate (Hz) and channel count; CrispASR handles mixing and resampling. No intermediate audio file is written. A response exceeding 8 KiB (including CLI framing) fails the window without returning a partial caption. Use `transcribe_wav` for complete files.
@@ -310,6 +380,22 @@ impl CrispAsr {
         self.transcribe(Input::Pcm { header, samples })
     }
 
+    /// Like [`Self::transcribe_pcm16`], with best-effort events from that same decode attempt.
+    pub fn transcribe_pcm16_with_events(
+        &self,
+        samples: &[i16],
+        sample_rate: u32,
+        channels: u16,
+        observe: EventObserver<'_>,
+    ) -> Result<String, AsrError> {
+        let header = pcm_header(samples.len(), sample_rate, channels)?;
+        self.transcribe_inner(
+            Input::Pcm { header, samples },
+            Some(DecodeObserver::Events(observe)),
+            false,
+        )
+    }
+
     /// Whether preview requests can reuse the bundled model rather than starting a fresh CLI each time.
     pub fn has_resident_session(&self) -> bool {
         #[cfg(windows)]
@@ -320,6 +406,11 @@ impl CrispAsr {
 
     /// An optional early draft never waits behind final work and never launches a fallback CLI.
     pub fn draft_pcm16(&self, samples: &[i16], sample_rate: u32, channels: u16) -> Result<String, AsrError> {
+        self.transcribe_resident_pcm16(samples, sample_rate, channels)
+    }
+
+    /// Decode from an available resident session without waiting behind another job or launching a CLI for this window. The caller can choose a single full-source fallback.
+    pub fn transcribe_resident_pcm16(&self, samples: &[i16], sample_rate: u32, channels: u16) -> Result<String, AsrError> {
         let header = pcm_header(samples.len(), sample_rate, channels)?;
         self.transcribe_inner(Input::Pcm { header, samples }, None, true)
     }
@@ -331,7 +422,7 @@ impl CrispAsr {
     fn transcribe_inner(
         &self,
         input: Input<'_>,
-        progress: Option<ProgressObserver<'_>>,
+        observer: Option<DecodeObserver<'_>>,
         draft: bool,
     ) -> Result<String, AsrError> {
         self.wait_for_background()?;
@@ -343,7 +434,7 @@ impl CrispAsr {
         if let Some(resident) = &self.resident {
             if let Some(text) = resident.transcribe(
                 &self.model, &_selected_model, &mut input, self.language.as_deref(),
-                &self.cancellation, progress, draft, self.threads,
+                &self.cancellation, observer, draft, self.threads,
             )? {
                 return Ok(text);
             }
@@ -354,7 +445,13 @@ impl CrispAsr {
         if draft {
             return Err(AsrError::NoTranscript);
         }
-        let progress = progress.filter(|_| bundled_executable().as_deref() == Some(&self.executable));
+        let observer = observer.filter(|_| bundled_executable().as_deref() == Some(&self.executable));
+        let observe_progress = |sample| {
+            if let Some(observer) = observer {
+                observer.progress(sample);
+            }
+        };
+        let progress = observer.map(|_| &observe_progress as ProgressObserver<'_>);
         let mut command = self.inference_command();
         command.args(["--no-prints", "--no-timestamps"]);
         if progress.is_some() {

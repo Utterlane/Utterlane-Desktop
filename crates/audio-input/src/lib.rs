@@ -1,6 +1,7 @@
 //! Local microphone capture. Opening a stream, accepting its first PCM block, and draining its last block are distinct events.
 
 pub mod cue;
+pub mod output;
 mod meter;
 mod native;
 pub use native::{

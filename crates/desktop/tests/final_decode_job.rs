@@ -15,6 +15,31 @@ use utterlane_desktop::{
 };
 
 #[test]
+fn deleting_a_legacy_result_keeps_its_job_completed_across_reopen() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    let jobs = JobStore::open(root).unwrap();
+    let selection = EngineSelection {
+        executable: root.join("unused.exe"),
+        model: root.join("unused.gguf"),
+        language: None,
+        resources: Default::default(),
+    };
+    let job = jobs.enqueue_take("old-result", &selection).unwrap();
+    let payload = root.join("transcription-jobs").join(&job.id).join("result.json");
+    fs::write(&payload, br#"{"raw":"Legacy speech","corrected":"Legacy speech","recovery_warning":null}"#).unwrap();
+    assert!(jobs.result(&job.id).unwrap().is_some());
+
+    jobs.delete_transcript(&job.id).unwrap();
+    let reopened = JobStore::open(root).unwrap();
+    assert!(!payload.exists());
+    assert!(reopened.result(&job.id).unwrap().is_none());
+    assert_eq!(reopened.get(&job.id).unwrap().status, JobStatus::Completed);
+    assert_eq!(reopened.run(&job.id, &Vocabulary::new(&[]).unwrap()).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+    reopened.delete_transcript(&job.id).unwrap();
+}
+
+#[test]
 fn stopped_jobs_decode_only_an_eligible_tail_and_keep_the_complete_fallback() {
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path();

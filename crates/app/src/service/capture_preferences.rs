@@ -357,9 +357,9 @@ impl TakeSnapshot {
         })
     }
 
-    /// Additional routes are separate real inputs; evidence for the primary cannot certify a whole multi-input take.
+    /// Recognition uses only route zero. Auxiliary recordings are archived independently and do not invalidate proof for the primary.
     pub(super) fn may_reuse_live(&self) -> bool {
-        !self.final_decode && self.routes.len() == 1
+        !self.final_decode
     }
 
     pub(super) fn live_coverage(
@@ -369,7 +369,7 @@ impl TakeSnapshot {
         monitor: Option<&LiveMonitor>,
         stopped: &[TrackOutcome],
     ) -> Option<StoppedLiveCoverage> {
-        let [primary] = stopped else { return None };
+        let primary = stopped.first()?;
         if !self.may_reuse_live() || primary.metadata_error.is_some() {
             return None;
         }

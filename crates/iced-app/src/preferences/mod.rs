@@ -43,11 +43,32 @@ pub enum Section {
     Audio,
     Engine,
     Storage,
+    About,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum AboutLink {
+    License,
+    Repository,
+    Website,
+    Engine,
+}
+
+impl AboutLink {
+    pub fn url(self) -> &'static str {
+        match self {
+            Self::License => "https://github.com/lrq3000/Utterlane-Desktop/blob/main/licenses/GPL-3.0-only.txt",
+            Self::Repository => "https://github.com/lrq3000/Utterlane-Desktop",
+            Self::Website => "https://utterlane.app/",
+            Self::Engine => "https://github.com/lrq3000/CrispASR",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
     Navigate(Section),
+    OpenAboutLink(AboutLink),
     Close,
     ReviewDiagnostics,
     LeaveDiagnostics,
@@ -98,6 +119,7 @@ pub enum Message {
 
 pub enum Effect {
     None,
+    OpenAboutLink(AboutLink),
     Notify(u64, platform_actions::reminders::Command),
     ClearDesktopReminder,
     ClearTestReminder,
@@ -433,6 +455,7 @@ impl Preferences {
                 self.retention.edit(edit);
             }
             Message::Navigate(section) => self.show(section),
+            Message::OpenAboutLink(link) => return Ok(Effect::OpenAboutLink(link)),
             Message::Close => {
                 self.cancel_hotkey();
                 self.reviewed_log = None;

@@ -6,9 +6,12 @@ This standalone process links FFmpeg's public `libavformat`, `libavcodec`, `liba
 | --- | --- | --- |
 | `probe` | Seekable regular input file | Empty; success requires at least one decoded audio frame. |
 | `decode` | Seekable regular input file | Signed 16-bit little-endian PCM, mono, 16 kHz, no header. May be a pipe. |
+| `decode-from FRAME` | Seekable retained M4A/AAC file | Same PCM as `decode`, starting at the requested 16 kHz sample frame. |
 | `encode-m4a RATE CHANNELS` | Interleaved signed 16-bit little-endian PCM, no header. May be a pipe. | Empty, seekable regular file opened by the caller. Writes fragmented M4A with software AAC-LC targeting 96 kb/s. |
 
 Use inherited handles in binary mode. `probe` and `decode` rewind their input; callers sharing a file description must account for its cursor. `RATE` is the actual input clock in Hz and `CHANNELS` is 1–8 in FFmpeg's default layout. The encoder preserves standard AAC rates and resamples other positive rates up to 768 kHz to 48 kHz. The muxer writes short fragments rather than holding the entire recording's packet table until Stop. AAC may include encoder delay and trailing frame padding; the caller must retain the original sample count and rate for source timing.
+
+`decode-from` uses the timestamp of the first ordinarily decoded AAC frame as its origin and prerolls two seconds before the target to warm the decoder and resampler. Use it for Utterlane's continuous retained M4A tracks with seeks beyond two seconds. An unavailable indexed seek returns status 4 with no PCM; older helpers return status 2. In both cases restart with `decode` on the same file description after the child exits, and discard the requested number of frames. Arbitrary imports may have timestamps that do not match the sequential playback clock; use the sequential path for those files.
 
 Inputs are detected from content and checked by container and codec: PCM/float WAV, MP3, ADTS AAC, M4A/MP4 AAC, FLAC, Ogg Vorbis/Opus, WebM Opus, and 3GP AMR-NB, AMR-WB or AAC. A video track can coexist with supported audio; its frames are never decoded. Raw AMR, Matroska, playlists, and video-only files are outside the protocol. The custom file reader does not expose URLs, and secondary FFmpeg opens are denied. Pack a software decoder for every advertised input.
 

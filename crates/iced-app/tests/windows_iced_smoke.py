@@ -148,7 +148,7 @@ def drive(name, pid, phase, directory, ocr):
 
         # Only the displayed committed sentence and frame count witness recognition of this particular journal.
         evidence = ["Home", "Interrupted take", "20000 frames", "16000 Hz", "Engine and Models", WORDS, "Keep for later"]
-        seen = d.observe(hwnd, HOME, "home-recovery", phase, evidence)
+        seen = d.observe(hwnd, HOME, "home-recovery", phase, evidence, stable=True)
         d.keyboard_activate(hwnd, HOME, seen["Keep for later"], phase, "keep-for-later")
         seen = d.observe(hwnd, HOME, "home-deferred", phase, ["Review saved recordings"])
         deferred = (directory / "workspace/deferred-takes.json").read_bytes()
@@ -165,7 +165,9 @@ def drive(name, pid, phase, directory, ocr):
         seen = d.observe(hwnd, HOME, "home-after-keep", phase, [*evidence, "Settings"])
         d.keyboard_activate(hwnd, HOME, seen["Settings"], phase, "settings")
         settings = d.window(SETTINGS)
-        d.observe(settings, SETTINGS, "settings", phase, ["Appearance", "Theme", phase.capitalize(), "Voice input"])
+        seen = d.observe(settings, SETTINGS, "settings", phase, ["Appearance", "Theme", phase.capitalize(), "Voice input", "About"])
+        d.keyboard_activate(settings, SETTINGS, seen["About"], phase, "settings-about")
+        d.observe(settings, SETTINGS, "about", phase, ["Utterlane Desktop", "Version", "GitHub repository", "GPL-3.0-only", "CrispASR"])
         d.dismiss_on_escape(settings, SETTINGS)
         d.observe(hwnd, HOME, "home-return", phase, evidence)
     finally:

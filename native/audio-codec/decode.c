@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "worker.h"
 #include <libavutil/intreadwrite.h>
+#include <libavutil/mathematics.h>
+
+#define PCM_RATE 16000
+#define SEEK_PREROLL (2 * PCM_RATE)
 
 typedef struct {
     AVCodecContext *codec;
@@ -11,6 +15,11 @@ typedef struct {
     enum AVSampleFormat format;
     int heard_frame;
     int probe;
+    AVRational time_base;
+    int64_t first_pts;
+    int64_t seek_frame;
+    int64_t discard;
+    int seek_pending;
 } Decoder;
 
 static int deny_open(AVFormatContext *format, AVIOContext **io, const char *url,
@@ -91,12 +100,34 @@ static int emit_pcm(Decoder *d, const uint8_t **input, int count) {
     for (;;) {
         int n = swr_convert(d->swr, plane, 4096, input, count);
         if (n < 0) return n;
-        size_t bytes = (size_t)n * 2;
-        swap_pcm16_if_needed(plane[0], bytes);
-        if (fwrite(pcm, 1, bytes, stdout) != bytes) return AVERROR(EIO);
+        int skip = d->discard < n ? (int)d->discard : n;
+        d->discard -= skip;
+        size_t bytes = (size_t)(n - skip) * 2;
+        swap_pcm16_if_needed((uint8_t *)(pcm + skip), bytes);
+        if (fwrite(pcm + skip, 1, bytes, stdout) != bytes) return AVERROR(EIO);
         if (!n || (input && n < 4096)) return 0;
         count = 0;
     }
+}
+
+static int seek_trim(Decoder *d, const AVFrame *f) {
+    int64_t pts = f->best_effort_timestamp;
+    if (pts == AV_NOPTS_VALUE || pts < d->first_pts || f->sample_rate <= 0 ||
+        (d->first_pts < 0 && pts > INT64_MAX + d->first_pts))
+        return AVERROR(ENOSYS);
+    AVRational input_clock = {1, f->sample_rate};
+    int64_t position = av_rescale_q(pts - d->first_pts, d->time_base, input_clock);
+    if (position < 0) return AVERROR(ENOSYS);
+    /* Restart resampling at an input sample that lies exactly on the PCM16k grid. The preroll warms up the codec and resampling filters before emitting. */
+    int phase = f->sample_rate / (int)av_gcd(f->sample_rate, PCM_RATE);
+    int trim = (int)((phase - position % phase) % phase);
+    if (trim >= f->nb_samples) return f->nb_samples;
+    if (position > INT64_MAX - trim) return AVERROR(ENOSYS);
+    int64_t base = av_rescale_q(position + trim, input_clock, (AVRational){1, PCM_RATE});
+    if (base < 0 || base > d->seek_frame - PCM_RATE / 10) return AVERROR(ENOSYS);
+    d->discard = d->seek_frame - base;
+    d->seek_pending = 0;
+    return trim;
 }
 
 static int consume_frame(Decoder *d) {
@@ -104,7 +135,16 @@ static int consume_frame(Decoder *d) {
     if ((f->flags & AV_FRAME_FLAG_CORRUPT) || f->decode_error_flags || f->nb_samples <= 0)
         return AVERROR_INVALIDDATA;
     d->heard_frame = 1;
-    if (d->probe) return 0;
+    if (d->probe) {
+        d->first_pts = f->best_effort_timestamp;
+        return 0;
+    }
+    int trim = 0;
+    if (d->seek_pending) {
+        trim = seek_trim(d, f);
+        if (trim < 0) return trim;
+        if (trim == f->nb_samples) return 0;
+    }
     int err;
     if (!d->swr || d->rate != f->sample_rate || d->format != f->format ||
         av_channel_layout_compare(&d->layout, &f->ch_layout)) {
@@ -115,8 +155,18 @@ static int consume_frame(Decoder *d) {
         d->rate = f->sample_rate;
         d->format = (enum AVSampleFormat)f->format;
         AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO;
-        err = swr_alloc_set_opts2(&d->swr, &mono, AV_SAMPLE_FMT_S16, 16000, &d->layout, d->format, d->rate, 0, NULL);
+        err = swr_alloc_set_opts2(&d->swr, &mono, AV_SAMPLE_FMT_S16, PCM_RATE, &d->layout, d->format, d->rate, 0, NULL);
         if (err < 0 || (err = swr_init(d->swr)) < 0) return err;
+    }
+    if (trim) {
+        const uint8_t *planes[8];
+        int planar = av_sample_fmt_is_planar(d->format);
+        int channels = f->ch_layout.nb_channels;
+        if (channels < 1 || channels > 8) return AVERROR(ENOSYS);
+        int stride = av_get_bytes_per_sample(d->format) * (planar ? 1 : channels);
+        for (int c = 0; c < (planar ? channels : 1); ++c)
+            planes[c] = f->extended_data[c] + (size_t)trim * stride;
+        return emit_pcm(d, planes, f->nb_samples - trim);
     }
     return emit_pcm(d, (const uint8_t **)f->extended_data, f->nb_samples);
 }
@@ -132,7 +182,36 @@ static int decode_packet(Decoder *d, const AVPacket *packet) {
     return err == AVERROR_EOF || (packet && err == AVERROR(EAGAIN)) ? 0 : err;
 }
 
-int decode_audio(int probe_only) {
+static int seek_aac(AVFormatContext *format, AVPacket *packet, Decoder *d, int track, int64_t frame) {
+    const AVDictionaryEntry *brand = av_dict_get(format->metadata, "major_brand", NULL, 0);
+    if (frame <= SEEK_PREROLL || !brand || strcmp(brand->value, "M4A ") ||
+        strncmp(format->iformat->name, "mov,", 4) || d->codec->codec_id != AV_CODEC_ID_AAC ||
+        d->codec->ch_layout.nb_channels < 1 || d->codec->ch_layout.nb_channels > 8)
+        return AVERROR(ENOSYS);
+    d->probe = 1;
+    int err;
+    while ((err = av_read_frame(format, packet)) >= 0) {
+        if (packet->stream_index == track)
+            err = packet->flags & AV_PKT_FLAG_CORRUPT ? AVERROR_INVALIDDATA : decode_packet(d, packet);
+        av_packet_unref(packet);
+        if (err < 0) return err;
+        if (d->heard_frame) break;
+    }
+    if (!d->heard_frame || d->first_pts == AV_NOPTS_VALUE) return AVERROR(ENOSYS);
+    d->time_base = format->streams[track]->time_base;
+    int64_t preroll = av_rescale_q(frame - SEEK_PREROLL, (AVRational){1, PCM_RATE}, d->time_base);
+    if (preroll < 0 || (d->first_pts > 0 && preroll > INT64_MAX - d->first_pts) ||
+        av_seek_frame(format, track, d->first_pts + preroll, AVSEEK_FLAG_BACKWARD) < 0)
+        return AVERROR(ENOSYS);
+    avcodec_flush_buffers(d->codec);
+    d->probe = 0;
+    d->heard_frame = 0;
+    d->seek_frame = frame;
+    d->seek_pending = 1;
+    return 0;
+}
+
+int decode_audio(int probe_only, int64_t seek_frame) {
     AVIOContext *io = NULL;
     AVFormatContext *format = avformat_alloc_context();
     AVPacket *packet = av_packet_alloc();
@@ -200,6 +279,8 @@ int decode_audio(int probe_only) {
     for (unsigned i = 0; i < format->nb_streams; ++i)
         if ((int)i != track) format->streams[i]->discard = AVDISCARD_ALL;
     if ((err = avcodec_open2(decoder.codec, codec, NULL)) < 0) goto done;
+    if (seek_frame && (err = seek_aac(format, packet, &decoder, track, seek_frame)) < 0)
+        goto done;
     while ((err = av_read_frame(format, packet)) >= 0) {
         if (packet->stream_index == track) {
             err = packet->flags & AV_PKT_FLAG_CORRUPT ? AVERROR_INVALIDDATA : decode_packet(&decoder, packet);
@@ -212,6 +293,8 @@ int decode_audio(int probe_only) {
     if ((err = decode_packet(&decoder, NULL)) < 0) goto done;
     if (!decoder.heard_frame) err = AVERROR_INVALIDDATA;
     else if (decoder.swr) err = emit_pcm(&decoder, NULL, 0);
+    if (err >= 0 && seek_frame && (decoder.seek_pending || decoder.discard))
+        err = AVERROR(ENOSYS);
 done:
     av_channel_layout_uninit(&decoder.layout);
     swr_free(&decoder.swr);

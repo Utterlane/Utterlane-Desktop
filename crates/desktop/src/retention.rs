@@ -1,13 +1,17 @@
-//! Independent History assets for newly managed transcription jobs. Only the private, versioned directory under an existing job is writable here. Its content-free receipt survives expiry, so a completed job never becomes pending again. Callers hold the normal AppData instance lock and run disk work off the UI thread.
+//! Independent History assets for managed transcription jobs. The private, versioned directory and any receipt-owned annotation are writable here. A content-free receipt survives text expiry and deletion, so a completed job never becomes pending again. Callers hold the normal AppData instance lock and run disk work off the UI thread.
 
 use crate::transcription::JobResult;
 pub mod compressed;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
+
+const TEXT_TOMBSTONE: &str = "text-expired";
+// Empty markers are ordinary expiry. Older readers use only the marker's presence.
+const EXPLICIT_TEXT_DELETION: &[u8] = b"deleted";
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum RetentionWindow {
@@ -154,7 +158,7 @@ impl Receipt {
 
     fn has_text(&self, dir: &Path, now: u64) -> io::Result<bool> {
         Ok(self.eligible(self.policy.text, now)
-            && !exists(&dir.join("text-expired"), false)?
+            && !exists(&dir.join(TEXT_TOMBSTONE), false)?
             && exists(&dir.join("text.json"), false)?)
     }
 
@@ -275,6 +279,11 @@ fn initialize(dir: &Path, id: &str, policy: RetentionPolicy, now: u64, audio_fir
         policy,
         manage_speaker_labels,
     };
+    install_receipt(dir, receipt, false)
+}
+
+fn install_receipt(dir: &Path, receipt: Receipt, legacy_deletion: bool) -> io::Result<Receipt> {
+    let job = dir.parent().unwrap();
     // Atomically claim the namespace before any transcript or audio is written. An interruption here can strand metadata but no user content.
     let staging = tempfile::tempdir_in(job)?;
     let metadata = new_file(&staging.path().join("receipt.json"))?;
@@ -283,6 +292,13 @@ fn initialize(dir: &Path, id: &str, policy: RetentionPolicy, now: u64, audio_fir
     drop(metadata);
     new_file(&staging.path().join("text.lock"))?.sync_all()?;
     new_file(&staging.path().join("audio.lock"))?.sync_all()?;
+    if legacy_deletion {
+        // The entire barrier must appear in one rename; a receipt without completion would make a legacy job look pending after a crash.
+        new_file(&staging.path().join("completed"))?.sync_all()?;
+        let mut tombstone = new_file(&staging.path().join(TEXT_TOMBSTONE))?;
+        tombstone.write_all(EXPLICIT_TEXT_DELETION)?;
+        tombstone.sync_all()?;
+    }
     sync_dir(staging.path())?;
     match fs::rename(staging.path(), dir) {
         Ok(()) => {
@@ -291,8 +307,50 @@ fn initialize(dir: &Path, id: &str, policy: RetentionPolicy, now: u64, audio_fir
             sync_dir(job)?;
             Ok(receipt)
         }
-        Err(error) => read_receipt(dir, id)?.ok_or(error),
+        Err(error) => read_receipt(dir, &receipt.id)?.ok_or(error),
     }
+}
+
+/// Publish only a content-free deletion barrier for a verified legacy result. JobStore must hold the job worker lock, verify `result.json`, and own any subsequent legacy unlink.
+pub(crate) fn prepare_legacy_transcript_deletion(
+    root: &Path,
+    id: &str,
+    now: u64,
+) -> io::Result<()> {
+    let dir = managed_dir(root, id)?;
+    let job = dir.parent().unwrap();
+    if !exists(&job.join("result.json"), false)? {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    if !exists(&dir, true)? {
+        let receipt = Receipt {
+            version: 1,
+            id: id.into(),
+            published: now,
+            audio_published: None,
+            awaiting_text: false,
+            policy: RetentionPolicy {
+                text: None,
+                audio: None,
+                audio_format: AudioFormat::Wav,
+                import_max_seconds: None,
+                import_max_mb: None,
+            },
+            manage_speaker_labels: false,
+        };
+        install_receipt(&dir, receipt, true)?;
+    }
+    let receipt =
+        completed_receipt(&dir, id)?.ok_or_else(|| invalid("Missing legacy deletion receipt."))?;
+    if receipt.policy.text.is_some()
+        || receipt.policy.audio.is_some()
+        || receipt.manage_speaker_labels
+        || !has_explicit_text_tombstone(&dir)?
+    {
+        return Err(invalid("Cannot replace an existing retention receipt."));
+    }
+    // Retry a directory sync if the first installation renamed the receipt but did not make it durable.
+    sync_dir(job)
 }
 
 /// A live encoder can finish without a configured recognizer. Claim only the capture's original grant. A future speech job uses the same private namespace.
@@ -388,9 +446,36 @@ fn mark(dir: &Path, name: &str) -> io::Result<()> {
     let path = dir.join(name);
     if !exists(&path, false)? {
         new_file(&path)?.sync_all()?;
-        sync_dir(dir)?;
     }
-    Ok(())
+    // A previous attempt may have created the marker but failed to sync its directory.
+    sync_dir(dir)
+}
+
+fn has_explicit_text_tombstone(dir: &Path) -> io::Result<bool> {
+    let path = dir.join(TEXT_TOMBSTONE);
+    if !exists(&path, false)? {
+        return Ok(false);
+    }
+    let mut reason = Vec::new();
+    File::open(path)?
+        .take(EXPLICIT_TEXT_DELETION.len() as u64 + 1)
+        .read_to_end(&mut reason)?;
+    match reason.as_slice() {
+        [] => Ok(false),
+        EXPLICIT_TEXT_DELETION => Ok(true),
+        _ => Err(invalid("Unrecognized text tombstone.")),
+    }
+}
+
+fn mark_explicit_text_deletion(dir: &Path) -> io::Result<()> {
+    if !has_explicit_text_tombstone(dir)? {
+        // Atomically upgrade an existing expiry marker without reopening the text visibility window.
+        let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+        staged.write_all(EXPLICIT_TEXT_DELETION)?;
+        staged.as_file().sync_all()?;
+        staged.persist(dir.join(TEXT_TOMBSTONE))?;
+    }
+    sync_dir(dir)
 }
 
 /// Publish a new managed result instead of writing legacy `result.json`. Retries reuse the first policy/deadlines and never recreate a completed transcript. `now` is wall-clock Unix seconds throughout this module.
@@ -426,7 +511,7 @@ pub fn publish_result(
         Some(guard)
     } else { None };
     let keep_text = receipt.eligible(receipt.policy.text, now)
-        && !exists(&dir.join("text-expired"), false)?
+        && !exists(&dir.join(TEXT_TOMBSTONE), false)?
         && !result.corrected.trim().is_empty();
     if !keep_text {
         // A retry may disable text after a crash just before completion. First remove and sync the old content, then durably narrow its policy.
@@ -565,6 +650,24 @@ pub fn open_asset(root: &Path, id: &str, track: u16, now: u64) -> io::Result<Opt
 
 pub fn asset_format(root: &Path, id: &str, track: u16, now: u64) -> io::Result<Option<AudioFormat>> {
     Ok(open_asset_candidate(root, id, track, now)?.map(|(format, _, _)| format))
+}
+
+/// Open the retained bytes for playback. Verified AAC timing also enables indexed seeks for archives predating the playback manifest.
+pub fn open_playback_asset(
+    root: &Path, id: &str, track: u16, now: u64, cancel: &local_asr::Cancellation,
+) -> io::Result<Option<(AudioFormat, File, Option<std::time::Duration>)>> {
+    cancel.check()?;
+    let Some((format, mut file, descriptor)) = open_asset_candidate(root, id, track, now)? else {
+        return Ok(None);
+    };
+    let duration = if let Some(descriptor) = descriptor {
+        descriptor.verify_playback(&mut file, cancel)?;
+        let frames = descriptor.recognition_frames()?;
+        Some(std::time::Duration::new(frames / 16_000, (frames % 16_000) as u32 * 62_500))
+    } else {
+        None
+    };
+    Ok(Some((format, file, duration)))
 }
 
 pub(crate) fn verified_asset(root: &Path, id: &str, track: u16, now: u64) -> io::Result<Option<(AudioFormat, File, Option<u64>)>> {
@@ -717,7 +820,70 @@ pub fn read_speaker_labels<T: serde::de::DeserializeOwned>(
     ))?))
 }
 
-/// Physically unlink only expired managed payloads. Missing/legacy receipts grant no deletion authority. A damaged receipt or linked entry is an error, never a reason for recursive cleanup.
+/// Whether explicit deletion was recorded for a completed managed job, independently of expiry or original retention consent. Missing and legacy jobs return false.
+pub fn transcript_deleted(root: &Path, id: &str) -> io::Result<bool> {
+    let dir = match managed_dir(root, id) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !exists(&dir, true)? || !has_explicit_text_tombstone(&dir)? {
+        return Ok(false);
+    }
+    if completed_receipt(&dir, id)?.is_none() {
+        return Err(invalid("Explicit text deletion has no completion receipt."));
+    }
+    Ok(true)
+}
+
+/// Delete a completed managed transcript and any annotation it owns. The receipt and completion marker stay intact, as do audio and source files.
+///
+/// A cleanup error can occur after text becomes unavailable; retry the same operation to finish unlinking. Legacy jobs without a receipt are unsupported here.
+pub fn delete_transcript(root: &Path, id: &str) -> io::Result<()> {
+    let dir = managed_dir(root, id)?;
+    if !exists(&dir, true)? {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This job has no managed transcript receipt.",
+        ));
+    }
+    let _guard = writer(&dir, "text.lock")?;
+    let receipt = completed_receipt(&dir, id)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Transcription has not completed.",
+        )
+    })?;
+    mark_explicit_text_deletion(&dir)?;
+    unlink_retired_text(&dir, &receipt)
+}
+
+/// The caller holds text.lock and has persisted the tombstone that readers and publishers will respect after an interrupted cleanup or a clock change.
+fn unlink_retired_text(dir: &Path, receipt: &Receipt) -> io::Result<()> {
+    remove_regular(&dir.join("text.json"))?;
+    remove_regular(&dir.join("text.part"))?;
+    if receipt.manage_speaker_labels {
+        remove_regular(&dir.join("labels.part"))?;
+        let job = dir.parent().unwrap();
+        let sidecar = job.join("speaker-labels.json");
+        if exists(&sidecar, false)? {
+            let lock_path = job.join("speaker.lock");
+            if !exists(&lock_path, false)? {
+                return Err(invalid(
+                    "Skipping a speaker sidecar without its worker lock.",
+                ));
+            }
+            // The speaker worker takes its lock before text.lock. Only try it here, so neither deletion nor expiry waits in the reverse order.
+            let lock = OpenOptions::new().read(true).write(true).open(lock_path)?;
+            lock.try_lock()?;
+            remove_regular(&sidecar)?;
+        }
+        sync_dir(job)?;
+    }
+    sync_dir(dir)
+}
+
+/// Physically unlink expired managed payloads and resume unfinished text deletion. Missing/legacy receipts grant no deletion authority. A damaged receipt or linked entry is an error, never a reason for recursive cleanup.
 pub fn expire(root: &Path, id: &str, now: u64) -> io::Result<()> {
     let dir = managed_dir(root, id)?;
     let Some(r) = read_receipt(&dir, id)? else {
@@ -726,34 +892,13 @@ pub fn expire(root: &Path, id: &str, now: u64) -> io::Result<()> {
     let text_due = !r.awaiting_text && r.deadline(r.policy.text).is_some_and(|end| now >= end);
     let audio_due = r.audio_deadline().is_some_and(|end| now >= end);
     let text = (|| -> io::Result<()> {
-        if !text_due {
+        // A tombstone also covers explicit deletion, even when the original text policy was Forever.
+        if !text_due && !exists(&dir.join(TEXT_TOMBSTONE), false)? {
             return Ok(());
         }
-        {
-            let _guard = writer(&dir, "text.lock")?;
-            mark(&dir, "text-expired")?;
-            remove_regular(&dir.join("text.part"))?;
-            remove_regular(&dir.join("text.json"))?;
-            sync_dir(&dir)?;
-        }
-        if r.manage_speaker_labels {
-            let job = dir.parent().unwrap();
-            let lock_path = job.join("speaker.lock");
-            if exists(&lock_path, false)? {
-                // Do not wait on optional inference or invert its lock order. A busy worker needs a subsequent expiry pass, including if it started before the deadline.
-                let lock = OpenOptions::new().read(true).write(true).open(lock_path)?;
-                lock.try_lock()?;
-                remove_regular(&dir.join("labels.part"))?;
-                remove_regular(&job.join("speaker-labels.json"))?;
-                sync_dir(&dir)?;
-                sync_dir(job)?;
-            } else if exists(&job.join("speaker-labels.json"), false)? {
-                return Err(invalid(
-                    "Skipping a speaker sidecar without its worker lock.",
-                ));
-            }
-        }
-        Ok(())
+        let _guard = writer(&dir, "text.lock")?;
+        mark(&dir, TEXT_TOMBSTONE)?;
+        unlink_retired_text(&dir, &r)
     })();
     // A text cleanup error must not keep an independent audio copy alive.
     if audio_due {
@@ -769,4 +914,39 @@ fn expire_audio(dir: &Path, format: AudioFormat) -> io::Result<()> {
     if format == AudioFormat::M4aAacLc { remove_regular(&dir.join("descriptor.part"))?; }
     for (_, name) in track_entries(dir,format)? { remove_regular(&dir.join(name))?; }
     sync_dir(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_deletion_barrier_keeps_legacy_files_for_their_owner_to_unlink() {
+        let app = tempfile::tempdir().unwrap();
+        let root = app.path();
+        let id = "take-legacy-deletion";
+        let job = root.join("transcription-jobs").join(id);
+        fs::create_dir_all(&job).unwrap();
+        let result = job.join("result.json");
+        let labels = job.join("speaker-labels.json");
+        let legacy_result = serde_json::to_vec(&JobResult {
+            raw: "synthetic raw words".into(),
+            corrected: "Synthetic legacy result.".into(),
+            recovery_warning: None,
+        })
+        .unwrap();
+        fs::write(&result, &legacy_result).unwrap();
+        fs::write(&labels, b"unclassified legacy sidecar").unwrap();
+
+        prepare_legacy_transcript_deletion(root, id, 1).unwrap();
+        prepare_legacy_transcript_deletion(root, id, 2).unwrap();
+
+        let assets = status(root, id, 2).unwrap().unwrap();
+        assert!(assets.completed && !assets.has_text && assets.audio_tracks.is_empty());
+        assert!(transcript_deleted(root, id).unwrap());
+        assert!(!job.join("retention-v1/text.json").exists());
+        delete_transcript(root, id).unwrap();
+        assert_eq!(fs::read(result).unwrap(), legacy_result);
+        assert_eq!(fs::read(labels).unwrap(), b"unclassified legacy sidecar");
+    }
 }

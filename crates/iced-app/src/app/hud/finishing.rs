@@ -1,5 +1,6 @@
 use local_asr::DecodeProgress;
 use std::time::{Duration, Instant};
+use utterlane_desktop::live::FinishingEstimate;
 
 #[derive(Default)]
 pub(in crate::app) struct Finishing(Option<Take>);
@@ -11,27 +12,31 @@ pub(in crate::app) struct Take {
     live_progress: Option<DecodeProgress>,
     first_measurement: Option<(u64, Instant)>,
     remaining: Option<Duration>,
+    estimated_pass: Option<Duration>,
+    estimated_full: Option<(u64, Duration)>,
 }
 
 impl Finishing {
     #[cfg(test)]
     pub(in crate::app) fn start(&mut self, id: String, caption: String) {
-        self.start_estimated(id, caption, None);
+        self.begin(id, caption, None);
     }
 
-    pub(in crate::app) fn start_estimated(
+    pub(in crate::app) fn begin(
         &mut self,
         id: String,
         caption: String,
-        estimate: Option<(DecodeProgress, Duration)>,
+        estimate: Option<FinishingEstimate>,
     ) {
         self.0 = Some(Take {
             id,
             caption,
             progress: None,
-            live_progress: estimate.map(|(progress, _)| progress),
+            live_progress: estimate.map(|estimate| estimate.work),
             first_measurement: None,
-            remaining: estimate.map(|(_, remaining)| remaining),
+            remaining: estimate.map(|estimate| estimate.remaining),
+            estimated_pass: estimate.map(|estimate| estimate.remaining),
+            estimated_full: estimate.map(|estimate| (estimate.work.total, estimate.full_decode)),
         });
     }
 
@@ -41,9 +46,14 @@ impl Finishing {
         };
         if sample == DecodeProgress::RESET {
             take.progress = None;
-            take.live_progress = None;
+            take.live_progress = take.estimated_full.map(|(total, _)| DecodeProgress { completed: 0, total });
             take.first_measurement = None;
-            take.remaining = None;
+            take.estimated_pass = take.estimated_full.map(|(_, duration)| duration);
+            take.remaining = take.estimated_pass;
+            return;
+        }
+        if sample == (DecodeProgress { completed: 1, total: 1 }) {
+            take.progress = Some(sample);
             return;
         }
         if sample.completed == 0
@@ -63,8 +73,16 @@ impl Finishing {
             let remaining =
                 elapsed.as_secs_f64() * (sample.total - sample.completed) as f64 / advanced as f64;
             take.remaining = Duration::try_from_secs_f64(remaining).ok();
+        } else if let Some(duration) = take.estimated_pass {
+            take.remaining = Some(duration.mul_f64((sample.total - sample.completed) as f64 / sample.total as f64));
         }
         take.progress = Some(sample);
+    }
+
+    pub(in crate::app) fn caption(&mut self, id: &str, caption: String) {
+        if let Some(take) = self.0.as_mut().filter(|take| take.id == id) {
+            take.caption = caption;
+        }
     }
 
     pub(in crate::app) fn finish(&mut self, id: &str) {

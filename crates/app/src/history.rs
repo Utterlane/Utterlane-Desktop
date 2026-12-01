@@ -514,6 +514,41 @@ impl ReadRequest {
     }
 }
 
+#[cfg(any(test, feature = "workspace-ui"))]
+pub(crate) fn playback_files(
+    root: &Path, store: &JobStore, id: &str, track: Option<u16>, cancel: &local_asr::Cancellation,
+) -> io::Result<Vec<crate::service::PlaybackFile>> {
+    use crate::service::PlaybackFile;
+    cancel.check()?;
+    if track.is_none() && let Some(reference) = store.import_reference(id)? {
+        return Ok(vec![PlaybackFile {
+            track: None,
+            format: retention::AudioFormat::Wav, // Imports always use the general media decoder.
+            file: reference.open_verified()?,
+            duration: None,
+        }]);
+    }
+    let at = now();
+    let mut files = Vec::new();
+    let mut first_error = None;
+    let tracks = match track {
+        Some(track) => vec![track],
+        None => retention::status(root, id, at)?.unwrap_or_default().audio_tracks,
+    };
+    for track in tracks {
+        cancel.check()?;
+        match retention::open_playback_asset(root, id, track, at, cancel) {
+            Ok(Some((format, file, duration))) => files.push(PlaybackFile { track: Some(track), format, file, duration }),
+            Ok(None) => (),
+            Err(error) => { first_error.get_or_insert(error); }
+        }
+    }
+    if files.is_empty() {
+        return Err(first_error.unwrap_or_else(|| io::Error::other("Audio was not retained or has expired.")));
+    }
+    Ok(files)
+}
+
 fn delivery_text(store: &JobStore, id: &str) -> io::Result<String> {
     let text = retained_result(store, id)?.corrected;
     if text.trim().is_empty() {
@@ -612,6 +647,8 @@ pub(crate) fn run_reader(
                 compressed_tracks,
                 #[cfg(any(test, feature = "workspace-ui"))]
                 session_retry,
+                #[cfg(any(test, feature = "workspace-ui"))]
+                playback_tracks: store.playback_tracks(&id).unwrap_or_default(),
                 tracks,
             });
             // Existing annotations are optional and are never a reason to withhold the already-delivered plain detail.

@@ -8,27 +8,7 @@ pub(super) async fn open(reference: ImportReference) -> Result<(), String> {
 
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::UI::{
-            Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW},
-            WindowsAndMessaging::SW_SHOWNORMAL,
-        };
-        let path: Vec<u16> = reference
-            .path()
-            .as_os_str()
-            .encode_wide()
-            .chain([0])
-            .collect();
-        let mut request = SHELLEXECUTEINFOW {
-            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-            lpVerb: windows_sys::core::w!("open"),
-            lpFile: path.as_ptr(),
-            nShow: SW_SHOWNORMAL,
-            ..Default::default()
-        };
-        // SAFETY: all pointers remain live through synchronous shell dispatch. The verified file denies write/delete sharing during handoff. No command interpreter or user-supplied arguments are involved.
-        let launched = unsafe { ShellExecuteExW(&mut request) } != 0;
+        let launched = open_windows(reference.path().as_os_str());
         drop(file);
         if !launched {
             return Err(
@@ -62,4 +42,45 @@ pub(super) async fn open(reference: ImportReference) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn open_windows(destination: &std::ffi::OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::{
+        Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW},
+        WindowsAndMessaging::SW_SHOWNORMAL,
+    };
+    let destination: Vec<u16> = destination.encode_wide().chain([0]).collect();
+    let mut request = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: windows_sys::core::w!("open"),
+        lpFile: destination.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    // The target stays live through the synchronous dispatch; no command interpreter is involved.
+    unsafe { ShellExecuteExW(&mut request) != 0 }
+}
+
+pub(super) async fn open_about_link(link: crate::preferences::AboutLink) -> Result<(), String> {
+    let url = link.url();
+    #[cfg(windows)]
+    let launched = open_windows(url.as_ref());
+    #[cfg(target_os = "linux")]
+    let launched = {
+        use ashpd::desktop::open_uri::OpenUriRequest;
+        OpenUriRequest::default()
+            .send_uri(&url.parse().map_err(|_| "Invalid project link.")?)
+            .await
+            .and_then(|request| request.response())
+            .is_ok()
+    };
+    #[cfg(target_os = "macos")]
+    let launched = std::process::Command::new("/usr/bin/open")
+        .arg(url)
+        .status()
+        .is_ok_and(|status| status.success());
+    if launched { Ok(()) } else { Err(format!("Could not open {url} in your browser.")) }
 }

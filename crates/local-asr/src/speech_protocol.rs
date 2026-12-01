@@ -1,0 +1,7 @@
+//! Shared wire constants for the resident Windows decoder and its owning process.
+
+#[cfg(windows)]
+pub(super) const CAPTION_PROTOCOL_ENV: &str = "UTTERLANE_SPEECH_CAPTION_PROTOCOL";
+pub(super) const FULL_SOURCE: u8 = 1;
+pub(super) const CAPTIONS: u8 = 2;
+pub(super) const MAX_CAPTION_BYTES: usize = 8 * 1024;

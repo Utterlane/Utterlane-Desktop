@@ -1,7 +1,7 @@
-//! Windows CrispASR child process. Protocol v1 runs one request at a time over stdin/stdout, keeping the same model until the parent closes stdin or terminates the worker.
+//! Windows CrispASR child process. Runs one request at a time over stdin/stdout, keeping the same model until the parent closes stdin or terminates the worker.
 //!
-//! Request: LE u32 interleaved PCM16 sample count, LE u32 sample rate, LE u16 channels, u8 language byte count, u8 mode, then language bytes and LE i16 samples. Mode 0 is ordinary transcription; mode 1 adds native progress when available.
-//! Response: READY 1 at startup, then zero or more PROGRESS lines and a terminal TEXT line (followed by exactly its declared UTF-8 bytes) or ERROR line. A bad/incomplete request ends the process; ERROR after a complete request leaves it synchronized.
+//! Request: LE u32 interleaved PCM16 sample count, LE u32 sample rate, LE u16 channels, u8 language byte count, u8 mode, then language bytes and LE i16 samples. Mode bit 0 selects full-source decoding; bit 1 requests captions and native progress when available.
+//! Response: READY 1 at startup (READY 2 when the parent requests caption support through the environment). Each decode emits zero or more PROGRESS lines and CAPTION frames, then a terminal TEXT frame or ERROR line. A CAPTION or TEXT header declares the exact UTF-8 byte length of its payload. A bad/incomplete request ends the process; ERROR after a complete request leaves it synchronized.
 
 #[cfg(not(windows))]
 fn main() -> std::process::ExitCode {
@@ -15,10 +15,17 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(any(windows, test))]
+#[path = "../speech_protocol.rs"]
+mod speech_protocol;
+
+#[cfg(any(windows, test))]
 mod protocol {
+    use super::speech_protocol::{CAPTIONS, FULL_SOURCE, MAX_CAPTION_BYTES};
     use std::{
-        ffi::{c_int, c_void},
+        ffi::{c_char, c_int, c_void},
         io::{self, Read, Write},
+        sync::mpsc::{self, SyncSender, TrySendError},
+        thread,
     };
 
     const MAX_SAMPLE_COUNT: u32 = 32_000_000;
@@ -32,7 +39,8 @@ mod protocol {
     pub(super) struct Request {
         pub(super) rate: u32,
         pub(super) resampled_count: usize,
-        pub(super) progress: bool,
+        pub(super) full: bool,
+        pub(super) captions: bool,
         pub(super) language: [u8; 4],
         pub(super) pcm: Vec<f32>,
     }
@@ -41,7 +49,7 @@ mod protocol {
         io::Error::new(io::ErrorKind::InvalidData, message)
     }
 
-    pub(super) fn read_request(input: &mut impl Read) -> io::Result<Option<Request>> {
+    pub(super) fn read_request(input: &mut impl Read, caption_protocol: bool) -> io::Result<Option<Request>> {
         let mut header = [0; 12];
         loop {
             match input.read(&mut header[..1]) {
@@ -77,7 +85,11 @@ mod protocol {
                 "resampled PCM would exceed the worker sample limit",
             ));
         }
-        if !matches!(language_len, 0 | 2 | 3) || mode > 1 {
+        let captions = mode & CAPTIONS != 0;
+        if !matches!(language_len, 0 | 2 | 3)
+            || mode & !(FULL_SOURCE | CAPTIONS) != 0
+            || (captions && !caption_protocol)
+        {
             return Err(invalid_input(
                 "invalid language length or transcription mode",
             ));
@@ -117,7 +129,8 @@ mod protocol {
         Ok(Some(Request {
             rate,
             resampled_count: resampled_count as usize,
-            progress: mode == 1,
+            full: mode & FULL_SOURCE != 0,
+            captions,
             language,
             pcm,
         }))
@@ -151,13 +164,14 @@ mod protocol {
 
     pub(super) fn serve(
         input: &mut impl Read,
-        output: &mut dyn Write,
-        mut decode: impl FnMut(Request, &mut dyn Write) -> Result<String, DecodeError>,
+        output: &mut (dyn Write + Send),
+        caption_protocol: bool,
+        mut decode: impl FnMut(Request, &mut DecodeOutput<'_>) -> Result<String, DecodeError>,
     ) -> io::Result<()> {
-        output.write_all(b"READY 1\n")?;
+        output.write_all(if caption_protocol { b"READY 2\n" } else { b"READY 1\n" })?;
         output.flush()?;
         loop {
-            let request = match read_request(input) {
+            let request = match read_request(input, caption_protocol) {
                 Ok(Some(request)) => request,
                 Ok(None) => return Ok(()),
                 Err(error) => {
@@ -165,7 +179,25 @@ mod protocol {
                     return Err(error);
                 }
             };
-            let text = match decode(request, output) {
+            let result = if request.captions {
+                thread::scope(|scope| {
+                    // The segment callback never waits for the pipe or observer. Drop excess preview frames under backpressure; the final transcript is independent.
+                    let (send, receive) = mpsc::sync_channel::<CallbackFrame>(8);
+                    let writer = scope.spawn(|| {
+                        for frame in receive {
+                            frame.write(output)?;
+                        }
+                        Ok(())
+                    });
+                    let result = decode(request, &mut DecodeOutput::new(Output::Queued(send)));
+                    writer.join().expect("speech callback writer panicked")
+                        .map_err(DecodeError::Output)?;
+                    result
+                })
+            } else {
+                decode(request, &mut DecodeOutput::new(Output::Direct(output)))
+            };
+            let text = match result {
                 Ok(text) if text.len() <= MAX_TEXT_BYTES => text,
                 Ok(_) => {
                     report_error(output, &invalid_input("transcript exceeds 1 MiB"))?;
@@ -184,17 +216,44 @@ mod protocol {
         }
     }
 
-    pub(super) struct Progress<'a> {
-        output: &'a mut dyn Write,
-        pub(super) error: Option<io::Error>,
+    enum CallbackFrame {
+        Progress(c_int, c_int),
+        Caption(Box<str>),
     }
 
-    impl<'a> Progress<'a> {
-        pub(super) fn new(output: &'a mut dyn Write) -> Self {
+    impl CallbackFrame {
+        fn write(self, output: &mut dyn Write) -> io::Result<()> {
+            match self {
+                Self::Progress(completed, total) => writeln!(output, "PROGRESS {completed} {total}")?,
+                Self::Caption(text) => {
+                    writeln!(output, "CAPTION {}", text.len())?;
+                    output.write_all(text.as_bytes())?;
+                }
+            }
+            output.flush()
+        }
+    }
+
+    enum Output<'a> {
+        Direct(&'a mut dyn Write),
+        Queued(SyncSender<CallbackFrame>),
+    }
+
+    pub(super) struct DecodeOutput<'a> {
+        output: Output<'a>,
+        error: Option<io::Error>,
+    }
+
+    impl<'a> DecodeOutput<'a> {
+        fn new(output: Output<'a>) -> Self {
             Self {
                 output,
                 error: None,
             }
+        }
+
+        pub(super) fn take_error(&mut self) -> Option<io::Error> {
+            self.error.take()
         }
 
         pub(super) fn user_data(&mut self) -> *mut c_void {
@@ -204,12 +263,44 @@ mod protocol {
 
     pub(super) unsafe extern "C" fn on_progress(completed: c_int, total: c_int, data: *mut c_void) {
         // The pinned ABI invokes this synchronously on the calling thread. The caller clears the callback before this stack context leaves scope.
-        let progress = unsafe { &mut *data.cast::<Progress<'_>>() };
-        if progress.error.is_none() {
-            progress.error = writeln!(progress.output, "PROGRESS {completed} {total}")
-                .and_then(|()| progress.output.flush())
-                .err();
+        let state = unsafe { &mut *data.cast::<DecodeOutput<'_>>() };
+        if state.error.is_none() {
+            let frame = CallbackFrame::Progress(completed, total);
+            state.error = match &mut state.output {
+                Output::Direct(output) => frame.write(*output).err(),
+                Output::Queued(send) => send.send(frame).err().map(|_| closed_output()),
+            };
         }
+    }
+
+    pub(super) unsafe extern "C" fn on_segment(
+        text: *const c_char,
+        _: i64,
+        _: i64,
+        _: c_int,
+        data: *mut c_void,
+    ) {
+        let state = unsafe { &mut *data.cast::<DecodeOutput<'_>>() };
+        let Output::Queued(send) = &state.output else { return };
+        if text.is_null() || state.error.is_some() {
+            return;
+        }
+        // The ABI gives us a borrowed NUL-terminated segment. Bound the scan and copy; an oversized or invalid preview must not interfere with the authoritative result.
+        let text = text.cast::<u8>();
+        if let Some(len) = (0..=MAX_CAPTION_BYTES).find(|&i| unsafe { *text.add(i) == 0 })
+            && let Ok(text) = str::from_utf8(unsafe { std::slice::from_raw_parts(text, len) })
+        {
+            let text = text.trim();
+            if !text.is_empty()
+                && let Err(TrySendError::Disconnected(_)) = send.try_send(CallbackFrame::Caption(text.into()))
+            {
+                state.error = Some(closed_output());
+            }
+        }
+    }
+
+    fn closed_output() -> io::Error {
+        io::Error::new(io::ErrorKind::BrokenPipe, "speech callback pipe closed")
     }
 }
 
@@ -220,7 +311,7 @@ mod windows {
         env,
         ffi::{CStr, CString, c_char, c_int, c_void},
         fs::File,
-        io::{self, Read, Write},
+        io::{self, Read},
         os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::FromRawHandle},
         path::{Component, Path, Prefix},
         process::ExitCode,
@@ -428,7 +519,7 @@ mod windows {
         }
     }
 
-    // The ABI registers Dart polling buffers by default. This worker reads only the returned result, so avoid accumulating a second copy of tokens/segments across requests.
+    // The ABI registers Dart polling buffers by default. Use no-op callbacks when the parent does not request these events.
     unsafe extern "C" fn ignore_segment(
         _: *const c_char,
         _: i64,
@@ -493,13 +584,14 @@ mod windows {
             })
         }
 
-        fn decode(&self, request: Request, output: &mut dyn Write) -> Result<String, DecodeError> {
+        fn decode(&self, request: Request, output: &mut DecodeOutput<'_>) -> Result<String, DecodeError> {
             let Request {
                 rate,
                 pcm,
                 resampled_count,
                 language,
-                progress,
+                full,
+                captions,
             } = request;
             let resampled;
             let samples = if rate == PARAKEET_RATE {
@@ -515,19 +607,27 @@ mod windows {
             } else {
                 language.as_ptr().cast()
             };
-            let mut state = Progress::new(output);
             let session = self.handle.as_ptr();
+            let progress = full || captions;
+            let user_data = output.user_data();
             let raw = unsafe {
+                if captions {
+                    (self.api.session_set_segment_callback)(
+                        session,
+                        Some(on_segment),
+                        user_data,
+                    );
+                }
                 if progress {
                     (self.api.session_set_progress_callback)(
                         session,
                         Some(on_progress),
-                        state.user_data(),
+                        user_data,
                     );
                 }
                 // A long full request opts into the conservative Parakeet path. The pinned ABI defines 0/-1 as model/default overlap and restores these per-call options before returning.
                 let result = match self.api.session_transcribe_chunked_lang {
-                    Some(chunked) if use_chunked(progress, samples.len()) => chunked(
+                    Some(chunked) if use_chunked(full, samples.len()) => chunked(
                         session,
                         samples.as_ptr(),
                         samples.len() as c_int,
@@ -545,10 +645,13 @@ mod windows {
                 if progress {
                     (self.api.session_set_progress_callback)(session, None, ptr::null_mut());
                 }
+                if captions {
+                    (self.api.session_set_segment_callback)(session, Some(ignore_segment), ptr::null_mut());
+                }
                 result
             };
             let result = Native::new(raw, self.api.session_result_free);
-            if let Some(error) = state.error {
+            if let Some(error) = output.take_error() {
                 return Err(DecodeError::Output(error));
             }
             let result = result.ok_or_else(|| io::Error::other("CrispASR transcription failed"))?;
@@ -663,7 +766,8 @@ mod windows {
                 return ExitCode::FAILURE;
             }
         };
-        let result = serve(&mut io::stdin().lock(), &mut output, |request, output| {
+        let caption_protocol = env::var(super::speech_protocol::CAPTION_PROTOCOL_ENV).as_deref() == Ok("1");
+        let result = serve(&mut io::stdin().lock(), &mut output, caption_protocol, |request, output| {
             session.decode(request, output)
         });
         match result {
@@ -680,7 +784,7 @@ mod windows {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::process::Command;
+        use std::{io::Write, process::Command};
 
         #[test]
         fn protocol_pipe_isolates_native_stdout() {
@@ -758,22 +862,23 @@ mod tests {
 
         let mut output = Vec::new();
         let mut requests = 0;
-        serve(&mut bytes.as_slice(), &mut output, |request, output| {
+        serve(&mut bytes.as_slice(), &mut output, false, |request, state| {
             requests += 1;
             if requests == 1 {
                 assert_eq!(request.language, *b"en\0\0");
                 assert_eq!(request.rate, 48_000);
                 assert_eq!(request.resampled_count, 1);
                 assert_eq!(request.pcm, [-0.5, 0.5]);
-                assert!(request.progress);
-                let mut progress = Progress::new(output);
-                unsafe { on_progress(1, 2, progress.user_data()) };
-                assert!(progress.error.is_none());
+                assert!(request.full);
+                assert!(!request.captions);
+                unsafe { on_progress(1, 2, state.user_data()) };
+                assert!(state.take_error().is_none());
                 Ok("café\noui".to_owned())
             } else {
                 assert_eq!(request.language, [0; 4]);
                 assert_eq!(request.pcm, [0.0]);
-                assert!(!request.progress);
+                assert!(!request.full);
+                assert!(!request.captions);
                 Ok(String::new())
             }
         })
@@ -783,6 +888,96 @@ mod tests {
             output,
             "READY 1\nPROGRESS 1 2\nTEXT 9\ncafé\nouiTEXT 0\n".as_bytes()
         );
+    }
+
+    #[test]
+    fn caption_requests_preserve_decode_mode_and_frame_each_native_segment() {
+        let mut bytes = Vec::new();
+        for mode in [2, 3, 0, 1] {
+            bytes.extend(header(1, 16_000, 1, 0, mode));
+            bytes.extend(0_i16.to_le_bytes());
+        }
+
+        let mut output = Vec::new();
+        let mut flags = Vec::new();
+        serve(&mut bytes.as_slice(), &mut output, true, |request, state| {
+            flags.push((request.full, request.captions));
+            if request.captions {
+                unsafe {
+                    on_segment(c" café\noui ".as_ptr(), 0, 120, 0, state.user_data());
+                    on_segment(c" \t ".as_ptr(), 0, 120, 1, state.user_data());
+                    on_segment(c"\xff".as_ptr(), 0, 120, 2, state.user_data());
+                    on_progress(1, 2, state.user_data());
+                }
+            }
+            assert!(state.take_error().is_none());
+            Ok("final".to_owned())
+        })
+        .unwrap();
+
+        assert_eq!(flags, [(false, true), (true, true), (false, false), (true, false)]);
+        assert_eq!(
+            output,
+            concat!(
+                "READY 2\n",
+                "CAPTION 9\ncafé\nouiPROGRESS 1 2\nTEXT 5\nfinal",
+                "CAPTION 9\ncafé\nouiPROGRESS 1 2\nTEXT 5\nfinal",
+                "TEXT 5\nfinalTEXT 5\nfinal",
+            )
+            .as_bytes()
+        );
+    }
+
+    #[test]
+    fn a_native_caption_reaches_the_pipe_before_the_decode_returns() {
+        use std::{io::{self, Write}, sync::mpsc, time::Duration};
+
+        struct Pipe {
+            writes: Vec<u8>,
+            caption_flushed: Option<mpsc::Sender<()>>,
+        }
+
+        impl Write for Pipe {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.writes.write(buf)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if self.writes.ends_with(b"CAPTION 7\npartial")
+                    && let Some(signal) = self.caption_flushed.take()
+                {
+                    signal.send(()).unwrap();
+                }
+                Ok(())
+            }
+        }
+
+        let mut bytes = header(1, 16_000, 1, 0, 3);
+        bytes.extend(0_i16.to_le_bytes());
+        let (send, receive) = mpsc::channel();
+        let mut pipe = Pipe { writes: Vec::new(), caption_flushed: Some(send) };
+        serve(&mut bytes.as_slice(), &mut pipe, true, |_, state| {
+            unsafe { on_segment(c"partial".as_ptr(), 0, 120, 0, state.user_data()) };
+            receive.recv_timeout(Duration::from_secs(2)).expect("caption was held until decode completed");
+            Ok("final".to_owned())
+        })
+        .unwrap();
+        assert_eq!(pipe.writes, b"READY 2\nCAPTION 7\npartialTEXT 5\nfinal");
+    }
+
+    #[test]
+    fn optional_caption_limit_does_not_limit_the_final_transcript() {
+        let caption = std::ffi::CString::new(vec![b'x'; 8 * 1024 + 1]).unwrap();
+        let mut bytes = header(1, 16_000, 1, 0, 3);
+        bytes.extend(0_i16.to_le_bytes());
+        let mut output = Vec::new();
+        serve(&mut bytes.as_slice(), &mut output, true, |_, state| {
+            unsafe { on_segment(caption.as_ptr(), 0, 120, 0, state.user_data()) };
+            assert!(state.take_error().is_none());
+            Ok(caption.to_str().unwrap().to_owned())
+        })
+        .unwrap();
+        assert_eq!(output.strip_prefix(b"READY 2\nTEXT 8193\n"), Some(caption.as_bytes()));
     }
 
     #[test]
@@ -797,9 +992,18 @@ mod tests {
             header(32_000_000, 8_000, 1, 0, 0),
             header(1, 16_000, 1, 1, 0),
             header(1, 16_000, 1, 4, 0),
-            header(1, 16_000, 1, 0, 2),
+            header(1, 16_000, 1, 0, 4),
         ] {
-            let error = read_request(&mut bytes.as_slice()).err().unwrap();
+            let error = read_request(&mut bytes.as_slice(), true).err().unwrap();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn caption_modes_require_a_negotiated_protocol() {
+        for mode in [2, 3] {
+            let bytes = header(1, 16_000, 1, 0, mode);
+            let error = read_request(&mut bytes.as_slice(), false).err().unwrap();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         }
     }
@@ -809,18 +1013,18 @@ mod tests {
         for code in [b"e\0", b"e1", b"\xc3\xa9"] {
             let mut bytes = header(1, 16_000, 1, 2, 0);
             bytes.extend(code);
-            let error = read_request(&mut bytes.as_slice()).err().unwrap();
+            let error = read_request(&mut bytes.as_slice(), false).err().unwrap();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         }
     }
 
     #[test]
     fn eof_only_succeeds_at_an_exchange_boundary() {
-        assert!(read_request(&mut [].as_slice()).unwrap().is_none());
+        assert!(read_request(&mut [].as_slice(), false).unwrap().is_none());
         let mut partial_pcm = header(1, 16_000, 1, 0, 0);
         partial_pcm.push(42);
         for mut bytes in [&[1][..], partial_pcm.as_slice()] {
-            let error = read_request(&mut bytes).err().unwrap();
+            let error = read_request(&mut bytes, false).err().unwrap();
             assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
         }
     }
@@ -832,7 +1036,7 @@ mod tests {
         for sample in [i16::MIN, i16::MIN, i16::MIN] {
             bytes.extend(sample.to_le_bytes());
         }
-        let request = read_request(&mut bytes.as_slice()).unwrap().unwrap();
+        let request = read_request(&mut bytes.as_slice(), false).unwrap().unwrap();
         assert_eq!(request.pcm.len(), 2731);
         assert_eq!(request.pcm[2729..], [0.0, -1.0]);
     }
@@ -853,7 +1057,7 @@ mod tests {
         }
         let mut output = Vec::new();
         let mut requests = 0;
-        serve(&mut bytes.as_slice(), &mut output, |_, _| {
+        serve(&mut bytes.as_slice(), &mut output, false, |_, _| {
             requests += 1;
             match requests {
                 1 => Err(DecodeError::Native(std::io::Error::other(

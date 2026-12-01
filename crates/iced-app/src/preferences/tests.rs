@@ -531,6 +531,13 @@ fn only_explicit_catalog_actions_request_a_transfer_and_speaker_selection_is_sep
 }
 
 #[test]
+fn settings_lists_about_in_its_navigation() {
+    let prefs = Preferences::default();
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    assert!(words.iter().any(|label| label == "About"));
+}
+
+#[test]
 fn storage_settings_explain_external_originals_instead_of_offering_copy_limits() {
     let mut prefs = Preferences::default();
     prefs.observe(&options(true, &[]));
