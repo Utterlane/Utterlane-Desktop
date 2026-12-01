@@ -53,6 +53,8 @@ In the graphical workspace, **Session results** lists eligible current-session t
 
 Stopping a live recording keeps its input open for 500 ms to catch the last word. This applies to every live mode and to Enter in the CLI recorder. Discard, Quit, and input failures close capture without this delay. Imported audio is unaffected.
 
+The app automatically reuses live transcription when it can verify the saved coverage. With a matching timed CrispASR worker, overlapping windows follow the saved audio so recognition can catch up without starting over. Without native word timing, the app uses short quiet boundaries for live captions; when reuse is unsafe it transcribes the saved audio. Captions-only Lecture can still run without saving audio.
+
 If you kept the audio of a take but turned off text retention, you can still read its words on demand. In **History**, open the audio-only take, choose **Transcribe retained audio for this session**, then **Open session transcript**. This uses the retained primary track even after the original journal has been released. If the journal still exists, you can also transcribe it from Recovery. Neither action inserts text, copies it to the clipboard, or adds it to History. An expired transcript or an auxiliary track alone does not enable this action. Manual speaker labeling is separate; quitting cancels the label worker without removing the plain result.
 
 ## Verification and limits

@@ -96,10 +96,7 @@ fn short_pause_proof_requires_the_original_quiet_frames() {
         language: None,
         resources: Default::default(),
     };
-    let monitor = LiveMonitor::new(
-        Some(&selection),
-        crate::live::LiveTuning { short_pauses: true, draft_ms: 0 },
-    );
+    let monitor = LiveMonitor::new(Some(&selection));
     {
         let mut state = monitor.state();
         state.phase = LivePhase::Stopped;
@@ -142,7 +139,7 @@ fn timestamp_ownership_requires_complete_eof_and_accepts_a_decoded_empty_window(
         language: None,
         resources: Default::default(),
     };
-    let monitor = LiveMonitor::new(Some(&selection), crate::live::LiveTuning::default());
+    let monitor = LiveMonitor::new(Some(&selection));
     monitor.0.timestamp_owned.store(true, Ordering::Relaxed);
     {
         let mut state = monitor.state();
@@ -156,6 +153,8 @@ fn timestamp_ownership_requires_complete_eof_and_accepts_a_decoded_empty_window(
     monitor.0.timestamp_eof.store(true, Ordering::Relaxed);
     let proof = proof().unwrap();
     assert!(!proof.checked_joins, "legacy readers must use full-source fallback");
+    // The short-pause reader predates timestamp_owned and recognizes (false, 150) as its own proof.
+    assert_ne!((proof.checked_joins, proof.quiet_join_ms), (false, SHORT_QUIET_JOIN_MS));
     let verified = proof.verified_live(&mut take).unwrap().unwrap();
     assert_eq!(verified.text, "last words");
     assert!(verified.tail.is_empty());

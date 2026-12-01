@@ -75,9 +75,9 @@ impl StoppedLiveCoverage {
             frames: journal.frames,
             segments: journal.segments,
             decoded_end: end,
-            // Older readers ignore the new duration. A false legacy flag forces their conservative full decode.
-            checked_joins: !timestamp_owned && monitor.0.tuning.quiet_join_ms() == DEFAULT_QUIET_JOIN_MS,
-            quiet_join_ms: monitor.0.tuning.quiet_join_ms(),
+            // Both old formats must reject timed proof: the first requires checked_joins, and the short-pause reader accepts false only with 150 ms.
+            checked_joins: false,
+            quiet_join_ms: if timestamp_owned { DEFAULT_QUIET_JOIN_MS } else { SHORT_QUIET_JOIN_MS },
             timestamp_owned,
         })
     }

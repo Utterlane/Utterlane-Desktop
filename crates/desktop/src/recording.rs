@@ -346,7 +346,7 @@ impl PcmSink {
 
     pub fn new_with_live(root: &Path, id: &str, selection: EngineSelection) -> io::Result<Self> {
         let mut sink = Self::new(root, id)?;
-        if OwnedLive::requested(&selection) {
+        if OwnedLive::can_try(&selection) {
             sink.owned_live = Some(OwnedLive::new(selection));
         } else {
             sink.live = Some(Live::start(selection));
@@ -377,8 +377,11 @@ impl PcmSink {
             self.live = Some(live);
         }
         if let Some(mut live) = self.owned_live.take() {
-            live.drain(|s| self.commit_segment(s.start_frame, s.end_frame, &s.text));
-            self.owned_live = Some(live);
+            if let Some(fallback) = live.drain(|s| self.commit_segment(s.start_frame, s.end_frame, &s.text)) {
+                self.live = Some(live.into_untimed(fallback));
+            } else {
+                self.owned_live = Some(live);
+            }
         }
     }
 
@@ -389,8 +392,10 @@ impl PcmSink {
         if result.is_err() {
             self.failed = true;
         } else if self.live.is_some() || self.owned_live.is_some() {
+            // After a downgrade, the next callback feeds the untimed scheduler. Earlier audio stays in the journal.
+            let was_untimed = self.live.is_some();
             self.poll_live();
-            if let Some(live) = &mut self.live {
+            if was_untimed && let Some(live) = &mut self.live {
                 live.offer(format, self.frames, samples);
             }
         }
@@ -474,10 +479,10 @@ impl PcmSink {
     /// Called only after native input successfully stopped and drained. Does not rescan a long recording merely to report this writer's known committed counts.
     pub fn finish(mut self) -> io::Result<Take> {
         self.end_pcm_followers();
-        self.poll_live();
         if let Some(live) = self.owned_live.take() {
             live.finish(|s| self.commit_segment(s.start_frame, s.end_frame, &s.text));
         }
+        self.poll_live();
         // Keep useful in-flight resident work when it can extend the prefix, even if an audible tail still needs decoding. Native input was already released.
         let deadline = Instant::now() + Duration::from_secs(3);
         while self.live.as_ref().is_some_and(Live::can_drain_live_prefix) && Instant::now() < deadline {

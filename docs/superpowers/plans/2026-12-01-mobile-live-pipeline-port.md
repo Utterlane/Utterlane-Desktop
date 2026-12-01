@@ -25,4 +25,12 @@ Check invalid timestamps, old workers and manifests, incomplete or silent last c
 - [x] Reuse acknowledged PCM followers for backlog and EOF; test two independent readers, complete saved-audio coverage and cancellation before final recognition.
 - [x] Run paced comparisons through the production journal and decoder, build a local preview, then [audit remaining Mobile optimizations](../specs/2026-12-01-mobile-live-optimization-audit.md).
 
-The two independent timestamp comparisons at a hard join duplicated words on the continuous fixture. The trial requires one shared, matched join, and a word with different timestamps needs corroboration from a neighboring word. Use normal saved-audio decoding when the adjacent hypotheses cannot support the join. Retain the default caption behavior and the separate short-pause comparison until representative speech and actual Stop/Discard/Quit journeys qualify the trial.
+The two independent timestamp comparisons at a hard join duplicated words on the continuous fixture. Require one shared, matched join, and corroborate a word with different timestamps using a neighboring word. Use normal saved-audio decoding when the adjacent hypotheses cannot support the join. The initial preview was opt-in; the later approval below supersedes that launch arrangement.
+
+## Approved promotion to the normal app
+
+The maintainer approved both optimizations and requested a single normal application. There are no launch profiles: use timestamp-owned saved audio when the selected worker can return native words, otherwise use the validated short-pause scheduler. A missing timing capability preserves live captions where the ordinary decoder works; if a timed result becomes untrustworthy after recognition starts, final decoding uses the complete saved audio. Preserve old proofs and the per-take full-decode preference. A capability check runs off the capture path.
+
+- [x] In `crates/desktop/tests/live.rs`, assert that a normal bundled launch enters the timed route with no profile flags. In `crates/desktop/src/live.rs`, assert that the ordinary fallback recognizes a 150 ms quiet cut after at least 3 s of audio. Observe both assertions fail on the trial build.
+- [x] Remove the runtime trial controls, negotiate timing on the recognition worker, and keep the same monitor if a missing capability requires switching to the existing short-pause scheduler. Exercise with both matching and older workers.
+- [ ] Run affected Desktop, controller and Iced checks, plus approved PCM with the ordinary launch path. Stage a single Windows executable with the matching worker, without comparison launchers or optional FFmpeg. Verify the archive and record the precise platform limits.

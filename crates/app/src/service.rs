@@ -2160,9 +2160,9 @@ impl Service {
             cancel.cancel();
         }
         let preferences = self.active_preferences.take().filter(|_| transcribe);
-        let drain = handle.live_monitor().filter(|monitor| monitor.follows_saved_audio()).and_then(|monitor| {
+        let drain = handle.live_monitor().and_then(|monitor| {
             if !discard && preferences.as_ref().is_some_and(|prefs| prefs.may_reuse_live()) {
-                Some(monitor)
+                monitor.follows_saved_audio().then_some(monitor)
             } else {
                 monitor.cancel_saved_audio_drain();
                 None

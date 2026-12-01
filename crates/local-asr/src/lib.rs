@@ -404,6 +404,16 @@ impl CrispAsr {
         false
     }
 
+    /// Ask the installed worker for its negotiated capability before sending any live audio. Call only off the capture path; a cold worker may load the model here.
+    pub fn supports_timed_words(&self) -> Result<bool, AsrError> {
+        #[cfg(windows)]
+        if let Some(resident) = &self.resident {
+            let model_file = open_gguf(&self.model)?;
+            return resident.supports_timed_words(&self.model, &model_file, &self.cancellation, self.threads);
+        }
+        Ok(false)
+    }
+
     /// An optional early draft never waits behind final work and never launches a fallback CLI.
     pub fn draft_pcm16(&self, samples: &[i16], sample_rate: u32, channels: u16) -> Result<String, AsrError> {
         self.transcribe_resident_pcm16(samples, sample_rate, channels)

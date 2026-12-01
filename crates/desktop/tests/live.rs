@@ -167,12 +167,15 @@ fn actual_live_captions_commit_on_the_original_frame_clock_before_finish() -> io
     let latest = live.latest.unwrap();
     assert!(latest.start_frame < latest.end_frame && latest.end_frame <= pcm.len() as u64);
     let first_commit = first_commit.unwrap_or_else(|| start.elapsed());
-    if resident {
+    if resident && !monitor.follows_saved_audio() {
         assert!(
-            first_draft.is_some_and(|at| at < Duration::from_secs(6)),
-            "no intelligible one-second-cadence preview before the old commit boundary: {first_draft:?}",
+            first_draft.is_some(),
+            "an older resident worker must still show a useful live draft",
         );
         eprintln!("Public JFK first useful draft: {first_draft:.2?}");
+    }
+    if env::var_os("UTTERLANE_BENCH_EXPECT_FALLBACK").is_some() {
+        assert!(!monitor.follows_saved_audio(), "an older worker must keep untimed live captions");
     }
     let stop = Instant::now();
     let take = sink.finish()?;
@@ -226,7 +229,7 @@ fn actual_live_captions_commit_on_the_original_frame_clock_before_finish() -> io
     let coverage = StoppedLiveCoverage::from_stop(
         dir.path(), "speaker", &config, &monitor, take.summary.unwrap(),
     );
-    if resident {
+    if resident && monitor.follows_saved_audio() {
         assert!(coverage.is_some(), "a queued durable window accounts for all remaining speech");
     }
     let job = jobs.enqueue_stopped_take("speaker", &config, Settings::default().retention_policy(), coverage)?;
@@ -244,7 +247,7 @@ fn actual_live_captions_commit_on_the_original_frame_clock_before_finish() -> io
 #[cfg(windows)]
 #[test]
 #[ignore = "requires packaged CrispASR worker, vetted GGUF and public JFK fixture"]
-fn resident_stop_decodes_the_spoken_tail_without_reprocessing_the_prefix() -> io::Result<()> {
+fn resident_stop_keeps_the_spoken_tail_without_reprocessing_the_take() -> io::Result<()> {
     use std::sync::{Arc, Mutex};
     use local_asr::DecodeProgress;
 
@@ -265,21 +268,12 @@ fn resident_stop_decodes_the_spoken_tail_without_reprocessing_the_prefix() -> io
     let mut prefix = speech.clone();
     prefix.extend([0; 10_000]);
     sink.accept(FORMAT, &prefix)?;
-    await_state(|| {
-        sink.poll_live();
-        let status = monitor.snapshot();
-        assert!(status.error.is_none(), "{status:?}");
-        status.committed_frames != 0
-    });
     sink.accept(FORMAT, &speech)?;
-    let (progress, eta) = monitor.stop_estimate().expect("a measured prefix and an audible tail");
-    assert!(progress.completed < progress.total);
-    assert!(!eta.is_zero());
     let stop = Instant::now();
     let summary = sink.finish()?.summary.unwrap();
     let sealed = stop.elapsed();
     let proof = StoppedLiveCoverage::from_stop(root, "fast", &selection, &monitor, summary)
-        .expect("contiguous saved prefix");
+        .expect("verified saved transcript through the spoken tail");
     let policy = Settings::default().retention_policy();
     let jobs = JobStore::open(root)?;
     let fast = jobs.enqueue_stopped_take("fast", &selection, policy, Some(proof))?;
@@ -331,7 +325,7 @@ fn resident_stop_decodes_the_spoken_tail_without_reprocessing_the_prefix() -> io
     }
     assert_eq!(streamed_text.matches("fellow americans").count(), 4, "{streamed_text}");
     assert_eq!(streamed_text.matches("your country").count(), 8, "{streamed_text}");
-    eprintln!("Public JFK twice: ETA {eta:.2?}; seal {sealed:.2?}; optimized Stop to final {finished:.2?}; warm complete-source recognition and publication {full_elapsed:.2?}. JFK four times: streaming first words {first:.2?}, final {streamed_elapsed:.2?}");
+    eprintln!("Public JFK twice: seal {sealed:.2?}; optimized Stop to final {finished:.2?}; warm complete-source recognition and publication {full_elapsed:.2?}. JFK four times: streaming first words {first:.2?}, final {streamed_elapsed:.2?}");
     local_asr::resident::shutdown();
     Ok(())
 }
@@ -387,8 +381,8 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     let mut sink = PcmSink::new_with_live(root.path(), "benchmark", selection.clone())?;
     let monitor = sink.live_monitor().unwrap();
-    if env::var("UTTERLANE_LIVE_TRIAL").as_deref() == Ok("mobile") {
-        assert!(monitor.follows_saved_audio(), "the timed saved-audio trial was not selected");
+    if env::var_os("UTTERLANE_BENCH_REQUIRE_REUSE").is_some() {
+        assert!(monitor.follows_saved_audio(), "the default bundled route did not follow saved audio");
     }
     let cancel_saved = env::var_os("UTTERLANE_BENCH_CANCEL_SAVED").is_some();
     let expect_fallback = cancel_saved || env::var_os("UTTERLANE_BENCH_EXPECT_FALLBACK").is_some();

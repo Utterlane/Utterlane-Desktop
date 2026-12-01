@@ -189,24 +189,29 @@ impl Lease {
         })
     }
 
-    pub(super) fn transcribe(
+    pub(super) fn supports_timed_words(
         &self,
         model: &Path,
         model_file: &File,
-        input: &mut Input<'_>,
-        language: Option<&str>,
         cancel: &Cancellation,
-        observer: Option<DecodeObserver<'_>>,
+        threads: Option<u16>,
+    ) -> Result<bool, AsrError> {
+        let slot = self.open_session(model, model_file, cancel, false, threads)?;
+        Ok(slot.as_ref().and_then(|slot| slot.as_ref())
+            .is_some_and(|session| session.protocol >= TIMED_WORD_PROTOCOL))
+    }
+
+    fn open_session(
+        &self,
+        model: &Path,
+        model_file: &File,
+        cancel: &Cancellation,
         draft: bool,
         threads: Option<u16>,
-        owned: Option<Range<u32>>,
-    ) -> Result<Option<String>, AsrError> {
+    ) -> Result<Option<std::sync::MutexGuard<'static, Option<Session>>>, AsrError> {
         if !self.usable.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let Some(pcm) = request(input).map_err(|e| AsrError::Io("Read resident audio", e))? else {
-            return Ok(None);
-        };
         if !self.active.swap(true, Ordering::AcqRel) {
             ACTIVE.fetch_add(1, Ordering::AcqRel);
         }
@@ -243,7 +248,31 @@ impl Lease {
                 }
             }
         }
-        let session = slot.as_mut().unwrap();
+        Ok(Some(slot))
+    }
+
+    pub(super) fn transcribe(
+        &self,
+        model: &Path,
+        model_file: &File,
+        input: &mut Input<'_>,
+        language: Option<&str>,
+        cancel: &Cancellation,
+        observer: Option<DecodeObserver<'_>>,
+        draft: bool,
+        threads: Option<u16>,
+        owned: Option<Range<u32>>,
+    ) -> Result<Option<String>, AsrError> {
+        if !self.usable.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let Some(pcm) = request(input).map_err(|e| AsrError::Io("Read resident audio", e))? else {
+            return Ok(None);
+        };
+        let Some(mut slot) = self.open_session(model, model_file, cancel, draft, threads)? else {
+            return Ok(None);
+        };
+        let session = slot.as_mut().expect("a session was opened under the lock");
         let owns_frames = owned.is_some();
         if owns_frames && session.protocol < TIMED_WORD_PROTOCOL {
             return Ok(None);

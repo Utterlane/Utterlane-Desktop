@@ -64,17 +64,17 @@ fn stopped_jobs_decode_only_an_eligible_tail_and_keep_the_complete_fallback() {
     let vocabulary = Vocabulary::new(&[("frames".into(), "samples".into())]).unwrap();
     let mut first_proof = None;
     for (id, tail, reuse, reselect, expect) in [
-        ("verified", 0, true, false, "20"),
-        ("uncovered", 1, true, false, "21"),
-        ("tail-needs-context", -1, true, false, "21"),
-        ("tail-overflow", -2, true, false, "21"),
-        ("forced", 0, false, false, "21"),
-        ("reselected", 0, true, true, "21"),
-        ("other-model", 0, true, false, "21"),
-        ("other-language", 0, true, false, "21"),
-        ("other-journal", 0, true, false, "21"),
-        ("replaced-journal", 0, true, false, "21"),
-        ("failed-pass", 1, true, false, "21"),
+        ("verified", 0, true, false, "30"),
+        ("uncovered", 1, true, false, "31"),
+        ("tail-needs-context", -1, true, false, "31"),
+        ("tail-overflow", -2, true, false, "31"),
+        ("forced", 0, false, false, "31"),
+        ("reselected", 0, true, true, "31"),
+        ("other-model", 0, true, false, "31"),
+        ("other-language", 0, true, false, "31"),
+        ("other-journal", 0, true, false, "31"),
+        ("replaced-journal", 0, true, false, "31"),
+        ("failed-pass", 1, true, false, "31"),
     ] {
         fs::write(&model, b"GGUF").unwrap();
         let mut sink = PcmSink::new_with_live(root, id, selection.clone()).unwrap();
@@ -83,7 +83,7 @@ fn stopped_jobs_decode_only_an_eligible_tail_and_keep_the_complete_fallback() {
             sample_rate: 10,
             channels: 1,
         };
-        let mut pcm = [0; 20];
+        let mut pcm = [0; 30];
         pcm[0] = 1000;
         sink.accept(format, &pcm).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -99,7 +99,7 @@ fn stopped_jobs_decode_only_an_eligible_tail_and_keep_the_complete_fallback() {
         }
         sink.accept(format, &[tail]).unwrap();
         let (progress, remaining) = monitor.stop_estimate().expect("live decode already measured");
-        assert_eq!((progress.completed, progress.total), (20, 21));
+        assert_eq!((progress.completed, progress.total), (30, 31));
         assert!(!remaining.is_zero());
         let summary = sink.finish().unwrap().summary.unwrap();
         let mut candidate = StoppedLiveCoverage::from_stop(root, id, &selection, &monitor, summary);
@@ -133,10 +133,10 @@ fn stopped_jobs_decode_only_an_eligible_tail_and_keep_the_complete_fallback() {
             let store = capture_store::Store::open(root).unwrap();
             store.discard(id).unwrap();
             let mut replacement = store.start(id, summary.format).unwrap();
-            replacement.append_pcm(&[42; 20]).unwrap();
+            replacement.append_pcm(&[42; 30]).unwrap();
             replacement.append_pcm(&[0]).unwrap();
             replacement
-                .commit_segment(0, 20, "different journal")
+                .commit_segment(0, 30, "different journal")
                 .unwrap();
             replacement.finish().unwrap();
         }
@@ -160,7 +160,7 @@ fn stopped_jobs_decode_only_an_eligible_tail_and_keep_the_complete_fallback() {
         }
         let result = reopened.run(&job.id, &vocabulary).unwrap();
         let expected = if id == "uncovered" {
-            "20 frames ending in 0 1 frames ending in 1".to_owned()
+            "30 frames ending in 0 1 frames ending in 1".to_owned()
         } else {
             format!("{expect} frames ending in {tail}")
         };
