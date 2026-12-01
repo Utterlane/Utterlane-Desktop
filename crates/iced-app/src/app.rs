@@ -1858,7 +1858,9 @@ impl App {
         let Some(settings) = self.settings else {
             return Task::none();
         };
-        if self.transfer.is_some() || self.model_picker.is_some() || self.prefs.choosing_model_storage() {
+        if self.transfer.is_some() || self.model_picker.is_some() || self.prefs.choosing_model_storage()
+            || self.prefs.model_selection_busy()
+        {
             return Task::none();
         }
         self.model_picker = Some(settings);
@@ -1883,7 +1885,9 @@ impl App {
     }
 
     fn model_task(&mut self, action: ModelAction) -> Task<Message> {
-        if self.transfer.is_some() || self.model_picker.is_some() || self.prefs.choosing_model_storage() {
+        if self.transfer.is_some() || self.model_picker.is_some() || self.prefs.choosing_model_storage()
+            || self.prefs.model_selection_busy()
+        {
             return Task::none();
         }
         let Some(runtime) = &self.runtime else { return Task::none(); };
@@ -2579,25 +2583,31 @@ impl App {
             }
             Message::ModelDone(target, result) => {
                 self.transfer = None;
-                self.prefs.record_transfer(match &result {
-                    Ok(Some(_)) => preferences::TransferStage::Completed,
-                    Ok(None) => preferences::TransferStage::Canceled,
-                    Err(_) => preferences::TransferStage::Failed,
-                });
                 match (target, result) {
                     (ModelTarget::Speaker, Ok(Some(path))) => {
+                        self.prefs.record_transfer(preferences::TransferStage::Completed);
                         self.prefs.set_speaker_model(Some(path.clone()));
                         self.send(Request::SpeakerModel(Some(path.clone())));
                         self.speaker_model = Some(path);
                         self.prefs
                             .observe(&Update::Notice("Verified speaker model selected.".into()));
                     }
-                    (ModelTarget::Speech, Ok(Some(path))) => self.send(Request::SelectSpeechModel(path)),
+                    (ModelTarget::Speech, Ok(Some(path))) => {
+                        if !self.quitting && !self.runtime.as_ref().is_some_and(|runtime| {
+                            runtime.tx.send(Request::SelectSpeechModel(path)).is_ok()
+                        }) {
+                            self.prefs.record_transfer(preferences::TransferStage::Failed);
+                            self.workspace.notice = "Speech settings are unavailable.".into();
+                        }
+                    }
+                    // Copy submitted the request from its worker. Only the controller reply ends setup.
                     (ModelTarget::CheckingCopiedSpeech, Ok(Some(_))) => {}
-                    (_, Ok(None)) => self
-                        .prefs
-                        .observe(&Update::Notice("Model selection canceled.".into())),
+                    (_, Ok(None)) => {
+                        self.prefs.record_transfer(preferences::TransferStage::Canceled);
+                        self.prefs.observe(&Update::Notice("Model selection canceled.".into()));
+                    }
                     (_, Err(reason)) => {
+                        self.prefs.record_transfer(preferences::TransferStage::Failed);
                         self.workspace.notice = reason.clone();
                         self.prefs.observe(&Update::Notice(reason));
                     }

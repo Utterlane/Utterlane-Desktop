@@ -50,6 +50,16 @@ fn model_size(bytes: u64) -> String {
     }
 }
 
+fn local_model_path(path: &std::path::Path) -> Pane<'static> {
+    text(format!("Selected file · {}", path.display()))
+        .size(12)
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        .style(|theme| iced::widget::text::Style {
+            color: Some(pair(theme, color!(0x617088), color!(0xADBAD0))),
+        })
+        .into()
+}
+
 fn pair(theme: &Theme, light: Color, dark: Color) -> Color {
     if theme.extended_palette().is_dark {
         dark
@@ -483,7 +493,7 @@ impl Preferences {
                     hint(format!("{} · Download and verify before selecting.", model_size(entry.bytes))),
                     text(&entry.source).size(12).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                     row![
-                        action("Download and select", Message::ConfirmModelDownload, self.model_controls_enabled()),
+                        action("Download and select", Message::ConfirmModelDownload(entry.id.clone()), self.model_controls_enabled()),
                         action("Cancel", Message::CancelModelImport, true),
                     ].spacing(8).wrap(),
                 ],
@@ -503,12 +513,13 @@ impl Preferences {
                 ],
             );
         }
+        let speech_path = self.model.as_deref().filter(|_| {
+            !self.catalog.iter().any(|entry| !entry.speaker && self.catalog_selected(entry))
+        });
         let current = match (self.writable, self.model.as_deref()) {
-            (None, _) => Some("Waiting for model settings…".into()),
-            (Some(false), _) => Some("Model selection could not be read.".into()),
-            (_, Some(path)) if !self.catalog.iter().any(|entry| !entry.speaker && self.catalog_selected(entry)) =>
-                Some(format!("Custom model selected: {}", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy())),
-            (_, None) => Some("No speech model selected.".into()),
+            (None, _) => Some("Waiting for model settings…"),
+            (Some(false), _) => Some("Model selection could not be read."),
+            (_, None) => Some("No speech model selected."),
             _ => None,
         };
         let mut speech = column![hint("Choose the speech model for new recordings.")];
@@ -518,14 +529,16 @@ impl Preferences {
         let speech = self.catalog_rows(speech, false).push(action(
             "Choose custom speech model…", Message::PickModel, self.model_controls_enabled(),
         ));
+        let speech = if let Some(path) = speech_path {
+            speech.push(local_model_path(path))
+        } else {
+            speech
+        };
         let mut speaker = column![hint("Optional. Adds speaker labels without changing your speech model.")];
         if let Some(path) = self.speaker.as_deref()
             && !self.catalog.iter().any(|entry| entry.speaker && self.catalog_selected(entry))
         {
-            speaker = speaker.push(hint(format!(
-                "Local speaker model selected: {}",
-                path.file_name().unwrap_or(path.as_os_str()).to_string_lossy(),
-            )));
+            speaker = speaker.push(local_model_path(path));
         }
         let speaker = self.catalog_rows(speaker, true).push(action(
             "Choose local speaker model…", Message::PickSpeakerModel, self.model_controls_enabled(),
@@ -657,9 +670,9 @@ impl Preferences {
                 heading("Executable", 14),
                 text(path).size(14),
                 row![
-                    action("Choose external CrispASR…", Message::PickEngine, self.writable == Some(true)),
+                    action("Choose external CrispASR…", Message::PickEngine, self.model_controls_enabled()),
                     action("Use Utterlane’s CrispASR", Message::UseBundledEngine,
-                        self.writable == Some(true) && self.bundled_engine && self.engine.is_some()
+                         self.model_controls_enabled() && self.bundled_engine && self.engine.is_some()
                     ),
                 ].spacing(8).wrap(),
                 hint("Changing engines keeps the selected speech model. Only choose an executable you trust."),

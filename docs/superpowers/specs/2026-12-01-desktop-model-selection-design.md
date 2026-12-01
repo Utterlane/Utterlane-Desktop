@@ -8,7 +8,7 @@ Match the approved Blue Harmony row hierarchy and let people choose a model at a
 
 Use the selection itself instead of a separate pair of import and download actions on every model row. Each speech entry shows a radio control, its name and a human-readable size; the active model also says Selected. Selecting an installed artifact verifies it without network traffic. Selecting a missing artifact shows a confirmation with its name, size, and source. A failed local verification leaves the current selection intact and offers the same confirmation before any replacement download. Cancel and Escape preserve the current selection. Show a transfer or verification status without hiding the selected model behind an optimistic change.
 
-Keep one **Choose custom speech model…** action for compatible local GGUFs, including catalog files chosen outside the app's managed model store. Retain the existing **Use in place / Copy into Utterlane** decision. Speaker labeling stays independent and optional, with its own local-file action and compact selection. No model is downloaded merely by opening Settings.
+Keep one **Choose custom speech model…** action for compatible local GGUFs, including catalog files chosen outside the app's managed model store. An original catalog filename uses the pinned size and hash with either **Use in place** or **Copy into Utterlane**. Other filenames use the usual CrispASR compatibility check. Show the selected external path next to its picker. Keep speech and engine controls unavailable until the controller acknowledges the speech-model selection. Speaker labeling stays independent and optional, with its own local-file action and compact selection. No model is downloaded merely by opening Settings.
 
 ## Verification
 

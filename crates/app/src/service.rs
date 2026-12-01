@@ -114,7 +114,10 @@ pub enum Request {
     SelectEngine(Option<PathBuf>),
     SelectSpeechModel(PathBuf),
     SelectCopiedSpeechModel(tempfile::TempPath, PathBuf),
-    SpeechConfigured(io::Result<SpeechPaths>),
+    SpeechConfigured {
+        result: io::Result<SpeechPaths>,
+        model_selection: bool,
+    },
     Vocabulary(String, String),
     RemoveWord(String),
     Import(Vec<PathBuf>),
@@ -181,6 +184,8 @@ enum SpeechChange {
 }
 
 pub enum Update {
+    #[cfg(any(test, feature = "workspace-ui"))]
+    SpeechModelSelectionFinished { applied: bool },
     #[cfg(any(test, feature = "workspace-ui"))]
     CaptureGeneration(Option<u32>),
     /// Explicit, current-process access only. Contains take identifiers/titles, never transcript previews.
@@ -1259,7 +1264,12 @@ impl Service {
         })
     }
     fn configure_speech(&mut self, paths: SpeechPaths, change: SpeechChange) -> io::Result<()> {
+        let model_selection = matches!(change, SpeechChange::Model);
         if self.configuring || !self.writable {
+            #[cfg(any(test, feature = "workspace-ui"))]
+            if model_selection {
+                self.send(Update::SpeechModelSelectionFinished { applied: false });
+            }
             return Err(problem("Speech selection unavailable or already in progress."));
         }
         self.notice("Checking the local CrispASR selection…");
@@ -1280,7 +1290,10 @@ impl Service {
                 (None, Some(model)) => local_asr::validate_model_file(model),
                 (None, None) => Ok(()),
             };
-            let _ = tx.send(Request::SpeechConfigured(result.map(|_| paths).map_err(io::Error::other)));
+            let _ = tx.send(Request::SpeechConfigured {
+                result: result.map(|_| paths).map_err(io::Error::other),
+                model_selection,
+            });
         }));
         Ok(())
     }
@@ -3075,9 +3088,16 @@ impl Service {
                 model: Some(destination),
                 staged_model: Some(staged),
             }, SpeechChange::Model)?,
-            Request::SpeechConfigured(result) => {
+            Request::SpeechConfigured { result, model_selection } => {
                 self.configuring = false;
-                self.save_speech(result?)?;
+                let result = result.and_then(|paths| self.save_speech(paths));
+                #[cfg(any(test, feature = "workspace-ui"))]
+                if model_selection {
+                    self.send(Update::SpeechModelSelectionFinished { applied: result.is_ok() });
+                }
+                #[cfg(not(any(test, feature = "workspace-ui")))]
+                let _ = model_selection;
+                result?;
             }
             Request::Vocabulary(heard, written) => {
                 let (h, w) = (heard.trim(), written.trim());

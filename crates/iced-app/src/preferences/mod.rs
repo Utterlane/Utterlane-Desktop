@@ -97,7 +97,7 @@ pub enum Message {
     UseBundledEngine,
     PickSpeakerModel,
     ActivateCatalogModel(String),
-    ConfirmModelDownload,
+    ConfirmModelDownload(String),
     ModelStorage(crate::models::Storage),
     CancelModelImport,
     PickNotebook,
@@ -309,8 +309,16 @@ impl Preferences {
     }
 
     pub fn record_transfer(&mut self, stage: TransferStage) {
-        self.model_busy = matches!(stage, TransferStage::Started | TransferStage::Transferring | TransferStage::Verifying);
+        match stage {
+            TransferStage::Started => self.model_busy = true,
+            TransferStage::Transferring | TransferStage::Verifying => {}
+            _ => self.model_busy = false,
+        }
         self.diagnostics.transfer(stage);
+    }
+
+    pub(crate) fn model_selection_busy(&self) -> bool {
+        self.model_busy
     }
 
     pub fn record_failure(&mut self, failure: DiagnosticFailure) {
@@ -325,6 +333,11 @@ impl Preferences {
     pub fn observe(&mut self, update: &Update) {
         self.diagnostics.observe(update);
         match update {
+            Update::SpeechModelSelectionFinished { applied } => self.record_transfer(if *applied {
+                TransferStage::Completed
+            } else {
+                TransferStage::Failed
+            }),
             Update::ArchiveCapability(ready) => self.retention.can_compress = *ready,
             // An unreadable settings file makes the service publish fallback defaults. They do not establish the user's saved consent.
             Update::RetentionPolicy(policy) if self.writable == Some(true) => {
@@ -541,7 +554,9 @@ impl Preferences {
             Message::CancelUiDraft => self.ui_draft = None,
             Message::PickModel => {
                 self.require_write()?;
-                return Ok(Effect::PickModel);
+                if !self.model_selection_busy() {
+                    return Ok(Effect::PickModel);
+                }
             }
             Message::CancelModelImport => {
                 self.cancel_model_import();
@@ -558,11 +573,15 @@ impl Preferences {
             }
             Message::PickEngine => {
                 self.require_write()?;
-                return Ok(Effect::PickEngine);
+                if !self.model_selection_busy() {
+                    return Ok(Effect::PickEngine);
+                }
             }
             Message::UseBundledEngine => {
                 self.require_write()?;
-                return Ok(Effect::Request(Request::SelectEngine(None)));
+                if !self.model_selection_busy() {
+                    return Ok(Effect::Request(Request::SelectEngine(None)));
+                }
             }
             Message::PickSpeakerModel => {
                 self.require_write()?;
@@ -574,9 +593,10 @@ impl Preferences {
                     return Ok(Effect::ActivateCatalogModel(id));
                 }
             }
-            Message::ConfirmModelDownload => {
-                if let Some(id) = self.pending_download.take() {
+            Message::ConfirmModelDownload(id) => {
+                if self.pending_download.as_ref() == Some(&id) && !self.model_selection_busy() {
                     self.require_catalog_entry(&id)?;
+                    self.pending_download = None;
                     return Ok(Effect::DownloadModel(id));
                 }
             }

@@ -125,11 +125,29 @@ pub(crate) fn import_local(
     progress: impl FnMut(Progress),
 ) -> io::Result<AcquiredModel> {
     match &model.kind {
-        LocalKind::CustomSpeech => import_custom(root, &model.path, storage, progress),
+        LocalKind::CustomSpeech => import_speech(MODEL_CATALOG, root, &model.path, storage, progress),
         LocalKind::Speaker => select_speaker_with_storage(
             MODEL_CATALOG, root, &model.path, storage, progress,
         ).map(AcquiredModel::Speaker),
     }
+}
+
+fn import_speech(
+    catalog: &[ModelArtifact],
+    root: &Path,
+    source: &Path,
+    storage: Storage,
+    progress: impl FnMut(Progress),
+) -> io::Result<AcquiredModel> {
+    let file_name = source.file_name().and_then(|name| name.to_str());
+    if let Some(entry) = catalog.iter().find(|entry| {
+        entry.kind == ModelKind::Speech
+            && file_name.is_some_and(|name| name.eq_ignore_ascii_case(entry.filename))
+    }) {
+        let path = import_artifact(root, entry, source, storage, progress)?;
+        return Ok(AcquiredModel::Speech(path));
+    }
+    import_custom(root, source, storage, progress)
 }
 
 fn complete_catalog_selection(
@@ -634,6 +652,38 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(restore_speaker_from(&[FIXTURE], root.path()).unwrap(), Some(selected));
         assert!(!root.path().join("models/catalog.gguf").exists());
+    }
+
+    #[test]
+    fn shared_picker_does_not_treat_a_corrupt_catalog_filename_as_custom() {
+        let app = tempfile::tempdir().unwrap();
+        let entry = MODEL_CATALOG.iter().find(|entry| entry.kind == ModelKind::Speech).unwrap();
+        let source = app.path().join(entry.filename);
+        let bytes = [b"GGUF".as_slice(), &3u32.to_le_bytes(), &1u64.to_le_bytes(), &1u64.to_le_bytes(), b"fixture"].concat();
+        fs::write(&source, &bytes).unwrap();
+        let model = LocalModel { kind: LocalKind::CustomSpeech, path: source };
+
+        assert!(import_local(app.path(), &model, Storage::Reference, |_| {}).is_err());
+        assert!(!app.path().join("models").exists());
+        assert!(import_local(app.path(), &model, Storage::Copy, |_| {}).is_err());
+        assert!(!app.path().join("models").join(entry.filename).exists());
+        assert_eq!(fs::read(&model.path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn shared_picker_verifies_catalog_reference_and_copies_to_the_managed_name() {
+        let app = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let entry = ModelArtifact { kind: ModelKind::Speech, ..FIXTURE };
+        let source = outside.path().join(entry.filename);
+        fs::write(&source, fixture()).unwrap();
+
+        assert!(matches!(import_speech(&[entry], app.path(), &source, Storage::Reference, |_| {}).unwrap(),
+            AcquiredModel::Speech(path) if path == source.canonicalize().unwrap()));
+        assert!(!app.path().join("models").exists());
+        assert!(matches!(import_speech(&[entry], app.path(), &source, Storage::Copy, |_| {}).unwrap(),
+            AcquiredModel::Speech(path) if path == app.path().join("models/catalog.gguf").canonicalize().unwrap()));
+        assert_eq!(fs::read(source).unwrap(), fixture());
     }
 
     #[test]
