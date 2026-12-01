@@ -1,0 +1,19 @@
+# Common pitfalls
+
+Keep this list focused on verified, recurring mistakes. For each entry, record what users see, the mechanism, what to avoid, and how to verify the affected workflow.
+
+## Iced Tiny-Skia: repeated painting on GUI updates
+
+**Symptoms.** On Windows, Utterlane Desktop 0.12.1 showed stepwise waveform motion and slow visible updates when scrolling Home and text fields. Large windows and high display scaling increase the number of pixels the software renderer must paint. Similar software-renderer slowdowns were reported in [Iced #2603](https://github.com/iced-rs/iced/issues/2603) and [Iced #3556](https://github.com/iced-rs/iced/issues/3556); the latter report was on Linux.
+
+**Cause measured in Utterlane.** Tiny-Skia traverses and clips its layer stack for each separate redraw region. On Home it was also painting an opaque window-size background over the identical themed compositor clear. Fragmented redraws and the duplicate background added CPU raster work on the UI thread. The private-desktop probe measured drawing time; it did not reproduce the full reported ⅓–½ second wheel-to-display delay or measure live waveform cadence.
+
+**Prevent recurrence.**
+
+- Set the uniform workspace background through the window theme, as in [`workspace::theme`](crates/iced-app/src/workspace/style.rs). In the [workspace layout](crates/iced-app/src/workspace/chrome.rs), leave that background unpainted. Keep intentional cards, artwork, and overlays; check their redraw cost before introducing another window-size layer.
+- Preserve the [Tiny-Skia compositor patch](crates/iced-app/vendor/iced_tiny_skia/src/window/compositor.rs) through Iced updates until an upstream or replacement renderer passes the same checks. The patch keeps normal region grouping and uses one bounding rectangle when more than four groups remain. A bounding rectangle can cover unchanged pixels, so measure before applying this policy to another renderer or changing the cutoff.
+- Keep waveform sampling and animation scheduling independent of rendering. When scrolling and animation both stutter, measure layout, rasterization, presentation, and visible frame pacing before changing timers.
+
+**Verify GUI changes.** Compare optimized builds on the same display and scaling, in both themes and with a large window. Exercise Home scrolling and a scrollable text field. Where the Iced HUD is available, also exercise its live waveform using approved audio; the macOS AppKit HUD uses a separate renderer. Check for stale pixels or color changes after scrolling, resizing, and changing themes. Measure median and 95th-percentile frame times and check real input on the normal desktop; a private-desktop probe only verifies the rendering portion.
+
+**Reference result.** At a 2274 × 1079 physical-pixel client size, the Windows probe moved Home through 30 controlled offsets per theme and build configuration. Median / p95 raster time changed from **34.2 / 52.3 ms to 22.7 / 35.4 ms** in light mode and **42.7 / 66.9 ms to 23.0 / 35.6 ms** in dark mode. Sampled screenshots were pixel-identical and the maintainer confirmed the test build felt responsive on the normal Windows desktop.

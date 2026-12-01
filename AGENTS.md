@@ -14,6 +14,10 @@ Before starting any task, read [deliberate-differences.md](deliberate-difference
 
 Whenever a human maintainer explicitly makes or approves a strategic decision that introduces, changes or retires a Desktop–Mobile difference, update the list in the same change. State the behavior on each platform and the reason for the difference, when known. At each relevant milestone review, check that the list still reflects those decisions. A proposal, bug or temporary implementation gap is not a deliberate difference; if human approval is unclear, seek confirmation before recording it as policy.
 
+## Mandatory: Read and apply known pitfalls
+
+Before starting any work in this repository, **read [COMMON_PITFALLS.md](COMMON_PITFALLS.md) in full** alongside the core values and deliberate differences. Apply the relevant prevention and verification steps when planning, implementing, reviewing, and testing. Record newly verified recurring pitfalls with their symptoms, cause, prevention, and a way to check for regressions.
+
 ## Interface changes
 
 The production desktop application uses Rust and Iced on Windows, Linux and macOS. Use only CrispASR for local speech recognition, including the intended default Parakeet Ultra. Retain the independent optional speaker-labeling stage. Do not add an alternative transcription runtime for individual Parakeet variants. Select features by the loaded model's capabilities; the approved browser mockup remains a design reference.

@@ -348,7 +348,8 @@ pub fn shell<'a, M: Clone + 'a>(
         container(root)
             .width(Fill)
             .height(Fill)
-            .style(surface(c.bg, c.ink, c.line, 0., 0.)),
+            // The window theme already clears to c.bg; another full-window quad adds work to every damaged region.
+            .style(move |_| container::Style::default().color(c.ink)),
     )
     .into()
 }

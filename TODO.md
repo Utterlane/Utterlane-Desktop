@@ -16,6 +16,8 @@ Use this ledger to decide what may ship. [PRD](PRD.md) defines why each journey 
 
 ## First native checkpoint
 
+- [ ] Compare [Tiny-Skia redraw responsiveness](COMMON_PITFALLS.md#iced-tiny-skia-repeated-painting-on-gui-updates) on native Linux and macOS: large-window Home and text-field scrolling and repaint correctness in both themes. Include live waveform only on platforms where an Iced HUD is available.
+
 - [ ] Qualify the packaged FFmpeg libraries per Desktop target: import 3GP/AMR and 3GP with a video track by reference, isolate a video-only failure in a mixed batch, and verify that 3GP is absent from recording and export, while WAV and M4A/AAC remain the output choices.
 
 - [ ] Test opt-in M4A live History on native Linux and macOS packages. Verify the bundled FFmpeg encode/decode check, Settings in both themes, a fragment written before Stop, and History export and retranscription after relaunch. Check capture responsiveness while encoding and recognition run concurrently; exercise overlapping takes, expiry and discard during finalization, and WAV recovery when the codec fails or Quit interrupts encoding. Compression is available when the local codec passes its check on either OS; native end-to-end verification is pending.
