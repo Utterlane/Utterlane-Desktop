@@ -1505,11 +1505,19 @@ impl Service {
     fn expire_due(&mut self) {
         let now = history::now();
         let mut due = vec![];
+        let mut expired_text = vec![];
         while self.expiries.first().is_some_and(|(end, _)| *end <= now) {
             let (_, id) = self.expiries.pop_first().unwrap();
+            let had_text = self.managed.get(&id).is_some_and(|assets| assets.has_text);
             self.refresh_assets(&id, now);
+            if had_text && self.managed.get(&id).is_none_or(|assets| !assets.has_text) {
+                expired_text.push(id.clone());
+            }
             self.send(Update::HistoryChanged { id: id.clone() });
             due.push(id);
+        }
+        if !expired_text.is_empty() {
+            self.delivery.text_expired(&expired_text, &self.ui, self.copy);
         }
         if !due.is_empty() {
             self.history_entries = None;
@@ -1727,7 +1735,7 @@ impl Service {
     }
 
     fn text_for_action(&self, id: &str, allow_immediate: bool) -> io::Result<String> {
-        if allow_immediate && let Some(jobs) = self.delivery.fallback_groups.get(id) {
+        if allow_immediate && let Some(jobs) = self.delivery.joined_groups.get(id) {
             let mut joined = String::new();
             for (index, job) in jobs.iter().enumerate() {
                 self.completed_job(job)?;
@@ -1761,7 +1769,7 @@ impl Service {
     #[cfg(any(test, feature = "workspace-ui"))]
     fn transcript_deleted(&mut self, id: &str) {
         self.immediate.remove(id);
-        self.delivery.fallback_groups.retain(|group, jobs| group != id && !jobs.iter().any(|job| job == id));
+        self.delivery.joined_groups.retain(|group, jobs| group != id && !jobs.iter().any(|job| job == id));
         if self.catalog.contains_key(id) {
             self.refresh_assets(id, history::now());
         }
@@ -1775,7 +1783,7 @@ impl Service {
 
     #[cfg(any(test, feature = "workspace-ui"))]
     fn delete_transcript(&mut self, id: String) -> io::Result<()> {
-        if self.delivery.fallback_groups.contains_key(&id) {
+        if self.delivery.joined_groups.contains_key(&id) {
             self.transcript_deleted(&id);
             self.send(Update::TranscriptDeleted { id, result: Ok(()) });
             return Ok(());
@@ -1856,7 +1864,7 @@ impl Service {
             queue.push(row);
         }
         #[cfg(any(test, feature = "workspace-ui"))]
-        for (id, jobs) in &self.delivery.fallback_groups {
+        for (id, jobs) in &self.delivery.joined_groups {
             if jobs.iter().all(|job| self.immediate.contains_key(job) || self.managed.get(job).is_some_and(|assets| assets.has_text)) {
                 session.push((id.clone(), format!("Joined takes · {}", jobs.join(" + "))));
             }
@@ -2864,9 +2872,10 @@ impl Service {
                 later,
                 append,
             } => {
-                let before = self.delivery.fallback_groups.len();
+                self.expire_due();
+                let before = self.delivery.joined_groups.len();
                 self.delivery.choose(&earlier, &later, append, &self.ui, self.copy);
-                if self.delivery.fallback_groups.len() != before { self.publish_catalog(); }
+                if self.delivery.joined_groups.len() != before { self.publish_catalog(); }
             }
             Request::NoteDestination(destination) => {
                 if self.capture.is_some() {
@@ -3177,7 +3186,7 @@ impl Service {
                 self.notice(notice);
             }
             Request::Open(id) | Request::OpenQueued(id) => {
-                if queued_result && self.delivery.fallback_groups.contains_key(&id) {
+                if queued_result && self.delivery.joined_groups.contains_key(&id) {
                     let text = self.text_for_action(&id, true)?;
                     self.send(Update::QueuedDetail {
                         #[cfg(any(test, feature = "workspace-ui"))]
@@ -3248,7 +3257,7 @@ impl Service {
                 self.read(ReadRequest::Statistics(entries, self.session_statistics.clone()))?;
             }
             Request::Copy(id) | Request::CopyQueued(id) => {
-                if queued_result && self.delivery.fallback_groups.contains_key(&id) {
+                if queued_result && self.delivery.joined_groups.contains_key(&id) {
                     (self.copy)(&self.text_for_action(&id, true)?)?;
                     self.notice("Transcript copied.");
                     return Ok(());
@@ -3301,7 +3310,7 @@ impl Service {
             }
             Request::Export(id, dest) | Request::ExportQueued(id, dest) => {
                 let text = self.text_for_action(&id, queued_result)?;
-                if !(queued_result && (self.immediate.contains_key(&id) || self.delivery.fallback_groups.contains_key(&id)))
+                if !(queued_result && (self.immediate.contains_key(&id) || self.delivery.joined_groups.contains_key(&id)))
                     && self.note_source(&id).is_none()
                     && dest
                         .extension()

@@ -215,13 +215,27 @@ impl Overlap {
         self.remove(pos)
     }
 
+    #[must_use = "execute released deliveries exactly once"]
+    pub fn expire(&mut self, jobs: &[String]) -> Vec<Delivery> {
+        for job in jobs {
+            if let Some(pos) = self.find_job(job) {
+                self.detach(pos);
+            }
+        }
+        self.release_ready()
+    }
+
     fn remove(&mut self, pos: usize) -> Vec<Delivery> {
+        self.detach(pos);
+        self.release_ready()
+    }
+
+    fn detach(&mut self, pos: usize) {
         self.takes.remove(pos);
         if let Some(successor) = self.takes.get_mut(pos) {
             // Its prompt or consent named the removed take, not the new neighbor.
             successor.link = Link::Separate;
         }
-        self.release_ready()
     }
 
     fn release_ready(&mut self) -> Vec<Delivery> {

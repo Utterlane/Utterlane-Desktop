@@ -42,8 +42,8 @@ pub(super) struct TakeDelivery {
     #[cfg(any(test, feature = "workspace-ui"))]
     home_segments: Option<Receiver<String>>,
     confirmed_jobs: Vec<String>,
-    // Source IDs only: a failed joined delivery must be reconstructible without retaining another copy of private or expiring text.
-    pub(super) fallback_groups: BTreeMap<String, Vec<String>>,
+    // Keep only source IDs so every read still observes the original per-take retention.
+    pub(super) joined_groups: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for TakeDelivery {
@@ -70,7 +70,7 @@ impl TakeDelivery {
             #[cfg(any(test, feature = "workspace-ui"))]
             home_segments: None,
             confirmed_jobs: Vec::new(),
-            fallback_groups: BTreeMap::new(),
+            joined_groups: BTreeMap::new(),
         }
     }
 
@@ -311,6 +311,25 @@ impl TakeDelivery {
         Self::notice(ui, self.dispatch(commands, ui, copy));
     }
 
+    pub(super) fn text_expired(
+        &mut self,
+        jobs: &[String],
+        ui: &Sender<Update>,
+        copy: impl FnMut(&str) -> io::Result<()>,
+    ) {
+        for job in jobs {
+            self.clipboard.remove(job);
+            if self.home_preview.as_deref() == Some(job) {
+                self.clear_home_preview();
+            }
+        }
+        self.joined_groups.retain(|_, members| !members.iter().any(|id| jobs.contains(id)));
+        // Remove all expired members before releasing anyone: detaching one could unblock another.
+        let commands = self.overlap.expire(jobs);
+        self.publish_choices(ui, false);
+        Self::notice(ui, self.dispatch(commands, ui, copy));
+    }
+
     fn notice(ui: &Sender<Update>, message: String) {
         if !message.is_empty() {
             let _ = ui.send(Update::Notice(message.trim_start().to_owned()));
@@ -378,8 +397,8 @@ impl TakeDelivery {
             let (copy_status, copied) = self.copy_automatic(newest, copy_text, &mut copy);
             feedback.push_str(&copy_status);
             let copied_all = copied && authorized.len() == jobs.len();
-            if !copied_all && jobs.len() > 1 {
-                self.fallback_groups
+            if jobs.len() > 1 {
+                self.joined_groups
                     .insert(format!("joined-{}", jobs[0]), jobs.clone());
             }
             if copied {
@@ -594,6 +613,53 @@ mod tests {
             assert!(service.drain_confirmed_jobs().is_empty(), "{ending}");
             assert!(events.try_iter().any(|update| matches!(update, Update::HomeFinal { id, text, copied: false } if id == "take-first" && text == "original\r\n")), "{ending}");
         }
+    }
+
+    #[test]
+    fn successful_append_remains_available_after_a_third_final() {
+        let (ui, _events) = mpsc::channel();
+        let mut service = TakeDelivery::new(no_paste);
+        for id in ["a", "b"] {
+            service.started(id, "Dictation", CaptureOrigin::Home, true, true, &ui);
+        }
+        service.finished("take-a", "one".into(), &ui, no_copy);
+        service.finished("take-b", "two".into(), &ui, no_copy);
+        service.started("c", "Dictation", CaptureOrigin::Home, true, true, &ui);
+        service.finished("take-c", "three".into(), &ui, no_copy);
+        let mut sent = Vec::new();
+        service.choose("1", "2", true, &ui, |text| {
+            sent.push(text.to_owned());
+            Ok(())
+        });
+        assert_eq!(sent, ["one two", "three"]);
+        assert_eq!(service.joined_groups.get("joined-take-a").unwrap(), &["take-a", "take-b"]);
+    }
+
+    #[test]
+    fn expiry_removes_every_expired_word_before_releasing_a_surviving_take() {
+        let (ui, events) = mpsc::channel();
+        let mut service = TakeDelivery::new(no_paste);
+        for id in ["a", "b", "c"] {
+            service.started(id, "Dictation", CaptureOrigin::Home, true, true, &ui);
+        }
+        for (job, text) in [("take-a", "expired A"), ("take-b", "expired B"), ("take-c", "keep C")] {
+            service.finished(job, text.into(), &ui, no_copy);
+        }
+        service.choose("1", "2", true, &ui, no_copy); // Waits for C's choice before dispatch.
+        let mut sent = Vec::new();
+        service.text_expired(&["take-a".into(), "take-b".into()], &ui, |text| {
+            sent.push(text.to_owned());
+            Ok(())
+        });
+        service.choose("2", "3", true, &ui, no_copy);
+        assert_eq!(sent, ["keep C"]);
+        assert_eq!(service.drain_confirmed_jobs(), ["take-c"]);
+        assert!(service.joined_groups.is_empty());
+        let finals: Vec<_> = events.try_iter().filter_map(|event| match event {
+            Update::HomeFinal { text, .. } => Some(text),
+            _ => None,
+        }).collect();
+        assert_eq!(finals, ["keep C"]);
     }
 
     #[test]
