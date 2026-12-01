@@ -18,6 +18,16 @@ const FORMAT: InputFormat = InputFormat {
     channels: 1,
 };
 
+fn jfk_pcm(path: PathBuf) -> io::Result<Vec<i16>> {
+    let wav = fs::read(path)?;
+    let data = wav.windows(4).position(|b| b == b"data").unwrap();
+    let n = u32::from_le_bytes(wav[data + 4..data + 8].try_into().unwrap()) as usize;
+    Ok(wav[data + 8..data + 8 + n]
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect())
+}
+
 fn await_state(mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(80);
     while !ready() {
@@ -103,13 +113,7 @@ fn actual_live_captions_commit_on_the_original_frame_clock_before_finish() -> io
         local_asr::resident::enable();
         assert!(local_asr::resident::available(), "run this fixture beside the packaged worker and engine");
     }
-    let wav = fs::read(path("UTTERLANE_TEST_JFK_WAV"))?;
-    let data = wav.windows(4).position(|b| b == b"data").unwrap();
-    let n = u32::from_le_bytes(wav[data + 4..data + 8].try_into().unwrap()) as usize;
-    let mut pcm: Vec<_> = wav[data + 8..data + 8 + n]
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]))
-        .collect();
+    let mut pcm = jfk_pcm(path("UTTERLANE_TEST_JFK_WAV"))?;
     pcm.extend(std::iter::repeat_n(0, 16_000)); // A genuine quiet boundary, supplied to the same sink a microphone uses.
     pcm.extend_from_within(..); // Keep dictating a second utterance while the first is recognized.
     let dir = tempfile::tempdir()?;
@@ -222,5 +226,73 @@ fn actual_live_captions_commit_on_the_original_frame_clock_before_finish() -> io
     if resident {
         local_asr::resident::shutdown();
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires packaged CrispASR worker, vetted GGUF and public JFK fixture"]
+fn resident_stop_decodes_the_spoken_tail_without_reprocessing_the_prefix() -> io::Result<()> {
+    use std::sync::{Arc, Mutex};
+    use local_asr::DecodeProgress;
+
+    let path = |key| PathBuf::from(env::var_os(key).unwrap());
+    let selection = EngineSelection {
+        executable: path("UTTERLANE_TEST_CRISPASR"),
+        model: path("UTTERLANE_TEST_GGUF"),
+        language: None,
+        resources: Default::default(),
+    };
+    local_asr::resident::enable();
+    assert!(local_asr::resident::available());
+    let speech = jfk_pcm(path("UTTERLANE_TEST_JFK_WAV"))?;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut sink = PcmSink::new_with_live(root, "fast", selection.clone())?;
+    let monitor = sink.live_monitor().unwrap();
+    let mut prefix = speech.clone();
+    prefix.extend([0; 10_000]);
+    sink.accept(FORMAT, &prefix)?;
+    await_state(|| {
+        sink.poll_live();
+        let status = monitor.snapshot();
+        assert!(status.error.is_none(), "{status:?}");
+        status.committed_frames != 0
+    });
+    sink.accept(FORMAT, &speech)?;
+    let (progress, eta) = monitor.stop_estimate().expect("a measured prefix and an audible tail");
+    assert!(progress.completed < progress.total);
+    assert!(!eta.is_zero());
+    let stop = Instant::now();
+    let summary = sink.finish()?.summary.unwrap();
+    let sealed = stop.elapsed();
+    let proof = StoppedLiveCoverage::from_stop(root, "fast", &selection, &monitor, summary)
+        .expect("contiguous saved prefix");
+    let policy = Settings::default().retention_policy();
+    let jobs = JobStore::open(root)?;
+    let fast = jobs.enqueue_stopped_take("fast", &selection, policy, Some(proof))?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let progress = Arc::clone(&seen);
+    let vocabulary = Vocabulary::new(&[]).unwrap();
+    let fast_text = jobs.spawn_with_progress(&fast.id, Vocabulary::new(&[]).unwrap(), None, move |sample| {
+        progress.lock().unwrap().push(sample);
+    })?.join().unwrap()?.raw.to_lowercase();
+    let finished = stop.elapsed();
+    assert_eq!(*seen.lock().unwrap(), [DecodeProgress { completed: 1, total: 1 }], "the fast path did not use whole-file recognition");
+
+    let mut sink = PcmSink::new(root, "full")?;
+    sink.accept(FORMAT, &prefix)?;
+    sink.accept(FORMAT, &speech)?;
+    sink.finish()?;
+    let full = jobs.enqueue_stopped_take("full", &selection, policy, None)?;
+    let baseline = Instant::now();
+    let full_text = jobs.run(&full.id, &vocabulary)?.raw.to_lowercase();
+    let full_elapsed = baseline.elapsed();
+    for text in [&fast_text, &full_text] {
+        assert_eq!(text.matches("fellow americans").count(), 2, "{text}");
+        assert_eq!(text.matches("your country").count(), 4, "{text}");
+    }
+    eprintln!("Public JFK twice: ETA {eta:.2?}; seal {sealed:.2?}; optimized Stop to final {finished:.2?}; warm complete-source recognition and publication {full_elapsed:.2?}");
+    local_asr::resident::shutdown();
     Ok(())
 }

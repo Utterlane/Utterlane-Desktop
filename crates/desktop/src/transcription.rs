@@ -988,7 +988,7 @@ impl JobStore {
             }
             JobSource::Take(take_id) => {
                 // With no Stop proof recognition is mandatory. Report a missing selected engine before accessing the journal, as in the original public retry path.
-                let engine = if manifest.live_coverage.is_none() {
+                let mut engine = if manifest.live_coverage.is_none() {
                     Some(self.engine(&manifest.selection, false)?)
                 } else {
                     None
@@ -1004,14 +1004,37 @@ impl JobStore {
                     (State::Interrupted, _) => Some("Transcribed an interrupted take up to its last saved frame.".into()),
                     _ => None,
                 };
-                let verified = manifest
+                let mut verified = manifest
                     .live_coverage
                     .as_ref()
                     .filter(|proof| proof.matches(&self.root, take_id, &manifest.selection))
-                    .and_then(|proof| proof.verified_text(&mut recovered).ok().flatten());
-                let raw = if let Some(text) = verified {
-                    text
+                    .and_then(|proof| proof.verified_live(&mut recovered).ok().flatten());
+                if let Some(prefix) = verified.as_mut().filter(|prefix| !prefix.tail.is_empty()) {
+                    let decoder = self.engine(&manifest.selection, false)?;
+                    match decoder.transcribe_pcm16(
+                        &prefix.tail, summary.format.sample_rate, summary.format.channels,
+                    ) {
+                        Ok(tail) => {
+                            prefix.text.push(' ');
+                            prefix.text.push_str(tail.trim());
+                        }
+                        Err(local_asr::AsrError::NoTranscript) => {
+                            // A short boundary may need more context. Keep the existing whole-source path for this case.
+                            verified = None;
+                            engine = Some(decoder);
+                        }
+                        Err(error) => return Err(io::Error::other(error)),
+                    }
+                }
+                let raw = if let Some(prefix) = verified {
+                    if let Some(observe) = progress {
+                        observe(JobProgress::Decoder(DecodeProgress { completed: 1, total: 1 }));
+                    }
+                    prefix.text
                 } else {
+                    if let Some(observe) = progress {
+                        observe(JobProgress::Decoder(DecodeProgress::RESET));
+                    }
                     check_take_size(summary)?;
                     let engine = match engine {
                         Some(engine) => engine,

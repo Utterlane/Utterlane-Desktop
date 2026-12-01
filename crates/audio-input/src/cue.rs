@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 const MAX_WAV_BYTES: usize = 1024 * 1024;
 const MAX_SAMPLE_RATE: u32 = 384_000;
 const MAX_START_DELAY: Duration = Duration::from_millis(300);
+const MAX_READY_DELAY: Duration = Duration::from_millis(900);
+const DEVICE_OPEN_BUDGET: Duration = Duration::from_millis(900);
 const OUTPUT_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,7 +36,11 @@ pub fn play(kind: Kind, custom: Option<PathBuf>) {
 /// Dispatch without waiting for the file or audio device. `false` means another cue is using the output and the caller may retry with the same request time. `true` means no retry, not that the cue was audible.
 pub fn try_play(kind: Kind, custom: Option<&Path>, requested: Instant) -> bool {
     let epoch = OUTPUT_EPOCH.load(Ordering::Acquire);
-    if requested.elapsed() >= MAX_START_DELAY || !output_allowed(epoch) {
+    let max_delay = match kind {
+        Kind::Started => MAX_START_DELAY,
+        Kind::Completed => MAX_READY_DELAY,
+    };
+    if requested.elapsed() >= max_delay || !output_allowed(epoch) {
         return true;
     }
     let Some(slot) = PlaybackSlot::claim() else {
@@ -50,7 +56,7 @@ pub fn try_play(kind: Kind, custom: Option<&Path>, requested: Instant) -> bool {
                 .and_then(|path| read_custom(path).ok())
                 .and_then(|bytes| Wav::parse(&bytes).ok().map(Wav::decode))
                 .unwrap_or_else(|| Clip::builtin(kind));
-            play_clip(clip, requested, epoch);
+            play_clip(clip, requested, max_delay, epoch);
         });
     true
 }
@@ -100,10 +106,12 @@ impl Drop for PlaybackSlot {
     }
 }
 
-fn play_clip(clip: Clip, requested: Instant, epoch: u64) -> Option<()> {
-    if requested.elapsed() >= MAX_START_DELAY || !output_allowed(epoch) {
+fn play_clip(clip: Clip, requested: Instant, max_delay: Duration, epoch: u64) -> Option<()> {
+    if requested.elapsed() >= max_delay || !output_allowed(epoch) {
         return None;
     }
+    // A cold endpoint can spend longer opening than the cue may wait behind another cue. Give device setup its own budget.
+    let opening = Instant::now();
     let device = cpal::default_host().default_output_device()?;
     let supported = device.default_output_config().ok()?;
     let config = supported.config();
@@ -129,7 +137,7 @@ fn play_clip(clip: Clip, requested: Instant, epoch: u64) -> Option<()> {
         _ => return None,
     }
     .ok()?;
-    if requested.elapsed() >= MAX_START_DELAY || !output_allowed(epoch) {
+    if opening.elapsed() >= DEVICE_OPEN_BUDGET || !output_allowed(epoch) {
         return None;
     }
     stream.play().ok()?;
@@ -265,7 +273,7 @@ fn tone(time: f32, hz: f32, duration: f32) -> f32 {
     } else {
         (duration - time) / (duration - ATTACK)
     };
-    0.035 * envelope * envelope * (std::f32::consts::TAU * hz * time).sin()
+    0.125 * envelope * envelope * (std::f32::consts::TAU * hz * time).sin()
 }
 
 fn read_custom(path: &Path) -> io::Result<Vec<u8>> {
@@ -563,6 +571,8 @@ mod tests {
         let now = Instant::now();
         assert!(!try_play(Kind::Started, None, now));
         assert!(try_play(Kind::Started, None, now - MAX_START_DELAY));
+        assert!(!try_play(Kind::Completed, None, now - MAX_START_DELAY));
+        assert!(try_play(Kind::Completed, None, now - MAX_READY_DELAY));
     }
 
     #[test]
@@ -579,7 +589,7 @@ mod tests {
                 .iter()
                 .map(|frame| frame[0].abs())
                 .fold(0.0, f32::max);
-            assert!((0.015..0.060).contains(&peak));
+            assert!((0.08..0.20).contains(&peak));
         }
         assert_ne!(started, completed);
     }

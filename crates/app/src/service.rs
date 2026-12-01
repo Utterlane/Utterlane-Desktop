@@ -189,7 +189,7 @@ pub enum Update {
     HomeDiscarded(String),
     HudLive(String, String),
     #[cfg(any(test, feature = "workspace-ui"))]
-    HudFinishing { id: String, caption: String },
+    HudFinishing { id: String, caption: String, estimate: Option<(local_asr::DecodeProgress, Duration)> },
     #[cfg(any(test, feature = "workspace-ui"))]
     HudProgress { id: String, progress: local_asr::DecodeProgress, at: std::time::Instant },
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -568,6 +568,8 @@ pub(crate) fn run_with_platform(
         cue_playback_block: None,
         #[cfg(all(feature = "workspace-ui", not(test)))]
         start_cue_requested: None,
+        #[cfg(all(feature = "workspace-ui", not(test)))]
+        completion_cue_requested: None,
         capture_ready: false,
         #[cfg(test)]
         fixture_routes: VecDeque::new(),
@@ -687,6 +689,8 @@ struct Service {
     cue_playback_block: Option<utterlane_audio_input::cue::PlaybackBlock>,
     #[cfg(all(feature = "workspace-ui", not(test)))]
     start_cue_requested: Option<Instant>,
+    #[cfg(all(feature = "workspace-ui", not(test)))]
+    completion_cue_requested: Option<Instant>,
     workspace: AppData,
     ui: Sender<Update>,
     tx: Sender<Request>,
@@ -960,11 +964,17 @@ impl Capture {
             Self::Fixture(..) => InputStatus::Ready,
         }
     }
+    fn live_monitor(&self) -> Option<utterlane_desktop::live::LiveMonitor> {
+        match self {
+            Self::Durable(take) => take.primary()?.live_monitor(),
+            _ => None,
+        }
+    }
     fn caption(&self) -> Option<(String, String)> {
         match self {
             #[cfg(test)]
             Self::Fixture(..) => None,
-            Self::Durable(t) => Some(live_view(&t.primary()?.live_monitor()?.snapshot())),
+            Self::Durable(_) => Some(live_view(&self.live_monitor()?.snapshot())),
             Self::Lecture(t) => {
                 let view = t.caption();
                 let status = match view.phase {
@@ -1988,6 +1998,7 @@ impl Service {
             (!id.is_empty() && prefs.selection.is_some()).then(|| Update::HudFinishing {
                 id: format!("take-{id}"),
                 caption: handle.caption().map(|(caption, _)| caption).unwrap_or_default(),
+                estimate: handle.live_monitor().and_then(|monitor| monitor.stop_estimate()),
             })
         });
         let key = if preferences.is_some() || discard {
@@ -2214,6 +2225,12 @@ impl Service {
         {
             self.start_cue_requested = None;
         }
+        #[cfg(all(feature = "workspace-ui", not(test)))]
+        if let Some(requested) = self.completion_cue_requested
+            && self.try_cue(utterlane_audio_input::cue::Kind::Completed, requested)
+        {
+            self.completion_cue_requested = None;
+        }
         if self.capture_ready
             && let Some((_, take)) = &mut self.capture
         {
@@ -2242,7 +2259,11 @@ impl Service {
                 Ok(result) => {
                     #[cfg(all(feature = "workspace-ui", not(test)))]
                     if live && !result.corrected.trim().is_empty() && result.recovery_warning.is_none() {
-                        let _ = self.try_cue(utterlane_audio_input::cue::Kind::Completed, Instant::now());
+                        let requested = Instant::now();
+                        // A ready cue can overlap the output tail of a new recording's start sound.
+                        self.completion_cue_requested = (!self.try_cue(
+                            utterlane_audio_input::cue::Kind::Completed, requested,
+                        )).then_some(requested);
                     }
                     #[cfg(not(all(feature = "workspace-ui", not(test))))]
                     let _ = live;
@@ -2363,7 +2384,9 @@ impl Service {
     /// While active, workers expose short snapshots rather than posting every audio block. While idle, sleep until a request or maintenance deadline.
     fn next_tick(&self) -> Option<Duration> {
         #[cfg(all(feature = "workspace-ui", not(test)))]
-        if self.capture.is_some() && (!self.capture_ready || self.start_cue_requested.is_some()) {
+        if (self.capture.is_some() && (!self.capture_ready || self.start_cue_requested.is_some()))
+            || self.completion_cue_requested.is_some()
+        {
             return Some(Duration::from_millis(20));
         }
         if self.capture.is_some()

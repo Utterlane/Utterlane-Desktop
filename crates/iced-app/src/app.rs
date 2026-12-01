@@ -72,7 +72,7 @@ mod shutdown_tests {
         });
         let (updates, receiver) = mpsc::channel();
         let id = String::from("take-test");
-        updates.send(Update::HudFinishing { id: id.clone(), caption: "Last words".into() }).unwrap();
+        updates.send(Update::HudFinishing { id: id.clone(), caption: "Last words".into(), estimate: None }).unwrap();
         updates.send(Update::HudProgress {
             id,
             progress: local_asr::DecodeProgress { completed: 2, total: 4 },
@@ -1228,7 +1228,7 @@ impl App {
                 self.caption = text;
                 self.caption_status = status;
             }
-            Update::HudFinishing { id, caption } => self.hud_finishing.start(id, caption),
+            Update::HudFinishing { id, caption, estimate } => self.hud_finishing.start_estimated(id, caption, estimate),
             Update::HudProgress { id, progress, at } => self.hud_finishing.progress(&id, progress, at),
             Update::HudFinished(id) => self.hud_finishing.finish(&id),
             Update::ImportProgress { id, progress } => {

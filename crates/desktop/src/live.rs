@@ -1,16 +1,16 @@
 //! Best-effort local captions on the source frame clock. Only the capture writer publishes recognized text, after a successful journal commit. This worker never owns the recorder or opens a microphone.
 
 use crate::transcription::EngineSelection;
-use local_asr::{AsrError, Cancellation, CrispAsr};
+use local_asr::{AsrError, Cancellation, CrispAsr, DecodeProgress};
 use std::{
     io,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use utterlane_audio_input::InputFormat;
 
@@ -56,6 +56,8 @@ pub struct LiveStatus {
     pub captured_frames: u64,
     /// Total covered frames, not the end of the latest segment: windows may have been skipped between commits.
     pub committed_frames: u64,
+    /// Smoothed wall-clock inference cost per input frame, excluding idle time and tentative drafts.
+    pub decode_seconds_per_frame: Option<f64>,
     pub skipped_frames: u64,
     /// Includes the current partial window, backlog, active inference and results not yet committed.
     pub pending_frames: u64,
@@ -70,8 +72,6 @@ pub struct LiveMonitor(Arc<MonitorState>);
 struct MonitorState {
     status: Mutex<LiveStatus>,
     selection: Option<EngineSelection>,
-    /// On the same frame clock as the journal; updated by the sole audio consumer before Stop completes.
-    last_nonzero_end: AtomicU64,
     preview_enabled: AtomicBool,
 }
 
@@ -79,7 +79,6 @@ impl LiveMonitor {
     fn new(selection: Option<&EngineSelection>) -> Self {
         Self(Arc::new(MonitorState {
             selection: selection.cloned(),
-            last_nonzero_end: AtomicU64::new(0),
             preview_enabled: AtomicBool::new(false),
             status: Mutex::new(LiveStatus {
                 phase: LivePhase::Preparing,
@@ -89,6 +88,7 @@ impl LiveMonitor {
                 committed_segments: 0,
                 captured_frames: 0,
                 committed_frames: 0,
+                decode_seconds_per_frame: None,
                 skipped_frames: 0,
                 pending_frames: 0,
                 last_skipped: None,
@@ -107,6 +107,32 @@ impl LiveMonitor {
         snapshot.pending_frames =
             snapshot.captured_frames - snapshot.committed_frames - snapshot.skipped_frames;
         snapshot
+    }
+
+    pub fn stop_estimate(&self) -> Option<(DecodeProgress, Duration)> {
+        let status = self.state();
+        let completed = status.committed_frames;
+        let total = status.captured_frames;
+        // A gap in the committed prefix or a failed live route requires complete-source recognition.
+        if completed == 0 || total < completed || status.error.is_some()
+            || status.latest.as_ref().is_none_or(|segment| segment.end_frame != completed)
+        {
+            return None;
+        }
+        let remaining = Duration::try_from_secs_f64(
+            status.decode_seconds_per_frame? * (total - completed) as f64
+        ).ok()?;
+        Some((DecodeProgress { completed, total }, remaining))
+    }
+
+    fn measure_decode(&self, frames: u64, elapsed: Duration) {
+        if frames == 0 || elapsed.is_zero() {
+            return;
+        }
+        let sample = elapsed.as_secs_f64() / frames as f64;
+        let mut state = self.state();
+        let rate = state.decode_seconds_per_frame;
+        state.decode_seconds_per_frame = Some(rate.map_or(sample, |prior| prior * 0.8 + sample * 0.2));
     }
 
     pub(crate) fn has_wordless_decode(&self) -> bool {
@@ -259,15 +285,11 @@ impl Live {
         let silence = hz.saturating_mul(55).div_ceil(100).max(1);
         let start_of_block = end - (pcm.len() / channels) as u64;
         let mut copied = 0;
-        let mut last_nonzero = None;
         let mut frames = self.partial.len() / channels;
         for (i, frame) in pcm.chunks_exact(channels).enumerate() {
             frames += 1;
             let peak = frame.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
             self.has_signal |= peak != 0;
-            if peak != 0 {
-                last_nonzero = Some(start_of_block + i as u64 + 1);
-            }
             self.quiet_frames = if peak <= 256 {
                 self.quiet_frames + 1
             } else {
@@ -342,12 +364,6 @@ impl Live {
             *self.draft.lock().unwrap_or_else(|e| e.into_inner()) = Some(preview);
             self.preview_pending = true;
         }
-        if let Some(end) = last_nonzero {
-            self.monitor
-                .0
-                .last_nonzero_end
-                .store(end, Ordering::Relaxed);
-        }
     }
 
     pub(crate) fn drain(&mut self, mut commit: impl FnMut(&LiveSegment) -> io::Result<()>) {
@@ -391,7 +407,7 @@ impl Live {
         }
     }
 
-    pub(crate) fn draining_can_cover_all_speech(&self) -> bool {
+    pub(crate) fn can_drain_live_prefix(&self) -> bool {
         if self.sender.is_none() || !self.monitor.0.preview_enabled.load(Ordering::Relaxed) {
             return false;
         }
@@ -400,7 +416,6 @@ impl Live {
             && status.worker_running
             && status.error.is_none()
             && status.committed_frames < self.submitted_end
-            && self.monitor.0.last_nonzero_end.load(Ordering::Relaxed) <= self.submitted_end
     }
 
     fn disable(&mut self) {
@@ -475,11 +490,15 @@ fn recognize(
         if !monitor.stage(LivePhase::Recognizing) {
             break;
         }
+        let started = Instant::now();
         let decoded = if window.preview {
             engine.draft_pcm16(&window.pcm, window.format.sample_rate, window.format.channels)
         } else {
             engine.transcribe_pcm16(&window.pcm, window.format.sample_rate, window.format.channels)
         };
+        if !window.preview && decoded.is_ok() {
+            monitor.measure_decode(window.end - window.start, started.elapsed());
+        }
         let segment = |text| LiveSegment { start_frame: window.start, end_frame: window.end, text };
         let outcome = if window.preview {
             Outcome::Preview(decoded.ok().map(segment))
@@ -542,6 +561,8 @@ mod tests {
         assert!(!commit.preview);
         assert_eq!(&commit.pcm[..10], &[1_000; 10]);
         assert_eq!(&commit.pcm[10..], &[0; 10]);
+        live.offer(format, 21, &[1_000]);
+        assert!(live.can_drain_live_prefix(), "an audible tail does not make the queued prefix obsolete");
     }
 
     #[test]
