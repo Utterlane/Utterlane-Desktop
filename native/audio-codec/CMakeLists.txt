@@ -11,6 +11,7 @@ endif()
 target_compile_features(utterlane-audio-codec PRIVATE c_std_11)
 target_compile_definitions(utterlane-audio-codec PRIVATE _FILE_OFFSET_BITS=64 _CRT_SECURE_NO_WARNINGS)
 set(FFMPEG_ROOT "" CACHE PATH "Existing FFmpeg SDK with include/ and lib/")
+option(STAGE_FFMPEG_SOURCE_MANIFEST "Generate a source manifest for the pinned Windows shared SDK" OFF)
 if(FFMPEG_ROOT)
   find_path(AV_INCLUDE libavformat/avformat.h PATHS "${FFMPEG_ROOT}/include" NO_DEFAULT_PATH REQUIRED)
   target_include_directories(utterlane-audio-codec PRIVATE "${AV_INCLUDE}")
@@ -29,10 +30,12 @@ if(FFMPEG_ROOT)
         endif()
         list(APPEND runtime_dlls ${candidates})
       endforeach()
-      add_custom_command(TARGET utterlane-audio-codec POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${runtime_dlls} "$<TARGET_FILE_DIR:utterlane-audio-codec>"
-        VERBATIM)
-      install(FILES ${runtime_dlls} DESTINATION bin)
+      if(NOT STAGE_FFMPEG_SOURCE_MANIFEST)
+        add_custom_command(TARGET utterlane-audio-codec POST_BUILD
+          COMMAND ${CMAKE_COMMAND} -E copy_if_different ${runtime_dlls} "$<TARGET_FILE_DIR:utterlane-audio-codec>"
+          VERBATIM)
+        install(FILES ${runtime_dlls} DESTINATION bin)
+      endif()
     endif()
   endif()
 else()
@@ -47,7 +50,6 @@ elseif(UNIX)
 endif()
 install(TARGETS utterlane-audio-codec RUNTIME DESTINATION bin)
 
-option(STAGE_FFMPEG_SOURCE_MANIFEST "Generate a source manifest for the pinned Windows shared SDK" OFF)
 if(STAGE_FFMPEG_SOURCE_MANIFEST)
   if(NOT runtime_dlls)
     message(FATAL_ERROR "STAGE_FFMPEG_SOURCE_MANIFEST requires Windows, FFMPEG_ROOT and STAGE_FFMPEG_DLLS.")
@@ -55,14 +57,35 @@ if(STAGE_FFMPEG_SOURCE_MANIFEST)
   find_package(Python3 3.11 COMPONENTS Interpreter REQUIRED)
   set(generator "${CMAKE_CURRENT_SOURCE_DIR}/source_manifest.py")
   set(manifest "${CMAKE_CURRENT_BINARY_DIR}/FFmpeg-SOURCE.md")
-  add_custom_command(OUTPUT "${manifest}"
-    COMMAND "${Python3_EXECUTABLE}" "${generator}" --dll-dir "${FFMPEG_ROOT}/bin" --output "${manifest}"
+  set(stage "${CMAKE_CURRENT_BINARY_DIR}/ffmpeg-runtime")
+  foreach(dll IN LISTS runtime_dlls)
+    get_filename_component(name "${dll}" NAME)
+    list(APPEND staged_dlls "${stage}/${name}")
+  endforeach()
+  # Invalidate the previous manifest before updating its DLLs so a failed verification cannot leave a publishable pair.
+  add_custom_command(OUTPUT "${manifest}" ${staged_dlls}
+    COMMAND ${CMAKE_COMMAND} -E rm -f "${manifest}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${stage}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${runtime_dlls} "${stage}"
+    COMMAND "${Python3_EXECUTABLE}" "${generator}" --dll-dir "${stage}" --output "${manifest}"
     DEPENDS "${generator}" "${CMAKE_CURRENT_SOURCE_DIR}/ffmpeg-windows-x64.toml"
       "${CMAKE_CURRENT_SOURCE_DIR}/ffmpeg-windows-x64-sources.json" ${runtime_dlls}
     VERBATIM)
-  add_custom_target(ffmpeg-source-manifest DEPENDS "${manifest}")
+
+  # Use a known worker directory here: referring to TARGET_FILE_DIR from its dependency creates a cycle on CMake 3.18.
+  set(worker_dir "${CMAKE_CURRENT_BINARY_DIR}")
+  get_property(multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+  if(multi_config)
+    set(worker_dir "${worker_dir}/$<CONFIG>")
+  endif()
+  set_target_properties(utterlane-audio-codec PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${worker_dir}")
+  add_custom_target(ffmpeg-source-manifest
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${worker_dir}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${staged_dlls} "${worker_dir}"
+    DEPENDS "${manifest}" ${staged_dlls}
+    VERBATIM)
   add_dependencies(utterlane-audio-codec ffmpeg-source-manifest)
-  install(FILES "${manifest}" DESTINATION bin)
+  install(FILES "${manifest}" ${staged_dlls} DESTINATION bin)
 endif()
 
 include(CTest)

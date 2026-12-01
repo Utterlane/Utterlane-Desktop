@@ -12,6 +12,7 @@ GENERATOR = Path(__file__).resolve().parents[1] / "source_manifest.py"
 DLLS = ("avcodec-62.dll", "avformat-62.dll", "avutil-60.dll", "swresample-6.dll")
 FFMPEG_REVISION = "a" * 40
 RECIPES_REVISION = "b" * 40
+ARCHIVE_SHA256 = "9" * 64
 
 
 class SourceManifestTest(unittest.TestCase):
@@ -29,6 +30,7 @@ class SourceManifestTest(unittest.TestCase):
         self.pin.write_text(
             'release = "build-1"\nversion = "8.1-test"\nvariant = "win64-lgpl-shared-8.1"\n'
             'url = "https://example.org/sdk.zip"\n'
+            f'archive_sha256 = "{ARCHIVE_SHA256}"\n'
             f'ffmpeg_revision = "{FFMPEG_REVISION}"\nbuild_recipes_revision = "{RECIPES_REVISION}"\n'
             "[dll_sha256]\n"
             + "".join(f'"bin/{name}" = "{hashlib.sha256(name.encode()).hexdigest()}"\n' for name in DLLS),
@@ -37,6 +39,7 @@ class SourceManifestTest(unittest.TestCase):
         self.sources = {
             "ffmpeg_revision": FFMPEG_REVISION,
             "build_recipes_revision": RECIPES_REVISION,
+            "archive_sha256": ARCHIVE_SHA256,
             "evidence": [["Build record", "https://example.org/build/1"]],
             "unresolved": ["A dependency was resolved after download."],
             "core_source_url": "https://example.org/source.zip",
@@ -116,6 +119,21 @@ class SourceManifestTest(unittest.TestCase):
         result = self.generate("--dll-dir", self.dll_dir)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Inventory does not match build_recipes_revision", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_inventory_must_match_the_exact_sdk_when_commits_are_the_same(self):
+        self.sources["archive_sha256"] = "8" * 64
+        self.write_inventory()
+        result = self.generate("--dll-dir", self.dll_dir)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Inventory does not match archive_sha256", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_an_invalid_gap_list_cannot_erase_the_coverage_warning(self):
+        self.sources["unresolved"] = None
+        self.write_inventory()
+        result = self.generate("--dll-dir", self.dll_dir)
+        self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.output.exists())
 
 

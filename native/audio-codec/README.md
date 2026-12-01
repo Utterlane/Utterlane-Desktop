@@ -46,7 +46,7 @@ To generate a standalone sidecar for the existing DLL-bearing Windows ZIP, witho
 python native/audio-codec/source_manifest.py --windows-zip <windows-x64.zip> --output FFmpeg-SOURCE.md
 ```
 
-The [source inventory](ffmpeg-windows-x64-sources.json) records the release recipe, upstream revisions, archive hashes and unresolved inputs. Update that inventory together with the SDK pin when qualifying another upstream build. Hash verification identifies the DLL build; it does not verify that all upstream source links still resolve. Keep the existing source archives available until recipients can obtain all required sources independently of them.
+The [source inventory](ffmpeg-windows-x64-sources.json) records the release recipe, upstream revisions, archive hashes and unresolved inputs. Update it together with the exact SDK pin when qualifying another upstream build. To regenerate an older manifest after updating the defaults, pass `--pin` and `--inventory` with the matching files from that build's source history. Hash verification identifies the DLL build; it does not verify that all upstream source links still resolve. Keep the existing source archives available until recipients can obtain all required sources independently of them.
 
 ## Distribution boundary
 

@@ -12,7 +12,7 @@ import zipfile
 
 
 HERE = Path(__file__).resolve().parent
-REVISIONS = ("ffmpeg_revision", "build_recipes_revision")
+INVENTORY_PINS = {"ffmpeg_revision": 40, "build_recipes_revision": 40, "archive_sha256": 64}
 LIBRARIES = {"avcodec", "avformat", "avutil", "swresample"}
 
 
@@ -63,7 +63,8 @@ def upstream_link(url, revision):
 
 
 def render_manifest(pin, inventory, dlls):
-    ffmpeg, recipes = (pin[key] for key in REVISIONS)
+    ffmpeg = pin["ffmpeg_revision"]
+    recipes = pin["build_recipes_revision"]
     recipe_root = f"https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/{recipes}"
     lines = [
         "# FFmpeg source manifest",
@@ -76,7 +77,7 @@ def render_manifest(pin, inventory, dlls):
         f"- [FFmpeg source at `{ffmpeg}`](https://github.com/FFmpeg/FFmpeg/tree/{ffmpeg})",
         f"- [FFmpeg-Builds recipes at `{recipes}`]({recipe_root})",
         f"- [Utterlane source ZIP, including both source tarballs and Windows build instructions]({inventory['core_source_url']})",
-        f"- [Upstream SDK binary for identification only]({pin['url']})",
+        f"- [Upstream SDK binary for identification]({pin['url']}) — SHA-256 `{pin['archive_sha256']}`",
         "",
         f"For the original build, select `{pin['variant']}` in the pinned recipes. The distributed Windows ZIP records the actual FFmpeg configuration in `licenses/FFmpeg-build.txt` and carries the LGPL text and third-party notices.",
         "",
@@ -133,9 +134,12 @@ def main():
         with args.pin.open("rb") as source:
             pin = tomllib.load(source)
         inventory = json.loads(args.inventory.read_text(encoding="utf-8"))
-        for revision in REVISIONS:
-            if pin[revision] != inventory[revision] or not re.fullmatch(r"[a-f0-9]{40}", pin[revision]):
-                raise ValueError(f"Inventory does not match {revision} in the SDK pin")
+        for field, hex_length in INVENTORY_PINS.items():
+            if pin[field] != inventory[field] or not re.fullmatch(rf"[a-f0-9]{{{hex_length}}}", pin[field]):
+                raise ValueError(f"Inventory does not match {field} in the SDK pin")
+        gaps = inventory["unresolved"]
+        if not isinstance(gaps, list) or not all(isinstance(item, str) and item.strip() for item in gaps):
+            raise ValueError("Inventory unresolved inputs must be a list of non-empty strings")
         dlls = expected_dlls(pin)
         inputs = [args.pin, args.inventory]
         if args.windows_zip is not None:

@@ -1,6 +1,7 @@
 {
   "ffmpeg_revision": "8524289d26289716f667e3386378a02c69272332",
   "build_recipes_revision": "c749f2e6531ef8ff4b83c5babe7af739d5243aa6",
+  "archive_sha256": "f20d214787c8032f8f5427e88363e4dec0eb9d41307f34c016a1c76ac466a8fe",
   "core_source_url": "https://github.com/lrq3000/Utterlane-Desktop/releases/download/v0.13.3/Utterlane-Desktop-0.13.3-source.zip",
   "evidence": [
     [
@@ -12,6 +13,10 @@
       "https://github.com/FFmpeg-Builds/FFmpeg-Builds/actions/runs/46260733221/job/141344465619"
     ],
     [
+      "Original download-stage artifact: all 90 retained snapshot SHA-256 values match (temporary evidence)",
+      "https://github.com/FFmpeg-Builds/FFmpeg-Builds/actions/runs/46260733221/artifacts/15309713364"
+    ],
+    [
       "Upstream rav1e lockfile before the build-time update",
       "https://github.com/xiph/rav1e/blob/31435de9d76fddd38f6dcc31d4014574cebb2092/Cargo.lock"
     ],
@@ -21,7 +26,6 @@
     ]
   ],
   "unresolved": [
-    "The retained archive digests describe the snapshots distributed with 0.13.3. Those were taken from the November 30 workflow with the same recipe revision. All 84 download-stage paths in the November 29 Windows variant log match by name; the hash in each path identifies the download recipe, not its resulting source bytes.",
     "The Windows build enabled rav1e. Its recipe runs `cargo update cc` after downloading the archived snapshot. The November 29 job reused a cached rav1e layer and does not report the resulting lockfile. The upstream lockfile linked above records the pre-update state.",
     "The upstream coordinates and lockfile links have not been verified to reproduce the complete set of sources used by the distributed DLLs independently of the archived inputs."
   ],
