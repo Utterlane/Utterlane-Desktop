@@ -328,6 +328,7 @@ pub enum Message {
     OpenQueued(String),
     OpenOriginal(String),
     OriginalOpened(String, Result<(), String>),
+    AboutLinkOpened(Result<(), String>),
     SessionResults(bool),
     CopyDetail,
     SaveDetail,
@@ -2119,6 +2120,9 @@ impl App {
             }
             Message::Preferences(msg) => match self.prefs.update(msg, &self.root) {
                 Ok(preferences::Effect::None) => {}
+                Ok(preferences::Effect::OpenAboutLink(link)) => {
+                    return Task::perform(original::open_about_link(link), Message::AboutLinkOpened);
+                }
                 Ok(preferences::Effect::SetSystemStartup(enabled)) => {
                     self.prefs.set_system_startup(launch::set_system_startup(enabled));
                 }
@@ -2389,6 +2393,11 @@ impl App {
                 }
             }
             Message::OriginalOpened(_, Ok(())) => {}
+            Message::AboutLinkOpened(result) => {
+                if let Err(reason) = result {
+                    self.prefs.observe(&Update::Notice(reason));
+                }
+            }
             Message::SessionResults(open) => self.viewing_session = open,
             Message::CopyDetail => {
                 if let Some(d) = &self.detail {
