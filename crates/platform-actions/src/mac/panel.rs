@@ -129,6 +129,7 @@ pub struct MacHudPanel {
     elapsed: Retained<NSTextField>,
     progress: progress::Progress,
     laid_out_progress: Cell<bool>,
+    laid_out_elapsed: Cell<bool>,
     // AppKit controls do not retain their action target.
     _target: Retained<ButtonTarget>,
     positioned: bool,
@@ -226,6 +227,7 @@ impl MacHudPanel {
             elapsed,
             progress,
             laid_out_progress: Cell::new(false),
+            laid_out_elapsed: Cell::new(false),
             _target: target,
             positioned: false,
         })
@@ -243,12 +245,11 @@ impl MacHudPanel {
     }
 
     pub fn set_recording_elapsed(&self, text: Option<&str>, scale: f64) -> io::Result<()> {
-        let was_hidden = self.elapsed.isHidden();
         if let Some(text) = text {
             self.elapsed.setStringValue(&NSString::from_str(text));
         }
         self.elapsed.setHidden(text.is_none());
-        if was_hidden != text.is_none() && self.window.isVisible() {
+        if self.laid_out_elapsed.get() != text.is_some() && self.window.isVisible() {
             self.resize(scale)?;
         }
         Ok(())
@@ -369,6 +370,7 @@ impl MacHudPanel {
             ));
         }
         self.laid_out_progress.set(progress_height > 0.);
+        self.laid_out_elapsed.set(!self.elapsed.isHidden());
         Ok(())
     }
 
