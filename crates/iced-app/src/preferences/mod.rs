@@ -96,8 +96,8 @@ pub enum Message {
     PickCue(utterlane_controller::service::capture_preferences::CueKind),
     UseBundledEngine,
     PickSpeakerModel,
-    DownloadModel(String),
-    ImportModel(String),
+    ActivateCatalogModel(String),
+    ConfirmModelDownload,
     ModelStorage(crate::models::Storage),
     CancelModelImport,
     PickNotebook,
@@ -132,8 +132,8 @@ pub enum Effect {
     PickEngine,
     PickCue(utterlane_controller::service::capture_preferences::CueKind),
     PickSpeakerModel,
+    ActivateCatalogModel(String),
     DownloadModel(String),
-    ImportModel(String),
     ImportLocal(crate::models::LocalModel, crate::models::Storage),
     Rebind(Shortcut, Chord),
     PickNotebook,
@@ -190,7 +190,10 @@ pub struct Preferences {
     rebinding_available: bool,
     hotkey: Option<hotkeys::Edit>,
     catalog: Vec<CatalogEntry>,
+    catalog_directory: Option<PathBuf>,
     pending_model: Option<crate::models::LocalModel>,
+    pending_download: Option<String>,
+    model_busy: bool,
     speaker: Option<PathBuf>,
     notice: String,
     error: Option<String>,
@@ -251,17 +254,34 @@ impl Preferences {
         self.catalog = catalog;
     }
 
+    pub(crate) fn set_catalog_directory(&mut self, directory: Option<PathBuf>) {
+        self.catalog_directory = directory;
+    }
+
+    fn catalog_selected(&self, entry: &CatalogEntry) -> bool {
+        let selected = if entry.speaker { &self.speaker } else { &self.model };
+        selected.as_ref().zip(self.catalog_directory.as_ref())
+            .is_some_and(|(path, dir)| path.parent() == Some(dir.as_path()) && path.file_name() == Some(entry.filename.as_ref()))
+    }
+
+    pub(crate) fn offer_model_download(&mut self, id: String) {
+        if self.section == Section::Models && self.require_catalog_entry(&id).is_ok() {
+            self.pending_download = Some(id);
+        }
+    }
+
     pub(crate) fn offer_model_storage(&mut self, model: crate::models::LocalModel) {
         self.show(Section::Models);
         self.pending_model = Some(model);
     }
 
     pub(crate) fn cancel_model_import(&mut self) -> bool {
-        self.pending_model.take().is_some()
+        let had_download = self.pending_download.take().is_some();
+        self.pending_model.take().is_some() || had_download
     }
 
     pub(crate) fn choosing_model_storage(&self) -> bool {
-        self.pending_model.is_some()
+        self.pending_model.is_some() || self.pending_download.is_some()
     }
 
     pub fn has_speech_engine(&self) -> bool {
@@ -289,6 +309,7 @@ impl Preferences {
     }
 
     pub fn record_transfer(&mut self, stage: TransferStage) {
+        self.model_busy = matches!(stage, TransferStage::Started | TransferStage::Transferring | TransferStage::Verifying);
         self.diagnostics.transfer(stage);
     }
 
@@ -547,13 +568,17 @@ impl Preferences {
                 self.require_write()?;
                 return Ok(Effect::PickSpeakerModel);
             }
-            Message::DownloadModel(id) => {
+            Message::ActivateCatalogModel(id) => {
                 self.require_catalog_entry(&id)?;
-                return Ok(Effect::DownloadModel(id));
+                if !self.model_busy && !self.choosing_model_storage() {
+                    return Ok(Effect::ActivateCatalogModel(id));
+                }
             }
-            Message::ImportModel(id) => {
-                self.require_catalog_entry(&id)?;
-                return Ok(Effect::ImportModel(id));
+            Message::ConfirmModelDownload => {
+                if let Some(id) = self.pending_download.take() {
+                    self.require_catalog_entry(&id)?;
+                    return Ok(Effect::DownloadModel(id));
+                }
             }
             Message::PickNotebook | Message::PickFolder => {
                 self.require_editable_capture()?;

@@ -202,6 +202,14 @@ fn key_button<'a, M: Clone + 'a>(
     })
 }
 
+/// Give pointer-only choice controls the same keyboard focus and activation as command buttons.
+pub(crate) fn keyboard_choice<'a, M: Clone + 'a>(
+    control: Element<'a, M>,
+    action: Option<M>,
+) -> Element<'a, M> {
+    Element::new(KeyButton { inner: control, action, ring: None, id: None })
+}
+
 impl<M: Clone> Widget<M, Theme, Renderer> for KeyButton<'_, M> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<Focus>()
@@ -260,6 +268,9 @@ impl<M: Clone> Widget<M, Theme, Renderer> for KeyButton<'_, M> {
         shell: &mut Shell<'_, M>,
         viewport: &Rectangle,
     ) {
+        if self.action.is_none() {
+            return;
+        }
         let focus = tree.state.downcast_mut::<Focus>();
         if let Event::Keyboard(iced::keyboard::Event::KeyPressed {
             key,
@@ -348,6 +359,9 @@ impl<M: Clone> Widget<M, Theme, Renderer> for KeyButton<'_, M> {
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
+        if self.action.is_none() {
+            return mouse::Interaction::None;
+        }
         self.inner.as_widget().mouse_interaction(
             &tree.children[0],
             layout,

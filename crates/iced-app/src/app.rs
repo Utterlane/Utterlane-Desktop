@@ -346,6 +346,7 @@ pub enum Message {
     LabelsReady(String, Result<Vec<local_asr::SpeakerSegment>, String>),
     ModelProgress(models::Progress),
     ModelDone(ModelTarget, Result<Option<PathBuf>, String>),
+    ModelDownloadOffered(String, window::Id),
     LocalModelPicked(window::Id, Option<models::LocalModel>),
 }
 
@@ -434,6 +435,7 @@ pub struct Detail {
 }
 
 enum ModelAction {
+    Activate(String, window::Id),
     Download(String),
     Import(models::LocalModel, models::Storage),
 }
@@ -687,6 +689,7 @@ impl App {
             workspace.notice = format!("Could not open the local workspace settings: {err}");
         }
         prefs.set_model_catalog(models::catalog());
+        prefs.set_catalog_directory(models::models_directory(&root).ok());
         let load_speaker = if runtime.is_some() {
             let dir = root.clone();
             Task::perform(
@@ -1862,7 +1865,6 @@ impl App {
         window::run(settings, move |parent| {
                 let title = match &kind {
                     models::LocalKind::CustomSpeech => "Choose custom speech model",
-                    models::LocalKind::Catalog(_) => "Import matching local model",
                     models::LocalKind::Speaker => "Choose optional speaker model",
                 };
                 let dialog = rfd::AsyncFileDialog::new()
@@ -1899,6 +1901,11 @@ impl App {
                     let _ = tx.try_send(p);
                 };
                 let acquired = match action {
+                    ModelAction::Activate(id, settings) => match models::activate_installed(&dir, &id, progress) {
+                        Ok(Some(model)) => Ok(model),
+                        Ok(None) => return Message::ModelDownloadOffered(id, settings),
+                        Err(error) => Err(error),
+                    },
                     ModelAction::Download(id) => models::download_model(&dir, &id, progress),
                     ModelAction::Import(model, storage) => models::import_local(&dir, &model, storage, progress),
                 };
@@ -1913,9 +1920,9 @@ impl App {
                     }
                     Err(error) => (ModelTarget::Speech, Err(error)),
                 };
-                (target, result.map_err(|e| e.to_string()))
+                Message::ModelDone(target, result.map_err(|e| e.to_string()))
             },
-            |(target, result)| Message::ModelDone(target, result),
+            std::convert::identity,
         )
     }
 
@@ -2211,11 +2218,13 @@ impl App {
                 Ok(preferences::Effect::PickSpeakerModel) => {
                     return self.pick_local_model(models::LocalKind::Speaker);
                 }
+                Ok(preferences::Effect::ActivateCatalogModel(id)) => {
+                    if let Some(settings) = self.settings {
+                        return self.model_task(ModelAction::Activate(id, settings));
+                    }
+                }
                 Ok(preferences::Effect::DownloadModel(id)) => {
                     return self.model_task(ModelAction::Download(id));
-                }
-                Ok(preferences::Effect::ImportModel(id)) => {
-                    return self.pick_local_model(models::LocalKind::Catalog(id));
                 }
                 Ok(preferences::Effect::ImportLocal(model, storage)) => {
                     return self.model_task(ModelAction::Import(model, storage));
@@ -2592,6 +2601,14 @@ impl App {
                         self.workspace.notice = reason.clone();
                         self.prefs.observe(&Update::Notice(reason));
                     }
+                }
+            }
+            Message::ModelDownloadOffered(id, settings) => {
+                self.transfer = None;
+                self.prefs.record_transfer(preferences::TransferStage::AwaitingDownload);
+                self.prefs.observe(&Update::Notice(String::new()));
+                if self.settings == Some(settings) && !self.quitting {
+                    self.prefs.offer_model_download(id);
                 }
             }
         }

@@ -513,20 +513,23 @@ fn only_explicit_catalog_actions_request_a_transfer_and_speaker_selection_is_sep
     ));
     assert!(
         prefs
-            .update(Message::DownloadModel("removed-id".into()), root)
+            .update(Message::ActivateCatalogModel("removed-id".into()), root)
             .is_err()
     );
     assert!(
-        matches!(prefs.update(Message::DownloadModel("speaker-q8".into()), root).unwrap(), Effect::DownloadModel(id) if id == "speaker-q8")
+        matches!(prefs.update(Message::ActivateCatalogModel("speaker-q8".into()), root).unwrap(),
+            Effect::ActivateCatalogModel(id) if id == "speaker-q8"),
     );
+    assert!(matches!(prefs.update(Message::ConfirmModelDownload, root).unwrap(), Effect::None));
+    prefs.offer_model_download("speaker-q8".into());
+    assert!(prefs.cancel_model_import());
+    assert!(matches!(prefs.update(Message::ConfirmModelDownload, root).unwrap(), Effect::None));
+    prefs.offer_model_download("speaker-q8".into());
     assert!(
-        prefs
-            .update(Message::ImportModel("removed-id".into()), root)
-            .is_err()
+        matches!(prefs.update(Message::ConfirmModelDownload, root).unwrap(),
+            Effect::DownloadModel(id) if id == "speaker-q8"),
     );
-    assert!(
-        matches!(prefs.update(Message::ImportModel("speaker-q8".into()), root).unwrap(), Effect::ImportModel(id) if id == "speaker-q8")
-    );
+    assert!(matches!(prefs.update(Message::ConfirmModelDownload, root).unwrap(), Effect::None));
     assert!(prefs.speaker.is_none() && prefs.model.is_none());
 }
 
