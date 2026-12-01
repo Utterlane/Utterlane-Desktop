@@ -33,4 +33,4 @@ The maintainer approved both optimizations and requested a single normal applica
 
 - [x] In `crates/desktop/tests/live.rs`, assert that a normal bundled launch enters the timed route with no profile flags. In `crates/desktop/src/live.rs`, assert that the ordinary fallback recognizes a 150 ms quiet cut after at least 3 s of audio. Observe both assertions fail on the trial build.
 - [x] Remove the runtime trial controls, negotiate timing on the recognition worker, and keep the same monitor if a missing capability requires switching to the existing short-pause scheduler. Exercise with both matching and older workers.
-- [ ] Run affected Desktop, controller and Iced checks, plus approved PCM with the ordinary launch path. Stage a single Windows executable with the matching worker, without comparison launchers or optional FFmpeg. Verify the archive and record the precise platform limits.
+- [x] Run affected Desktop, controller and Iced checks, plus approved PCM with the ordinary launch path. Stage a single Windows executable with the matching worker, without comparison launchers or optional FFmpeg. Verify the archive and record the precise platform limits.
