@@ -1,0 +1,21 @@
+# Port Mobile's live recognition pipeline
+
+Give Desktop a bounded, incremental CrispASR path that does not need a quiet join to publish previously recognized speech. Match Mobile's 3–10 second owned windows, one second of context on each side, short quiet-cut rule, and timestamp ownership of complete words for compatible decoders. Treat missing or inconsistent native timing as unavailable; use the existing complete-source fallback without publishing speculative text as final. Keep capture, its original source clock, the 500 ms capture tail, and the optional speaker-label stage independent.
+
+Mobile reads audio by offset from its saved recording. Reuse Desktop's existing acknowledged PCM parts and follower instead of storing an unbounded in-memory queue or repeatedly rescanning the journal. Make the recognition and archival readers independent. At explicit Stop, finish the outstanding recognition and final short window after releasing input; discard and Quit must still cancel promptly. Older workers still support ordinary recognition. The experimental timed path needs a matching worker and falls back to full saved audio when it cannot obtain a trustworthy join or timing.
+
+Verify overlap with exact interval and word-ownership checks, late or unavailable timing, missing native capability, speaker-independent capture, a stalled recognizer and concurrent archival. Benchmark genuinely gap-free and ordinary paced public speech, check audio and missing or duplicate words, and separate remaining ASR from any other Stop delay. Afterward, audit Mobile's remaining live and speaker optimization paths against Desktop; document reusable gains, platform-specific choices, and evidence still needed.
+
+## Windows preview evidence
+
+The earlier [live inference trial](2026-12-01-live-inference-trial-design.md#reproduce-the-comparison) pins the model, CPU DLL, public fixtures and feed commands. For timestamp ownership set `UTTERLANE_LIVE_TRIAL=mobile` and `UTTERLANE_BENCH_REQUIRE_REUSE=1`. Read elapsed times from the end of the synthetic PCM feed. The controlled feed exercises production journal, live recognition and final jobs; it does not drive the controller's 500 ms capture tail or automation of the HUD.
+
+| Same fixture and model | Default Desktop reference | Earlier short-pause trial | Timestamp-owned saved PCM |
+| --- | ---: | ---: | ---: |
+| 299.92 s continuous English, feed-end to final | 57.33 s, replay | 1.47 s, no replay | 2.96 s, no replay |
+| 50.90 s bilingual, feed-end to final | 9.19 s, replay | 0.82 s, no replay | 1.69 s, no replay |
+| Bilingual normalized word errors (140 reference words) | 8 (5.71%) | 10 (7.14%) | 7 (5.00%) |
+
+Both owned runs verified sample-identical PCM. The English run retained all 1,326 words in reference order (78 complete phrases). At Stop, 280.00 s was committed and 19.92 s awaited a join or inference. First durable text arrived at 23.48 s in the measured run with drafts suppressed; the preview subsequently enabled a tentative display of each decoded window without an extra inference request. The bilingual owned result had zero substitutions, two deletions and five insertions. These are individual runs, not a latency distribution or an accuracy claim about new speakers. The short-pause path is still useful for quick initial captions where its quiet cuts work.
+
+In the unpaced witness, 49.99 s of English arrived before any segment committed. The initial independent-threshold implementation recovered the backlog but duplicated five words: adjacent estimates assigned the same word to opposite sides of the cut. Native complete words and one shared overlap cut yielded all 221 words in the expected order, preserved the PCM, and did not replay the take. An accelerated input deliberately leaves a much larger Stop backlog than paced speech. A separate cancellation witness sealed the same accelerated input in 0.70 s and recovered all 221 words through the normal complete-source path. The earlier unstructured worker negotiated its ordinary protocol and also recovered all 221 words through fallback. Neither control qualified the native microphone, the full Discard/Quit gesture, or a timed worker and encoder running together.

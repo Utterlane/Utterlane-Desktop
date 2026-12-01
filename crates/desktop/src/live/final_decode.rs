@@ -4,6 +4,7 @@ use crate::transcription::{EngineSelection, ImportVersion};
 use capture_store::{Record, Recovered, State, Summary, Tail};
 use serde::{Deserialize, Serialize};
 use std::{io, path::Path};
+use std::sync::atomic::Ordering;
 
 /// Bound the amount of PCM copied into memory for the fast path (2 MiB).
 pub(super) const MAX_TAIL_SAMPLES: u64 = 1_048_576;
@@ -28,6 +29,8 @@ pub struct StoppedLiveCoverage {
     checked_joins: bool,
     #[serde(default = "default_quiet_join_ms")]
     quiet_join_ms: u16,
+    #[serde(default)]
+    timestamp_owned: bool,
 }
 
 fn default_quiet_join_ms() -> u16 {
@@ -46,8 +49,14 @@ impl StoppedLiveCoverage {
             return None;
         }
         let status = monitor.snapshot();
+        let timestamp_owned = monitor.0.timestamp_owned.load(Ordering::Relaxed);
         // Keep a quiet prefix even when subsequent tentative or committed windows crossed a hard boundary; the original samples after it still go to the final decoder.
         let end = monitor.reusable_frames(&status)?;
+        if timestamp_owned
+            && (!monitor.0.timestamp_eof.load(Ordering::Relaxed) || end != journal.frames)
+        {
+            return None;
+        }
         let possible = status.phase == LivePhase::Stopped
             && status.error.is_none()
             && status.pending_frames == 0
@@ -67,8 +76,9 @@ impl StoppedLiveCoverage {
             segments: journal.segments,
             decoded_end: end,
             // Older readers ignore the new duration. A false legacy flag forces their conservative full decode.
-            checked_joins: monitor.0.tuning.quiet_join_ms() == DEFAULT_QUIET_JOIN_MS,
+            checked_joins: !timestamp_owned && monitor.0.tuning.quiet_join_ms() == DEFAULT_QUIET_JOIN_MS,
             quiet_join_ms: monitor.0.tuning.quiet_join_ms(),
+            timestamp_owned,
         })
     }
 
@@ -82,10 +92,15 @@ impl StoppedLiveCoverage {
     /// Validate the complete committed prefix and preserve every unprocessed sample in the bounded suffix. Only exact digital zero in every channel can skip decoding that suffix.
     pub(crate) fn verified_live(&self, take: &mut Recovered) -> io::Result<Option<VerifiedLive>> {
         let summary = take.summary();
-        if !matches!(
+        let valid_join_proof = if self.timestamp_owned {
+            !self.checked_joins && self.decoded_end == self.frames
+        } else {
+            matches!(
             (self.checked_joins, self.quiet_join_ms),
             (true, DEFAULT_QUIET_JOIN_MS) | (false, SHORT_QUIET_JOIN_MS)
-        )
+            )
+        };
+        if !valid_join_proof
             || summary.state != State::Completed
             || summary.tail != Tail::Clean
             || summary.frames != self.frames
@@ -135,13 +150,15 @@ impl StoppedLiveCoverage {
                     text,
                 } if covered && start_frame < self.decoded_end => {
                     let text = text.trim();
-                    covered =
-                        start_frame == text_end && end_frame > start_frame && end_frame <= self.decoded_end && !text.is_empty();
+                    covered = start_frame == text_end && end_frame > start_frame && end_frame <= self.decoded_end
+                        && (!text.is_empty() || self.timestamp_owned);
                     if covered {
-                        if !raw.is_empty() {
-                            raw.push(' ');
+                        if !text.is_empty() {
+                            if !raw.is_empty() {
+                                raw.push(' ');
+                            }
+                            raw.push_str(text);
                         }
-                        raw.push_str(text);
                         text_end = end_frame;
                     }
                 }
@@ -153,7 +170,7 @@ impl StoppedLiveCoverage {
         if silent {
             tail.clear();
         }
-        Ok((covered && text_end == self.decoded_end && audio_end == self.frames
+        Ok((covered && !raw.is_empty() && text_end == self.decoded_end && audio_end == self.frames
             && (silent || (quiet_boundary && tail.len() as u64 == tail_samples)))
             .then_some(VerifiedLive { text: raw, tail }))
     }

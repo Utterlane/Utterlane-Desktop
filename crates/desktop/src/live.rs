@@ -51,6 +51,10 @@ impl LiveTuning {
 
 mod final_decode;
 pub(crate) mod final_stream;
+mod owned_live;
+mod owned_seam;
+mod owned_windows;
+pub(crate) use owned_live::OwnedLive;
 pub use final_decode::StoppedLiveCoverage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +124,9 @@ struct MonitorState {
     /// Once a committed join crosses continuous speech, keep only the prefix preceding that join.
     unsafe_join: AtomicBool,
     quiet_prefix: std::sync::atomic::AtomicU64,
+    timestamp_owned: AtomicBool,
+    timestamp_eof: AtomicBool,
+    timestamp_cancel: Mutex<Option<Cancellation>>,
 }
 
 impl LiveMonitor {
@@ -131,6 +138,9 @@ impl LiveMonitor {
             last_commit_quiet: AtomicBool::new(true),
             unsafe_join: AtomicBool::new(false),
             quiet_prefix: Default::default(),
+            timestamp_owned: AtomicBool::new(false),
+            timestamp_eof: AtomicBool::new(false),
+            timestamp_cancel: Mutex::new(None),
             draft_seconds_per_frame: Mutex::new(None),
             status: Mutex::new(LiveStatus {
                 phase: LivePhase::Preparing,
@@ -151,6 +161,16 @@ impl LiveMonitor {
 
     fn state(&self) -> MutexGuard<'_, LiveStatus> {
         self.0.status.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn follows_saved_audio(&self) -> bool {
+        self.0.timestamp_owned.load(Ordering::Relaxed)
+    }
+
+    pub fn cancel_saved_audio_drain(&self) {
+        if let Some(cancel) = self.0.timestamp_cancel.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            cancel.cancel();
+        }
     }
 
     /// Safe to retain after Stop. The lock covers only counters and the latest caption, never audio I/O or inference.
@@ -192,6 +212,9 @@ impl LiveMonitor {
         let total = status.captured_frames;
         if completed == 0 || total < completed || status.error.is_some() {
             return None;
+        }
+        if self.0.timestamp_owned.load(Ordering::Relaxed) {
+            return Some(completed);
         }
         if completed == total && !self.0.unsafe_join.load(Ordering::Relaxed)
             && status.latest.as_ref().is_some_and(|segment| segment.end_frame == completed)

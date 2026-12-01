@@ -795,10 +795,12 @@ impl MultiTrackTake {
     /// Stop all devices before joining any slow storage drain. Failed rows retain their journal prefix; inspect that exact journal ID. No route substitutes for the primary recognition input.
     pub fn stop(mut self) -> Vec<TrackOutcome> {
         self.signal_stop();
-        let results: Vec<_> = std::mem::take(&mut self.handles)
+        // Every route reaches its own PCM EOF before the primary waits on a recognition backlog.
+        let sinks: Vec<_> = std::mem::take(&mut self.handles)
             .into_iter()
-            .map(|handle| handle.and_then(RunningTake::stop))
+            .map(|handle| handle.and_then(RunningTake::stop_sink))
             .collect();
+        let results: Vec<_> = sinks.into_iter().map(|sink| sink.and_then(PcmSink::finish)).collect();
         self.group.finish_timing();
         results
             .into_iter()

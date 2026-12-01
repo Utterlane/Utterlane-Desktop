@@ -490,27 +490,7 @@ pub(crate) fn run_with_platform(
         let tx = completed_tx.clone();
         thread::spawn(move || {
             for work in stop_rx {
-                let id = work.id.clone();
-                let discarded = work.discard;
-                let result =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.finish(&root)));
-                let done = result.unwrap_or_else(|_| Stopped {
-                    id,
-                    live_coverage: None,
-                    seal: None,
-                    finishing_caption: None,
-                    preferences: None,
-                    archives: Vec::new(),
-                    archive_ready: false,
-                    primary_ready: false,
-                    takes: vec![],
-                    discarded,
-                    notices: vec![
-                        "Capture finalization failed. Review the private journals on relaunch."
-                            .into(),
-                    ],
-                });
-                let _ = tx.send(WorkerCompletion::Stopped(done));
+                work.complete(&root, &tx);
             }
         })
     };
@@ -611,6 +591,7 @@ pub(crate) fn run_with_platform(
         fixture_routes: VecDeque::new(),
         finalizer: Some(stop_tx),
         finalizing: 0,
+        saved_audio_drains: BTreeMap::new(),
         device_release_failed: false,
         takes: BTreeMap::new(),
         recovery: RecoveryList::default(),
@@ -672,6 +653,9 @@ pub(crate) fn run_with_platform(
     let _ = service.archive_shutdown.set(Instant::now() + Duration::from_secs(3));
     // No more ticks may dispatch queued ASR. Cancel probes, final recognition and speaker inference before joining; pending manifests and capture journals remain recoverable.
     service.recognition.cancel();
+    for drain in service.saved_audio_drains.values() {
+        drain.monitor.cancel_saved_audio_drain();
+    }
     service.notice("Closing: releasing microphone and waiting for active local work.");
     service.delivery = TakeDelivery::default();
     if let Err(e) = service.stop(false) {
@@ -681,6 +665,10 @@ pub(crate) fn run_with_platform(
     local_asr::resident::shutdown();
     drop(service.finalizer.take());
     let _ = finalizer.join();
+    // Both kinds of Stop completion can schedule archive publication. Receive them before joining publication workers.
+    for drain in std::mem::take(&mut service.saved_audio_drains).into_values() {
+        let _ = drain.worker.join();
+    }
     service.worker_completions();
     for (id, worker) in std::mem::take(&mut service.running) {
         if let Ok(Ok(result)) = worker.join() && !service.session_retries.contains_key(&id) {
@@ -759,6 +747,7 @@ struct Service {
     fixture_routes: VecDeque<Capture>,
     finalizer: Option<Sender<StopWork>>,
     finalizing: usize,
+    saved_audio_drains: BTreeMap<String, SavedAudioDrain>,
     device_release_failed: bool,
     takes: BTreeMap<String, Take>,
     recovery: RecoveryList,
@@ -822,6 +811,13 @@ struct StopWork {
     discard: bool,
 }
 
+struct SavedAudioDrain {
+    monitor: utterlane_desktop::live::LiveMonitor,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    reported_frames: u64,
+    worker: thread::JoinHandle<()>,
+}
+
 struct Stopped {
     archives: Vec<retention::compressed::PendingTrack>,
     archive_ready: bool,
@@ -837,6 +833,19 @@ struct Stopped {
 }
 
 impl StopWork {
+    fn complete(self, root: &Path, tx: &Sender<WorkerCompletion>) {
+        let id = self.id.clone();
+        let discarded = self.discard;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.finish(root)));
+        let done = result.unwrap_or_else(|_| Stopped {
+            id, discarded,
+            live_coverage: None, seal: None, finishing_caption: None, preferences: None,
+            archives: Vec::new(), archive_ready: false, primary_ready: false, takes: vec![],
+            notices: vec!["Capture finalization failed. Review the private journals on relaunch.".into()],
+        });
+        let _ = tx.send(WorkerCompletion::Stopped(done));
+    }
+
     fn finish(self, root: &Path) -> Stopped {
         let mut done = Stopped {
             archives: Vec::new(),
@@ -2151,6 +2160,14 @@ impl Service {
             cancel.cancel();
         }
         let preferences = self.active_preferences.take().filter(|_| transcribe);
+        let drain = handle.live_monitor().filter(|monitor| monitor.follows_saved_audio()).and_then(|monitor| {
+            if !discard && preferences.as_ref().is_some_and(|prefs| prefs.may_reuse_live()) {
+                Some(monitor)
+            } else {
+                monitor.cancel_saved_audio_drain();
+                None
+            }
+        });
         #[cfg(any(test, feature = "workspace-ui"))]
         if let Some(prefs) = preferences.as_ref().filter(|prefs| !id.is_empty() && prefs.selection.is_some()) {
             self.send(Update::HudFinishing {
@@ -2213,15 +2230,28 @@ impl Service {
             self.job_speakers.remove(&job);
         }
         let job = format!("take-{id}");
-        if !self.finalizer.as_ref().is_some_and(|worker| worker.send(StopWork {
-                capture: handle,
-                key,
-                id,
-                preferences,
-                stopped_at: history::now(),
-                discard,
-            }).is_ok())
-        {
+        let work = StopWork { capture: handle, key, id, preferences, stopped_at: history::now(), discard };
+        let accepted = if let Some(monitor) = drain {
+            // A long saved-audio backlog must not delay sealing unrelated takes or an explicit discard.
+            // Capture admission already bounds the number of these workers.
+            let root = self.root().to_owned();
+            let tx = self.completed_tx.clone();
+            match thread::Builder::new().name("utterlane-live-drain".into()).spawn(move || work.complete(&root, &tx)) {
+                Ok(worker) => {
+                    self.saved_audio_drains.insert(job.clone(), SavedAudioDrain {
+                        monitor,
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        reported_frames: 0,
+                        worker,
+                    });
+                    true
+                }
+                Err(_) => false,
+            }
+        } else {
+            self.finalizer.as_ref().is_some_and(|worker| worker.send(work).is_ok())
+        };
+        if !accepted {
             #[cfg(any(test, feature = "workspace-ui"))]
             self.send(Update::HudFinished(job));
             #[cfg(not(any(test, feature = "workspace-ui")))]
@@ -2255,6 +2285,7 @@ impl Service {
     }
 
     fn stopped(&mut self, stopped: Stopped) -> io::Result<()> {
+        self.saved_audio_drains.remove(&format!("take-{}", stopped.id));
         let Stopped {
             archives,
             archive_ready,
@@ -2383,6 +2414,18 @@ impl Service {
     }
 
     fn tick(&mut self) {
+        #[cfg(any(test, feature = "workspace-ui"))]
+        for (id, drain) in &mut self.saved_audio_drains {
+            let snapshot = drain.monitor.snapshot();
+            if snapshot.committed_frames > drain.reported_frames && snapshot.captured_frames > 0 {
+                drain.reported_frames = snapshot.committed_frames;
+                let _ = self.ui.send(Update::HudProgress {
+                    id: id.clone(),
+                    progress: local_asr::DecodeProgress { completed: drain.reported_frames, total: snapshot.captured_frames },
+                    at: Instant::now(),
+                });
+            }
+        }
         if self.stop_tail.as_ref().is_some_and(|tail| Instant::now() >= tail.deadline)
             && self.capture.as_ref().is_some_and(|(_, take)| !matches!(take.status(), InputStatus::Failed(_)))
         {

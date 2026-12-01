@@ -349,6 +349,7 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
     let gap_ms = number("UTTERLANE_BENCH_GAP_MS", 650);
     let lead_ms = number("UTTERLANE_BENCH_LEAD_MS", 0);
     let rate = number("UTTERLANE_BENCH_HZ", 48_000) as u32;
+    let paced = env::var_os("UTTERLANE_BENCH_UNPACED").is_none();
     assert!(matches!(rate, 16_000 | 48_000));
     let selection = EngineSelection {
         executable: path("UTTERLANE_TEST_CRISPASR"),
@@ -386,6 +387,11 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     let mut sink = PcmSink::new_with_live(root.path(), "benchmark", selection.clone())?;
     let monitor = sink.live_monitor().unwrap();
+    if env::var("UTTERLANE_LIVE_TRIAL").as_deref() == Ok("mobile") {
+        assert!(monitor.follows_saved_audio(), "the timed saved-audio trial was not selected");
+    }
+    let cancel_saved = env::var_os("UTTERLANE_BENCH_CANCEL_SAVED").is_some();
+    let expect_fallback = cancel_saved || env::var_os("UTTERLANE_BENCH_EXPECT_FALLBACK").is_some();
     let to_seconds = |frames| frames as f64 / f64::from(rate);
     let start = Instant::now();
     let mut fed = 0;
@@ -395,10 +401,14 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
     let mut skipped = 0;
     for block in pcm.chunks((rate / 25) as usize) {
         fed += block.len() as u64;
-        thread::sleep(Duration::from_secs_f64(to_seconds(fed)).saturating_sub(start.elapsed()));
+        if paced {
+            thread::sleep(Duration::from_secs_f64(to_seconds(fed)).saturating_sub(start.elapsed()));
+        }
         sink.accept(InputFormat { sample_rate: rate, channels: 1 }, block)?;
         let state = monitor.snapshot();
-        assert!(state.error.is_none(), "{state:?}");
+        if !expect_fallback {
+            assert!(state.error.is_none(), "{state:?}");
+        }
         if state.skipped_frames != skipped {
             if let Some(range) = &state.last_skipped {
                 eprintln!("skipped [{:.2}s..{:.2}s): {}", to_seconds(range.start_frame), to_seconds(range.end_frame), range.reason);
@@ -420,11 +430,20 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
         }
     }
     let stop = Instant::now();
+    if cancel_saved {
+        monitor.cancel_saved_audio_drain();
+    }
     let summary = sink.finish()?.summary.unwrap();
     assert_eq!(summary.frames, pcm.len() as u64);
     let sealed = stop.elapsed();
     let coverage = StoppedLiveCoverage::from_stop(root.path(), "benchmark", &selection, &monitor, summary);
     let offered_coverage = coverage.is_some();
+    if expect_fallback {
+        assert!(!offered_coverage, "a cancelled or unsupported route must not offer a reuse proof");
+    }
+    if cancel_saved {
+        assert!(sealed < Duration::from_secs(3), "cancellation waited for the saved ASR backlog: {sealed:?}");
+    }
     let jobs = JobStore::open(root.path())?;
     let job = jobs.enqueue_streamed_take("benchmark", &selection, Settings::default().retention_policy(), coverage, true)?;
     let replay = Arc::new(Mutex::new(false));
@@ -465,6 +484,12 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
     );
     local_asr::resident::shutdown();
     assert!(!text.is_empty());
+    if expect_fallback {
+        assert!(*replay.lock().unwrap(), "the fallback must read the original saved audio");
+    }
+    if env::var_os("UTTERLANE_BENCH_REQUIRE_REUSE").is_some() {
+        assert!(offered_coverage && !*replay.lock().unwrap(), "the saved transcript must avoid a replay");
+    }
     if mobile_english {
         let expected = mobile_phrase.repeat(repetitions as usize);
         assert_eq!(words.len(), expected.len(), "wrong total word count for the repeated Mobile fixture");

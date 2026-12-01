@@ -67,6 +67,7 @@ fn final_decode_requires_ordered_commits_and_checks_the_real_stereo_tail() {
             decoded_end: ranges[1].1,
             checked_joins: true,
             quiet_join_ms: DEFAULT_QUIET_JOIN_MS,
+            timestamp_owned: false,
         };
         let verified = proof.verified_live(&mut take).unwrap();
         assert_eq!(verified.as_ref().map(|value| value.text.as_str()), expected, "{id}");
@@ -122,4 +123,40 @@ fn short_pause_proof_requires_the_original_quiet_frames() {
     let legacy: StoppedLiveCoverage = serde_json::from_value(legacy).unwrap();
     assert_eq!(legacy.quiet_join_ms, 250);
     assert!(legacy.verified_live(&mut take).unwrap().is_none(), "this recording does not have a legacy 250 ms quiet join");
+}
+
+#[test]
+fn timestamp_ownership_requires_complete_eof_and_accepts_a_decoded_empty_window() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    let format = PcmFormat { sample_rate: 10, channels: 1 };
+    let mut recorder = store.start("owned", format).unwrap();
+    recorder.append_pcm(&[900; 6]).unwrap();
+    recorder.commit_segment(0, 3, " ").unwrap();
+    recorder.commit_segment(3, 6, "last words").unwrap();
+    recorder.finish().unwrap();
+    let mut take = store.recover("owned").unwrap();
+    let selection = EngineSelection {
+        executable: root.path().join("unused.exe"),
+        model: root.path().join("unused.gguf"),
+        language: None,
+        resources: Default::default(),
+    };
+    let monitor = LiveMonitor::new(Some(&selection), crate::live::LiveTuning::default());
+    monitor.0.timestamp_owned.store(true, Ordering::Relaxed);
+    {
+        let mut state = monitor.state();
+        state.phase = LivePhase::Stopped;
+        state.captured_frames = 6;
+        state.committed_frames = 6;
+        state.committed_segments = 2;
+    }
+    let proof = || StoppedLiveCoverage::from_stop(root.path(), "owned", &selection, &monitor, store.recover("owned").unwrap().summary());
+    assert!(proof().is_none());
+    monitor.0.timestamp_eof.store(true, Ordering::Relaxed);
+    let proof = proof().unwrap();
+    assert!(!proof.checked_joins, "legacy readers must use full-source fallback");
+    let verified = proof.verified_live(&mut take).unwrap().unwrap();
+    assert_eq!(verified.text, "last words");
+    assert!(verified.tail.is_empty());
 }
