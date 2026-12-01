@@ -125,7 +125,9 @@ impl Overlap {
         if origin != CaptureOrigin::Home || !matches!(mode, "Dictation" | "Agentic") {
             return Begin::Ineligible;
         }
-        let predecessor = self.takes.back().map(|take| take.order);
+        let predecessor = self.takes.back()
+            .filter(|take| take.text.is_none())
+            .map(|take| take.order);
         self.takes.push_back(Take {
             job: job.to_owned(),
             order,
@@ -147,7 +149,8 @@ impl Overlap {
 
     pub fn pending(&self) -> Vec<Pair> {
         self.takes.iter().zip(self.takes.iter().skip(1))
-            .filter(|(_, later)| later.link == Link::Ask)
+            // Hold the pairing from Start, but ask only once the later transcript is ready.
+            .filter(|(_, later)| later.link == Link::Ask && later.text.is_some())
             .map(|(earlier, later)| Pair { earlier: earlier.order, later: later.order })
             .collect()
     }

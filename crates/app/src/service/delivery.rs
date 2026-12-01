@@ -274,6 +274,7 @@ impl TakeDelivery {
             Choice::KeepSeparate
         };
         let result = pair
+            .filter(|pair| self.choices.contains(pair))
             .ok_or(DecisionError::PairUnavailable)
             .and_then(|p| self.overlap.decide(p, choice));
         self.publish_choices(ui, result.is_err());
@@ -536,12 +537,14 @@ mod tests {
         let (ui, events) = mpsc::channel();
         service.started("a", "Dictation", CaptureOrigin::Home, true, true, &ui);
         service.started("b", "Agentic", CaptureOrigin::Home, true, true, &ui);
+        assert!(!events.try_iter().any(|e| matches!(e, Update::OverlapChoices(pairs) if !pairs.is_empty())));
+        service.choose("1", "2", true, &ui, no_copy);
+        service.finished("take-b", "second\r\n".into(), &ui, no_copy);
         let choices = events.try_iter().find_map(|e| match e {
-            Update::OverlapChoices(pairs) => Some(pairs),
+            Update::OverlapChoices(pairs) if !pairs.is_empty() => Some(pairs),
             _ => None,
         });
         assert_eq!(choices, Some(vec![("1".into(), "2".into())]));
-        service.finished("take-b", "second\r\n".into(), &ui, no_copy);
         service.finished("take-a", "first\nline".into(), &ui, no_copy);
         service.choose("01", "2", true, &ui, no_copy);
         service.choose("2", "1", false, &ui, no_copy);
@@ -594,27 +597,31 @@ mod tests {
     }
 
     #[test]
-    fn keep_separate_does_not_replace_a_newer_live_home_preview() {
+    fn keep_separate_for_ready_takes_does_not_replace_a_third_live_home_preview() {
         let (ui, events) = mpsc::channel();
         let mut service = TakeDelivery::new(no_paste);
         service.started("one", "Dictation", CaptureOrigin::Home, true, true, &ui);
         service.started("two", "Dictation", CaptureOrigin::Home, true, true, &ui);
         service.finished("take-one", "older".into(), &ui, no_copy);
+        service.finished("take-two", "second".into(), &ui, no_copy);
+        service.started("three", "Dictation", CaptureOrigin::Home, true, true, &ui);
         service.caption(("newer preview".into(), "listening".into()), &ui);
+        let mut copied = Vec::new();
         service.choose("1", "2", false, &ui, |text| {
-            assert_eq!(text, "older");
+            copied.push(text.to_owned());
             Ok(())
         });
+        assert_eq!(copied, ["older", "second"]);
         assert!(
             !events
                 .try_iter()
                 .any(|event| matches!(event, Update::HomeFinal { .. }))
         );
-        service.finished("take-two", "newer final".into(), &ui, |text| {
+        service.finished("take-three", "newer final".into(), &ui, |text| {
             assert_eq!(text, "newer final");
             Ok(())
         });
-        assert!(events.try_iter().any(|e| matches!(e, Update::HomeFinal { id, text, copied: true } if id == "take-two" && text == "newer final")));
+        assert!(events.try_iter().any(|e| matches!(e, Update::HomeFinal { id, text, copied: true } if id == "take-three" && text == "newer final")));
     }
 
     #[test]
@@ -624,8 +631,8 @@ mod tests {
         for id in ["a", "b", "c"] {
             service.started(id, "Dictation", CaptureOrigin::Home, true, true, &ui);
         }
-        service.choose("2", "3", true, &ui, no_copy);
         service.finished("take-c", "third".into(), &ui, no_copy);
+        service.choose("2", "3", true, &ui, no_copy);
         service.finished("take-a", "first".into(), &ui, no_copy);
         service.finished("take-b", "second".into(), &ui, no_copy);
         service.choose("1", "3", true, &ui, no_copy); // Not a valid edge.
