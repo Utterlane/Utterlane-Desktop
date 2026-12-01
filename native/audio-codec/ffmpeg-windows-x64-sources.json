@@ -27,11 +27,12 @@
   ],
   "unresolved": [
     "The Windows build enabled rav1e. Its recipe runs `cargo update cc` after downloading the archived snapshot. The November 29 job reused a cached rav1e layer and does not report the resulting lockfile. The upstream lockfile linked above records the pre-update state.",
-    "The upstream coordinates and lockfile links have not been verified to reproduce the complete set of sources used by the distributed DLLs independently of the archived inputs."
+    "The five build-input archives were removed from the v0.13.3 release. Their entries and checksums below are historical. The upstream coordinates and lockfile links have not been verified as a complete substitute for those archives."
   ],
   "archives": [
     {
       "url": "https://github.com/lrq3000/Utterlane-Desktop/releases/download/v0.13.3/Utterlane-Desktop-0.13.3-FFmpeg-build-inputs-1.zip",
+      "retired": true,
       "sha256": "d011e8f6f62bdc121c4a274f0eb0a741840085f8da72035f5a076e133393dec6",
       "snapshots": [
         {"name": "10-glib.tar.xz", "sha256": "90eb6a6496a04749e528d02fc11aa196edad4e0a48b1d4d80c1afb7c77f70871", "recipe": "scripts.d/50-librsvg/10-glib.sh", "upstream": [[".", "https://github.com/GNOME/glib.git", "5cf924587ed152260d85c6ca8733546bcad5ee42"], ["subprojects/gvdb", "https://github.com/GNOME/gvdb.git", "93b9891602b0428e1303ba6e94b46de6a11314f8"]]},
@@ -51,6 +52,7 @@
     },
     {
       "url": "https://github.com/lrq3000/Utterlane-Desktop/releases/download/v0.13.3/Utterlane-Desktop-0.13.3-FFmpeg-build-inputs-2.zip",
+      "retired": true,
       "sha256": "88720f07ef8abbb85787f0ab21b554853a22b75a83438cac0988cbfedc472e6f",
       "snapshots": [
         {"name": "25-openssl.tar.xz", "sha256": "b32cb7e606d36eccd80ccc74288463d6b9c63649e94e58b4a0175a937871618a", "recipe": "scripts.d/25-openssl.sh", "upstream": [[".", "https://github.com/openssl/openssl.git", "c8bd5a57108599ac650bbae77fcabe3109dab2e8"], ["cloudflare-quiche", "https://github.com/cloudflare/quiche", "7ab6a55cfe471267d61e4d28ba43d41defcd87e0"], ["cloudflare-quiche/quiche/deps/boringssl", "https://github.com/google/boringssl.git", "f1c75347daa2ea81a941e953f2263e0a4d970c8d"], ["fuzz/corpora", "https://github.com/openssl/fuzz-corpora", "ce771805c094d098c25a218bc8e9f7344eccbc5a"], ["gost-engine", "https://github.com/gost-engine/engine", "74b1f4fddbc2d6de969815b1992ddc1ae7c643fe"], ["gost-engine/libprov", "https://github.com/provider-corner/libprov.git", "0b445c73ae1e87577430c6884cdeeca1afa36dbd"], ["krb5", "https://github.com/krb5/krb5", "784c38f50e70a739400cdd3f2620bac2e2788e6c"], ["oqs-provider", "https://github.com/open-quantum-safe/oqs-provider.git", "7bc597c04b534ddea9b6654481deb31ded8e1bbc"], ["pkcs11-provider", "https://github.com/latchset/pkcs11-provider.git", "64fc325ac0f91d03d76b3546df2998d3a38c525b"], ["pkcs11-provider/python-ecdsa", "https://github.com/tlsfuzzer/python-ecdsa.git", "ea9666903c109a8e88a37eb1c60d4e98f01f0299"], ["pkcs11-provider/tlsfuzzer", "https://github.com/tlsfuzzer/tlsfuzzer.git", "32fcb0d8e78fd9ffc4568d11ba5916936a46af8c"], ["pkcs11-provider/tlslite-ng", "https://github.com/tlsfuzzer/tlslite-ng.git", "4e16574d7c52f17c81c3f5e0aa547776a67fdf8e"], ["pyca-cryptography", "https://github.com/pyca/cryptography.git", "0e855f952693c8b730abb2fc5a84dfc69562f210"], ["python-ecdsa", "https://github.com/tlsfuzzer/python-ecdsa", "4096fa01715929e08b97e73f3173aee9d57f2a3f"], ["tlsfuzzer", "https://github.com/tlsfuzzer/tlsfuzzer", "61f45d9701294fd87ef92d2a7e3dfb076653a562"], ["tlslite-ng", "https://github.com/tlsfuzzer/tlslite-ng", "77ef321dde1a9e6bcf94d73c80f8789a770d8031"], ["wycheproof", "https://github.com/google/wycheproof", "aca47066256c167f0ce04d611d718cc85654341e"]]},
@@ -78,6 +80,7 @@
     },
     {
       "url": "https://github.com/lrq3000/Utterlane-Desktop/releases/download/v0.13.3/Utterlane-Desktop-0.13.3-FFmpeg-build-inputs-3.zip",
+      "retired": true,
       "sha256": "fc96a617335a88d166ec625b1d2d4ca4100dcb1b792e27be53087209f83d6ce2",
       "snapshots": [
         {"name": "45-vmaf.tar.xz", "sha256": "1b8de3c6eb2eb0c59ec4cf811b8bb9fab460bb442bbecb32cb1f780564ba86bb", "recipe": "scripts.d/45-vmaf.sh", "upstream": [[".", "https://github.com/Netflix/vmaf.git", "cf677baaa039723876fff8c2677164f25102e684"]]},
@@ -114,6 +117,7 @@
     },
     {
       "url": "https://github.com/lrq3000/Utterlane-Desktop/releases/download/v0.13.3/Utterlane-Desktop-0.13.3-FFmpeg-build-inputs-4.zip",
+      "retired": true,
       "sha256": "d1bb97b6fcc4df1d97d8d1cd3559db8c901669773c58fd46daf32caa47ca47b8",
       "snapshots": [
         {"name": "50-openapv.tar.xz", "sha256": "a3ca3656b766bdf707d041ff78859d55259924e116296893d8452be27b503c44", "recipe": "scripts.d/50-openapv.sh", "upstream": [[".", "https://github.com/AcademySoftwareFoundation/openapv.git", "3f0291391dbb1fbc27229b2543aad4ce778b0d72"]]},
@@ -127,6 +131,7 @@
     },
     {
       "url": "https://github.com/lrq3000/Utterlane-Desktop/releases/download/v0.13.3/Utterlane-Desktop-0.13.3-FFmpeg-build-inputs-5.zip",
+      "retired": true,
       "sha256": "e3ddd9910bcd8abd97086c08310b80059e54470c0027be533e351b554146e5a5",
       "snapshots": [
         {"name": "50-shaderc.tar.xz", "sha256": "62892e9e12e732bf585976783b923c1a5be1b3a104f1c71ecd8f7dc59cd9d067", "recipe": "scripts.d/47-vulkan/50-shaderc.sh", "upstream": [[".", "https://github.com/google/shaderc.git", "05814952134d09f8b54ae925afe578fc341cf6c1"], ["third_party/abseil_cpp", "https://github.com/abseil/abseil-cpp.git", "dbf88f932096c7f7714356e919f04749eb87c3e9"], ["third_party/effcee", "https://github.com/google/effcee.git", "66c954c82ab04686b3b3583adbdc7c06c891cc29"], ["third_party/glslang", "https://github.com/KhronosGroup/glslang.git", "385445a87d21d7a5c7bee2f7bef8a87850f6bf28"], ["third_party/googletest", "https://github.com/google/googletest.git", "52eb8108c5bdec04579160ae17225d66034bd723"], ["third_party/re2", "https://github.com/google/re2.git", "2da0056814cf180480a19f5cf811e7e1c054bf6d"], ["third_party/spirv-headers", "https://github.com/KhronosGroup/SPIRV-Headers.git", "5c6004e758e0c80185ef2cee93ae5c10fa342a5b"], ["third_party/spirv-tools", "https://github.com/KhronosGroup/SPIRV-Tools.git", "45d4e0402a9900af83e97fe8ed6786f4c33bf65c"]]},

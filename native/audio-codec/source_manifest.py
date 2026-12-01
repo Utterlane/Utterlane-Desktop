@@ -85,7 +85,7 @@ def render_manifest(pin, inventory, dlls):
     lines.extend(f"- [{label}]({url})" for label, url in inventory["evidence"])
     lines.extend(["", "## Source coverage", ""])
     if inventory["unresolved"]:
-        lines.append("The upstream coordinates below are a provenance index. Keep the existing source archives available; this document alone is not a verified replacement.")
+        lines.append("The upstream coordinates below are a provenance index. This document alone is not a verified complete source offering.")
         lines.append("")
         lines.extend(f"- {item}" for item in inventory["unresolved"])
     else:
@@ -100,7 +100,8 @@ def render_manifest(pin, inventory, dlls):
     ])
     for archive in inventory["archives"]:
         name = PurePosixPath(archive["url"]).name
-        lines.extend(["", f"### [{name}]({archive['url']})", "", f"SHA-256 `{archive['sha256']}`", ""])
+        heading = f"`{name}` (former release attachment)" if archive.get("retired") else f"[{name}]({archive['url']})"
+        lines.extend(["", f"### {heading}", "", f"SHA-256 `{archive['sha256']}`", ""])
         for snapshot in archive["snapshots"]:
             recipe = snapshot["recipe"]
             lines.append(f"- `sources/{snapshot['name']}` ([recipe]({recipe_root}/{recipe})) — SHA-256 `{snapshot['sha256']}`")

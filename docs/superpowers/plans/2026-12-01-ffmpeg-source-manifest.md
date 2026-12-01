@@ -19,5 +19,5 @@
 
 ## Release asset check
 
-- [ ] Compare the exact upstream build record, downloaded snapshots, and published asset receipts. Publish the manifest as a replacement and retire only the five numbered archives if all required sources are verified and reachable without the archives.
-- [x] Verify the actual release state and record any remaining gap. All 90 retained snapshots match the November 29 upstream download artifact by SHA-256, covering all 84 archive mounts in the variant build log. The log reports a cached rav1e layer and does not identify the lockfile after `cargo update cc`. Exact GitHub revision checks passed for all 113 distinct GitHub coordinates; some non-GitHub endpoints returned challenge pages instead of sources. Keep the five assets pending verified coverage outside those archives.
+- [x] The maintainer directed removal of the five numbered archives without waiting for standalone manifest qualification. Verified the retained copies against the published hashes before removal. The Windows ZIP and core source ZIP kept their original hashes.
+- [x] Record the remaining gap. All 90 retained snapshots match the November 29 upstream download artifact by SHA-256, covering all 84 archive mounts in the variant build log. The log reports a cached rav1e layer and does not identify the lockfile after `cargo update cc`. Exact GitHub revision checks passed for all 113 distinct GitHub coordinates; some non-GitHub endpoints returned challenge pages instead of sources. The manifest does not establish a complete source offering.

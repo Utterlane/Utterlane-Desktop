@@ -136,6 +136,15 @@ class SourceManifestTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.output.exists())
 
+    def test_removed_release_attachments_are_listed_without_dead_links(self):
+        self.sources["archives"][0]["retired"] = True
+        self.write_inventory()
+        result = self.generate("--dll-dir", self.dll_dir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document = self.output.read_bytes()
+        self.assertIn(b"inputs-1.zip", document)
+        self.assertNotIn(b"https://example.org/inputs-1.zip", document)
+
 
 if __name__ == "__main__":
     unittest.main()
