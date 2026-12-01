@@ -1,8 +1,11 @@
 use std::{env, path::PathBuf, process::Command};
 
-// A small Objective-C bridge uses the macOS SDK's notification completion blocks. Other targets need no native compiler for this adapter.
+// The bridges use the macOS SDK's notification and hotkey APIs. Other targets need no native compiler for this adapter.
 fn main() {
-    println!("cargo:rerun-if-changed=src/reminders/macos.m");
+    let bridges = [("src/reminders/macos.m", "reminders.o"), ("src/mac/hotkeys.m", "hotkeys.o")];
+    for (source, _) in bridges {
+        println!("cargo:rerun-if-changed={source}");
+    }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
@@ -12,31 +15,20 @@ fn main() {
         arch => panic!("unsupported macOS target: {arch}"),
     };
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let obj = out.join("reminders.o");
     let archive = out.join("libutterlane_reminders.a");
-    let mut cc = Command::new("xcrun");
-    cc.args([
-        "--sdk",
-        "macosx",
-        "clang",
-        "-arch",
-        arch,
-        "-fobjc-arc",
-        "-fblocks",
-        "-c",
-        "src/reminders/macos.m",
-        "-o",
-    ])
-    .arg(&obj);
-    assert!(
-        cc.status().expect("macOS SDK clang").success(),
-        "could not compile the macOS notification bridge"
-    );
+    for (source, object) in bridges {
+        let compiled = Command::new("xcrun")
+            .args(["--sdk", "macosx", "clang", "-arch", arch, "-fobjc-arc", "-fblocks", "-c", source, "-o"])
+            .arg(out.join(object))
+            .status()
+            .expect("macOS SDK clang");
+        assert!(compiled.success(), "could not compile {source}");
+    }
     assert!(
         Command::new("xcrun")
             .args(["--sdk", "macosx", "ar", "rcs"])
             .arg(archive)
-            .arg(obj)
+            .args(bridges.map(|(_, object)| out.join(object)))
             .status()
             .expect("macOS SDK ar")
             .success()
@@ -45,4 +37,5 @@ fn main() {
     println!("cargo:rustc-link-lib=static=utterlane_reminders");
     println!("cargo:rustc-link-lib=framework=UserNotifications");
     println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=framework=Carbon");
 }

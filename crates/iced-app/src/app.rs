@@ -1562,6 +1562,16 @@ impl App {
                 self.update_shortcut_status(&failures);
                 return Task::none();
             }
+            #[cfg(target_os = "macos")]
+            PlatformEvent::KeyboardLayoutChanged => {
+                if let Some(failures) = self.runtime.as_mut()
+                    .and_then(|runtime| runtime.platform.as_mut())
+                    .and_then(PlatformActions::refresh_keyboard_layout)
+                {
+                    self.update_shortcut_status(&failures);
+                }
+                return Task::none();
+            }
             PlatformEvent::Action(action) => action,
         };
         match event {

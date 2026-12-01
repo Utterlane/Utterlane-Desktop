@@ -65,6 +65,7 @@ fn final_decode_requires_ordered_commits_and_checks_the_real_stereo_tail() {
             frames: 4,
             segments: 2,
             decoded_end: ranges[1].1,
+            checked_joins: true,
         };
         let verified = proof.verified_live(&mut take).unwrap();
         assert_eq!(verified.as_ref().map(|value| value.text.as_str()), expected, "{id}");

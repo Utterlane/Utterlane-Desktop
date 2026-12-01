@@ -1,9 +1,9 @@
-use super::{LiveMonitor, LivePhase};
+use super::{LiveMonitor, LivePhase, QUIET_PEAK};
 use crate::recording::tracks::release::{Stamp, part_stamps};
 use crate::transcription::{EngineSelection, ImportVersion};
 use capture_store::{Record, Recovered, State, Summary, Tail};
 use serde::{Deserialize, Serialize};
-use std::{io, path::Path};
+use std::{io, path::Path, sync::atomic::Ordering};
 
 /// Bound the amount of PCM copied into memory for the fast path (2 MiB).
 pub(super) const MAX_TAIL_SAMPLES: u64 = 1_048_576;
@@ -24,6 +24,8 @@ pub struct StoppedLiveCoverage {
     frames: u64,
     segments: u64,
     decoded_end: u64,
+    #[serde(default)]
+    checked_joins: bool,
 }
 
 impl StoppedLiveCoverage {
@@ -41,6 +43,7 @@ impl StoppedLiveCoverage {
         let end = status.latest.as_ref()?.end_frame;
         let possible = status.phase == LivePhase::Stopped
             && status.error.is_none()
+            && !monitor.0.unsafe_join.load(Ordering::Relaxed)
             && status.pending_frames == 0
             && status.captured_frames == journal.frames
             && status.committed_segments == journal.segments
@@ -60,6 +63,7 @@ impl StoppedLiveCoverage {
             frames: journal.frames,
             segments: journal.segments,
             decoded_end: end,
+            checked_joins: true,
         })
     }
 
@@ -73,7 +77,8 @@ impl StoppedLiveCoverage {
     /// Validate the complete committed prefix and preserve every unprocessed sample in the bounded suffix. Only exact digital zero in every channel can skip decoding that suffix.
     pub(crate) fn verified_live(&self, take: &mut Recovered) -> io::Result<Option<VerifiedLive>> {
         let summary = take.summary();
-        if summary.state != State::Completed
+        if !self.checked_joins
+            || summary.state != State::Completed
             || summary.tail != Tail::Clean
             || summary.frames != self.frames
             || summary.segments != self.segments
@@ -103,7 +108,7 @@ impl StoppedLiveCoverage {
                         let first = (boundary_start.saturating_sub(start) * frame_bytes) as usize;
                         let last = ((audio_end.min(self.decoded_end) - start) * frame_bytes) as usize;
                         quiet_boundary = bytes[first..last].chunks_exact(2)
-                            .all(|pair| i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs() <= 256);
+                            .all(|pair| i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs() <= QUIET_PEAK);
                     }
                     if covered && audio_end > self.decoded_end {
                         let suffix =

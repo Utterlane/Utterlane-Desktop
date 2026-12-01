@@ -36,6 +36,10 @@ fn main() {
         if pcm.len() == 2 && last == -1 {
             return; // Force the tail-only attempt to need more context.
         }
+        if pcm.len() == 2 && last == -2 {
+            println!("{}", "x".repeat(8193));
+            return; // Only the PCM-window API has the 8 KiB response limit.
+        }
         println!("{} frames ending in {last}", pcm.len() / 2);
         return;
     }

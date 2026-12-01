@@ -42,6 +42,7 @@ fn stopped_jobs_decode_only_an_eligible_tail_and_keep_the_complete_fallback() {
         ("verified", 0, true, false, "20"),
         ("uncovered", 1, true, false, "21"),
         ("tail-needs-context", -1, true, false, "21"),
+        ("tail-overflow", -2, true, false, "21"),
         ("forced", 0, false, false, "21"),
         ("reselected", 0, true, true, "21"),
         ("other-model", 0, true, false, "21"),

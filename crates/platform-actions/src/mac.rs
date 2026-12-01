@@ -11,6 +11,7 @@ use objc2_foundation::{NSArray, NSObject, NSPoint, NSRect, NSSize, NSString, ns_
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 mod hud_controls;
+mod hotkeys;
 mod panel;
 pub use hud_controls::{HudAction, HudCaptureState};
 pub use panel::MacHudPanel;
@@ -100,50 +101,65 @@ impl Drop for Tray {
 pub struct PlatformActions {
     pub availability: Availability,
     _tray: Option<Tray>,
+    shortcuts: Option<hotkeys::Hotkeys>,
+    _keyboard_layout: hotkeys::KeyboardLayout,
 }
 
 impl PlatformActions {
     pub fn start(options: Options, sender: Sender<Intent>) -> io::Result<Self> {
-        Self::launch(options, EventSink::Legacy(sender))
+        Self::launch(options, Bindings::default(), EventSink::Legacy(sender))
     }
     pub fn start_with_bindings(
         options: Options,
-        _: Bindings,
+        bindings: Bindings,
         sender: Sender<PlatformEvent>,
     ) -> io::Result<Self> {
-        Self::launch(options, EventSink::Contextual(sender))
+        Self::launch(options, bindings, EventSink::Contextual(sender))
     }
-    fn launch(options: Options, sender: EventSink) -> io::Result<Self> {
+    fn launch(options: Options, bindings: Bindings, sender: EventSink) -> io::Result<Self> {
         let tray = if options.tray {
-            Some(Tray::install(sender)?)
+            Tray::install(sender.clone()).ok()
         } else {
             None
         };
-        let shortcut_failures = if options.shortcuts {
-            Shortcut::ALL
-                .map(|s| {
-                    (
-                        s,
-                        "Global shortcut registration unavailable on macOS".to_owned(),
-                    )
-                })
-                .to_vec()
-        } else {
-            Vec::new()
-        };
+        let mut shortcut_failures = Vec::new();
+        let mut shortcuts = None;
+        let keyboard_layout = hotkeys::KeyboardLayout::observe(sender.clone())?;
+        if options.shortcuts {
+            match hotkeys::Hotkeys::install(bindings, sender) {
+                Ok(mut hotkeys) => {
+                    for shortcut in Shortcut::ALL {
+                        if let Err(error) = hotkeys.rebind(shortcut, bindings.get(shortcut)) {
+                            shortcut_failures.push((shortcut, error.to_string()));
+                        }
+                    }
+                    shortcuts = Some(hotkeys);
+                }
+                Err(error) => shortcut_failures.extend(Shortcut::ALL.map(|s| (s, error.to_string()))),
+            }
+        }
         Ok(Self {
             availability: Availability {
                 shortcut_failures,
                 tray_available: tray.is_some(),
             },
             _tray: tray,
+            shortcuts,
+            _keyboard_layout: keyboard_layout,
         })
     }
     pub fn stop(self) -> io::Result<()> {
         Ok(())
     }
-    pub fn rebind(&mut self, _: Shortcut, _: Chord) -> io::Result<()> {
-        Err(unsupported())
+    pub fn rebind(&mut self, shortcut: Shortcut, chord: Chord) -> io::Result<()> {
+        self.shortcuts.as_mut().ok_or_else(unsupported)?.rebind(shortcut, chord)?;
+        self.availability.shortcut_failures.retain(|(failed, _)| *failed != shortcut);
+        Ok(())
+    }
+
+    pub fn refresh_keyboard_layout(&mut self) -> Option<Vec<(Shortcut, String)>> {
+        self.availability.shortcut_failures = self.shortcuts.as_mut()?.refresh_layout();
+        Some(self.availability.shortcut_failures.clone())
     }
 }
 
@@ -272,18 +288,20 @@ pub(super) fn paste_clipboard() -> crate::Insertion {
         fn CFRelease(object: *const c_void);
     }
 
-    const KEY_V: u16 = 9;
     const COMMAND: u64 = 1 << 20;
     const HID_TAP: u32 = 0;
     unsafe {
         if !CGPreflightPostEventAccess() {
             return Insertion::Fallback(Fallback::InputBlocked);
         }
-        let down = CGEventCreateKeyboardEvent(std::ptr::null(), KEY_V, true);
+        let Some(key_v) = hotkeys::paste_key() else {
+            return Insertion::Fallback(Fallback::InputBlocked);
+        };
+        let down = CGEventCreateKeyboardEvent(std::ptr::null(), key_v, true);
         if down.is_null() {
             return Insertion::Fallback(Fallback::InputBlocked);
         }
-        let up = CGEventCreateKeyboardEvent(std::ptr::null(), KEY_V, false);
+        let up = CGEventCreateKeyboardEvent(std::ptr::null(), key_v, false);
         if up.is_null() {
             CFRelease(down);
             return Insertion::Fallback(Fallback::InputBlocked);

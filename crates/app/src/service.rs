@@ -569,7 +569,9 @@ pub(crate) fn run_with_platform(
         #[cfg(all(feature = "workspace-ui", not(test)))]
         start_cue_requested: None,
         #[cfg(all(feature = "workspace-ui", not(test)))]
-        completion_cue_requested: None,
+        start_cue_cancel: None,
+        #[cfg(all(feature = "workspace-ui", not(test)))]
+        completion_cues: VecDeque::new(),
         capture_ready: false,
         #[cfg(test)]
         fixture_routes: VecDeque::new(),
@@ -690,7 +692,9 @@ struct Service {
     #[cfg(all(feature = "workspace-ui", not(test)))]
     start_cue_requested: Option<Instant>,
     #[cfg(all(feature = "workspace-ui", not(test)))]
-    completion_cue_requested: Option<Instant>,
+    start_cue_cancel: Option<utterlane_audio_input::cue::CueCancellation>,
+    #[cfg(all(feature = "workspace-ui", not(test)))]
+    completion_cues: VecDeque<Instant>,
     workspace: AppData,
     ui: Sender<Update>,
     tx: Sender<Request>,
@@ -1983,6 +1987,10 @@ impl Service {
         let Some((id, handle)) = self.capture.take() else {
             return Ok(());
         };
+        #[cfg(all(feature = "workspace-ui", not(test)))]
+        if let Some(cancel) = self.start_cue_cancel.take() {
+            cancel.cancel();
+        }
         // Signal every old stream and observe native teardown before exposing the next Start. Disk drain, live-worker shutdown and all verification belong to the FIFO finalizer.
         if let Err(e) = handle.release_devices() {
             self.device_release_failed = true;
@@ -1998,7 +2006,8 @@ impl Service {
             (!id.is_empty() && prefs.selection.is_some()).then(|| Update::HudFinishing {
                 id: format!("take-{id}"),
                 caption: handle.caption().map(|(caption, _)| caption).unwrap_or_default(),
-                estimate: handle.live_monitor().and_then(|monitor| monitor.stop_estimate()),
+                estimate: prefs.may_reuse_live()
+                    .then(|| handle.live_monitor()?.stop_estimate()).flatten(),
             })
         });
         let key = if preferences.is_some() || discard {
@@ -2182,7 +2191,13 @@ impl Service {
             Kind::Started => (self.settings.start_cue, &self.settings.start_cue_file),
             Kind::Completed => (self.settings.completion_cue, &self.settings.completion_cue_file),
         };
-        !enabled || cue::try_play(kind, custom.as_deref(), requested)
+        if !enabled {
+            return true;
+        }
+        if kind == Kind::Started && let Some(cancel) = &self.start_cue_cancel {
+            return cue::try_play_cancellable(kind, custom.as_deref(), requested, cancel.clone());
+        }
+        cue::try_play(kind, custom.as_deref(), requested)
     }
 
     fn tick(&mut self) {
@@ -2206,6 +2221,7 @@ impl Service {
                     {
                         // Ready follows the storage consumer's first successful PCM write. A prior take's completion sound must not silently swallow this cue.
                         self.start_cue_requested = Some(Instant::now());
+                        self.start_cue_cancel = Some(Default::default());
                     }
                     self.publish_capture();
                     if self.settings.auto_hud {
@@ -2226,10 +2242,10 @@ impl Service {
             self.start_cue_requested = None;
         }
         #[cfg(all(feature = "workspace-ui", not(test)))]
-        if let Some(requested) = self.completion_cue_requested
+        while let Some(&requested) = self.completion_cues.front()
             && self.try_cue(utterlane_audio_input::cue::Kind::Completed, requested)
         {
-            self.completion_cue_requested = None;
+            self.completion_cues.pop_front();
         }
         if self.capture_ready
             && let Some((_, take)) = &mut self.capture
@@ -2261,9 +2277,14 @@ impl Service {
                     if live && !result.corrected.trim().is_empty() && result.recovery_warning.is_none() {
                         let requested = Instant::now();
                         // A ready cue can overlap the output tail of a new recording's start sound.
-                        self.completion_cue_requested = (!self.try_cue(
-                            utterlane_audio_input::cue::Kind::Completed, requested,
-                        )).then_some(requested);
+                        if !self.completion_cues.is_empty()
+                            || !self.try_cue(utterlane_audio_input::cue::Kind::Completed, requested)
+                        {
+                            if self.completion_cues.len() == 8 {
+                                self.completion_cues.pop_front();
+                            }
+                            self.completion_cues.push_back(requested);
+                        }
                     }
                     #[cfg(not(all(feature = "workspace-ui", not(test))))]
                     let _ = live;
@@ -2385,7 +2406,7 @@ impl Service {
     fn next_tick(&self) -> Option<Duration> {
         #[cfg(all(feature = "workspace-ui", not(test)))]
         if (self.capture.is_some() && (!self.capture_ready || self.start_cue_requested.is_some()))
-            || self.completion_cue_requested.is_some()
+            || !self.completion_cues.is_empty()
         {
             return Some(Duration::from_millis(20));
         }

@@ -1018,12 +1018,12 @@ impl JobStore {
                             prefix.text.push(' ');
                             prefix.text.push_str(tail.trim());
                         }
-                        Err(local_asr::AsrError::NoTranscript) => {
-                            // A short boundary may need more context. Keep the existing whole-source path for this case.
+                        Err(_) => {
+                            // A short boundary can need more context, and PCM-only limits do not apply to full-file recognition.
+                            self.cancellation.check()?;
                             verified = None;
                             engine = Some(decoder);
                         }
-                        Err(error) => return Err(io::Error::other(error)),
                     }
                 }
                 let raw = if let Some(prefix) = verified {
