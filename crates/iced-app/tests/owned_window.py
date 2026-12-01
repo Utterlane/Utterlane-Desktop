@@ -122,7 +122,7 @@ class Driver:
         finally:
             gui.ReleaseDC(hwnd, source)
 
-    def observe(self, hwnd, title, stage, theme, labels):
+    def observe(self, hwnd, title, stage, theme, labels, *, stable=False):
         path = self.artifacts / stage
         theme_bg = (241, 245, 251) if theme == "light" else (14, 23, 39)
         last = None
@@ -172,6 +172,10 @@ class Driver:
                 if not missing:
                     break
             if missing:
+                return None
+            if stable and self.capture(hwnd, title).tobytes() != raw:
+                # Startup can reflow Home while OCR is running. Observe the settled frame rather than targeting a previous layout.
+                missing = ["stable startup layout"]
                 return None
             self.observation = (hwnd, title, image)
             print(f"PIXELS {path.with_suffix('.png')} {image.size} background={background}/19200 OCR={labels}", flush=True)
