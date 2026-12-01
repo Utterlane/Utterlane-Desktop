@@ -1,6 +1,7 @@
 //! Owned Windows pipe session for the version-matched bundled CrispASR. External CLI selections never load a companion DLL.
+use super::speech_protocol::{CAPTION_PROTOCOL_ENV, CAPTIONS, FULL_SOURCE, MAX_CAPTION_BYTES};
 use super::{
-    AsrError, Cancellation, DecodeProgress, Input, OwnedChild, ProgressObserver,
+    AsrError, Cancellation, DecodeEvent, DecodeObserver, DecodeProgress, Input, OwnedChild,
     bundled_executable, command, transcript, write_pcm,
 };
 use std::{
@@ -191,7 +192,7 @@ impl Lease {
         input: &mut Input<'_>,
         language: Option<&str>,
         cancel: &Cancellation,
-        progress: Option<ProgressObserver<'_>>,
+        observer: Option<DecodeObserver<'_>>,
         draft: bool,
         threads: Option<u16>,
     ) -> Result<Option<String>, AsrError> {
@@ -238,7 +239,7 @@ impl Lease {
             }
         }
         let session = slot.as_mut().unwrap();
-        let result = session.decode(input, pcm, language, cancel, progress);
+        let result = session.decode(input, pcm, language, cancel, observer);
         match result {
             Ok(bytes) => {
                 session.last_used = Instant::now();
@@ -253,8 +254,8 @@ impl Lease {
                     return Err(AsrError::Io("Resident speech worker", error));
                 }
                 self.usable.store(false, Ordering::Release);
-                if let Some(observe) = progress {
-                    observe(DecodeProgress::RESET);
+                if let Some(observer) = observer {
+                    observer.progress(DecodeProgress::RESET);
                 }
                 Ok(None)
             }
@@ -386,12 +387,14 @@ struct Session {
     threads: Option<u16>,
     stdin: ChildStdin,
     output: Receiver<io::Result<Event>>,
+    caption_protocol: bool,
     last_used: Instant,
 }
 
 enum Event {
-    Ready,
+    Ready { captions: bool },
     Progress(DecodeProgress),
+    Caption(String),
     Text(Vec<u8>),
 }
 
@@ -403,6 +406,7 @@ impl Session {
             model.as_os_str(),
             std::ffi::OsStr::new("parakeet"),
         ])
+        .env(CAPTION_PROTOCOL_ENV, "1")
         .stdin(Stdio::piped())
         .stderr(Stdio::null());
         if let Some(threads) = threads {
@@ -425,7 +429,10 @@ impl Session {
                     }
                 }
             })?;
-        let session = Self {
+        let Event::Ready { captions } = receive(&output, Duration::from_secs(45), cancel, Duration::ZERO)? else {
+            return Err(io::Error::other("Unexpected speech worker handshake"));
+        };
+        Ok(Self {
             _child: child,
             _control: control,
             _model: handle.try_clone()?,
@@ -433,20 +440,9 @@ impl Session {
             threads,
             stdin,
             output,
+            caption_protocol: captions,
             last_used: Instant::now(),
-        };
-        if !matches!(
-            receive(
-                &session.output,
-                Duration::from_secs(45),
-                cancel,
-                Duration::ZERO
-            )?,
-            Event::Ready
-        ) {
-            return Err(io::Error::other("Unexpected speech worker handshake"));
-        }
-        Ok(session)
+        })
     }
 
     fn decode(
@@ -455,14 +451,15 @@ impl Session {
         pcm: Pcm,
         language: Option<&str>,
         cancel: &Cancellation,
-        progress: Option<ProgressObserver<'_>>,
+        observer: Option<DecodeObserver<'_>>,
     ) -> io::Result<Vec<u8>> {
         let live = matches!(input, Input::Pcm { .. });
+        let captions = self.caption_protocol && matches!(observer, Some(DecodeObserver::Events(_)));
         let stdin = &mut self.stdin;
         let output = &self.output;
         thread::scope(|scope| {
             // Drain while sending, including on a stalled pipe. Close the owning child before any scoped join on failed I/O.
-            let writer = scope.spawn(move || write_request(stdin, input, pcm, language));
+            let writer = scope.spawn(move || write_request(stdin, input, pcm, language, captions));
             let result = (|| {
                 loop {
                     let timeout = Duration::from_secs(120);
@@ -478,11 +475,18 @@ impl Session {
                             return Ok(bytes);
                         }
                         Event::Progress(sample) => {
-                            if let Some(observe) = progress {
-                                observe(sample);
+                            if let Some(observer) = observer {
+                                observer.progress(sample);
                             }
                         }
-                        Event::Ready => {
+                        Event::Caption(text) => {
+                            if captions && cancel.check().is_ok()
+                                && let Some(DecodeObserver::Events(observe)) = observer
+                            {
+                                observe(DecodeEvent::Caption(text));
+                            }
+                        }
+                        Event::Ready { .. } => {
                             return Err(io::Error::other("Unexpected speech worker handshake"));
                         }
                     }
@@ -542,11 +546,16 @@ fn receive(
     }
 }
 
+fn request_mode(full_source: bool, captions: bool) -> u8 {
+    (u8::from(full_source) * FULL_SOURCE) | (u8::from(captions) * CAPTIONS)
+}
+
 fn write_request(
     stdin: &mut ChildStdin,
     input: &mut Input<'_>,
     pcm: Pcm,
     language: Option<&str>,
+    captions: bool,
 ) -> io::Result<()> {
     let language = language.unwrap_or("").as_bytes();
     stdin.write_all(&pcm.samples.to_le_bytes())?;
@@ -554,7 +563,7 @@ fn write_request(
     stdin.write_all(&pcm.channels.to_le_bytes())?;
     stdin.write_all(&[
         language.len() as u8,
-        u8::from(matches!(input, Input::Wav(_))),
+        request_mode(matches!(input, Input::Wav(_)), captions),
     ])?;
     stdin.write_all(language)?;
     match input {
@@ -587,8 +596,17 @@ fn read_event(reader: &mut impl BufRead) -> io::Result<Event> {
     let text = std::str::from_utf8(&header)
         .map_err(|_| invalid())?
         .trim_end();
-    if text == "READY 1" {
-        return Ok(Event::Ready);
+    if matches!(text, "READY 1" | "READY 2") {
+        return Ok(Event::Ready { captions: text == "READY 2" });
+    }
+    if let Some(length) = text.strip_prefix("CAPTION ") {
+        let length = length.parse::<usize>().map_err(|_| invalid())?;
+        if !(1..=MAX_CAPTION_BYTES).contains(&length) {
+            return Err(invalid());
+        }
+        let mut bytes = vec![0; length];
+        reader.read_exact(&mut bytes)?;
+        return String::from_utf8(bytes).map(Event::Caption).map_err(|_| invalid());
     }
     if let Some(length) = text.strip_prefix("TEXT ") {
         let length = length.parse::<usize>().map_err(|_| invalid())?;
@@ -625,8 +643,8 @@ mod tests {
 
     #[test]
     fn speech_protocol_is_framed_even_when_the_text_contains_newlines() {
-        let mut bytes = &b"READY 1\nPROGRESS 2 4\nTEXT 8\na\nb testTEXT 0\n"[..];
-        assert!(matches!(read_event(&mut bytes).unwrap(), Event::Ready));
+        let mut bytes = "READY 2\nPROGRESS 2 4\nCAPTION 9\ncafé\nouiTEXT 8\na\nb testTEXT 0\n".as_bytes();
+        assert!(matches!(read_event(&mut bytes).unwrap(), Event::Ready { captions: true }));
         assert!(matches!(
             read_event(&mut bytes).unwrap(),
             Event::Progress(DecodeProgress {
@@ -635,10 +653,29 @@ mod tests {
             })
         ));
         assert!(
+            matches!(read_event(&mut bytes).unwrap(), Event::Caption(text) if text == "café\noui")
+        );
+        assert!(
             matches!(read_event(&mut bytes).unwrap(), Event::Text(data) if data == b"a\nb test")
         );
         assert!(matches!(read_event(&mut bytes).unwrap(), Event::Text(data) if data.is_empty()));
         assert!(read_event(&mut bytes).is_err());
+    }
+
+    #[test]
+    fn older_worker_handshake_cannot_request_caption_frames() {
+        let event = read_event(&mut &b"READY 1\n"[..]).unwrap();
+        let Event::Ready { captions } = event else { panic!("missing handshake") };
+        assert!(!captions);
+        assert_eq!(request_mode(true, captions), 1);
+        assert_eq!(request_mode(false, captions), 0);
+    }
+
+    #[test]
+    fn caption_frames_reject_oversized_or_truncated_payloads() {
+        for mut bytes in [&b"CAPTION 8193\n"[..], &b"CAPTION 6\nsmall"[..], &b"CAPTION 1\n\xff"[..]] {
+            assert!(read_event(&mut bytes).is_err());
+        }
     }
 
     #[test]
@@ -704,18 +741,43 @@ mod tests {
                 .as_ref()
                 .map(|session| session._child.0.id())
         };
+        let wav = Path::new(&wav);
         let run = || {
             let engine =
                 super::super::CrispAsr::new(bundled_executable().unwrap(), &model).unwrap();
             assert!(engine.has_resident_session());
-            let text = engine.transcribe_wav(Path::new(&wav)).unwrap();
-            assert!(text.to_lowercase().contains("your country"), "{text}");
+            let text = engine.transcribe_wav(wav).unwrap();
+            assert!(text.to_lowercase().contains("your country"));
+            text
         };
         enable();
         set_idle_minutes(Some(20));
-        run();
+        let plain = run();
         let first = pid().expect("native child remains loaded past its request");
-        run();
+        let engine =
+            super::super::CrispAsr::new(bundled_executable().unwrap(), &model).unwrap();
+        let captions = Mutex::new(Vec::new());
+        let observe = |event| {
+            if let DecodeEvent::Caption(text) = event {
+                captions.lock().unwrap().push(text);
+            }
+        };
+        let text = engine.transcribe_wav_with_events(wav, &observe).unwrap();
+        assert!(text == plain, "requesting captions changed the WAV result");
+        assert!(captions.lock().unwrap().join(" ") == plain, "WAV callbacks did not match the recognized segments");
+
+        captions.lock().unwrap().clear();
+        let mut wav_file = File::open(wav).unwrap();
+        let pcm = wav_pcm(&mut wav_file).unwrap().unwrap();
+        let mut bytes = vec![0; pcm.samples as usize * 2];
+        wav_file.read_exact(&mut bytes).unwrap();
+        let samples: Vec<_> = bytes.chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        let text = engine.transcribe_pcm16_with_events(&samples, pcm.rate, pcm.channels, &observe).unwrap();
+        assert!(text == plain, "requesting captions changed the PCM result");
+        assert!(captions.lock().unwrap().join(" ") == plain, "PCM callbacks did not match the recognized segments");
+        drop(engine);
         assert_eq!(
             pid(),
             Some(first),

@@ -18,6 +18,7 @@ const WORDLESS_WINDOW: &str = "Engine returned no text for this window.";
 const QUIET_PEAK: u16 = 256;
 
 mod final_decode;
+pub(crate) mod final_stream;
 pub use final_decode::StoppedLiveCoverage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,14 +70,23 @@ pub struct LiveStatus {
 #[derive(Clone, Debug)]
 pub struct LiveMonitor(Arc<MonitorState>);
 
+#[derive(Clone, Copy, Debug)]
+pub struct FinishingEstimate {
+    pub work: DecodeProgress,
+    pub remaining: Duration,
+    pub full_decode: Duration,
+}
+
 #[derive(Debug)]
 struct MonitorState {
     status: Mutex<LiveStatus>,
+    draft_seconds_per_frame: Mutex<Option<f64>>,
     selection: Option<EngineSelection>,
     preview_enabled: AtomicBool,
     last_commit_quiet: AtomicBool,
-    /// Once a committed join crosses continuous speech, prefer a whole-source final with its original context.
+    /// Once a committed join crosses continuous speech, keep only the prefix preceding that join.
     unsafe_join: AtomicBool,
+    quiet_prefix: std::sync::atomic::AtomicU64,
 }
 
 impl LiveMonitor {
@@ -86,6 +96,8 @@ impl LiveMonitor {
             preview_enabled: AtomicBool::new(false),
             last_commit_quiet: AtomicBool::new(true),
             unsafe_join: AtomicBool::new(false),
+            quiet_prefix: Default::default(),
+            draft_seconds_per_frame: Mutex::new(None),
             status: Mutex::new(LiveStatus {
                 phase: LivePhase::Preparing,
                 worker_running: true,
@@ -117,30 +129,60 @@ impl LiveMonitor {
 
     pub fn stop_estimate(&self) -> Option<(DecodeProgress, Duration)> {
         let status = self.state();
-        let completed = status.committed_frames;
+        let completed = self.reusable_frames(&status)?;
         let total = status.captured_frames;
-        // A gap in the committed prefix or a failed live route requires complete-source recognition.
-        if completed == 0 || total < completed || status.error.is_some()
-            || self.0.unsafe_join.load(Ordering::Relaxed)
-            || (total > completed && !self.0.last_commit_quiet.load(Ordering::Relaxed))
-            || status.latest.as_ref().is_none_or(|segment| segment.end_frame != completed)
-        {
-            return None;
-        }
         let remaining = Duration::try_from_secs_f64(
             status.decode_seconds_per_frame? * (total - completed) as f64
         ).ok()?;
         Some((DecodeProgress { completed, total }, remaining))
     }
 
+    /// Keep a live inference rate even if the estimates must account for redoing work. A draft can measure speed but cannot attest to saved text coverage.
+    pub fn finishing_estimate(&self, reuse_live: bool) -> Option<FinishingEstimate> {
+        let status = self.state();
+        let total = status.captured_frames;
+        let rate = status.decode_seconds_per_frame.or_else(|| {
+            *self.0.draft_seconds_per_frame.lock().unwrap_or_else(|e| e.into_inner())
+        })?;
+        if total == 0 { return None; }
+        let completed = if reuse_live { self.reusable_frames(&status).unwrap_or(0) } else { 0 };
+        Some(FinishingEstimate {
+            work: DecodeProgress { completed, total },
+            remaining: Duration::try_from_secs_f64(rate * (total - completed) as f64).ok()?,
+            full_decode: Duration::try_from_secs_f64(rate * total as f64).ok()?,
+        })
+    }
+
+    fn reusable_frames(&self, status: &LiveStatus) -> Option<u64> {
+        let completed = status.committed_frames;
+        let total = status.captured_frames;
+        if completed == 0 || total < completed || status.error.is_some() {
+            return None;
+        }
+        if completed == total && !self.0.unsafe_join.load(Ordering::Relaxed)
+            && status.latest.as_ref().is_some_and(|segment| segment.end_frame == completed)
+        {
+            return Some(completed);
+        }
+        let safe = self.0.quiet_prefix.load(Ordering::Relaxed);
+        (safe > 0).then_some(safe)
+    }
+
+    fn measure_draft(&self, frames: u64, elapsed: Duration) {
+        let mut rate = self.0.draft_seconds_per_frame.lock().unwrap_or_else(|e| e.into_inner());
+        Self::update_rate(&mut rate, frames, elapsed);
+    }
+
     fn measure_decode(&self, frames: u64, elapsed: Duration) {
+        Self::update_rate(&mut self.state().decode_seconds_per_frame, frames, elapsed);
+    }
+
+    fn update_rate(rate: &mut Option<f64>, frames: u64, elapsed: Duration) {
         if frames == 0 || elapsed.is_zero() {
             return;
         }
         let sample = elapsed.as_secs_f64() / frames as f64;
-        let mut state = self.state();
-        let rate = state.decode_seconds_per_frame;
-        state.decode_seconds_per_frame = Some(rate.map_or(sample, |prior| prior * 0.8 + sample * 0.2));
+        *rate = Some(rate.map_or(sample, |prior| prior * 0.8 + sample * 0.2));
     }
 
     pub(crate) fn has_wordless_decode(&self) -> bool {
@@ -391,6 +433,11 @@ impl Live {
                     if !self.monitor.0.last_commit_quiet.swap(ends_quietly, Ordering::Relaxed) {
                         self.monitor.0.unsafe_join.store(true, Ordering::Relaxed);
                     }
+                    if ends_quietly && segment.start_frame == s.committed_frames
+                        && !self.monitor.0.unsafe_join.load(Ordering::Relaxed)
+                    {
+                        self.monitor.0.quiet_prefix.store(segment.end_frame, Ordering::Relaxed);
+                    }
                     s.committed_segments += 1;
                     s.committed_frames += segment.end_frame - segment.start_frame;
                     if s.tentative.as_ref().is_some_and(|preview| preview.end_frame <= segment.end_frame) {
@@ -508,8 +555,12 @@ fn recognize(
         } else {
             engine.transcribe_pcm16(&window.pcm, window.format.sample_rate, window.format.channels)
         };
-        if !window.preview && decoded.is_ok() {
-            monitor.measure_decode(window.end - window.start, started.elapsed());
+        if decoded.is_ok() || matches!(decoded, Err(AsrError::NoTranscript)) {
+            if window.preview {
+                monitor.measure_draft(window.end - window.start, started.elapsed());
+            } else {
+                monitor.measure_decode(window.end - window.start, started.elapsed());
+            }
         }
         let segment = |text| LiveSegment { start_frame: window.start, end_frame: window.end, text };
         let outcome = if window.preview {
@@ -538,6 +589,17 @@ fn recognize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_measured_draft_can_estimate_a_full_pass_without_claiming_completed_work() {
+        let monitor = LiveMonitor::new(None);
+        monitor.state().captured_frames = 80;
+        monitor.measure_draft(32, Duration::from_secs(2));
+        let estimate = monitor.finishing_estimate(true).unwrap();
+        assert_eq!(estimate.work, DecodeProgress { completed: 0, total: 80 });
+        assert_eq!(estimate.remaining, Duration::from_secs(5));
+        assert_eq!(estimate.full_decode, Duration::from_secs(5));
+    }
 
     #[test]
     fn one_second_drafts_do_not_commit_or_replace_the_original_pcm_window() {

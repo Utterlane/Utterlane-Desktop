@@ -1,4 +1,8 @@
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::{self, Write},
+    path::Path,
+};
 use utterlane_desktop::{
     retention::{self, ArchiveOutcome, RetentionWindow},
     settings::Settings,
@@ -98,6 +102,7 @@ fn one_hour_text_policy_expires_without_touching_recovery_or_legacy() {
         ArchiveOutcome::NotRetained
     );
     retention::expire(root, id, 3700).unwrap();
+    assert!(!retention::transcript_deleted(root, id).unwrap());
     assert!(!dir.join("retention-v1/text.json").exists());
     assert!(!dir.join("result.json").exists());
     assert!(!dir.join("speaker.lock").exists());
@@ -108,6 +113,8 @@ fn one_hour_text_policy_expires_without_touching_recovery_or_legacy() {
             .unwrap()
             .completed
     );
+    retention::delete_transcript(root, id).unwrap();
+    assert!(retention::transcript_deleted(root, id).unwrap());
     assert!(
         retention::status(root, "take-legacy", 4000)
             .unwrap()
@@ -411,6 +418,7 @@ fn invalid_receipts_and_job_directory_links_do_not_grant_deletion_authority() {
     json["id"] = "file-other".into();
     fs::write(&receipt, serde_json::to_vec(&json).unwrap()).unwrap();
     assert!(retention::expire(&root, id, 5000).is_err());
+    assert!(retention::delete_transcript(&root, id).is_err());
     assert_eq!(fs::read(&managed_text).unwrap(), text);
 
     let linked = root.join("transcription-jobs/file-linked");
@@ -428,6 +436,7 @@ fn invalid_receipts_and_job_directory_links_do_not_grant_deletion_authority() {
         assert!(result.status.success(), "{:?}", result.stderr);
     }
     assert!(retention::expire(&root, "file-linked", u64::MAX).is_err());
+    assert!(retention::delete_transcript(&root, "file-linked").is_err());
     assert_eq!(fs::read(&managed_text).unwrap(), text);
 }
 
@@ -503,4 +512,262 @@ fn interrupted_publication_retries_with_narrower_consent_and_preserves_an_unowne
     assert!(status.completed && !status.has_text && status.audio_tracks.is_empty());
     retention::expire(root, id, u64::MAX).unwrap();
     assert_eq!(fs::read(&sidecar).unwrap(), b"pre-existing metadata");
+}
+
+#[test]
+fn delete_transcript_removes_managed_text_and_labels_without_touching_audio() {
+    let app = tempfile::tempdir().unwrap();
+    let root = app.path();
+    let take_id = "meeting-delete";
+    let id = "take-meeting-delete";
+    let dir = job(root, id);
+    let managed = dir.join("retention-v1");
+    let captures = capture_store::Store::open(root).unwrap();
+    let mut take = captures
+        .start(
+            take_id,
+            capture_store::PcmFormat {
+                sample_rate: 16000,
+                channels: 1,
+            },
+        )
+        .unwrap();
+    take.append_pcm(&[1, 2, 3]).unwrap();
+    drop(take);
+    let journal = root.join("capture-meeting-delete.ulc");
+    let journal_before = fs::read(&journal).unwrap();
+    let policy = Settings {
+        keep_history: true,
+        keep_audio: true,
+        text_retention: RetentionWindow::Forever,
+        audio_retention: RetentionWindow::OneHour,
+        ..Default::default()
+    }
+    .retention_policy();
+    retention::publish_result(root, id, policy, 1, &result()).unwrap();
+    let receipt_before = fs::read(managed.join("receipt.json")).unwrap();
+    retention::archive_live_track(root, id, 0, 1, |out| out.write_all(b"primary")).unwrap();
+    retention::archive_live_track(root, id, 1, 1, |out| out.write_all(b"auxiliary")).unwrap();
+    let labels = [(0u32, 21u32, 1u32)];
+    let worker = fs::File::create_new(dir.join("speaker.lock")).unwrap();
+    worker.lock().unwrap();
+    assert_eq!(
+        retention::publish_speaker_labels(root, id, 1, &labels).unwrap(),
+        ArchiveOutcome::Stored
+    );
+    drop(worker);
+    fs::write(managed.join("text.part"), b"abandoned text bytes").unwrap();
+    fs::write(managed.join("labels.part"), b"abandoned annotation bytes").unwrap();
+
+    retention::delete_transcript(root, id).unwrap();
+    retention::delete_transcript(root, id).unwrap();
+
+    assert!(retention::transcript_deleted(root, id).unwrap());
+    for path in [
+        managed.join("text.json"),
+        managed.join("text.part"),
+        managed.join("labels.part"),
+        dir.join("speaker-labels.json"),
+    ] {
+        assert_eq!(
+            fs::symlink_metadata(path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+    let (status, text_was_disabled) = retention::status_with_consent(root, id, 2)
+        .unwrap()
+        .unwrap();
+    assert!(status.completed && !status.has_text && !text_was_disabled);
+    assert_eq!(status.audio_tracks, [0, 1]);
+    assert_eq!(status.next_expiry, Some(3601));
+    assert_eq!(
+        fs::read(managed.join("receipt.json")).unwrap(),
+        receipt_before
+    );
+    assert_eq!(fs::read(managed.join("track-0.wav")).unwrap(), b"primary");
+    assert_eq!(fs::read(managed.join("track-1.wav")).unwrap(), b"auxiliary");
+    assert_eq!(fs::read(journal).unwrap(), journal_before);
+    assert_eq!(captures.recover(take_id).unwrap().summary().frames, 3);
+
+    retention::publish_result(root, id, policy, 3, &result()).unwrap();
+    let worker = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("speaker.lock"))
+        .unwrap();
+    worker.lock().unwrap();
+    assert_eq!(
+        retention::publish_speaker_labels(root, id, 3, &labels).unwrap(),
+        ArchiveOutcome::NotRetained
+    );
+    assert_eq!(retention::read_text(root, id, 0).unwrap(), None);
+    assert!(!managed.join("text.json").exists());
+    assert!(!dir.join("speaker-labels.json").exists());
+}
+
+#[test]
+fn delete_transcript_leaves_import_original_and_unowned_speaker_sidecar() {
+    use utterlane_desktop::transcription::{EngineSelection, JobStatus, JobStore};
+
+    let app = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let root = app.path();
+    let original = wave(external.path());
+    let original_before = fs::read(&original).unwrap();
+    let store = JobStore::open(root).unwrap();
+    let policy = Settings {
+        keep_history: true,
+        keep_audio: true,
+        text_retention: RetentionWindow::Forever,
+        ..Default::default()
+    }
+    .retention_policy();
+    let job = store
+        .enqueue_file_with_retention(
+            &original,
+            &EngineSelection {
+                executable: root.join("absent.exe"),
+                model: root.join("absent.gguf"),
+                language: None,
+                resources: Default::default(),
+            },
+            policy,
+        )
+        .unwrap();
+    let dir = root.join("transcription-jobs").join(&job.id);
+    let sidecar = dir.join("speaker-labels.json");
+    fs::write(&sidecar, b"pre-existing metadata").unwrap();
+    let unrelated_worker = fs::File::create_new(dir.join("speaker.lock")).unwrap();
+    unrelated_worker.lock().unwrap();
+    retention::publish_result(root, &job.id, policy, 1, &result()).unwrap();
+    assert_eq!(store.result(&job.id).unwrap(), Some(result()));
+
+    retention::delete_transcript(root, &job.id).unwrap();
+
+    assert!(retention::transcript_deleted(root, &job.id).unwrap());
+    let reopened = JobStore::open(root).unwrap();
+    assert!(reopened.result(&job.id).unwrap().is_none());
+    assert_eq!(reopened.get(&job.id).unwrap().status, JobStatus::Completed);
+    assert!(reopened.pending_imports().unwrap().is_empty());
+    let assets = retention::status(root, &job.id, 2).unwrap().unwrap();
+    assert!(assets.completed && !assets.has_text && assets.audio_tracks.is_empty());
+    assert!(!dir.join("retention-v1/text.json").exists());
+    assert_eq!(fs::read(sidecar).unwrap(), b"pre-existing metadata");
+    assert_eq!(fs::read(&original).unwrap(), original_before);
+    assert!(
+        reopened
+            .import_reference(&job.id)
+            .unwrap()
+            .unwrap()
+            .open_verified()
+            .is_ok()
+    );
+}
+
+#[test]
+fn delete_transcript_tombstone_survives_busy_annotation_cleanup_and_allows_maintenance_retry() {
+    let app = tempfile::tempdir().unwrap();
+    let root = app.path();
+    let id = "take-meeting-busy";
+    let dir = job(root, id);
+    let policy = Settings {
+        keep_history: true,
+        text_retention: RetentionWindow::Forever,
+        ..Default::default()
+    }
+    .retention_policy();
+    let labels = [(0u32, 21u32, 1u32)];
+    retention::publish_result(root, id, policy, 1, &result()).unwrap();
+    let worker = fs::File::create_new(dir.join("speaker.lock")).unwrap();
+    worker.lock().unwrap();
+    retention::publish_speaker_labels(root, id, 1, &labels).unwrap();
+
+    assert_eq!(
+        retention::delete_transcript(root, id).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(retention::transcript_deleted(root, id).unwrap());
+    assert_eq!(retention::read_text(root, id, 1).unwrap(), None);
+    assert!(
+        retention::read_speaker_labels::<Vec<(u32, u32, u32)>>(root, id, 1)
+            .unwrap()
+            .is_none()
+    );
+    assert!(dir.join("speaker-labels.json").is_file());
+    assert_eq!(
+        retention::publish_speaker_labels(root, id, 1, &labels).unwrap(),
+        ArchiveOutcome::NotRetained
+    );
+    drop(worker);
+
+    // Startup maintenance must finish the delete even with "Forever" text retention.
+    retention::expire(root, id, 2).unwrap();
+    assert!(!dir.join("speaker-labels.json").exists());
+    retention::delete_transcript(root, id).unwrap();
+}
+
+#[test]
+fn delete_transcript_requires_completed_managed_ownership() {
+    let app = tempfile::tempdir().unwrap();
+    let root = app.path();
+    let legacy = job(root, "file-legacy-delete");
+    fs::write(legacy.join("result.json"), b"legacy transcript").unwrap();
+    fs::write(legacy.join("speaker-labels.json"), b"legacy metadata").unwrap();
+    assert_eq!(
+        retention::delete_transcript(root, "file-legacy-delete")
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert_eq!(
+        fs::read(legacy.join("result.json")).unwrap(),
+        b"legacy transcript"
+    );
+    assert_eq!(
+        fs::read(legacy.join("speaker-labels.json")).unwrap(),
+        b"legacy metadata"
+    );
+
+    let id = "file-incomplete-delete";
+    let managed = job(root, id).join("retention-v1");
+    let policy = Settings {
+        keep_history: true,
+        text_retention: RetentionWindow::Forever,
+        ..Default::default()
+    }
+    .retention_policy();
+    retention::publish_result(root, id, policy, 1, &result()).unwrap();
+    fs::remove_file(managed.join("completed")).unwrap();
+    assert_eq!(
+        retention::delete_transcript(root, id).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(managed.join("text.json").is_file());
+    retention::publish_result(root, id, policy, 2, &result()).unwrap();
+    assert_eq!(retention::read_text(root, id, 2).unwrap(), Some(result()));
+}
+
+#[test]
+fn delete_transcript_marks_a_completed_job_without_a_saved_text_payload() {
+    let app = tempfile::tempdir().unwrap();
+    let root = app.path();
+    let id = "take-session-only";
+    let dir = job(root, id).join("retention-v1");
+    let policy = Settings {
+        keep_history: false,
+        keep_audio: false,
+        ..Default::default()
+    }
+    .retention_policy();
+    assert!(!retention::transcript_deleted(root, "take-unsubmitted").unwrap());
+    retention::publish_result(root, id, policy, 1, &result()).unwrap();
+    assert!(!dir.join("text.json").exists());
+    assert!(!retention::transcript_deleted(root, id).unwrap());
+
+    retention::delete_transcript(root, id).unwrap();
+    retention::delete_transcript(root, id).unwrap();
+
+    assert!(retention::transcript_deleted(root, id).unwrap());
+    assert!(retention::status(root, id, 2).unwrap().unwrap().completed);
+    assert!(!dir.join("text.json").exists());
 }

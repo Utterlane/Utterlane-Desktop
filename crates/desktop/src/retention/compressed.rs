@@ -223,6 +223,23 @@ impl Descriptor {
         Ok(())
     }
 
+    pub(super) fn verify_playback(&self, file: &mut File, cancel: &Cancellation) -> io::Result<()> {
+        file.rewind()?;
+        let mut hash = Sha256::new();
+        let mut buffer = [0; 65536];
+        loop {
+            cancel.check()?;
+            let count = file.read(&mut buffer)?;
+            if count == 0 { break; }
+            hash.update(&buffer[..count]);
+        }
+        file.rewind()?;
+        if <[u8; 32]>::from(hash.finalize()) != self.asset_sha256 {
+            return Err(invalid("The compressed audio changed."));
+        }
+        Ok(())
+    }
+
     pub(crate) fn recognition_frames(&self) -> io::Result<u64> {
         (u128::from(self.frames) * 16000)
             .div_ceil(u128::from(self.rate))

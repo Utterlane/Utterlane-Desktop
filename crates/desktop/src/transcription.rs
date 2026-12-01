@@ -53,10 +53,21 @@ pub enum JobSource {
 }
 
 /// File decoding may have an exact decoder total or only a count of audio already processed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum JobProgress {
     Decoder(DecodeProgress),
     MediaProcessed(Duration),
+    Caption(String),
+}
+
+impl std::fmt::Debug for JobProgress {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Decoder(progress) => formatter.debug_tuple("Decoder").field(progress).finish(),
+            Self::MediaProcessed(time) => formatter.debug_tuple("MediaProcessed").field(time).finish(),
+            Self::Caption(_) => formatter.write_str("Caption(<redacted>)"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +111,54 @@ struct Manifest {
     import_version: Option<ImportVersion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     primary_timing: Option<RecordedTiming>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    playback_tracks: Vec<PlaybackTrack>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stream_final: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlaybackTrack {
+    pub ordinal: u16,
+    pub label: String,
+    pub offset: Duration,
+    pub duration: Option<Duration>,
+}
+
+fn playback_tracks(root: &Path, take: &str) -> Vec<PlaybackTrack> {
+    use crate::recording::{CaptureSource, tracks::{self, TimingEvent}};
+    let Ok(group) = tracks::load_receipt(root, take) else { return Vec::new() };
+    let mut result = Vec::with_capacity(group.tracks.len());
+    for (index, route) in group.tracks.into_iter().enumerate() {
+        let label = match route.source {
+            CaptureSource::Input(name) => name.unwrap_or_else(|| "Default microphone".into()),
+            CaptureSource::Playback(name) => name.unwrap_or_else(|| "Computer playback".into()),
+        };
+        let observation = match tracks::first_timing(root, take, index) {
+            Ok(TimingEvent::FirstBlock { callback_us, frames, sample_rate, endpoint, .. }) => {
+                let first = RecordedTiming { frames, sample_rate }.duration().unwrap_or_default();
+                let start = Duration::from_micros(callback_us).saturating_sub(first);
+                let duration = tracks::read_end(root, take, index).ok().flatten().and_then(|end| {
+                    RecordedTiming { frames: end.accepted_frames, sample_rate }.duration()
+                });
+                (endpoint.unwrap_or(label), start, duration)
+            }
+            _ => (label, Duration::ZERO, None),
+        };
+        result.push(PlaybackTrack {
+            ordinal: index as u16,
+            label: observation.0,
+            offset: observation.1,
+            duration: observation.2,
+        });
+    }
+    // Delivery observations approximate alignment. An unobserved route starts at zero rather than inventing a delay or a missing block.
+    let origin = result.iter().filter(|track| track.duration.is_some())
+        .map(|track| track.offset).min().unwrap_or_default();
+    for track in &mut result {
+        track.offset = track.offset.saturating_sub(origin);
+    }
+    result
 }
 
 #[derive(Serialize, Deserialize)]
@@ -630,6 +689,8 @@ impl JobStore {
             "job.json",
             &Manifest {
                 primary_timing: None,
+                playback_tracks: Vec::new(),
+                stream_final: false,
                 live_coverage: None,
                 import_version: original.version,
                 source: JobSource::File(original.path),
@@ -645,7 +706,7 @@ impl JobStore {
 
     /// Repeated recovery of one take always returns the original job, even if settings have since changed. Use `reselect` for an intentional pending-job retry with new settings.
     pub fn enqueue_take(&self, take_id: &str, selection: &EngineSelection) -> io::Result<Job> {
-        self.enqueue_take_inner(take_id, selection, None, None)
+        self.enqueue_take_inner(take_id, selection, None, None, false)
     }
 
     pub fn enqueue_take_with_retention(
@@ -677,7 +738,7 @@ impl JobStore {
             }),
             Err(e) => return Err(e),
         };
-        self.enqueue_take_inner(take_id, selection, fallback, None)
+        self.enqueue_take_inner(take_id, selection, fallback, None, false)
     }
 
     pub fn enqueue_stopped_take(
@@ -687,8 +748,19 @@ impl JobStore {
         policy: RetentionPolicy,
         live_coverage: Option<crate::live::StoppedLiveCoverage>,
     ) -> io::Result<Job> {
+        self.enqueue_streamed_take(take_id, selection, policy, live_coverage, false)
+    }
+
+    pub fn enqueue_streamed_take(
+        &self,
+        take_id: &str,
+        selection: &EngineSelection,
+        policy: RetentionPolicy,
+        live_coverage: Option<crate::live::StoppedLiveCoverage>,
+        stream_final: bool,
+    ) -> io::Result<Job> {
         policy.validate()?;
-        self.enqueue_take_inner(take_id, selection, Some(policy), live_coverage)
+        self.enqueue_take_inner(take_id, selection, Some(policy), live_coverage, stream_final)
     }
 
     fn enqueue_take_inner(
@@ -697,6 +769,7 @@ impl JobStore {
         selection: &EngineSelection,
         retention: Option<RetentionPolicy>,
         live_coverage: Option<crate::live::StoppedLiveCoverage>,
+        stream_final: bool,
     ) -> io::Result<Job> {
         validate_take_id(take_id)?;
         let id = format!("take-{take_id}");
@@ -720,6 +793,12 @@ impl JobStore {
         private_directory(&dir)?;
         let manifest = Manifest {
             primary_timing: None,
+            stream_final,
+            playback_tracks: if retention.is_some_and(|policy| policy.audio.is_some()) {
+                playback_tracks(&self.root, take_id)
+            } else {
+                Vec::new()
+            },
             live_coverage,
             source: JobSource::Take(take_id.to_owned()),
             selection,
@@ -754,7 +833,14 @@ impl JobStore {
                     if let Err(e) = self.clear_abandoned_export(id) {
                         listing
                             .unavailable
-                            .push((id.to_owned(), format!("Temporary audio cleanup: {e}")));
+                        .push((id.to_owned(), format!("Temporary audio cleanup: {e}")));
+                    }
+                    // A legacy delete persists its explicit receipt before unlinking the old payload. Finish just that authorized cleanup on reopening.
+                    if retention::transcript_deleted(&self.root, id).unwrap_or_default()
+                        && regular_file(&entry.path().join("result.json")).is_ok()
+                        && let Err(error) = self.delete_transcript(id)
+                    {
+                        listing.unavailable.push((id.to_owned(), format!("Transcript deletion cleanup: {error}")));
                     }
                     listing.jobs.push(job);
                 }
@@ -769,6 +855,15 @@ impl JobStore {
 
     pub fn get(&self, id: &str) -> io::Result<Job> {
         self.read_job(id).map(|(job, _)| job)
+    }
+
+    pub fn playback_tracks(&self, id: &str) -> io::Result<Vec<PlaybackTrack>> {
+        let dir = self.directory(id)?;
+        let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+        if manifest.playback_tracks.is_empty() && let JobSource::Take(take) = manifest.source {
+            return Ok(playback_tracks(&self.root, &take));
+        }
+        Ok(manifest.playback_tracks)
     }
 
     /// Inspect without moving, repairing, or starting inference. A completed text-off or expired job stays completed; visible but malformed text leaves the source in recovery.
@@ -824,6 +919,29 @@ impl JobStore {
             Err(e) => return Err(e),
         }
         legacy_result(&dir)
+    }
+
+    /// Delete an explicitly selected result. A legacy result first gets a content-free completion receipt so a restart or ordinary retry cannot recreate it.
+    pub fn delete_transcript(&self, id: &str) -> io::Result<()> {
+        let dir = self.directory(id)?;
+        let _worker = lock_job(&dir)?;
+        let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+        let now = unix_now()?;
+        if manifest.retention.is_none()
+            && let Some(result) = legacy_result(&dir)?
+        {
+            let _speaker = lock_worker(&dir, "speaker.lock")?;
+            let labels = dir.join("speaker-labels.json");
+            let owned_labels = regular_file(&labels).ok().is_some_and(|file| {
+                serde_json::from_reader::<_, SpeakerReceipt>(io::BufReader::new(file))
+                    .is_ok_and(|receipt| receipt.restore(id, &result.raw).is_ok())
+            });
+            retention::prepare_legacy_transcript_deletion(&self.root, id, now)?;
+            if owned_labels { fs::remove_file(labels)?; }
+            fs::remove_file(dir.join("result.json"))?;
+            sync_dir(&dir)?;
+        }
+        retention::delete_transcript(&self.root, id)
     }
 
     pub fn reselect(&self, id: &str, selection: &EngineSelection) -> io::Result<Job> {
@@ -1011,10 +1129,22 @@ impl JobStore {
                     .and_then(|proof| proof.verified_live(&mut recovered).ok().flatten());
                 if let Some(prefix) = verified.as_mut().filter(|prefix| !prefix.tail.is_empty()) {
                     let decoder = self.engine(&manifest.selection, false)?;
-                    match decoder.transcribe_pcm16(
-                        &prefix.tail, summary.format.sample_rate, summary.format.channels,
-                    ) {
+                    let decoded = match progress {
+                        Some(observe) => decoder.transcribe_pcm16_with_events(
+                            &prefix.tail, summary.format.sample_rate, summary.format.channels,
+                            &|event| match event {
+                                local_asr::DecodeEvent::Progress(sample) if sample != DecodeProgress::RESET => observe(JobProgress::Decoder(sample)),
+                                local_asr::DecodeEvent::Caption(caption) => observe(JobProgress::Caption(caption)),
+                                _ => (),
+                            },
+                        ),
+                        None => decoder.transcribe_pcm16(&prefix.tail, summary.format.sample_rate, summary.format.channels),
+                    };
+                    match decoded {
                         Ok(tail) => {
+                            if let Some(observe) = progress {
+                                observe(JobProgress::Caption(tail.trim().to_owned()));
+                            }
                             prefix.text.push(' ');
                             prefix.text.push_str(tail.trim());
                         }
@@ -1035,28 +1165,50 @@ impl JobStore {
                     if let Some(observe) = progress {
                         observe(JobProgress::Decoder(DecodeProgress::RESET));
                     }
-                    check_take_size(summary)?;
                     let engine = match engine {
                         Some(engine) => engine,
                         None => self.engine(&manifest.selection, false)?,
                     };
-                    // A hard exit can strand this deterministic export. Discovery or a later attempt reclaims it under the same job lock.
-                    remove_export(&dir)?;
-                    let mut wav = tempfile::Builder::new()
-                        .prefix("working")
-                        .suffix(".wav")
-                        .rand_bytes(0)
-                        .tempfile_in(&dir)?;
-                    recovered.write_wav(wav.as_file_mut())?;
-                    drop(recovered);
-                    let raw = match progress {
-                        Some(observe) => engine.transcribe_wav_with_progress(
-                            wav.path(), &|sample| observe(JobProgress::Decoder(sample)),
-                        ),
-                        None => engine.transcribe_wav(wav.path()),
-                    }.map_err(io::Error::other)?;
-                    wav.close()?;
-                    raw
+                    let streamed = if manifest.stream_final && engine.has_resident_session()
+                        && summary.state == State::Completed && summary.tail == Tail::Clean
+                        && let Some(observe) = progress
+                    {
+                        match self.stream_finalized(&mut recovered, &engine, observe) {
+                            Ok(raw) => raw,
+                            Err(_) => {
+                                self.cancellation.check()?;
+                                observe(JobProgress::Decoder(DecodeProgress::RESET));
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(raw) = streamed {
+                        raw
+                    } else {
+                        check_take_size(summary)?;
+                        // A hard exit can strand this deterministic export. Discovery or a later attempt reclaims it under the same job lock.
+                        remove_export(&dir)?;
+                        let mut wav = tempfile::Builder::new()
+                            .prefix("working")
+                            .suffix(".wav")
+                            .rand_bytes(0)
+                            .tempfile_in(&dir)?;
+                        recovered.write_wav(wav.as_file_mut())?;
+                        drop(recovered);
+                        let raw = match progress {
+                            Some(observe) => engine.transcribe_wav_with_events(
+                                wav.path(), &|event| observe(match event {
+                                    local_asr::DecodeEvent::Progress(sample) => JobProgress::Decoder(sample),
+                                    local_asr::DecodeEvent::Caption(caption) => JobProgress::Caption(caption),
+                                }),
+                            ),
+                            None => engine.transcribe_wav(wav.path()),
+                        }.map_err(io::Error::other)?;
+                        wav.close()?;
+                        raw
+                    }
                 };
                 (raw, warning)
             }
@@ -1089,6 +1241,28 @@ impl JobStore {
             publish(&dir, "result.json", &result, false)?;
         }
         Ok(result)
+    }
+
+    fn stream_finalized(
+        &self,
+        take: &mut capture_store::Recovered,
+        decoder: &CrispAsr,
+        observe: &ProgressObserver,
+    ) -> io::Result<Option<String>> {
+        let summary = take.summary();
+        let mut raw = String::new();
+        let used = crate::live::final_stream::decode(take, || self.cancellation.check(), |pcm, end| {
+            if pcm.iter().any(|&sample| sample != 0) {
+                let text = decoder.transcribe_resident_pcm16(pcm, summary.format.sample_rate, summary.format.channels)
+                    .map_err(io::Error::other)?;
+                observe(JobProgress::Caption(text.clone()));
+                if !raw.is_empty() { raw.push(' '); }
+                raw.push_str(text.trim());
+            }
+            observe(JobProgress::Decoder(DecodeProgress { completed: end, total: summary.frames }));
+            Ok(())
+        })?;
+        Ok((used && !raw.is_empty()).then_some(raw))
     }
 
     /// Explicit, read-only recovery from the original journal. A timed-out History window is not permission to recreate its former text.

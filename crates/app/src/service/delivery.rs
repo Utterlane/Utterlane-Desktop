@@ -198,6 +198,11 @@ impl TakeDelivery {
         }
     }
 
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub(super) fn awaits_delivery(&self, id: &str) -> bool {
+        self.overlap.contains(id) || self.clipboard.contains_key(id)
+    }
+
     pub(super) fn finished(
         &mut self,
         job: &str,

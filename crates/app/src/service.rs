@@ -55,6 +55,14 @@ pub struct OriginalFile {
     pub available: bool,
 }
 
+#[cfg(any(test, feature = "workspace-ui"))]
+pub struct PlaybackFile {
+    pub track: Option<u16>,
+    pub format: retention::AudioFormat,
+    pub file: fs::File,
+    pub duration: Option<Duration>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureOrigin {
     Home,
@@ -140,6 +148,10 @@ pub enum Request {
         track: u16,
         destination: PathBuf,
     },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    PreparePlayback { id: String, request: u64, track: Option<u16>, cancel: local_asr::Cancellation },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    DeleteTranscript(String),
     Statistics,
     RetryJob(String),
     Export(String, PathBuf),
@@ -189,9 +201,11 @@ pub enum Update {
     HomeDiscarded(String),
     HudLive(String, String),
     #[cfg(any(test, feature = "workspace-ui"))]
-    HudFinishing { id: String, caption: String, estimate: Option<(local_asr::DecodeProgress, Duration)> },
+    HudFinishing { id: String, caption: String, estimate: Option<utterlane_desktop::live::FinishingEstimate> },
     #[cfg(any(test, feature = "workspace-ui"))]
     HudProgress { id: String, progress: local_asr::DecodeProgress, at: std::time::Instant },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    HudCaption { id: String, caption: String },
     #[cfg(any(test, feature = "workspace-ui"))]
     HudFinished(String),
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -224,7 +238,13 @@ pub enum Update {
         compressed_tracks: Vec<u16>,
         #[cfg(any(test, feature = "workspace-ui"))]
         session_retry: bool,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        playback_tracks: Vec<transcription::PlaybackTrack>,
     },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    PlaybackReady { id: String, request: u64, result: Result<Vec<PlaybackFile>, String> },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    TranscriptDeleted { id: String, result: Result<(), String> },
     #[cfg(any(test, feature = "workspace-ui"))]
     ArchiveCapability(bool),
     QueuedDetail {
@@ -470,6 +490,8 @@ pub(crate) fn run_with_platform(
                 let done = result.unwrap_or_else(|_| Stopped {
                     id,
                     live_coverage: None,
+                    seal: None,
+                    finishing_caption: None,
                     preferences: None,
                     archives: Vec::new(),
                     archive_ready: false,
@@ -498,6 +520,10 @@ pub(crate) fn run_with_platform(
                     ArchiveWork::Publish { job, take } => {
                         let report = history::archive_audio(&root, &job, &take);
                         WorkerCompletion::Archive(job, report)
+                    }
+                    ArchiveWork::Seal(key, outcomes) => {
+                        let result = release::seal(&root, &key, &outcomes);
+                        WorkerCompletion::Sealed(key, result)
                     }
                     ArchiveWork::Release(store, key, confirmations) => {
                         let result = (|| {
@@ -787,6 +813,8 @@ struct Stopped {
     archive_ready: bool,
     id: String,
     live_coverage: Option<utterlane_desktop::live::StoppedLiveCoverage>,
+    seal: Option<(ReleaseKey, Vec<recording::tracks::TrackOutcome>)>,
+    finishing_caption: Option<String>,
     preferences: Option<capture_preferences::TakeSnapshot>,
     primary_ready: bool,
     takes: Vec<Take>,
@@ -801,6 +829,8 @@ impl StopWork {
             archive_ready: false,
             id: self.id,
             live_coverage: None,
+            seal: None,
+            finishing_caption: None,
             preferences: self.preferences,
             primary_ready: false,
             takes: vec![],
@@ -817,6 +847,12 @@ impl StopWork {
                 }
                 let monitor = handle.primary().and_then(|take| take.live_monitor());
                 let outcomes = handle.stop();
+                if let Some(snapshot) = monitor.as_ref().map(|monitor| monitor.snapshot())
+                    && let Some(segment) = snapshot.latest
+                    && snapshot.tentative.as_ref().is_none_or(|draft| draft.end_frame <= segment.end_frame)
+                {
+                    done.finishing_caption = Some(segment.text);
+                }
                 done.live_coverage = done.preferences.as_ref().and_then(|preferences| {
                     preferences.live_coverage(root, &done.id, monitor.as_ref(), &outcomes)
                 });
@@ -867,9 +903,13 @@ impl StopWork {
                             && take.detail.is_none()
                     })
             })
-            && let Err(error) = release::seal(root, &key, &outcomes)
         {
-            done.notices.push(format!("Recovery journal release not sealed for {}: {error}. Recording data remains available.",done.id));
+            // The archive queue must seal before it can consume release confirmations; inference can read the original journals independently.
+            done.seal = Some((key, outcomes.iter().map(|track| recording::tracks::TrackOutcome {
+                journal_id: track.journal_id.clone(),
+                result: Ok(track.result.as_ref().unwrap().clone()),
+                metadata_error: None,
+            }).collect()));
         }
         for track in outcomes {
             let journal = track.journal_id;
@@ -921,6 +961,9 @@ enum WorkerCompletion {
     Compressed(String, history::ArchiveReport),
     Speakers(String, io::Result<Vec<(u64, u64, Option<u8>, String)>>),
     Release(ReleaseKey, io::Result<Progress>),
+    Sealed(ReleaseKey, io::Result<()>),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    TranscriptDeleted(String, io::Result<()>),
 }
 
 enum ArchiveWork {
@@ -928,6 +971,7 @@ enum ArchiveWork {
     FixtureGate(Sender<()>, Receiver<()>),
     ExportRecovery { id: String, destination: PathBuf },
     Publish { job: String, take: String },
+    Seal(ReleaseKey, Vec<recording::tracks::TrackOutcome>),
     Release(JobStore, ReleaseKey, Vec<Confirmation>),
     Flush(Sender<()>),
 }
@@ -1538,6 +1582,24 @@ impl Service {
                     }
                     self.publish_capture();
                 }
+                WorkerCompletion::Sealed(key, result) => {
+                    if let Err(error) = result {
+                        self.notice(format!("Recovery journal release not sealed for {}: {error}. Recording data remains available.", key.take_id()));
+                    }
+                }
+                #[cfg(any(test, feature = "workspace-ui"))]
+                WorkerCompletion::TranscriptDeleted(id, result) => {
+                    if result.is_ok() || retention::transcript_deleted(self.root(), &id).unwrap_or_default() {
+                        self.transcript_deleted(&id);
+                        if result.is_err() {
+                            self.send(Update::HistoryChanged { id: id.clone() });
+                        }
+                    }
+                    self.send(Update::TranscriptDeleted {
+                        id,
+                        result: result.map_err(|error| error.to_string()),
+                    });
+                }
                 WorkerCompletion::RecoveryText(take, result) => {
                     self.recovery_reading = None;
                     if self.takes.get(&take.id) == Some(&take) {
@@ -1696,6 +1758,44 @@ impl Service {
             .ok_or_else(|| problem("This job has no committed transcript."))
     }
 
+    #[cfg(any(test, feature = "workspace-ui"))]
+    fn transcript_deleted(&mut self, id: &str) {
+        self.immediate.remove(id);
+        self.delivery.fallback_groups.retain(|group, jobs| group != id && !jobs.iter().any(|job| job == id));
+        if self.catalog.contains_key(id) {
+            self.refresh_assets(id, history::now());
+        }
+        if self.text_cache.as_ref().is_some_and(|(take, _)| id.strip_prefix("take-") == Some(take)) {
+            self.text_cache = None;
+        }
+        self.history_entries = None;
+        self.publish_catalog();
+        self.publish_recovery();
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    fn delete_transcript(&mut self, id: String) -> io::Result<()> {
+        if self.delivery.fallback_groups.contains_key(&id) {
+            self.transcript_deleted(&id);
+            self.send(Update::TranscriptDeleted { id, result: Ok(()) });
+            return Ok(());
+        }
+        self.completed_job(&id)?;
+        if self.delivery.awaits_delivery(&id) {
+            return Err(problem("Resolve the pending delivery for this take before deleting its transcript."));
+        }
+        if self.running.contains_key(&id) || self.speakers_running.contains(&id) {
+            return Err(problem("Wait for processing on this transcript before deleting it."));
+        }
+        let store = self.store()?.clone();
+        let completed = self.completed_tx.clone();
+        self.helpers.push(thread::Builder::new().name("utterlane-delete-transcript".into()).spawn(move || {
+            let result = store.delete_transcript(&id);
+            let _ = completed.send(WorkerCompletion::TranscriptDeleted(id, result));
+        })?);
+        Ok(())
+    }
+
     fn publish_catalog(&self) {
         let mut completed = vec![];
         let mut queue = vec![];
@@ -1838,7 +1938,8 @@ impl Service {
                 }
             );
             info = describe(take);
-            if !self
+            let show_saved_words = !retention::transcript_deleted(self.root(), &format!("take-{id}")).unwrap_or(true);
+            if show_saved_words && !self
                 .text_cache
                 .as_ref()
                 .is_some_and(|(cached, _)| cached == &id)
@@ -1866,7 +1967,7 @@ impl Service {
                     ));
                 }
             }
-            if let Some((cached, value)) = &self.text_cache
+            if show_saved_words && let Some((cached, value)) = &self.text_cache
                 && cached == &id
             {
                 match value {
@@ -1991,7 +2092,29 @@ impl Service {
         if let Some(cancel) = self.start_cue_cancel.take() {
             cancel.cancel();
         }
-        // Signal every old stream and observe native teardown before exposing the next Start. Disk drain, live-worker shutdown and all verification belong to the FIFO finalizer.
+        let preferences = self.active_preferences.take().filter(|_| transcribe);
+        #[cfg(any(test, feature = "workspace-ui"))]
+        if let Some(prefs) = preferences.as_ref().filter(|prefs| !id.is_empty() && prefs.selection.is_some()) {
+            self.send(Update::HudFinishing {
+                id: format!("take-{id}"),
+                caption: handle.caption().map(|(caption, _)| caption).unwrap_or_default(),
+                estimate: handle.live_monitor()
+                    .and_then(|monitor| monitor.finishing_estimate(prefs.may_reuse_live())),
+            });
+        }
+        self.capture_ready = false;
+        // Paint the estimate before native teardown can block. Start stays disabled until the input closes.
+        self.send(Update::Capture {
+            can_edit_notes: false,
+            mode: self.mode.clone(),
+            active: false,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            can_stop: false,
+            can_start: false,
+            status: "Releasing audio input…".into(),
+        });
+        #[cfg(any(test, feature = "workspace-ui"))]
+        self.send(Update::CaptureGeneration(None));
         if let Err(e) = handle.release_devices() {
             self.device_release_failed = true;
             self.notice(format!(
@@ -2000,22 +2123,11 @@ impl Service {
         } else {
             self.cue_playback_block.take();
         }
-        let preferences = self.active_preferences.take().filter(|_| transcribe);
-        #[cfg(any(test, feature = "workspace-ui"))]
-        let finishing = preferences.as_ref().and_then(|prefs| {
-            (!id.is_empty() && prefs.selection.is_some()).then(|| Update::HudFinishing {
-                id: format!("take-{id}"),
-                caption: handle.caption().map(|(caption, _)| caption).unwrap_or_default(),
-                estimate: prefs.may_reuse_live()
-                    .then(|| handle.live_monitor()?.stop_estimate()).flatten(),
-            })
-        });
         let key = if preferences.is_some() || discard {
             self.release_keys.get(&format!("take-{id}")).cloned()
         } else {
             None
         };
-        self.capture_ready = false;
         #[cfg(all(feature = "workspace-ui", not(test)))]
         {
             self.start_cue_requested = None;
@@ -2042,25 +2154,24 @@ impl Service {
             self.delivery.terminal(&job, true, &self.ui, self.copy);
             self.job_speakers.remove(&job);
         }
-        self.finalizer
-            .as_ref()
-            .ok_or_else(|| problem("Stop worker unavailable"))?
-            .send(StopWork {
+        let job = format!("take-{id}");
+        if !self.finalizer.as_ref().is_some_and(|worker| worker.send(StopWork {
                 capture: handle,
                 key,
                 id,
                 preferences,
                 stopped_at: history::now(),
                 discard,
-            })
-            .map_err(|_| {
-                problem("Finalization worker stopped. Review retained recovery journals.")
-            })?;
-        self.finalizing += 1;
-        #[cfg(any(test, feature = "workspace-ui"))]
-        if let Some(finishing) = finishing {
-            self.send(finishing);
+            }).is_ok())
+        {
+            #[cfg(any(test, feature = "workspace-ui"))]
+            self.send(Update::HudFinished(job));
+            #[cfg(not(any(test, feature = "workspace-ui")))]
+            let _ = job;
+            self.publish_capture();
+            return Err(problem("Finalization worker stopped. Review retained recovery journals."));
         }
+        self.finalizing += 1;
         self.publish_capture();
         Ok(())
     }
@@ -2091,6 +2202,8 @@ impl Service {
             archive_ready,
             id,
             live_coverage,
+            seal,
+            finishing_caption,
             preferences,
             primary_ready,
             takes,
@@ -2115,6 +2228,17 @@ impl Service {
             self.publish_recovery();
             return Ok(());
         }
+        if let Some((key, outcomes)) = seal
+            && !self.archiver.as_ref().is_some_and(|worker| worker.send(ArchiveWork::Seal(key, outcomes)).is_ok())
+        {
+            self.notice("Could not verify journal release. The recording remains recoverable.");
+        }
+        #[cfg(any(test, feature = "workspace-ui"))]
+        if let Some(caption) = finishing_caption {
+            self.send(Update::HudCaption { id: format!("take-{id}"), caption });
+        }
+        #[cfg(not(any(test, feature = "workspace-ui")))]
+        let _ = finishing_caption;
         if archive_ready {
             self.schedule_compression(&id, archives);
         }
@@ -2135,7 +2259,7 @@ impl Service {
             let enqueued = self
                 .store()
                 .and_then(|store| {
-                    store.enqueue_stopped_take(&id, cfg, preferences.retention, live_coverage)
+                    store.enqueue_streamed_take(&id, cfg, preferences.retention, live_coverage, preferences.may_reuse_live())
                 })
                 .and_then(|job| self.queue(job, cfg));
             if let Err(error) = enqueued {
@@ -2332,10 +2456,17 @@ impl Service {
                     if self.live_jobs.contains(&id) {
                         let ui = self.ui.clone();
                         let take = id.clone();
-                        return store.spawn_with_progress(&id, v, retry_policy, move |progress| {
-                            let _ = ui.send(Update::HudProgress {
-                                id: take.clone(), progress, at: std::time::Instant::now(),
-                            });
+                        return store.spawn_with_job_progress(&id, v, retry_policy, move |progress| {
+                            let update = match progress {
+                                transcription::JobProgress::Decoder(progress) => Update::HudProgress {
+                                    id: take.clone(), progress, at: std::time::Instant::now(),
+                                },
+                                transcription::JobProgress::Caption(caption) => Update::HudCaption {
+                                    id: take.clone(), caption,
+                                },
+                                transcription::JobProgress::MediaProcessed(_) => return,
+                            };
+                            let _ = ui.send(update);
                         });
                     }
                     #[cfg(any(test, feature = "workspace-ui"))]
@@ -3137,6 +3268,35 @@ impl Service {
             } => {
                 if let Err(e) = self.read(ReadRequest::ExportTrack { id, track, destination }) {
                     self.send(Update::track_export_error(format!("Could not start audio export: {e}")));
+                }
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            Request::PreparePlayback { id, request, track, cancel } => {
+                let store = match self.store() {
+                    Ok(store) => store.clone(),
+                    Err(error) => {
+                        self.send(Update::PlaybackReady { id, request, result: Err(error.to_string()) });
+                        return Ok(());
+                    }
+                };
+                let root = self.root().to_owned();
+                let ui = self.ui.clone();
+                let selected = id.clone();
+                match thread::Builder::new().name("utterlane-playback-files".into()).spawn(move || {
+                    let result = history::playback_files(&root, &store, &selected, track, &cancel)
+                        .map_err(|error| error.to_string());
+                    if cancel.check().is_ok() {
+                        let _ = ui.send(Update::PlaybackReady { id: selected, request, result });
+                    }
+                }) {
+                    Ok(worker) => self.helpers.push(worker),
+                    Err(error) => self.send(Update::PlaybackReady { id, request, result: Err(error.to_string()) }),
+                }
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            Request::DeleteTranscript(id) => {
+                if let Err(error) = self.delete_transcript(id.clone()) {
+                    self.send(Update::TranscriptDeleted { id, result: Err(error.to_string()) });
                 }
             }
             Request::Export(id, dest) | Request::ExportQueued(id, dest) => {

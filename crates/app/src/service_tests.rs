@@ -2038,6 +2038,37 @@ fn import_queue_keeps_words_without_an_owned_recording() {
 }
 
 #[test]
+fn history_prepares_verified_playback_and_deletes_only_the_transcript() {
+    use crate::history;
+    use utterlane_desktop::{retention, vocabulary::Vocabulary};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cfg = configure_synthetic_frame_counter(root);
+    let policy = Settings { keep_history: true, keep_audio: true, ..Default::default() }.retention_policy();
+    let take = "dictation-v2-207";
+    recording::tracks::release::synthetic_stopped_take(root, take, policy);
+    let store = JobStore::open(root).unwrap();
+    let job = store.enqueue_take_with_retention(take, &cfg, policy).unwrap();
+    store.run(&job.id, &Vocabulary::new(&[]).unwrap()).unwrap();
+    assert_eq!(history::archive_audio(root, &job.id, take).stored, [0]);
+    let session = Session::open(root);
+    session.until(|event| matches!(event, Update::Ready));
+    session.tx.send(Request::PreparePlayback {
+        id: job.id.clone(), request: 17, track: Some(0), cancel: Default::default(),
+    }).unwrap();
+    session.until(|event| matches!(event, Update::PlaybackReady {
+        id, request: 17, result: Ok(files)
+    } if id == job.id && files.len() == 1 && files[0].track == Some(0)));
+    session.tx.send(Request::DeleteTranscript(job.id.clone())).unwrap();
+    session.until(|event| matches!(event, Update::TranscriptDeleted { id, result: Ok(()) } if id == job.id));
+    assert!(store.result(&job.id).unwrap().is_none());
+    assert!(retention::open_audio(root, &job.id, 0, history::now()).unwrap().is_some());
+    session.tx.send(Request::Open(job.id.clone())).unwrap();
+    session.until(|event| matches!(event, Update::Detail { id, text, .. } if id == job.id && text.is_empty()));
+}
+
+#[test]
 fn quit_before_private_queue_presentation_can_retry_after_verified_archive_release() {
     use utterlane_desktop::{recording::tracks::release, vocabulary::Vocabulary};
     let dir = tempfile::tempdir().unwrap();

@@ -3708,6 +3708,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "utterlane-app-controller-tests",
+ "utterlane-audio-input",
  "utterlane-desktop",
  "windows-sys 0.61.2",
 ]

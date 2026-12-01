@@ -1,5 +1,6 @@
 //! History, the transcript picker, and the import queue share stable job IDs. Preview strings are never used as the source for delivery or export.
 use super::{Action, App, Message, Search, action_button, named_action_button};
+use crate::app::{detail_audio::{Action as AudioAction, Source}, playback::PlaybackStatus};
 use iced::advanced::text::{self as shaping, Paragraph};
 use iced::advanced::{
     Layout, Widget, layout, mouse, renderer,
@@ -634,7 +635,7 @@ pub fn imports(app: &App) -> Element<'_, Message> {
                         seconds % 60
                     )).size(12))
                 }
-                None => description.push(muted("Progress unavailable").size(12)),
+                None | Some(JobProgress::Caption(_)) => description.push(muted("Progress unavailable").size(12)),
             };
         }
         jobs = jobs.push(divider()).push(
@@ -780,10 +781,32 @@ pub fn detail(app: &App) -> Element<'_, Message> {
                 Look::Secondary,
                 has_text.then_some(Message::SaveDetail)
             ),
+            command(
+                "Delete transcript…",
+                Look::Secondary,
+                (has_text && app.deleting_transcript.is_none() && app.labeling.as_ref() != Some(&d.id))
+                    .then(|| Message::ConfirmDeleteTranscript(d.id.clone())),
+            ),
         ]
         .spacing(8)
         .wrap(),
     );
+    if app.delete_confirmation.as_ref() == Some(&d.id) {
+        transcript = transcript.push(column![
+            strong("Delete this transcript?", 16.),
+            muted("This removes the saved transcript and its speaker labels. Audio, recovery journals, imported files and copies saved elsewhere are kept."),
+            row![
+                named_action_button(
+                    "keep-transcript",
+                    button(strong("Keep transcript", 13.)).padding([7, 11]).style(button_style(Look::Primary)),
+                    Some(Message::CancelDeleteTranscript),
+                ),
+                command("Delete transcript", Look::Secondary, Some(Message::DeleteTranscript(d.id.clone()))),
+            ].spacing(8).wrap(),
+        ].spacing(8));
+    } else if app.deleting_transcript.as_ref() == Some(&d.id) {
+        transcript = transcript.push(muted("Deleting transcript…"));
+    }
 
     if !has_text && d.can_retry_archive {
         let ready = app.session_results.iter().any(|(id, _)| id == &d.id);
@@ -805,24 +828,43 @@ pub fn detail(app: &App) -> Element<'_, Message> {
             audio = audio.push(crate::workspace::original_path(path, app.dark()).map(Message::Workspace));
         }
         audio = if original.available {
-            audio.push(command("Open original", Look::Secondary, Some(Message::OpenOriginal(d.id.clone()))))
+            let path = original.reference.path();
+            let label = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+            audio.push(player(app, Source::Imported, label, None))
+                .push(command("Open original", Look::Secondary, Some(Message::OpenOriginal(d.id.clone()))))
         } else {
             audio.push(muted("The original file is missing, changed, or cannot be verified. This is its last known path."))
         };
     }
     if has_audio {
-        let mut tracks = row![].spacing(8);
         for &(track,format) in &app.audio_tracks {
-            tracks = tracks.push(command(
-                format!("Save {} · track {}…", format.extension().to_ascii_uppercase(),u32::from(track) + 1),
-                Look::Secondary,
-                Some(Message::SaveTrack(d.id.clone(), track)),
-            ));
+            let metadata = app.detail_audio.metadata.iter().find(|source| source.ordinal == track);
+            let label = metadata.map(|source| source.label.clone()).unwrap_or_else(|| format!("Track {} · source name unavailable", u32::from(track) + 1));
+            audio = audio.push(divider())
+                .push(player(app, Source::Track(track), label, metadata.and_then(|source| source.duration)))
+                .push(command(
+                    format!("Save {}…", format.extension().to_ascii_uppercase()),
+                    Look::Secondary,
+                    Some(Message::SaveTrack(d.id.clone(), track)),
+                ));
         }
-        audio = audio.push(tracks.wrap());
+        if app.audio_tracks.len() > 1 {
+            let duration = app.detail_audio.metadata.iter().filter(|source| {
+                app.audio_tracks.iter().any(|(ordinal, _)| *ordinal == source.ordinal)
+            }).filter_map(|source| Some(source.offset.checked_add(source.duration?)?)).max();
+            audio = audio.push(divider())
+                .push(player(app, Source::All, "All sources".into(), duration));
+            audio = audio.push(muted("Playback mixes these tracks. Recognition for live recordings uses the primary source."));
+            if app.detail_audio.metadata.len() < app.audio_tracks.len() {
+                audio = audio.push(muted("Start times were not saved for every source in this recording."));
+            }
+        }
     } else if d.original.is_none() {
         // Track metadata arrives independently, and a session-only transcript says nothing about whether a History audio copy exists.
-        audio = audio.push(muted("No audio tracks are available to export here."));
+        audio = audio.push(muted("No audio tracks are available for this result."));
+    }
+    if !app.detail_audio.notice.is_empty() {
+        audio = audio.push(muted(app.detail_audio.notice.as_str()));
     }
     let busy = app.labeling.as_ref() == Some(&d.id);
     let temporary = d.session_only;
@@ -880,4 +922,59 @@ pub fn detail(app: &App) -> Element<'_, Message> {
         "transcript-detail",
         column![header, card(transcript), card(audio), card(speakers)],
     )
+}
+
+fn player(app: &App, source: Source, label: String, hint: Option<std::time::Duration>) -> Element<'static, Message> {
+    use std::time::Duration;
+    let active = app.detail_audio.snapshot().filter(|(selection, _)| *selection == source).map(|(_, snapshot)| snapshot);
+    let source_info = app.detail_audio.source_info(source);
+    let duration = active.as_ref().map(|state| state.duration).filter(|time| !time.is_zero())
+        .or_else(|| source_info.as_ref().and_then(|track| track.duration)).or(hint);
+    let position = active.as_ref().map_or(Duration::ZERO, |state| state.position);
+    let playing = active.as_ref().is_some_and(|state| matches!(state.status, PlaybackStatus::Playing | PlaybackStatus::Buffering));
+    let busy = active.as_ref().is_some_and(|state| matches!(state.status, PlaybackStatus::Loading | PlaybackStatus::Buffering));
+    let mut body = column![
+        strong(label, 15.),
+        row![
+            command(if playing { "Pause" } else { "Play" }, Look::Primary, Some(Message::DetailAudio(
+                if playing { AudioAction::Pause } else { AudioAction::Play(source) },
+            ))),
+            command("Stop", Look::Secondary, active.is_some().then_some(Message::DetailAudio(AudioAction::Stop))),
+            muted(format!("{} / {}", playback_time(position), duration.map_or_else(|| "—".into(), playback_time))),
+        ].align_y(Center).spacing(8).wrap(),
+    ].spacing(6);
+    if let Some(duration) = duration.filter(|time| !time.is_zero()) {
+        body = body.push(iced::widget::slider(
+            0.0..=duration.as_secs_f64(), position.as_secs_f64().min(duration.as_secs_f64()),
+            move |value| Message::DetailAudio(AudioAction::Seek(source, value)),
+        ).step(0.01)).push(row![
+            command("Back 10 s", Look::Secondary, (position > Duration::ZERO).then(|| {
+                Message::DetailAudio(AudioAction::Seek(source, position.saturating_sub(Duration::from_secs(10)).as_secs_f64()))
+            })),
+            command("Forward 10 s", Look::Secondary, (position < duration).then(|| {
+                Message::DetailAudio(AudioAction::Seek(source, position.saturating_add(Duration::from_secs(10)).min(duration).as_secs_f64()))
+            })),
+        ].spacing(8).wrap());
+    } else if active.is_none() {
+        body = body.push(muted("Play to load the duration and seek bar."));
+    }
+    if busy {
+        body = body.push(muted("Preparing playback…"));
+    }
+    if let Some(error) = source_info.as_ref().and_then(|track| track.error.as_ref()) {
+        body = body.push(muted(error.clone()));
+    }
+    if let Some(error) = active.and_then(|state| state.error) {
+        body = body.push(muted(error.to_string()));
+    }
+    body.into()
+}
+
+fn playback_time(time: std::time::Duration) -> String {
+    let seconds = time.as_secs();
+    if seconds >= 3600 {
+        format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    } else {
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    }
 }

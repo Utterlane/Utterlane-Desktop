@@ -3,7 +3,7 @@ use crate::recording::tracks::release::{Stamp, part_stamps};
 use crate::transcription::{EngineSelection, ImportVersion};
 use capture_store::{Record, Recovered, State, Summary, Tail};
 use serde::{Deserialize, Serialize};
-use std::{io, path::Path, sync::atomic::Ordering};
+use std::{io, path::Path};
 
 /// Bound the amount of PCM copied into memory for the fast path (2 MiB).
 pub(super) const MAX_TAIL_SAMPLES: u64 = 1_048_576;
@@ -40,16 +40,13 @@ impl StoppedLiveCoverage {
             return None;
         }
         let status = monitor.snapshot();
-        let end = status.latest.as_ref()?.end_frame;
+        // Keep a quiet prefix even when subsequent tentative or committed windows crossed a hard boundary; the original samples after it still go to the final decoder.
+        let end = monitor.reusable_frames(&status)?;
         let possible = status.phase == LivePhase::Stopped
             && status.error.is_none()
-            && !monitor.0.unsafe_join.load(Ordering::Relaxed)
             && status.pending_frames == 0
             && status.captured_frames == journal.frames
             && status.committed_segments == journal.segments
-            && status.committed_frames == end
-            && end > 0
-            && journal.frames.checked_sub(end) == Some(status.skipped_frames)
             && journal.state == State::Completed
             && journal.tail == Tail::Clean;
         if !possible {
@@ -124,10 +121,10 @@ impl StoppedLiveCoverage {
                     start_frame,
                     end_frame,
                     text,
-                } if covered => {
+                } if covered && start_frame < self.decoded_end => {
                     let text = text.trim();
                     covered =
-                        start_frame == text_end && end_frame > start_frame && !text.is_empty();
+                        start_frame == text_end && end_frame > start_frame && end_frame <= self.decoded_end && !text.is_empty();
                     if covered {
                         if !raw.is_empty() {
                             raw.push(' ');
@@ -136,6 +133,7 @@ impl StoppedLiveCoverage {
                         text_end = end_frame;
                     }
                 }
+                Record::Segment { .. } if text_end != self.decoded_end => covered = false,
                 Record::Segment { .. } => {}
             }
             Ok(())

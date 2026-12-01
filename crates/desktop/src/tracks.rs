@@ -238,6 +238,20 @@ pub fn read_end(root: &Path, id: &str, index: usize) -> io::Result<Option<EndRec
     }
 }
 
+/// Read only the first timing observation; listing a completed take must not scan its recording or full timing log.
+pub(crate) fn first_timing(root: &Path, id: &str, index: usize) -> io::Result<TimingEvent> {
+    let path = checked_track_dir(root, id, index)?.join(format!("timing-{index}.jsonl"));
+    if !fs::symlink_metadata(&path)?.is_file() {
+        return Err(invalid("invalid timing file"));
+    }
+    let mut line = Vec::new();
+    BufReader::new(File::open(path)?).take(16 * 1024).read_until(b'\n', &mut line)?;
+    if line.last() != Some(&b'\n') {
+        return Err(invalid("missing first timing entry"));
+    }
+    Ok(serde_json::from_slice(&line)?)
+}
+
 /// Replay the valid timing prefix in bounded memory. Returns false for a torn final entry. Missing timing does not invalidate a single audio frame.
 pub fn visit_timing(
     root: &Path,

@@ -278,7 +278,10 @@ fn resident_stop_decodes_the_spoken_tail_without_reprocessing_the_prefix() -> io
         progress.lock().unwrap().push(sample);
     })?.join().unwrap()?.raw.to_lowercase();
     let finished = stop.elapsed();
-    assert_eq!(*seen.lock().unwrap(), [DecodeProgress { completed: 1, total: 1 }], "the fast path did not use whole-file recognition");
+    let seen = seen.lock().unwrap();
+    assert!(!seen.contains(&DecodeProgress::RESET), "the fast path did not restart from frame zero");
+    assert_eq!(seen.last(), Some(&DecodeProgress { completed: 1, total: 1 }));
+    drop(seen);
 
     let mut sink = PcmSink::new(root, "full")?;
     sink.accept(FORMAT, &prefix)?;
@@ -288,11 +291,35 @@ fn resident_stop_decodes_the_spoken_tail_without_reprocessing_the_prefix() -> io
     let baseline = Instant::now();
     let full_text = jobs.run(&full.id, &vocabulary)?.raw.to_lowercase();
     let full_elapsed = baseline.elapsed();
+    let mut sink = PcmSink::new(root, "streamed")?;
+    for _ in 0..4 {
+        sink.accept(FORMAT, &prefix)?;
+    }
+    sink.finish()?;
+    let streamed = jobs.enqueue_streamed_take("streamed", &selection, policy, None, true)?;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let observed = events.clone();
+    let started = Instant::now();
+    let streamed_text = jobs.spawn_with_job_progress(&streamed.id, vocabulary, None, move |event| {
+        observed.lock().unwrap().push((started.elapsed(), event));
+    })?.join().unwrap()?.raw.to_lowercase();
+    let streamed_elapsed = started.elapsed();
+    let events = events.lock().unwrap();
+    let first = events.iter().find_map(|(at, event)| match event {
+        utterlane_desktop::transcription::JobProgress::Caption(text) if text.to_lowercase().contains("fellow americans") => Some(*at),
+        _ => None,
+    }).expect("completed sections reach the caption stream");
+    assert!(events.iter().any(|(_, event)| matches!(event,
+        utterlane_desktop::transcription::JobProgress::Decoder(progress)
+        if progress.completed > 0 && progress.completed < progress.total
+    )));
     for text in [&fast_text, &full_text] {
         assert_eq!(text.matches("fellow americans").count(), 2, "{text}");
         assert_eq!(text.matches("your country").count(), 4, "{text}");
     }
-    eprintln!("Public JFK twice: ETA {eta:.2?}; seal {sealed:.2?}; optimized Stop to final {finished:.2?}; warm complete-source recognition and publication {full_elapsed:.2?}");
+    assert_eq!(streamed_text.matches("fellow americans").count(), 4, "{streamed_text}");
+    assert_eq!(streamed_text.matches("your country").count(), 8, "{streamed_text}");
+    eprintln!("Public JFK twice: ETA {eta:.2?}; seal {sealed:.2?}; optimized Stop to final {finished:.2?}; warm complete-source recognition and publication {full_elapsed:.2?}. JFK four times: streaming first words {first:.2?}, final {streamed_elapsed:.2?}");
     local_asr::resident::shutdown();
     Ok(())
 }

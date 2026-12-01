@@ -34,6 +34,8 @@ pub(crate) mod hud;
 mod mac_hud;
 mod reminders;
 mod original;
+pub(crate) mod playback;
+pub(crate) mod detail_audio;
 #[cfg(test)]
 mod manual_label_tests;
 
@@ -332,6 +334,10 @@ pub enum Message {
     SessionResults(bool),
     CopyDetail,
     SaveDetail,
+    ConfirmDeleteTranscript(String),
+    CancelDeleteTranscript,
+    DeleteTranscript(String),
+    DetailAudio(detail_audio::Action),
     HudStart,
     HudStop,
     Restore,
@@ -500,6 +506,9 @@ pub struct App {
     speaker_model: Option<PathBuf>,
     pub speaker_labels: Vec<local_asr::SpeakerSegment>,
     pub audio_tracks: Vec<(u16, utterlane_desktop::retention::AudioFormat)>,
+    pub(crate) detail_audio: detail_audio::DetailAudio,
+    pub(crate) delete_confirmation: Option<String>,
+    pub(crate) deleting_transcript: Option<String>,
     pub labeling: Option<String>,
     system_dark: bool,
     quit_dialog: Option<window::Id>,
@@ -585,8 +594,8 @@ mod home_preview_tests {
         let first = JobProgress::MediaProcessed(Duration::from_secs(12));
         let second = JobProgress::Decoder(local_asr::DecodeProgress { completed: 1, total: 4 });
         let _ = app.service_event(catalog("Transcribing locally"));
-        let _ = app.service_event(Update::ImportProgress { id: "first".into(), progress: first });
-        let _ = app.service_event(Update::ImportProgress { id: "second".into(), progress: second });
+        let _ = app.service_event(Update::ImportProgress { id: "first".into(), progress: first.clone() });
+        let _ = app.service_event(Update::ImportProgress { id: "second".into(), progress: second.clone() });
         assert_eq!(app.import_progress.get("first"), Some(&first));
         assert_eq!(app.import_progress.get("second"), Some(&second));
         let _ = app.service_event(catalog("Completed"));
@@ -737,6 +746,9 @@ impl App {
                 speaker_model: None,
                 speaker_labels: vec![],
                 audio_tracks: vec![],
+                detail_audio: Default::default(),
+                delete_confirmation: None,
+                deleting_transcript: None,
                 labeling: None,
                 system_dark: false,
                 quit_dialog: None,
@@ -833,7 +845,7 @@ impl App {
         }
     }
     fn subscriptions(&self) -> Subscription<Message> {
-        let periodic = (self.transfer.is_some() || self.prefs.reminder_pending())
+        let periodic = (self.transfer.is_some() || self.prefs.reminder_pending() || self.detail_audio.polling())
             .then_some(Duration::from_millis(120))
             .or_else(|| self.hud_poll_period())
             .or_else(|| self.discard_confirmation.deadline().map(|_| Duration::from_millis(120)));
@@ -1119,6 +1131,7 @@ impl App {
         if self.quitting {
             return Task::none();
         }
+        self.detail_audio = Default::default();
         if self
             .runtime
             .as_ref()
@@ -1160,6 +1173,7 @@ impl App {
             #[cfg(windows)]
             self.sync_discard_key();
         } else if id == self.main {
+            self.detail_audio = Default::default();
             return if self.workspace.can_tray && !self.quitting {
                 window::set_mode(self.main, window::Mode::Hidden)
             } else {
@@ -1229,8 +1243,9 @@ impl App {
                 self.caption = text;
                 self.caption_status = status;
             }
-            Update::HudFinishing { id, caption, estimate } => self.hud_finishing.start_estimated(id, caption, estimate),
+            Update::HudFinishing { id, caption, estimate } => self.hud_finishing.begin(id, caption, estimate),
             Update::HudProgress { id, progress, at } => self.hud_finishing.progress(&id, progress, at),
+            Update::HudCaption { id, caption } => self.hud_finishing.caption(&id, caption),
             Update::HudFinished(id) => self.hud_finishing.finish(&id),
             Update::ImportProgress { id, progress } => {
                 if self.import_progress.contains_key(&id)
@@ -1242,6 +1257,7 @@ impl App {
                         }
                         JobProgress::Decoder(sample)
                             if sample.total == 0 || sample.completed > sample.total => {}
+                        JobProgress::Caption(_) => {}
                         _ => {
                             self.import_progress.insert(id, progress);
                         }
@@ -1300,6 +1316,8 @@ impl App {
             Update::SessionResults(rows) => {
                 if self.detail.as_ref().is_some_and(|d| d.id.starts_with("joined-") && !rows.iter().any(|(id, _)| id == &d.id)) {
                     self.detail = None;
+                    self.detail_audio = Default::default();
+                    self.delete_confirmation = None;
                     self.workspace.notice = "A source transcript is no longer available. Reopen the remaining takes individually.".into();
                 }
                 self.session_results = rows;
@@ -1410,6 +1428,8 @@ impl App {
             } => {
                 self.speaker_labels.clear();
                 self.audio_tracks.clear();
+                self.detail_audio = Default::default();
+                self.delete_confirmation = None;
                 self.detail = Some(Detail {
                     original,
                     id: id.clone(),
@@ -1435,6 +1455,8 @@ impl App {
             } => {
                 self.speaker_labels.clear();
                 self.audio_tracks.clear();
+                self.detail_audio = Default::default();
+                self.delete_confirmation = None;
                 self.detail = Some(Detail {
                     original,
                     id,
@@ -1447,7 +1469,7 @@ impl App {
                 });
             }
             Update::SpeakerLabels { id, segments } => {
-                if self.detail.as_ref().is_some_and(|d| d.id == id) {
+                if self.detail.as_ref().is_some_and(|d| d.id == id && !d.text.is_empty()) {
                     self.speaker_labels = segments
                         .into_iter()
                         .map(
@@ -1471,11 +1493,33 @@ impl App {
                 }
             }
             Update::ArchiveCapability(_) => (),
-            Update::HistoryAudio { id, tracks, compressed_tracks, session_retry } => {
+            Update::HistoryAudio { id, tracks, compressed_tracks, session_retry, playback_tracks } => {
                 if let Some(detail) = self.detail.as_mut().filter(|d| d.id == id) {
                     use utterlane_desktop::retention::AudioFormat;
                     self.audio_tracks = tracks.into_iter().map(|track| (track,if compressed_tracks.contains(&track) { AudioFormat::M4aAacLc } else { AudioFormat::Wav })).collect();
                     detail.can_retry_archive = session_retry;
+                    self.detail_audio.metadata = playback_tracks;
+                }
+            }
+            Update::PlaybackReady { id, request, result } => self.detail_audio_ready(&id, request, result),
+            Update::TranscriptDeleted { id, result } => {
+                if self.deleting_transcript.as_ref() == Some(&id) { self.deleting_transcript = None; }
+                match result {
+                    Ok(()) => {
+                        if let Some(detail) = self.detail.as_mut().filter(|detail| detail.id == id) {
+                            detail.text.clear();
+                            detail.info = "Transcript deleted".into();
+                            detail.session_only = false;
+                            self.speaker_labels.clear();
+                        }
+                        if self.home_result.as_ref().is_some_and(|job| job == &id || job.is_empty()) {
+                            self.home_result = None;
+                            self.workspace.home_text.clear();
+                            self.workspace.home_finished = false;
+                        }
+                        self.workspace.notice = "Transcript deleted.".into();
+                    }
+                    Err(error) => self.workspace.notice = format!("Could not delete the transcript: {error}"),
                 }
             }
             Update::HistoryChanged { id } => {
@@ -1483,6 +1527,8 @@ impl App {
                     self.detail = None;
                     self.speaker_labels.clear();
                     self.audio_tracks.clear();
+                    self.detail_audio = Default::default();
+                    self.delete_confirmation = None;
                     self.workspace.notice =
                         "Retention changed for this entry. Reopen it to see what remains.".into();
                 }
@@ -1877,6 +1923,8 @@ impl App {
         match action {
             Action::Navigate(page) => {
                 self.detail = None;
+                self.detail_audio = Default::default();
+                self.delete_confirmation = None;
                 self.viewing_session = false;
                 self.workspace.navigate(page);
                 if page == Page::History {
@@ -1901,7 +1949,11 @@ impl App {
             Action::Start => self.send(Request::StartFrom(CaptureOrigin::Home)),
             Action::Stop => self.send(Request::Stop),
             Action::Mode(mode) => self.send(Request::Mode(mode)),
-            Action::Open(id) => self.send(Request::Open(id)),
+            Action::Open(id) => {
+                self.detail_audio = Default::default();
+                self.delete_confirmation = None;
+                self.send(Request::Open(id));
+            }
             Action::ImportFiles => return self.pick(Pick::Files),
             Action::GuideComplete => {
                 self.send(Request::Onboard);
@@ -1918,6 +1970,7 @@ impl App {
                     "Capture modes" => Capture,
                     "Floating controls" => Floating,
                     "Storage & privacy" => Storage,
+                    "About" => About,
                     _ => General,
                 });
                 return self.open_settings();
@@ -1997,9 +2050,9 @@ impl App {
                 });
                 self.speaker_labels.clear();
                 self.audio_tracks.clear();
-                if id.starts_with("file-") {
-                    self.send(Request::Open(id));
-                }
+                self.detail_audio = Default::default();
+                self.delete_confirmation = None;
+                self.send(Request::Open(id));
                 return self.restore();
             }
             Message::SpeakerRestored(result) => {
@@ -2091,6 +2144,9 @@ impl App {
                 if id == self.main && self.workspace.close_drawer() {
                     return Task::none();
                 }
+                if id == self.main && self.delete_confirmation.take().is_some() {
+                    return Task::none();
+                }
                 if (id == self.main || self.hud == Some(id))
                     && self.prefs.discard_key() == utterlane_desktop::settings::DiscardKey::Escape
                     && self.recovery.confirming.is_none()
@@ -2105,6 +2161,7 @@ impl App {
                 } else {
                     if self.recovery.confirming.take().is_none() && !self.workspace.close_drawer() {
                         if self.detail.take().is_none() { self.viewing_session = false; }
+                        self.detail_audio = Default::default();
                     }
                 }
             }
@@ -2351,7 +2408,35 @@ impl App {
                     )));
                 }
             },
-            Message::CloseDetail => self.detail = None,
+            Message::CloseDetail => {
+                self.detail = None;
+                self.detail_audio = Default::default();
+                self.delete_confirmation = None;
+            }
+            Message::DetailAudio(action) => self.detail_audio_action(action),
+            Message::ConfirmDeleteTranscript(id) => {
+                if self.detail.as_ref().is_some_and(|detail| detail.id == id && !detail.text.is_empty())
+                    && self.deleting_transcript.is_none()
+                {
+                    self.delete_confirmation = Some(id);
+                    return iced::widget::operation::focus("keep-transcript");
+                }
+            }
+            Message::CancelDeleteTranscript => self.delete_confirmation = None,
+            Message::DeleteTranscript(id) => {
+                if self.delete_confirmation.as_ref() == Some(&id)
+                    && self.detail.as_ref().is_some_and(|detail| detail.id == id)
+                {
+                    self.delete_confirmation = None;
+                    if self.runtime.as_ref().is_some_and(|runtime| {
+                        runtime.tx.send(Request::DeleteTranscript(id.clone())).is_ok()
+                    }) {
+                        self.deleting_transcript = Some(id);
+                    } else {
+                        self.workspace.notice = "The workspace service is unavailable. Reopen Utterlane to delete this transcript.".into();
+                    }
+                }
+            }
             Message::PickRecents => {
                 let anchor = platform_actions::pointer_anchor().ok();
                 return self.open_picker(false, anchor);
@@ -2378,7 +2463,11 @@ impl App {
                     return self.pick(Pick::Track(id,track,*format));
                 }
             }
-            Message::OpenQueued(id) => self.send(Request::OpenQueued(id)),
+            Message::OpenQueued(id) => {
+                self.detail_audio = Default::default();
+                self.delete_confirmation = None;
+                self.send(Request::OpenQueued(id));
+            }
             Message::OpenOriginal(id) => {
                 if !self.quitting
                     && let Some(source) = self.detail.as_ref().filter(|d| d.id == id).and_then(|d| d.original.as_ref())
@@ -2437,7 +2526,7 @@ impl App {
                 }
             }
             Message::LabelsReady(id, result) => {
-                if self.detail.as_ref().is_some_and(|d| d.id == id) {
+                if self.detail.as_ref().is_some_and(|d| d.id == id && !d.text.is_empty()) {
                     match result {
                         Ok(segments) if !segments.is_empty() => {
                             self.speaker_labels = segments
