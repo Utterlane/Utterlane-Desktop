@@ -47,6 +47,24 @@ elseif(UNIX)
 endif()
 install(TARGETS utterlane-audio-codec RUNTIME DESTINATION bin)
 
+option(STAGE_FFMPEG_SOURCE_MANIFEST "Generate a source manifest for the pinned Windows shared SDK" OFF)
+if(STAGE_FFMPEG_SOURCE_MANIFEST)
+  if(NOT runtime_dlls)
+    message(FATAL_ERROR "STAGE_FFMPEG_SOURCE_MANIFEST requires Windows, FFMPEG_ROOT and STAGE_FFMPEG_DLLS.")
+  endif()
+  find_package(Python3 3.11 COMPONENTS Interpreter REQUIRED)
+  set(generator "${CMAKE_CURRENT_SOURCE_DIR}/source_manifest.py")
+  set(manifest "${CMAKE_CURRENT_BINARY_DIR}/FFmpeg-SOURCE.md")
+  add_custom_command(OUTPUT "${manifest}"
+    COMMAND "${Python3_EXECUTABLE}" "${generator}" --dll-dir "${FFMPEG_ROOT}/bin" --output "${manifest}"
+    DEPENDS "${generator}" "${CMAKE_CURRENT_SOURCE_DIR}/ffmpeg-windows-x64.toml"
+      "${CMAKE_CURRENT_SOURCE_DIR}/ffmpeg-windows-x64-sources.json" ${runtime_dlls}
+    VERBATIM)
+  add_custom_target(ffmpeg-source-manifest DEPENDS "${manifest}")
+  add_dependencies(utterlane-audio-codec ffmpeg-source-manifest)
+  install(FILES "${manifest}" DESTINATION bin)
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
@@ -55,4 +73,7 @@ if(BUILD_TESTING)
     set(fixture_args --ffmpeg "${TEST_FFMPEG}")
   endif()
   add_test(NAME worker-protocol COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/protocol.py" "$<TARGET_FILE:utterlane-audio-codec>" ${fixture_args})
+  if(Python3_VERSION VERSION_GREATER_EQUAL "3.11")
+    add_test(NAME source-manifest COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_source_manifest.py")
+  endif()
 endif()

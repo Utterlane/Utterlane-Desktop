@@ -12,12 +12,12 @@
 
 ## Generator and build entry point
 
-- [ ] Establish red tests for the shipped DLL file names and SHA-256 checks, deterministic generation, and rejection of an ambiguous DLL in a Windows ZIP. Use synthetic byte fixtures to corrupt the DLL without touching a real build.
-- [ ] Add `native/audio-codec/source_manifest.py` and `ffmpeg-windows-x64-sources.json`. Match the inventory to the SDK revisions and display snapshot checksums, upstream coordinates, and unresolved sources honestly. Accept `--dll-dir` or `--windows-zip` and an `--output` path.
-- [ ] Add `STAGE_FFMPEG_SOURCE_MANIFEST` to `native/audio-codec/CMakeLists.txt`. When enabled, verify DLLs and generate `FFmpeg-SOURCE.md` as a build output and install it beside the worker. Verify with the known Windows SDK and existing native protocol suite.
-- [ ] Re-run the generator against the unchanged 0.13.3 Windows ZIP. Compare hashes and check links, inventory, and verification limits. Commit the generator, tests, and usage docs.
+- [x] Establish red tests for the shipped DLL file names and SHA-256 checks, deterministic generation, and rejection of an ambiguous DLL in a Windows ZIP. Use synthetic byte fixtures to corrupt the DLL without touching a real build.
+- [x] Add `native/audio-codec/source_manifest.py` and `ffmpeg-windows-x64-sources.json`. Match the inventory to the SDK revisions and display snapshot checksums, upstream coordinates, and unresolved sources honestly. Accept `--dll-dir` or `--windows-zip` and an `--output` path.
+- [x] Add `STAGE_FFMPEG_SOURCE_MANIFEST` to `native/audio-codec/CMakeLists.txt`. When enabled, verify DLLs and generate `FFmpeg-SOURCE.md` as a build output and install it beside the worker. Verify with the known Windows SDK and existing native protocol suite.
+- [x] Re-run the generator against the unchanged 0.13.3 Windows ZIP. The sidecar matches the installed manifest byte for byte; the inventory lists 90 distributed snapshots and 135 upstream coordinates.
 
 ## Release asset check
 
 - [ ] Compare the exact upstream build record, downloaded snapshots, and published asset receipts. Publish the manifest as a replacement and retire only the five numbered archives if all required sources are verified and reachable without the archives.
-- [ ] Verify the actual release state and record any remaining gap.
+- [x] Verify the actual release state and record any remaining gap. The original November 29 build log reports a cached rav1e layer and does not identify the lockfile after `cargo update cc`. The original cache download could not be verified in full; the 90 retained snapshots are from the next scheduled workflow. Keep the existing five assets pending verified source coverage.

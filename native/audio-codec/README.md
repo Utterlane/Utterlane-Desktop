@@ -36,6 +36,18 @@ For Windows x64, see the [pinned upstream SDK and SHA-256 values](ffmpeg-windows
 
 With `TEST_FFMPEG`, tests additionally manufacture synthetic input in each container, including mixed video/AMR and video-only 3GP. The checked-in `tests/fixtures/jfk-amr.3gp` is one second of the approved public JFK speech sample, remuxed without an AMR encoder. The source `crispasr/samples/jfk.amr` has SHA-256 `da49da52f36740c385ec508c2c14a4dc42efd11cd53fb535d05fd853a8e9b915`. Reproduce it with `ffmpeg -nostdin -ss 1 -t 1 -i jfk.amr -map 0:a:0 -map_metadata -1 -c:a copy -f 3gp jfk-amr.3gp`. The suite does not require the original file or the generator to exercise this fixture.
 
+## Generate the FFmpeg source manifest
+
+For the pinned Windows x64 SDK, add `-DSTAGE_FFMPEG_SOURCE_MANIFEST=ON` to the configure command above. With Python 3.11 or newer, the worker build then verifies the four DLL hashes and writes `FFmpeg-SOURCE.md` at the build root. `cmake --install` stages it in `bin/` beside the libraries and worker. The generator is offline and leaves the flag off for regular local builds.
+
+To generate a standalone sidecar for the existing DLL-bearing Windows ZIP, without modifying or unpacking it:
+
+```text
+python native/audio-codec/source_manifest.py --windows-zip <windows-x64.zip> --output FFmpeg-SOURCE.md
+```
+
+The [source inventory](ffmpeg-windows-x64-sources.json) records the release recipe, upstream revisions, archive hashes and unresolved inputs. Update that inventory together with the SDK pin when qualifying another upstream build. Hash verification identifies the DLL build; it does not verify that all upstream source links still resolve. Keep the existing source archives available until recipients can obtain all required sources independently of them.
+
 ## Distribution boundary
 
 Original worker source is Apache-2.0. Utterlane releases do not bundle FFmpeg libraries, mirror the SDK, or attach its build cache. Keep local codec builds and CMake installation staging out of release artifacts. Omit the DLL-dependent worker from packages without its libraries so WAV-only operation remains available. The Desktop binary linking `crates/platform-actions` remains GPL-3.0-only. Existing releases that bundled FFmpeg still need access to the matching corresponding source and notices.
