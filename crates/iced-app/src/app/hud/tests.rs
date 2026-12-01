@@ -414,3 +414,20 @@ fn finalizing_hud_uses_the_newest_stopped_take_and_learns_from_measured_work() {
     finishing.finish("take-next");
     assert!(finishing.visible(false).is_none());
 }
+
+#[test]
+fn just_stopped_hud_uses_live_timing_before_the_first_final_decoder_event() {
+    let mut finishing = Finishing::default();
+    finishing.start_estimated(
+        "take-a".into(),
+        "Last words".into(),
+        Some((local_asr::DecodeProgress { completed: 800, total: 1_000 }, Duration::from_secs(2))),
+    );
+    let take = finishing.visible(false).unwrap();
+    assert_eq!(take.fraction(), Some(0.8));
+    assert_eq!(take.measurement(false), "≈ 2 s left");
+
+    // A verified fast path can finish as a single native work unit.
+    finishing.progress("take-a", local_asr::DecodeProgress { completed: 1, total: 1 }, Instant::now());
+    assert_eq!(finishing.visible(false).unwrap().measurement(false), "Finishing…");
+}

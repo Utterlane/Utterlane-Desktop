@@ -1,9 +1,17 @@
-use super::{LiveMonitor, LivePhase};
+use super::{LiveMonitor, LivePhase, QUIET_PEAK};
 use crate::recording::tracks::release::{Stamp, part_stamps};
 use crate::transcription::{EngineSelection, ImportVersion};
 use capture_store::{Record, Recovered, State, Summary, Tail};
 use serde::{Deserialize, Serialize};
 use std::{io, path::Path, sync::atomic::Ordering};
+
+/// Bound the amount of PCM copied into memory for the fast path (2 MiB).
+pub(super) const MAX_TAIL_SAMPLES: u64 = 1_048_576;
+
+pub(crate) struct VerifiedLive {
+    pub(crate) text: String,
+    pub(crate) tail: Vec<i16>,
+}
 
 /// An explicit Stop can nominate the actual durable recognition route for reuse. Counters are only a cheap eligibility check; the worker must still verify the journal before publishing any text.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -16,6 +24,8 @@ pub struct StoppedLiveCoverage {
     frames: u64,
     segments: u64,
     decoded_end: u64,
+    #[serde(default)]
+    checked_joins: bool,
 }
 
 impl StoppedLiveCoverage {
@@ -33,11 +43,11 @@ impl StoppedLiveCoverage {
         let end = status.latest.as_ref()?.end_frame;
         let possible = status.phase == LivePhase::Stopped
             && status.error.is_none()
+            && !monitor.0.unsafe_join.load(Ordering::Relaxed)
             && status.pending_frames == 0
             && status.captured_frames == journal.frames
             && status.committed_segments == journal.segments
             && status.committed_frames == end
-            && monitor.0.last_nonzero_end.load(Ordering::Relaxed) <= end
             && end > 0
             && journal.frames.checked_sub(end) == Some(status.skipped_frames)
             && journal.state == State::Completed
@@ -53,6 +63,7 @@ impl StoppedLiveCoverage {
             frames: journal.frames,
             segments: journal.segments,
             decoded_end: end,
+            checked_joins: true,
         })
     }
 
@@ -63,10 +74,11 @@ impl StoppedLiveCoverage {
             && part_stamps(root, id).is_ok_and(|parts| parts == self.parts)
     }
 
-    /// Read only the locked, sealed journal. A stop commonly leaves a partial window: only exact digital zero in *every channel* proves that such a suffix contains no words. A single nonzero sample requires full decoding, however quiet it is.
-    pub(crate) fn verified_text(&self, take: &mut Recovered) -> io::Result<Option<String>> {
+    /// Validate the complete committed prefix and preserve every unprocessed sample in the bounded suffix. Only exact digital zero in every channel can skip decoding that suffix.
+    pub(crate) fn verified_live(&self, take: &mut Recovered) -> io::Result<Option<VerifiedLive>> {
         let summary = take.summary();
-        if summary.state != State::Completed
+        if !self.checked_joins
+            || summary.state != State::Completed
             || summary.tail != Tail::Clean
             || summary.frames != self.frames
             || summary.segments != self.segments
@@ -81,15 +93,31 @@ impl StoppedLiveCoverage {
         let mut text_end = 0;
         let mut raw = String::new();
         let mut covered = true;
+        let mut silent = true;
+        // A live window can reach its hard cap mid-word. Require a quiet boundary before trusting the two sides independently.
+        let boundary_start = self.decoded_end.saturating_sub(u64::from(summary.format.sample_rate).div_ceil(4));
+        let mut quiet_boundary = true;
+        let tail_samples = (self.frames - self.decoded_end).saturating_mul(u64::from(summary.format.channels));
+        let mut tail = Vec::new();
         take.visit(|record| {
             match record {
                 Record::Pcm(bytes) => {
                     let start = audio_end;
                     audio_end += bytes.len() as u64 / frame_bytes;
+                    if quiet_boundary && start < self.decoded_end && audio_end > boundary_start {
+                        let first = (boundary_start.saturating_sub(start) * frame_bytes) as usize;
+                        let last = ((audio_end.min(self.decoded_end) - start) * frame_bytes) as usize;
+                        quiet_boundary = bytes[first..last].chunks_exact(2)
+                            .all(|pair| i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs() <= QUIET_PEAK);
+                    }
                     if covered && audio_end > self.decoded_end {
                         let suffix =
                             (self.decoded_end.saturating_sub(start) * frame_bytes) as usize;
-                        covered = bytes[suffix..].iter().all(|&byte| byte == 0);
+                        let samples = &bytes[suffix..];
+                        silent &= samples.iter().all(|&byte| byte == 0);
+                        if tail_samples <= MAX_TAIL_SAMPLES {
+                            tail.extend(samples.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])));
+                        }
                     }
                 }
                 Record::Segment {
@@ -112,7 +140,12 @@ impl StoppedLiveCoverage {
             }
             Ok(())
         })?;
-        Ok((covered && text_end == self.decoded_end && audio_end == self.frames).then_some(raw))
+        if silent {
+            tail.clear();
+        }
+        Ok((covered && text_end == self.decoded_end && audio_end == self.frames
+            && (silent || (quiet_boundary && tail.len() as u64 == tail_samples)))
+            .then_some(VerifiedLive { text: raw, tail }))
     }
 }
 

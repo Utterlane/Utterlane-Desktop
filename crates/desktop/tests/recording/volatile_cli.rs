@@ -33,6 +33,13 @@ fn main() {
         assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1);
         assert_eq!(pcm.len() % 2, 0);
         let last = i16::from_le_bytes(pcm[pcm.len() - 2..].try_into().unwrap());
+        if pcm.len() == 2 && last == -1 {
+            return; // Force the tail-only attempt to need more context.
+        }
+        if pcm.len() == 2 && last == -2 {
+            println!("{}", "x".repeat(8193));
+            return; // Only the PCM-window API has the 8 KiB response limit.
+        }
         println!("{} frames ending in {last}", pcm.len() / 2);
         return;
     }

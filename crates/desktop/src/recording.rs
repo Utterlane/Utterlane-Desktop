@@ -453,9 +453,9 @@ impl PcmSink {
     /// Called only after native input successfully stopped and drained. Does not rescan a long recording merely to report this writer's known committed counts.
     pub fn finish(mut self) -> io::Result<Take> {
         self.poll_live();
-        // A verified pending window can avoid decoding the entire take a second time. Only the detached finalizer waits; native input was already released.
+        // Keep useful in-flight resident work when it can extend the prefix, even if an audible tail still needs decoding. Native input was already released.
         let deadline = Instant::now() + Duration::from_secs(3);
-        while self.live.as_ref().is_some_and(Live::draining_can_cover_all_speech) && Instant::now() < deadline {
+        while self.live.as_ref().is_some_and(Live::can_drain_live_prefix) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
             self.poll_live();
         }

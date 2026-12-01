@@ -6,13 +6,15 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_WAV_BYTES: usize = 1024 * 1024;
 const MAX_SAMPLE_RATE: u32 = 384_000;
 const MAX_START_DELAY: Duration = Duration::from_millis(300);
+const MAX_READY_DELAY: Duration = Duration::from_millis(900);
+const DEVICE_OPEN_BUDGET: Duration = Duration::from_millis(900);
 const OUTPUT_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,8 +35,32 @@ pub fn play(kind: Kind, custom: Option<PathBuf>) {
 
 /// Dispatch without waiting for the file or audio device. `false` means another cue is using the output and the caller may retry with the same request time. `true` means no retry, not that the cue was audible.
 pub fn try_play(kind: Kind, custom: Option<&Path>, requested: Instant) -> bool {
+    try_play_cancellable(kind, custom, requested, CueCancellation::default())
+}
+
+/// One take can invalidate a pending or opening start sound without affecting a previously completed take.
+#[derive(Clone, Default)]
+pub struct CueCancellation(Arc<AtomicBool>);
+
+impl CueCancellation {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn allows(&self, epoch: u64) -> bool {
+        !self.0.load(Ordering::Acquire) && output_allowed(epoch)
+    }
+}
+
+pub fn try_play_cancellable(
+    kind: Kind, custom: Option<&Path>, requested: Instant, cancellation: CueCancellation,
+) -> bool {
     let epoch = OUTPUT_EPOCH.load(Ordering::Acquire);
-    if requested.elapsed() >= MAX_START_DELAY || !output_allowed(epoch) {
+    let max_delay = match kind {
+        Kind::Started => MAX_START_DELAY,
+        Kind::Completed => MAX_READY_DELAY,
+    };
+    if requested.elapsed() >= max_delay || !cancellation.allows(epoch) {
         return true;
     }
     let Some(slot) = PlaybackSlot::claim() else {
@@ -50,7 +76,7 @@ pub fn try_play(kind: Kind, custom: Option<&Path>, requested: Instant) -> bool {
                 .and_then(|path| read_custom(path).ok())
                 .and_then(|bytes| Wav::parse(&bytes).ok().map(Wav::decode))
                 .unwrap_or_else(|| Clip::builtin(kind));
-            play_clip(clip, requested, epoch);
+            play_clip(clip, requested, max_delay, epoch, cancellation);
         });
     true
 }
@@ -100,10 +126,14 @@ impl Drop for PlaybackSlot {
     }
 }
 
-fn play_clip(clip: Clip, requested: Instant, epoch: u64) -> Option<()> {
-    if requested.elapsed() >= MAX_START_DELAY || !output_allowed(epoch) {
+fn play_clip(
+    clip: Clip, requested: Instant, max_delay: Duration, epoch: u64, cancellation: CueCancellation,
+) -> Option<()> {
+    if requested.elapsed() >= max_delay || !cancellation.allows(epoch) {
         return None;
     }
+    // A cold endpoint can spend longer opening than the cue may wait behind another cue. Give device setup its own budget.
+    let opening = Instant::now();
     let device = cpal::default_host().default_output_device()?;
     let supported = device.default_output_config().ok()?;
     let config = supported.config();
@@ -114,29 +144,30 @@ fn play_clip(clip: Clip, requested: Instant, epoch: u64) -> Option<()> {
 
     let frames = clip.at_rate(rate);
     let (signal, finished) = mpsc::sync_channel(1);
+    let permit = (epoch, cancellation.clone());
     let stream = match supported.sample_format() {
-        SampleFormat::I8 => output::<i8>(&device, &config, frames, signal, epoch),
-        SampleFormat::I16 => output::<i16>(&device, &config, frames, signal, epoch),
-        SampleFormat::I24 => output::<cpal::I24>(&device, &config, frames, signal, epoch),
-        SampleFormat::I32 => output::<i32>(&device, &config, frames, signal, epoch),
-        SampleFormat::I64 => output::<i64>(&device, &config, frames, signal, epoch),
-        SampleFormat::U8 => output::<u8>(&device, &config, frames, signal, epoch),
-        SampleFormat::U16 => output::<u16>(&device, &config, frames, signal, epoch),
-        SampleFormat::U32 => output::<u32>(&device, &config, frames, signal, epoch),
-        SampleFormat::U64 => output::<u64>(&device, &config, frames, signal, epoch),
-        SampleFormat::F32 => output::<f32>(&device, &config, frames, signal, epoch),
-        SampleFormat::F64 => output::<f64>(&device, &config, frames, signal, epoch),
+        SampleFormat::I8 => output::<i8>(&device, &config, frames, signal, permit),
+        SampleFormat::I16 => output::<i16>(&device, &config, frames, signal, permit),
+        SampleFormat::I24 => output::<cpal::I24>(&device, &config, frames, signal, permit),
+        SampleFormat::I32 => output::<i32>(&device, &config, frames, signal, permit),
+        SampleFormat::I64 => output::<i64>(&device, &config, frames, signal, permit),
+        SampleFormat::U8 => output::<u8>(&device, &config, frames, signal, permit),
+        SampleFormat::U16 => output::<u16>(&device, &config, frames, signal, permit),
+        SampleFormat::U32 => output::<u32>(&device, &config, frames, signal, permit),
+        SampleFormat::U64 => output::<u64>(&device, &config, frames, signal, permit),
+        SampleFormat::F32 => output::<f32>(&device, &config, frames, signal, permit),
+        SampleFormat::F64 => output::<f64>(&device, &config, frames, signal, permit),
         _ => return None,
     }
     .ok()?;
-    if requested.elapsed() >= MAX_START_DELAY || !output_allowed(epoch) {
+    if opening.elapsed() >= DEVICE_OPEN_BUDGET || !cancellation.allows(epoch) {
         return None;
     }
     stream.play().ok()?;
 
     // The callback fills device buffers ahead of playback. Keep the stream alive for the queued tail, within a fixed budget even if a driver stalls.
     let mut remaining = OUTPUT_WAIT;
-    while !remaining.is_zero() && output_allowed(epoch) {
+    while !remaining.is_zero() && cancellation.allows(epoch) {
         let step = remaining.min(Duration::from_millis(10));
         remaining -= step;
         match finished.recv_timeout(step) {
@@ -153,7 +184,7 @@ fn output<T: SizedSample + FromSample<f32>>(
     config: &cpal::StreamConfig,
     frames: Vec<[f32; 2]>,
     signal: mpsc::SyncSender<Option<Duration>>,
-    epoch: u64,
+    (epoch, cancellation): (u64, CueCancellation),
 ) -> Result<cpal::Stream, cpal::BuildStreamError> {
     let mut frames = frames.into_iter();
     let error_signal = signal.clone();
@@ -162,7 +193,7 @@ fn output<T: SizedSample + FromSample<f32>>(
     device.build_output_stream(
         config,
         move |samples: &mut [T], info| {
-            if !output_allowed(epoch) {
+            if !cancellation.allows(epoch) {
                 samples.fill(T::EQUILIBRIUM);
                 let _ = signal.try_send(None);
                 return;
@@ -265,7 +296,7 @@ fn tone(time: f32, hz: f32, duration: f32) -> f32 {
     } else {
         (duration - time) / (duration - ATTACK)
     };
-    0.035 * envelope * envelope * (std::f32::consts::TAU * hz * time).sin()
+    0.125 * envelope * envelope * (std::f32::consts::TAU * hz * time).sin()
 }
 
 fn read_custom(path: &Path) -> io::Result<Vec<u8>> {
@@ -563,6 +594,13 @@ mod tests {
         let now = Instant::now();
         assert!(!try_play(Kind::Started, None, now));
         assert!(try_play(Kind::Started, None, now - MAX_START_DELAY));
+        assert!(!try_play(Kind::Completed, None, now - MAX_START_DELAY));
+        assert!(try_play(Kind::Completed, None, now - MAX_READY_DELAY));
+        let cancelled = CueCancellation::default();
+        let worker = cancelled.clone();
+        cancelled.cancel();
+        assert!(try_play_cancellable(Kind::Started, None, now, worker.clone()));
+        assert!(!worker.allows(OUTPUT_EPOCH.load(Ordering::Acquire)));
     }
 
     #[test]
@@ -579,7 +617,7 @@ mod tests {
                 .iter()
                 .map(|frame| frame[0].abs())
                 .fold(0.0, f32::max);
-            assert!((0.015..0.060).contains(&peak));
+            assert!((0.08..0.20).contains(&peak));
         }
         assert_ne!(started, completed);
     }

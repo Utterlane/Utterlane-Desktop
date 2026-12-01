@@ -358,6 +358,10 @@ impl TakeSnapshot {
     }
 
     /// Additional routes are separate real inputs; evidence for the primary cannot certify a whole multi-input take.
+    pub(super) fn may_reuse_live(&self) -> bool {
+        !self.final_decode && self.routes.len() == 1
+    }
+
     pub(super) fn live_coverage(
         &self,
         root: &std::path::Path,
@@ -366,7 +370,7 @@ impl TakeSnapshot {
         stopped: &[TrackOutcome],
     ) -> Option<StoppedLiveCoverage> {
         let [primary] = stopped else { return None };
-        if self.final_decode || self.routes.len() != 1 || primary.metadata_error.is_some() {
+        if !self.may_reuse_live() || primary.metadata_error.is_some() {
             return None;
         }
         let take = primary.result.as_ref().ok()?;

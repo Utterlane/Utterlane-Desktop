@@ -8,18 +8,30 @@ pub(in crate::app) struct Take {
     id: String,
     pub(in crate::app) caption: String,
     progress: Option<DecodeProgress>,
+    live_progress: Option<DecodeProgress>,
     first_measurement: Option<(u64, Instant)>,
     remaining: Option<Duration>,
 }
 
 impl Finishing {
+    #[cfg(test)]
     pub(in crate::app) fn start(&mut self, id: String, caption: String) {
+        self.start_estimated(id, caption, None);
+    }
+
+    pub(in crate::app) fn start_estimated(
+        &mut self,
+        id: String,
+        caption: String,
+        estimate: Option<(DecodeProgress, Duration)>,
+    ) {
         self.0 = Some(Take {
             id,
             caption,
             progress: None,
+            live_progress: estimate.map(|(progress, _)| progress),
             first_measurement: None,
-            remaining: None,
+            remaining: estimate.map(|(_, remaining)| remaining),
         });
     }
 
@@ -29,12 +41,13 @@ impl Finishing {
         };
         if sample == DecodeProgress::RESET {
             take.progress = None;
+            take.live_progress = None;
             take.first_measurement = None;
             take.remaining = None;
             return;
         }
         if sample.completed == 0
-            || sample.total <= 1
+            || sample.total == 0
             || sample.completed > sample.total
             || take.progress.is_some_and(|prior| {
                 sample.total != prior.total || sample.completed <= prior.completed
@@ -67,12 +80,12 @@ impl Finishing {
 
 impl Take {
     pub(in crate::app) fn fraction(&self) -> Option<f64> {
-        self.progress
+        self.progress.or(self.live_progress)
             .map(|work| work.completed as f64 / work.total as f64)
     }
 
     pub(in crate::app) fn measurement(&self, compact: bool) -> String {
-        let Some(progress) = self.progress else {
+        let Some(progress) = self.progress.or(self.live_progress) else {
             return if compact {
                 "No ETA"
             } else {

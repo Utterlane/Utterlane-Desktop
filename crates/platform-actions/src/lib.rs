@@ -96,6 +96,8 @@ impl EventSink {
                     PlatformEvent::Action(intent) => intent,
                     PlatformEvent::HistoryPicker { .. } => Intent::Recents,
                     PlatformEvent::ShortcutStatus(_) => return,
+                    #[cfg(target_os = "macos")]
+                    PlatformEvent::KeyboardLayoutChanged => return,
                     #[cfg(windows)]
                     PlatformEvent::RecordingDiscard { .. } | PlatformEvent::RecordingDiscardUnavailable(_) => return,
                     #[cfg(target_os = "linux")]
@@ -147,6 +149,8 @@ pub enum PlatformEvent {
     },
     /// Replaces the failure list after a keyboard-layout change or loss of the native shortcut service.
     ShortcutStatus(Vec<(Shortcut, String)>),
+    #[cfg(target_os = "macos")]
+    KeyboardLayoutChanged,
     /// The Linux watcher now lists our item and reports a live tray host.
     #[cfg(target_os = "linux")]
     TrayAvailable,

@@ -15,7 +15,7 @@ use utterlane_desktop::{
 };
 
 #[test]
-fn stopped_jobs_reuse_verified_text_or_decode_all_samples_and_publish_normally() {
+fn stopped_jobs_decode_only_an_eligible_tail_and_keep_the_complete_fallback() {
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path();
     let cli = root.join(format!("synthetic{}", std::env::consts::EXE_SUFFIX));
@@ -41,6 +41,8 @@ fn stopped_jobs_reuse_verified_text_or_decode_all_samples_and_publish_normally()
     for (id, tail, reuse, reselect, expect) in [
         ("verified", 0, true, false, "20"),
         ("uncovered", 1, true, false, "21"),
+        ("tail-needs-context", -1, true, false, "21"),
+        ("tail-overflow", -2, true, false, "21"),
         ("forced", 0, false, false, "21"),
         ("reselected", 0, true, true, "21"),
         ("other-model", 0, true, false, "21"),
@@ -71,9 +73,12 @@ fn stopped_jobs_reuse_verified_text_or_decode_all_samples_and_publish_normally()
             thread::sleep(Duration::from_millis(5));
         }
         sink.accept(format, &[tail]).unwrap();
+        let (progress, remaining) = monitor.stop_estimate().expect("live decode already measured");
+        assert_eq!((progress.completed, progress.total), (20, 21));
+        assert!(!remaining.is_zero());
         let summary = sink.finish().unwrap().summary.unwrap();
         let mut candidate = StoppedLiveCoverage::from_stop(root, id, &selection, &monitor, summary);
-        assert_eq!(candidate.is_some(), tail == 0);
+        assert!(candidate.is_some(), "{id}: contiguous live prefix should be eligible");
         let mut requested = selection.clone();
         match id {
             "verified" => first_proof = candidate.clone(),
@@ -129,15 +134,13 @@ fn stopped_jobs_reuse_verified_text_or_decode_all_samples_and_publish_normally()
             continue;
         }
         let result = reopened.run(&job.id, &vocabulary).unwrap();
-        assert_eq!(
-            result.raw,
-            format!("{expect} frames ending in {tail}"),
-            "{id}"
-        );
-        assert_eq!(
-            result.corrected,
-            format!("{expect} samples ending in {tail}")
-        );
+        let expected = if id == "uncovered" {
+            "20 frames ending in 0 1 frames ending in 1".to_owned()
+        } else {
+            format!("{expect} frames ending in {tail}")
+        };
+        assert_eq!(result.raw, expected, "{id}");
+        assert_eq!(result.corrected, expected.replace("frames", "samples"));
         assert_eq!(reopened.get(&job.id).unwrap().status, JobStatus::Completed);
         assert_eq!(reopened.result(&job.id).unwrap(), Some(result));
         assert_eq!(

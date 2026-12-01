@@ -20,7 +20,8 @@ fn final_decode_requires_ordered_commits_and_checks_the_real_stereo_tail() {
             true,
             Some("first last"),
         ),
-        ("right-channel", [(0, 2), (2, 3)], [0, 1], true, None),
+        ("right-channel", [(0, 2), (2, 3)], [0, 1], true, Some("first last")),
+        ("mid-word-cut", [(0, 2), (2, 3)], [256, 512], true, None),
         ("gap", [(0, 1), (2, 4)], [0, 0], true, None),
         ("overlap", [(0, 3), (2, 4)], [0, 0], true, None),
         ("prefix", [(1, 2), (2, 4)], [0, 0], true, None),
@@ -36,7 +37,8 @@ fn final_decode_requires_ordered_commits_and_checks_the_real_stereo_tail() {
                 },
             )
             .unwrap();
-        recorder.append_pcm(&[5; 6]).unwrap();
+        let prefix = if id == "mid-word-cut" { [5, 5, 5, 5, 256, 512] } else { [5; 6] };
+        recorder.append_pcm(&prefix).unwrap();
         recorder.append_pcm(&tail).unwrap();
         recorder
             .commit_segment(ranges[0].0, ranges[0].1, "first")
@@ -63,11 +65,13 @@ fn final_decode_requires_ordered_commits_and_checks_the_real_stereo_tail() {
             frames: 4,
             segments: 2,
             decoded_end: ranges[1].1,
+            checked_joins: true,
         };
-        assert_eq!(
-            proof.verified_text(&mut take).unwrap().as_deref(),
-            expected,
-            "{id}"
-        );
+        let verified = proof.verified_live(&mut take).unwrap();
+        assert_eq!(verified.as_ref().map(|value| value.text.as_str()), expected, "{id}");
+        if let Some(verified) = verified {
+            let samples: &[i16] = if id == "right-channel" { &[0, 1] } else { &[] };
+            assert_eq!(verified.tail, samples, "{id}");
+        }
     }
 }
