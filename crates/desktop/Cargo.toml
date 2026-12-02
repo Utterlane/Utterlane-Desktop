@@ -1,6 +1,6 @@
 [package]
 name = "utterlane-desktop"
-version = "0.14.4"
+version = "0.17.1"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
