@@ -3,6 +3,7 @@ use super::{
     AsrError, Cancellation, CrispAsr, Input, OwnedChild, SpeakerSegment, command, local_selection,
     open_gguf, pcm_header,
 };
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{self, ErrorKind, Read},
@@ -323,7 +324,7 @@ fn read_playback_pcm(
 fn pcm_windows(
     mut reader: impl Read,
     mut consume: impl FnMut(&[i16]) -> Result<(), AsrError>,
-) -> Result<(), AsrError> {
+) -> Result<Vec<i16>, AsrError> {
     let mut window = Vec::with_capacity(30 * RATE);
     let mut quiet = 0;
     let mut chunk = [0u8; 8192];
@@ -346,10 +347,7 @@ fn pcm_windows(
                     "FFmpeg returned an incomplete PCM frame.",
                 ));
             }
-            if !window.is_empty() {
-                consume(&window)?;
-            }
-            return Ok(());
+            return Ok(window);
         }
         let bytes = count + offset;
         let mut frames = chunk[..bytes].chunks_exact(2);
@@ -375,7 +373,7 @@ fn pcm_windows(
 fn decode(
     file: File,
     cancellation: &Cancellation,
-    consume: impl FnMut(&[i16]) -> Result<(), AsrError> + Send,
+    mut consume: impl FnMut(&[i16]) -> Result<(), AsrError> + Send,
 ) -> Result<(), AsrError> {
     cancellation
         .check()
@@ -388,29 +386,107 @@ fn decode(
                 .map_err(|e| AsrError::Io("Start FFmpeg audio worker", e))?,
         );
         let stdout = child.0.stdout.take().expect("piped stdout");
-        let pcm = scope.spawn(move || pcm_windows(stdout, consume));
+        let pcm = scope.spawn(move || {
+            let tail = pcm_windows(stdout, &mut consume)?;
+            Ok::<_, AsrError>((tail, consume))
+        });
         while !pcm.is_finished() {
             cancellation
                 .check()
                 .map_err(|e| AsrError::Io("Decode audio", e))?;
             thread::sleep(Duration::from_millis(20));
         }
-        pcm.join()
+        let (tail, mut consume) = pcm.join()
             .map_err(|_| AsrError::InvalidOutput("Audio consumer stopped unexpectedly."))??;
-        let status = child
-            .0
-            .wait()
+        let status = wait_codec(&mut child, cancellation)
             .map_err(|e| AsrError::Io("Wait for FFmpeg", e))?;
         if !status.success() {
             return Err(AsrError::InvalidAudio(
                 "FFmpeg could not finish decoding the audio track.",
             ));
         }
+        // A short final window is only complete if the codec succeeded, not merely when its stdout closed.
+        if !tail.is_empty() {
+            consume(&tail)?;
+        }
         Ok(())
     })
 }
 
+/// Identity of a complete prefix on the codec's decoded mono PCM16LE clock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MediaCheckpoint {
+    pub frames: u64,
+    pub pcm_sha256: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MediaResumeOutcome {
+    Completed,
+    PrefixMismatch,
+}
+
 impl CrispAsr {
+    /// Validated selection paths and resolved backend used to bind application-owned import checkpoints.
+    pub fn media_recovery_inputs(&self) -> io::Result<(&str, Vec<PathBuf>)> {
+        let mut files = vec![
+            std::env::current_exe()?,
+            worker_path()?,
+            self.executable.clone(),
+            self.model.clone(),
+        ];
+        if self.has_resident_session() {
+            // The bundled Windows lease runs the selected backend through these program images instead of necessarily invoking the CLI.
+            files.push(self.executable.with_file_name("utterlane-speech-worker.exe"));
+            files.push(self.executable.with_file_name("crispasr.dll"));
+        }
+        Ok((&self.backend, files))
+    }
+
+    /// Re-decode verified input from its origin, but only send windows after the verified checkpoint to ASR. Container timestamps and indexed seeks cannot establish this exact resampled frame boundary.
+    pub fn transcribe_media_windows(
+        &self,
+        file: File,
+        mut resume: Option<MediaCheckpoint>,
+        mut commit: impl FnMut(MediaCheckpoint, &str) -> io::Result<()> + Send,
+    ) -> Result<MediaResumeOutcome, AsrError> {
+        self.wait_for_background()?;
+        let mut frames = 0u64;
+        let mut digest = Sha256::new();
+        let mut mismatch = false;
+        let decoded = decode(file, &self.cancellation, |window| {
+            self.wait_for_background()?;
+            self.cancellation.check().map_err(|e| AsrError::Io("Decode audio", e))?;
+            frames += window.len() as u64;
+            let mut bytes = [0; 4096];
+            for block in window.chunks(bytes.len() / 2) {
+                for (pair, sample) in bytes.chunks_exact_mut(2).zip(block) {
+                    pair.copy_from_slice(&sample.to_le_bytes());
+                }
+                digest.update(&bytes[..2 * block.len()]);
+            }
+            if resume.is_some_and(|checkpoint| frames < checkpoint.frames) {
+                return Ok(());
+            }
+            let checkpoint = MediaCheckpoint { frames, pcm_sha256: digest.clone().finalize().into() };
+            if let Some(expected) = resume.take() {
+                if checkpoint != expected {
+                    mismatch = true;
+                    return Err(AsrError::InvalidAudio("The decoded prefix no longer matches the committed frame boundary."));
+                }
+                return Ok(());
+            }
+            let words = self.recognize_media_window(window)?;
+            self.cancellation.check().map_err(|e| AsrError::Io("Decode audio", e))?;
+            commit(checkpoint, &words).map_err(|e| AsrError::Io("Commit import recognition", e))
+        });
+        if mismatch {
+            return Ok(MediaResumeOutcome::PrefixMismatch);
+        }
+        decoded?;
+        Ok(if resume.is_some() { MediaResumeOutcome::PrefixMismatch } else { MediaResumeOutcome::Completed })
+    }
+
     /// Sortformer identities are recording-global. Do not concatenate unrelated speaker IDs across windows or stage a decoded file. Bound the optional pass until the engine supports streaming global labeling.
     pub fn label_media_file(
         &self,
@@ -489,17 +565,12 @@ impl CrispAsr {
                 *left -= length as u64;
                 &window[..length]
             } else { window };
-            if window.iter().any(|&sample| sample != 0) {
-                match self.transcribe_pcm16(window, RATE as u32, 1) {
-                    Ok(words) => {
-                        if !text.is_empty() {
-                            text.push(' ');
-                        }
-                        text.push_str(&words);
-                    }
-                    Err(AsrError::NoTranscript) => {}
-                    Err(error) => return Err(error),
+            let words = self.recognize_media_window(window)?;
+            if !words.is_empty() {
+                if !text.is_empty() {
+                    text.push(' ');
                 }
+                text.push_str(&words);
             }
             if let Some(observe) = observe {
                 consumed += window.len() as u64;
@@ -511,6 +582,16 @@ impl CrispAsr {
             Err(AsrError::NoTranscript)
         } else {
             Ok(text)
+        }
+    }
+
+    fn recognize_media_window(&self, window: &[i16]) -> Result<String, AsrError> {
+        if !window.iter().any(|&sample| sample != 0) {
+            return Ok(String::new());
+        }
+        match self.transcribe_pcm16(window, RATE as u32, 1) {
+            Err(AsrError::NoTranscript) => Ok(String::new()),
+            other => other,
         }
     }
 }
@@ -562,7 +643,7 @@ mod tests {
         let bytes: Vec<u8> = original.iter().flat_map(|x| x.to_le_bytes()).collect();
         let mut position = 0;
         let mut windows = 0;
-        pcm_windows(OddReads(&bytes), |pcm| {
+        let tail = pcm_windows(OddReads(&bytes), |pcm| {
             assert!(pcm.len() <= 30 * 16_000);
             assert_eq!(pcm, &original[position..position + pcm.len()]);
             position += pcm.len();
@@ -570,7 +651,8 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!((position, windows), (original.len(), 3));
+        assert_eq!((position, windows), (original.len() - 9, 2));
+        assert_eq!(tail, [0, 0, 0, 0, 0, 0, 0, 123, -456]);
     }
 
     #[test]
