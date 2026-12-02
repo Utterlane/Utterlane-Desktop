@@ -95,6 +95,7 @@ struct MonitorState {
     quiet_prefix: std::sync::atomic::AtomicU64,
     timestamp_owned: AtomicBool,
     timestamp_eof: AtomicBool,
+    timestamp_input_closed: AtomicBool,
     timestamp_cancel: Mutex<Option<Cancellation>>,
 }
 
@@ -108,6 +109,7 @@ impl LiveMonitor {
             quiet_prefix: Default::default(),
             timestamp_owned: AtomicBool::new(false),
             timestamp_eof: AtomicBool::new(false),
+            timestamp_input_closed: AtomicBool::new(false),
             timestamp_cancel: Mutex::new(None),
             draft_seconds_per_frame: Mutex::new(None),
             status: Mutex::new(LiveStatus {

@@ -121,6 +121,10 @@ impl OwnedLive {
         self.monitor.state().captured_frames = frames;
     }
 
+    pub(crate) fn input_closed(&self) {
+        self.monitor.0.timestamp_input_closed.store(true, Ordering::Release);
+    }
+
     pub(crate) fn drain(&mut self, mut write: impl FnMut(&LiveSegment) -> io::Result<()>) -> Option<UntimedRecognition> {
         while let Some(result) = self
             .results
@@ -250,8 +254,8 @@ fn read_and_recognize(
     )
     .map_err(io::Error::other)?
     .with_resources(selection.resources.threads, selection.resources.processors);
-    if let Some(language) = selection.language {
-        engine = engine.with_language(&language).map_err(io::Error::other)?;
+    if let Some(language) = &selection.language {
+        engine = engine.with_language(language).map_err(io::Error::other)?;
     }
     if !engine.supports_timed_words().map_err(io::Error::other)? {
         send(SavedResult::Untimed(UntimedRecognition(Some(engine))))?;
@@ -260,6 +264,16 @@ fn read_and_recognize(
     let timed = recognize_windows(
         reader, format, windows, monitor, cancellation, speakers,
         |pcm| engine.transcribe_timed_pcm16(pcm, format.sample_rate, format.channels).map_err(io::Error::other),
+        |pcm| {
+            // A failed preview must not disable the authoritative decoder's lease.
+            let draft = CrispAsr::new_with_cancellation(&selection.executable, &selection.model, cancellation.clone())
+                .ok()?.with_resources(selection.resources.threads, selection.resources.processors);
+            let draft = match selection.language.as_deref() {
+                Some(language) => draft.with_language(language).ok()?,
+                None => draft,
+            };
+            draft.draft_pcm16(pcm, format.sample_rate, format.channels).ok()
+        },
         |segment| send(SavedResult::Recognized(segment)),
     )?;
     if !timed {
@@ -277,6 +291,7 @@ fn recognize_windows(
     cancellation: &Cancellation,
     mut speakers: Option<CaptureSpeakers>,
     mut decode: impl FnMut(&[i16]) -> io::Result<Option<Vec<TimedWord>>>,
+    mut draft: impl FnMut(&[i16]) -> Option<String>,
     mut commit: impl FnMut(LiveSegment) -> io::Result<()>,
 ) -> io::Result<bool> {
     monitor.stage(LivePhase::Ready);
@@ -284,6 +299,7 @@ fn recognize_windows(
     let mut previous: Option<WindowText> = None;
     let mut checkpointed = false;
     let mut timing_unavailable = false;
+    let mut draft_attempted = false;
     let mut have_speaker_text = false;
     let mut send_words = |speaker: &mut Option<CaptureSpeakers>, mut words: Vec<crate::live_speakers::SpeakerWord>| {
         if let Some(first) = words.first_mut() {
@@ -327,7 +343,21 @@ fn recognize_windows(
         Ok(())
     };
     let pass = read_pcm(reader, channels, cancellation, |pcm| {
-        windows.accept(pcm, &mut emit)
+        windows.accept(pcm, &mut emit)?;
+        if !draft_attempted && let Some((end_frame, prefix)) = windows.initial_draft() {
+            draft_attempted = true;
+            // A replaceable first caption must not compete with buffered work or be added during EOF drain.
+            let live = || !monitor.0.timestamp_input_closed.load(Ordering::Acquire);
+            let lag = monitor.state().captured_frames.saturating_sub(end_frame);
+            if live() && lag <= u64::from(format.sample_rate) / 4
+                && prefix.iter().any(|sample| sample.unsigned_abs() >= 200)
+                && let Some(text) = draft(prefix)
+                && live() && cancellation.check().is_ok()
+            {
+                monitor.state().tentative = Some(LiveSegment { start_frame: 0, end_frame, text });
+            }
+        }
+        Ok(())
     }).and_then(|_| windows.finish(&mut emit));
     // The handshake checks the ABI, not whether the selected model can time this speech. Only switch schedulers before emitting any timed checkpoints; never join two different ownership schemes.
     if timing_unavailable {
@@ -382,6 +412,45 @@ fn read_pcm(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_first_draft_is_optional_and_never_owns_audio() {
+        let format = InputFormat { sample_rate: 100, channels: 1 };
+        for (samples, closed, sample, expected) in [
+            (500, true, 1000_i16, 0),
+            (600, false, 1000, 0),
+            (400, false, 0, 0),
+            (399, false, 1000, 0),
+            (400, false, 1000, 1),
+        ] {
+            let pcm = sample.to_le_bytes().repeat(samples);
+            let monitor = LiveMonitor::new(None);
+            monitor.state().captured_frames = samples as u64;
+            monitor.0.timestamp_input_closed.store(closed, Ordering::Release);
+            let attempts = Cell::new(0);
+            let mut commits = Vec::new();
+            assert!(recognize_windows(
+                pcm.as_slice(), format, OwnedWindows::new(format).unwrap(), &monitor,
+                &Cancellation::default(), None,
+                |_| Ok(Some(vec![TimedWord { start_frame: 0, end_frame: None, text: "authoritative".into() }])),
+                |prefix| {
+                    assert_eq!(prefix.len(), 400);
+                    attempts.set(attempts.get() + 1);
+                    Some("tentative".into())
+                },
+                |segment| { commits.push(segment); Ok(()) },
+            ).unwrap());
+            assert_eq!(attempts.get(), expected);
+            let mut end = 0;
+            for segment in commits {
+                assert_eq!(segment.start_frame, end);
+                assert_ne!(segment.text, "tentative");
+                end = segment.end_frame;
+            }
+            assert_eq!(end, samples as u64);
+        }
+    }
 
     #[test]
     fn cancellation_survives_the_transition_to_untimed_recognition() {
@@ -409,6 +478,7 @@ mod tests {
             &Cancellation::default(),
             None,
             |_| Ok(None),
+            |_| None,
             |_| panic!("never checkpoint a result that has no native timing"),
         ).unwrap();
         assert!(!timed, "a model without usable timing must use the short-pause route");
@@ -431,6 +501,7 @@ mod tests {
                 calls += 1;
                 Ok((calls < 3).then(|| vec![TimedWord { start_frame: 0, end_frame: None, text: "spoken".into() }]))
             },
+            |_| None,
             |segment| { committed.push(segment); Ok(()) },
         );
         assert_eq!(committed.len(), 1);

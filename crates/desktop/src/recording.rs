@@ -515,6 +515,9 @@ impl PcmSink {
     }
 
     fn end_pcm_followers(&mut self) {
+        if let Some(live) = &self.owned_live {
+            live.input_closed();
+        }
         if let Some((_, recorder)) = &mut self.active {
             recorder.end_pcm_followers();
         }

@@ -73,6 +73,12 @@ impl OwnedWindows {
         Ok(())
     }
 
+    pub(super) fn initial_draft(&self) -> Option<(u64, &[i16])> {
+        let frames = 4 * u64::from(self.format.sample_rate);
+        (self.owned_start == 0 && self.due.is_none() && self.end() >= frames)
+            .then(|| (frames, &self.pcm[..frames as usize * usize::from(self.format.channels)]))
+    }
+
     fn end(&self) -> u64 {
         self.first + (self.pcm.len() / usize::from(self.format.channels)) as u64
     }

@@ -495,6 +495,11 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
     if require_reuse {
         assert!(offered_coverage && !*replay.lock().unwrap(), "the saved transcript must avoid a replay: {:?}", monitor.snapshot().error);
     }
+    if env::var_os("UTTERLANE_BENCH_REQUIRE_EARLY_DRAFT").is_some() {
+        assert!(standard && paced && repetitions >= 5, "the early-caption oracle requires paced archived speech");
+        assert!(first_draft.is_some_and(|at| at < Duration::from_secs(8)),
+            "expected a tentative caption before eight seconds, got {first_draft:?}");
+    }
     if archived_english || mobile_english {
         let expected = expected_phrase.repeat(repetitions as usize);
         assert_eq!(words.len(), expected.len(), "wrong total word count for the repeated English fixture");
