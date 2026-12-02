@@ -15,6 +15,12 @@ The [historical comparisons and native worker details](superpowers/specs/2026-12
 
 The [standard archived English input](../crates/desktop/tests/fixtures/README.md) repeats a rights-documented three-second JFK excerpt 100 times without inserted silence. On the same Windows CPU, CrispASR binary and speech GGUF, the pre-port reference replayed it and published the final result **74.01 s** after the feed ended. The default timed route finished in **2.85 s**; a fresh run after hardening timing validation finished in **1.75 s**. Both optimized runs had 280 s already reusable at feed end, all 800 expected words in order, and sample-identical recovered PCM. The fresh run reported the first tentative text at 13.44 s and the first committed text at 23.04 s. These are individual controlled-feed runs, not a latency distribution; some overlapped with build or test activity. A longer alternate cut from the archive took the full-source fallback and recovered all expected words. The repeated clip does not represent a conversation or establish that arbitrary continuous speech will never need fallback.
 
+## An earlier first window
+
+The timed live scheduler uses at most five owned seconds in the first window and the usual ten seconds thereafter. It keeps the usual quiet-cut rule and up to one second of right context. The first caption comes from that same authoritative window; the app does not run a separate draft decode. The same shared word join and replay checks still apply.
+
+On two paced 30-second runs of the archived English phrase on Windows, the first tentative caption appeared **7.48–7.56 s** into the feed versus **13.72–17.16 s** for the released baseline. Feed-end to final took **1.42–2.74 s** versus **2.17–5.44 s**. All four runs preserved the 80 expected words, sample-exact PCM, and no replay. These are individual controlled runs; the Stop timings do not establish a general speedup.
+
 ## Priority: multiple speakers
 
 The main cost was a redundant speech decode. The legacy speaker pass ran recognition again after plain text was ready, then rejected the labels if the second transcript differed. The optimized Meeting path keeps the existing speech and speaker models, gets speaker activity from Mobile's incremental Sortformer stream, and attaches it to the words from the decode that produced the plain transcript.

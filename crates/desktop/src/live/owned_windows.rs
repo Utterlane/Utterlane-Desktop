@@ -46,7 +46,9 @@ impl OwnedWindows {
             if self.due.is_none() {
                 self.observe(frame.iter().all(|sample| sample.unsigned_abs() < 200));
                 let owned = end - self.owned_start;
-                if owned >= self.max_owned
+                // Start with a smaller real window for quicker feedback; every window still owns disjoint source frames.
+                let maximum = if self.owned_start == 0 { self.max_owned.min(5 * rate) } else { self.max_owned };
+                if owned >= maximum
                     || (owned >= 3 * rate && self.quiet >= (rate * 3).div_ceil(5))
                 {
                     self.due = Some(end);
@@ -112,6 +114,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn early_authoritative_window_has_context_without_repeating_an_owned_interval() {
+        let mut windows = OwnedWindows::new(InputFormat { sample_rate: 10, channels: 1 }).unwrap();
+        let mut seen = Vec::new();
+        let mut consume = |start, owned, input: &[i16]| {
+            seen.push((start, owned, input.len()));
+            Ok(())
+        };
+        windows.accept(&[1000; 179], &mut consume).unwrap();
+        windows.finish(&mut consume).unwrap();
+        assert_eq!(seen, [(0, 0..50, 60), (40, 50..150, 120), (140, 150..179, 39)]);
+    }
+
+    #[test]
     fn hard_cuts_keep_context_but_only_own_each_frame_once() {
         let format = InputFormat {
             sample_rate: 10,
@@ -131,9 +146,9 @@ mod tests {
         assert_eq!(
             seen,
             vec![
-                (0, 0..100, pcm[..220].to_vec()),
-                (90, 100..200, pcm[180..420].to_vec()),
-                (190, 200..215, pcm[380..].to_vec()),
+                (0, 0..50, pcm[..120].to_vec()),
+                (40, 50..150, pcm[80..320].to_vec()),
+                (140, 150..215, pcm[280..].to_vec()),
             ]
         );
     }
