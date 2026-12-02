@@ -174,13 +174,32 @@ type EventObserver<'a> = &'a (dyn Fn(DecodeEvent) + Sync);
 enum DecodeObserver<'a> {
     Progress(ProgressObserver<'a>),
     Events(EventObserver<'a>),
+    FullTiming {
+        events: Option<EventObserver<'a>>,
+        #[cfg(windows)]
+        words: &'a std::sync::Mutex<Option<Vec<TimedWord>>>,
+    },
 }
 
-impl DecodeObserver<'_> {
+impl<'a> DecodeObserver<'a> {
     fn progress(self, sample: DecodeProgress) {
         match self {
             Self::Progress(observe) => observe(sample),
             Self::Events(observe) => observe(DecodeEvent::Progress(sample)),
+            Self::FullTiming { events, .. } => {
+                if let Some(observe) = events {
+                    observe(DecodeEvent::Progress(sample));
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn captions(self) -> Option<EventObserver<'a>> {
+        match self {
+            Self::Progress(_) => None,
+            Self::Events(events) => Some(events),
+            Self::FullTiming { events, .. } => events,
         }
     }
 }
@@ -337,6 +356,31 @@ impl CrispAsr {
             Some(DecodeObserver::Events(observe)),
             false,
         )
+    }
+
+    /// Ask for optional word intervals from the very same decode that supplies the returned text.
+    /// Older workers and the checked CLI still return plain text through the usual fallback.
+    pub fn transcribe_wav_with_timing(
+        &self,
+        path: impl AsRef<Path>,
+        events: Option<EventObserver<'_>>,
+    ) -> Result<(String, Option<Vec<TimedWord>>), AsrError> {
+        #[cfg(windows)]
+        let words = std::sync::Mutex::new(None);
+        let text = self.transcribe_inner(
+            Input::Wav(open_wav(path.as_ref())?),
+            Some(DecodeObserver::FullTiming {
+                events,
+                #[cfg(windows)]
+                words: &words,
+            }),
+            false,
+        )?;
+        #[cfg(windows)]
+        let timing = words.into_inner().expect("speech timings receiver is not poisoned");
+        #[cfg(not(windows))]
+        let timing = None;
+        Ok((text, timing))
     }
 
     /// Decode the already opened local file (e.g. an expiry-checked archive) without reopening its pathname or making a temporary audio copy.

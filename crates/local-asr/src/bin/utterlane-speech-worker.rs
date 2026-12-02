@@ -24,7 +24,7 @@ mod ownership;
 
 #[cfg(any(windows, test))]
 mod protocol {
-    use super::speech_protocol::{CAPTIONS, FULL_SOURCE, MAX_CAPTION_BYTES, OWNED_FRAMES, TIMED_WORD_PROTOCOL};
+    use super::speech_protocol::{CAPTIONS, FULL_SOURCE, FULL_TIMING, FULL_TIMING_PROTOCOL, MAX_CAPTION_BYTES, MAX_TIMING_BYTES, OWNED_FRAMES, TIMED_WORD_PROTOCOL};
     use std::{
         ffi::{c_char, c_int, c_void},
         io::{self, Read, Write},
@@ -45,6 +45,7 @@ mod protocol {
         pub(super) rate: u32,
         pub(super) resampled_count: usize,
         pub(super) full: bool,
+        pub(super) full_timing: bool,
         pub(super) captions: bool,
         pub(super) language: [u8; 4],
         pub(super) pcm: Vec<f32>,
@@ -93,10 +94,13 @@ mod protocol {
         }
         let captions = mode & CAPTIONS != 0;
         let ownership = mode & OWNED_FRAMES != 0;
+        let full = mode & FULL_SOURCE != 0;
+        let full_timing = mode & FULL_TIMING != 0;
         if !matches!(language_len, 0 | 2 | 3)
-            || mode & !(FULL_SOURCE | CAPTIONS | OWNED_FRAMES) != 0
+            || mode & !(FULL_SOURCE | CAPTIONS | OWNED_FRAMES | FULL_TIMING) != 0
             || (captions && version < 2)
             || (ownership && (version < TIMED_WORD_PROTOCOL || mode != OWNED_FRAMES || resampled_count > 192_000))
+            || (full_timing && (!full || version < FULL_TIMING_PROTOCOL))
         {
             return Err(invalid_input(
                 "invalid language length or transcription mode",
@@ -149,7 +153,8 @@ mod protocol {
         Ok(Some(Request {
             rate,
             resampled_count: resampled_count as usize,
-            full: mode & FULL_SOURCE != 0,
+            full,
+            full_timing,
             captions,
             language,
             pcm,
@@ -240,6 +245,7 @@ mod protocol {
     enum CallbackFrame {
         Progress(c_int, c_int),
         Caption(Box<str>),
+        Words(String),
     }
 
     impl CallbackFrame {
@@ -248,6 +254,10 @@ mod protocol {
                 Self::Progress(completed, total) => writeln!(output, "PROGRESS {completed} {total}")?,
                 Self::Caption(text) => {
                     writeln!(output, "CAPTION {}", text.len())?;
+                    output.write_all(text.as_bytes())?;
+                }
+                Self::Words(text) => {
+                    writeln!(output, "WORDS {}", text.len())?;
                     output.write_all(text.as_bytes())?;
                 }
             }
@@ -275,6 +285,17 @@ mod protocol {
 
         pub(super) fn take_error(&mut self) -> Option<io::Error> {
             self.error.take()
+        }
+
+        pub(super) fn words(&mut self, text: String) -> io::Result<()> {
+            if text.is_empty() || text.len() > MAX_TIMING_BYTES {
+                return Ok(());
+            }
+            let frame = CallbackFrame::Words(text);
+            match &mut self.output {
+                Output::Direct(output) => frame.write(output),
+                Output::Queued(queue) => queue.send(frame).map_err(|_| io::ErrorKind::BrokenPipe.into()),
+            }
         }
 
         pub(super) fn user_data(&mut self) -> *mut c_void {
@@ -639,6 +660,7 @@ mod windows {
                 resampled_count,
                 language,
                 full,
+                full_timing,
                 captions,
                 owned,
             } = request;
@@ -706,10 +728,16 @@ mod windows {
             }
             let result = result.ok_or_else(|| io::Error::other("CrispASR transcription failed"))?;
             let text = self.api.result_text(&result)?;
-            match owned {
-                Some(owned) => Ok(self.api.owned_text(&result, &text, rate, source_frames, owned)?),
-                None => Ok(text),
+            if let Some(owned) = owned {
+                return Ok(self.api.owned_text(&result, &text, rate, source_frames, owned)?);
             }
+            // Timing is optional metadata from the same authoritative result. Unsupported or incomplete native words must not invalidate the plain text.
+            if full_timing
+                && let Ok(words) = self.api.owned_text(&result, &text, rate, source_frames, 0..source_frames)
+            {
+                output.words(words).map_err(DecodeError::Output)?;
+            }
+            Ok(text)
         }
     }
 
@@ -859,7 +887,11 @@ mod windows {
         let version = if api.timed_tokens.is_some()
             && env::var(super::speech_protocol::OWNERSHIP_PROTOCOL_ENV).as_deref() == Ok("2")
         {
-            super::speech_protocol::TIMED_WORD_PROTOCOL
+            if env::var(super::speech_protocol::FULL_TIMING_ENV).as_deref() == Ok("1") {
+                super::speech_protocol::FULL_TIMING_PROTOCOL
+            } else {
+                super::speech_protocol::TIMED_WORD_PROTOCOL
+            }
         } else if env::var(super::speech_protocol::CAPTION_PROTOCOL_ENV).as_deref() == Ok("1") {
             2
         } else {
@@ -959,6 +991,35 @@ mod tests {
         assert_eq!(request.owned, Some(1..4));
         bytes[16..20].copy_from_slice(&5_u32.to_le_bytes());
         assert!(read_request(&mut bytes.as_slice(), 4).is_err());
+    }
+
+    #[test]
+    fn full_source_timing_is_negotiated_without_changing_the_plain_response() {
+        let mut bytes = header(1, 16_000, 1, 0, 9);
+        bytes.extend(0_i16.to_le_bytes());
+        assert!(read_request(&mut bytes.as_slice(), 4).is_err());
+
+        let mut output = Vec::new();
+        serve(&mut bytes.as_slice(), &mut output, 5, |request, _| {
+            assert!(request.full);
+            assert!(request.full_timing);
+            assert!(request.owned.is_none());
+            Ok("Original words".into())
+        }).unwrap();
+        assert_eq!(output, b"READY 5\nTEXT 14\nOriginal words");
+    }
+
+    #[test]
+    fn full_source_word_frame_precedes_the_unmodified_plain_text() {
+        let mut bytes = header(160, 16_000, 1, 0, 11);
+        bytes.extend([0; 320]);
+        let mut output = Vec::new();
+        serve(&mut bytes.as_slice(), &mut output, 5, |request, output| {
+            assert!(request.full_timing && request.captions);
+            output.words("0:160 3\noui".into()).map_err(DecodeError::Output)?;
+            Ok("oui".into())
+        }).unwrap();
+        assert_eq!(output, b"READY 5\nWORDS 11\n0:160 3\nouiTEXT 3\noui");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Explicit, local speech jobs. A durable manifest is pending until a separately published, immutable result exists. Listing jobs never starts recognition.
 
 use crate::{
+    live_speakers::{ReplayWords, SpeakerSource},
     retention::{self, RetentionPolicy},
     settings::{DecodeResources, Settings},
     vocabulary::Vocabulary,
@@ -1080,6 +1081,8 @@ impl JobStore {
         }
         let mut primary_timing = None;
         let mut used_timed_words = false;
+        let mut replay_words = None;
+        let speaker_proof = self.speaker_proof.as_ref().filter(|proof| proof.matches(id));
         let (raw, recovery_warning) = match &manifest.source {
             JobSource::File(_) => {
                 let original = manifest.import_reference().expect("file source");
@@ -1131,6 +1134,7 @@ impl JobStore {
                 } else {
                     None
                 };
+                let source = speaker_proof.and_then(|_| SpeakerSource::read(&self.root, take_id).ok());
                 let mut recovered = Store::open(&self.root)?.recover(take_id)?;
                 let summary = recovered.summary();
                 primary_timing = Some(RecordedTiming {
@@ -1218,15 +1222,30 @@ impl JobStore {
                             .tempfile_in(&dir)?;
                         recovered.write_wav(wav.as_file_mut())?;
                         drop(recovered);
-                        let raw = match progress {
-                            Some(observe) => engine.transcribe_wav_with_events(
-                                wav.path(), &|event| observe(match event {
+                        let forward = |event| {
+                            if let Some(observe) = progress {
+                                observe(match event {
                                     local_asr::DecodeEvent::Progress(sample) => JobProgress::Decoder(sample),
                                     local_asr::DecodeEvent::Caption(caption) => JobProgress::Caption(caption),
-                                }),
-                            ),
-                            None => engine.transcribe_wav(wav.path()),
-                        }.map_err(io::Error::other)?;
+                                });
+                            }
+                        };
+                        let raw = if let Some(source) = source.filter(|_| summary.state == State::Completed && summary.tail == Tail::Clean) {
+                            let (raw, words) = engine.transcribe_wav_with_timing(
+                                wav.path(), progress.map(|_| &forward as &(dyn Fn(local_asr::DecodeEvent) + Sync))
+                            ).map_err(io::Error::other)?;
+                            if let Some(words) = words
+                                && SpeakerSource::read(&self.root, take_id).is_ok_and(|after| after == source)
+                            {
+                                replay_words = Some(ReplayWords { source, words });
+                            }
+                            raw
+                        } else {
+                            match progress {
+                                Some(_) => engine.transcribe_wav_with_events(wav.path(), &forward),
+                                None => engine.transcribe_wav(wav.path()),
+                            }.map_err(io::Error::other)?
+                        };
                         wav.close()?;
                         raw
                     }
@@ -1247,8 +1266,9 @@ impl JobStore {
             replace_damaged_result(&dir, version, &result)?;
         } else if let Some(policy) = manifest.retention {
             let published = retention::publish_result_with_status(&self.root, id, policy, unix_now()?, &result)?;
-            if published && used_timed_words && let Some(proof) = &self.speaker_proof {
-                proof.published(id);
+            if published && let Some(proof) = speaker_proof {
+                if used_timed_words { proof.published(id); }
+                if let Some(replay) = replay_words { proof.publish_replay(replay); }
             }
             // Timing is optional metadata for Statistics. A failed metadata update or a crash here must never take a completed transcript away or rerun recognition.
             if manifest.primary_timing.is_none() && primary_timing.is_some() {
@@ -1263,8 +1283,9 @@ impl JobStore {
             }
         } else {
             publish(&dir, "result.json", &result, false)?;
-            if used_timed_words && let Some(proof) = &self.speaker_proof {
-                proof.published(id);
+            if let Some(proof) = speaker_proof {
+                if used_timed_words { proof.published(id); }
+                if let Some(replay) = replay_words { proof.publish_replay(replay); }
             }
         }
         Ok(result)
@@ -1452,8 +1473,17 @@ impl JobStore {
         }
         self.check_plain(id, plain)?;
         if let Some(live) = live {
-            if live.owns_transcript(id) {
-                let mut segments = live.wait(&self.cancellation)?;
+            let timed = if live.owns_transcript(id) {
+                Some(live.wait(&self.cancellation)?)
+            } else if let Some(take) = id.strip_prefix("take-")
+                && let Some(replay) = live.take_replay(id)
+            {
+                Some(live.label_replay(&self.root, take, replay, &self.cancellation)?)
+            } else {
+                live.cancel_and_join();
+                None
+            };
+            if let Some(mut segments) = timed {
                 if !segments.iter().any(|span| span.speaker.is_some()) {
                     return Ok(Vec::new());
                 }
@@ -1464,9 +1494,8 @@ impl JobStore {
                 if receipt.restore(id, &plain.raw).is_ok_and(|restored| restored == segments) {
                     return self.publish_speaker_segments(id, plain, &dir, receipt, segments);
                 }
-                return Err(invalid("The live speaker evidence does not match the retained transcript."));
+                return Err(invalid("The timed speaker evidence does not match the retained transcript."));
             }
-            live.cancel_and_join();
         }
         let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
         let work = dir.join("speaker-work");

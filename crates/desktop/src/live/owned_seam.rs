@@ -1,5 +1,5 @@
 use super::LiveSegment;
-use crate::live_speakers::SpeakerWord;
+use crate::live_speakers::{SpeakerWord, speaker_words};
 use local_asr::TimedWord;
 use std::{io, ops::Range};
 
@@ -120,26 +120,9 @@ impl WindowText {
         if let Some(output) = output
             && !text.is_empty()
         {
-            let ms = |frame: u64| frame.saturating_mul(1000) / u64::from(rate);
             let end = end.max(self.start);
-            for i in self.start..end {
-                let mut piece = self.words[i].text.as_str();
-                if i == self.start {
-                    piece = piece.trim_start();
-                }
-                if i + 1 == end {
-                    piece = piece.trim_end();
-                }
-                if piece.is_empty() {
-                    continue;
-                }
-                let start_ms = ms(self.at(i));
-                let next_ms = if i + 1 < self.words.len() { ms(self.at(i + 1)) } else { ms(self.owned.end) };
-                // Older timed workers supply only starts. As on Mobile, infer a bounded interval when no usable word end is available.
-                let end_ms = self.words[i].end_frame.map(|end| ms(self.first + u64::from(end)))
-                    .unwrap_or_else(|| next_ms.min(start_ms + 400)).max(start_ms + 1);
-                output.push(SpeakerWord { start_ms, end_ms, text: piece.to_owned() });
-            }
+            let limit = if end < self.words.len() { self.at(end) } else { self.owned.end };
+            *output = speaker_words(&self.words[self.start..end], self.first, limit, rate);
         }
         LiveSegment {
             start_frame: self.owned.start,

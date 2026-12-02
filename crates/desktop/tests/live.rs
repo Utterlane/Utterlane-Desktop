@@ -508,14 +508,31 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
 #[test]
 #[ignore = "requires bundled timed speech and speaker workers, local catalog weights and the public CrispASR multispeaker fixture"]
 fn streaming_speakers_attach_to_the_committed_meeting_without_another_decode() -> io::Result<()> {
+    streaming_meeting_labels(false)
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires bundled timed speech and speaker workers, local catalog weights and the public CrispASR multispeaker fixture"]
+fn streaming_speakers_attach_to_the_replayed_meeting_without_another_decode() -> io::Result<()> {
+    streaming_meeting_labels(true)
+}
+
+#[cfg(windows)]
+fn streaming_meeting_labels(replay: bool) -> io::Result<()> {
     let path = |key| PathBuf::from(env::var_os(key).unwrap());
     let (source, rate, digest) = public_speech_pcm(path("UTTERLANE_TEST_MULTISPEAKER_WAV"))?;
     assert_eq!(digest, "89df66bf07244cdb967d5dea8c944f0920bc0ade2bb429a9c602947ea102784c");
     assert_eq!(rate, FORMAT.sample_rate);
     // Two disjoint voices from the public sample, with an explicit quiet boundary.
-    let mut pcm = source[260_000..332_000].to_vec();
-    pcm.extend([0; 27_200]);
-    pcm.extend_from_slice(&source[440_000..]);
+    let pcm = if replay {
+        source
+    } else {
+        let mut excerpts = source[260_000..332_000].to_vec();
+        excerpts.extend([0; 27_200]);
+        excerpts.extend_from_slice(&source[440_000..]);
+        excerpts
+    };
     let engine = EngineSelection {
         executable: path("UTTERLANE_TEST_CRISPASR"),
         model: path("UTTERLANE_TEST_GGUF"),
@@ -533,30 +550,52 @@ fn streaming_speakers_attach_to_the_committed_meeting_without_another_decode() -
     let mut fed = 0;
     for block in pcm.chunks(640) {
         fed += block.len();
-        thread::sleep(Duration::from_secs_f64(fed as f64 / f64::from(rate)).saturating_sub(start.elapsed()));
+        if !replay {
+            thread::sleep(Duration::from_secs_f64(fed as f64 / f64::from(rate)).saturating_sub(start.elapsed()));
+        }
         sink.accept(FORMAT, block)?;
     }
     let stopped = Instant::now();
     let summary = sink.finish()?.summary.unwrap();
     let coverage = StoppedLiveCoverage::from_stop(root.path(), "meeting", &engine, &monitor, summary);
-    assert!(coverage.is_some(), "{:?}", monitor.snapshot());
+    assert_eq!(coverage.is_none(), replay, "{:?}", monitor.snapshot());
     let jobs = JobStore::open(root.path())?.with_live_speaker_proof(speakers.proof());
     let job = jobs.enqueue_streamed_take("meeting", &engine, Settings::default().retention_policy(), coverage, true)?;
-    let plain = jobs.run(&job.id, &Vocabulary::new(&[]).unwrap())?;
+    let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+    let plain = jobs.spawn_with_job_progress(&job.id, Vocabulary::new(&[]).unwrap(), None, move |event| {
+        let _ = progress_tx.send(event);
+    })?.join().expect("speech job panicked")?;
     let plain_time = stopped.elapsed();
+    assert_eq!(progress_rx.try_iter().any(|event| matches!(
+        event,
+        utterlane_desktop::transcription::JobProgress::Decoder(local_asr::DecodeProgress::RESET),
+    )), replay);
     assert_eq!(jobs.result(&job.id)?.unwrap().raw, plain.raw);
     // Publication cannot silently pass via the legacy CLI path: only the worker started with the verified catalog file.
-    let labels = jobs.run_speaker_labels_with_live(&job.id, &root.path().join("no-legacy-model.gguf"), &plain, Some(speakers))?;
+    let model = root.path().join("no-legacy-model.gguf");
+    let labels = jobs.run_speaker_labels_with_live(&job.id, &model, &plain, Some(speakers))?;
     let labels_time = stopped.elapsed();
     assert_eq!(jobs.result(&job.id)?.unwrap().raw, plain.raw);
     assert_eq!(jobs.speaker_labels(&job.id, &plain)?.unwrap(), labels);
     let distinct: std::collections::BTreeSet<_> = labels.iter().filter_map(|s| s.speaker).collect();
-    assert_eq!(distinct.len(), 2, "{labels:?}");
     let turns: Vec<_> = labels.iter().map(|span| (span.start_ms, span.end_ms, span.speaker)).collect();
-    assert!(labels.iter().any(|span| span.speaker == Some(1) && span.start_ms < 4500 && span.end_ms < 6200), "{turns:?}");
-    // Mobile's onset fallback can backfill up to one second before the second
-    // voice starts. It must not place this voice in the first source excerpt.
-    assert!(labels.iter().any(|span| span.speaker == Some(2) && span.start_ms >= 5200 && span.end_ms > 6500), "{turns:?}");
+    if replay {
+        let voices_in = |start, end| {
+            labels.iter().filter(|span| span.start_ms < end && span.end_ms > start)
+                .filter_map(|span| span.speaker).collect::<std::collections::BTreeSet<_>>()
+        };
+        // The two voice excerpts used by the paced witness originate in these
+        // disjoint intervals of the uncut reference.
+        let first = voices_in(16_400, 20_600);
+        let last = voices_in(27_900, 31_200);
+        assert!(first.len() == 1 && last.len() == 1 && first != last, "{turns:?}");
+    } else {
+        assert_eq!(distinct.len(), 2, "{turns:?}");
+        assert!(labels.iter().any(|span| span.speaker == Some(1) && span.start_ms < 4500 && span.end_ms < 6200), "{turns:?}");
+        // Mobile's onset fallback can backfill up to one second before the second
+        // voice starts. It must not place this voice in the first source excerpt.
+        assert!(labels.iter().any(|span| span.speaker == Some(2) && span.start_ms >= 5200 && span.end_ms > 6500), "{turns:?}");
+    }
     let mut frames = 0;
     Store::open(root.path())?.recover("meeting")?.visit(|record| {
         if let Record::Pcm(data) = record {

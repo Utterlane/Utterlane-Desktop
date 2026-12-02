@@ -22,6 +22,11 @@ Check short PCM pushes, a queue with more than 16 ready steps, native error vers
 - [x] Route only acknowledged new PCM and the committed timed words to the optional worker; use native word ends where the speech bundle supplies them.
 - [x] Port the default automatic-speaker attribution rules. Publish only spans that match the authoritative retained text; preserve the plain result when the optional stage fails.
 - [x] Exercise the capture-to-publication path on a paced controlled input with two known voices; record time to plain text, time to labels, placement of the two voices, and exact recovered audio.
-- [ ] Extend the same-word timing path to full-source speech fallback, then compare on the uncut source. Qualify native capture and representative reference meetings with overlap and returning speakers.
+- [x] Negotiate optional finalized WAV word timing, retaining the non-timed reply for older workers and when no trustworthy native timing is available.
+- [x] Attach the final decode's verified words to the same sealed source; verify the uncut public clip with legacy label re-decoding unavailable. Reuse the read-only journal and batch the speaker-only fallback after plain publication.
+- [x] Compare batches 1 and 16 on a controlled 52-second two-voice mix with a short isolated utterance, a long return, and simultaneous speech; the [native results](../../../native/speaker-stream/README.md#protocol-and-witness) distinguish frame-set accuracy from transcript attribution.
+- [ ] Qualify native capture, longer recordings and independent reference meetings with word-level overlap and returning speakers.
 
 The Windows app checkpoint ran 400 non-ignored local-ASR, Desktop, headless-controller and Iced checks plus the worker-backed paced Meeting witness. The independent review identified two further limits: the optional stream still receives fresh audio at ASR window dispatch, and a failed requested label job leaves the original journal recoverable. Keep those conditions visible in longer and failure-path qualification.
+
+The finalized WAV milestone ran 405 non-ignored checks across the same Windows suites plus both worker-backed Meetings. The replay review regressions demonstrated that a replaced journal with copied timestamps must be rejected and that a well-framed but malformed timing payload must leave the following plain text usable.

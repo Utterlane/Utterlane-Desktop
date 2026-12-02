@@ -1,11 +1,11 @@
 //! Owned Windows pipe session for the version-matched bundled CrispASR. External CLI selections never load a companion DLL.
 use super::speech_protocol::{
-    CAPTION_PROTOCOL_ENV, CAPTIONS, FULL_SOURCE, MAX_CAPTION_BYTES, OWNED_FRAMES,
-    OWNERSHIP_PROTOCOL_ENV, TIMED_WORD_PROTOCOL, WORD_ENDS_ENV,
+    CAPTION_PROTOCOL_ENV, CAPTIONS, FULL_SOURCE, FULL_TIMING, FULL_TIMING_ENV, FULL_TIMING_PROTOCOL,
+    MAX_CAPTION_BYTES, MAX_TIMING_BYTES, OWNED_FRAMES, OWNERSHIP_PROTOCOL_ENV, TIMED_WORD_PROTOCOL, WORD_ENDS_ENV,
 };
 use super::{
     AsrError, Cancellation, DecodeEvent, DecodeObserver, DecodeProgress, Input, OwnedChild,
-    bundled_executable, command, transcript, write_pcm,
+    bundled_executable, command, parse_timed_words, transcript, write_pcm,
 };
 use std::{
     fs::File,
@@ -279,7 +279,7 @@ impl Lease {
         }
         let result = session.decode(input, pcm, language, cancel, observer, owned);
         match result {
-            Ok(bytes) => {
+            Ok((bytes, timing)) => {
                 session.last_used = Instant::now();
                 cancel
                     .check()
@@ -289,7 +289,15 @@ impl Lease {
                         .map(Some)
                         .map_err(|error| AsrError::Io("Read timed speech result", io::Error::other(error)))
                 } else {
-                    transcript(&bytes).map(Some)
+                    let text = transcript(&bytes)?;
+                    if let Some(DecodeObserver::FullTiming { words, .. }) = observer
+                        && let Some(timing) = timing
+                        && let Ok(parsed) = parse_timed_words(&timing, pcm.samples / u32::from(pcm.channels))
+                        && parsed.iter().map(|word| word.text.as_str()).collect::<String>().trim() == text
+                    {
+                        *words.lock().expect("speech timings receiver is not poisoned") = Some(parsed);
+                    }
+                    Ok(Some(text))
                 }
             }
             Err(error) => {
@@ -439,6 +447,7 @@ enum Event {
     Ready(u8),
     Progress(DecodeProgress),
     Caption(String),
+    Words(Vec<u8>),
     Text(Vec<u8>),
 }
 
@@ -453,6 +462,7 @@ impl Session {
         .env(CAPTION_PROTOCOL_ENV, "1")
         .env(OWNERSHIP_PROTOCOL_ENV, "2")
         .env(WORD_ENDS_ENV, "1")
+        .env(FULL_TIMING_ENV, "1")
         .stdin(Stdio::piped())
         .stderr(Stdio::null());
         if let Some(threads) = threads {
@@ -499,16 +509,24 @@ impl Session {
         cancel: &Cancellation,
         observer: Option<DecodeObserver<'_>>,
         owned: Option<Range<u32>>,
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<(Vec<u8>, Option<String>)> {
         let live = matches!(input, Input::Pcm { .. });
-        let captions = self.protocol >= 2 && matches!(observer, Some(DecodeObserver::Events(_)));
+        let captions = observer.and_then(DecodeObserver::captions).filter(|_| self.protocol >= 2);
+        let full_timing = self.protocol >= FULL_TIMING_PROTOCOL && matches!(input, Input::Wav(_))
+            && matches!(observer, Some(DecodeObserver::FullTiming { .. }));
+        let mode = if owned.is_some() {
+            OWNED_FRAMES
+        } else {
+            request_mode(matches!(input, Input::Wav(_)), captions.is_some()) | (u8::from(full_timing) * FULL_TIMING)
+        };
         let live_limit = if owned.is_some() { 128 * 1024 } else { 8 * 1024 };
         let stdin = &mut self.stdin;
         let output = &self.output;
         thread::scope(|scope| {
             // Drain while sending, including on a stalled pipe. Close the owning child before any scoped join on failed I/O.
-            let writer = scope.spawn(move || write_request(stdin, input, pcm, language, captions, owned));
+            let writer = scope.spawn(move || write_request(stdin, input, pcm, language, mode, owned));
             let result = (|| {
+                let mut timing = None;
                 loop {
                     let timeout = Duration::from_secs(120);
                     // A live Stop gives an already-running bounded request a short chance to return warm.
@@ -520,7 +538,7 @@ impl Session {
                                     "Speech response exceeded the live PCM limit",
                                 ));
                             }
-                            return Ok(bytes);
+                            return Ok((bytes, timing.flatten()));
                         }
                         Event::Progress(sample) => {
                             if let Some(observer) = observer {
@@ -528,12 +546,17 @@ impl Session {
                             }
                         }
                         Event::Caption(text) => {
-                            if captions && cancel.check().is_ok()
-                                && let Some(DecodeObserver::Events(observe)) = observer
+                            if let Some(observe) = captions
+                                && cancel.check().is_ok()
                             {
                                 observe(DecodeEvent::Caption(text));
                             }
                         }
+                        Event::Words(words) if full_timing => {
+                            // Keep consuming a valid response even when its optional metadata is damaged or duplicated.
+                            timing = Some(if timing.is_none() { String::from_utf8(words).ok() } else { None });
+                        }
+                        Event::Words(_) => (),
                         Event::Ready(_) => {
                             return Err(io::Error::other("Unexpected speech worker handshake"));
                         }
@@ -603,17 +626,14 @@ fn write_request(
     input: &mut Input<'_>,
     pcm: Pcm,
     language: Option<&str>,
-    captions: bool,
+    mode: u8,
     owned: Option<Range<u32>>,
 ) -> io::Result<()> {
     let language = language.unwrap_or("").as_bytes();
     stdin.write_all(&pcm.samples.to_le_bytes())?;
     stdin.write_all(&pcm.rate.to_le_bytes())?;
     stdin.write_all(&pcm.channels.to_le_bytes())?;
-    stdin.write_all(&[
-        language.len() as u8,
-        if owned.is_some() { OWNED_FRAMES } else { request_mode(matches!(input, Input::Wav(_)), captions) },
-    ])?;
+    stdin.write_all(&[language.len() as u8, mode])?;
     stdin.write_all(language)?;
     if let Some(owned) = owned {
         stdin.write_all(&owned.start.to_le_bytes())?;
@@ -649,8 +669,17 @@ fn read_event(reader: &mut impl BufRead) -> io::Result<Event> {
     let text = std::str::from_utf8(&header)
         .map_err(|_| invalid())?
         .trim_end();
-    if let Some(version @ ("1" | "2" | "3" | "4")) = text.strip_prefix("READY ") {
+    if let Some(version @ ("1" | "2" | "3" | "4" | "5")) = text.strip_prefix("READY ") {
         return Ok(Event::Ready(version.as_bytes()[0] - b'0'));
+    }
+    if let Some(length) = text.strip_prefix("WORDS ") {
+        let length = length.parse::<usize>().map_err(|_| invalid())?;
+        if !(1..=MAX_TIMING_BYTES).contains(&length) {
+            return Err(invalid());
+        }
+        let mut bytes = vec![0; length];
+        reader.read_exact(&mut bytes)?;
+        return Ok(Event::Words(bytes));
     }
     if let Some(length) = text.strip_prefix("CAPTION ") {
         let length = length.parse::<usize>().map_err(|_| invalid())?;
@@ -730,6 +759,23 @@ mod tests {
         for mut bytes in [&b"CAPTION 8193\n"[..], &b"CAPTION 6\nsmall"[..], &b"CAPTION 1\n\xff"[..]] {
             assert!(read_event(&mut bytes).is_err());
         }
+    }
+
+    #[test]
+    fn replay_word_frames_are_bounded_and_do_not_consume_plain_text() {
+        let mut bytes = b"READY 5\nWORDS 11\n0:160 3\nouiTEXT 3\noui".as_slice();
+        assert!(matches!(read_event(&mut bytes).unwrap(), Event::Ready(5)));
+        assert!(matches!(read_event(&mut bytes).unwrap(), Event::Words(words) if words == b"0:160 3\noui"));
+        assert!(matches!(read_event(&mut bytes).unwrap(), Event::Text(text) if text == b"oui"));
+        assert!(read_event(&mut b"WORDS 131073\n".as_slice()).is_err());
+        assert!(read_event(&mut b"WORDS 4\noui".as_slice()).is_err());
+    }
+
+    #[test]
+    fn malformed_optional_words_do_not_invalidate_the_following_plain_text() {
+        let mut bytes = b"WORDS 1\n\xffTEXT 3\noui".as_slice();
+        assert!(matches!(read_event(&mut bytes).unwrap(), Event::Words(_)));
+        assert!(matches!(read_event(&mut bytes).unwrap(), Event::Text(text) if text == b"oui"));
     }
 
     #[test]

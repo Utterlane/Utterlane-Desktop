@@ -1,9 +1,11 @@
 use crate::{
+    recording::tracks::release::{Stamp, journal_path, part_stamps},
     speaker_timeline::{InitialSpeaker, SpeakerTimeline},
     transcription::PinnedSpeaker,
 };
+use capture_store::{Record, Store};
 use local_asr::{
-    Cancellation, MODEL_CATALOG, ModelKind, SpeakerSegment,
+    Cancellation, MODEL_CATALOG, ModelKind, SpeakerSegment, TimedWord,
     speaker_stream::{MAX_SPEAKER_PUSH, SPEAKER_CHANNELS, SpeakerStream, bundled_speaker_stream},
 };
 use std::{
@@ -11,7 +13,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
@@ -51,20 +53,73 @@ pub struct LiveSpeakerResult {
     cancel: Cancellation,
     proof: LiveSpeakerProof,
     worker: Option<thread::JoinHandle<()>>,
+    model: PathBuf,
 }
 
-/// Set only by the job that publishes new text from this take's verified timed coverage.
+/// Set only by the job that publishes new text with verified timing for this take.
 #[derive(Clone, Debug)]
 pub struct LiveSpeakerProof {
     job_id: String,
     published: Arc<AtomicBool>,
+    replay: Arc<Mutex<Option<ReplayWords>>>,
 }
 
 impl LiveSpeakerProof {
+    pub(crate) fn matches(&self, job_id: &str) -> bool {
+        self.job_id == job_id
+    }
+
     pub(crate) fn published(&self, job_id: &str) {
-        if self.job_id == job_id {
+        if self.matches(job_id) {
             self.published.store(true, Ordering::Release);
         }
+    }
+
+    pub(crate) fn publish_replay(&self, replay: ReplayWords) {
+        *self
+            .replay
+            .lock()
+            .expect("replay word slot is not poisoned") = Some(replay);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SpeakerSource {
+    journal: Stamp,
+    parts: Vec<Stamp>,
+}
+
+impl SpeakerSource {
+    pub(crate) fn read(root: &Path, id: &str) -> io::Result<Self> {
+        let parts = part_stamps(root, id)?;
+        Ok(Self {
+            journal: Stamp::read(&journal_path(root, id))?,
+            parts,
+        })
+    }
+
+    fn check(&self, root: &Path, id: &str) -> io::Result<()> {
+        if &Self::read(root, id)? != self {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The recorded audio changed after speech recognition.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct ReplayWords {
+    pub(crate) source: SpeakerSource,
+    pub(crate) words: Vec<TimedWord>,
+}
+
+impl std::fmt::Debug for ReplayWords {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReplayWords")
+            .field("word_count", &self.words.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -80,7 +135,30 @@ impl LiveSpeakerResult {
     }
 
     pub(crate) fn owns_transcript(&self, id: &str) -> bool {
-        self.proof.job_id == id && self.proof.published.load(Ordering::Acquire)
+        self.proof.matches(id) && self.proof.published.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take_replay(&self, id: &str) -> Option<ReplayWords> {
+        if !self.proof.matches(id) {
+            return None;
+        }
+        self.proof
+            .replay
+            .lock()
+            .expect("replay word slot is not poisoned")
+            .take()
+    }
+
+    pub(crate) fn label_replay(
+        self,
+        root: &Path,
+        take: &str,
+        replay: ReplayWords,
+        cancel: &Cancellation,
+    ) -> io::Result<Vec<SpeakerSegment>> {
+        let model = self.model.clone();
+        self.cancel_and_join();
+        replay.label(root, take, &model, cancel)
     }
 
     pub fn cancel_and_join(mut self) {
@@ -113,10 +191,11 @@ impl CaptureSpeakers {
         let (send, result) = mpsc::channel();
         let cancel = Cancellation::default();
         let worker_cancel = cancel.clone();
+        let worker_model = model.clone();
         let worker = thread::Builder::new()
             .name("utterlane-live-speakers".into())
             .spawn(move || {
-                let _ = send.send(run(&worker, &model, receive, worker_cancel));
+                let _ = send.send(run(&worker, &worker_model, receive, worker_cancel));
             })
             .ok()?;
         Some((
@@ -131,9 +210,11 @@ impl CaptureSpeakers {
                 result,
                 cancel,
                 worker: Some(worker),
+                model,
                 proof: LiveSpeakerProof {
                     job_id: format!("take-{take_id}"),
                     published: Arc::new(AtomicBool::new(false)),
+                    replay: Arc::new(Mutex::new(None)),
                 },
             },
         ))
@@ -183,6 +264,28 @@ fn run(
     receive: Receiver<Request>,
     cancel: Cancellation,
 ) -> io::Result<Vec<SpeakerSegment>> {
+    let (pin, mut stream) = open_stream(worker, model, &cancel)?;
+    let mut attribution = Attribution::default();
+    loop {
+        cancel.check()?;
+        match receive.recv_timeout(Duration::from_millis(25)) {
+            Ok(Request::Audio(pcm)) => attribution.push(&mut stream, &pcm)?,
+            Ok(Request::Words(words)) => {
+                attribution.pending.extend(words);
+                attribution.drain(false)?;
+            }
+            Ok(Request::End) => return attribution.finish(&mut stream, &pin),
+            Err(RecvTimeoutError::Timeout) => (),
+            Err(RecvTimeoutError::Disconnected) => return Err(unavailable()),
+        }
+    }
+}
+
+fn open_stream(
+    worker: &Path,
+    model: &Path,
+    cancel: &Cancellation,
+) -> io::Result<(PinnedSpeaker, SpeakerStream)> {
     let artifact = MODEL_CATALOG
         .iter()
         .find(|model| model.kind == ModelKind::Speaker)
@@ -190,34 +293,111 @@ fn run(
     let pin = PinnedSpeaker::open(model, artifact.bytes)?;
     artifact.verify_file(&pin.file).map_err(io::Error::other)?;
     pin.check_unchanged()?;
-    let mut stream = SpeakerStream::open(worker, &pin.path, cancel.clone())?;
-    let mut attribution = Attribution::default();
-    let mut accepted = 0_u64;
-    loop {
-        cancel.check()?;
-        match receive.recv_timeout(Duration::from_millis(25)) {
-            Ok(Request::Audio(pcm)) => {
-                for block in pcm.chunks(MAX_SPEAKER_PUSH) {
-                    accepted += block.len() as u64;
-                    attribution.append(stream.push(block)?, accepted, false)?;
-                    attribution.drain(false)?;
-                }
+    cancel.check()?;
+    let stream = SpeakerStream::open(worker, &pin.path, cancel.clone())?;
+    Ok((pin, stream))
+}
+
+impl ReplayWords {
+    fn label(
+        self,
+        root: &Path,
+        take: &str,
+        model: &Path,
+        cancel: &Cancellation,
+    ) -> io::Result<Vec<SpeakerSegment>> {
+        self.source.check(root, take)?;
+        let mut recovered = Store::open(root)?.recover(take)?;
+        let summary = recovered.summary();
+        let format = InputFormat {
+            sample_rate: summary.format.sample_rate,
+            channels: summary.format.channels,
+        };
+        let mut attribution = Attribution::default();
+        let words = speaker_words(&self.words, 0, summary.frames, format.sample_rate);
+        // Only enqueue words near the current audio. Far-future words must not force the rolling attributor to evict early, unresolved words.
+        let mut words = words.into_iter().peekable();
+        let worker = bundled_speaker_stream().ok_or_else(unavailable)?;
+        let (pin, mut stream) = open_stream(&worker, model, cancel)?;
+        let mut resampler = Resampler::default();
+        let mut buffered = Vec::new();
+        recovered.visit(|record| {
+            cancel.check()?;
+            if let Record::Pcm(bytes) = record {
+                let pcm: Vec<_> = bytes
+                    .chunks_exact(2)
+                    .map(|p| i16::from_le_bytes([p[0], p[1]]))
+                    .collect();
+                buffered.extend(resampler.accept(format, &pcm));
+                let full = buffered.len() / MAX_SPEAKER_PUSH * MAX_SPEAKER_PUSH;
+                push_replay(&mut attribution, &mut stream, &buffered[..full], &mut words)?;
+                buffered.drain(..full);
             }
-            Ok(Request::Words(words)) => {
-                attribution.pending.extend(words);
-                attribution.drain(false)?;
-            }
-            Ok(Request::End) => {
-                attribution.append(stream.push(&[])?, accepted, true)?;
-                attribution.finish_clock(accepted);
-                attribution.drain(true)?;
-                pin.check_unchanged()?;
-                return Ok(attribution.spans);
-            }
-            Err(RecvTimeoutError::Timeout) => (),
-            Err(RecvTimeoutError::Disconnected) => return Err(unavailable()),
-        }
+            Ok(())
+        })?;
+        buffered.extend(resampler.finish());
+        push_replay(&mut attribution, &mut stream, &buffered, &mut words)?;
+        attribution.pending.extend(words);
+        let spans = attribution.finish(&mut stream, &pin)?;
+        self.source.check(root, take)?;
+        Ok(spans)
     }
+}
+
+fn push_replay(
+    attribution: &mut Attribution,
+    stream: &mut SpeakerStream,
+    pcm: &[i16],
+    words: &mut std::iter::Peekable<impl Iterator<Item = SpeakerWord>>,
+) -> io::Result<()> {
+    for block in pcm.chunks(MAX_SPEAKER_PUSH) {
+        let end_ms = (attribution.accepted + block.len() as u64) / 16;
+        while words.peek().is_some_and(|word| word.start_ms < end_ms) {
+            attribution.pending.push_back(words.next().unwrap());
+        }
+        attribution.push(stream, block)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn speaker_words(
+    words: &[TimedWord],
+    first: u64,
+    limit: u64,
+    rate: u32,
+) -> Vec<SpeakerWord> {
+    let ms = |frame: u64| frame.saturating_mul(1000) / u64::from(rate);
+    words
+        .iter()
+        .enumerate()
+        .filter_map(|(i, word)| {
+            let mut piece = word.text.as_str();
+            if i == 0 {
+                piece = piece.trim_start();
+            }
+            if i + 1 == words.len() {
+                piece = piece.trim_end();
+            }
+            if piece.is_empty() {
+                return None;
+            }
+            let start_ms = ms(first + u64::from(word.start_frame));
+            let next_ms = words
+                .get(i + 1)
+                .map_or(ms(limit), |next| ms(first + u64::from(next.start_frame)));
+            // Older workers supply only starts. As on Mobile, infer a bounded interval if a usable word end is unavailable.
+            let end_ms = word
+                .end_frame
+                .map(|end| ms(first + u64::from(end)))
+                .unwrap_or_else(|| next_ms.min(start_ms + 400))
+                .max(start_ms + 1);
+            Some(SpeakerWord {
+                start_ms,
+                end_ms,
+                text: piece.to_owned(),
+            })
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -227,9 +407,30 @@ struct Attribution {
     pending: VecDeque<SpeakerWord>,
     spans: Vec<SpeakerSegment>,
     initial: InitialSpeaker,
+    accepted: u64,
 }
 
 impl Attribution {
+    fn push(&mut self, stream: &mut SpeakerStream, pcm: &[i16]) -> io::Result<()> {
+        for block in pcm.chunks(MAX_SPEAKER_PUSH) {
+            self.accepted += block.len() as u64;
+            self.append(stream.push(block)?, self.accepted, false)?;
+            self.drain(false)?;
+        }
+        Ok(())
+    }
+
+    fn finish(
+        mut self,
+        stream: &mut SpeakerStream,
+        pin: &PinnedSpeaker,
+    ) -> io::Result<Vec<SpeakerSegment>> {
+        self.append(stream.push(&[])?, self.accepted, true)?;
+        self.finish_clock(self.accepted);
+        self.drain(true)?;
+        pin.check_unchanged()?;
+        Ok(self.spans)
+    }
     fn append(
         &mut self,
         rows: Vec<[f32; SPEAKER_CHANNELS]>,
@@ -430,12 +631,14 @@ mod tests {
         let proof = LiveSpeakerProof {
             job_id: "take-expected".into(),
             published: Arc::new(AtomicBool::new(false)),
+            replay: Arc::new(Mutex::new(None)),
         };
         let pending = LiveSpeakerResult {
             result,
             cancel: Cancellation::default(),
             proof: proof.clone(),
             worker: None,
+            model: PathBuf::new(),
         };
         assert!(!pending.owns_transcript("take-expected"));
         proof.published("take-unrelated");
@@ -443,5 +646,42 @@ mod tests {
         proof.published("take-expected");
         assert!(pending.owns_transcript("take-expected"));
         assert!(!pending.owns_transcript("take-unrelated"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replay_rejects_a_different_journal_with_the_same_length_and_times() {
+        use std::{fs, os::windows::fs::FileTimesExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let mut writer = store
+            .start(
+                "replay",
+                capture_store::PcmFormat {
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+            )
+            .unwrap();
+        writer.append_pcm(&[123; 160]).unwrap();
+        writer.finish().unwrap();
+        let source = SpeakerSource::read(root.path(), "replay").unwrap();
+        let path = root.path().join("capture-replay.ulc");
+        let original = fs::metadata(&path).unwrap();
+        let moved = root.path().join("first-journal.ulc");
+        fs::rename(&path, &moved).unwrap();
+        fs::copy(&moved, &path).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new()
+                    .set_created(original.created().unwrap())
+                    .set_modified(original.modified().unwrap()),
+            )
+            .unwrap();
+        assert!(source.check(root.path(), "replay").is_err());
     }
 }

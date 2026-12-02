@@ -127,7 +127,7 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
-    fn read(path: &Path) -> io::Result<Self> {
+    pub(crate) fn read(path: &Path) -> io::Result<Self> {
         if !present(path, false)? {
             return Err(io::ErrorKind::NotFound.into());
         }
@@ -470,7 +470,7 @@ fn enroll(
     Ok(key)
 }
 
-fn journal_path(root: &Path, id: &str) -> PathBuf {
+pub(crate) fn journal_path(root: &Path, id: &str) -> PathBuf {
     root.join(format!("capture-{id}.ulc"))
 }
 
