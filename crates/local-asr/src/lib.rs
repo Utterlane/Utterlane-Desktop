@@ -446,8 +446,7 @@ impl CrispAsr {
                 &self.model, &selected_model, &mut Input::Pcm { header, samples }, self.language.as_deref(),
                 &self.cancellation, None, false, self.threads, Some(0..frames as u32),
             )?;
-            return result.map(|text| parse_timed_words(&text, frames as u32))
-                .transpose().map_err(|error| AsrError::Io("Read timed speech result", error));
+            return Ok(result.and_then(|text| parse_timed_words(&text, frames as u32).ok()));
         }
         let _ = (samples, sample_rate, channels);
         Ok(None)
@@ -564,7 +563,19 @@ fn parse_timed_words(mut data: &str, frames: u32) -> io::Result<Vec<TimedWord>> 
         previous = start;
         data = &bytes[length..];
     }
+    // An older worker can frame a placeholder timestamp without rejecting it. Do not let that response prove saved coverage.
+    if words.len() > 1 && words[0].start_frame == previous {
+        return Err(invalid());
+    }
     Ok(words)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn older_workers_cannot_claim_ownership_with_collapsed_timing() {
+    assert!(parse_timed_words("0 5\nfirst0 7\n second", 16_000).is_err());
+    assert_eq!(parse_timed_words("0 5\nfirst0 7\n second3840 6\n third", 16_000).unwrap().len(), 3);
+    assert!(parse_timed_words("", 16_000).unwrap().is_empty());
 }
 
 fn open_wav(path: &Path) -> Result<File, AsrError> {

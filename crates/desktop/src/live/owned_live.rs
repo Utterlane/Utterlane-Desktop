@@ -3,7 +3,7 @@ use super::{
     owned_windows::OwnedWindows,
 };
 use crate::transcription::EngineSelection;
-use local_asr::{Cancellation, CrispAsr};
+use local_asr::{Cancellation, CrispAsr, TimedWord};
 use std::{
     io::{self, Read},
     ops::Range,
@@ -138,7 +138,7 @@ impl OwnedLive {
         let monitor = self.monitor.clone();
         let selection = monitor.0.selection.clone().expect("saved recognition has a selection");
         let cancellation = self.cancellation.clone();
-        // The probe has handed back its engine and emitted no segments. Preserve its lease and cancellation so a failed handshake cannot repeat here.
+        // The timed route emitted no segments. Preserve its engine lease and cancellation, and leave the earlier PCM available for final recognition.
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -148,6 +148,7 @@ impl OwnedLive {
             let mut state = monitor.state();
             state.worker_running = true;
             state.phase = LivePhase::Preparing;
+            state.tentative = None;
         }
         Live::start_with_monitor(selection, monitor, cancellation, fallback.0)
     }
@@ -232,7 +233,7 @@ fn read_and_recognize(
     selection: EngineSelection,
     mut send: impl FnMut(SavedResult) -> io::Result<()>,
 ) -> io::Result<bool> {
-    let Some(mut windows) = OwnedWindows::new(format) else {
+    let Some(windows) = OwnedWindows::new(format) else {
         send(SavedResult::Untimed(UntimedRecognition(None)))?;
         return Ok(false);
     };
@@ -250,9 +251,32 @@ fn read_and_recognize(
         send(SavedResult::Untimed(UntimedRecognition(Some(engine))))?;
         return Ok(false);
     }
+    let timed = recognize_windows(
+        reader, format, windows, monitor, cancellation,
+        |pcm| engine.transcribe_timed_pcm16(pcm, format.sample_rate, format.channels).map_err(io::Error::other),
+        |segment| send(SavedResult::Recognized(segment)),
+    )?;
+    if !timed {
+        cancellation.check()?;
+        send(SavedResult::Untimed(UntimedRecognition(Some(engine))))?;
+    }
+    Ok(timed)
+}
+
+fn recognize_windows(
+    reader: impl Read,
+    format: InputFormat,
+    mut windows: OwnedWindows,
+    monitor: &LiveMonitor,
+    cancellation: &Cancellation,
+    mut decode: impl FnMut(&[i16]) -> io::Result<Option<Vec<TimedWord>>>,
+    mut commit: impl FnMut(LiveSegment) -> io::Result<()>,
+) -> io::Result<bool> {
     monitor.stage(LivePhase::Ready);
     let channels = usize::from(format.channels);
     let mut previous: Option<WindowText> = None;
+    let mut checkpointed = false;
+    let mut timing_unavailable = false;
     let mut emit = |first: u64, owned: Range<u64>, pcm: &[i16]| {
         cancellation.check()?;
         monitor.stage(LivePhase::Recognizing);
@@ -260,17 +284,17 @@ fn read_and_recognize(
         let decoded = if pcm.iter().all(|&sample| sample == 0) {
             Vec::new()
         } else {
-            engine
-                .transcribe_timed_pcm16(pcm, format.sample_rate, format.channels)
-                .map_err(io::Error::other)?
-                .ok_or_else(|| {
-                    io::Error::other("This speech result has no verified word timestamps.")
-                })?
+            let Some(words) = decode(pcm)? else {
+                timing_unavailable = !checkpointed;
+                return Err(io::Error::other("This speech result has no verified word timestamps."));
+            };
+            words
         };
         monitor.measure_decode(owned.end - owned.start, started.elapsed());
         let mut next = WindowText::new(first, owned, decoded);
         if let Some(prior) = previous.take() {
-            send(SavedResult::Recognized(prior.join(&mut next, format.sample_rate)?))?;
+            commit(prior.join(&mut next, format.sample_rate)?)?;
+            checkpointed = true;
         }
         // The current hypothesis can paint immediately without launching a second decode.
         monitor.state().tentative = next.draft();
@@ -278,12 +302,16 @@ fn read_and_recognize(
         monitor.stage(LivePhase::Ready);
         Ok(())
     };
-    read_pcm(reader, channels, cancellation, |pcm| {
+    let pass = read_pcm(reader, channels, cancellation, |pcm| {
         windows.accept(pcm, &mut emit)
-    })?;
-    windows.finish(&mut emit)?;
+    }).and_then(|_| windows.finish(&mut emit));
+    // The handshake checks the ABI, not whether the selected model can time this speech. Only switch schedulers before emitting any timed checkpoints; never join two different ownership schemes.
+    if timing_unavailable {
+        return Ok(false);
+    }
+    pass?;
     if let Some(last) = previous {
-        send(SavedResult::Recognized(last.finish()))?;
+        commit(last.finish())?;
     }
     Ok(true)
 }
@@ -338,5 +366,43 @@ mod tests {
         live.monitor.cancel_saved_audio_drain();
         let fallback = live.into_untimed(UntimedRecognition(None));
         assert_eq!(fallback.cancellation.check().unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn missing_timing_before_the_first_checkpoint_requests_untimed_recognition() {
+        let format = InputFormat { sample_rate: 100, channels: 1 };
+        let pcm = 1000_i16.to_le_bytes().repeat(1100);
+        let timed = recognize_windows(
+            pcm.as_slice(),
+            format,
+            OwnedWindows::new(format).unwrap(),
+            &LiveMonitor::new(None),
+            &Cancellation::default(),
+            |_| Ok(None),
+            |_| panic!("never checkpoint a result that has no native timing"),
+        ).unwrap();
+        assert!(!timed, "a model without usable timing must use the short-pause route");
+    }
+
+    #[test]
+    fn missing_timing_after_a_checkpoint_requires_a_full_replay() {
+        let format = InputFormat { sample_rate: 100, channels: 1 };
+        let pcm = 1000_i16.to_le_bytes().repeat(3100);
+        let mut calls = 0;
+        let mut committed = Vec::new();
+        let result = recognize_windows(
+            pcm.as_slice(),
+            format,
+            OwnedWindows::new(format).unwrap(),
+            &LiveMonitor::new(None),
+            &Cancellation::default(),
+            |_| {
+                calls += 1;
+                Ok((calls < 3).then(|| vec![TimedWord { start_frame: 0, text: "spoken".into() }]))
+            },
+            |segment| { committed.push(segment); Ok(()) },
+        );
+        assert_eq!(committed.len(), 1);
+        assert!(result.is_err(), "do not combine existing timed checkpoints with an untimed suffix");
     }
 }

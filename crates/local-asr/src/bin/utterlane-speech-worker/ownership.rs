@@ -35,6 +35,10 @@ pub(super) fn select<'a>(
     if raw[cursor..].chars().any(char::is_alphanumeric) {
         return Err(invalid());
     }
+    // Native timing may report a placeholder start for every word. Ties are valid only when the window still gives us distinct positions.
+    if groups.len() > 1 && groups[0].1 == previous / 100 {
+        return Err(invalid());
+    }
     let mut result = String::new();
     for (index, &(offset, start)) in groups.iter().enumerate() {
         let end = groups.get(index + 1).map_or(raw.len(), |&(next, _)| next);
@@ -92,5 +96,13 @@ mod tests {
             .is_err()
         );
         assert_eq!(select(" ", [], 16_000, 16_000, 0..16_000).unwrap(), "");
+    }
+
+    #[test]
+    fn ownership_distinguishes_collapsed_timing_from_valid_word_ties() {
+        let tied = [(&b"first"[..], 0), (&b"second"[..], 0)];
+        assert!(select("first second", tied, 16_000, 16_000, 0..16_000).is_err());
+        let valid = tied.into_iter().chain([(&b"third"[..], 24)]);
+        assert!(select("first second third", valid, 16_000, 16_000, 0..16_000).is_ok());
     }
 }
