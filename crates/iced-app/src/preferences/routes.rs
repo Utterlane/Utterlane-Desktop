@@ -5,8 +5,8 @@ use super::{
     view::{action, card, heading, hint},
 };
 use iced::{
-    Element,
-    widget::{Column, checkbox, column, pick_list, radio},
+    Center, Element,
+    widget::{Column, checkbox, column, container, pick_list, radio, row, text, tooltip},
 };
 use std::{collections::BTreeSet, fmt, io};
 use utterlane_controller::service::capture_preferences::{
@@ -99,8 +99,21 @@ impl Preferences {
         };
         let message = change(CapturePreference::PreNormalizeLiveAudio(!enabled));
         let control = radio(label, true, Some(enabled), |_| message.clone()).text_size(14);
+        let info = tooltip(
+            container(text("ⓘ").size(17)).padding([2, 4]),
+            text("Converts audio to 16 kHz mono before live speech recognition.\n\nFor 48 kHz stereo, this sends about one-sixth as much audio data through the pipe. The saved recording keeps its original format.")
+                .size(13)
+                .width(280),
+            tooltip::Position::Bottom,
+        )
+        .gap(5)
+        .padding(9)
+        .snap_within_viewport(true)
+        .style(container::rounded_box);
         card("Live recognition audio", column![
-            crate::workspace::keyboard_choice(control.into(), writable.then_some(message)),
+            row![crate::workspace::keyboard_choice(control.into(), writable.then_some(message)), info]
+                .spacing(6)
+                .align_y(Center),
             hint("Experimental. Can send less audio to compatible live decoders; it has not been shown to speed up recognition. Applies to new recordings and keeps the original audio unchanged."),
         ])
     }
