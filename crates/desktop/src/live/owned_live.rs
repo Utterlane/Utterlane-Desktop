@@ -1,6 +1,6 @@
 use super::{
     Live, LiveMonitor, LivePhase, LiveSegment, WORDLESS_WINDOW, owned_seam::WindowText,
-    owned_windows::OwnedWindows,
+    owned_windows::OwnedWindows, preprocessing::Preprocessing,
 };
 use crate::transcription::{EngineSelection, SpeechInputs};
 use crate::live_speakers::CaptureSpeakers;
@@ -26,6 +26,7 @@ pub(crate) struct OwnedLive {
     results: Option<Receiver<SavedResult>>,
     worker: Option<JoinHandle<bool>>,
     pub(crate) speakers: Option<CaptureSpeakers>,
+    pub(crate) pre_normalize_audio: bool,
     speaker_committed: Option<Arc<AtomicU64>>,
 }
 
@@ -58,6 +59,7 @@ impl OwnedLive {
             results: None,
             worker: None,
             speakers: None,
+            pre_normalize_audio: false,
             speaker_committed: None,
         }
     }
@@ -72,6 +74,7 @@ impl OwnedLive {
         };
         let monitor = self.monitor.clone();
         let cancellation = self.cancellation.clone();
+        let pre_normalize_audio = self.pre_normalize_audio;
         let (send, results) = mpsc::sync_channel(2);
         let speakers = self.speakers.take();
         self.speaker_committed = speakers.as_ref().map(CaptureSpeakers::committed_watermark);
@@ -85,6 +88,7 @@ impl OwnedLive {
                     &cancellation,
                     selection,
                     speakers,
+                    pre_normalize_audio,
                     |segment| {
                         send.send(segment)
                             .map_err(|_| io::ErrorKind::Interrupted.into())
@@ -240,6 +244,7 @@ fn read_and_recognize(
     cancellation: &Cancellation,
     selection: EngineSelection,
     speakers: Option<CaptureSpeakers>,
+    pre_normalize_audio: bool,
     mut send: impl FnMut(SavedResult) -> io::Result<()>,
 ) -> io::Result<bool> {
     let Some(windows) = OwnedWindows::new(format) else {
@@ -266,10 +271,10 @@ fn read_and_recognize(
     inputs.verify()?;
     *monitor.0.timed_inputs.lock().unwrap() = Some(inputs.clone());
     let timed = recognize_windows(
-        reader, format, windows, monitor, cancellation, speakers,
-        |pcm| {
+        reader, format, windows, monitor, cancellation, speakers, pre_normalize_audio,
+        |pcm, input_format| {
             inputs.verify()?;
-            let words = engine.transcribe_timed_pcm16(pcm, format.sample_rate, format.channels).map_err(io::Error::other)?;
+            let words = engine.transcribe_timed_pcm16(pcm, input_format.sample_rate, input_format.channels).map_err(io::Error::other)?;
             inputs.verify()?;
             Ok(words)
         },
@@ -289,7 +294,8 @@ fn recognize_windows(
     monitor: &LiveMonitor,
     cancellation: &Cancellation,
     mut speakers: Option<CaptureSpeakers>,
-    mut decode: impl FnMut(&[i16]) -> io::Result<Option<Vec<TimedWord>>>,
+    pre_normalize_audio: bool,
+    mut decode: impl FnMut(&[i16], InputFormat) -> io::Result<Option<Vec<TimedWord>>>,
     mut commit: impl FnMut(LiveSegment) -> io::Result<()>,
 ) -> io::Result<bool> {
     monitor.stage(LivePhase::Ready);
@@ -297,6 +303,7 @@ fn recognize_windows(
     let mut previous: Option<WindowText> = None;
     let mut checkpointed = false;
     let mut timing_unavailable = false;
+    let mut preprocessing = Preprocessing::new(format, pre_normalize_audio);
     let mut have_speaker_text = false;
     let mut send_words = |speaker: &mut Option<CaptureSpeakers>, mut words: Vec<crate::live_speakers::SpeakerWord>, boundary| {
         if let Some(first) = words.first_mut() {
@@ -312,20 +319,22 @@ fn recognize_windows(
             speaker.take();
         }
     };
-    let mut emit = |first: u64, owned: Range<u64>, pcm: &[i16]| {
+    let mut emit = |first: u64, owned: Range<u64>, pcm: &[i16], eof: bool| {
         cancellation.check()?;
         if speakers.as_mut().is_some_and(|speaker| !speaker.audio(first, format, pcm)) {
             speakers.take();
         }
         monitor.stage(LivePhase::Recognizing);
         let started = Instant::now();
+        let prepared = preprocessing.prepare(first, pcm, eof, cancellation)?;
         let decoded = if pcm.iter().all(|&sample| sample == 0) {
             Vec::new()
         } else {
-            let Some(words) = decode(pcm)? else {
+            let Some(mut words) = decode(prepared.pcm, prepared.format)? else {
                 timing_unavailable = !checkpointed;
                 return Err(io::Error::other("This speech result has no verified word timestamps."));
             };
+            prepared.restore_clock(&mut words);
             words
         };
         monitor.measure_decode(owned.end - owned.start, started.elapsed());
@@ -345,8 +354,8 @@ fn recognize_windows(
         Ok(())
     };
     let pass = read_pcm(reader, channels, cancellation, |pcm| {
-        windows.accept(pcm, &mut emit)
-    }).and_then(|_| windows.finish(&mut emit));
+        windows.accept(pcm, &mut |first, owned, pcm| emit(first, owned, pcm, false))
+    }).and_then(|_| windows.finish(&mut |first, owned, pcm| emit(first, owned, pcm, true)));
     // The handshake checks the ABI, not whether the selected model can time this speech. Only switch schedulers before emitting any timed checkpoints; never join two different ownership schemes.
     if timing_unavailable {
         return Ok(false);
@@ -428,7 +437,8 @@ mod tests {
             &LiveMonitor::new(None),
             &Cancellation::default(),
             None,
-            |_| Ok(None),
+            false,
+            |_, _| Ok(None),
             |_| panic!("never checkpoint a result that has no native timing"),
         ).unwrap();
         assert!(!timed, "a model without usable timing must use the short-pause route");
@@ -447,7 +457,8 @@ mod tests {
             &LiveMonitor::new(None),
             &Cancellation::default(),
             None,
-            |_| {
+            false,
+            |_, _| {
                 calls += 1;
                 Ok((calls < 3).then(|| vec![TimedWord { start_frame: 0, end_frame: None, text: "spoken".into() }]))
             },

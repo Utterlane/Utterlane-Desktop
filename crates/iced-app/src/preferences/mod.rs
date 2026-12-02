@@ -42,6 +42,7 @@ pub enum Section {
     Vocabulary,
     Audio,
     Engine,
+    Advanced,
     Storage,
     About,
 }

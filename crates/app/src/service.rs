@@ -2986,7 +2986,7 @@ impl Service {
         } else {
             (None, None)
         };
-        let handle = MultiTrackTake::start_with_speaker_behavior(
+        let handle = MultiTrackTake::start_with_behavior(
             self.root(),
             &id,
             preferences.native_sources(),
@@ -2995,7 +2995,10 @@ impl Service {
             preferences.retention,
             live_text,
             speaker_capture,
-            preferences.one_speaker,
+            recording::tracks::CaptureBehavior {
+                one_speaker: preferences.one_speaker,
+                pre_normalize_live_audio: preferences.pre_normalize_live_audio,
+            },
         );
         let handle = match handle {
             Ok(handle) => handle,

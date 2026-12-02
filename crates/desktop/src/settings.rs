@@ -89,6 +89,8 @@ pub struct Settings {
     pub stream_typing: bool,
     pub background_jobs: u8,
     pub decoder_resources: DecodeResources,
+    /// Convert supported timed live speech to mono 16 kHz before submitting overlapping windows.
+    pub pre_normalize_live_audio: bool,
     pub discard_key: DiscardKey,
     /// Preserve the original setting name and existing users' transcript opt-out.
     pub keep_history: bool,
@@ -133,6 +135,7 @@ impl Default for Settings {
             stream_typing: false,
             background_jobs: 1,
             decoder_resources: DecodeResources::default(),
+            pre_normalize_live_audio: false,
             discard_key: DiscardKey::default(),
             keep_history: true,
             text_retention: RetentionWindow::ThirtyDays,
@@ -239,6 +242,14 @@ mod speech_model_idle_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn older_workspaces_default_to_original_audio_and_save_an_explicit_opt_in() {
+        let legacy: super::Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(serde_json::to_value(legacy).unwrap()["pre_normalize_live_audio"], false);
+        let enabled: super::Settings = serde_json::from_str(r#"{"pre_normalize_live_audio":true}"#).unwrap();
+        assert_eq!(serde_json::to_value(enabled).unwrap()["pre_normalize_live_audio"], true);
+    }
+
     use super::*;
 
     #[test]

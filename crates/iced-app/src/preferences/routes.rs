@@ -6,7 +6,7 @@ use super::{
 };
 use iced::{
     Element,
-    widget::{Column, checkbox, column, pick_list},
+    widget::{Column, checkbox, column, pick_list, radio},
 };
 use std::{collections::BTreeSet, fmt, io};
 use utterlane_controller::service::capture_preferences::{
@@ -89,6 +89,22 @@ impl fmt::Display for ResourceCount {
 }
 
 impl Preferences {
+    pub(super) fn advanced(&self) -> Element<'_, Message> {
+        let enabled = self.routes.confirmed.as_ref().is_some_and(|prefs| prefs.pre_normalize_live_audio);
+        let writable = self.writable == Some(true) && self.routes.confirmed.is_some();
+        let label = if enabled {
+            "Pre-normalize to 16 kHz (On)"
+        } else {
+            "Pre-normalize to 16 kHz (Off)"
+        };
+        let message = change(CapturePreference::PreNormalizeLiveAudio(!enabled));
+        let control = radio(label, true, Some(enabled), |_| message.clone()).text_size(14);
+        card("Live recognition audio", column![
+            crate::workspace::keyboard_choice(control.into(), writable.then_some(message)),
+            hint("Experimental. Can send less audio to compatible live decoders; it has not been shown to speed up recognition. Applies to new recordings and keeps the original audio unchanged."),
+        ])
+    }
+
     pub(crate) fn discard_key(&self) -> utterlane_desktop::settings::DiscardKey {
         let key = self.configured_discard_key();
         if self.discard_key_conflicts(key) {
