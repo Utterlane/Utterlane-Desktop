@@ -1,5 +1,6 @@
 //! Decode only at demonstrated quiet joins. If a continuous passage cannot fit in a bounded window, preserve the original full pass.
 use super::QUIET_PEAK;
+use crate::live_speakers::MAX_INFERRED_WORD_MS;
 use capture_store::{PcmFormat, Record, Recovered};
 use local_asr::TimedWord;
 use std::{io, ops::Range};
@@ -115,6 +116,7 @@ pub(crate) fn offset_words(
     mut words: Vec<TimedWord>,
     text: &str,
     frames: Range<u64>,
+    rate: u32,
     joined: bool,
 ) -> Option<Vec<TimedWord>> {
     let offset = u32::try_from(frames.start).ok()?;
@@ -143,6 +145,13 @@ pub(crate) fn offset_words(
     }
     if !remainder.is_empty() {
         return None;
+    }
+    // The next retained word can be in a different window, or after a skipped silent one. Its start must not extend inference beyond this decode's own audio.
+    let last = words.last_mut()?;
+    if last.end_frame.is_none()
+        && (frames.end - u64::from(last.start_frame)) * 1000 < u64::from(rate) * MAX_INFERRED_WORD_MS
+    {
+        last.end_frame = Some(u32::try_from(frames.end).ok()?);
     }
     if joined {
         words[0].text.insert(0, ' ');

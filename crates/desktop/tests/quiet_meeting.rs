@@ -59,7 +59,7 @@ fn finalize(
     pcm: &[i16],
     jobs: &JobStore,
     selection: &EngineSelection,
-) -> io::Result<(String, JobResult)> {
+) -> io::Result<(String, JobResult, Vec<u64>)> {
     // The production sink writes the PCM, but never starts a live speech decoder or offers reusable text.
     let mut sink = PcmSink::new(root, take)?;
     for block in pcm.chunks(640) {
@@ -89,19 +89,34 @@ fn finalize(
         .expect("speech job panicked")?;
     let elapsed = start.elapsed();
     let mut captions = Vec::new();
+    let mut pending_caption = None;
     let mut completed = Vec::new();
     let mut resets = 0;
     for event in receive.try_iter() {
         match event {
-            JobProgress::Decoder(DecodeProgress::RESET) => resets += 1,
+            JobProgress::Decoder(DecodeProgress::RESET) => {
+                assert!(completed.is_empty() && pending_caption.is_none());
+                resets += 1;
+            }
             JobProgress::Decoder(sample) => {
                 assert_eq!(
                     sample.total, summary.frames,
                     "progress must be on the sealed source frame clock"
                 );
+                captions.push(
+                    pending_caption
+                        .take()
+                        .expect("each completed window must have its own native caption"),
+                );
                 completed.push(sample.completed);
             }
-            JobProgress::Caption(caption) => captions.push(caption),
+            JobProgress::Caption(caption) => {
+                assert!(!caption.trim().is_empty());
+                assert!(
+                    pending_caption.replace(caption).is_none(),
+                    "the last caption has no window completion"
+                );
+            }
             JobProgress::MediaProcessed(_) => {
                 panic!("a live take must not use the media import path")
             }
@@ -118,7 +133,7 @@ fn finalize(
     assert!(completed.len() >= 2 && completed[0] < summary.frames);
     assert!(completed.windows(2).all(|pair| pair[0] < pair[1]));
     assert_eq!(completed.last(), Some(&summary.frames));
-    assert_eq!(captions.len(), completed.len());
+    assert!(pending_caption.is_none());
     assert_eq!(
         captions
             .iter()
@@ -128,11 +143,11 @@ fn finalize(
         plain.raw
     );
     assert_eq!(jobs.result(&job.id)?, Some(plain.clone()));
-    Ok((job.id, plain))
+    Ok((job.id, plain, completed))
 }
 
 #[test]
-#[ignore = "requires the local v6 Windows speech worker, released CrispASR and speaker companion, catalog models and approved public multispeaker.wav"]
+#[ignore = "requires a bundled Windows speech worker, released CrispASR and speaker companion, catalog models and approved public multispeaker.wav"]
 fn quiet_meeting_replays_only_sortformer_after_segmented_plain_publication() -> io::Result<()> {
     local_asr::resident::enable();
     assert!(
@@ -159,7 +174,7 @@ fn quiet_meeting_replays_only_sortformer_after_segmented_plain_publication() -> 
     drop(live_audio); // No live audio or live word evidence can supply these labels.
     let jobs = JobStore::open(&root)?;
     let timed = jobs.clone().with_live_speaker_proof(live_result.proof());
-    let (job, plain) = finalize(&root, "timed", &pcm, &timed, &selection)?;
+    let (job, plain, windows) = finalize(&root, "timed", &pcm, &timed, &selection)?;
     assert!(timed.speaker_labels(&job, &plain)?.is_none());
     let start = Instant::now();
     let labels = timed.run_speaker_labels_with_live(
@@ -173,12 +188,42 @@ fn quiet_meeting_replays_only_sortformer_after_segmented_plain_publication() -> 
         start.elapsed(),
         labels.is_ok()
     );
-    let (_, control) = finalize(&root, "plain-only", &pcm, &jobs, &selection)?;
+    let (_, control, control_windows) = finalize(&root, "plain-only", &pcm, &jobs, &selection)?;
     assert_eq!(
         plain, control,
         "requesting word timing changed authoritative plain text"
     );
-    let labels = labels?;
+    assert_eq!(windows, control_windows);
+    assert_eq!(timed.result(&job)?, Some(plain.clone()));
+    if std::env::var_os("UTTERLANE_TEST_EXPECT_LEGACY_WORKER").is_some() {
+        assert_eq!(labels.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(timed.speaker_labels(&job, &plain)?.is_none());
+    } else {
+        let labels = labels?;
+        assert_speakers_after_seam(&windows, &labels);
+        assert_eq!(timed.speaker_labels(&job, &plain)?, Some(labels));
+    }
+
+    let mut frame = 0;
+    Store::open(&root)?.recover("timed")?.visit(|record| {
+        if let Record::Pcm(bytes) = record {
+            for pair in bytes.chunks_exact(2) {
+                assert_eq!(
+                    pair,
+                    pcm[frame].to_le_bytes(),
+                    "saved PCM changed at frame {frame}"
+                );
+                frame += 1;
+            }
+        }
+        Ok(())
+    })?;
+    assert_eq!(frame, pcm.len());
+    local_asr::resident::shutdown();
+    Ok(())
+}
+
+fn assert_speakers_after_seam(windows: &[u64], labels: &[local_asr::SpeakerSegment]) {
     let spans: Vec<_> = labels
         .iter()
         .map(|s| (s.start_ms, s.end_ms, s.speaker))
@@ -199,24 +244,11 @@ fn quiet_meeting_replays_only_sortformer_after_segmented_plain_publication() -> 
         first.len() == 1 && second.len() == 1 && first != second,
         "{spans:?}"
     );
-    assert_eq!(timed.result(&job)?, Some(plain.clone()));
-    assert_eq!(timed.speaker_labels(&job, &plain)?, Some(labels));
-
-    let mut frame = 0;
-    Store::open(&root)?.recover("timed")?.visit(|record| {
-        if let Record::Pcm(bytes) = record {
-            for pair in bytes.chunks_exact(2) {
-                assert_eq!(
-                    pair,
-                    pcm[frame].to_le_bytes(),
-                    "saved PCM changed at frame {frame}"
-                );
-                frame += 1;
-            }
-        }
-        Ok(())
-    })?;
-    assert_eq!(frame, pcm.len());
-    local_asr::resident::shutdown();
-    Ok(())
+    let seam_ms = windows[0] * 1000 / u64::from(FORMAT.sample_rate);
+    // The second pair's second voice and the third pair's first voice are both downstream of the first join.
+    let second_return = 18_600..21_800;
+    let first_return = 24_300..27_800;
+    assert!(seam_ms < second_return.start);
+    assert_eq!(voices_in(second_return.start, second_return.end), second);
+    assert_eq!(voices_in(first_return.start, first_return.end), first);
 }

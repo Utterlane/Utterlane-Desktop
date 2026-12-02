@@ -71,11 +71,7 @@ fn only_the_speaker_lock_owner_can_clean_interrupted_speaker_exports() {
     assert_eq!(fs::read(work.join("unrelated.wav")).unwrap(), b"unrelated");
 }
 
-#[test]
-fn speaker_worker_only_enriches_its_published_raw_words_and_preserves_both_inputs_on_failure() {
-    let sandbox = tempfile::tempdir().unwrap();
-    let canonical = sandbox.path().canonicalize().unwrap();
-    let root = canonical.as_path();
+fn speaker_fixture(root: &Path) -> (EngineSelection, ModelArtifact) {
     let executable = root.join(format!("fixture{}", std::env::consts::EXE_SUFFIX));
     assert!(
         Command::new("rustc")
@@ -89,7 +85,7 @@ fn speaker_worker_only_enriches_its_published_raw_words_and_preserves_both_input
     );
     let model = root.join("test.gguf");
     fs::write(&model, b"GGUF").unwrap();
-    let speaker = ModelArtifact {
+    let artifact = ModelArtifact {
         id: "fixture",
         name: "Fixture",
         kind: ModelKind::Speaker,
@@ -98,12 +94,102 @@ fn speaker_worker_only_enriches_its_published_raw_words_and_preserves_both_input
         bytes: 4,
         sha256: "b83633aa785344791618f2fddf131b010ea04912a60430760b070bad293f65bd",
     };
-    let config = EngineSelection {
-        executable: executable.clone(),
-        model: model.clone(),
+    let selection = EngineSelection {
+        executable,
+        model,
         language: None,
         resources: Default::default(),
     };
+    (selection, artifact)
+}
+
+#[test]
+fn automatic_wav_replay_does_not_publish_legacy_labels_for_replaced_audio() {
+    use crate::live_speakers::LiveSpeakerResult;
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().canonicalize().unwrap();
+    let (selection, artifact) = speaker_fixture(&root);
+    let capture = Store::open(&root).unwrap();
+    let jobs = JobStore::open(&root).unwrap();
+    let policy = Settings::default().retention_policy();
+    for take in ["stable", "replaced-journal", "replaced-part"] {
+        let mut recorder = capture
+            .start(
+                take,
+                PcmFormat {
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+            )
+            .unwrap();
+        recorder.append_pcm(&[1, 2, 3]).unwrap();
+        recorder.finish().unwrap();
+        let before = SpeakerSource::read(&root, take).unwrap();
+        let changed = take != "stable";
+        if changed {
+            let path = if take.ends_with("journal") {
+                crate::recording::tracks::release::journal_path(&root, take)
+            } else {
+                capture_store::part_files(&root, take)
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+            };
+            fs::write(
+                root.join("replace-audio-path"),
+                path.strip_prefix(&root).unwrap().to_str().unwrap(),
+            )
+            .unwrap();
+        }
+        let job = jobs
+            .enqueue_streamed_take(take, &selection, policy, None, true)
+            .unwrap();
+        let automatic = LiveSpeakerResult::without_worker_for_test(&job.id);
+        let plain = jobs
+            .clone()
+            .with_live_speaker_proof(automatic.proof())
+            .run(&job.id, &Vocabulary::new(&[]).unwrap())
+            .unwrap();
+        assert_eq!(plain.raw, "Bonjour. 世界。");
+        assert_eq!(jobs.result(&job.id).unwrap(), Some(plain.clone()));
+        assert_eq!(SpeakerSource::read(&root, take).unwrap() != before, changed);
+        assert!(!root.join("replace-audio-path").exists());
+        let labeled = jobs.label_with_artifact(
+            &job.id,
+            &selection.model,
+            &plain,
+            &artifact,
+            Some(automatic),
+        );
+        if changed {
+            let error = labeled.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("audio changed"), "{error}");
+            assert!(jobs.speaker_labels(&job.id, &plain).unwrap().is_none());
+            assert!(
+                !jobs
+                    .directory(&job.id)
+                    .unwrap()
+                    .join("speaker-work")
+                    .exists()
+            );
+        } else {
+            let labels = labeled.unwrap();
+            assert_eq!(labels.len(), 2);
+            assert_eq!(jobs.speaker_labels(&job.id, &plain).unwrap(), Some(labels));
+        }
+        assert_eq!(jobs.result(&job.id).unwrap(), Some(plain));
+    }
+}
+
+#[test]
+fn speaker_worker_only_enriches_its_published_raw_words_and_preserves_both_inputs_on_failure() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let canonical = sandbox.path().canonicalize().unwrap();
+    let root = canonical.as_path();
+    let (config, speaker) = speaker_fixture(root);
+    let model = config.model.clone();
     let captures = Store::open(root).unwrap();
     let mut recorder = captures
         .start(

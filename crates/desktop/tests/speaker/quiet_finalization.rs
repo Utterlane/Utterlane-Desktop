@@ -73,9 +73,9 @@ fn quiet_windows_preserve_plain_captions_and_stitch_timing_on_the_original_clock
         })
         .unwrap()
         .unwrap();
-    let replay = jobs
-        .checked_replay_words(TAKE, Some(source), words)
-        .unwrap();
+    let ReplayEvidence::Timed(replay) = jobs.checked_replay(TAKE, Some(source), words) else {
+        panic!("sealed source must retain its timing");
+    };
     assert_eq!(calls, 2);
     assert_eq!(plain, "Café  déjà encore !");
     assert_eq!(
@@ -156,9 +156,73 @@ fn changed_journal_stamp_discards_replay_words_without_discarding_plain() {
     journal
         .set_len(journal.metadata().unwrap().len() + 1)
         .unwrap();
-    assert!(
-        jobs.checked_replay_words(TAKE, Some(source), words)
-            .is_none()
-    );
+    assert!(matches!(
+        jobs.checked_replay(TAKE, Some(source), words),
+        ReplayEvidence::SourceChanged
+    ));
     assert_eq!(plain, "yes yes");
+}
+
+#[test]
+fn timing_budget_stops_future_requests_without_changing_plain_windows() {
+    let word_heavy = "a ".repeat(2048);
+    let byte_heavy = "é".repeat(4095) + "a";
+    for (text, word_count, windows) in [(word_heavy.trim_end(), 2048, 34), (&byte_heavy, 1, 130)] {
+        let root = tempfile::tempdir().unwrap();
+        let jobs = JobStore::open(root.path()).unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let mut recorder = store.start(TAKE, FORMAT).unwrap();
+        let mut window = vec![900; 174 * 2];
+        window.extend([0; 6 * 2]);
+        recorder.append_pcm(&window.repeat(windows)).unwrap();
+        recorder.finish().unwrap();
+        let mut take = store.recover(TAKE).unwrap();
+        let mut calls = 0;
+        let stream = jobs
+            .stream_finalized(&mut take, &|_| {}, true, |_, timing| {
+                calls += 1;
+                // First exceed the aggregate budget on the penultimate request, despite every individual window fitting its budget.
+                assert_eq!(timing, calls < windows, "request {calls} of {windows}");
+                let words = timing.then(|| {
+                    if word_count == 1 {
+                        return vec![word(0, None, text)];
+                    }
+                    (0..word_count)
+                        .map(|index| {
+                            word(
+                                (index * 179 / word_count) as u32,
+                                None,
+                                if index == 0 { "a" } else { " a" },
+                            )
+                        })
+                        .collect()
+                });
+                Ok((text.to_owned(), words))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(calls, windows);
+        assert_eq!(stream.text, vec![text; windows].join(" "));
+        assert!(stream.words.is_none());
+    }
+}
+
+#[test]
+fn inferred_interval_cannot_cross_the_originating_window_end() {
+    let root = tempfile::tempdir().unwrap();
+    let jobs = JobStore::open(root.path()).unwrap();
+    let mut take = sealed_meeting(root.path()).recover(TAKE).unwrap();
+    let mut starts = [179, 2].into_iter();
+    let stream = jobs
+        .stream_finalized(&mut take, &|_| {}, true, |_, _| {
+            Ok((
+                "yes".into(),
+                Some(vec![word(starts.next().unwrap(), None, "yes")]),
+            ))
+        })
+        .unwrap()
+        .unwrap();
+    let words = stream.words.unwrap();
+    assert_eq!(words[0], word(179, Some(180), "yes"));
+    assert_eq!(words[1], word(362, None, " yes"));
 }
