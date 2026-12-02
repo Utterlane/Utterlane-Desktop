@@ -25,6 +25,7 @@ use std::{
 #[cfg(test)]
 #[path = "../tests/speaker/worker.rs"]
 mod speaker_tests;
+mod import_recovery;
 
 #[cfg(test)]
 #[path = "../tests/speaker/quiet_finalization.rs"]
@@ -846,6 +847,14 @@ impl JobStore {
         Ok(self.scan()?.jobs)
     }
 
+    /// Remove expired unpublished import text and return its next maintenance deadline, if any.
+    pub fn maintain_import_recovery(&self, id: &str, now: u64) -> io::Result<Option<u64>> {
+        if !id.starts_with("file-") {
+            return Ok(None);
+        }
+        import_recovery::sweep(&self.directory(id)?, || self.get(id), now)
+    }
+
     pub fn scan(&self) -> io::Result<JobListing> {
         let mut listing = JobListing::default();
         for entry in fs::read_dir(&self.jobs)? {
@@ -863,6 +872,11 @@ impl JobStore {
                         listing
                             .unavailable
                         .push((id.to_owned(), format!("Temporary audio cleanup: {e}")));
+                    }
+                    if matches!(job.source, JobSource::File(_))
+                        && let Err(error) = self.maintain_import_recovery(id, unix_now()?)
+                    {
+                        listing.unavailable.push((id.to_owned(), format!("Import recovery cleanup: {error}")));
                     }
                     // A legacy delete persists its explicit receipt before unlinking the old payload. Finish just that authorized cleanup on reopening.
                     if retention::transcript_deleted(&self.root, id).unwrap_or_default()
@@ -970,7 +984,11 @@ impl JobStore {
             fs::remove_file(dir.join("result.json"))?;
             sync_dir(&dir)?;
         }
-        retention::delete_transcript(&self.root, id)
+        retention::delete_transcript(&self.root, id)?;
+        if matches!(manifest.source, JobSource::File(_)) {
+            import_recovery::clear(&dir)?;
+        }
+        Ok(())
     }
 
     pub fn reselect(&self, id: &str, selection: &EngineSelection) -> io::Result<Job> {
@@ -982,9 +1000,14 @@ impl JobStore {
             return Err(invalid("This job already has a committed result."));
         }
         let mut manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+        let changed_import =
+            matches!(manifest.source, JobSource::File(_)) && manifest.selection != *selection;
         manifest.selection = selection.clone();
         manifest.live_coverage = None;
         publish(&dir, "job.json", &manifest, true)?;
+        if changed_import {
+            import_recovery::clear(&dir)?;
+        }
         self.get(id)
     }
 
@@ -1036,7 +1059,12 @@ impl JobStore {
             legacy_result(&dir)
         };
         let damaged = match payload {
-            Ok(Some(existing)) => return Ok(existing),
+            Ok(Some(existing)) => {
+                if matches!(manifest.source, JobSource::File(_)) {
+                    let _ = import_recovery::clear(&dir);
+                }
+                return Ok(existing);
+            }
             Ok(None) => None,
             Err(e)
                 if e.kind() == io::ErrorKind::InvalidData
@@ -1056,6 +1084,9 @@ impl JobStore {
             Err(e) => return Err(e),
         };
         if session_model.is_none() && managed.as_ref().is_some_and(|(assets, _)| assets.completed) {
+            if matches!(manifest.source, JobSource::File(_)) {
+                let _ = import_recovery::clear(&dir);
+            }
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "Transcription already completed; its text was not retained or has expired.",
@@ -1084,6 +1115,9 @@ impl JobStore {
             });
             snapshot.restrict(policy);
             if manifest.retention != Some(snapshot) {
+                if matches!(manifest.source, JobSource::File(_)) {
+                    import_recovery::retire_stale(&dir, snapshot.text, now)?;
+                }
                 manifest.retention = Some(snapshot);
                 publish(&dir, "job.json", &manifest, true)?;
             }
@@ -1095,20 +1129,15 @@ impl JobStore {
         let (raw, recovery_warning) = match &manifest.source {
             JobSource::File(_) => {
                 let original = manifest.import_reference().expect("file source");
-                let words = original.with_file(|file| {
-                    let wav_only = is_wav(original.path()) && !local_asr::media::worker_available()?;
-                    let engine = self.engine(&manifest.selection, !wav_only)?;
-                    match (wav_only, progress) {
-                        (true, Some(observe)) => engine.transcribe_wav_file_with_progress(
-                            file, &|sample| observe(JobProgress::Decoder(sample)),
-                        ),
-                        (true, None) => engine.transcribe_wav_file(file),
-                        (false, Some(observe)) => engine.transcribe_media_file_with_progress(
-                            file, &|time| observe(JobProgress::MediaProcessed(time)),
-                        ),
-                        (false, None) => engine.transcribe_media_file(file),
-                    }.map_err(io::Error::other)
-                })?;
+                // A managed publication already in progress may have a narrower or expired text grant. Let its existing receipt govern the result independently.
+                let checkpoint_window = if managed.is_none() && damaged.is_none() {
+                    manifest.retention.and_then(|policy| policy.text)
+                } else {
+                    None
+                };
+                let words = import_recovery::transcribe(
+                    self, &dir, &manifest, &original, checkpoint_window, progress,
+                )?;
                 (words, None)
             }
             JobSource::Take(_) if matches!(session_model, Some((_, SessionAudio::RetainedPrimary))) => {
@@ -1301,6 +1330,10 @@ impl JobStore {
                 if used_timed_words { proof.published(id); }
                 proof.publish_replay(replay);
             }
+        }
+        if matches!(manifest.source, JobSource::File(_)) {
+            // Once publication commits, ordinary retries observe the result. A crash before this cleanup is reconciled by discovery under the same lock.
+            let _ = import_recovery::clear(&dir);
         }
         Ok(result)
     }
