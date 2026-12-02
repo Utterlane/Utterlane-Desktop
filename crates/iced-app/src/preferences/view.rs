@@ -407,25 +407,31 @@ impl Preferences {
     }
 
     fn floating(&self) -> Pane<'_> {
+        let mut controls = column![
+            iced::widget::checkbox(self.ui_choice().open_hud_at_launch)
+                .label("Open HUD at app launch")
+                .on_toggle(Message::OpenHudAtLaunch),
+            iced::widget::checkbox(self.collapse_hud())
+                .label("Collapse idle HUD to a green dot")
+                .on_toggle(Message::CollapseHud),
+        ];
+        if cfg!(windows) {
+            controls = controls.push(iced::widget::checkbox(self.animate_hud())
+                .label("Animate HUD expansion")
+                .on_toggle(Message::AnimateHud));
+        }
         card(
             "HUD appearance",
-            column![
-                iced::widget::checkbox(self.ui_choice().open_hud_at_launch)
-                    .label("Open HUD at app launch")
-                    .on_toggle(Message::OpenHudAtLaunch),
-                iced::widget::checkbox(self.collapse_hud())
-                    .label("Collapse idle HUD to a green dot")
-                    .on_toggle(Message::CollapseHud),
-                heading("HUD scale", 14),
-                pick_list(
+            controls
+                .push(heading("HUD scale", 14))
+                .push(pick_list(
                     storage::SCALES.map(Percent),
                     Some(Percent(self.ui_choice().hud_percent)),
                     |scale| Message::HudScale(scale.0)
-                ),
-                hint(
+                ))
+                .push(hint(
                     "Adjust the size of the floating recording controls independently of the main window."
-                )
-            ],
+                )),
         )
     }
 

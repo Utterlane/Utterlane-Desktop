@@ -25,7 +25,7 @@ fn dot_and_transient_captions_share_the_compact_bar_center_on_a_negative_monitor
     assert_eq!(caption.rect.y, blank.rect.y);
     assert_eq!(caption.rect.height, 88.);
     assert_eq!(dot.rect.center(), blank.rect.center());
-    assert_eq!(dot.rect.size(), Size::new(28., 28.));
+    assert_eq!(dot.rect.size(), Size::new(DOT_SIDE, DOT_SIDE));
 }
 
 #[test]
@@ -62,6 +62,8 @@ fn collapse_waits_for_hover_focus_and_gestures_and_never_hides_an_active_take() 
         assert!(!s.should_collapse(now, preference, busy));
     }
     s.hover_since = Some(now);
+    s.current = Some(s.frame(false, 1., 0., true));
+    assert!(s.should_collapse(now + Duration::from_millis(999), true, false));
     assert!(!s.should_collapse(now + Duration::from_secs(1), true, false));
     s.hover_since = None;
     s.keyboard = true;
@@ -69,6 +71,127 @@ fn collapse_waits_for_hover_focus_and_gestures_and_never_hides_an_active_take() 
     s.keyboard = false;
     s.gesture = Some(Gesture::Move);
     assert!(!s.should_collapse(now, true, false));
+}
+
+#[test]
+fn dot_routes_one_touch_to_record_and_a_hold_to_reposition() {
+    use crate::app::{CaptureOrigin, Request, Runtime};
+    use iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
+    use iced::{Event as Input, Font, Pixels, Renderer, touch};
+    use std::sync::mpsc;
+
+    let blocked = tempfile::NamedTempFile::new().unwrap();
+    let (mut app, _unexecuted) = App::boot(&crate::launch::Options {
+        root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+    });
+    let (tx, requests) = mpsc::channel();
+    let (_, updates) = mpsc::channel();
+    let (_, intents) = mpsc::channel();
+    app.runtime = Some(Runtime { tx, updates, intents, registration: None, platform: None, worker: None });
+    app.workspace.can_start = true;
+    app.animate_meter = false;
+    let id = window::Id::unique();
+    app.hud = Some(id);
+    let reset_dot = |app: &mut App| {
+        let state = &mut app.hud_state;
+        state.ready = true;
+        state.linger_until = Instant::now();
+        state.next_area = Instant::now() + Duration::from_secs(60);
+        state.anchor = Some(Point::new(700., 500.));
+        state.current = Some(state.frame(false, 1., 0., true));
+    };
+    reset_dot(&mut app);
+
+    let route = |app: &mut App, input: Input| {
+        let size = app.hud_state.current.unwrap().rect.size();
+        let bounds = Rectangle::with_size(size);
+        let cursor = if matches!(&input, Input::Mouse(_)) {
+            mouse::Cursor::Available(Point::new(20., 20.))
+        } else {
+            mouse::Cursor::Unavailable
+        };
+        let messages = {
+            let renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+            let mut element = view(app);
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree, &input, Layout::new(&node), cursor, &renderer,
+                &mut clipboard::Null, &mut Shell::new(&mut messages), &bounds,
+            );
+            messages
+        };
+        for message in messages {
+            match message {
+                Message::HudEvent(window, event) => { let _ = app.hud_event(window, event); }
+                other => panic!("unexpected dot widget message: {other:?}"),
+            }
+        }
+    };
+    let finger = touch::Finger(6);
+    let position = Point::new(20., 20.);
+    route(&mut app, Input::Touch(touch::Event::FingerPressed { id: finger, position }));
+    route(&mut app, Input::Touch(touch::Event::FingerLifted { id: touch::Finger(7), position }));
+    assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    route(&mut app, Input::Touch(touch::Event::FingerLifted { id: finger, position }));
+    assert!(matches!(requests.try_recv(), Ok(Request::StartFrom(CaptureOrigin::Hud))));
+    route(&mut app, Input::Touch(touch::Event::FingerLifted { id: finger, position }));
+    assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    reset_dot(&mut app);
+    route(&mut app, Input::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+    assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    route(&mut app, Input::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+    assert!(matches!(requests.try_recv(), Ok(Request::StartFrom(CaptureOrigin::Hud))));
+
+    reset_dot(&mut app);
+    route(&mut app, Input::Touch(touch::Event::FingerPressed { id: finger, position }));
+    route(&mut app, Input::Touch(touch::Event::FingerLost { id: finger, position }));
+    assert!(app.hud_state.dot_press.is_none());
+    assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    let pointer = Pointer::Finger(finger);
+    let point = app.hud_state.dot_screen_point(position);
+    app.hud_state.dot_press = Some(Press::new(pointer, Instant::now() - DOT_DELAY, point));
+    let original = app.hud_state.anchor;
+    let _ = app.hud_event(id, Event::DotMotion(pointer, Point::new(35., 20.)));
+    assert_eq!(app.hud_state.anchor, original.map(|point| point + Vector::new(15., 0.)));
+    assert_eq!(app.hud_state.current.unwrap().reveal, 1.);
+    let _ = app.hud_event(id, Event::DotUp(pointer, Some(position)));
+    assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)));
+}
+
+#[test]
+fn dot_starts_green_and_the_first_recording_frame_is_red_in_both_themes() {
+    use iced::advanced::{Layout, layout, renderer, renderer::Headless, widget::Tree};
+    use iced::{Color, Font, Pixels, Renderer};
+
+    let blocked = tempfile::NamedTempFile::new().unwrap();
+    let (mut app, _unexecuted) = App::boot(&crate::launch::Options {
+        root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+    });
+    app.hud = Some(window::Id::unique());
+    app.hud_state.current = Some(app.hud_state.frame(false, 1., 0., true));
+    let size = Size::new(DOT_SIDE, DOT_SIDE);
+    for dark in [false, true] {
+        for recording in [false, true] {
+            app.workspace.active = recording;
+            let mut element = view(&app);
+            let mut tree = Tree::new(element.as_widget());
+            let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+            let layout = element.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+            let theme = theme(dark);
+            element.as_widget().draw(
+                &tree, &mut renderer, &theme, &renderer::Style::default(),
+                Layout::new(&layout), mouse::Cursor::Unavailable, &Rectangle::with_size(size),
+            );
+            let pixels = renderer.screenshot(Size::new(44, 44), 1., Color::BLACK);
+            let center = &pixels[(22 * 44 + 22) * 4..][..3];
+            let expected = if recording { theme.palette().danger.into_rgba8() } else { [35, 135, 99, 255] };
+            assert_eq!(center, &expected[..3]);
+        }
+    }
 }
 
 #[test]

@@ -4,6 +4,8 @@ use iced::{Element, Point, Rectangle, Size, Task, Vector, keyboard, mouse, windo
 use std::time::{Duration, Instant};
 
 mod finishing;
+mod motion;
+use motion::{DOT_DELAY, DOT_SIDE, Morph, Pointer, Press};
 pub(super) use finishing::Finishing;
 mod progress_bar;
 mod view;
@@ -59,6 +61,7 @@ const GRACE: Duration = Duration::from_millis(350);
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Event {
     Hover(bool),
+    Pulse,
     Keyboard(bool),
     Reveal,
     Show,
@@ -68,8 +71,9 @@ pub(crate) enum Event {
     Release,
     StartMove,
     StartResize(window::Direction),
-    DotPress,
-    DotMotion(Point),
+    DotPress(Pointer, Point),
+    DotMotion(Pointer, Point),
+    DotUp(Pointer, Option<Point>),
     Nudge(Vector, bool),
     Output(f32),
     ToggleModes,
@@ -92,6 +96,7 @@ struct Frame {
     scale: f32,
     bar: f32,
     collapsed: bool,
+    reveal: f32,
 }
 
 pub(super) struct State {
@@ -99,13 +104,15 @@ pub(super) struct State {
     area: Option<Rectangle>,
     anchor: Option<Point>,
     current: Option<Frame>,
+    actual_origin: Option<Point>,
     ready: bool,
     hover_since: Option<Instant>,
     keyboard: bool,
+    focus_grip_when_open: bool,
     gesture: Option<Gesture>,
     gesture_last: Instant,
-    dot_press: bool,
-    dot_origin: Option<Point>,
+    dot_press: Option<Press>,
+    morph: Morph,
     linger_until: Instant,
     next_area: Instant,
     querying: bool,
@@ -123,13 +130,15 @@ impl Default for State {
             area: None,
             anchor: None,
             current: None,
+            actual_origin: None,
             ready: false,
             hover_since: None,
             keyboard: false,
+            focus_grip_when_open: false,
             gesture: None,
             gesture_last: now,
-            dot_press: false,
-            dot_origin: None,
+            dot_press: None,
+            morph: Morph::default(),
             linger_until: now,
             next_area: now,
             querying: false,
@@ -168,13 +177,17 @@ impl State {
         (f.rect.size(), position)
     }
     fn should_collapse(&self, now: Instant, enabled: bool, busy: bool) -> bool {
-        enabled
-            && !busy
-            && !self.keyboard
-            && self.gesture.is_none()
-            && !self.dot_press
-            && self.hover_since.is_none()
-            && now >= self.linger_until
+        if !enabled || busy || self.keyboard || self.gesture.is_some() {
+            return false;
+        }
+        if let Some(press) = self.dot_press {
+            return !press.held(now);
+        }
+        if let Some(since) = self.hover_since {
+            return self.current.is_some_and(|frame| frame.collapsed)
+                && now.saturating_duration_since(since) < DOT_DELAY;
+        }
+        now >= self.linger_until
     }
     fn frame(&self, lecture: bool, preferred: f32, output: f32, collapsed: bool) -> Frame {
         let mut scale = preferred;
@@ -188,7 +201,7 @@ impl State {
         let line = size.height * scale;
         size.width *= scale;
         size.height = if collapsed {
-            line
+            DOT_SIDE * scale
         } else {
             (bar + output) * scale
         };
@@ -203,13 +216,14 @@ impl State {
                 w.x + size.width / 2.,
                 (w.x + w.width - size.width / 2.).max(w.x + size.width / 2.),
             );
-            let min = w.y + line / 2.;
+            let half = if collapsed { size.height / 2. } else { line / 2. };
+            let min = w.y + half;
             center.y = center
                 .y
-                .clamp(min, (w.y + w.height - size.height + line / 2.).max(min));
+                .clamp(min, (w.y + w.height - size.height + half).max(min));
         }
         let rect = if collapsed {
-            let side = 28. * scale;
+            let side = DOT_SIDE * scale;
             Rectangle {
                 x: center.x - side / 2.,
                 y: center.y - side / 2.,
@@ -229,6 +243,7 @@ impl State {
             scale,
             bar,
             collapsed,
+            reveal: if collapsed { 0. } else { 1. },
         }
     }
     fn scale(&self) -> f32 {
@@ -236,13 +251,16 @@ impl State {
     }
     fn center_at(&mut self, pos: Point) {
         if let Some(f) = self.current {
-            let half = if f.collapsed {
-                f.rect.height / 2.
-            } else {
-                f.bar * f.scale / 2.
-            };
+            let half = motion::mix(DOT_SIDE, f.bar, f.reveal) * f.scale / 2.;
             self.anchor = Some(Point::new(pos.x + f.rect.width / 2., pos.y + half));
         }
+    }
+
+    fn dot_screen_point(&self, point: Point) -> Point {
+        self.current.map_or(point, |frame| {
+            self.actual_origin.unwrap_or_else(|| frame.rect.position())
+                + Vector::new(point.x * frame.scale, point.y * frame.scale)
+        })
     }
 }
 
@@ -285,14 +303,25 @@ impl App {
         let now = Instant::now();
         if state.gesture.is_some()
             || state.linger_until > now
-            || state.current.is_some_and(|frame| frame.collapsed)
-                && state.hover_since.is_some_and(|since| now.duration_since(since) < Duration::from_millis(230))
         {
             Some(Duration::from_millis(60))
         } else {
             // Even on an otherwise idle HUD, recheck the monitor occasionally for changes without a move or DPI event.
             Some(Duration::from_secs(3))
         }
+    }
+
+    pub(super) fn hud_motion_period(&self) -> Option<Duration> {
+        let state = &self.hud_state;
+        if self.hud.is_none() || !state.ready {
+            return None;
+        }
+        if state.morph.moving() {
+            return Some(Duration::from_millis(16));
+        }
+        let waiting = state.current.is_some_and(|frame| frame.collapsed)
+            && (state.dot_press.is_some() || state.hover_since.is_some());
+        waiting.then_some(Duration::from_millis(25))
     }
 
     pub(super) fn hud_scale(&self) -> f32 {
@@ -339,6 +368,7 @@ impl App {
         }
         let now = Instant::now();
         let pref = self.prefs.hud_scale();
+        let animate = self.prefs.animate_hud() && self.animate_meter;
         if self.workspace.can_stop {
             self.hud_state.modes = false;
         }
@@ -356,7 +386,7 @@ impl App {
                 return Task::none();
             }
             s.gesture = None;
-            s.dot_press = false;
+            s.dot_press = None;
             s.linger_until = now + GRACE;
             // Re-query before clamping: the drag may have crossed a monitor seam.
             s.next_area = now;
@@ -382,26 +412,22 @@ impl App {
         if s.querying {
             return Task::batch(tasks);
         }
-        let hover_delay = now >= s.linger_until
-            && s.current.is_some_and(|f| f.collapsed)
-            && s.hover_since
-                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(230));
-        let collapsed = s.should_collapse(now, self.prefs.collapse_hud(), busy)
-            || (self.prefs.collapse_hud()
-                && !busy
-                && !s.keyboard
-                && s.current.is_some_and(|f| f.collapsed)
-                && (hover_delay || s.dot_press));
-        let new = s.frame(self.workspace.mode == "Lecture", pref, output, collapsed);
         let old = s.current;
+        let collapsed = s.should_collapse(now, self.prefs.collapse_hud(), busy);
+        let reveal = s.morph.at(now, !collapsed, animate && old.is_some());
+        let lecture = self.workspace.mode == "Lecture";
+        let mut new = s.frame(lecture, pref, output, false);
+        if reveal < 1. {
+            let dot = s.frame(lecture, pref, 0., true);
+            new.rect = motion::between(dot.rect, new.rect, reveal);
+        }
+        new.reveal = reveal;
+        new.collapsed = collapsed;
         if old != Some(new) {
             s.current = Some(new);
-            if old.is_none_or(|f| f.scale != new.scale || f.collapsed != collapsed) {
-                let min = if collapsed {
-                    Size::new(28., 28.)
-                } else {
-                    Size::new(260., 40.)
-                };
+            let full = !collapsed && reveal == 1.;
+            if old.is_none_or(|f| f.scale != new.scale || (!f.collapsed && f.reveal == 1.) != full) {
+                let min = if full { Size::new(260., 40.) } else { Size::new(DOT_SIDE.min(40.), DOT_SIDE.min(40.)) };
                 tasks.push(window::set_min_size(id, Some(min)).chain(window::resize(
                     id,
                     Size::new(new.rect.width / new.scale, new.rect.height / new.scale),
@@ -418,6 +444,9 @@ impl App {
             if s.area.is_some() && s.anchor.is_none() {
                 s.center_at(new.rect.position());
             }
+        }
+        if reveal == 1. && std::mem::take(&mut s.focus_grip_when_open) {
+            tasks.push(iced::widget::operation::focus(GRIP));
         }
         Task::batch(tasks)
     }
@@ -440,6 +469,7 @@ impl App {
         let now = Instant::now();
         let s = &mut self.hud_state;
         match event {
+            Event::Pulse => {}
             Event::Ready => {
                 s.ready = true;
             }
@@ -448,9 +478,13 @@ impl App {
                 s.hover_since = None;
             }
             Event::Hover(inside) => {
-                s.hover_since = inside.then_some(now);
-                if !inside {
-                    s.linger_until = now + GRACE;
+                if inside {
+                    s.hover_since.get_or_insert(now);
+                } else {
+                    s.hover_since = None;
+                    if s.current.is_none_or(|frame| !frame.collapsed) {
+                        s.linger_until = s.linger_until.max(now + GRACE);
+                    }
                     s.scale_menu = false;
                 }
             }
@@ -458,17 +492,18 @@ impl App {
                 s.keyboard = focused;
                 s.linger_until = now + GRACE;
                 if !focused {
+                    s.focus_grip_when_open = false;
                     s.scale_menu = false;
                 }
             }
             Event::Reveal => {
-                s.dot_press = false;
+                s.dot_press = None;
                 s.linger_until = now + Duration::from_millis(1800);
                 s.hover_since = None;
                 if s.current.is_some_and(|f| f.collapsed) {
                     s.keyboard = true;
                 }
-                return self.sync_hud().chain(iced::widget::operation::focus(GRIP));
+                s.focus_grip_when_open = true;
             }
             Event::Area(area) => {
                 s.querying = false;
@@ -477,9 +512,10 @@ impl App {
                 self.animate_meter = meter_animation_enabled();
             }
             Event::Moved(pos) => {
+                let actual = Point::new(pos.x * s.scale(), pos.y * s.scale());
+                s.actual_origin = Some(actual);
                 if s.gesture.is_some() {
                     s.gesture_last = now;
-                    let actual = Point::new(pos.x * s.scale(), pos.y * s.scale());
                     s.center_at(actual);
                     if let Some(f) = &mut s.current {
                         f.rect.x = actual.x;
@@ -491,24 +527,40 @@ impl App {
             Event::Rescaled => {
                 s.next_area = now;
             }
-            Event::DotPress => {
-                s.dot_press = true;
-                s.keyboard = false;
+            Event::DotPress(pointer, point) => {
+                if s.dot_press.is_none() && s.current.is_some_and(|frame| frame.collapsed && frame.reveal == 0.) {
+                    s.dot_press = Some(Press::new(pointer, now, s.dot_screen_point(point)));
+                    s.keyboard = false;
+                }
             }
-            Event::DotMotion(point) => {
-                let start = *s.dot_origin.get_or_insert(point);
-                if !s.dot_press {
-                    s.dot_origin = Some(point);
-                } else if point.distance(start) >= 3. {
-                    s.dot_press = false;
-                    return self.hud_event(id, Event::StartMove);
+            Event::DotMotion(pointer, point) => {
+                let point = s.dot_screen_point(point);
+                if let Some(press) = s.dot_press.as_mut().filter(|press| press.pointer == pointer) {
+                    let delta = press.moved(point);
+                    if press.held(now) && press.crossed_slop() && let Some(anchor) = &mut s.anchor {
+                        *anchor = *anchor + delta;
+                    }
+                }
+            }
+            Event::DotUp(pointer, point) => {
+                if let Some(mut press) = s.dot_press.filter(|press| press.pointer == pointer) {
+                    s.dot_press = None;
+                    if let Some(point) = point {
+                        press.moved(s.dot_screen_point(point));
+                    }
+                    let tap = press.tap(now, point.is_some());
+                    if tap || press.held(now) {
+                        s.linger_until = now + Duration::from_millis(1800);
+                    } else {
+                        s.hover_since = None;
+                    }
+                    if tap && self.workspace.can_start {
+                        self.send(super::Request::StartFrom(super::CaptureOrigin::Hud));
+                    }
                 }
             }
             Event::Release => {
-                if s.dot_press {
-                    s.dot_press = false;
-                    s.linger_until = now + Duration::from_millis(1800);
-                } else {
+                if s.gesture.is_some() {
                     s.linger_until = s.linger_until.max(now + GRACE);
                 }
                 // Allow terminal native Moved/Resized notifications to arrive after the button release.
