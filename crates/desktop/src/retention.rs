@@ -486,13 +486,24 @@ pub fn publish_result(
     now: u64,
     result: &JobResult,
 ) -> io::Result<()> {
+    publish_result_with_status(root, id, policy, now, result).map(|_| ())
+}
+
+/// True only if this invocation published new, retained text bytes.
+pub(crate) fn publish_result_with_status(
+    root: &Path,
+    id: &str,
+    policy: RetentionPolicy,
+    now: u64,
+    result: &JobResult,
+) -> io::Result<bool> {
     let dir = managed_dir(root, id)?;
     policy.validate()?;
     let policy = if id.starts_with("file-") { policy.for_import() } else { policy };
     initialize(&dir, id, policy, now, false)?;
     let _guard = writer(&dir, "text.lock")?;
     if exists(&dir.join("completed"), false)? {
-        return Ok(());
+        return Ok(false);
     }
     let mut receipt =
         read_receipt(&dir, id)?.ok_or_else(|| invalid("Missing retention receipt."))?;
@@ -526,13 +537,16 @@ pub fn publish_result(
         file.persist(dir.join("receipt.json"))?;
         sync_dir(&dir)?;
     }
-    if keep_text {
+    let publish = if keep_text {
         payload(&dir, "text.part", &dir.join("text.json"), |file| {
             serde_json::to_writer(file, result)?;
             Ok(ArchiveOutcome::Stored)
-        })?;
-    }
-    mark(&dir, "completed")
+        })? == ArchiveOutcome::Stored
+    } else {
+        false
+    };
+    mark(&dir, "completed")?;
+    Ok(publish)
 }
 
 fn track_name(track: u16) -> String {

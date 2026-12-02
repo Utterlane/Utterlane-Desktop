@@ -3,6 +3,7 @@ use super::{
     owned_windows::OwnedWindows,
 };
 use crate::transcription::EngineSelection;
+use crate::live_speakers::CaptureSpeakers;
 use local_asr::{Cancellation, CrispAsr, TimedWord};
 use std::{
     io::{self, Read},
@@ -23,6 +24,7 @@ pub(crate) struct OwnedLive {
     cancellation: Cancellation,
     results: Option<Receiver<SavedResult>>,
     worker: Option<JoinHandle<bool>>,
+    pub(crate) speakers: Option<CaptureSpeakers>,
 }
 
 enum SavedResult {
@@ -61,6 +63,7 @@ impl OwnedLive {
             cancellation,
             results: None,
             worker: None,
+            speakers: None,
         }
     }
 
@@ -75,6 +78,7 @@ impl OwnedLive {
         let monitor = self.monitor.clone();
         let cancellation = self.cancellation.clone();
         let (send, results) = mpsc::sync_channel(2);
+        let speakers = self.speakers.take();
         match thread::Builder::new()
             .name("utterlane-saved-asr".into())
             .spawn(move || {
@@ -84,6 +88,7 @@ impl OwnedLive {
                     &monitor,
                     &cancellation,
                     selection,
+                    speakers,
                     |segment| {
                         send.send(segment)
                             .map_err(|_| io::ErrorKind::Interrupted.into())
@@ -231,6 +236,7 @@ fn read_and_recognize(
     monitor: &LiveMonitor,
     cancellation: &Cancellation,
     selection: EngineSelection,
+    speakers: Option<CaptureSpeakers>,
     mut send: impl FnMut(SavedResult) -> io::Result<()>,
 ) -> io::Result<bool> {
     let Some(windows) = OwnedWindows::new(format) else {
@@ -252,7 +258,7 @@ fn read_and_recognize(
         return Ok(false);
     }
     let timed = recognize_windows(
-        reader, format, windows, monitor, cancellation,
+        reader, format, windows, monitor, cancellation, speakers,
         |pcm| engine.transcribe_timed_pcm16(pcm, format.sample_rate, format.channels).map_err(io::Error::other),
         |segment| send(SavedResult::Recognized(segment)),
     )?;
@@ -269,6 +275,7 @@ fn recognize_windows(
     mut windows: OwnedWindows,
     monitor: &LiveMonitor,
     cancellation: &Cancellation,
+    mut speakers: Option<CaptureSpeakers>,
     mut decode: impl FnMut(&[i16]) -> io::Result<Option<Vec<TimedWord>>>,
     mut commit: impl FnMut(LiveSegment) -> io::Result<()>,
 ) -> io::Result<bool> {
@@ -277,8 +284,23 @@ fn recognize_windows(
     let mut previous: Option<WindowText> = None;
     let mut checkpointed = false;
     let mut timing_unavailable = false;
+    let mut have_speaker_text = false;
+    let mut send_words = |speaker: &mut Option<CaptureSpeakers>, mut words: Vec<crate::live_speakers::SpeakerWord>| {
+        if let Some(first) = words.first_mut() {
+            if have_speaker_text {
+                first.text.insert(0, ' ');
+            }
+            have_speaker_text = true;
+        }
+        if speaker.as_ref().is_some_and(|speaker| !speaker.words(words)) {
+            speaker.take();
+        }
+    };
     let mut emit = |first: u64, owned: Range<u64>, pcm: &[i16]| {
         cancellation.check()?;
+        if speakers.as_mut().is_some_and(|speaker| !speaker.audio(first, format, pcm)) {
+            speakers.take();
+        }
         monitor.stage(LivePhase::Recognizing);
         let started = Instant::now();
         let decoded = if pcm.iter().all(|&sample| sample == 0) {
@@ -293,7 +315,9 @@ fn recognize_windows(
         monitor.measure_decode(owned.end - owned.start, started.elapsed());
         let mut next = WindowText::new(first, owned, decoded);
         if let Some(prior) = previous.take() {
-            commit(prior.join(&mut next, format.sample_rate)?)?;
+            let mut words = Vec::new();
+            commit(prior.join(&mut next, format.sample_rate, speakers.is_some().then_some(&mut words))?)?;
+            send_words(&mut speakers, words);
             checkpointed = true;
         }
         // The current hypothesis can paint immediately without launching a second decode.
@@ -311,7 +335,12 @@ fn recognize_windows(
     }
     pass?;
     if let Some(last) = previous {
-        commit(last.finish())?;
+        let mut words = Vec::new();
+        commit(last.finish(format.sample_rate, speakers.is_some().then_some(&mut words)))?;
+        send_words(&mut speakers, words);
+    }
+    if let Some(speaker) = speakers {
+        speaker.finish();
     }
     Ok(true)
 }
@@ -378,6 +407,7 @@ mod tests {
             OwnedWindows::new(format).unwrap(),
             &LiveMonitor::new(None),
             &Cancellation::default(),
+            None,
             |_| Ok(None),
             |_| panic!("never checkpoint a result that has no native timing"),
         ).unwrap();
@@ -396,9 +426,10 @@ mod tests {
             OwnedWindows::new(format).unwrap(),
             &LiveMonitor::new(None),
             &Cancellation::default(),
+            None,
             |_| {
                 calls += 1;
-                Ok((calls < 3).then(|| vec![TimedWord { start_frame: 0, text: "spoken".into() }]))
+                Ok((calls < 3).then(|| vec![TimedWord { start_frame: 0, end_frame: None, text: "spoken".into() }]))
             },
             |segment| { committed.push(segment); Ok(()) },
         );

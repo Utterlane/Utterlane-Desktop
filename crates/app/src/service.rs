@@ -25,6 +25,7 @@ use std::{
 use utterlane_desktop::{
     app_data::AppData,
     live::{LivePhase, LiveStatus},
+    live_speakers::{CaptureSpeakers, LiveSpeakerResult},
     notes::{self, Destination, NotesPreferences},
     recording::{
         self, Evidence, InputStatus, RecordingAwareness, Take,
@@ -653,6 +654,13 @@ pub(crate) fn run_with_platform(
     let _ = service.archive_shutdown.set(Instant::now() + Duration::from_secs(3));
     // No more ticks may dispatch queued ASR. Cancel probes, final recognition and speaker inference before joining; pending manifests and capture journals remain recoverable.
     service.recognition.cancel();
+    for mut request in std::mem::take(&mut service.job_speakers).into_values()
+        .chain(service.label_queue.drain(..).map(|(_, request)| request))
+    {
+        if let Some(live) = request.live.take() {
+            live.cancel_and_join();
+        }
+    }
     for drain in service.saved_audio_drains.values() {
         drain.monitor.cancel_saved_audio_drain();
     }
@@ -708,6 +716,11 @@ pub(crate) fn run_with_platform(
     let _ = service.ui.send(Update::Quit);
 }
 
+struct SpeakerRequest {
+    model: PathBuf,
+    live: Option<LiveSpeakerResult>,
+}
+
 struct Service {
     capture_generation: u32,
     cue_playback_block: Option<utterlane_audio_input::cue::PlaybackBlock>,
@@ -731,8 +744,8 @@ struct Service {
     playback: Vec<String>,
     active_preferences: Option<capture_preferences::TakeSnapshot>,
     speaker_model: Option<PathBuf>,
-    job_speakers: BTreeMap<String, PathBuf>,
-    label_queue: VecDeque<(String, PathBuf)>,
+    job_speakers: BTreeMap<String, SpeakerRequest>,
+    label_queue: VecDeque<(String, SpeakerRequest)>,
     label_worker: Option<JoinHandle<()>>,
     #[cfg(test)]
     label_gate: Option<(Sender<()>, Receiver<()>)>,
@@ -1681,7 +1694,9 @@ impl Service {
                     let error = match result {
                         Ok(segments) => {
                             self.advance_release(&id, vec![Confirmation::SpeakersDone]);
-                            self.send(Update::SpeakerLabels { id: id.clone(), segments });
+                            if !segments.is_empty() {
+                                self.send(Update::SpeakerLabels { id: id.clone(), segments });
+                            }
                             None
                         }
                         Err(e) => Some(format!(
@@ -2558,6 +2573,9 @@ impl Service {
                 .map_err(io::Error::other)
                 .and_then(|v| {
                     let mut store = self.store()?.clone();
+                    if let Some(speaker) = self.job_speakers.get(&id).and_then(|request| request.live.as_ref()) {
+                        store = store.with_live_speaker_proof(speaker.proof());
+                    }
                     if !self.live_jobs.contains(&id) {
                         let reuse_resident = self.settings.background_jobs() == 1;
                         store = store.with_background_gate(self.background_paused.clone(), reuse_resident);
@@ -2620,7 +2638,7 @@ impl Service {
             let _ = self.label_worker.take().unwrap().join();
         }
         if self.label_worker.is_none()
-            && let Some((id, model)) = self.label_queue.pop_front()
+            && let Some((id, request)) = self.label_queue.pop_front()
             && let Some(store) = self.jobs.clone()
         {
             let tx = self.completed_tx.clone();
@@ -2636,7 +2654,7 @@ impl Service {
                     let plain = store
                         .result(&id)?
                         .ok_or_else(|| problem("Plain transcript is no longer retained."))?;
-                    let segments = store.run_speaker_labels(&id, &model, &plain)?;
+                    let segments = store.run_speaker_labels_with_live(&id, &request.model, &plain, request.live)?;
                     Ok::<_, io::Error>(
                         segments
                             .into_iter()
@@ -2706,13 +2724,14 @@ impl Service {
         let temporary = session_open
             && assets.is_some_and(|s| s.completed) && text_was_disabled
             && !result.corrected.trim().is_empty();
-        if let Some(model) = self.job_speakers.remove(&id)
+        if let Some(request) = self.job_speakers.remove(&id)
             && session_open
         {
             if has_text {
                 self.speakers_running.insert(id.clone());
-                self.label_queue.push_back((id.clone(), model));
+                self.label_queue.push_back((id.clone(), request));
             } else {
+                self.advance_release(&id, vec![Confirmation::SpeakersDone]);
                 self.notice("Speaker labels require retained text. Plain transcription remains available separately.");
             }
         }
@@ -2881,7 +2900,16 @@ impl Service {
         };
         #[cfg(not(any(test, feature = "workspace-ui")))]
         let live_text = None;
-        let handle = MultiTrackTake::start_with_retention_and_live_text(
+        let model_for_speakers = self.speaker_model.as_ref().filter(|_| preferences.speaker_labels);
+        let (speaker_capture, speaker_result) = if preferences.retention.text.is_some()
+            && preferences.may_reuse_live()
+        {
+            model_for_speakers.and_then(|model| CaptureSpeakers::start(&id, model.clone()))
+                .map_or((None, None), |(capture, result)| (Some(capture), Some(result)))
+        } else {
+            (None, None)
+        };
+        let handle = MultiTrackTake::start_with_live_recognition(
             self.root(),
             &id,
             preferences.native_sources(),
@@ -2889,6 +2917,7 @@ impl Service {
             preferences.language.as_deref(),
             preferences.retention,
             live_text,
+            speaker_capture,
         );
         let handle = match handle {
             Ok(handle) => handle,
@@ -2902,7 +2931,8 @@ impl Service {
                 return Err(e);
             }
         };
-        match release::register(self.root(),&handle,preferences.keep_audio_tracks,preferences.speaker_labels) {
+        let speaker_job_eligible = model_for_speakers.is_some() && preferences.retention.text.is_some();
+        match release::register(self.root(),&handle,preferences.keep_audio_tracks,speaker_job_eligible) {
             Ok(key) => { self.release_keys.insert(format!("take-{id}"),key); }
             Err(e) => self.notice(format!("Automatic journal release unavailable: {e}. Recording continues; use recovery to review the source.")),
         }
@@ -2936,12 +2966,16 @@ impl Service {
                 _ => (), // Unknown ownership cannot relax the release requirement.
             }
         }
-        if preferences.speaker_labels {
+        if speaker_job_eligible {
             if let Some(model) = &self.speaker_model {
                 self.job_speakers
-                    .insert(format!("take-{id}"), model.clone());
-            } else {
+                    .insert(format!("take-{id}"), SpeakerRequest { model: model.clone(), live: speaker_result });
+            }
+        } else if preferences.speaker_labels {
+            if self.speaker_model.is_none() {
                 self.notice("Speaker labels unavailable: no verified speaker model selected. Recording and plain transcription continue.");
+            } else {
+                self.notice("Speaker labels require retained text. Plain transcription remains available separately.");
             }
         }
         self.active_preferences = Some(preferences);
@@ -3061,7 +3095,7 @@ impl Service {
                     (Ok(_), Some(model)) => {
                         // A manual click may coincide with an opted-in Meeting pass. Both await the same job-scoped completion.
                         if self.speakers_running.insert(id.clone()) {
-                            self.label_queue.push_back((id.clone(), model));
+                            self.label_queue.push_back((id.clone(), SpeakerRequest { model, live: None }));
                         }
                         None
                     }

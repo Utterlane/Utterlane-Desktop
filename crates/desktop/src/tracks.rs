@@ -638,7 +638,7 @@ impl MultiTrackTake {
             &sources,
             selection.as_ref().and_then(|s| s.language.as_deref()),
         )?;
-        Self::open_group(root, group, selection, None)
+        Self::open_group(root, group, selection, None, None)
     }
 
     /// Publish retention and the ordered routes in the same create-only operation, before any device can deliver a frame. The language is frozen even when no model is ready.
@@ -663,8 +663,21 @@ impl MultiTrackTake {
         retention: RetentionPolicy,
         live_text: Option<std::sync::mpsc::Sender<String>>,
     ) -> io::Result<Self> {
+        Self::start_with_live_recognition(root, id, sources, selection, language, retention, live_text, None)
+    }
+
+    pub fn start_with_live_recognition(
+        root: &Path,
+        id: &str,
+        sources: Vec<CaptureSource>,
+        selection: Option<EngineSelection>,
+        language: Option<&str>,
+        retention: RetentionPolicy,
+        live_text: Option<std::sync::mpsc::Sender<String>>,
+        speakers: Option<crate::live_speakers::CaptureSpeakers>,
+    ) -> io::Result<Self> {
         let group = Prepared::new_with_retention(root, id, &sources, language, Some(retention))?;
-        Self::open_group(root, group, selection, live_text)
+        Self::open_group(root, group, selection, live_text, speakers)
     }
 
     fn open_group(
@@ -672,13 +685,18 @@ impl MultiTrackTake {
         group: Prepared,
         selection: Option<EngineSelection>,
         live_text: Option<std::sync::mpsc::Sender<String>>,
+        speakers: Option<crate::live_speakers::CaptureSpeakers>,
     ) -> io::Result<Self> {
+        let speakers = std::sync::Mutex::new(speakers);
         let handles = group.open(|index, route, mut timeline| {
             let ended = group.end_observer(index);
             let selection = if index == 0 { selection.clone() } else { None };
             let mut sink = group.sink(root, index, selection)?;
             if index == 0 {
                 sink.live_text = live_text.clone();
+                if let Some(speakers) = speakers.lock().unwrap().take() {
+                    sink.attach_live_speakers(speakers);
+                }
             }
             RunningTake::start_observed(
                 sink,

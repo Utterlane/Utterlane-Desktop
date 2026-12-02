@@ -144,7 +144,7 @@ fn speaker_worker_only_enriches_its_published_raw_words_and_preserves_both_input
         assert_ne!(result.corrected, result.raw);
         let dir = jobs.directory(&job.id).unwrap();
         let result_bytes = fs::read(dir.join("result.json")).unwrap();
-        let labels = || jobs.label_with_artifact(&job.id, &model, &result, &speaker);
+        let labels = || jobs.label_with_artifact(&job.id, &model, &result, &speaker, None);
         assert!(jobs.speaker_labels(&job.id, &result).unwrap().is_none());
         // The real entry rejects this synthetic model even though it has a GGUF header.
         assert!(
@@ -287,7 +287,7 @@ fn speaker_worker_only_enriches_its_published_raw_words_and_preserves_both_input
     assert_eq!(jobs.run(&interrupted.id, &vocabulary).unwrap(), original);
     assert_eq!(jobs.result(&interrupted.id).unwrap(), Some(original));
     let got = jobs
-        .label_with_artifact(&managed.id, &model, &result, &speaker)
+        .label_with_artifact(&managed.id, &model, &result, &speaker, None)
         .unwrap();
     assert_eq!(
         jobs.speaker_labels(&managed.id, &result).unwrap(),
@@ -309,7 +309,7 @@ fn speaker_worker_only_enriches_its_published_raw_words_and_preserves_both_input
     other_audio.extend_from_slice(b"changed external file");
     fs::write(&audio, &other_audio).unwrap();
     let error = jobs
-        .label_with_artifact(&changed.id, &model, &result, &speaker)
+        .label_with_artifact(&changed.id, &model, &result, &speaker, None)
         .unwrap_err();
     assert!(error.to_string().contains("changed"), "{error}");
     assert!(jobs.speaker_labels(&changed.id, &result).unwrap().is_none());

@@ -40,6 +40,10 @@ Contiguous frame ranges do not prove that overlapping decodes retained each boun
 
 A worker can negotiate timed requests even when the loaded model returns a placeholder start for every word. An overlap then looks empty and can silently discard text. Reject collapsed multi-word timing at the worker and the receiving parser, while permitting bounded ties among otherwise distinct positions. If timing is unavailable before the first checkpoint, keep live captions through the untimed scheduler; after a checkpoint, use the saved source at Stop. Exercise both cases and keep the exact final word order and PCM in the benchmark oracle.
 
+## A second speech decode can reject otherwise usable speaker labels
+
+The legacy speaker job identified voices but rejected the labels when its speech decode differed from the retained transcript. Even equal text cannot prove that two decodes chose the same word times, especially in repeated speech. Use the word clock from the decode that actually published the transcript, including on finalized WAV replay. Check the original PCM and label receipt, and run both a timed live recording and a disputed-join replay with the legacy path unavailable. An unsupported timing protocol or incomplete timing must still return plain text.
+
 ## Copy succeeds but shortcut paste never arrives
 
 The old Win32 path accepted only native `Edit` controls and rejected browser and RichEdit fields before delivery. The approved behavior on every desktop platform is to copy the transcript and send the usual paste shortcut to whatever has focus at delivery time. Do not query, compare, or restore a destination. [VoiceTypr’s Windows implementation](https://github.com/ideaplexa/voicetypr/blob/70c904a17b82c118701ad715411222107ed14790/src-tauri/src/commands/text.rs#L849-L918) demonstrates clipboard delivery with a batched `Ctrl+V`. Verify text in several real editors, including after switching focus. A successful input submission only confirms the shortcut was sent, and a failed clipboard write must never paste the previous clipboard contents.

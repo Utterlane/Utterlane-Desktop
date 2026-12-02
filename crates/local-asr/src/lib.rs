@@ -17,6 +17,7 @@ pub mod media;
 #[cfg(windows)]
 pub mod resident;
 mod speaker;
+pub mod speaker_stream;
 #[cfg(windows)]
 mod speech_protocol;
 pub use catalog::{MODEL_CATALOG, ModelArtifact, ModelKind};
@@ -173,13 +174,32 @@ type EventObserver<'a> = &'a (dyn Fn(DecodeEvent) + Sync);
 enum DecodeObserver<'a> {
     Progress(ProgressObserver<'a>),
     Events(EventObserver<'a>),
+    FullTiming {
+        events: Option<EventObserver<'a>>,
+        #[cfg(windows)]
+        words: &'a std::sync::Mutex<Option<Vec<TimedWord>>>,
+    },
 }
 
-impl DecodeObserver<'_> {
+impl<'a> DecodeObserver<'a> {
     fn progress(self, sample: DecodeProgress) {
         match self {
             Self::Progress(observe) => observe(sample),
             Self::Events(observe) => observe(DecodeEvent::Progress(sample)),
+            Self::FullTiming { events, .. } => {
+                if let Some(observe) = events {
+                    observe(DecodeEvent::Progress(sample));
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn captions(self) -> Option<EventObserver<'a>> {
+        match self {
+            Self::Progress(_) => None,
+            Self::Events(events) => Some(events),
+            Self::FullTiming { events, .. } => events,
         }
     }
 }
@@ -336,6 +356,31 @@ impl CrispAsr {
             Some(DecodeObserver::Events(observe)),
             false,
         )
+    }
+
+    /// Ask for optional word intervals from the very same decode that supplies the returned text.
+    /// Older workers and the checked CLI still return plain text through the usual fallback.
+    pub fn transcribe_wav_with_timing(
+        &self,
+        path: impl AsRef<Path>,
+        events: Option<EventObserver<'_>>,
+    ) -> Result<(String, Option<Vec<TimedWord>>), AsrError> {
+        #[cfg(windows)]
+        let words = std::sync::Mutex::new(None);
+        let text = self.transcribe_inner(
+            Input::Wav(open_wav(path.as_ref())?),
+            Some(DecodeObserver::FullTiming {
+                events,
+                #[cfg(windows)]
+                words: &words,
+            }),
+            false,
+        )?;
+        #[cfg(windows)]
+        let timing = words.into_inner().expect("speech timings receiver is not poisoned");
+        #[cfg(not(windows))]
+        let timing = None;
+        Ok((text, timing))
     }
 
     /// Decode the already opened local file (e.g. an expiry-checked archive) without reopening its pathname or making a temporary audio copy.
@@ -542,6 +587,7 @@ impl CrispAsr {
 #[derive(Debug, PartialEq, Eq)]
 pub struct TimedWord {
     pub start_frame: u32,
+    pub end_frame: Option<u32>,
     pub text: String,
 }
 
@@ -553,13 +599,17 @@ fn parse_timed_words(mut data: &str, frames: u32) -> io::Result<Vec<TimedWord>> 
     while !data.is_empty() {
         let (header, bytes) = data.split_once('\n').ok_or_else(invalid)?;
         let (start, length) = header.split_once(' ').ok_or_else(invalid)?;
+        let (start, end_frame) = start.split_once(':').map_or((start, None), |(start, end)| {
+            (start, end.parse::<u32>().ok())
+        });
         let start = start.parse().map_err(|_| invalid())?;
         let length: usize = length.parse().map_err(|_| invalid())?;
         if start < previous || start >= frames || length == 0 {
             return Err(invalid());
         }
         let text = bytes.get(..length).ok_or_else(invalid)?;
-        words.push(TimedWord { start_frame: start, text: text.to_owned() });
+        let end_frame = end_frame.filter(|&end| (start + 1..=frames).contains(&end));
+        words.push(TimedWord { start_frame: start, end_frame, text: text.to_owned() });
         previous = start;
         data = &bytes[length..];
     }
@@ -576,6 +626,13 @@ fn older_workers_cannot_claim_ownership_with_collapsed_timing() {
     assert!(parse_timed_words("0 5\nfirst0 7\n second", 16_000).is_err());
     assert_eq!(parse_timed_words("0 5\nfirst0 7\n second3840 6\n third", 16_000).unwrap().len(), 3);
     assert!(parse_timed_words("", 16_000).unwrap().is_empty());
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn native_word_end_is_optional_and_bounded_by_the_pcm_clock() {
+    let words = parse_timed_words("0:1600 3\none1600:99999 4\n two3200 6\n three", 9600).unwrap();
+    assert_eq!(words.iter().map(|word| word.end_frame).collect::<Vec<_>>(), [Some(1600), None, None]);
 }
 
 fn open_wav(path: &Path) -> Result<File, AsrError> {

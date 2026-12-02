@@ -1,6 +1,7 @@
 //! Explicit, local speech jobs. A durable manifest is pending until a separately published, immutable result exists. Listing jobs never starts recognition.
 
 use crate::{
+    live_speakers::{ReplayWords, SpeakerSource},
     retention::{self, RetentionPolicy},
     settings::{DecodeResources, Settings},
     vocabulary::Vocabulary,
@@ -321,7 +322,19 @@ struct SpeakerSpan {
 }
 
 impl SpeakerReceipt {
-    fn restore(self, id: &str, mut raw: &str) -> io::Result<Vec<SpeakerSegment>> {
+    fn from_segments(id: &str, segments: &[SpeakerSegment]) -> Self {
+        Self {
+            job_id: id.to_owned(),
+            spans: segments.iter().map(|segment| SpeakerSpan {
+                start_ms: segment.start_ms,
+                end_ms: segment.end_ms,
+                speaker: segment.speaker,
+                text_bytes: segment.text.len(),
+            }).collect(),
+        }
+    }
+
+    fn restore(&self, id: &str, mut raw: &str) -> io::Result<Vec<SpeakerSegment>> {
         let damaged =
             || io::Error::new(io::ErrorKind::InvalidData, "Invalid speaker-label receipt.");
         if self.job_id != id || !self.spans.iter().any(|span| span.speaker.is_some()) {
@@ -329,7 +342,7 @@ impl SpeakerReceipt {
         }
         let mut segments = Vec::new();
         let mut previous_start = 0;
-        for span in self.spans {
+        for span in &self.spans {
             if span.start_ms < previous_start
                 || span.start_ms >= span.end_ms
                 || span
@@ -563,6 +576,7 @@ pub struct JobStore {
     jobs: PathBuf,
     cancellation: Cancellation,
     background_gate: Option<(Arc<AtomicBool>, bool)>,
+    speaker_proof: Option<crate::live_speakers::LiveSpeakerProof>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -586,6 +600,7 @@ impl JobStore {
             jobs,
             cancellation: Cancellation::default(),
             background_gate: None,
+            speaker_proof: None,
         })
     }
 
@@ -597,6 +612,11 @@ impl JobStore {
 
     pub fn with_background_gate(mut self, gate: Arc<AtomicBool>, reuse_resident: bool) -> Self {
         self.background_gate = Some((gate, reuse_resident));
+        self
+    }
+
+    pub fn with_live_speaker_proof(mut self, proof: crate::live_speakers::LiveSpeakerProof) -> Self {
+        self.speaker_proof = Some(proof);
         self
     }
 
@@ -1060,6 +1080,9 @@ impl JobStore {
             }
         }
         let mut primary_timing = None;
+        let mut used_timed_words = false;
+        let mut replay_words = None;
+        let speaker_proof = self.speaker_proof.as_ref().filter(|proof| proof.matches(id));
         let (raw, recovery_warning) = match &manifest.source {
             JobSource::File(_) => {
                 let original = manifest.import_reference().expect("file source");
@@ -1111,6 +1134,7 @@ impl JobStore {
                 } else {
                     None
                 };
+                let source = speaker_proof.and_then(|_| SpeakerSource::read(&self.root, take_id).ok());
                 let mut recovered = Store::open(&self.root)?.recover(take_id)?;
                 let summary = recovered.summary();
                 primary_timing = Some(RecordedTiming {
@@ -1157,6 +1181,7 @@ impl JobStore {
                     }
                 }
                 let raw = if let Some(prefix) = verified {
+                    used_timed_words = manifest.live_coverage.as_ref().is_some_and(|proof| proof.is_timed());
                     if let Some(observe) = progress {
                         observe(JobProgress::Decoder(DecodeProgress { completed: 1, total: 1 }));
                     }
@@ -1197,15 +1222,30 @@ impl JobStore {
                             .tempfile_in(&dir)?;
                         recovered.write_wav(wav.as_file_mut())?;
                         drop(recovered);
-                        let raw = match progress {
-                            Some(observe) => engine.transcribe_wav_with_events(
-                                wav.path(), &|event| observe(match event {
+                        let forward = |event| {
+                            if let Some(observe) = progress {
+                                observe(match event {
                                     local_asr::DecodeEvent::Progress(sample) => JobProgress::Decoder(sample),
                                     local_asr::DecodeEvent::Caption(caption) => JobProgress::Caption(caption),
-                                }),
-                            ),
-                            None => engine.transcribe_wav(wav.path()),
-                        }.map_err(io::Error::other)?;
+                                });
+                            }
+                        };
+                        let raw = if let Some(source) = source.filter(|_| summary.state == State::Completed && summary.tail == Tail::Clean) {
+                            let (raw, words) = engine.transcribe_wav_with_timing(
+                                wav.path(), progress.map(|_| &forward as &(dyn Fn(local_asr::DecodeEvent) + Sync))
+                            ).map_err(io::Error::other)?;
+                            if let Some(words) = words
+                                && SpeakerSource::read(&self.root, take_id).is_ok_and(|after| after == source)
+                            {
+                                replay_words = Some(ReplayWords { source, words });
+                            }
+                            raw
+                        } else {
+                            match progress {
+                                Some(_) => engine.transcribe_wav_with_events(wav.path(), &forward),
+                                None => engine.transcribe_wav(wav.path()),
+                            }.map_err(io::Error::other)?
+                        };
                         wav.close()?;
                         raw
                     }
@@ -1225,7 +1265,11 @@ impl JobStore {
         if let Some(version) = damaged {
             replace_damaged_result(&dir, version, &result)?;
         } else if let Some(policy) = manifest.retention {
-            retention::publish_result(&self.root, id, policy, unix_now()?, &result)?;
+            let published = retention::publish_result_with_status(&self.root, id, policy, unix_now()?, &result)?;
+            if published && let Some(proof) = speaker_proof {
+                if used_timed_words { proof.published(id); }
+                if let Some(replay) = replay_words { proof.publish_replay(replay); }
+            }
             // Timing is optional metadata for Statistics. A failed metadata update or a crash here must never take a completed transcript away or rerun recognition.
             if manifest.primary_timing.is_none() && primary_timing.is_some() {
                 manifest.primary_timing = primary_timing;
@@ -1239,6 +1283,10 @@ impl JobStore {
             }
         } else {
             publish(&dir, "result.json", &result, false)?;
+            if let Some(proof) = speaker_proof {
+                if used_timed_words { proof.published(id); }
+                if let Some(replay) = replay_words { proof.publish_replay(replay); }
+            }
         }
         Ok(result)
     }
@@ -1392,11 +1440,21 @@ impl JobStore {
         speaker_model: &Path,
         plain: &JobResult,
     ) -> io::Result<Vec<SpeakerSegment>> {
+        self.run_speaker_labels_with_live(id, speaker_model, plain, None)
+    }
+
+    pub fn run_speaker_labels_with_live(
+        &self,
+        id: &str,
+        speaker_model: &Path,
+        plain: &JobResult,
+        live: Option<crate::live_speakers::LiveSpeakerResult>,
+    ) -> io::Result<Vec<SpeakerSegment>> {
         let artifact = MODEL_CATALOG
             .iter()
             .find(|model| model.kind == ModelKind::Speaker)
             .ok_or_else(|| invalid("No verified speaker model is available in the catalog."))?;
-        self.label_with_artifact(id, speaker_model, plain, artifact)
+        self.label_with_artifact(id, speaker_model, plain, artifact, live)
     }
 
     fn label_with_artifact(
@@ -1405,6 +1463,7 @@ impl JobStore {
         speaker_model: &Path,
         plain: &JobResult,
         artifact: &ModelArtifact,
+        live: Option<crate::live_speakers::LiveSpeakerResult>,
     ) -> io::Result<Vec<SpeakerSegment>> {
         self.cancellation.check()?;
         let dir = self.directory(id)?;
@@ -1413,6 +1472,31 @@ impl JobStore {
             return Ok(existing);
         }
         self.check_plain(id, plain)?;
+        if let Some(live) = live {
+            let timed = if live.owns_transcript(id) {
+                Some(live.wait(&self.cancellation)?)
+            } else if let Some(take) = id.strip_prefix("take-")
+                && let Some(replay) = live.take_replay(id)
+            {
+                Some(live.label_replay(&self.root, take, replay, &self.cancellation)?)
+            } else {
+                live.cancel_and_join();
+                None
+            };
+            if let Some(mut segments) = timed {
+                if !segments.iter().any(|span| span.speaker.is_some()) {
+                    return Ok(Vec::new());
+                }
+                for segment in &mut segments {
+                    segment.text = segment.text.trim().to_owned();
+                }
+                let receipt = SpeakerReceipt::from_segments(id, &segments);
+                if receipt.restore(id, &plain.raw).is_ok_and(|restored| restored == segments) {
+                    return self.publish_speaker_segments(id, plain, &dir, receipt, segments);
+                }
+                return Err(invalid("The timed speaker evidence does not match the retained transcript."));
+            }
+        }
         let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
         let work = dir.join("speaker-work");
         private_directory(&work)?;
@@ -1450,21 +1534,21 @@ impl JobStore {
             _ => return Err(invalid("The job does not own this audio source.")),
         };
         pinned.check_unchanged()?;
+        let receipt = SpeakerReceipt::from_segments(id, &segments);
+        self.publish_speaker_segments(id, plain, &dir, receipt, segments)
+    }
+
+    fn publish_speaker_segments(
+        &self,
+        id: &str,
+        plain: &JobResult,
+        dir: &Path,
+        receipt: SpeakerReceipt,
+        segments: Vec<SpeakerSegment>,
+    ) -> io::Result<Vec<SpeakerSegment>> {
         self.cancellation.check()?;
         // Text may have expired while inference ran. No new annotations may be published against an unavailable result.
         self.check_plain(id, plain)?;
-        let receipt = SpeakerReceipt {
-            job_id: id.to_owned(),
-            spans: segments
-                .iter()
-                .map(|s| SpeakerSpan {
-                    start_ms: s.start_ms,
-                    end_ms: s.end_ms,
-                    speaker: s.speaker,
-                    text_bytes: s.text.len(),
-                })
-                .collect(),
-        };
         let now = unix_now()?;
         if retention::status(&self.root, id, now)?.is_some() {
             match retention::publish_speaker_labels(&self.root, id, now, &receipt)? {
@@ -1481,7 +1565,7 @@ impl JobStore {
                 }
             }
         } else {
-            publish(&dir, "speaker-labels.json", &receipt, false)?;
+            publish(dir, "speaker-labels.json", &receipt, false)?;
         }
         Ok(segments)
     }
@@ -1674,14 +1758,14 @@ fn clear_speaker_scratch(dir: &Path) -> io::Result<()> {
 }
 
 /// Keep pathname-based native inference tied to the verified bytes. Windows share modes prevent replacement or writes while the engine reopens the path; elsewhere use a bounded, private snapshot rather than trusting advisory locking by an external file's writer.
-struct PinnedSpeaker {
-    path: PathBuf,
-    file: File,
+pub(crate) struct PinnedSpeaker {
+    pub(crate) path: PathBuf,
+    pub(crate) file: File,
     version: ImportVersion,
 }
 
 impl PinnedSpeaker {
-    fn open(path: &Path, limit: u64) -> io::Result<Self> {
+    pub(crate) fn open(path: &Path, limit: u64) -> io::Result<Self> {
         if !path.is_absolute() {
             return Err(invalid("Select an absolute local file."));
         }
@@ -1706,7 +1790,7 @@ impl PinnedSpeaker {
     }
 
     // On Unix a reader cannot deny writes. Keep the verified file open and reject results if the file or the name changed instead of staging a second model.
-    fn check_unchanged(&self) -> io::Result<()> {
+    pub(crate) fn check_unchanged(&self) -> io::Result<()> {
         if ImportVersion::from_metadata(&self.file.metadata()?)? != self.version
             || ImportVersion::from_metadata(&fs::symlink_metadata(&self.path)?)? != self.version
         {

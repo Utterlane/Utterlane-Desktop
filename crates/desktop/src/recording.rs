@@ -370,6 +370,13 @@ impl PcmSink {
             .or_else(|| self.owned_live.as_ref().map(|live| live.monitor.clone()))
     }
 
+    /// Attach optional speaker work to the primary timed stream. Older speech paths still support the ordinary labeling job.
+    pub fn attach_live_speakers(&mut self, speakers: crate::live_speakers::CaptureSpeakers) {
+        if let Some(live) = &mut self.owned_live {
+            live.speakers = Some(speakers);
+        }
+    }
+
     /// Apply already-computed live results on the sole journal writer. This may synchronize a segment to disk; it never waits for inference. Normal audio callbacks drive this automatically via the storage consumer.
     pub fn poll_live(&mut self) {
         if let Some(mut live) = self.live.take() {
