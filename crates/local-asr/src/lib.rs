@@ -365,16 +365,25 @@ impl CrispAsr {
         path: impl AsRef<Path>,
         events: Option<EventObserver<'_>>,
     ) -> Result<(String, Option<Vec<TimedWord>>), AsrError> {
+        self.transcribe_with_timing(Input::Wav(open_wav(path.as_ref())?), events, false)
+    }
+
+    fn transcribe_with_timing(
+        &self,
+        input: Input<'_>,
+        events: Option<EventObserver<'_>>,
+        resident_only: bool,
+    ) -> Result<(String, Option<Vec<TimedWord>>), AsrError> {
         #[cfg(windows)]
         let words = std::sync::Mutex::new(None);
         let text = self.transcribe_inner(
-            Input::Wav(open_wav(path.as_ref())?),
+            input,
             Some(DecodeObserver::FullTiming {
                 events,
                 #[cfg(windows)]
                 words: &words,
             }),
-            false,
+            resident_only,
         )?;
         #[cfg(windows)]
         let timing = words.into_inner().expect("speech timings receiver is not poisoned");
@@ -468,6 +477,17 @@ impl CrispAsr {
     pub fn transcribe_resident_pcm16(&self, samples: &[i16], sample_rate: u32, channels: u16) -> Result<String, AsrError> {
         let header = pcm_header(samples.len(), sample_rate, channels)?;
         self.transcribe_inner(Input::Pcm { header, samples }, None, true)
+    }
+
+    /// Decode an entire resident PCM window with optional word intervals from the result that supplies its text. Like the plain resident call, this never waits behind another job or starts a CLI.
+    pub fn transcribe_resident_pcm16_with_timing(
+        &self,
+        samples: &[i16],
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<(String, Option<Vec<TimedWord>>), AsrError> {
+        let header = pcm_header(samples.len(), sample_rate, channels)?;
+        self.transcribe_with_timing(Input::Pcm { header, samples }, None, true)
     }
 
     /// Decode one contextual window and return verified word starts on the source frame clock.

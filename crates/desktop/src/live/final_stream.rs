@@ -1,7 +1,8 @@
 //! Decode only at demonstrated quiet joins. If a continuous passage cannot fit in a bounded window, preserve the original full pass.
 use super::QUIET_PEAK;
 use capture_store::{PcmFormat, Record, Recovered};
-use std::io;
+use local_asr::TimedWord;
+use std::{io, ops::Range};
 
 const MAX_SAMPLES: usize = 1_048_576;
 const MAX_BOUNDARIES: usize = 4096;
@@ -60,7 +61,7 @@ impl Plan {
 pub(crate) fn decode(
     take: &mut Recovered,
     mut check: impl FnMut() -> io::Result<()>,
-    mut window: impl FnMut(&[i16], u64) -> io::Result<()>,
+    mut window: impl FnMut(&[i16], Range<u64>) -> io::Result<()>,
 ) -> io::Result<bool> {
     let summary = take.summary();
     let Some(mut plan) = Plan::new(summary.format) else { return Ok(false); };
@@ -83,6 +84,7 @@ pub(crate) fn decode(
     let Some(boundaries) = plan.finish() else { return Ok(false); };
     let mut ends = boundaries.into_iter();
     let mut limit = ends.next().unwrap();
+    let mut start = 0;
     let mut position = 0;
     let mut pcm = Vec::new();
     take.visit(|record| {
@@ -96,8 +98,9 @@ pub(crate) fn decode(
                 bytes = rest;
                 position += (count / (channels * 2)) as u64;
                 if position == limit {
-                    window(&pcm, position)?;
+                    window(&pcm, start..position)?;
                     pcm.clear();
+                    start = position;
                     limit = ends.next().unwrap_or(u64::MAX);
                 }
             }
@@ -105,6 +108,46 @@ pub(crate) fn decode(
         Ok(())
     })?;
     Ok(true)
+}
+
+/// Put one decode's words on the original journal clock and mirror the plain transcript's trim and join exactly.
+pub(crate) fn offset_words(
+    mut words: Vec<TimedWord>,
+    text: &str,
+    frames: Range<u64>,
+    joined: bool,
+) -> Option<Vec<TimedWord>> {
+    let offset = u32::try_from(frames.start).ok()?;
+    let length = frames.end - frames.start;
+    let first = &mut words.first_mut()?.text;
+    first.drain(..first.len() - first.trim_start().len());
+    let last = &mut words.last_mut()?.text;
+    last.truncate(last.trim_end().len());
+
+    let mut remainder = text;
+    let mut previous = 0;
+    for word in &mut words {
+        let start = word.start_frame;
+        if start < previous || u64::from(start) >= length || word.text.trim().is_empty() {
+            return None;
+        }
+        remainder = remainder.strip_prefix(&word.text)?;
+        previous = start;
+        word.start_frame = offset.checked_add(start)?;
+        if let Some(end) = word.end_frame {
+            if end <= start || u64::from(end) > length {
+                return None;
+            }
+            word.end_frame = Some(offset.checked_add(end)?);
+        }
+    }
+    if !remainder.is_empty() {
+        return None;
+    }
+    if joined {
+        words[0].text.insert(0, ' ');
+    }
+    Some(words)
 }
 
 #[cfg(test)]
@@ -125,8 +168,9 @@ mod tests {
         recorder.finish().unwrap();
         let mut take = store.recover("paused").unwrap();
         let mut decoded = Vec::new();
-        assert!(decode(&mut take, || Ok(()), |pcm, end| {
-            assert!(matches!((pcm[0], end), (900, 180) | (900, 360)));
+        assert!(decode(&mut take, || Ok(()), |pcm, frames| {
+            assert_eq!(frames, decoded.len() as u64..(decoded.len() + pcm.len()) as u64);
+            assert!(matches!((pcm[0], frames.end), (900, 180) | (900, 360)));
             decoded.extend_from_slice(pcm);
             Ok(())
         }).unwrap());

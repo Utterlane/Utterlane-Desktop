@@ -1,7 +1,8 @@
 //! Owned Windows pipe session for the version-matched bundled CrispASR. External CLI selections never load a companion DLL.
 use super::speech_protocol::{
-    CAPTION_PROTOCOL_ENV, CAPTIONS, FULL_SOURCE, FULL_TIMING, FULL_TIMING_ENV, FULL_TIMING_PROTOCOL,
-    MAX_CAPTION_BYTES, MAX_TIMING_BYTES, OWNED_FRAMES, OWNERSHIP_PROTOCOL_ENV, TIMED_WORD_PROTOCOL, WORD_ENDS_ENV,
+    CAPTION_PROTOCOL_ENV, CAPTIONS, FULL_SOURCE, FULL_TIMING, FULL_TIMING_ENV,
+    MAX_CAPTION_BYTES, MAX_TIMING_BYTES, OWNED_FRAMES, OWNERSHIP_PROTOCOL_ENV, PCM_TIMING_ENV,
+    TIMED_WORD_PROTOCOL, WORD_ENDS_ENV, supports_optional_timing,
 };
 use super::{
     AsrError, Cancellation, DecodeEvent, DecodeObserver, DecodeProgress, Input, OwnedChild,
@@ -463,6 +464,7 @@ impl Session {
         .env(OWNERSHIP_PROTOCOL_ENV, "2")
         .env(WORD_ENDS_ENV, "1")
         .env(FULL_TIMING_ENV, "1")
+        .env(PCM_TIMING_ENV, "1")
         .stdin(Stdio::piped())
         .stderr(Stdio::null());
         if let Some(threads) = threads {
@@ -512,12 +514,12 @@ impl Session {
     ) -> io::Result<(Vec<u8>, Option<String>)> {
         let live = matches!(input, Input::Pcm { .. });
         let captions = observer.and_then(DecodeObserver::captions).filter(|_| self.protocol >= 2);
-        let full_timing = self.protocol >= FULL_TIMING_PROTOCOL && matches!(input, Input::Wav(_))
+        let full_timing = supports_optional_timing(self.protocol, !live)
             && matches!(observer, Some(DecodeObserver::FullTiming { .. }));
         let mode = if owned.is_some() {
             OWNED_FRAMES
         } else {
-            request_mode(matches!(input, Input::Wav(_)), captions.is_some()) | (u8::from(full_timing) * FULL_TIMING)
+            request_mode(!live, captions.is_some()) | (u8::from(full_timing) * FULL_TIMING)
         };
         let live_limit = if owned.is_some() { 128 * 1024 } else { 8 * 1024 };
         let stdin = &mut self.stdin;
@@ -669,7 +671,7 @@ fn read_event(reader: &mut impl BufRead) -> io::Result<Event> {
     let text = std::str::from_utf8(&header)
         .map_err(|_| invalid())?
         .trim_end();
-    if let Some(version @ ("1" | "2" | "3" | "4" | "5")) = text.strip_prefix("READY ") {
+    if let Some(version @ ("1" | "2" | "3" | "4" | "5" | "6")) = text.strip_prefix("READY ") {
         return Ok(Event::Ready(version.as_bytes()[0] - b'0'));
     }
     if let Some(length) = text.strip_prefix("WORDS ") {
@@ -769,6 +771,11 @@ mod tests {
         assert!(matches!(read_event(&mut bytes).unwrap(), Event::Text(text) if text == b"oui"));
         assert!(read_event(&mut b"WORDS 131073\n".as_slice()).is_err());
         assert!(read_event(&mut b"WORDS 4\noui".as_slice()).is_err());
+    }
+
+    #[test]
+    fn new_worker_handshake_accepts_optional_pcm_timing_protocol() {
+        assert!(matches!(read_event(&mut b"READY 6\n".as_slice()).unwrap(), Event::Ready(6)));
     }
 
     #[test]
