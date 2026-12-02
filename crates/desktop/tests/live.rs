@@ -339,8 +339,14 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
 
     let path = |key| PathBuf::from(env::var_os(key).unwrap());
     let number = |key, default| env::var(key).ok().map_or(default, |s| s.parse::<u64>().unwrap());
-    let repetitions = number("UTTERLANE_BENCH_REPEATS", 4);
-    let gap_ms = number("UTTERLANE_BENCH_GAP_MS", 650);
+    let fixture_override = env::var_os("UTTERLANE_TEST_JFK_WAV");
+    let standard = fixture_override.is_none();
+    let fixture = fixture_override.map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/jfk-inaugural-1961-ask-what.wav"),
+        PathBuf::from,
+    );
+    let repetitions = number("UTTERLANE_BENCH_REPEATS", if standard { 100 } else { 4 });
+    let gap_ms = number("UTTERLANE_BENCH_GAP_MS", if standard { 0 } else { 650 });
     let lead_ms = number("UTTERLANE_BENCH_LEAD_MS", 0);
     let rate = number("UTTERLANE_BENCH_HZ", 48_000) as u32;
     let paced = env::var_os("UTTERLANE_BENCH_UNPACED").is_none();
@@ -356,12 +362,14 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
     };
     local_asr::resident::enable();
     assert!(local_asr::resident::available());
-    let (speech, source_rate, digest) = public_speech_pcm(path("UTTERLANE_TEST_JFK_WAV"))?;
+    let (speech, source_rate, digest) = public_speech_pcm(fixture)?;
+    let archived_english = digest == "5cbd82f9d584fbdd22d7ef9ad6d308dcb28228e5c05ecd571dce3fc75b248945";
+    assert!(!standard || archived_english, "the archived benchmark fixture has changed");
     let mobile_english = digest == "148b936b43ce7c546a866e64da059f0458aee2d65e617f16e9d94f06e8d99ed6";
     let mobile_bilingual = digest == "d07376025bfae4d744909b20d4538f91cec8485fa462ceb5498717f7e46d5365";
     let public_text_output = env::var_os("UTTERLANE_BENCH_PUBLIC_TEXT_OUT");
-    assert!(public_text_output.is_none() || mobile_english || mobile_bilingual,
-        "only verified public Mobile fixtures may export benchmark transcript text");
+    assert!(public_text_output.is_none() || archived_english || mobile_english || mobile_bilingual,
+        "only verified public fixtures may export benchmark transcript text");
     let speech: Vec<i16> = (0..speech.len() * rate as usize / source_rate as usize)
         .map(|i| {
             let position = i as f64 * f64::from(source_rate) / f64::from(rate);
@@ -381,11 +389,12 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     let mut sink = PcmSink::new_with_live(root.path(), "benchmark", selection.clone())?;
     let monitor = sink.live_monitor().unwrap();
-    if env::var_os("UTTERLANE_BENCH_REQUIRE_REUSE").is_some() {
-        assert!(monitor.follows_saved_audio(), "the default bundled route did not follow saved audio");
-    }
     let cancel_saved = env::var_os("UTTERLANE_BENCH_CANCEL_SAVED").is_some();
     let expect_fallback = cancel_saved || env::var_os("UTTERLANE_BENCH_EXPECT_FALLBACK").is_some();
+    let require_reuse = (standard && !expect_fallback) || env::var_os("UTTERLANE_BENCH_REQUIRE_REUSE").is_some();
+    if require_reuse {
+        assert!(monitor.follows_saved_audio(), "the default bundled route did not follow saved audio");
+    }
     let to_seconds = |frames| frames as f64 / f64::from(rate);
     let start = Instant::now();
     let mut fed = 0;
@@ -469,26 +478,28 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
         .collect();
     let mobile_phrase = ["ask", "not", "what", "your", "country", "can", "do", "for", "you",
         "ask", "what", "you", "can", "do", "for", "your", "country"];
-    let complete_mobile_phrases = words.windows(mobile_phrase.len())
-        .filter(|window| *window == mobile_phrase).count();
+    let archived_phrase = ["ask", "what", "you", "can", "do", "for", "your", "country"];
+    let expected_phrase: &[&str] = if archived_english { &archived_phrase } else { &mobile_phrase };
+    let complete_phrases = words.windows(expected_phrase.len())
+        .filter(|window| *window == expected_phrase).count();
     eprintln!(
-        "first_draft={first_draft:.2?} first_commit={first_commit:.2?} seal={sealed:.2?} stop_to_final={:.2?} coverage={offered_coverage} replay={} words={} complete_mobile_phrases={}/{} your_country={}/{}",
-        finalized, *replay.lock().unwrap(), words.len(), complete_mobile_phrases, repetitions,
-        text.matches("your country").count(), repetitions * 2
+        "first_draft={first_draft:.2?} first_commit={first_commit:.2?} seal={sealed:.2?} stop_to_final={:.2?} coverage={offered_coverage} replay={} words={} complete_phrases={}/{} your_country={}",
+        finalized, *replay.lock().unwrap(), words.len(), complete_phrases, repetitions,
+        text.matches("your country").count()
     );
     local_asr::resident::shutdown();
     assert!(!text.is_empty());
     if expect_fallback {
         assert!(*replay.lock().unwrap(), "the fallback must read the original saved audio");
     }
-    if env::var_os("UTTERLANE_BENCH_REQUIRE_REUSE").is_some() {
-        assert!(offered_coverage && !*replay.lock().unwrap(), "the saved transcript must avoid a replay");
+    if require_reuse {
+        assert!(offered_coverage && !*replay.lock().unwrap(), "the saved transcript must avoid a replay: {:?}", monitor.snapshot().error);
     }
-    if mobile_english {
-        let expected = mobile_phrase.repeat(repetitions as usize);
-        assert_eq!(words.len(), expected.len(), "wrong total word count for the repeated Mobile fixture");
+    if archived_english || mobile_english {
+        let expected = expected_phrase.repeat(repetitions as usize);
+        assert_eq!(words.len(), expected.len(), "wrong total word count for the repeated English fixture");
         assert!(words.iter().zip(&expected).all(|(actual, expected)| actual == expected),
-            "the normalized Mobile phrase sequence changed");
+            "the normalized English phrase sequence changed");
     }
     Ok(())
 }
