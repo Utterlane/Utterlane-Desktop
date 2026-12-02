@@ -6,9 +6,15 @@ pub(super) struct OwnedWindows {
     pcm: Vec<i16>,
     first: u64,
     owned_start: u64,
-    due: Option<u64>,
+    due: Option<Cut>,
     quiet: u64,
     max_owned: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Cut {
+    end: u64,
+    early_only: bool,
 }
 
 impl OwnedWindows {
@@ -46,16 +52,15 @@ impl OwnedWindows {
             if self.due.is_none() {
                 self.observe(frame.iter().all(|sample| sample.unsigned_abs() < 200));
                 let owned = end - self.owned_start;
-                // Start with a smaller real window for quicker feedback; every window still owns disjoint source frames.
-                let maximum = if self.owned_start == 0 { self.max_owned.min(5 * rate) } else { self.max_owned };
-                if owned >= maximum
-                    || (owned >= 3 * rate && self.quiet >= (rate * 3).div_ceil(5))
-                {
-                    self.due = Some(end);
+                let regular_cut = owned >= self.max_owned
+                    || (owned >= 3 * rate && self.quiet >= (rate * 3).div_ceil(5));
+                let early_cut = self.owned_start == 0 && owned >= 5 * rate;
+                if regular_cut || early_cut {
+                    self.due = Some(Cut { end, early_only: !regular_cut });
                 }
             }
-            if let Some(boundary) = self.due.filter(|cut| end >= cut + rate) {
-                self.emit(boundary, emit)?;
+            if let Some(cut) = self.due.filter(|cut| end >= cut.end + rate) {
+                self.emit(cut.end, emit)?;
             }
         }
         Ok(())
@@ -65,8 +70,9 @@ impl OwnedWindows {
         &mut self,
         emit: &mut impl FnMut(u64, Range<u64>, &[i16]) -> io::Result<()>,
     ) -> io::Result<()> {
-        if let Some(boundary) = self.due {
-            self.emit(boundary, emit)?;
+        // A cut scheduled only to show text sooner cannot help after EOF. Keep the original quiet and size cuts.
+        if let Some(cut) = self.due.filter(|cut| !cut.early_only) {
+            self.emit(cut.end, emit)?;
         }
         let end = self.end();
         if self.owned_start < end {
@@ -112,6 +118,21 @@ impl OwnedWindows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eof_before_first_lookahead_decodes_the_whole_take_once() {
+        let format = InputFormat { sample_rate: 16_000, channels: 1 };
+        let mut windows = OwnedWindows::new(format).unwrap();
+        let mut pcm = vec![1000; 88_000];
+        pcm[87_999] = 1234;
+        windows.accept(&pcm, &mut |_, _, _| panic!("the first cut still needs lookahead")).unwrap();
+        let mut calls = Vec::new();
+        windows.finish(&mut |start, owned, input| {
+            calls.push((start, owned, input == pcm));
+            Ok(())
+        }).unwrap();
+        assert_eq!(calls, [(0, 0..88_000, true)]);
+    }
 
     #[test]
     fn early_authoritative_window_has_context_without_repeating_an_owned_interval() {
