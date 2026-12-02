@@ -40,6 +40,8 @@ Contiguous frame ranges do not prove that overlapping decodes retained each boun
 
 A worker can negotiate timed requests even when the loaded model returns a placeholder start for every word. An overlap then looks empty and can silently discard text. Reject collapsed multi-word timing at the worker and the receiving parser, while permitting bounded ties among otherwise distinct positions. If timing is unavailable before the first checkpoint, keep live captions through the untimed scheduler; after a checkpoint, use the saved source at Stop. Exercise both cases and keep the exact final word order and PCM in the benchmark oracle.
 
+An earlier first cut helps only if there is enough input to emit it during capture. At EOF before its lookahead completes, a cut made solely to show text sooner can decode the full buffer and then decode its suffix again. Keep the ordinary quiet and size cuts, and check both the request count and the last words for a take ending inside the first cut’s lookahead.
+
 ## A second speech decode can reject otherwise usable speaker labels
 
 The legacy speaker job identified voices but rejected the labels when its speech decode differed from the retained transcript. Even equal text cannot prove that two decodes chose the same word times, especially in repeated speech. Use the word clock from the decode that actually published the transcript, including on finalized WAV replay. Check the original PCM and label receipt, and run both a timed live recording and a disputed-join replay with the legacy path unavailable. An unsupported timing protocol or incomplete timing must still return plain text.

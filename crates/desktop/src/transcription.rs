@@ -1,13 +1,14 @@
 //! Explicit, local speech jobs. A durable manifest is pending until a separately published, immutable result exists. Listing jobs never starts recognition.
 
 use crate::{
-    live_speakers::{ReplayWords, SpeakerSource},
+    live::final_stream,
+    live_speakers::{ReplayEvidence, ReplayWords, SpeakerSource, changed_source},
     retention::{self, RetentionPolicy},
     settings::{DecodeResources, Settings},
     vocabulary::Vocabulary,
 };
 use capture_store::{State, Store, Tail};
-use local_asr::{Cancellation, CrispAsr, DecodeProgress, MODEL_CATALOG, ModelArtifact, ModelKind, SpeakerSegment};
+use local_asr::{Cancellation, CrispAsr, DecodeProgress, MODEL_CATALOG, ModelArtifact, ModelKind, SpeakerSegment, TimedWord};
 
 type ProgressObserver = dyn Fn(JobProgress) + Send + Sync;
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,14 @@ use std::{
 #[cfg(test)]
 #[path = "../tests/speaker/worker.rs"]
 mod speaker_tests;
+
+#[cfg(test)]
+#[path = "../tests/speaker/quiet_finalization.rs"]
+mod quiet_finalization_tests;
+
+// Bound both the per-word allocation overhead and its contents across all windows, including inserted spaces.
+const MAX_STREAM_WORDS: usize = 64 * 1024;
+const MAX_STREAM_WORD_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineSelection {
@@ -1081,7 +1090,7 @@ impl JobStore {
         }
         let mut primary_timing = None;
         let mut used_timed_words = false;
-        let mut replay_words = None;
+        let mut replay = ReplayEvidence::Unchecked;
         let speaker_proof = self.speaker_proof.as_ref().filter(|proof| proof.matches(id));
         let (raw, recovery_warning) = match &manifest.source {
             JobSource::File(_) => {
@@ -1198,7 +1207,15 @@ impl JobStore {
                         && summary.state == State::Completed && summary.tail == Tail::Clean
                         && let Some(observe) = progress
                     {
-                        match self.stream_finalized(&mut recovered, &engine, observe) {
+                        match self.stream_finalized(&mut recovered, observe, source.is_some(), |pcm, want_timing| {
+                            let format = summary.format;
+                            if want_timing {
+                                engine.transcribe_resident_pcm16_with_timing(pcm, format.sample_rate, format.channels)
+                            } else {
+                                engine.transcribe_resident_pcm16(pcm, format.sample_rate, format.channels)
+                                    .map(|text| (text, None))
+                            }.map_err(io::Error::other)
+                        }) {
                             Ok(raw) => raw,
                             Err(_) => {
                                 self.cancellation.check()?;
@@ -1209,8 +1226,9 @@ impl JobStore {
                     } else {
                         None
                     };
-                    if let Some(raw) = streamed {
-                        raw
+                    if let Some(stream) = streamed {
+                        replay = self.checked_replay(take_id, source, stream.words);
+                        stream.text
                     } else {
                         check_take_size(summary)?;
                         // A hard exit can strand this deterministic export. Discovery or a later attempt reclaims it under the same job lock.
@@ -1234,11 +1252,7 @@ impl JobStore {
                             let (raw, words) = engine.transcribe_wav_with_timing(
                                 wav.path(), progress.map(|_| &forward as &(dyn Fn(local_asr::DecodeEvent) + Sync))
                             ).map_err(io::Error::other)?;
-                            if let Some(words) = words
-                                && SpeakerSource::read(&self.root, take_id).is_ok_and(|after| after == source)
-                            {
-                                replay_words = Some(ReplayWords { source, words });
-                            }
+                            replay = self.checked_replay(take_id, Some(source), words);
                             raw
                         } else {
                             match progress {
@@ -1268,7 +1282,7 @@ impl JobStore {
             let published = retention::publish_result_with_status(&self.root, id, policy, unix_now()?, &result)?;
             if published && let Some(proof) = speaker_proof {
                 if used_timed_words { proof.published(id); }
-                if let Some(replay) = replay_words { proof.publish_replay(replay); }
+                proof.publish_replay(replay);
             }
             // Timing is optional metadata for Statistics. A failed metadata update or a crash here must never take a completed transcript away or rerun recognition.
             if manifest.primary_timing.is_none() && primary_timing.is_some() {
@@ -1285,7 +1299,7 @@ impl JobStore {
             publish(&dir, "result.json", &result, false)?;
             if let Some(proof) = speaker_proof {
                 if used_timed_words { proof.published(id); }
-                if let Some(replay) = replay_words { proof.publish_replay(replay); }
+                proof.publish_replay(replay);
             }
         }
         Ok(result)
@@ -1294,23 +1308,61 @@ impl JobStore {
     fn stream_finalized(
         &self,
         take: &mut capture_store::Recovered,
-        decoder: &CrispAsr,
         observe: &ProgressObserver,
-    ) -> io::Result<Option<String>> {
+        want_timing: bool,
+        mut decode_window: impl FnMut(&[i16], bool) -> io::Result<(String, Option<Vec<TimedWord>>)>,
+    ) -> io::Result<Option<FinalStream>> {
         let summary = take.summary();
         let mut raw = String::new();
-        let used = crate::live::final_stream::decode(take, || self.cancellation.check(), |pcm, end| {
+        let mut words = want_timing.then(Vec::new);
+        let mut remaining_word_bytes = MAX_STREAM_WORD_BYTES;
+        let used = final_stream::decode(take, || self.cancellation.check(), |pcm, frames| {
+            let completed = frames.end;
             if pcm.iter().any(|&sample| sample != 0) {
-                let text = decoder.transcribe_resident_pcm16(pcm, summary.format.sample_rate, summary.format.channels)
-                    .map_err(io::Error::other)?;
+                let (text, timing) = decode_window(pcm, words.is_some())?;
                 observe(JobProgress::Caption(text.clone()));
-                if !raw.is_empty() { raw.push(' '); }
-                raw.push_str(text.trim());
+                let joined = !raw.is_empty();
+                let text = text.trim();
+                if let Some(all) = &mut words {
+                    // Valid timed pieces reconstruct exactly this text and its separator. Any missing, invalid, or over-budget window invalidates the optional sequence only.
+                    let bytes = text.len() + usize::from(joined);
+                    let window = timing.filter(|window| window.len() <= MAX_STREAM_WORDS - all.len() && bytes <= remaining_word_bytes)
+                        .and_then(|window| final_stream::offset_words(window, text, frames, summary.format.sample_rate, joined));
+                    match window {
+                        Some(window) => {
+                            remaining_word_bytes -= bytes;
+                            all.extend(window);
+                        }
+                        None => words = None,
+                    }
+                }
+                if joined { raw.push(' '); }
+                raw.push_str(text);
             }
-            observe(JobProgress::Decoder(DecodeProgress { completed: end, total: summary.frames }));
+            observe(JobProgress::Decoder(DecodeProgress { completed, total: summary.frames }));
             Ok(())
         })?;
-        Ok((used && !raw.is_empty()).then_some(raw))
+        Ok((used && !raw.is_empty()).then_some(FinalStream { text: raw, words }))
+    }
+
+    fn checked_replay(
+        &self,
+        take: &str,
+        source: Option<SpeakerSource>,
+        words: Option<Vec<TimedWord>>,
+    ) -> ReplayEvidence {
+        let Some(source) = source else { return ReplayEvidence::Unchecked; };
+        // Check the journal and PCM part identities even if the decoder returned no word timing. A replacement must not become eligible for legacy labeling merely because timing was unavailable.
+        match SpeakerSource::read(&self.root, take) {
+            Ok(after) if after != source => ReplayEvidence::SourceChanged,
+            Ok(_) => match words {
+                Some(words) => ReplayEvidence::Timed(ReplayWords { source, words }),
+                None => ReplayEvidence::Legacy(source),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => ReplayEvidence::SourceChanged,
+            // An indeterminate check cannot authorize fast replay. The legacy path must reverify the original before decoding its export.
+            Err(_) => ReplayEvidence::Legacy(source),
+        }
     }
 
     /// Explicit, read-only recovery from the original journal. A timed-out History window is not permission to recreate its former text.
@@ -1472,16 +1524,32 @@ impl JobStore {
             return Ok(existing);
         }
         self.check_plain(id, plain)?;
+        let mut legacy_source = None;
         if let Some(live) = live {
             let timed = if live.owns_transcript(id) {
                 Some(live.wait(&self.cancellation)?)
-            } else if let Some(take) = id.strip_prefix("take-")
-                && let Some(replay) = live.take_replay(id)
-            {
-                Some(live.label_replay(&self.root, take, replay, &self.cancellation)?)
             } else {
-                live.cancel_and_join();
-                None
+                match live.take_replay(id) {
+                    ReplayEvidence::Timed(replay) => {
+                        let take = id.strip_prefix("take-").ok_or_else(|| invalid("The job does not own this audio source."))?;
+                        Some(live.label_replay(&self.root, take, replay, &self.cancellation)?)
+                    }
+                    ReplayEvidence::SourceChanged => {
+                        live.cancel_and_join();
+                        return Err(changed_source());
+                    }
+                    ReplayEvidence::Legacy(source) => {
+                        live.cancel_and_join();
+                        let take = id.strip_prefix("take-").ok_or_else(|| invalid("The job does not own this audio source."))?;
+                        source.check(&self.root, take)?;
+                        legacy_source = Some(source);
+                        None
+                    }
+                    ReplayEvidence::Unchecked => {
+                        live.cancel_and_join();
+                        None
+                    }
+                }
             };
             if let Some(mut segments) = timed {
                 if !segments.iter().any(|span| span.speaker.is_some()) {
@@ -1516,6 +1584,9 @@ impl JobStore {
                 let mut wav = speaker_temp(&work, ".wav")?;
                 recovered.write_wav(wav.as_file_mut())?;
                 drop(recovered);
+                if let Some(source) = &legacy_source {
+                    source.check(&self.root, take_id)?;
+                }
                 let segments = engine.label_verified_wav_file(
                     File::open(wav.path())?, model, &pinned.file, &plain.raw,
                 ).map_err(io::Error::other)?;
@@ -1603,6 +1674,11 @@ impl JobStore {
             Err(e) => Err(e),
         }
     }
+}
+
+struct FinalStream {
+    text: String,
+    words: Option<Vec<TimedWord>>,
 }
 
 fn check_take_size(summary: capture_store::Summary) -> io::Result<()> {

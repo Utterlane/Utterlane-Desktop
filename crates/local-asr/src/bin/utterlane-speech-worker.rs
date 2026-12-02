@@ -24,7 +24,7 @@ mod ownership;
 
 #[cfg(any(windows, test))]
 mod protocol {
-    use super::speech_protocol::{CAPTIONS, FULL_SOURCE, FULL_TIMING, FULL_TIMING_PROTOCOL, MAX_CAPTION_BYTES, MAX_TIMING_BYTES, OWNED_FRAMES, TIMED_WORD_PROTOCOL};
+    use super::speech_protocol::{CAPTIONS, FULL_SOURCE, FULL_TIMING, MAX_CAPTION_BYTES, MAX_TIMING_BYTES, OWNED_FRAMES, TIMED_WORD_PROTOCOL, supports_optional_timing};
     use std::{
         ffi::{c_char, c_int, c_void},
         io::{self, Read, Write},
@@ -100,7 +100,7 @@ mod protocol {
             || mode & !(FULL_SOURCE | CAPTIONS | OWNED_FRAMES | FULL_TIMING) != 0
             || (captions && version < 2)
             || (ownership && (version < TIMED_WORD_PROTOCOL || mode != OWNED_FRAMES || resampled_count > 192_000))
-            || (full_timing && (!full || version < FULL_TIMING_PROTOCOL))
+            || (full_timing && !supports_optional_timing(version, full))
         {
             return Err(invalid_input(
                 "invalid language length or transcription mode",
@@ -887,7 +887,9 @@ mod windows {
         let version = if api.timed_tokens.is_some()
             && env::var(super::speech_protocol::OWNERSHIP_PROTOCOL_ENV).as_deref() == Ok("2")
         {
-            if env::var(super::speech_protocol::FULL_TIMING_ENV).as_deref() == Ok("1") {
+            if env::var(super::speech_protocol::PCM_TIMING_ENV).as_deref() == Ok("1") {
+                super::speech_protocol::PCM_TIMING_PROTOCOL
+            } else if env::var(super::speech_protocol::FULL_TIMING_ENV).as_deref() == Ok("1") {
                 super::speech_protocol::FULL_TIMING_PROTOCOL
             } else {
                 super::speech_protocol::TIMED_WORD_PROTOCOL
@@ -1020,6 +1022,29 @@ mod tests {
             Ok("oui".into())
         }).unwrap();
         assert_eq!(output, b"READY 5\nWORDS 11\n0:160 3\nouiTEXT 3\noui");
+    }
+
+    #[test]
+    fn pcm_timing_is_optional_and_uses_the_plain_window_mode() {
+        // Quiet final windows can be longer than the 12-second ownership ceiling.
+        let mut bytes = header(208_000, 16_000, 1, 0, 8);
+        bytes.extend([0; 416_000]);
+        assert!(read_request(&mut bytes.as_slice(), 5).is_err());
+        bytes.extend_from_within(..);
+        let mut output = Vec::new();
+        let mut calls = 0;
+        serve(&mut bytes.as_slice(), &mut output, 6, |request, output| {
+            calls += 1;
+            assert!(request.full_timing);
+            assert!(!request.full && !request.captions && request.owned.is_none());
+            assert_eq!(request.pcm.len(), 208_000);
+            if calls == 1 {
+                output.words("0:160 3\noui".into()).map_err(DecodeError::Output)?;
+            }
+            Ok("oui".into())
+        }).unwrap();
+        assert_eq!(output, b"READY 6\nWORDS 11\n0:160 3\nouiTEXT 3\nouiTEXT 3\noui");
+        assert_eq!(calls, 2);
     }
 
     #[test]

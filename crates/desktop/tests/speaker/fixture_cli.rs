@@ -36,6 +36,17 @@ fn main() {
             println!("[00:00:00.100 --> 00:00:00.200]  世界。");
         }
     } else {
+        let executable = env::current_exe().unwrap();
+        let folder = executable.parent().unwrap();
+        let replace = folder.join("replace-audio-path");
+        if let Ok(relative) = fs::read_to_string(&replace) {
+            // The input WAV has already been read. Preserve the old object so the replacement cannot reuse its identity.
+            let source = folder.join(relative);
+            let backup = folder.join(format!("prior-{}", source.file_name().unwrap().display()));
+            fs::rename(&source, &backup).unwrap();
+            fs::copy(&backup, &source).unwrap();
+            fs::remove_file(replace).unwrap();
+        }
         println!("Bonjour. 世界。");
     }
 }

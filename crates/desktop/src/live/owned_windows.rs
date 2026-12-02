@@ -6,9 +6,15 @@ pub(super) struct OwnedWindows {
     pcm: Vec<i16>,
     first: u64,
     owned_start: u64,
-    due: Option<u64>,
+    due: Option<Cut>,
     quiet: u64,
     max_owned: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Cut {
+    end: u64,
+    early_only: bool,
 }
 
 impl OwnedWindows {
@@ -46,14 +52,15 @@ impl OwnedWindows {
             if self.due.is_none() {
                 self.observe(frame.iter().all(|sample| sample.unsigned_abs() < 200));
                 let owned = end - self.owned_start;
-                if owned >= self.max_owned
-                    || (owned >= 3 * rate && self.quiet >= (rate * 3).div_ceil(5))
-                {
-                    self.due = Some(end);
+                let regular_cut = owned >= self.max_owned
+                    || (owned >= 3 * rate && self.quiet >= (rate * 3).div_ceil(5));
+                let early_cut = self.owned_start == 0 && owned >= 5 * rate;
+                if regular_cut || early_cut {
+                    self.due = Some(Cut { end, early_only: !regular_cut });
                 }
             }
-            if let Some(boundary) = self.due.filter(|cut| end >= cut + rate) {
-                self.emit(boundary, emit)?;
+            if let Some(cut) = self.due.filter(|cut| end >= cut.end + rate) {
+                self.emit(cut.end, emit)?;
             }
         }
         Ok(())
@@ -63,8 +70,9 @@ impl OwnedWindows {
         &mut self,
         emit: &mut impl FnMut(u64, Range<u64>, &[i16]) -> io::Result<()>,
     ) -> io::Result<()> {
-        if let Some(boundary) = self.due {
-            self.emit(boundary, emit)?;
+        // A cut scheduled only to show text sooner cannot help after EOF. Keep the original quiet and size cuts.
+        if let Some(cut) = self.due.filter(|cut| !cut.early_only) {
+            self.emit(cut.end, emit)?;
         }
         let end = self.end();
         if self.owned_start < end {
@@ -112,6 +120,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn eof_before_first_lookahead_decodes_the_whole_take_once() {
+        let format = InputFormat { sample_rate: 16_000, channels: 1 };
+        let mut windows = OwnedWindows::new(format).unwrap();
+        let mut pcm = vec![1000; 88_000];
+        pcm[87_999] = 1234;
+        windows.accept(&pcm, &mut |_, _, _| panic!("the first cut still needs lookahead")).unwrap();
+        let mut calls = Vec::new();
+        windows.finish(&mut |start, owned, input| {
+            calls.push((start, owned, input == pcm));
+            Ok(())
+        }).unwrap();
+        assert_eq!(calls, [(0, 0..88_000, true)]);
+    }
+
+    #[test]
+    fn early_authoritative_window_has_context_without_repeating_an_owned_interval() {
+        let mut windows = OwnedWindows::new(InputFormat { sample_rate: 10, channels: 1 }).unwrap();
+        let mut seen = Vec::new();
+        let mut consume = |start, owned, input: &[i16]| {
+            seen.push((start, owned, input.len()));
+            Ok(())
+        };
+        windows.accept(&[1000; 179], &mut consume).unwrap();
+        windows.finish(&mut consume).unwrap();
+        assert_eq!(seen, [(0, 0..50, 60), (40, 50..150, 120), (140, 150..179, 39)]);
+    }
+
+    #[test]
     fn hard_cuts_keep_context_but_only_own_each_frame_once() {
         let format = InputFormat {
             sample_rate: 10,
@@ -131,9 +167,9 @@ mod tests {
         assert_eq!(
             seen,
             vec![
-                (0, 0..100, pcm[..220].to_vec()),
-                (90, 100..200, pcm[180..420].to_vec()),
-                (190, 200..215, pcm[380..].to_vec()),
+                (0, 0..50, pcm[..120].to_vec()),
+                (40, 50..150, pcm[80..320].to_vec()),
+                (140, 150..215, pcm[280..].to_vec()),
             ]
         );
     }

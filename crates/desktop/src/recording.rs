@@ -349,7 +349,7 @@ impl PcmSink {
         if OwnedLive::can_try(&selection) {
             sink.owned_live = Some(OwnedLive::new(selection));
         } else {
-            sink.live = Some(Live::start(selection));
+            sink.live = Some(Live::start_recording(selection));
         }
         Ok(sink)
     }
@@ -515,6 +515,11 @@ impl PcmSink {
     }
 
     fn end_pcm_followers(&mut self) {
+        if let Some(live) = &self.owned_live {
+            live.input_closed();
+        } else if let Some(live) = &self.live {
+            live.monitor.input_closed();
+        }
         if let Some((_, recorder)) = &mut self.active {
             recorder.end_pcm_followers();
         }
@@ -582,6 +587,7 @@ impl RunningTake {
         ended: impl FnOnce(u64, Option<&InputError>) + Send + 'static,
     ) -> io::Result<Self> {
         let live = sink.live_monitor();
+        let closing_live = live.clone();
         let words = sink.words.clone();
         let sink = Arc::new(Mutex::new(sink));
         let writer = Arc::clone(&sink);
@@ -601,7 +607,13 @@ impl RunningTake {
                 );
                 Ok(())
             },
-            ended,
+            move |frames, error| {
+                // Native delivery and queued PCM writes have ended, including the requested Stop tail.
+                if let Some(monitor) = &closing_live {
+                    monitor.input_closed();
+                }
+                ended(frames, error);
+            },
         )
         .map_err(io::Error::other)?;
         // A slow device open or permission prompt is not part of a live take.

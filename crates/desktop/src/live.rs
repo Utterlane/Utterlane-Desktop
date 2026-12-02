@@ -1,7 +1,7 @@
 //! Best-effort local captions on the source frame clock. Only the capture writer publishes recognized text, after a successful journal commit. This worker never owns the recorder or opens a microphone.
 
 use crate::transcription::EngineSelection;
-use local_asr::{AsrError, Cancellation, CrispAsr, DecodeProgress};
+use local_asr::{AsrError, Cancellation, CrispAsr, DecodeProgress, RecordingPriority};
 use std::{
     io,
     sync::{
@@ -88,6 +88,7 @@ struct MonitorState {
     status: Mutex<LiveStatus>,
     draft_seconds_per_frame: Mutex<Option<f64>>,
     selection: Option<EngineSelection>,
+    recording_priority: Option<RecordingPriority>,
     preview_enabled: AtomicBool,
     last_commit_quiet: AtomicBool,
     /// Once a committed join crosses continuous speech, keep only the prefix preceding that join.
@@ -100,8 +101,20 @@ struct MonitorState {
 
 impl LiveMonitor {
     fn new(selection: Option<&EngineSelection>) -> Self {
+        Self::with_recording_priority(selection, None)
+    }
+
+    fn for_recording(selection: &EngineSelection) -> Self {
+        Self::with_recording_priority(Some(selection), Some(RecordingPriority::default()))
+    }
+
+    fn with_recording_priority(
+        selection: Option<&EngineSelection>,
+        recording_priority: Option<RecordingPriority>,
+    ) -> Self {
         Self(Arc::new(MonitorState {
             selection: selection.cloned(),
+            recording_priority,
             preview_enabled: AtomicBool::new(false),
             last_commit_quiet: AtomicBool::new(true),
             unsafe_join: AtomicBool::new(false),
@@ -125,6 +138,12 @@ impl LiveMonitor {
                 error: None,
             }),
         }))
+    }
+
+    pub(crate) fn input_closed(&self) {
+        if let Some(priority) = &self.0.recording_priority {
+            priority.input_closed();
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, LiveStatus> {
@@ -300,6 +319,11 @@ pub(crate) struct Live {
 impl Live {
     pub(crate) fn start(selection: EngineSelection) -> Self {
         let monitor = LiveMonitor::new(Some(&selection));
+        Self::start_with_monitor(selection, monitor, Cancellation::default(), None)
+    }
+
+    pub(crate) fn start_recording(selection: EngineSelection) -> Self {
+        let monitor = LiveMonitor::for_recording(&selection);
         Self::start_with_monitor(selection, monitor, Cancellation::default(), None)
     }
 
@@ -561,8 +585,10 @@ fn recognize(
                 None => engine,
             }
         }
-    };
-    monitor.0.preview_enabled.store(engine.has_resident_session(), Ordering::Relaxed);
+    }
+    .for_recording(monitor.0.recording_priority.clone());
+    let resident = engine.has_resident_session();
+    monitor.0.preview_enabled.store(resident, Ordering::Relaxed);
     if !monitor.stage(LivePhase::Ready) {
         return Ok(());
     }
@@ -574,25 +600,6 @@ fn recognize(
             Err(RecvTimeoutError::Timeout) => {
                 let Some(draft) = drafts.lock().unwrap_or_else(|e| e.into_inner()).take() else { continue };
                 draft
-            }
-        };
-        // A new capture does not wait for the preceding finalizer to reap its decoder.
-        static LIVE_ENGINE: Mutex<()> = Mutex::new(());
-        let _slot = match LIVE_ENGINE.try_lock() {
-            Ok(slot) => slot,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                if results
-                    .send(if window.preview { Outcome::Preview(None) } else { Outcome::Skipped(
-                        window.start,
-                        window.end,
-                        "Another live inference is still running.",
-                    )})
-                    .is_err()
-                {
-                    break;
-                }
-                continue;
             }
         };
         if !monitor.stage(LivePhase::Recognizing) {
@@ -627,10 +634,12 @@ fn recognize(
                     Outcome::Recognized(segment(text), quiet)
                 }
                 Err(AsrError::NoTranscript) => Outcome::Skipped(window.start, window.end, WORDLESS_WINDOW),
+                Err(AsrError::Io("Start live speech CLI", e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    Outcome::Skipped(window.start, window.end, "Another live inference is still running.")
+                }
                 Err(e) => return Err(e),
             }
         };
-        drop(_slot);
         if results.send(outcome).is_err() || !monitor.stage(LivePhase::Ready) {
             break;
         }

@@ -26,6 +26,7 @@ const RATE: u64 = 16_000;
 const HISTORY: usize = 4000; // At least three recognition windows, plus attribution lookahead.
 const LOOKAHEAD_MS: u64 = 300;
 const BRIDGE_LOOKAHEAD_MS: u64 = 1000;
+pub(crate) const MAX_INFERRED_WORD_MS: u64 = 400;
 
 pub(crate) struct SpeakerWord {
     pub(crate) start_ms: u64,
@@ -56,12 +57,12 @@ pub struct LiveSpeakerResult {
     model: PathBuf,
 }
 
-/// Set only by the job that publishes new text with verified timing for this take.
+/// Set only by the job that publishes new text for this take.
 #[derive(Clone, Debug)]
 pub struct LiveSpeakerProof {
     job_id: String,
     published: Arc<AtomicBool>,
-    replay: Arc<Mutex<Option<ReplayWords>>>,
+    replay: Arc<Mutex<ReplayEvidence>>,
 }
 
 impl LiveSpeakerProof {
@@ -75,12 +76,30 @@ impl LiveSpeakerProof {
         }
     }
 
-    pub(crate) fn publish_replay(&self, replay: ReplayWords) {
-        *self
-            .replay
-            .lock()
-            .expect("replay word slot is not poisoned") = Some(replay);
+    pub(crate) fn publish_replay(&self, replay: ReplayEvidence) {
+        if !matches!(replay, ReplayEvidence::Unchecked) {
+            *self
+                .replay
+                .lock()
+                .expect("replay evidence slot is not poisoned") = replay;
+        }
     }
+}
+
+#[derive(Debug, Default)]
+pub(crate) enum ReplayEvidence {
+    #[default]
+    Unchecked,
+    Timed(ReplayWords),
+    Legacy(SpeakerSource),
+    SourceChanged,
+}
+
+pub(crate) fn changed_source() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "The recorded audio changed after speech recognition.",
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -98,12 +117,9 @@ impl SpeakerSource {
         })
     }
 
-    fn check(&self, root: &Path, id: &str) -> io::Result<()> {
+    pub(crate) fn check(&self, root: &Path, id: &str) -> io::Result<()> {
         if &Self::read(root, id)? != self {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "The recorded audio changed after speech recognition.",
-            ));
+            return Err(changed_source());
         }
         Ok(())
     }
@@ -130,6 +146,22 @@ impl Drop for LiveSpeakerResult {
 }
 
 impl LiveSpeakerResult {
+    #[cfg(test)]
+    pub(crate) fn without_worker_for_test(id: &str) -> Self {
+        let (_send, result) = mpsc::channel();
+        Self {
+            result,
+            cancel: Cancellation::default(),
+            proof: LiveSpeakerProof {
+                job_id: id.into(),
+                published: Arc::new(AtomicBool::new(false)),
+                replay: Arc::default(),
+            },
+            worker: None,
+            model: PathBuf::new(),
+        }
+    }
+
     pub fn proof(&self) -> LiveSpeakerProof {
         self.proof.clone()
     }
@@ -138,15 +170,16 @@ impl LiveSpeakerResult {
         self.proof.matches(id) && self.proof.published.load(Ordering::Acquire)
     }
 
-    pub(crate) fn take_replay(&self, id: &str) -> Option<ReplayWords> {
+    pub(crate) fn take_replay(&self, id: &str) -> ReplayEvidence {
         if !self.proof.matches(id) {
-            return None;
+            return ReplayEvidence::Unchecked;
         }
-        self.proof
+        let mut replay = self
+            .proof
             .replay
             .lock()
-            .expect("replay word slot is not poisoned")
-            .take()
+            .expect("replay evidence slot is not poisoned");
+        std::mem::take(&mut *replay)
     }
 
     pub(crate) fn label_replay(
@@ -214,7 +247,7 @@ impl CaptureSpeakers {
                 proof: LiveSpeakerProof {
                     job_id: format!("take-{take_id}"),
                     published: Arc::new(AtomicBool::new(false)),
-                    replay: Arc::new(Mutex::new(None)),
+                    replay: Arc::default(),
                 },
             },
         ))
@@ -389,7 +422,7 @@ pub(crate) fn speaker_words(
             let end_ms = word
                 .end_frame
                 .map(|end| ms(first + u64::from(end)))
-                .unwrap_or_else(|| next_ms.min(start_ms + 400))
+                .unwrap_or_else(|| next_ms.min(start_ms + MAX_INFERRED_WORD_MS))
                 .max(start_ms + 1);
             Some(SpeakerWord {
                 start_ms,
@@ -627,19 +660,8 @@ mod tests {
 
     #[test]
     fn equal_text_cannot_replace_the_take_scoped_publication_proof() {
-        let (_send, result) = mpsc::channel();
-        let proof = LiveSpeakerProof {
-            job_id: "take-expected".into(),
-            published: Arc::new(AtomicBool::new(false)),
-            replay: Arc::new(Mutex::new(None)),
-        };
-        let pending = LiveSpeakerResult {
-            result,
-            cancel: Cancellation::default(),
-            proof: proof.clone(),
-            worker: None,
-            model: PathBuf::new(),
-        };
+        let pending = LiveSpeakerResult::without_worker_for_test("take-expected");
+        let proof = pending.proof();
         assert!(!pending.owns_transcript("take-expected"));
         proof.published("take-unrelated");
         assert!(!pending.owns_transcript("take-expected"));
