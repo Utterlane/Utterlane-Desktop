@@ -456,11 +456,9 @@ impl CrispAsr {
         if codec {
             files.push(worker_path()?);
         }
-        if self.has_resident_session() {
+        if let Some(resident) = &self.resident {
             // The bundled lease may run the selected backend through these images instead of invoking the CLI.
-            files.extend(crate::resident::recovery_inputs(&self.executable).ok_or_else(|| {
-                io::Error::new(ErrorKind::NotFound, "The selected speech worker is unavailable.")
-            })?);
+            files.extend(resident.recovery_inputs());
         }
         Ok((&self.backend, files))
     }

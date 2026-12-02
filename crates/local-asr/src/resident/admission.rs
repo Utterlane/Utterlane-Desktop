@@ -61,6 +61,11 @@ impl Admission {
         self.enabled.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(super) fn pending(&self) -> usize {
+        self.lock().pending.len()
+    }
+
     pub(super) fn close_input(&self, recording: &RecordingPriority) {
         let _state = self.lock();
         if recording.input_open.swap(false, Ordering::AcqRel) {

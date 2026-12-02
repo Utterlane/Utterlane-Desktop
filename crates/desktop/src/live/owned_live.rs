@@ -2,14 +2,15 @@ use super::{
     Live, LiveMonitor, LivePhase, LiveSegment, WORDLESS_WINDOW, owned_seam::WindowText,
     owned_windows::OwnedWindows,
 };
-use crate::transcription::EngineSelection;
+use crate::transcription::{EngineSelection, SpeechInputs};
 use crate::live_speakers::CaptureSpeakers;
 use local_asr::{Cancellation, CrispAsr, TimedWord};
 use std::{
     io::{self, Read},
     ops::Range,
     sync::{
-        atomic::Ordering,
+        Arc,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver},
     },
     thread::{self, JoinHandle},
@@ -25,6 +26,7 @@ pub(crate) struct OwnedLive {
     results: Option<Receiver<SavedResult>>,
     worker: Option<JoinHandle<bool>>,
     pub(crate) speakers: Option<CaptureSpeakers>,
+    speaker_committed: Option<Arc<AtomicU64>>,
 }
 
 enum SavedResult {
@@ -56,6 +58,7 @@ impl OwnedLive {
             results: None,
             worker: None,
             speakers: None,
+            speaker_committed: None,
         }
     }
 
@@ -71,6 +74,7 @@ impl OwnedLive {
         let cancellation = self.cancellation.clone();
         let (send, results) = mpsc::sync_channel(2);
         let speakers = self.speakers.take();
+        self.speaker_committed = speakers.as_ref().map(CaptureSpeakers::committed_watermark);
         match thread::Builder::new()
             .name("utterlane-saved-asr".into())
             .spawn(move || {
@@ -193,6 +197,9 @@ impl OwnedLive {
         }
         let mut status = self.monitor.state();
         status.committed_frames = segment.end_frame;
+        if let Some(committed) = &self.speaker_committed {
+            committed.store(segment.end_frame, Ordering::Release);
+        }
         status.committed_segments += 1;
         if status
             .tentative
@@ -250,13 +257,22 @@ fn read_and_recognize(
     if let Some(language) = selection.language {
         engine = engine.with_language(&language).map_err(io::Error::other)?;
     }
+    let (_, paths) = engine.media_recovery_inputs(false)?;
+    let inputs = SpeechInputs::read(paths)?;
     if !engine.supports_timed_words().map_err(io::Error::other)? {
         send(SavedResult::Untimed(UntimedRecognition(Some(engine))))?;
         return Ok(false);
     }
+    inputs.verify()?;
+    *monitor.0.timed_inputs.lock().unwrap() = Some(inputs.clone());
     let timed = recognize_windows(
         reader, format, windows, monitor, cancellation, speakers,
-        |pcm| engine.transcribe_timed_pcm16(pcm, format.sample_rate, format.channels).map_err(io::Error::other),
+        |pcm| {
+            inputs.verify()?;
+            let words = engine.transcribe_timed_pcm16(pcm, format.sample_rate, format.channels).map_err(io::Error::other)?;
+            inputs.verify()?;
+            Ok(words)
+        },
         |segment| send(SavedResult::Recognized(segment)),
     )?;
     if !timed {
@@ -282,12 +298,15 @@ fn recognize_windows(
     let mut checkpointed = false;
     let mut timing_unavailable = false;
     let mut have_speaker_text = false;
-    let mut send_words = |speaker: &mut Option<CaptureSpeakers>, mut words: Vec<crate::live_speakers::SpeakerWord>| {
+    let mut send_words = |speaker: &mut Option<CaptureSpeakers>, mut words: Vec<crate::live_speakers::SpeakerWord>, boundary| {
         if let Some(first) = words.first_mut() {
             if have_speaker_text {
                 first.text.insert(0, ' ');
             }
             have_speaker_text = true;
+        }
+        for word in &mut words {
+            word.journal_boundary = boundary;
         }
         if speaker.as_ref().is_some_and(|speaker| !speaker.words(words)) {
             speaker.take();
@@ -313,8 +332,10 @@ fn recognize_windows(
         let mut next = WindowText::new(first, owned, decoded);
         if let Some(prior) = previous.take() {
             let mut words = Vec::new();
-            commit(prior.join(&mut next, format.sample_rate, speakers.is_some().then_some(&mut words))?)?;
-            send_words(&mut speakers, words);
+            let segment = prior.join(&mut next, format.sample_rate, speakers.is_some().then_some(&mut words))?;
+            let boundary = segment.end_frame;
+            commit(segment)?;
+            send_words(&mut speakers, words, boundary);
             checkpointed = true;
         }
         // The current hypothesis can paint immediately without launching a second decode.
@@ -333,8 +354,10 @@ fn recognize_windows(
     pass?;
     if let Some(last) = previous {
         let mut words = Vec::new();
-        commit(last.finish(format.sample_rate, speakers.is_some().then_some(&mut words)))?;
-        send_words(&mut speakers, words);
+        let segment = last.finish(format.sample_rate, speakers.is_some().then_some(&mut words));
+        let boundary = segment.end_frame;
+        commit(segment)?;
+        send_words(&mut speakers, words, boundary);
     }
     if let Some(speaker) = speakers {
         speaker.finish();

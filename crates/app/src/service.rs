@@ -1229,6 +1229,8 @@ impl Service {
                         for job in listing.jobs {
                             self.remember_job(job);
                         }
+                        self.import_expiries.extend(listing.import_expiries.into_iter()
+                            .filter(|(_, id)| !self.catalog.contains_key(id)));
                         if let Some((id, reason)) = listing.unavailable.first() {
                             self.notice(format!("{} job receipts unavailable, including {id}: {reason}. Other results remain accessible.",listing.unavailable.len()));
                         }
@@ -1715,7 +1717,9 @@ impl Service {
                     self.speakers_running.remove(&id);
                     let error = match result {
                         Ok(segments) => {
-                            self.advance_release(&id, vec![Confirmation::SpeakersDone]);
+                            if !self.catalog.get(&id).is_some_and(|job| job.one_speaker) {
+                                self.advance_release(&id, vec![Confirmation::SpeakersDone]);
+                            }
                             if !segments.is_empty() {
                                 self.send(Update::SpeakerLabels { id: id.clone(), segments });
                             }
@@ -2757,11 +2761,13 @@ impl Service {
         session_open: bool,
     ) {
         self.history_entries = None;
+        let mut one_speaker = false;
         if let Some(job) = self.catalog.get_mut(&id) {
             if session_open && job.status != JobStatus::Completed {
                 history::observe_completion(&mut self.session_statistics, &self.workspace.root, job, &self.takes, &result.corrected);
             }
             job.status = JobStatus::Completed;
+            one_speaker = job.one_speaker;
         }
         let text_was_disabled = self.refresh_assets(&id, history::now());
         let assets = self.managed.get(&id);
@@ -2770,6 +2776,7 @@ impl Service {
             && assets.is_some_and(|s| s.completed) && text_was_disabled
             && !result.corrected.trim().is_empty();
         if let Some(request) = self.job_speakers.remove(&id)
+            .or_else(|| (has_text && one_speaker).then_some(SpeakerRequest::One))
             && session_open
         {
             if has_text {
@@ -2954,7 +2961,7 @@ impl Service {
         } else {
             (None, None)
         };
-        let handle = MultiTrackTake::start_with_live_recognition(
+        let handle = MultiTrackTake::start_with_speaker_behavior(
             self.root(),
             &id,
             preferences.native_sources(),
@@ -2963,6 +2970,7 @@ impl Service {
             preferences.retention,
             live_text,
             speaker_capture,
+            preferences.one_speaker,
         );
         let handle = match handle {
             Ok(handle) => handle,
@@ -2976,8 +2984,7 @@ impl Service {
                 return Err(e);
             }
         };
-        let speaker_job_eligible = (model_for_speakers.is_some() || preferences.one_speaker)
-            && preferences.retention.text.is_some();
+        let speaker_job_eligible = model_for_speakers.is_some() && preferences.retention.text.is_some();
         match release::register(self.root(),&handle,preferences.keep_audio_tracks,speaker_job_eligible) {
             Ok(key) => { self.release_keys.insert(format!("take-{id}"),key); }
             Err(e) => self.notice(format!("Automatic journal release unavailable: {e}. Recording continues; use recovery to review the source.")),
@@ -3013,9 +3020,7 @@ impl Service {
             }
         }
         if speaker_job_eligible {
-            if preferences.one_speaker {
-                self.job_speakers.insert(format!("take-{id}"), SpeakerRequest::One);
-            } else if let Some(model) = model_for_speakers {
+            if let Some(model) = model_for_speakers {
                 self.job_speakers
                     .insert(format!("take-{id}"), SpeakerRequest::Automatic { model: model.clone(), live: speaker_result });
             }
@@ -3137,13 +3142,20 @@ impl Service {
             Request::FixtureLabelGate(entered, release) => self.label_gate = Some((entered, release)),
             #[cfg(any(test, feature = "workspace-ui"))]
             Request::LabelSpeakers(id) => {
-                let error = match (self.completed_job(&id), self.speaker_model.clone()) {
-                    (Err(e), _) => Some(e.to_string()),
-                    (_, None) => Some("Select a local speaker model before labeling.".into()),
-                    (Ok(_), Some(model)) => {
+                let request = self.completed_job(&id).and_then(|job| {
+                    if job.one_speaker {
+                        Ok(SpeakerRequest::One)
+                    } else {
+                        self.speaker_model.clone().map(|model| SpeakerRequest::Automatic { model, live: None })
+                            .ok_or_else(|| problem("Select a local speaker model before labeling."))
+                    }
+                });
+                let error = match request {
+                    Err(error) => Some(error.to_string()),
+                    Ok(request) => {
                         // A manual click may coincide with an opted-in Meeting pass. Both await the same job-scoped completion.
                         if self.speakers_running.insert(id.clone()) {
-                            self.label_queue.push_back((id.clone(), SpeakerRequest::Automatic { model, live: None }));
+                            self.label_queue.push_back((id.clone(), request));
                         }
                         None
                     }

@@ -66,7 +66,8 @@ impl<'a> SpeakerTimeline<'a> {
             return None;
         }
         let evidence = self.evidence(word.clone());
-        if evidence.overlap >= STRONG_MS || (coarse
+        let overlapping = evidence.overlap >= STRONG_MS || evidence.overlap > evidence.voiced / 2;
+        if overlapping || (coarse
             && evidence
                 .active
                 .iter()
@@ -341,6 +342,15 @@ mod tests {
         let timeline = SpeakerTimeline::new(&rows, 0).unwrap();
         assert_eq!(timeline.direct(10..240, Some(1)), None);
         assert_eq!(timeline.speaker(10..240, Some(1), false), None);
+    }
+
+    #[test]
+    fn a_short_word_with_mostly_overlapping_evidence_stays_unclear() {
+        let overlap = [0.95, 0.65, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let rows = [overlap, overlap, voice(0)];
+        let timeline = SpeakerTimeline::new(&rows, 0).unwrap();
+        assert_eq!(timeline.direct(0..30, Some(1)), None);
+        assert_eq!(timeline.speaker(0..30, Some(1), false), None);
     }
 
     #[test]

@@ -232,6 +232,10 @@ impl Lease {
             .is_some_and(|session| session.protocol >= TIMED_WORD_PROTOCOL))
     }
 
+    pub(super) fn recovery_inputs(&self) -> [PathBuf; 2] {
+        [self.state.paths.worker.clone(), self.state.paths.dll.clone()]
+    }
+
     fn open_session(
         &self,
         model: &Path,
@@ -270,7 +274,7 @@ impl Lease {
         if !ADMISSION.is_enabled() {
             return Err(wait_error(super::cancelled_error()));
         }
-        if slot.as_ref().is_some_and(|session| !session.matches(model, model_file, threads)) {
+        if slot.as_ref().is_some_and(|session| !session.matches(&self.state.paths, model, model_file, threads)) {
             slot.take();
         }
         if slot.is_none() {
@@ -366,10 +370,17 @@ impl Drop for LeaseState {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Paths {
     worker: PathBuf,
     dll: PathBuf,
+}
+
+#[cfg(unix)]
+impl Paths {
+    fn identity(&self) -> io::Result<[FileIdentity; 2]> {
+        Ok([file_identity(&File::open(&self.worker)?)?, file_identity(&File::open(&self.dll)?)?])
+    }
 }
 
 fn paths(engine: &Path) -> Option<Paths> {
@@ -386,10 +397,6 @@ fn paths(engine: &Path) -> Option<Paths> {
     let library_local = if cfg!(windows) { dll == expected } else { dll.parent() == engine.parent() };
     (library_local && dll.is_file() && worker.is_file() && worker.canonicalize().ok()? == worker)
         .then_some(Paths { worker, dll })
-}
-
-pub(super) fn recovery_inputs(engine: &Path) -> Option<[PathBuf; 2]> {
-    paths(engine).map(|paths| [paths.worker, paths.dll])
 }
 
 #[derive(Clone, Copy)]
@@ -485,8 +492,11 @@ fn wav_pcm(file: &mut File) -> io::Result<Option<Pcm>> {
 struct Session {
     child: ChildControl,
     _model: File,
+    paths: Paths,
     #[cfg(unix)]
-    model_identity: (u64, u64, u64, i64, i64),
+    model_identity: FileIdentity,
+    #[cfg(unix)]
+    bundle_identity: [FileIdentity; 2],
     model: PathBuf,
     threads: Option<u16>,
     stdin: ChildStdin,
@@ -504,17 +514,24 @@ enum Event {
 }
 
 #[cfg(unix)]
-fn model_identity(file: &File) -> io::Result<(u64, u64, u64, i64, i64)> {
+type FileIdentity = (u64, u64, u64, i64, i64, i64, i64);
+
+#[cfg(unix)]
+fn file_identity(file: &File) -> io::Result<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
-    file.metadata().map(|m| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+    file.metadata().map(|m| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
 }
 
 impl Session {
-    fn matches(&self, model: &Path, file: &File, threads: Option<u16>) -> bool {
-        if self.model != model || self.threads != threads { return false; }
+    fn matches(&self, paths: &Paths, model: &Path, file: &File, threads: Option<u16>) -> bool {
+        if self.model != model || self.threads != threads || &self.paths != paths {
+            return false;
+        }
         #[cfg(unix)]
         {
-            model_identity(file).is_ok_and(|new| new == self.model_identity)
+            // POSIX can replace a running image or mapped library without changing its pathname.
+            file_identity(file).is_ok_and(|new| new == self.model_identity)
+                && paths.identity().is_ok_and(|new| new == self.bundle_identity)
         }
         #[cfg(not(unix))]
         {
@@ -525,7 +542,7 @@ impl Session {
 
     fn open(paths: &Paths, model: &Path, handle: &File, cancel: &Cancellation, threads: Option<u16>) -> io::Result<Self> {
         #[cfg(unix)]
-        let identity = model_identity(handle)?;
+        let (identity, bundle_identity) = (file_identity(handle)?, paths.identity()?);
         let mut cmd = command(&paths.worker);
         cmd.args([
             paths.dll.as_os_str(),
@@ -566,14 +583,17 @@ impl Session {
             return Err(io::Error::other("Unexpected speech worker handshake"));
         };
         #[cfg(unix)]
-        if model_identity(&File::open(model)?)? != identity {
-            return Err(io::Error::other("The selected model changed during worker startup"));
+        if file_identity(&File::open(model)?)? != identity || paths.identity()? != bundle_identity {
+            return Err(io::Error::other("The selected model or bundle changed during worker startup"));
         }
         Ok(Self {
             child,
             _model: handle.try_clone()?,
+            paths: paths.clone(),
             #[cfg(unix)]
             model_identity: identity,
+            #[cfg(unix)]
+            bundle_identity,
             model: model.to_owned(),
             threads,
             stdin,
@@ -996,8 +1016,8 @@ mod tests {
         let (closed, finished) = mpsc::sync_channel(0);
         let work = thread::spawn(move || {
             let paths = Paths {
+                dll: worker.clone(), // The stalled fixture ignores the library argument.
                 worker,
-                dll: PathBuf::new(),
             };
             let cancel = Cancellation::default();
             let lease = Lease {
@@ -1052,6 +1072,56 @@ mod tests {
         work.join().unwrap();
         assert_eq!(queued.join().unwrap(), io::ErrorKind::Interrupted);
         assert!(CONTROL.lock().unwrap().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a matching resident worker, local catalog weights and approved JFK WAV"]
+    fn active_take_gets_the_next_native_decode_ahead_of_an_older_import() {
+        let _resident = admission_tests::Resident::enabled();
+        let wav = PathBuf::from(std::env::var_os("UTTERLANE_TEST_JFK_WAV").unwrap());
+        let engine = crate::CrispAsr::new(
+            bundled_executable().unwrap(),
+            std::env::var_os("UTTERLANE_TEST_GGUF").unwrap(),
+        ).unwrap();
+        let model = crate::open_gguf(&engine.model).unwrap();
+        let cancel = Cancellation::default();
+        let wait_until_queued = |count| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while ADMISSION.pending() < count {
+                assert!(Instant::now() < deadline, "native request never entered the admission queue");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (done, order) = mpsc::channel();
+        thread::scope(|scope| {
+            let mut in_flight = engine.resident.as_ref().unwrap()
+                .open_session(&engine.model, &model, &cancel, false, None).unwrap().unwrap();
+            let active = engine.clone().for_recording(Some(RecordingPriority::default()));
+            let run = |client: &crate::CrispAsr, name| {
+                let (text, timing) = client.transcribe_wav_with_timing(&wav, None).unwrap();
+                assert!(text.to_lowercase().contains("your country"));
+                assert!(timing.is_some(), "the request must use the native resident path");
+                done.send((name, Instant::now())).unwrap();
+            };
+            let background = &engine;
+            scope.spawn(move || run(background, "import"));
+            wait_until_queued(1);
+            scope.spawn(move || run(&active, "active take"));
+            wait_until_queued(2);
+            let mut input = Input::Wav(crate::open_wav(&wav).unwrap());
+            let pcm = request(&mut input).unwrap().unwrap();
+            let start = Instant::now();
+            let (text, _) = in_flight.slot.as_mut().unwrap().decode(&mut input, pcm, None, &cancel, None, None).unwrap();
+            assert!(String::from_utf8_lossy(&text).to_lowercase().contains("your country"));
+            assert!(order.try_recv().is_err(), "capture must not preempt the in-flight native pass");
+            let released = Instant::now();
+            drop(in_flight);
+            let (first, active_done) = order.recv_timeout(Duration::from_secs(30)).unwrap();
+            let (second, import_done) = order.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!((first, second), ("active take", "import"));
+            eprintln!("In-flight native decode {:.2?}; active result {:.2?} and queued import {:.2?} after admission reopened.",
+                released - start, active_done - released, import_done - released);
+        });
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Private, disposable recognition progress for one verified imported file. The original remains external; only completed ASR windows are recorded here.
 use super::{
-    ImportReference, ImportVersion, Job, JobProgress, JobStatus, JobStore, Manifest, MAX_STREAM_WORD_BYTES, MAX_STREAM_WORDS,
+    ImportReference, JobProgress, JobStore, Manifest, MAX_STREAM_WORD_BYTES, MAX_STREAM_WORDS, SpeechInputs,
     ProgressObserver, WavPcm16, inspect_wav, invalid, is_link, is_wav, lock_job, regular_file,
     sync_dir, unix_now,
 };
@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    path::Path,
     time::Duration,
 };
 
@@ -24,21 +24,30 @@ const RECORD_LIMIT: usize = 64 * 1024;
 const MAX_RECOVERED_LOG: u64 = 64 * 1024 * 1024;
 const INITIAL: [u8; 32] = [0; 32];
 
+#[cfg(feature = "controller-test-fixtures")]
+pub fn write_pending_import_fixture(root: &Path, id: &str, started: u64) -> io::Result<std::path::PathBuf> {
+    let path = JobStore::open(root)?.directory(id)?.join(LOG);
+    let mut file = OpenOptions::new().create_new(true).write(true).open(&path)?;
+    let previous = write_record(&mut file, &Header { binding: [0; 32], started }, INITIAL)?;
+    write_record(&mut file, &Window::<_, Vec<StoredWord>> {
+        frames: 16_000,
+        pcm_sha256: [0; 32],
+        words: "pending synthetic text",
+        timing: None,
+    }, previous)?;
+    file.sync_all()?;
+    Ok(path)
+}
+
 struct Binding {
     digest: [u8; 32],
-    dependencies: Vec<(PathBuf, ImportVersion)>,
+    dependencies: SpeechInputs,
 }
 
 impl Binding {
     fn new(dir: &Path, manifest: &Manifest, engine: &CrispAsr, codec: bool) -> io::Result<Self> {
         let (backend, paths) = engine.media_recovery_inputs(codec)?;
-        let dependencies = paths
-            .into_iter()
-            .map(|path| {
-                let version = stamp(&path)?;
-                Ok((path, version))
-            })
-            .collect::<io::Result<Vec<_>>>()?;
+        let dependencies = SpeechInputs::read(paths)?;
         let context = (
             2_u8, // Includes the actual recognition route contract, not simply the selected model.
             dir.file_name().and_then(|name| name.to_str()),
@@ -58,19 +67,8 @@ impl Binding {
 
     fn verify(&self, source: &ImportReference, file: &File) -> io::Result<()> {
         source.verify(file)?;
-        for (path, expected) in &self.dependencies {
-            if stamp(path)? != *expected {
-                return Err(invalid(
-                    "The import decoder, engine or model changed during recognition.",
-                ));
-            }
-        }
-        Ok(())
+        self.dependencies.verify()
     }
-}
-
-fn stamp(path: &Path) -> io::Result<ImportVersion> {
-    ImportVersion::imported(&regular_file(path)?)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -365,7 +363,11 @@ fn push_words(raw: &mut String, words: &str) {
     }
 }
 
-pub(super) fn sweep(dir: &Path, job: impl FnOnce() -> io::Result<Job>, now: u64) -> io::Result<Option<u64>> {
+pub(super) fn sweep(
+    dir: &Path,
+    policy: impl FnOnce() -> io::Result<Option<RetentionWindow>>,
+    now: u64,
+) -> io::Result<Option<u64>> {
     if !present(&dir.join(LOG))? && !present(&dir.join(REPAIR))? {
         return Ok(None);
     }
@@ -375,11 +377,7 @@ pub(super) fn sweep(dir: &Path, job: impl FnOnce() -> io::Result<Job>, now: u64)
         Err(error) => return Err(error),
     };
     // Re-read retention after obtaining the writer's lock: a retry may just have narrowed consent or finished.
-    let job = job()?;
-    let retention = (job.status == JobStatus::Pending)
-        .then(|| job.retention.and_then(|policy| policy.text))
-        .flatten();
-    retire_stale(dir, retention, now)
+    retire_stale(dir, policy()?, now)
 }
 
 pub(super) fn clear(dir: &Path) -> io::Result<()> {

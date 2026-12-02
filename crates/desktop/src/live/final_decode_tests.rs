@@ -68,6 +68,7 @@ fn final_decode_requires_ordered_commits_and_checks_the_real_stereo_tail() {
             checked_joins: true,
             quiet_join_ms: DEFAULT_QUIET_JOIN_MS,
             timestamp_owned: false,
+            timed_inputs: None,
         };
         let verified = proof.verified_live(&mut take).unwrap();
         assert_eq!(verified.as_ref().map(|value| value.text.as_str()), expected, "{id}");
@@ -139,8 +140,10 @@ fn timestamp_ownership_requires_complete_eof_and_accepts_a_decoded_empty_window(
         language: None,
         resources: Default::default(),
     };
+    std::fs::write(&selection.model, b"GGUF fixture").unwrap();
     let monitor = LiveMonitor::new(Some(&selection));
     monitor.0.timestamp_owned.store(true, Ordering::Relaxed);
+    *monitor.0.timed_inputs.lock().unwrap() = Some(SpeechInputs::read(vec![selection.model.clone()]).unwrap());
     {
         let mut state = monitor.state();
         state.phase = LivePhase::Stopped;
@@ -158,4 +161,7 @@ fn timestamp_ownership_requires_complete_eof_and_accepts_a_decoded_empty_window(
     let verified = proof.verified_live(&mut take).unwrap().unwrap();
     assert_eq!(verified.text, "last words");
     assert!(verified.tail.is_empty());
+    assert!(proof.matches(root.path(), "owned", &selection));
+    std::fs::write(&selection.model, b"GGUF replacement at the same path").unwrap();
+    assert!(!proof.matches(root.path(), "owned", &selection), "a new model cannot inherit old timed text");
 }

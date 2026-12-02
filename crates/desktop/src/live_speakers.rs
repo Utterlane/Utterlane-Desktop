@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     thread,
@@ -32,6 +32,7 @@ pub(crate) struct SpeakerWord {
     pub(crate) start_ms: u64,
     pub(crate) end_ms: u64,
     pub(crate) text: String,
+    pub(crate) journal_boundary: u64,
 }
 
 enum Request {
@@ -47,6 +48,7 @@ pub struct CaptureSpeakers {
     resampler: Resampler,
     source_end: u64,
     finished: bool,
+    committed: Arc<AtomicU64>,
 }
 
 pub struct LiveSpeakerResult {
@@ -56,12 +58,14 @@ pub struct LiveSpeakerResult {
     worker: Option<thread::JoinHandle<()>>,
     model: PathBuf,
     caption: Arc<Mutex<Option<LiveSpeakerCaption>>>,
+    committed: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Debug)]
 pub struct LiveSpeakerCaption {
     pub speaker: Option<u8>,
     pub text: String,
+    journal_boundary: u64,
 }
 
 /// Set only by the job that publishes new text for this take.
@@ -167,12 +171,15 @@ impl LiveSpeakerResult {
             worker: None,
             model: PathBuf::new(),
             caption: Arc::default(),
+            committed: Arc::default(),
         }
     }
 
     /// Only settled attribution from already-committed words. Never wait for speaker inference or queue text for the UI.
     pub fn caption(&self) -> Option<LiveSpeakerCaption> {
-        self.caption.lock().ok()?.clone()
+        self.caption.lock().ok()?.as_ref()
+            .filter(|caption| caption.journal_boundary <= self.committed.load(Ordering::Acquire))
+            .cloned()
     }
 
     pub fn proof(&self) -> LiveSpeakerProof {
@@ -230,6 +237,22 @@ impl LiveSpeakerResult {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn pending_speaker_text_is_not_visible_before_its_journal_commit() {
+    let result = LiveSpeakerResult::without_worker_for_test("take-pending");
+    *result.caption.lock().unwrap() = Some(LiveSpeakerCaption {
+        speaker: Some(2),
+        text: "pending words".into(),
+        journal_boundary: 320,
+    });
+    assert!(result.caption().is_none());
+    result.committed.store(319, Ordering::Release);
+    assert!(result.caption().is_none());
+    result.committed.store(320, Ordering::Release);
+    assert_eq!(result.caption().unwrap().text, "pending words");
+}
+
 impl CaptureSpeakers {
     pub fn start(take_id: &str, model: PathBuf) -> Option<(Self, LiveSpeakerResult)> {
         let worker = bundled_speaker_stream()?;
@@ -240,6 +263,7 @@ impl CaptureSpeakers {
         let worker_model = model.clone();
         let caption = Arc::new(Mutex::new(None));
         let worker_caption = Arc::clone(&caption);
+        let committed = Arc::new(AtomicU64::new(0));
         let worker = thread::Builder::new()
             .name("utterlane-live-speakers".into())
             .spawn(move || {
@@ -253,6 +277,7 @@ impl CaptureSpeakers {
                 resampler: Resampler::default(),
                 source_end: 0,
                 finished: false,
+                committed: Arc::clone(&committed),
             },
             LiveSpeakerResult {
                 result,
@@ -260,6 +285,7 @@ impl CaptureSpeakers {
                 worker: Some(worker),
                 model,
                 caption,
+                committed,
                 proof: LiveSpeakerProof {
                     job_id: format!("take-{take_id}"),
                     published: Arc::new(AtomicBool::new(false)),
@@ -267,6 +293,10 @@ impl CaptureSpeakers {
                 },
             },
         ))
+    }
+
+    pub(crate) fn committed_watermark(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.committed)
     }
 
     /// ASR reads back context to reconcile words; Sortformer already owns that history.
@@ -468,6 +498,7 @@ pub(crate) fn speaker_words(
                 start_ms,
                 end_ms,
                 text: piece.to_owned(),
+                journal_boundary: 0,
             })
         })
         .collect()
@@ -567,12 +598,17 @@ impl Attribution {
             });
             if lexical && self.caption.is_some() {
                 // Live display uses direct evidence only. A replay may justify additional context-based labels.
-                let preview = caption.get_or_insert_with(|| LiveSpeakerCaption { speaker: direct, text: String::new() });
+                let preview = caption.get_or_insert_with(|| LiveSpeakerCaption {
+                    speaker: direct,
+                    text: String::new(),
+                    journal_boundary: word.journal_boundary,
+                });
                 if preview.speaker != direct {
                     preview.speaker = direct;
                     preview.text.clear();
                 }
                 preview.text.push_str(&word.text);
+                preview.journal_boundary = preview.journal_boundary.max(word.journal_boundary);
             }
             let start_ms = self
                 .spans
@@ -682,6 +718,7 @@ mod tests {
             resampler: Resampler::default(),
             source_end: 0,
             finished: false,
+            committed: Arc::default(),
         };
         let format = InputFormat {
             sample_rate: 16_000,

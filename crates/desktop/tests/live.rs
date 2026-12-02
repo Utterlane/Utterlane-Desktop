@@ -565,6 +565,7 @@ fn streaming_meeting_labels(replay: bool, repetitions: usize) -> io::Result<()> 
     let mut fed = 0;
     let mut first_plain = None;
     let mut first_label = None;
+    let mut first_excerpt = None;
     for block in pcm.chunks(640) {
         fed += block.len();
         if !replay {
@@ -577,8 +578,11 @@ fn streaming_meeting_labels(replay: bool, repetitions: usize) -> io::Result<()> 
                 first_plain = Some(start.elapsed());
             }
         }
-        if first_label.is_none() && speakers.caption().is_some_and(|caption| caption.speaker.is_some()) {
+        if first_label.is_none()
+            && let Some(caption) = speakers.caption().filter(|caption| caption.speaker.is_some())
+        {
             first_label = Some(start.elapsed());
+            first_excerpt = Some(caption.text);
         }
     }
     let stopped = Instant::now();
@@ -624,25 +628,33 @@ fn streaming_meeting_labels(replay: bool, repetitions: usize) -> io::Result<()> 
     } else {
         let mut durations = [[0_u64; 9]; 2];
         let mut interval_durations = [0; 2];
+        let mut returns = Vec::new();
         for repetition in 0..repetitions {
             let offset = repetition as u64 * period;
             // These cores are inside the two separately identified source excerpts. They do not use ASR words or model output to define the reference.
             for (voice, (start, end)) in [(800, 3900), (6800, 9500)].into_iter().enumerate() {
                 let (start, end) = (offset + start, offset + end);
                 interval_durations[voice] += end - start;
+                let mut channels = [0; 9];
                 for span in &labels {
                     let covered = end.min(span.end_ms).saturating_sub(start.max(span.start_ms));
-                    durations[voice][usize::from(span.speaker.unwrap_or(0))] += covered;
+                    channels[usize::from(span.speaker.unwrap_or(0))] += covered;
                 }
+                for (total, observed) in durations[voice].iter_mut().zip(channels) {
+                    *total += observed;
+                }
+                returns.push((voice, start..end, channels));
             }
         }
         let stable = durations.map(|counts| (1..=8).max_by_key(|&channel| counts[channel]).unwrap());
         eprintln!("Returning voices: core ms={interval_durations:?}, label ms by channel (0 = unclear)={durations:?}, mapping={stable:?}");
         assert_ne!(stable[0], stable[1], "{turns:?}");
-        for voice in 0..2 {
-            assert!(durations[voice][stable[voice]] * 2 > interval_durations[voice], "{turns:?}");
+        for (voice, interval, channels) in returns {
+            assert!(channels[stable[voice]] * 2 > interval.end - interval.start,
+                "voice {voice} did not retain the same label in {interval:?}: {turns:?}");
         }
         assert!(first_plain.is_some() && first_label.is_some(), "no recognized text or labels during capture");
+        assert!(plain.raw.contains(first_excerpt.as_deref().unwrap()), "the live annotation must carry words from this transcript");
     }
     let mut frames = 0;
     Store::open(root.path())?.recover("meeting")?.visit(|record| {

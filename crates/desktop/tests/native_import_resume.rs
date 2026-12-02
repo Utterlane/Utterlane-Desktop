@@ -4,7 +4,7 @@
 use local_asr::Cancellation;
 use sha2::{Digest, Sha256};
 use std::{
-    env, fs, io,
+    env, fs, io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc},
     time::{Duration, Instant},
@@ -145,5 +145,80 @@ fn labels_a_codec_import_using_retained_same_decode_words() -> io::Result<()> {
     assert_eq!(fs::read(source)?, original);
     restarted.delete_transcript(&job.id)?;
     assert!(!timing.exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "run in a private bundle without a codec helper, with the pinned speech and speaker models"]
+fn labels_a_short_wav_only_import_with_the_controller_background_gate() -> io::Result<()> {
+    assert!(!local_asr::media::worker_available()?);
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("two-excerpts.wav");
+    let pcm = approved_two_voice_pcm()?;
+    let mut wav = include_bytes!("fixtures/jfk-inaugural-1961-ask-what.wav")[..44].to_vec();
+    wav[4..8].copy_from_slice(&(pcm.len() as u32 + 36).to_le_bytes());
+    wav[40..44].copy_from_slice(&(pcm.len() as u32).to_le_bytes());
+    wav.extend(pcm);
+    fs::write(&source, wav)?;
+    label_after_removing_the_speech_model(root.path(), &source, 0)
+}
+
+#[test]
+#[ignore = "requires a native FFmpeg bundle, pinned models, and the approved public multi-speaker fixture"]
+fn labels_a_compressed_import_beyond_the_legacy_five_minute_limit() -> io::Result<()> {
+    assert!(local_asr::media::worker_available()?);
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("late-voices.m4a");
+    let pcm = approved_two_voice_pcm()?;
+    let mut output = fs::File::create_new(&source)?;
+    local_asr::media::encode_m4a(&mut output, 16_000, 1, |sink| {
+        let second = [0; 32_000];
+        for _ in 0..303 {
+            sink.write_all(&second)?;
+        }
+        sink.write_all(&pcm)
+    })?;
+    drop(output);
+    label_after_removing_the_speech_model(root.path(), &source, 300_000)
+}
+
+fn approved_two_voice_pcm() -> io::Result<Vec<u8>> {
+    let wav = fs::read(input("UTTERLANE_TEST_SPEAKERS_WAV"))?;
+    assert_eq!(format!("{:x}", Sha256::digest(&wav)), "89df66bf07244cdb967d5dea8c944f0920bc0ade2bb429a9c602947ea102784c");
+    let data = wav.windows(4).position(|bytes| bytes == b"data").unwrap() + 8;
+    let mut pcm = wav[data + 520_000..data + 664_000].to_vec();
+    pcm.extend([0; 54_400]);
+    pcm.extend_from_slice(&wav[data + 880_000..]);
+    Ok(pcm)
+}
+
+fn label_after_removing_the_speech_model(root: &Path, source: &Path, minimum_start_ms: u64) -> io::Result<()> {
+    let original = fs::read(source)?;
+    local_asr::resident::enable();
+    let model = root.join("selected.gguf");
+    fs::hard_link(input("UTTERLANE_TEST_GGUF"), &model)?;
+    let selection = EngineSelection {
+        executable: input("UTTERLANE_TEST_CRISPASR"),
+        model: model.clone(),
+        language: Some("en".into()),
+        resources: Default::default(),
+    };
+    let policy = Settings::default().retention_policy();
+    let jobs = JobStore::open(root)?.with_background_gate(Arc::new(AtomicBool::new(false)), true);
+    let job = jobs.enqueue_file_with_retention(source, &selection, policy)?;
+    let started = Instant::now();
+    let plain = jobs.run_with_retention(&job.id, &Vocabulary::new(&[]).unwrap(), policy)?;
+    let plain_time = started.elapsed();
+    local_asr::resident::shutdown();
+    fs::remove_file(model)?;
+    let jobs = JobStore::open(root)?;
+    let labeling = Instant::now();
+    let labels = jobs.run_speaker_labels(&job.id, &input("UTTERLANE_TEST_SPEAKER_GGUF"), &plain)?;
+    assert!(labels.iter().all(|span| span.start_ms >= minimum_start_ms), "{labels:?}");
+    assert_eq!(labels.iter().filter_map(|s| s.speaker).collect::<std::collections::BTreeSet<_>>().len(), 2, "{labels:?}");
+    assert_eq!(jobs.speaker_labels(&job.id, &plain)?, Some(labels));
+    assert_eq!(jobs.result(&job.id)?, Some(plain));
+    assert_eq!(fs::read(source)?, original);
+    eprintln!("Verified native label-only replay beyond {minimum_start_ms} ms: plain {plain_time:.2?}, labels {:.2?}.", labeling.elapsed());
     Ok(())
 }

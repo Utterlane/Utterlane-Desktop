@@ -97,6 +97,7 @@ struct MonitorState {
     timestamp_owned: AtomicBool,
     timestamp_eof: AtomicBool,
     timestamp_cancel: Mutex<Option<Cancellation>>,
+    timed_inputs: Mutex<Option<crate::transcription::SpeechInputs>>,
 }
 
 impl LiveMonitor {
@@ -122,6 +123,7 @@ impl LiveMonitor {
             timestamp_owned: AtomicBool::new(false),
             timestamp_eof: AtomicBool::new(false),
             timestamp_cancel: Mutex::new(None),
+            timed_inputs: Mutex::new(None),
             draft_seconds_per_frame: Mutex::new(None),
             status: Mutex::new(LiveStatus {
                 phase: LivePhase::Preparing,

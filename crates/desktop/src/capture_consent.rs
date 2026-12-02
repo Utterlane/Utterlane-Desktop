@@ -83,13 +83,19 @@ fn present_policy<'de, D: Deserializer<'de>>(
 
 /// `None` is reserved for standalone legacy captures and valid v1 groups. Missing new-format evidence or an unreadable existing group must not authorize the current settings.
 pub fn read(root: &Path, take_id: &str) -> io::Result<Option<RetentionPolicy>> {
-    Ok(snapshot(root, take_id)?.map(|(policy, _)| policy))
+    Ok(snapshot(root, take_id)?.map(|capture| capture.policy))
+}
+
+pub(crate) struct CaptureConsent {
+    pub(crate) policy: RetentionPolicy,
+    pub(crate) language: Option<String>,
+    pub(crate) one_speaker: bool,
 }
 
 pub(crate) fn snapshot(
     root: &Path,
     take_id: &str,
-) -> io::Result<Option<(RetentionPolicy, Option<String>)>> {
+) -> io::Result<Option<CaptureConsent>> {
     if !(1..=100).contains(&take_id.len())
         || !take_id
             .bytes()
@@ -129,7 +135,7 @@ pub(crate) fn snapshot(
     match (evidence.version, evidence.retention) {
         (1, None) if !versioned_id(group) => Ok(None),
         (2, Some(policy)) if group == take_id && versioned_id(group) => {
-            Ok(Some((policy, receipt.language)))
+            Ok(Some(CaptureConsent { policy, language: receipt.language, one_speaker: receipt.one_speaker }))
         }
         _ => Err(damaged()),
     }
