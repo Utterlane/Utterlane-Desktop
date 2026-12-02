@@ -418,6 +418,14 @@ impl CrispAsr {
         self.transcribe_with_timing(Input::Wav(open_wav(path.as_ref())?), events, false)
     }
 
+    pub fn transcribe_open_wav_with_timing(
+        &self,
+        file: File,
+        events: Option<EventObserver<'_>>,
+    ) -> Result<(String, Option<Vec<TimedWord>>), AsrError> {
+        self.transcribe_with_timing(Input::Wav(validate_wav(file)?), events, false)
+    }
+
     fn transcribe_with_timing(
         &self,
         input: Input<'_>,
@@ -482,6 +490,16 @@ impl CrispAsr {
     ) -> Result<String, AsrError> {
         let header = pcm_header(samples.len(), sample_rate, channels)?;
         self.transcribe(Input::Pcm { header, samples })
+    }
+
+    pub fn transcribe_pcm16_with_timing(
+        &self,
+        samples: &[i16],
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<(String, Option<Vec<TimedWord>>), AsrError> {
+        let header = pcm_header(samples.len(), sample_rate, channels)?;
+        self.transcribe_with_timing(Input::Pcm { header, samples }, None, false)
     }
 
     /// Like [`Self::transcribe_pcm16`], with best-effort events from that same decode attempt.

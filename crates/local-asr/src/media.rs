@@ -1,6 +1,6 @@
 //! Desktop imports use the packaged FFmpeg worker. Its stdin is the already verified, seekable file, not a pathname or a URL. Its stdout contains only mono PCM16LE at 16 kHz.
 use super::{
-    AsrError, Cancellation, CrispAsr, Input, OwnedChild, SpeakerSegment, command, local_selection,
+    AsrError, Cancellation, CrispAsr, Input, OwnedChild, SpeakerSegment, TimedWord, command, local_selection,
     open_gguf, pcm_header,
 };
 use sha2::{Digest, Sha256};
@@ -426,6 +426,25 @@ pub enum MediaResumeOutcome {
     PrefixMismatch,
 }
 
+/// Consume the exact decoded PCM clock used by media recognition and check the codec's EOF status.
+pub fn visit_pcm16(
+    file: File,
+    cancellation: &Cancellation,
+    mut visit: impl FnMut(&[i16]) -> io::Result<()> + Send,
+) -> Result<(), AsrError> {
+    decode(file, cancellation, |pcm| visit(pcm).map_err(|error| AsrError::Io("Read import audio", error)))
+}
+
+pub fn hash_pcm16(digest: &mut Sha256, window: &[i16]) {
+    let mut bytes = [0; 4096];
+    for block in window.chunks(bytes.len() / 2) {
+        for (pair, sample) in bytes.chunks_exact_mut(2).zip(block) {
+            pair.copy_from_slice(&sample.to_le_bytes());
+        }
+        digest.update(&bytes[..2 * block.len()]);
+    }
+}
+
 impl CrispAsr {
     /// Validated selection paths and resolved backend used to bind application-owned import checkpoints.
     pub fn media_recovery_inputs(&self, codec: bool) -> io::Result<(&str, Vec<PathBuf>)> {
@@ -450,7 +469,8 @@ impl CrispAsr {
         &self,
         file: File,
         mut resume: Option<MediaCheckpoint>,
-        mut commit: impl FnMut(MediaCheckpoint, &str) -> io::Result<()> + Send,
+        want_timing: bool,
+        mut commit: impl FnMut(MediaCheckpoint, &str, Option<Vec<TimedWord>>) -> io::Result<()> + Send,
     ) -> Result<MediaResumeOutcome, AsrError> {
         self.wait_for_background()?;
         let mut frames = 0u64;
@@ -460,13 +480,7 @@ impl CrispAsr {
             self.wait_for_background()?;
             self.cancellation.check().map_err(|e| AsrError::Io("Decode audio", e))?;
             frames += window.len() as u64;
-            let mut bytes = [0; 4096];
-            for block in window.chunks(bytes.len() / 2) {
-                for (pair, sample) in bytes.chunks_exact_mut(2).zip(block) {
-                    pair.copy_from_slice(&sample.to_le_bytes());
-                }
-                digest.update(&bytes[..2 * block.len()]);
-            }
+            hash_pcm16(&mut digest, window);
             if resume.is_some_and(|checkpoint| frames < checkpoint.frames) {
                 return Ok(());
             }
@@ -478,9 +492,17 @@ impl CrispAsr {
                 }
                 return Ok(());
             }
-            let words = self.recognize_media_window(window)?;
+            let (words, timing) = if want_timing && window.iter().any(|&sample| sample != 0) {
+                match self.transcribe_pcm16_with_timing(window, PLAYBACK_PCM_RATE, 1) {
+                    Ok(result) => result,
+                    Err(AsrError::NoTranscript) => (String::new(), None),
+                    Err(error) => return Err(error),
+                }
+            } else {
+                (self.recognize_media_window(window)?, None)
+            };
             self.cancellation.check().map_err(|e| AsrError::Io("Decode audio", e))?;
-            commit(checkpoint, &words).map_err(|e| AsrError::Io("Commit import recognition", e))
+            commit(checkpoint, &words, timing).map_err(|e| AsrError::Io("Commit import recognition", e))
         });
         if mismatch {
             return Ok(MediaResumeOutcome::PrefixMismatch);

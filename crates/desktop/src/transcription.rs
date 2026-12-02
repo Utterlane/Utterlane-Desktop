@@ -26,6 +26,7 @@ use std::{
 #[path = "../tests/speaker/worker.rs"]
 mod speaker_tests;
 mod import_recovery;
+pub(crate) use import_recovery::ImportTiming;
 
 #[cfg(test)]
 #[path = "../tests/speaker/quiet_finalization.rs"]
@@ -1135,6 +1136,7 @@ impl JobStore {
             }
         }
         let mut primary_timing = None;
+        let mut import_timing = None;
         let mut used_timed_words = false;
         let mut replay = ReplayEvidence::Unchecked;
         let speaker_proof = self.speaker_proof.as_ref().filter(|proof| proof.matches(id));
@@ -1147,10 +1149,11 @@ impl JobStore {
                 } else {
                     None
                 };
-                let words = import_recovery::transcribe(
+                let recognized = import_recovery::transcribe(
                     self, &dir, &manifest, &original, checkpoint_window, progress,
                 )?;
-                (words, None)
+                import_timing = recognized.timing;
+                (recognized.text, None)
             }
             JobSource::Take(_) if matches!(session_model, Some((_, SessionAudio::RetainedPrimary))) => {
                 // Only track zero belongs to the primary recognition route. Recheck the receipt and expiry at use, even if the detail view is stale.
@@ -1320,7 +1323,7 @@ impl JobStore {
         if let Some(version) = damaged {
             replace_damaged_result(&dir, version, &result)?;
         } else if let Some(policy) = manifest.retention {
-            let published = retention::publish_result_with_status(&self.root, id, policy, unix_now()?, &result)?;
+            let published = retention::publish_text_payload(&self.root, id, policy, unix_now()?, &result, import_timing.as_ref())?;
             if published && let Some(proof) = speaker_proof {
                 if used_timed_words { proof.published(id); }
                 proof.publish_replay(replay);
@@ -1611,6 +1614,34 @@ impl JobStore {
             }
         }
         let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+        if let Some(original) = manifest.import_reference()
+            && local_asr::speaker_stream::bundled_speaker_stream().is_some()
+            && let Some(file) = retention::retained_text_file(&self.root, id, unix_now()?)?
+        {
+            #[derive(Deserialize)]
+            struct Evidence {
+                raw: String,
+                import_timing: Option<ImportTiming>,
+            }
+            let Evidence { raw, import_timing } = serde_json::from_reader(io::BufReader::new(file))?;
+            if raw != plain.raw {
+                return Err(invalid("Import timing is not for the retained plain transcript."));
+            }
+            if let Some(timing) = import_timing {
+                let mut segments = timing.label(&original, &plain.raw, speaker_model, &self.cancellation)?;
+                if !segments.iter().any(|span| span.speaker.is_some()) {
+                    return Ok(Vec::new());
+                }
+                for segment in &mut segments {
+                    segment.text = segment.text.trim().to_owned();
+                }
+                let receipt = SpeakerReceipt::from_segments(id, &segments);
+                if receipt.restore(id, &plain.raw)? != segments {
+                    return Err(invalid("The timed speaker evidence does not match the retained transcript."));
+                }
+                return self.publish_speaker_segments(id, plain, &dir, receipt, segments);
+            }
+        }
         let work = dir.join("speaker-work");
         private_directory(&work)?;
         clear_speaker_scratch(&work)?;

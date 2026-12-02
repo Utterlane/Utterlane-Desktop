@@ -393,6 +393,29 @@ fn push_replay(
     Ok(())
 }
 
+pub(crate) fn label_import_pcm(
+    model: &Path,
+    cancel: &Cancellation,
+    format: InputFormat,
+    frames: u64,
+    words: &[TimedWord],
+    input: impl FnOnce(&mut (dyn FnMut(&[i16]) -> io::Result<()> + Send)) -> io::Result<()>,
+) -> io::Result<Vec<SpeakerSegment>> {
+    let worker = bundled_speaker_stream().ok_or_else(unavailable)?;
+    let (pin, mut stream) = open_stream(&worker, model, cancel)?;
+    let mut attribution = Attribution::default();
+    let mut words = speaker_words(words, 0, frames, format.sample_rate).into_iter().peekable();
+    let mut resampler = Resampler::default();
+    input(&mut |pcm| {
+        cancel.check()?;
+        let mono = resampler.accept(format, pcm);
+        push_replay(&mut attribution, &mut stream, &mono, &mut words)
+    })?;
+    push_replay(&mut attribution, &mut stream, &resampler.finish(), &mut words)?;
+    attribution.pending.extend(words);
+    attribution.finish(&mut stream, &pin)
+}
+
 pub(crate) fn speaker_words(
     words: &[TimedWord],
     first: u64,

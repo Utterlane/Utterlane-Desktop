@@ -497,6 +497,17 @@ pub(crate) fn publish_result_with_status(
     now: u64,
     result: &JobResult,
 ) -> io::Result<bool> {
+    publish_text_payload(root, id, policy, now, result, None)
+}
+
+pub(crate) fn publish_text_payload(
+    root: &Path,
+    id: &str,
+    policy: RetentionPolicy,
+    now: u64,
+    result: &JobResult,
+    import_timing: Option<&crate::transcription::ImportTiming>,
+) -> io::Result<bool> {
     let dir = managed_dir(root, id)?;
     policy.validate()?;
     let policy = if id.starts_with("file-") { policy.for_import() } else { policy };
@@ -539,7 +550,14 @@ pub(crate) fn publish_result_with_status(
     }
     let publish = if keep_text {
         payload(&dir, "text.part", &dir.join("text.json"), |file| {
-            serde_json::to_writer(file, result)?;
+            #[derive(Serialize)]
+            struct Payload<'a> {
+                #[serde(flatten)]
+                result: &'a JobResult,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                import_timing: Option<&'a crate::transcription::ImportTiming>,
+            }
+            serde_json::to_writer(file, &Payload { result, import_timing })?;
             Ok(ArchiveOutcome::Stored)
         })? == ArchiveOutcome::Stored
     } else {
@@ -641,6 +659,12 @@ pub fn status_with_consent(root: &Path, id: &str, now: u64) -> io::Result<Option
 }
 
 pub fn read_text(root: &Path, id: &str, now: u64) -> io::Result<Option<JobResult>> {
+    retained_text_file(root, id, now)?
+        .map(|file| serde_json::from_reader(io::BufReader::new(file)).map_err(io::Error::from))
+        .transpose()
+}
+
+pub(crate) fn retained_text_file(root: &Path, id: &str, now: u64) -> io::Result<Option<File>> {
     let dir = managed_dir(root, id)?;
     let Some(r) = completed_receipt(&dir, id)? else {
         return Ok(None);
@@ -649,9 +673,7 @@ pub fn read_text(root: &Path, id: &str, now: u64) -> io::Result<Option<JobResult
     if !r.has_text(&dir, now)? {
         return Ok(None);
     }
-    Ok(Some(serde_json::from_reader(io::BufReader::new(
-        File::open(path)?,
-    ))?))
+    Ok(Some(File::open(path)?))
 }
 
 pub fn open_audio(root: &Path, id: &str, track: u16, now: u64) -> io::Result<Option<File>> {
