@@ -670,7 +670,6 @@ pub(crate) fn run_with_platform(
     if let Err(e) = service.stop(false) {
         service.notice(e);
     }
-    #[cfg(windows)]
     local_asr::resident::shutdown();
     drop(service.finalizer.take());
     let _ = finalizer.join();
@@ -1266,9 +1265,7 @@ impl Service {
         match Settings::load(self.root()) {
             Ok(settings) => {
                 self.settings = settings;
-                #[cfg(windows)]
                 local_asr::resident::select(self.settings.engine.is_none().then(|| self.settings.model.clone()).flatten());
-                #[cfg(windows)]
                 local_asr::resident::set_idle_minutes(self.settings.speech_model_idle());
                 self.writable = true;
             }
@@ -1393,12 +1390,10 @@ impl Service {
             // Retire all presses and confirmations made under the previous binding.
             self.capture_generation = self.capture_generation.wrapping_add(1);
         }
-        #[cfg(windows)]
         if self.settings.engine != next.engine || self.settings.model != next.model {
             local_asr::resident::select(next.engine.is_none().then(|| next.model.clone()).flatten());
         }
         self.settings = next;
-        #[cfg(windows)]
         local_asr::resident::set_idle_minutes(self.settings.speech_model_idle());
         self.publish_options();
         self.publish_capture();
@@ -2481,7 +2476,6 @@ impl Service {
                 });
             }
         }
-        #[cfg(windows)]
         local_asr::resident::maintain(
             self.capture.is_some() || self.finalizing > 0 || !self.running.is_empty() || !self.waiting.is_empty(),
         );
@@ -2725,10 +2719,7 @@ impl Service {
         let expiry = self.expiries.first().into_iter().chain(self.import_expiries.first()).min().map(|(end, _)| {
             Duration::from_secs(end.saturating_sub(history::now()).min(30))
         });
-        #[cfg(windows)]
-        return expiry.into_iter().chain(local_asr::resident::next_idle_check()).min();
-        #[cfg(not(windows))]
-        expiry
+        expiry.into_iter().chain(local_asr::resident::next_idle_check()).min()
     }
 }
 

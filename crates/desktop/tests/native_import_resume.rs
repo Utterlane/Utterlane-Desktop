@@ -123,10 +123,27 @@ fn labels_a_codec_import_using_retained_same_decode_words() -> io::Result<()> {
     // Remove only the test-owned hard link. The original model remains available by its real path.
     fs::remove_file(model)?;
     let restarted = JobStore::open(root.path())?;
-    let labels = restarted.run_speaker_labels(&job.id, &input("UTTERLANE_TEST_SPEAKER_GGUF"), &plain)?;
+    let timing = root.path().join("transcription-jobs").join(&job.id).join("retention-v1/import-timing.json");
+    let evidence = fs::read(&timing)?;
+    let speaker = input("UTTERLANE_TEST_SPEAKER_GGUF");
+    fs::write(&timing, b"{truncated")?;
+    assert!(restarted.run_speaker_labels(&job.id, &speaker, &plain).is_err());
+    assert_eq!(restarted.result(&job.id)?, Some(plain.clone()));
+    assert!(restarted.speaker_labels(&job.id, &plain)?.is_none());
+    let mut collapsed: serde_json::Value = serde_json::from_slice(&evidence)?;
+    for word in collapsed["words"].as_array_mut().unwrap() {
+        word[0] = 0.into();
+    }
+    fs::write(&timing, serde_json::to_vec(&collapsed)?)?;
+    assert!(restarted.run_speaker_labels(&job.id, &speaker, &plain).is_err());
+    assert_eq!(restarted.result(&job.id)?, Some(plain.clone()));
+    fs::write(&timing, evidence)?;
+    let labels = restarted.run_speaker_labels(&job.id, &speaker, &plain)?;
     assert!(labels.iter().filter_map(|segment| segment.speaker).collect::<std::collections::BTreeSet<_>>().len() >= 2);
     assert_eq!(restarted.speaker_labels(&job.id, &plain)?, Some(labels));
     assert_eq!(restarted.result(&job.id)?, Some(plain));
     assert_eq!(fs::read(source)?, original);
+    restarted.delete_transcript(&job.id)?;
+    assert!(!timing.exists());
     Ok(())
 }

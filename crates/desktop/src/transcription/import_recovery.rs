@@ -21,6 +21,7 @@ use std::{
 const LOG: &str = "import-prefix-v1";
 const REPAIR: &str = "import-prefix-v1.part";
 const RECORD_LIMIT: usize = 64 * 1024;
+const MAX_RECOVERED_LOG: u64 = 64 * 1024 * 1024;
 const INITIAL: [u8; 32] = [0; 32];
 
 struct Binding {
@@ -39,6 +40,7 @@ impl Binding {
             })
             .collect::<io::Result<Vec<_>>>()?;
         let context = (
+            2_u8, // Includes the actual recognition route contract, not simply the selected model.
             dir.file_name().and_then(|name| name.to_str()),
             &manifest.source,
             &manifest.import_version,
@@ -138,6 +140,7 @@ struct Prefix<'a> {
     log: Option<File>,
     checksum: [u8; 32],
     writable: bool,
+    log_bytes: u64,
     checkpoint: Option<MediaCheckpoint>,
     raw: String,
     words: Option<Vec<StoredWord>>,
@@ -145,7 +148,7 @@ struct Prefix<'a> {
 
 impl<'a> Prefix<'a> {
     /// The caller holds the job lock through recovery, append, result publication and cleanup.
-    fn open(dir: &'a Path, binding: &Binding, retention: RetentionWindow, max_window_frames: u64, timing: bool) -> io::Result<Self> {
+    fn open(dir: &'a Path, binding: &Binding, retention: RetentionWindow, max_window_frames: u64, timing: bool, cancel: &Cancellation) -> io::Result<Self> {
         remove(&dir.join(REPAIR))?;
         let now = unix_now()?;
         let mut prefix = Self {
@@ -158,6 +161,7 @@ impl<'a> Prefix<'a> {
             log: None,
             checksum: INITIAL,
             writable: true,
+            log_bytes: 0,
             checkpoint: None,
             raw: String::new(),
             words: timing.then(Vec::new),
@@ -169,6 +173,11 @@ impl<'a> Prefix<'a> {
             Err(error) => return Err(error),
         };
         let size = file.metadata()?.len();
+        if size > MAX_RECOVERED_LOG {
+            drop(file);
+            clear(dir)?;
+            return Ok(prefix);
+        }
         let mut reader = BufReader::new(file);
         let header = read_record::<Header>(&mut reader, &mut prefix.checksum)?;
         let Some(header) = header
@@ -183,6 +192,7 @@ impl<'a> Prefix<'a> {
         let mut end = reader.stream_position()?;
         let mut frames = 0;
         loop {
+            cancel.check()?;
             let mut checksum = prefix.checksum;
             let Some(window) = read_record::<Window<String, Vec<StoredWord>>>(&mut reader, &mut checksum)? else {
                 break;
@@ -203,6 +213,7 @@ impl<'a> Prefix<'a> {
         if end != size {
             repair(dir, end)?;
         }
+        prefix.log_bytes = end;
         prefix.log = Some(OpenOptions::new().append(true).open(path)?);
         Ok(prefix)
     }
@@ -262,11 +273,18 @@ impl<'a> Prefix<'a> {
             self.checksum = write_record(&mut log, &self.header, INITIAL)?;
             log.sync_all()?;
             sync_dir(self.dir)?;
+            self.log_bytes = log.metadata()?.len();
             self.log = Some(log);
+        }
+        let next = self.log_bytes + bytes.len() as u64 + 36;
+        if next > MAX_RECOVERED_LOG {
+            return Err(invalid("Import checkpoint journal reached its size limit."));
         }
         let log = self.log.as_mut().expect("opened prefix log");
         self.checksum = write_record_bytes(log, &bytes, self.checksum)?;
-        log.sync_data()
+        log.sync_data()?;
+        self.log_bytes = next;
+        Ok(())
     }
 
     fn result(self, clock: ImportClock) -> Recognition {
@@ -290,6 +308,7 @@ impl ImportTiming {
         let rate = self.clock.rate();
         if self.words.len() > MAX_STREAM_WORDS || plain.len() > MAX_STREAM_WORD_BYTES
             || !(8_000..=384_000).contains(&rate)
+            || (self.words.len() > 1 && self.words.first().map(|word| word.0) == self.words.last().map(|word| word.0))
         {
             return Err(invalid("Invalid import word clock."));
         }
@@ -424,9 +443,13 @@ pub(super) fn transcribe(
             }
             file.rewind()?;
             clear(dir)?;
-            let engine = store.engine(&manifest.selection, false)?;
+            // Only admit a short bounded whole-file request to the shared decoder. Long continuous WAVs use the independent CLI.
+            file.rewind()?;
+            let wav = inspect_wav(&mut file)?;
+            let bounded = wav.as_ref().is_some_and(|wav| wav.frames <= 18 * u64::from(wav.format.sample_rate));
+            let engine = store.engine(&manifest.selection, bounded)?;
             if retention.is_some() && engine.has_resident_session()
-                && let Some(wav) = inspect_wav(&mut file)?
+                && let Some(wav) = wav
             {
                 file.rewind()?;
                 let observe = |event| {
@@ -466,9 +489,12 @@ pub(super) fn transcribe(
         let engine = store.engine(&manifest.selection, true)?;
         if let Some(retention) = retention
             && let Ok(binding) = Binding::new(dir, manifest, &engine, true)
+            && let Some(mut prefix) = open_checkpoint(
+                dir, &binding, retention, 30 * u64::from(media::PLAYBACK_PCM_RATE),
+                engine.has_resident_session(), &store.cancellation,
+            )?
         {
-            let want_timing = engine.has_resident_session();
-            let mut prefix = Prefix::open(dir, &binding, retention, 30 * u64::from(media::PLAYBACK_PCM_RATE), want_timing)?;
+            let want_timing = prefix.words.is_some();
             let resume = prefix.checkpoint;
             let mut recognized_suffix = false;
             let outcome =
@@ -479,13 +505,13 @@ pub(super) fn transcribe(
                     report_progress(progress, checkpoint.frames, media::PLAYBACK_PCM_RATE);
                     Ok(())
                 });
+            let fallback = matches!(&outcome, Err(AsrError::Io("Use resident import decoder", error)) if error.kind() == io::ErrorKind::Unsupported);
             let eligible = prefix.eligible()?;
-            if !eligible || matches!(outcome, Ok(MediaResumeOutcome::PrefixMismatch)) {
+            if !eligible || fallback || matches!(outcome, Ok(MediaResumeOutcome::PrefixMismatch)) {
                 prefix.forget()?;
             }
-            let outcome = outcome.map_err(io::Error::other)?;
             binding.verify(original, &file)?;
-            if outcome == MediaResumeOutcome::Completed && (eligible || resume.is_none()) {
+            if !fallback && outcome.map_err(io::Error::other)? == MediaResumeOutcome::Completed && (eligible || resume.is_none()) {
                 if let Some(resume) = resume.filter(|_| !recognized_suffix) {
                     // This includes retries with no suffix; completeness still required a successful codec exit.
                     report_progress(progress, resume.frames, media::PLAYBACK_PCM_RATE);
@@ -507,6 +533,19 @@ pub(super) fn transcribe(
         }
         .map(Recognition::plain).map_err(io::Error::other)
     })
+}
+
+fn open_checkpoint<'a>(
+    dir: &'a Path, binding: &Binding, retention: RetentionWindow, max_window_frames: u64, timing: bool, cancel: &Cancellation,
+) -> io::Result<Option<Prefix<'a>>> {
+    match Prefix::open(dir, binding, retention, max_window_frames, timing, cancel) {
+        Ok(prefix) => Ok(Some(prefix)),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Err(error),
+        Err(_) => {
+            cancel.check()?;
+            Ok(None)
+        }
+    }
 }
 
 fn wav_windows(file: &mut File, wav: &WavPcm16, store: &JobStore) -> io::Result<Option<Vec<u64>>> {
@@ -548,7 +587,9 @@ fn transcribe_wav_prefix(
 ) -> io::Result<Option<Recognition>> {
     let max_frames = windows.iter().copied().zip(std::iter::once(0).chain(windows.iter().copied()))
         .map(|(end, start)| end - start).max().expect("nonempty WAV plan");
-    let mut prefix = Prefix::open(dir, &binding, retention, max_frames, engine.has_resident_session())?;
+    let Some(mut prefix) = open_checkpoint(dir, &binding, retention, max_frames, engine.has_resident_session(), &store.cancellation)? else {
+        return Ok(None);
+    };
     let resume = prefix.checkpoint;
     if resume.is_some_and(|checkpoint| !windows.contains(&checkpoint.frames)) {
         prefix.forget()?;
@@ -579,14 +620,14 @@ fn transcribe_wav_prefix(
         let (words, timing) = if samples.iter().all(|&sample| sample == 0) {
             (String::new(), None)
         } else {
-            let result = if prefix.words.is_some() {
-                engine.transcribe_pcm16_with_timing(&samples, format.sample_rate, format.channels)
-            } else {
-                engine.transcribe_pcm16(&samples, format.sample_rate, format.channels).map(|text| (text, None))
-            };
+            let result = engine.transcribe_import_pcm16(&samples, format.sample_rate, format.channels, prefix.words.is_some());
             match result {
                 Ok(result) => result,
                 Err(AsrError::NoTranscript) => (String::new(), None),
+                Err(AsrError::Io("Use resident import decoder", error)) if error.kind() == io::ErrorKind::Unsupported => {
+                    prefix.forget()?;
+                    return Ok(None);
+                }
                 Err(error) => return Err(io::Error::other(error)),
             }
         };

@@ -209,7 +209,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("utterlane [--data-dir DIR] [--startup] [--no-tray] [--no-shortcuts]");
         return Ok(());
     }
-    #[cfg(windows)]
     local_asr::resident::enable();
     iced::daemon(move || App::boot(&options), App::update, App::view)
         .title(App::title)

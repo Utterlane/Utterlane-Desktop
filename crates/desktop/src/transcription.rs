@@ -1323,7 +1323,11 @@ impl JobStore {
         if let Some(version) = damaged {
             replace_damaged_result(&dir, version, &result)?;
         } else if let Some(policy) = manifest.retention {
-            let published = retention::publish_text_payload(&self.root, id, policy, unix_now()?, &result, import_timing.as_ref())?;
+            let now = unix_now()?;
+            let published = retention::publish_result_with_status(&self.root, id, policy, now, &result)?;
+            if published && let Some(timing) = import_timing.as_ref() {
+                let _ = retention::publish_import_timing(&self.root, id, now, timing);
+            }
             if published && let Some(proof) = speaker_proof {
                 if used_timed_words { proof.published(id); }
                 proof.publish_replay(replay);
@@ -1615,32 +1619,23 @@ impl JobStore {
         }
         let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
         if let Some(original) = manifest.import_reference()
-            && local_asr::speaker_stream::bundled_speaker_stream().is_some()
-            && let Some(file) = retention::retained_text_file(&self.root, id, unix_now()?)?
+            && let Some(timing) = retention::read_import_timing(&self.root, id, unix_now()?)?
         {
-            #[derive(Deserialize)]
-            struct Evidence {
-                raw: String,
-                import_timing: Option<ImportTiming>,
+            if local_asr::speaker_stream::bundled_speaker_stream().is_none() {
+                return Err(invalid("The streaming speaker worker is required for this import's verified word clock."));
             }
-            let Evidence { raw, import_timing } = serde_json::from_reader(io::BufReader::new(file))?;
-            if raw != plain.raw {
-                return Err(invalid("Import timing is not for the retained plain transcript."));
+            let mut segments = timing.label(&original, &plain.raw, speaker_model, &self.cancellation)?;
+            if !segments.iter().any(|span| span.speaker.is_some()) {
+                return Ok(Vec::new());
             }
-            if let Some(timing) = import_timing {
-                let mut segments = timing.label(&original, &plain.raw, speaker_model, &self.cancellation)?;
-                if !segments.iter().any(|span| span.speaker.is_some()) {
-                    return Ok(Vec::new());
-                }
-                for segment in &mut segments {
-                    segment.text = segment.text.trim().to_owned();
-                }
-                let receipt = SpeakerReceipt::from_segments(id, &segments);
-                if receipt.restore(id, &plain.raw)? != segments {
-                    return Err(invalid("The timed speaker evidence does not match the retained transcript."));
-                }
-                return self.publish_speaker_segments(id, plain, &dir, receipt, segments);
+            for segment in &mut segments {
+                segment.text = segment.text.trim().to_owned();
             }
+            let receipt = SpeakerReceipt::from_segments(id, &segments);
+            if receipt.restore(id, &plain.raw)? != segments {
+                return Err(invalid("The timed speaker evidence does not match the retained transcript."));
+            }
+            return self.publish_speaker_segments(id, plain, &dir, receipt, segments);
         }
         let work = dir.join("speaker-work");
         private_directory(&work)?;

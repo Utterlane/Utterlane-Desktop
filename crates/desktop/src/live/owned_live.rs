@@ -36,20 +36,12 @@ pub(crate) struct UntimedRecognition(Option<CrispAsr>);
 
 impl OwnedLive {
     pub(crate) fn can_try(selection: &EngineSelection) -> bool {
-        #[cfg(windows)]
-        {
-            selection.resources.processors.is_none_or(|count| count <= 1)
-                && local_asr::resident::available()
-                && local_asr::bundled_executable().is_some_and(|bundled| {
-                    selection.executable == bundled
-                        || selection.executable.canonicalize().is_ok_and(|selected| selected == bundled)
-                })
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = selection;
-            false
-        }
+        selection.resources.processors.is_none_or(|count| count <= 1)
+            && local_asr::resident::available()
+            && local_asr::bundled_executable().is_some_and(|bundled| {
+                selection.executable == bundled
+                    || selection.executable.canonicalize().is_ok_and(|selected| selected == bundled)
+            })
     }
 
     pub(crate) fn new(selection: EngineSelection) -> Self {

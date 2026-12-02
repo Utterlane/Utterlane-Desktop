@@ -14,11 +14,9 @@ use std::{
 
 mod catalog;
 pub mod media;
-#[cfg(windows)]
 pub mod resident;
 mod speaker;
 pub mod speaker_stream;
-#[cfg(windows)]
 mod speech_protocol;
 pub use catalog::{MODEL_CATALOG, ModelArtifact, ModelKind};
 pub use speaker::SpeakerSegment;
@@ -39,7 +37,6 @@ impl Cancellation {
             let _gate = self.0.spawn_gate.lock().unwrap_or_else(|e| e.into_inner());
             self.0.cancelled.store(true, Ordering::Release);
         }
-        #[cfg(windows)]
         resident::wake_cancelled_requests();
     }
 
@@ -66,14 +63,12 @@ impl Cancellation {
 /// One recording's resident-decoder priority. Clones share a one-way input-close transition.
 #[derive(Clone, Debug)]
 pub struct RecordingPriority {
-    #[cfg(windows)]
     input_open: Arc<AtomicBool>,
 }
 
 impl Default for RecordingPriority {
     fn default() -> Self {
         Self {
-            #[cfg(windows)]
             input_open: Arc::new(AtomicBool::new(true)),
         }
     }
@@ -82,11 +77,9 @@ impl Default for RecordingPriority {
 impl RecordingPriority {
     /// Call when the recorder has finished its tail and closed input, before waiting for recognition to drain.
     pub fn input_closed(&self) {
-        #[cfg(windows)]
         resident::close_recording_input(self);
     }
 
-    #[cfg(windows)]
     fn is_open(&self) -> bool {
         self.input_open.load(Ordering::Acquire)
     }
@@ -173,7 +166,6 @@ pub struct CrispAsr {
     threads: Option<u16>,
     processors: Option<u16>,
     live: bool,
-    #[cfg(windows)]
     resident: Option<resident::Lease>,
 }
 
@@ -184,6 +176,7 @@ enum DecodeRoute {
     AllowCli,
     Resident,
     Draft,
+    ImportResident,
 }
 
 /// Completed work reported by the decoder itself. Indivisible passes may report no intermediate slices.
@@ -225,7 +218,6 @@ enum DecodeObserver<'a> {
     Events(EventObserver<'a>),
     FullTiming {
         events: Option<EventObserver<'a>>,
-        #[cfg(windows)]
         words: &'a std::sync::Mutex<Option<Vec<TimedWord>>>,
     },
 }
@@ -243,7 +235,6 @@ impl<'a> DecodeObserver<'a> {
         }
     }
 
-    #[cfg(windows)]
     fn captions(self) -> Option<EventObserver<'a>> {
         match self {
             Self::Progress(_) => None,
@@ -318,7 +309,6 @@ impl CrispAsr {
     pub fn with_resources(mut self, threads: Option<u16>, processors: Option<u16>) -> Self {
         self.threads = threads.filter(|value| *value > 0);
         self.processors = processors.filter(|value| *value > 0);
-        #[cfg(windows)]
         if self.processors.is_some_and(|value| value > 1) {
             // The single-context resident interface cannot honor CLI processor fan-out.
             self.resident = None;
@@ -345,7 +335,6 @@ impl CrispAsr {
             .arg(&model);
         let (_, diagnostic) = run(command, Input::None, "model probe", &cancellation)?;
         let backend = speech_backend(&diagnostic, &model)?.to_owned();
-        #[cfg(windows)]
         let resident = resident::Lease::for_engine(&executable, &backend);
         Ok(Self {
             cancellation,
@@ -357,7 +346,6 @@ impl CrispAsr {
             live: false,
             threads: None,
             processors: None,
-            #[cfg(windows)]
             resident,
         })
     }
@@ -415,7 +403,7 @@ impl CrispAsr {
         path: impl AsRef<Path>,
         events: Option<EventObserver<'_>>,
     ) -> Result<(String, Option<Vec<TimedWord>>), AsrError> {
-        self.transcribe_with_timing(Input::Wav(open_wav(path.as_ref())?), events, false)
+        self.transcribe_with_timing(Input::Wav(open_wav(path.as_ref())?), events, DecodeRoute::AllowCli)
     }
 
     pub fn transcribe_open_wav_with_timing(
@@ -423,30 +411,25 @@ impl CrispAsr {
         file: File,
         events: Option<EventObserver<'_>>,
     ) -> Result<(String, Option<Vec<TimedWord>>), AsrError> {
-        self.transcribe_with_timing(Input::Wav(validate_wav(file)?), events, false)
+        self.transcribe_with_timing(Input::Wav(validate_wav(file)?), events, DecodeRoute::AllowCli)
     }
 
     fn transcribe_with_timing(
         &self,
         input: Input<'_>,
         events: Option<EventObserver<'_>>,
-        resident_only: bool,
+        route: DecodeRoute,
     ) -> Result<(String, Option<Vec<TimedWord>>), AsrError> {
-        #[cfg(windows)]
         let words = std::sync::Mutex::new(None);
         let text = self.transcribe_inner(
             input,
             Some(DecodeObserver::FullTiming {
                 events,
-                #[cfg(windows)]
                 words: &words,
             }),
-            if resident_only { DecodeRoute::Resident } else { DecodeRoute::AllowCli },
+            route,
         )?;
-        #[cfg(windows)]
         let timing = words.into_inner().expect("speech timings receiver is not poisoned");
-        #[cfg(not(windows))]
-        let timing = None;
         Ok((text, timing))
     }
 
@@ -492,14 +475,22 @@ impl CrispAsr {
         self.transcribe(Input::Pcm { header, samples })
     }
 
-    pub fn transcribe_pcm16_with_timing(
+    /// A recoverable prefix must not mix text from the resident and CLI routes.
+    pub fn transcribe_import_pcm16(
         &self,
         samples: &[i16],
         sample_rate: u32,
         channels: u16,
+        want_timing: bool,
     ) -> Result<(String, Option<Vec<TimedWord>>), AsrError> {
         let header = pcm_header(samples.len(), sample_rate, channels)?;
-        self.transcribe_with_timing(Input::Pcm { header, samples }, None, false)
+        let input = Input::Pcm { header, samples };
+        let route = if self.has_resident_session() { DecodeRoute::ImportResident } else { DecodeRoute::AllowCli };
+        if want_timing {
+            self.transcribe_with_timing(input, None, route)
+        } else {
+            self.transcribe_inner(input, None, route).map(|text| (text, None))
+        }
     }
 
     /// Like [`Self::transcribe_pcm16`], with best-effort events from that same decode attempt.
@@ -520,15 +511,11 @@ impl CrispAsr {
 
     /// Whether preview requests can reuse the bundled model rather than starting a fresh CLI each time.
     pub fn has_resident_session(&self) -> bool {
-        #[cfg(windows)]
-        { self.resident.is_some() }
-        #[cfg(not(windows))]
-        false
+        self.resident.is_some()
     }
 
     /// Ask the installed worker for its negotiated capability before sending any live audio. Call only off the capture path; a cold worker may load the model here.
     pub fn supports_timed_words(&self) -> Result<bool, AsrError> {
-        #[cfg(windows)]
         if let Some(resident) = &self.resident {
             let model_file = open_gguf(&self.model)?;
             return resident.supports_timed_words(&self.model, &model_file, &self.cancellation, self.threads);
@@ -556,7 +543,7 @@ impl CrispAsr {
         channels: u16,
     ) -> Result<(String, Option<Vec<TimedWord>>), AsrError> {
         let header = pcm_header(samples.len(), sample_rate, channels)?;
-        self.transcribe_with_timing(Input::Pcm { header, samples }, None, true)
+        self.transcribe_with_timing(Input::Pcm { header, samples }, None, DecodeRoute::Resident)
     }
 
     /// Decode one contextual window and return verified word starts on the source frame clock.
@@ -567,7 +554,6 @@ impl CrispAsr {
         sample_rate: u32,
         channels: u16,
     ) -> Result<Option<Vec<TimedWord>>, AsrError> {
-        #[cfg(windows)]
         if let Some(resident) = &self.resident {
             let header = pcm_header(samples.len(), sample_rate, channels)?;
             let frames = samples.len() / usize::from(channels);
@@ -582,7 +568,6 @@ impl CrispAsr {
             )?;
             return Ok(result.and_then(|text| parse_timed_words(&text, frames as u32).ok()));
         }
-        let _ = (samples, sample_rate, channels);
         Ok(None)
     }
 
@@ -599,9 +584,7 @@ impl CrispAsr {
         self.wait_for_background()?;
         // Recheck after settings selection: a removed model must never turn into a registry lookup or cached substitute. Windows also holds a read-sharing handle throughout inference.
         let _selected_model = open_gguf(&self.model)?;
-        #[cfg(windows)]
         let mut input = input;
-        #[cfg(windows)]
         if let Some(resident) = &self.resident {
             if let Some(text) = resident.transcribe(
                 &self.model, &_selected_model, &mut input, self.language.as_deref(),
@@ -614,6 +597,9 @@ impl CrispAsr {
             }
         }
         if route != DecodeRoute::AllowCli {
+            if route == DecodeRoute::ImportResident {
+                return Err(AsrError::Io("Use resident import decoder", io::ErrorKind::Unsupported.into()));
+            }
             return Err(AsrError::NoTranscript);
         }
         // A failed resident handshake can fall back here on the same call. Apply the single live CLI limit at launch, not when selecting the resident route.
@@ -647,24 +633,18 @@ impl CrispAsr {
     /// Associate this worker's durable requests with a recording until its input closes.
     pub fn for_recording(mut self, priority: Option<RecordingPriority>) -> Self {
         self.live = true;
-        #[cfg(windows)]
         if let Some(resident) = &mut self.resident {
             resident.recording = priority;
         }
-        #[cfg(not(windows))]
-        let _ = (&mut self, priority);
         self
     }
 
     /// Background imports cannot hold the resident decoder used by live speech across a transcription window.
     pub fn for_background(mut self, paused: Arc<std::sync::atomic::AtomicBool>, reuse_resident: bool) -> Self {
         self.background_paused = Some(paused);
-        #[cfg(windows)]
         if !reuse_resident {
             self.resident = None;
         }
-        #[cfg(not(windows))]
-        let _ = reuse_resident;
         self
     }
 
@@ -704,7 +684,6 @@ pub struct TimedWord {
     pub text: String,
 }
 
-#[cfg(windows)]
 fn parse_timed_words(mut data: &str, frames: u32) -> io::Result<Vec<TimedWord>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid timed word frame");
     let mut words = Vec::new();
@@ -733,7 +712,7 @@ fn parse_timed_words(mut data: &str, frames: u32) -> io::Result<Vec<TimedWord>> 
     Ok(words)
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[test]
 fn older_workers_cannot_claim_ownership_with_collapsed_timing() {
     assert!(parse_timed_words("0 5\nfirst0 7\n second", 16_000).is_err());
@@ -741,7 +720,7 @@ fn older_workers_cannot_claim_ownership_with_collapsed_timing() {
     assert!(parse_timed_words("", 16_000).unwrap().is_empty());
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[test]
 fn native_word_end_is_optional_and_bounded_by_the_pcm_clock() {
     let words = parse_timed_words("0:1600 3\none1600:99999 4\n two3200 6\n three", 9600).unwrap();

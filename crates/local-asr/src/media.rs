@@ -457,9 +457,10 @@ impl CrispAsr {
             files.push(worker_path()?);
         }
         if self.has_resident_session() {
-            // The bundled Windows lease runs the selected backend through these program images instead of necessarily invoking the CLI.
-            files.push(self.executable.with_file_name("utterlane-speech-worker.exe"));
-            files.push(self.executable.with_file_name("crispasr.dll"));
+            // The bundled lease may run the selected backend through these images instead of invoking the CLI.
+            files.extend(crate::resident::recovery_inputs(&self.executable).ok_or_else(|| {
+                io::Error::new(ErrorKind::NotFound, "The selected speech worker is unavailable.")
+            })?);
         }
         Ok((&self.backend, files))
     }
@@ -492,14 +493,14 @@ impl CrispAsr {
                 }
                 return Ok(());
             }
-            let (words, timing) = if want_timing && window.iter().any(|&sample| sample != 0) {
-                match self.transcribe_pcm16_with_timing(window, PLAYBACK_PCM_RATE, 1) {
+            let (words, timing) = if window.iter().any(|&sample| sample != 0) {
+                match self.transcribe_import_pcm16(window, PLAYBACK_PCM_RATE, 1, want_timing) {
                     Ok(result) => result,
                     Err(AsrError::NoTranscript) => (String::new(), None),
                     Err(error) => return Err(error),
                 }
             } else {
-                (self.recognize_media_window(window)?, None)
+                (String::new(), None)
             };
             self.cancellation.check().map_err(|e| AsrError::Io("Decode audio", e))?;
             commit(checkpoint, &words, timing).map_err(|e| AsrError::Io("Commit import recognition", e))
