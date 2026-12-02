@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Adapt the pinned CrispASR Sortformer source without modifying its checkout."""
 
 import pathlib

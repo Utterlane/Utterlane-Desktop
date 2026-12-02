@@ -38,6 +38,10 @@ fn default_quiet_join_ms() -> u16 {
 }
 
 impl StoppedLiveCoverage {
+    pub(crate) fn is_timed(&self) -> bool {
+        self.timestamp_owned
+    }
+
     pub fn from_stop(
         root: &Path,
         id: &str,

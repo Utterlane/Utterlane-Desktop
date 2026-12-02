@@ -4,6 +4,8 @@
 pub(super) const CAPTION_PROTOCOL_ENV: &str = "UTTERLANE_SPEECH_CAPTION_PROTOCOL";
 #[cfg(windows)]
 pub(super) const OWNERSHIP_PROTOCOL_ENV: &str = "UTTERLANE_SPEECH_OWNERSHIP_PROTOCOL";
+#[cfg(windows)]
+pub(super) const WORD_ENDS_ENV: &str = "UTTERLANE_SPEECH_WORD_ENDS";
 pub(super) const TIMED_WORD_PROTOCOL: u8 = 4;
 pub(super) const FULL_SOURCE: u8 = 1;
 pub(super) const CAPTIONS: u8 = 2;

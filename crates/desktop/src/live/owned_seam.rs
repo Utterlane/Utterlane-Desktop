@@ -1,4 +1,5 @@
 use super::LiveSegment;
+use crate::live_speakers::SpeakerWord;
 use local_asr::TimedWord;
 use std::{io, ops::Range};
 
@@ -33,7 +34,7 @@ impl WindowText {
     }
 
     /// Cut once at a jointly recognized word in the overlap, rather than applying two independent timestamp thresholds.
-    pub(super) fn join(self, next: &mut Self, rate: u32) -> io::Result<LiveSegment> {
+    pub(super) fn join(self, next: &mut Self, rate: u32, words: Option<&mut Vec<SpeakerWord>>) -> io::Result<LiveSegment> {
         let seam = self.owned.end;
         let radius = u64::from(rate) / 2;
         let jitter = u64::from(rate) * 3 / 10;
@@ -84,7 +85,7 @@ impl WindowText {
                 "Adjacent recognition windows disagree at the join.",
             ));
         };
-        Ok(self.commit(i))
+        Ok(self.commit(i, rate, words))
     }
 
     fn before_end(&self, frame: u64) -> usize {
@@ -92,9 +93,9 @@ impl WindowText {
             .partition_point(|word| self.first + u64::from(word.start_frame) < frame)
     }
 
-    pub(super) fn finish(self) -> LiveSegment {
+    pub(super) fn finish(self, rate: u32, words: Option<&mut Vec<SpeakerWord>>) -> LiveSegment {
         let end = self.before_end(self.owned.end);
-        self.commit(end)
+        self.commit(end, rate, words)
     }
 
     pub(super) fn draft(&self) -> Option<LiveSegment> {
@@ -114,8 +115,32 @@ impl WindowText {
         text.trim().to_owned()
     }
 
-    fn commit(self, end: usize) -> LiveSegment {
+    fn commit(self, end: usize, rate: u32, output: Option<&mut Vec<SpeakerWord>>) -> LiveSegment {
         let text = self.text(end);
+        if let Some(output) = output
+            && !text.is_empty()
+        {
+            let ms = |frame: u64| frame.saturating_mul(1000) / u64::from(rate);
+            let end = end.max(self.start);
+            for i in self.start..end {
+                let mut piece = self.words[i].text.as_str();
+                if i == self.start {
+                    piece = piece.trim_start();
+                }
+                if i + 1 == end {
+                    piece = piece.trim_end();
+                }
+                if piece.is_empty() {
+                    continue;
+                }
+                let start_ms = ms(self.at(i));
+                let next_ms = if i + 1 < self.words.len() { ms(self.at(i + 1)) } else { ms(self.owned.end) };
+                // Older timed workers supply only starts. As on Mobile, infer a bounded interval when no usable word end is available.
+                let end_ms = self.words[i].end_frame.map(|end| ms(self.first + u64::from(end)))
+                    .unwrap_or_else(|| next_ms.min(start_ms + 400)).max(start_ms + 1);
+                output.push(SpeakerWord { start_ms, end_ms, text: piece.to_owned() });
+            }
+        }
         LiveSegment {
             start_frame: self.owned.start,
             end_frame: self.owned.end,
@@ -140,6 +165,7 @@ mod tests {
             .iter()
             .map(|&(start_frame, text)| TimedWord {
                 start_frame,
+                end_frame: None,
                 text: text.into(),
             })
             .collect()
@@ -155,8 +181,8 @@ mod tests {
             );
             let mut next =
                 WindowText::new(980, 1000..1500, words(&[(new, "word"), (60, " after")]));
-            let first = previous.join(&mut next, 100).unwrap();
-            let second = next.finish();
+            let first = previous.join(&mut next, 100, None).unwrap();
+            let second = next.finish(100, None);
             assert_eq!(format!("{} {}", first.text, second.text), "a word after");
         }
     }
@@ -165,13 +191,13 @@ mod tests {
     fn seam_disagreement_does_not_make_previous_words_authoritative() {
         let previous = WindowText::new(0, 0..1000, words(&[(994, "different")]));
         let mut next = WindowText::new(950, 1000..1500, words(&[(50, "other")]));
-        assert!(previous.join(&mut next, 100).is_err());
+        assert!(previous.join(&mut next, 100, None).is_err());
     }
 
     #[test]
     fn a_single_widely_separated_match_might_be_two_repetitions() {
         let previous = WindowText::new(0, 0..1000, words(&[(990, "very")]));
         let mut next = WindowText::new(900, 1000..1500, words(&[(110, "very")]));
-        assert!(previous.join(&mut next, 100).is_err());
+        assert!(previous.join(&mut next, 100, None).is_err());
     }
 }

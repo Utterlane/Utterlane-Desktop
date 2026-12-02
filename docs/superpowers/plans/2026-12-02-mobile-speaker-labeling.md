@@ -19,6 +19,9 @@ Use the existing model, Mobile's 16-step catch-up cap and 192/192/160 profile, a
 Check short PCM pushes, a queue with more than 16 ready steps, native error versus buffering, short EOF, invalid worker output, ambiguous overlap, transcript fallback and replay, and the behavior of older engines and receipts.
 
 - [x] Prove the existing bundle lacks the streaming interface. Build a checked native worker and compare batch 1/16 at identical input and EOF; [record the native witness](../../../native/speaker-stream/README.md#protocol-and-witness).
-- [ ] Route only acknowledged new PCM to the optional speaker worker and preserve one authoritative word clock across speech seams and final fallback.
-- [ ] Port Mobile's timeline and association rules. Publish only verified spans for still-retained text; preserve the plain result when no reliable attribution exists.
-- [ ] Exercise the production Meeting path with the speaker model, compare plain/label latency, and measure speaker accuracy independently on matched reference words and overlapping turns.
+- [x] Route only acknowledged new PCM and the committed timed words to the optional worker; use native word ends where the speech bundle supplies them.
+- [x] Port the default automatic-speaker attribution rules. Publish only spans that match the authoritative retained text; preserve the plain result when the optional stage fails.
+- [x] Exercise the capture-to-publication path on a paced controlled input with two known voices; record time to plain text, time to labels, placement of the two voices, and exact recovered audio.
+- [ ] Extend the same-word timing path to full-source speech fallback, then compare on the uncut source. Qualify native capture and representative reference meetings with overlap and returning speakers.
+
+The Windows app checkpoint ran 400 non-ignored local-ASR, Desktop, headless-controller and Iced checks plus the worker-backed paced Meeting witness. The independent review identified two further limits: the optional stream still receives fresh audio at ASR window dispatch, and a failed requested label job leaves the original journal recoverable. Keep those conditions visible in longer and failure-path qualification.

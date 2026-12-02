@@ -1,9 +1,20 @@
 use std::{fmt::Write, io, ops::Range};
 
 /// Align the library's complete native words with the unmodified transcript. Keep separators and reject unexplained words.
+#[cfg(test)]
 pub(super) fn select<'a>(
     raw: &str,
     pieces: impl IntoIterator<Item = (&'a [u8], i64)>,
+    rate: u32,
+    frames: u32,
+    owned: Range<u32>,
+) -> io::Result<String> {
+    select_with_ends(raw, pieces.into_iter().map(|(bytes, start)| (bytes, start, None)), rate, frames, owned)
+}
+
+pub(super) fn select_with_ends<'a>(
+    raw: &str,
+    pieces: impl IntoIterator<Item = (&'a [u8], i64, Option<i64>)>,
     rate: u32,
     frames: u32,
     owned: Range<u32>,
@@ -12,7 +23,7 @@ pub(super) fn select<'a>(
     let mut groups = Vec::new();
     let mut previous = 0;
     let mut cursor = 0;
-    for (bytes, centiseconds) in pieces {
+    for (bytes, centiseconds, end) in pieces {
         let start = u64::try_from(centiseconds)
             .ok()
             .and_then(|time| time.checked_mul(u64::from(rate)))
@@ -29,7 +40,11 @@ pub(super) fn select<'a>(
         if raw[cursor..at].chars().any(char::is_alphanumeric) {
             return Err(invalid());
         }
-        groups.push((cursor, start / 100));
+        let end = end.and_then(|time| u64::try_from(time).ok())
+            .and_then(|time| time.checked_mul(u64::from(rate)))
+            .map(|time| (time / 100).min(u64::from(frames)))
+            .filter(|&time| time > start / 100);
+        groups.push((cursor, start / 100, end));
         cursor = at + word.len();
     }
     if raw[cursor..].chars().any(char::is_alphanumeric) {
@@ -40,11 +55,15 @@ pub(super) fn select<'a>(
         return Err(invalid());
     }
     let mut result = String::new();
-    for (index, &(offset, start)) in groups.iter().enumerate() {
-        let end = groups.get(index + 1).map_or(raw.len(), |&(next, _)| next);
+    for (index, &(offset, start, word_end)) in groups.iter().enumerate() {
+        let end = groups.get(index + 1).map_or(raw.len(), |&(next, _, _)| next);
         let text = &raw[offset..end];
         if owned.contains(&(start as u32)) && !text.trim().is_empty() {
-            write!(result, "{start} {}\n{text}", text.len()).expect("write to string");
+            if let Some(word_end) = word_end {
+                write!(result, "{start}:{word_end} {}\n{text}", text.len()).expect("write to string");
+            } else {
+                write!(result, "{start} {}\n{text}", text.len()).expect("write to string");
+            }
         }
     }
     Ok(result)

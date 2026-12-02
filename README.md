@@ -55,7 +55,7 @@ Stopping a live recording keeps its input open for 500 ms to catch the last word
 
 The app automatically reuses live transcription when it can verify the saved coverage. With a matching timed CrispASR worker, overlapping windows follow the saved audio so recognition can catch up without starting over. Without native word timing, the app uses short quiet boundaries for live captions; when reuse is unsafe it transcribes the saved audio. Captions-only Lecture can still run without saving audio.
 
-See the [live transcription performance recap](docs/live-transcription-performance.md) for the optimizations, benchmark evidence, and remaining multi-speaker work.
+With the optional speaker model selected for Meeting, a bundle with the [incremental CrispASR speaker worker](native/speaker-stream/README.md) can label the timed live transcript without a second speech decode. Plain text remains available independently. See the [performance recap](docs/live-transcription-performance.md) for the benchmarks and fallback behavior.
 
 If you kept the audio of a take but turned off text retention, you can still read its words on demand. In **History**, open the audio-only take, choose **Transcribe retained audio for this session**, then **Open session transcript**. This uses the retained primary track even after the original journal has been released. If the journal still exists, you can also transcribe it from Recovery. Neither action inserts text, copies it to the clipboard, or adds it to History. An expired transcript or an auxiliary track alone does not enable this action. Manual speaker labeling is separate; quitting cancels the label worker without removing the plain result.
 

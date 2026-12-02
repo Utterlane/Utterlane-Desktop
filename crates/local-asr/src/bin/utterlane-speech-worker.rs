@@ -479,6 +479,7 @@ mod windows {
         count: TokenCount,
         text: TokenText,
         start: TokenStart,
+        end: Option<TokenStart>,
     }
 
     impl TimedTokens {
@@ -489,6 +490,8 @@ mod windows {
                     count: std::mem::transmute::<_, TokenCount>(library.find_symbol(c"crispasr_session_result_n_words")?),
                     text: std::mem::transmute::<_, TokenText>(library.find_symbol(c"crispasr_session_result_word_text")?),
                     start: std::mem::transmute::<_, TokenStart>(library.find_symbol(c"crispasr_session_result_word_t0")?),
+                    end: library.find_symbol(c"crispasr_session_result_word_t1")
+                        .map(|symbol| std::mem::transmute::<_, TokenStart>(symbol)),
                 })
             }
         }
@@ -723,6 +726,7 @@ mod windows {
             let mut pieces = Vec::new();
             let mut remaining = 8192;
             let handle = result.as_ptr();
+            let end_time = timed.end.filter(|_| env::var(super::speech_protocol::WORD_ENDS_ENV).as_deref() == Ok("1"));
             for segment in 0..unsafe { (self.session_result_n_segments)(handle) } {
                 let count = unsafe { (timed.count)(handle, segment) };
                 if count < 0 || count as usize + pieces.len() > 8192 {
@@ -738,11 +742,12 @@ mod windows {
                         .ok_or_else(|| invalid_input("native token text exceeds the live limit"))?;
                     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
                     let time = unsafe { (timed.start)(handle, segment, token) };
-                    pieces.push((bytes, time));
+                    let end = end_time.map(|read| unsafe { read(handle, segment, token) });
+                    pieces.push((bytes, time, end));
                     remaining -= len;
                 }
             }
-            super::ownership::select(raw, pieces, rate, frames, owned)
+            super::ownership::select_with_ends(raw, pieces, rate, frames, owned)
         }
 
         fn resample(&self, pcm: &[f32], rate: u32, expected: usize) -> io::Result<Native<f32>> {

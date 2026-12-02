@@ -1,7 +1,7 @@
 //! Owned Windows pipe session for the version-matched bundled CrispASR. External CLI selections never load a companion DLL.
 use super::speech_protocol::{
     CAPTION_PROTOCOL_ENV, CAPTIONS, FULL_SOURCE, MAX_CAPTION_BYTES, OWNED_FRAMES,
-    OWNERSHIP_PROTOCOL_ENV, TIMED_WORD_PROTOCOL,
+    OWNERSHIP_PROTOCOL_ENV, TIMED_WORD_PROTOCOL, WORD_ENDS_ENV,
 };
 use super::{
     AsrError, Cancellation, DecodeEvent, DecodeObserver, DecodeProgress, Input, OwnedChild,
@@ -452,6 +452,7 @@ impl Session {
         ])
         .env(CAPTION_PROTOCOL_ENV, "1")
         .env(OWNERSHIP_PROTOCOL_ENV, "2")
+        .env(WORD_ENDS_ENV, "1")
         .stdin(Stdio::piped())
         .stderr(Stdio::null());
         if let Some(threads) = threads {

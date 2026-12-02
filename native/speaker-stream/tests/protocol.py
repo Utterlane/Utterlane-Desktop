@@ -35,6 +35,9 @@ def run(worker, model, pcm, batch, block_frames):
             assert rows <= 1400
             count += rows
             forwards += work
+            available = (offset + len(chunk)) // 2
+            lag_limit = ((9 + 4) * 80 * 16 + 256) if chunk else 256
+            assert 0 <= available - count * 160 <= lag_limit, (available, count, lag_limit)
             probabilities = read_exact(process.stdout, rows * 8 * 4)
             for row in struct.iter_unpack("<8f", probabilities):
                 assert all(math.isfinite(p) and 0 <= p <= 1 for p in row)

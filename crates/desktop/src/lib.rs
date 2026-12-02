@@ -1,9 +1,11 @@
 pub mod app_data;
 pub mod live;
+pub mod live_speakers;
 pub mod notes;
 pub mod recording;
 pub mod retention;
 pub mod settings;
+mod speaker_timeline;
 pub mod statistics;
 pub mod transcription;
 pub mod vocabulary;

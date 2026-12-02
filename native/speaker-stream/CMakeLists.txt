@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.19)
 project(utterlane_speaker_stream LANGUAGES C CXX)
 
@@ -30,3 +31,9 @@ target_compile_features(utterlane-speaker-stream PRIVATE cxx_std_17)
 target_include_directories(utterlane-speaker-stream PRIVATE
     "${CRISPASR_SOURCE}/src" "${CRISPASR_SOURCE}/ggml/src")
 target_link_libraries(utterlane-speaker-stream PRIVATE ggml ggml-base ggml-cpu)
+if(WIN32)
+    enable_language(RC)
+    set(icon_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../assets/windows")
+    target_sources(utterlane-speaker-stream PRIVATE "${icon_dir}/utterlane.rc")
+    target_include_directories(utterlane-speaker-stream PRIVATE "${icon_dir}")
+endif()

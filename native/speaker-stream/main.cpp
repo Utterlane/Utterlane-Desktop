@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "nemotron3_diar.h"
 
 #include <array>
