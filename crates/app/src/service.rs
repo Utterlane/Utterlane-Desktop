@@ -605,6 +605,7 @@ pub(crate) fn run_with_platform(
         session_statistics: Arc::default(),
         managed: BTreeMap::new(),
         expiries: BTreeSet::new(),
+        import_expiries: BTreeSet::new(),
         immediate: BTreeMap::new(),
         session_retries: BTreeMap::new(),
         retry_policies: BTreeMap::new(),
@@ -773,6 +774,7 @@ struct Service {
     session_statistics: Arc<utterlane_desktop::statistics::Activity>,
     managed: BTreeMap<String, ManagedStatus>,
     expiries: BTreeSet<(u64, String)>,
+    import_expiries: BTreeSet<(u64, String)>,
     // Only immediate jobs for which text was explicitly not retained. Never load an expired transcript into this map.
     immediate: BTreeMap<String, String>,
     session_retries: BTreeMap<String, (EngineSelection, SessionAudio)>,
@@ -1220,6 +1222,7 @@ impl Service {
         }
         match JobStore::open(self.root()) {
             Ok(store) => {
+                self.jobs = Some(store.clone().with_cancellation(self.recognition.clone()));
                 match store.scan() {
                     Ok(listing) => {
                         for job in listing.jobs {
@@ -1231,7 +1234,6 @@ impl Service {
                     }
                     Err(e) => self.notice(format!("Could not read all jobs: {e}")),
                 }
-                self.jobs = Some(store.with_cancellation(self.recognition.clone()));
                 match retention::independent_audio_jobs(self.root()) {
                     Ok(ids) => for id in ids { self.refresh_assets(&id,history::now()); },
                     Err(e) => self.notice(format!("Could not inspect independent audio archives: {e}")),
@@ -1507,6 +1509,9 @@ impl Service {
         {
             self.refresh_assets(&job.id, history::now());
         }
+        if matches!(job.source, JobSource::File(_)) {
+            self.refresh_import_expiry(&job.id, history::now());
+        }
         self.history_entries = None;
         self.catalog.insert(job.id.clone(), job);
     }
@@ -1553,6 +1558,10 @@ impl Service {
 
     fn expire_due(&mut self) {
         let now = history::now();
+        while self.import_expiries.first().is_some_and(|(end, _)| *end <= now) {
+            let (_, id) = self.import_expiries.pop_first().unwrap();
+            self.refresh_import_expiry(&id, now);
+        }
         let mut due = vec![];
         let mut expired_text = vec![];
         while self.expiries.first().is_some_and(|(end, _)| *end <= now) {
@@ -1572,6 +1581,22 @@ impl Service {
             self.history_entries = None;
             self.publish_catalog();
             self.expire_payloads(due, now);
+        }
+    }
+
+    fn refresh_import_expiry(&mut self, id: &str, now: u64) {
+        let Some(store) = &self.jobs else { return };
+        let deadline = match store.maintain_import_recovery(id, now) {
+            Ok(deadline) => deadline,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                self.notice(format!("Could not expire pending import text for {id}: {error}"));
+                Some(now.saturating_add(60))
+            }
+        };
+        self.import_expiries.retain(|(_, job)| job != id);
+        if let Some(deadline) = deadline {
+            self.import_expiries.insert((deadline, id.to_owned()));
         }
     }
 
@@ -2546,6 +2571,9 @@ impl Service {
                     self.finish_transcription(id, result, true);
                 }
                 Err(e) => {
+                    if id.starts_with("file-") {
+                        self.refresh_import_expiry(&id, history::now());
+                    }
                     self.job_speakers.remove(&id);
                     self.delivery.terminal(&id, false, &self.ui, self.copy);
                     self.failures.insert(id.clone(), e.to_string());
@@ -2694,7 +2722,7 @@ impl Service {
             return Some(Duration::from_millis(100));
         }
         // History deadlines are wall-clock times. Recheck occasionally if the system clock or calendar changes.
-        let expiry = self.expiries.first().map(|(end, _)| {
+        let expiry = self.expiries.first().into_iter().chain(self.import_expiries.first()).min().map(|(end, _)| {
             Duration::from_secs(end.saturating_sub(history::now()).min(30))
         });
         #[cfg(windows)]

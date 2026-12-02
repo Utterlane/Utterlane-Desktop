@@ -217,19 +217,21 @@ fn push_words(raw: &mut String, words: &str) {
     }
 }
 
-pub(super) fn sweep(dir: &Path, job: &Job) -> io::Result<()> {
+pub(super) fn sweep(dir: &Path, job: impl FnOnce() -> io::Result<Job>, now: u64) -> io::Result<Option<u64>> {
     if !present(&dir.join(LOG))? && !present(&dir.join(REPAIR))? {
-        return Ok(());
+        return Ok(None);
     }
     let _lock = match lock_job(dir) {
         Ok(lock) => lock,
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(Some(now.saturating_add(5))),
         Err(error) => return Err(error),
     };
+    // Re-read retention after obtaining the writer's lock: a retry may just have narrowed consent or finished.
+    let job = job()?;
     let retention = (job.status == JobStatus::Pending)
         .then(|| job.retention.and_then(|policy| policy.text))
         .flatten();
-    retire_stale(dir, retention, unix_now()?)
+    retire_stale(dir, retention, now)
 }
 
 pub(super) fn clear(dir: &Path) -> io::Result<()> {
@@ -245,22 +247,25 @@ pub(super) fn retire_stale(
     dir: &Path,
     retention: Option<RetentionWindow>,
     now: u64,
-) -> io::Result<()> {
+) -> io::Result<Option<u64>> {
     let Some(retention) = retention else {
-        return clear(dir);
+        clear(dir)?;
+        return Ok(None);
     };
     remove(&dir.join(REPAIR))?;
     let file = match regular_file(&dir.join(LOG)) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
     let mut checksum = INITIAL;
-    let header = read_record::<Header>(&mut BufReader::new(file), &mut checksum)?;
-    if !header.is_some_and(|header| header.eligible(retention, now)) {
-        clear(dir)?;
+    if let Some(header) = read_record::<Header>(&mut BufReader::new(file), &mut checksum)?
+        .filter(|header| header.eligible(retention, now))
+    {
+        return Ok(retention.seconds().map(|seconds| header.started.saturating_add(seconds)));
     }
-    Ok(())
+    clear(dir)?;
+    Ok(None)
 }
 
 pub(super) fn transcribe(

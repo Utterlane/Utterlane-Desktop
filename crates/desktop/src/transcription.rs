@@ -838,6 +838,14 @@ impl JobStore {
         Ok(self.scan()?.jobs)
     }
 
+    /// Remove expired unpublished import text and return its next maintenance deadline, if any.
+    pub fn maintain_import_recovery(&self, id: &str, now: u64) -> io::Result<Option<u64>> {
+        if !id.starts_with("file-") {
+            return Ok(None);
+        }
+        import_recovery::sweep(&self.directory(id)?, || self.get(id), now)
+    }
+
     pub fn scan(&self) -> io::Result<JobListing> {
         let mut listing = JobListing::default();
         for entry in fs::read_dir(&self.jobs)? {
@@ -857,7 +865,7 @@ impl JobStore {
                         .push((id.to_owned(), format!("Temporary audio cleanup: {e}")));
                     }
                     if matches!(job.source, JobSource::File(_))
-                        && let Err(error) = import_recovery::sweep(&entry.path(), &job)
+                        && let Err(error) = self.maintain_import_recovery(id, unix_now()?)
                     {
                         listing.unavailable.push((id.to_owned(), format!("Import recovery cleanup: {error}")));
                     }

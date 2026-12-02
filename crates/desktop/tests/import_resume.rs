@@ -56,6 +56,24 @@ fn expiry_sweep_removes_unpublished_text() {
 }
 
 #[test]
+fn idle_checkpoint_maintenance_obeys_the_exact_expiry_deadline() {
+    isolated("idle_checkpoint_maintenance_obeys_the_exact_expiry_deadline", |root| {
+        let fixture = Fixture::new(root, true);
+        fixture.interrupt_at_tail(root);
+        let bytes = fs::read(fixture.prefix()).unwrap();
+        let size = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let header: serde_json::Value = serde_json::from_slice(&bytes[4..4 + size]).unwrap();
+        let end = header["started"].as_u64().unwrap() + fixture.policy.text.unwrap().seconds().unwrap();
+        let jobs = fixture.store();
+        assert_eq!(jobs.maintain_import_recovery(&fixture.id, end - 1).unwrap(), Some(end));
+        assert!(fixture.prefix().exists());
+        assert_eq!(jobs.maintain_import_recovery(&fixture.id, end).unwrap(), None);
+        assert!(!fixture.prefix().exists());
+        assert_eq!(jobs.get(&fixture.id).unwrap().status, JobStatus::Pending);
+    });
+}
+
+#[test]
 fn cancelled_import_preserves_committed_progress_while_live_speech_holds_the_gate() {
     isolated(
         "cancelled_import_preserves_committed_progress_while_live_speech_holds_the_gate",
