@@ -25,7 +25,9 @@ use std::{
 };
 
 mod admission;
+mod watchdog;
 use admission::{Admission, Permit};
+use watchdog::RecognitionDeadline;
 
 const NEVER: u32 = u32::MAX;
 const MAX_SAMPLES: u32 = 32_000_000;
@@ -344,6 +346,9 @@ impl Lease {
                 if let Some(observer) = observer {
                     observer.progress(DecodeProgress::RESET);
                 }
+                if owns_frames && error.kind() == io::ErrorKind::TimedOut {
+                    return Err(AsrError::Io("Decode a timed speech window", error));
+                }
                 Ok(None)
             }
         }
@@ -563,10 +568,22 @@ impl Session {
             let writer = scope.spawn(move || write_request(stdin, input, pcm, language, mode, owned));
             let result = (|| {
                 let mut timing = None;
+                let mut deadline = RecognitionDeadline::new(Instant::now(), Duration::from_secs(120));
                 loop {
-                    let timeout = Duration::from_secs(120);
                     // A live Stop gives an already-running bounded request a short chance to return warm.
-                    match receive(output, timeout, cancel, Duration::from_secs(3))? {
+                    let event = receive_until(output, deadline.end(), cancel, Duration::from_secs(3))
+                        .map_err(|error| {
+                            if error.kind() != io::ErrorKind::TimedOut {
+                                return error;
+                            }
+                            let detail = if deadline.stalled() {
+                                "Speech recognition stalled: no new completed native work"
+                            } else {
+                                "Speech recognition did not return within its response budget; computational progress is unavailable"
+                            };
+                            io::Error::new(io::ErrorKind::TimedOut, detail)
+                        })?;
+                    match event {
                         Event::Text(bytes) => {
                             if live && bytes.len() > live_limit {
                                 return Err(io::Error::new(
@@ -577,6 +594,7 @@ impl Session {
                             return Ok((bytes, timing.flatten()));
                         }
                         Event::Progress(sample) => {
+                            deadline.progress(Instant::now(), sample.completed);
                             if let Some(observer) = observer {
                                 observer.progress(sample);
                             }
@@ -623,7 +641,15 @@ fn receive(
     cancel: &Cancellation,
     grace: Duration,
 ) -> io::Result<Event> {
-    let end = Instant::now() + timeout;
+    receive_until(output, Instant::now() + timeout, cancel, grace)
+}
+
+fn receive_until(
+    output: &Receiver<io::Result<Event>>,
+    end: Instant,
+    cancel: &Cancellation,
+    grace: Duration,
+) -> io::Result<Event> {
     let mut cancelled = None;
     loop {
         if cancel.check().is_err()
@@ -634,18 +660,16 @@ fn receive(
         if !ADMISSION.is_enabled() {
             return Err(super::cancelled_error());
         }
-        match output.recv_timeout(Duration::from_millis(50)) {
+        let remaining = end.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "Speech worker did not respond"));
+        }
+        match output.recv_timeout(Duration::from_millis(50).min(remaining)) {
             Ok(event) => return event,
             Err(RecvTimeoutError::Disconnected) => {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "Speech worker exited",
-                ));
-            }
-            Err(RecvTimeoutError::Timeout) if Instant::now() >= end => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "Speech worker did not respond",
                 ));
             }
             Err(RecvTimeoutError::Timeout) => (),
