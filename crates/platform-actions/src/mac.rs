@@ -9,10 +9,12 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSObject, NSPoint, NSRect, NSSize, NSString, ns_string};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::ffi::c_void;
 
 mod hud_controls;
 mod hotkeys;
 mod panel;
+mod unicode;
 pub use hud_controls::{HudAction, HudCaptureState};
 pub use panel::MacHudPanel;
 
@@ -271,46 +273,59 @@ pub(super) fn copy_text(text: &str) -> io::Result<()> {
         .map_err(io::Error::other)
 }
 
-pub(super) fn paste_clipboard() -> crate::Insertion {
-    use crate::{Fallback, Insertion};
-    use std::ffi::c_void;
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGPreflightPostEventAccess() -> bool;
+    fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> *mut c_void;
+    fn CGEventKeyboardSetUnicodeString(event: *mut c_void, length: usize, units: *const u16);
+    fn CGEventSetFlags(event: *mut c_void, flags: u64);
+    fn CGEventPost(tap: u32, event: *mut c_void);
+}
 
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGPreflightPostEventAccess() -> bool;
-        fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> *mut c_void;
-        fn CGEventSetFlags(event: *mut c_void, flags: u64);
-        fn CGEventPost(tap: u32, event: *mut c_void);
-    }
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(object: *const c_void);
+}
 
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFRelease(object: *const c_void);
-    }
-
+pub(super) fn paste_clipboard() -> Insertion {
     const COMMAND: u64 = 1 << 20;
+    if unsafe { CGPreflightPostEventAccess() }
+        && let Some(key_v) = hotkeys::paste_key()
+        && post_key_pair(key_v, COMMAND, None)
+    {
+        Insertion::Submitted
+    } else {
+        Insertion::Fallback(Fallback::InputBlocked)
+    }
+}
+
+pub(super) fn type_text(text: &str) -> Insertion {
+    // Quartz's permission check does not prompt, and posting to the HID tap leaves focus routing to the OS. CGEventPost does not return a delivery receipt.
+    unicode::post_utf16_chunks(text, |units| {
+        (unsafe { CGPreflightPostEventAccess() }) && post_key_pair(0, 0, Some(units))
+    })
+}
+
+fn post_key_pair(key: u16, flags: u64, unicode: Option<&[u16]>) -> bool {
     const HID_TAP: u32 = 0;
     unsafe {
-        if !CGPreflightPostEventAccess() {
-            return Insertion::Fallback(Fallback::InputBlocked);
-        }
-        let Some(key_v) = hotkeys::paste_key() else {
-            return Insertion::Fallback(Fallback::InputBlocked);
-        };
-        let down = CGEventCreateKeyboardEvent(std::ptr::null(), key_v, true);
+        let down = CGEventCreateKeyboardEvent(std::ptr::null(), key, true);
         if down.is_null() {
-            return Insertion::Fallback(Fallback::InputBlocked);
+            return false;
         }
-        let up = CGEventCreateKeyboardEvent(std::ptr::null(), key_v, false);
+        let up = CGEventCreateKeyboardEvent(std::ptr::null(), key, false);
         if up.is_null() {
             CFRelease(down);
-            return Insertion::Fallback(Fallback::InputBlocked);
+            return false;
         }
         for event in [down, up] {
-            CGEventSetFlags(event, COMMAND);
+            CGEventSetFlags(event, flags);
+            if let Some(units) = unicode {
+                CGEventKeyboardSetUnicodeString(event, units.len(), units.as_ptr());
+            }
             CGEventPost(HID_TAP, event);
             CFRelease(event);
         }
     }
-    Insertion::Submitted
+    true
 }

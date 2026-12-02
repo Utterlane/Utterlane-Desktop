@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn empty_direct_text_is_accepted_without_desktop_access() {
+    assert_eq!(type_text(""), Insertion::Submitted);
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn direct_text_refuses_editing_controls_before_sending_the_prefix() {
+    for text in ["keep\u{8}", "keep\u{7f}", "keep\0", "keep\u{1b}"] {
+        assert_eq!(
+            type_text_with(text, |_| panic!("there must be no partial submission")),
+            Insertion::Fallback(Fallback::InputBlocked)
+        );
+    }
+}
+
+#[test]
 fn clipboard_write_is_exclusive_through_paste_submission() {
     let assert_exclusive = || {
         assert!(matches!(

@@ -30,6 +30,9 @@ mod mac_hud_controls;
 mod linux;
 #[cfg(any(target_os = "linux", all(windows, test)))]
 mod linux_portal;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "mac/unicode.rs"]
+mod mac_unicode;
 #[cfg(any(target_os = "linux", all(test, windows)))]
 #[cfg_attr(all(windows, test), allow(dead_code))]
 // Compile the actual X11 queries but run only the in-process routing tests on this host.
@@ -64,6 +67,37 @@ pub fn copy_text(text: &str) -> io::Result<()> {
 
 pub fn paste_text(text: &str) -> Insertion {
     copy_and_paste(text, native::copy_text, native::paste_clipboard)
+}
+
+/// Submit direct Unicode input to the currently focused application, without using the clipboard or changing focus. Empty text is a no-op. Control characters other than tab and line breaks are rejected before submission. The receiving application decides how to handle the input.
+pub fn type_text(text: &str) -> Insertion {
+    if text.is_empty() {
+        return Insertion::Submitted;
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    return type_text_with(text, native::type_text);
+
+    // XTEST sends mapped keycodes, not Unicode text. The active input method and grabs can reinterpret those keys even when the entire batch has a mapping.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    return Insertion::Fallback(Fallback::UnsupportedPlatform);
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn type_text_with(text: &str, submit: impl FnOnce(&str) -> Insertion) -> Insertion {
+    // Controls such as U+0008 can edit existing text even when sent as Unicode, not as a physical key. Refuse the whole batch before sending anything.
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return Insertion::Fallback(Fallback::InputBlocked);
+    }
+    // Keep independently requested direct batches from interleaving, including during a partial Windows release or a multievent Quartz submission.
+    static TEXT_WRITER: Mutex<()> = Mutex::new(());
+    let Ok(_writer) = TEXT_WRITER.lock() else {
+        return Insertion::Fallback(Fallback::InputBlocked);
+    };
+    submit(text)
 }
 
 fn copy_and_paste(
@@ -165,11 +199,11 @@ pub enum Fallback {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Insertion {
-    /// The OS accepted the paste shortcut. This is not a receipt that the application inserted the text.
+    /// The entire input batch was submitted, or there was nothing to send. This is not a receipt from the receiving application.
     Submitted,
     /// Nothing was sent. Keep the original transcript and offer explicit Copy.
     Fallback(Fallback),
-    /// Delivery was attempted, but the receiver did not confirm processing. Do not automatically retry.
+    /// Some input may have been sent without confirmation of the entire batch. Do not automatically retry.
     Unconfirmed,
 }
 

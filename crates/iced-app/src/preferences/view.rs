@@ -368,29 +368,23 @@ impl Preferences {
                 ]
             ),
             card(
+                "Voice input",
+                column![
+                    self.stream_typing_control(),
+                    hint("Instead of auto-paste, type completed parts of shortcut Dictation and Agentic takes at the current cursor. Switching fields redirects later text. Discard cannot undo text already typed. The full result remains available if typing is blocked."),
+                    self.auto_copy_control(),
+                    self.auto_paste_control(),
+                    hint("Auto-paste sends the final shortcut dictation to the field focused when transcription finishes."),
+                    action("Keyboard shortcuts", Message::Navigate(Section::Hotkeys), true),
+                    action("Microphone and audio routes", Message::Navigate(Section::Audio), true)
+                ]
+            ),
+            card(
                 "Background transcription",
                 column![
                     heading("Parallel file jobs", 14),
                     self.background_jobs_control(),
                     hint("The default is one file at a time. Live speech takes priority; background files yield between recognition windows.")
-                ]
-            ),
-            card(
-                "Voice input",
-                column![
-                    self.auto_copy_control(),
-                    self.auto_paste_control(),
-                     hint("Auto-paste copies shortcut dictation and sends Paste to the field focused when transcription finishes. The separate Copy setting also applies when no paste is requested."),
-                    action(
-                        "Keyboard shortcuts",
-                        Message::Navigate(Section::Hotkeys),
-                        true
-                    ),
-                    action(
-                        "Microphone and audio routes",
-                        Message::Navigate(Section::Audio),
-                        true
-                    )
                 ]
             ),
             card(

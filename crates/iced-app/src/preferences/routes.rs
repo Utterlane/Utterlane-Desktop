@@ -180,6 +180,16 @@ impl Preferences {
             .into()
     }
 
+    pub(super) fn stream_typing_control(&self) -> Element<'_, Message> {
+        let enabled = self.routes.confirmed.as_ref().is_some_and(|prefs| prefs.stream_typing);
+        let label = if enabled { "Type while recording: On" } else { "Type while recording: Off" };
+        super::view::action(
+            label,
+            change(CapturePreference::StreamTyping(!enabled)),
+            self.writable == Some(true) && self.routes.confirmed.is_some(),
+        )
+    }
+
     pub fn selected_route_label(&self, mode: &str) -> Option<String> {
         let routes = self.routes.confirmed.as_ref()?.routes.get(mode)?;
         Some(

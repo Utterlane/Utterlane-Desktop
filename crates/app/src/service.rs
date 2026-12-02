@@ -1,6 +1,8 @@
 pub use crate::history::WritingStatistics;
 pub mod capture_preferences;
 mod delivery;
+#[cfg(any(test, feature = "workspace-ui"))]
+mod stream_text;
 mod overlap;
 mod queue;
 #[cfg(test)]
@@ -2175,6 +2177,10 @@ impl Service {
             cancel.cancel();
         }
         let preferences = self.active_preferences.take().filter(|_| transcribe);
+        #[cfg(any(test, feature = "workspace-ui"))]
+        if discard || !transcribe {
+            self.delivery.finish_stream(&format!("take-{id}"), None);
+        }
         let drain = handle.live_monitor().and_then(|monitor| {
             if !discard && preferences.as_ref().is_some_and(|prefs| prefs.may_reuse_live()) {
                 monitor.follows_saved_audio().then_some(monitor)
@@ -2462,6 +2468,8 @@ impl Service {
         );
         #[cfg(any(test, feature = "workspace-ui"))]
         self.delivery.flush_home_segments(&self.ui);
+        #[cfg(any(test, feature = "workspace-ui"))]
+        self.delivery.flush_stream(&self.ui);
         self.expire_due();
         self.worker_completions();
         self.refresh_background_pause();
@@ -2759,6 +2767,13 @@ impl Service {
             }
         } else {
             if session_open {
+                #[cfg(any(test, feature = "workspace-ui"))]
+                let stream = self.delivery.finish_stream(
+                    &id,
+                    result.recovery_warning.is_none().then_some(result.corrected.as_str()),
+                );
+                #[cfg(not(any(test, feature = "workspace-ui")))]
+                let stream = "";
                 let delivery = self
                     .delivery
                     .finished(&id, result.corrected, &self.ui, self.copy);
@@ -2767,7 +2782,7 @@ impl Service {
                 } else {
                     "in History"
                 };
-                self.notice(format!("Transcript ready {available}: {id}.{delivery}"));
+                self.notice(format!("Transcript ready {available}: {id}.{stream}{delivery}"));
             }
             self.confirm_text(&id, TextDestination::Queue);
         }
@@ -2889,9 +2904,12 @@ impl Service {
         } else {
             false
         };
+        let stream_typing = cfg!(any(test, feature = "workspace-ui"))
+            && self.settings.stream_typing && origin == CaptureOrigin::Shortcut
+            && matches!(preferences.mode.as_str(), "Dictation" | "Agentic");
         #[cfg(any(test, feature = "workspace-ui"))]
-        let (live_text, home_segments) = if origin == CaptureOrigin::Home
-            && matches!(preferences.mode.as_str(), "Dictation" | "Agentic")
+        let (live_text, committed_segments) = if (origin == CaptureOrigin::Home
+            && matches!(preferences.mode.as_str(), "Dictation" | "Agentic")) || stream_typing
         {
             let (send, receive) = mpsc::channel();
             (Some(send), Some(receive))
@@ -2938,10 +2956,15 @@ impl Service {
         }
         let delivery = self
             .delivery
-            .started(&id, &self.mode, origin, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
+            .started(&id, &self.mode, origin, self.settings.auto_copy, self.settings.auto_paste && !stream_typing, &self.ui);
         #[cfg(any(test, feature = "workspace-ui"))]
-        if let Some(home_segments) = home_segments {
-            self.delivery.watch_home_segments(home_segments);
+        if let Some(committed) = committed_segments {
+            if stream_typing {
+                let allow_partial = preferences.may_reuse_live() && self.settings.vocabulary.is_empty();
+                self.delivery.watch_stream(format!("take-{id}"), committed, allow_partial);
+            } else {
+                self.delivery.watch_home_segments(committed);
+            }
         }
         let job = format!("take-{id}");
         if self.release_keys.contains_key(&job) {

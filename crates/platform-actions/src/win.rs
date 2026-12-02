@@ -78,9 +78,17 @@ pub(super) fn copy_text(text: &str) -> io::Result<()> {
 
 /// Send Windows' ordinary paste chord to the foreground input queue. The receiving app decides what to do with it.
 pub(super) fn paste_clipboard() -> Insertion {
-    send_paste_chord(|inputs| unsafe {
-        SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32)
-    })
+    send_paste_chord(send_input)
+}
+
+fn send_input(inputs: &[INPUT]) -> u32 {
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    }
 }
 
 fn send_paste_chord(mut send: impl FnMut(&[INPUT]) -> u32) -> Insertion {
@@ -102,6 +110,48 @@ fn send_paste_chord(mut send: impl FnMut(&[INPUT]) -> u32) -> Insertion {
         n => {
             let remaining = if n == 1 { &inputs[3..] } else { &inputs[n.max(2) as usize..] };
             send(remaining);
+            Insertion::Unconfirmed
+        }
+    }
+}
+
+pub(super) fn type_text(text: &str) -> Insertion {
+    send_unicode_text(text, send_input)
+}
+
+fn send_unicode_text(text: &str, mut send: impl FnMut(&[INPUT]) -> u32) -> Insertion {
+    let Ok(count) = u32::try_from(text.encode_utf16().count().saturating_mul(2)) else {
+        return Insertion::Fallback(Fallback::InputBlocked);
+    };
+    let mut inputs = Vec::new();
+    if inputs.try_reserve_exact(count as usize).is_err() {
+        return Insertion::Fallback(Fallback::InputBlocked);
+    }
+    // VK_PACKET carries a UTF-16 code unit in wScan; paired packets preserve the order of supplementary characters without consulting the keyboard layout.
+    for unit in text.encode_utf16() {
+        for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wScan: unit,
+                        dwFlags: flags,
+                        ..Default::default()
+                    },
+                },
+            });
+        }
+    }
+    match send(&inputs) {
+        sent if sent == count => Insertion::Submitted,
+        0 => Insertion::Fallback(Fallback::InputBlocked),
+        sent => {
+            // An odd prefix left one down packet unmatched. Attempt only its release, never retransmit the remaining text.
+            if sent % 2 == 1
+                && let Some(release) = inputs.get(sent as usize)
+            {
+                send(std::slice::from_ref(release));
+            }
             Insertion::Unconfirmed
         }
     }
@@ -358,6 +408,51 @@ fn shortcut_event(
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
+    #[test]
+    fn direct_text_submits_utf16_packets_in_one_batch_and_never_resends_text() {
+        let expected_packets = [0x00e9, 0xd83c, 0xdf0d, 0x0065, 0x0301]
+            .into_iter()
+            .flat_map(|unit| {
+                [
+                    (unit, KEYEVENTF_UNICODE),
+                    (unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
+                ]
+            })
+            .collect::<Vec<_>>();
+        for (sent, expected, cleanup) in [
+            (10, Insertion::Submitted, None),
+            (0, Insertion::Fallback(Fallback::InputBlocked), None),
+            (4, Insertion::Unconfirmed, None),
+            (5, Insertion::Unconfirmed, Some(0xdf0d)),
+        ] {
+            let mut calls = Vec::new();
+            let result = send_unicode_text("é🌍e\u{301}", |inputs| {
+                calls.push(
+                    inputs
+                        .iter()
+                        .map(|event| {
+                            assert_eq!(event.r#type, INPUT_KEYBOARD);
+                            let key = unsafe { event.Anonymous.ki };
+                            assert_eq!(key.wVk, 0);
+                            (key.wScan, key.dwFlags)
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                if calls.len() == 1 {
+                    sent
+                } else {
+                    inputs.len() as u32
+                }
+            });
+            assert_eq!(result, expected);
+            assert_eq!(calls[0], expected_packets);
+            assert_eq!(calls.len(), 1 + usize::from(cleanup.is_some()));
+            if let Some(unit) = cleanup {
+                assert_eq!(calls[1], [(unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)]);
+            }
+        }
+    }
+
     #[test]
     fn paste_submits_one_chord_and_never_resends_a_partial_keypress() {
         use super::*;
