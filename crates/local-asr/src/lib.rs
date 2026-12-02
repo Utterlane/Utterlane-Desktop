@@ -7,7 +7,7 @@ use std::{
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     thread,
     time::{Duration, Instant},
 };
@@ -25,15 +25,27 @@ pub use speaker::SpeakerSegment;
 
 /// A one-way cancellation scope. Clones share it; independently created scopes never affect each other.
 #[derive(Clone, Debug, Default)]
-pub struct Cancellation(Arc<Mutex<bool>>);
+pub struct Cancellation(Arc<CancellationState>);
+
+#[derive(Debug, Default)]
+struct CancellationState {
+    cancelled: AtomicBool,
+    spawn_gate: Mutex<()>,
+}
 
 impl Cancellation {
     pub fn cancel(&self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        {
+            let _gate = self.0.spawn_gate.lock().unwrap_or_else(|e| e.into_inner());
+            self.0.cancelled.store(true, Ordering::Release);
+        }
+        #[cfg(windows)]
+        resident::wake_cancelled_requests();
     }
 
     pub fn check(&self) -> io::Result<()> {
-        if *self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+        // The resident queue checks under its own lock; checking must never wait for process creation.
+        if self.0.cancelled.load(Ordering::Acquire) {
             Err(cancelled_error())
         } else {
             Ok(())
@@ -42,14 +54,41 @@ impl Cancellation {
 
     fn spawn(&self, command: &mut Command) -> Result<OwnedChild, AsrError> {
         // Serialize cancellation with spawning, not with I/O: after cancel returns no further child can start in this scope.
-        let cancelled = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if *cancelled {
-            return Err(AsrError::Io("CrispASR", cancelled_error()));
-        }
+        let _gate = self.0.spawn_gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.check().map_err(|error| AsrError::Io("CrispASR", error))?;
         command
             .spawn()
             .map(OwnedChild)
             .map_err(|e| AsrError::Io("Start CrispASR", e))
+    }
+}
+
+/// One recording's resident-decoder priority. Clones share a one-way input-close transition.
+#[derive(Clone, Debug)]
+pub struct RecordingPriority {
+    #[cfg(windows)]
+    input_open: Arc<AtomicBool>,
+}
+
+impl Default for RecordingPriority {
+    fn default() -> Self {
+        Self {
+            #[cfg(windows)]
+            input_open: Arc::new(AtomicBool::new(true)),
+        }
+    }
+}
+
+impl RecordingPriority {
+    /// Call when the recorder has finished its tail and closed input, before waiting for recognition to drain.
+    pub fn input_closed(&self) {
+        #[cfg(windows)]
+        resident::close_recording_input(self);
+    }
+
+    #[cfg(windows)]
+    fn is_open(&self) -> bool {
+        self.input_open.load(Ordering::Acquire)
     }
 }
 
@@ -134,7 +173,7 @@ pub struct CrispAsr {
     threads: Option<u16>,
     processors: Option<u16>,
     #[cfg(windows)]
-    resident: Option<Arc<resident::Lease>>,
+    resident: Option<resident::Lease>,
 }
 
 /// Completed work reported by the decoder itself. Indivisible passes may report no intermediate slices.
@@ -297,7 +336,7 @@ impl CrispAsr {
         let (_, diagnostic) = run(command, Input::None, "model probe", &cancellation)?;
         let backend = speech_backend(&diagnostic, &model)?.to_owned();
         #[cfg(windows)]
-        let resident = resident::Lease::for_engine(&executable, &backend).map(Arc::new);
+        let resident = resident::Lease::for_engine(&executable, &backend);
         Ok(Self {
             cancellation,
             executable,
@@ -561,6 +600,17 @@ impl CrispAsr {
         }
         let (stdout, _) = run_with_progress(command, input, "transcription", &self.cancellation, progress)?;
         transcript(&stdout)
+    }
+
+    /// Associate this worker's durable requests with a recording until its input closes.
+    pub fn for_recording(mut self, priority: Option<RecordingPriority>) -> Self {
+        #[cfg(windows)]
+        if let Some(resident) = &mut self.resident {
+            resident.recording = priority;
+        }
+        #[cfg(not(windows))]
+        let _ = (&mut self, priority);
+        self
     }
 
     /// Background imports cannot hold the resident decoder used by live speech across a transcription window.

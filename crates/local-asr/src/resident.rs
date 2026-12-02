@@ -6,7 +6,7 @@ use super::speech_protocol::{
 };
 use super::{
     AsrError, Cancellation, DecodeEvent, DecodeObserver, DecodeProgress, Input, OwnedChild,
-    bundled_executable, command, parse_timed_words, transcript, write_pcm,
+    RecordingPriority, bundled_executable, command, parse_timed_words, transcript, write_pcm,
 };
 use std::{
     fs::File,
@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     process::{ChildStdin, Stdio},
     sync::{
-        Mutex, TryLockError,
+        Arc, Mutex, TryLockError,
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError},
     },
@@ -24,11 +24,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod admission;
+use admission::{Admission, Permit};
+
 const NEVER: u32 = u32::MAX;
 const MAX_SAMPLES: u32 = 32_000_000;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static WORK_PENDING: AtomicBool = AtomicBool::new(false);
-static ENABLED: AtomicBool = AtomicBool::new(false);
+static ADMISSION: Admission = Admission::new();
 static IDLE: AtomicU32 = AtomicU32::new(20);
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 static CONTROL: Mutex<Option<OwnedHandle>> = Mutex::new(None);
@@ -40,7 +43,15 @@ unsafe extern "system" {
 }
 
 pub fn enable() {
-    ENABLED.store(true, Ordering::Release);
+    ADMISSION.set_enabled(true);
+}
+
+pub(super) fn close_recording_input(priority: &RecordingPriority) {
+    ADMISSION.close_input(priority);
+}
+
+pub(super) fn wake_cancelled_requests() {
+    ADMISSION.wake_cancelled();
 }
 
 pub fn set_idle_minutes(minutes: Option<u32>) {
@@ -61,7 +72,7 @@ pub fn select(model: Option<PathBuf>) {
 }
 
 pub fn shutdown() {
-    ENABLED.store(false, Ordering::Release);
+    ADMISSION.set_enabled(false);
     WORK_PENDING.store(false, Ordering::Release);
     // The controller can interrupt even a blocked PCM write. Never wait for the request mutex before stopping its child.
     interrupt_child();
@@ -87,7 +98,7 @@ struct ChildControl;
 impl ChildControl {
     fn attach(child: &OwnedChild) -> io::Result<Self> {
         let mut control = CONTROL.lock().unwrap_or_else(|error| error.into_inner());
-        if !ENABLED.load(Ordering::Acquire) {
+        if !ADMISSION.is_enabled() {
             return Err(super::cancelled_error());
         }
         *control = Some(child.0.as_handle().try_clone_to_owned()?);
@@ -105,7 +116,7 @@ impl Drop for ChildControl {
 }
 
 pub fn available() -> bool {
-    ENABLED.load(Ordering::Acquire)
+    ADMISSION.is_enabled()
         && bundled_executable()
             .and_then(|engine| paths(&engine))
             .is_some()
@@ -167,26 +178,41 @@ pub fn next_idle_check() -> Option<Duration> {
     Some(Duration::from_secs(u64::from(minutes) * 60).saturating_sub(session.last_used.elapsed()))
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Lease {
+    state: Arc<LeaseState>,
+    pub(super) recording: Option<RecordingPriority>,
+}
+
+#[derive(Debug)]
+struct LeaseState {
     paths: Paths,
     active: AtomicBool,
     usable: AtomicBool,
 }
 
+struct AdmittedSession {
+    slot: std::sync::MutexGuard<'static, Option<Session>>,
+    // Drop the session lock before making the next request eligible.
+    _permit: Permit<'static>,
+}
+
 impl Lease {
     pub(super) fn for_engine(executable: &Path, backend: &str) -> Option<Self> {
         if backend != "parakeet"
-            || !ENABLED.load(Ordering::Acquire)
+            || !ADMISSION.is_enabled()
             || bundled_executable().as_deref() != Some(executable)
         {
             return None;
         }
         let paths = paths(executable)?;
         Some(Self {
-            paths,
-            active: AtomicBool::new(false),
-            usable: AtomicBool::new(true),
+            state: Arc::new(LeaseState {
+                paths,
+                active: AtomicBool::new(false),
+                usable: AtomicBool::new(true),
+            }),
+            recording: None,
         })
     }
 
@@ -198,7 +224,7 @@ impl Lease {
         threads: Option<u16>,
     ) -> Result<bool, AsrError> {
         let slot = self.open_session(model, model_file, cancel, false, threads)?;
-        Ok(slot.as_ref().and_then(|slot| slot.as_ref())
+        Ok(slot.as_ref().and_then(|session| session.slot.as_ref())
             .is_some_and(|session| session.protocol >= TIMED_WORD_PROTOCOL))
     }
 
@@ -209,47 +235,54 @@ impl Lease {
         cancel: &Cancellation,
         draft: bool,
         threads: Option<u16>,
-    ) -> Result<Option<std::sync::MutexGuard<'static, Option<Session>>>, AsrError> {
-        if !self.usable.load(Ordering::Acquire) {
+    ) -> Result<Option<AdmittedSession>, AsrError> {
+        if !self.state.usable.load(Ordering::Acquire) {
             return Ok(None);
         }
-        if !self.active.swap(true, Ordering::AcqRel) {
+        if !self.state.active.swap(true, Ordering::AcqRel) {
             ACTIVE.fetch_add(1, Ordering::AcqRel);
         }
-        let mut slot = loop {
-            cancel
-                .check()
-                .map_err(|e| AsrError::Io("Wait for speech session", e))?;
-            if !ENABLED.load(Ordering::Acquire) {
-                return Err(AsrError::Io(
-                    "Wait for speech session",
-                    super::cancelled_error(),
-                ));
-            }
-            match SESSION.try_lock() {
-                Ok(slot) => break slot,
-                Err(TryLockError::Poisoned(error)) => break error.into_inner(),
-                Err(TryLockError::WouldBlock) if draft => return Ok(None),
-                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(20)),
-            }
+        let wait_error = |error| AsrError::Io("Wait for speech session", error);
+        let recording = self.recording.as_ref();
+        let permit = if draft {
+            let Some(permit) = ADMISSION.try_opportunistic(recording, cancel).map_err(wait_error)?
+            else {
+                return Ok(None);
+            };
+            permit
+        } else {
+            ADMISSION.acquire(recording, cancel).map_err(wait_error)?
         };
+        let mut slot = if draft {
+            match SESSION.try_lock() {
+                Ok(slot) => slot,
+                Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(TryLockError::WouldBlock) => return Ok(None),
+            }
+        } else {
+            SESSION.lock().unwrap_or_else(|error| error.into_inner())
+        };
+        cancel.check().map_err(wait_error)?;
+        if !ADMISSION.is_enabled() {
+            return Err(wait_error(super::cancelled_error()));
+        }
         if slot.as_ref().is_some_and(|session| session.model != model || session.threads != threads) {
             slot.take();
         }
         if slot.is_none() {
-            match Session::open(&self.paths, model, model_file, cancel, threads) {
+            match Session::open(&self.state.paths, model, model_file, cancel, threads) {
                 Ok(session) => *slot = Some(session),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                     return Err(AsrError::Io("Start resident speech worker", error));
                 }
                 // An older or incomplete bundle can still use its checked CLI, before any PCM was sent.
                 Err(_) => {
-                    self.usable.store(false, Ordering::Release);
+                    self.state.usable.store(false, Ordering::Release);
                     return Ok(None);
                 }
             }
         }
-        Ok(Some(slot))
+        Ok(Some(AdmittedSession { slot, _permit: permit }))
     }
 
     pub(super) fn transcribe(
@@ -264,15 +297,16 @@ impl Lease {
         threads: Option<u16>,
         owned: Option<Range<u32>>,
     ) -> Result<Option<String>, AsrError> {
-        if !self.usable.load(Ordering::Acquire) {
+        if !self.state.usable.load(Ordering::Acquire) {
             return Ok(None);
         }
         let Some(pcm) = request(input).map_err(|e| AsrError::Io("Read resident audio", e))? else {
             return Ok(None);
         };
-        let Some(mut slot) = self.open_session(model, model_file, cancel, draft, threads)? else {
+        let Some(mut admitted) = self.open_session(model, model_file, cancel, draft, threads)? else {
             return Ok(None);
         };
+        let slot = &mut admitted.slot;
         let session = slot.as_mut().expect("a session was opened under the lock");
         let owns_frames = owned.is_some();
         if owns_frames && session.protocol < TIMED_WORD_PROTOCOL {
@@ -303,10 +337,10 @@ impl Lease {
             }
             Err(error) => {
                 slot.take();
-                if error.kind() == io::ErrorKind::Interrupted || !ENABLED.load(Ordering::Acquire) {
+                if error.kind() == io::ErrorKind::Interrupted || !ADMISSION.is_enabled() {
                     return Err(AsrError::Io("Resident speech worker", error));
                 }
-                self.usable.store(false, Ordering::Release);
+                self.state.usable.store(false, Ordering::Release);
                 if let Some(observer) = observer {
                     observer.progress(DecodeProgress::RESET);
                 }
@@ -316,7 +350,7 @@ impl Lease {
     }
 }
 
-impl Drop for Lease {
+impl Drop for LeaseState {
     fn drop(&mut self) {
         if self.active.load(Ordering::Acquire) {
             ACTIVE.fetch_sub(1, Ordering::AcqRel);
@@ -597,7 +631,7 @@ fn receive(
         {
             return Err(super::cancelled_error());
         }
-        if !ENABLED.load(Ordering::Acquire) {
+        if !ADMISSION.is_enabled() {
             return Err(super::cancelled_error());
         }
         match output.recv_timeout(Duration::from_millis(50)) {
@@ -713,6 +747,9 @@ fn read_event(reader: &mut impl BufRead) -> io::Result<Event> {
 }
 
 #[cfg(test)]
+mod admission_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -788,22 +825,33 @@ mod tests {
     #[test]
     #[ignore = "requires the deliberately stalled Windows worker fixture executable"]
     fn quit_unblocks_a_full_pcm_pipe_before_waiting_for_the_session() {
+        let _resident = admission_tests::Resident::enabled();
         let worker = std::env::var_os("UTTERLANE_TEST_STALLED_WORKER")
             .unwrap()
             .into();
         let model = PathBuf::from(std::env::var_os("UTTERLANE_TEST_GGUF").unwrap());
         let (ready, started) = mpsc::sync_channel(0);
         let (closed, finished) = mpsc::sync_channel(0);
-        enable();
         let work = thread::spawn(move || {
             let paths = Paths {
                 worker,
                 dll: PathBuf::new(),
             };
             let cancel = Cancellation::default();
-            let mut slot = SESSION.lock().unwrap();
+            let lease = Lease {
+                state: Arc::new(LeaseState {
+                    paths,
+                    active: AtomicBool::new(false),
+                    usable: AtomicBool::new(true),
+                }),
+                recording: None,
+            };
             let handle = File::open(&model).unwrap();
-            let mut session = Session::open(&paths, &model, &handle, &cancel, None).unwrap();
+            let mut admitted = lease
+                .open_session(&model, &handle, &cancel, false, None)
+                .unwrap()
+                .unwrap();
+            let session = admitted.slot.as_mut().unwrap();
             ready.send(session._child.0.id()).unwrap();
             let pcm = Pcm {
                 samples: 1_000_000,
@@ -820,10 +868,12 @@ mod tests {
                     .decode(&mut input, pcm, None, &cancel, None, None)
                     .is_err()
             );
-            *slot = None;
+            admitted.slot.take();
         });
         assert!(started.recv_timeout(Duration::from_secs(4)).is_ok());
         assert!(SESSION.try_lock().is_err(), "the request owns the session");
+        let waiting = ADMISSION.register(None, &Cancellation::default()).unwrap();
+        let queued = thread::spawn(move || waiting.wait().err().unwrap().kind());
         let quit = thread::spawn(move || {
             shutdown();
             closed.send(()).unwrap();
@@ -833,12 +883,14 @@ mod tests {
             .expect("Quit must kill the owned stalled child without the request lock");
         quit.join().unwrap();
         work.join().unwrap();
+        assert_eq!(queued.join().unwrap(), io::ErrorKind::Interrupted);
         assert!(CONTROL.lock().unwrap().is_none());
     }
 
     #[test]
     #[ignore = "requires the packaged Windows worker, its pinned CrispASR DLL, and the vetted Ultra/JFK fixtures"]
     fn bundled_model_is_reused_then_actually_released_and_reloaded() {
+        let _resident = admission_tests::Resident::enabled();
         let model = std::env::var_os("UTTERLANE_TEST_GGUF").unwrap();
         let wav = std::env::var_os("UTTERLANE_TEST_JFK_WAV").unwrap();
         let pid = || {
@@ -857,7 +909,6 @@ mod tests {
             assert!(text.to_lowercase().contains("your country"));
             text
         };
-        enable();
         set_idle_minutes(Some(20));
         let plain = run();
         let first = pid().expect("native child remains loaded past its request");

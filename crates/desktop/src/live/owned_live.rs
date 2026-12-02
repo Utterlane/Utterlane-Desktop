@@ -53,7 +53,7 @@ impl OwnedLive {
     }
 
     pub(crate) fn new(selection: EngineSelection) -> Self {
-        let monitor = LiveMonitor::new(Some(&selection));
+        let monitor = LiveMonitor::for_recording(&selection);
         monitor.0.timestamp_owned.store(true, Ordering::Relaxed);
         let cancellation = Cancellation::default();
         *monitor.0.timestamp_cancel.lock().unwrap() = Some(cancellation.clone());
@@ -119,6 +119,10 @@ impl OwnedLive {
 
     pub(crate) fn captured(&self, frames: u64) {
         self.monitor.state().captured_frames = frames;
+    }
+
+    pub(crate) fn input_closed(&self) {
+        self.monitor.input_closed();
     }
 
     pub(crate) fn drain(&mut self, mut write: impl FnMut(&LiveSegment) -> io::Result<()>) -> Option<UntimedRecognition> {
@@ -249,7 +253,8 @@ fn read_and_recognize(
         cancellation.clone(),
     )
     .map_err(io::Error::other)?
-    .with_resources(selection.resources.threads, selection.resources.processors);
+    .with_resources(selection.resources.threads, selection.resources.processors)
+    .for_recording(monitor.0.recording_priority.clone());
     if let Some(language) = selection.language {
         engine = engine.with_language(&language).map_err(io::Error::other)?;
     }
