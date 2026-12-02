@@ -53,6 +53,10 @@ In the graphical workspace, **Session results** lists eligible current-session t
 
 Stopping a live recording keeps its input open for 500 ms to catch the last word. This applies to every live mode and to Enter in the CLI recorder. Discard, Quit, and input failures close capture without this delay. Imported audio is unaffected.
 
+The app automatically reuses live transcription when it can verify the saved coverage. With a matching timed CrispASR worker, overlapping windows follow the saved audio so recognition can catch up without starting over. Without native word timing, the app uses short quiet boundaries for live captions; when reuse is unsafe it transcribes the saved audio. Captions-only Lecture can still run without saving audio.
+
+See the [live transcription performance recap](docs/live-transcription-performance.md) for the optimizations, benchmark evidence, and remaining multi-speaker work.
+
 If you kept the audio of a take but turned off text retention, you can still read its words on demand. In **History**, open the audio-only take, choose **Transcribe retained audio for this session**, then **Open session transcript**. This uses the retained primary track even after the original journal has been released. If the journal still exists, you can also transcribe it from Recovery. Neither action inserts text, copies it to the clipboard, or adds it to History. An expired transcript or an auxiliary track alone does not enable this action. Manual speaker labeling is separate; quitting cancels the label worker without removing the plain result.
 
 ## Verification and limits
@@ -65,4 +69,4 @@ Run `cargo test --locked --offline --manifest-path crates/desktop/Cargo.toml` wi
 
 Original Iced application and controller sources are [Apache-2.0](crates/LICENSE-APACHE). The graphical application and the headless controller link [platform-actions](crates/platform-actions/Cargo.toml), which retains its [GPL-3.0-only](licenses/GPL-3.0-only.txt) grant. The standalone recorder CLI does not link this adapter.
 
-Distribute the linked `utterlane` executable, or a headless executable incorporating the controller and adapter, under GPL-3.0-only with the corresponding source for that build and the applicable license and attribution notices. Other original production sources retain their Apache-2.0 grant. Dependencies, CrispASR, models and [Mobile-derived artwork](docs/mockup-design/README.md#artwork) retain their own terms. No engine, model weights or FFmpeg libraries are distributed here. The native worker tests include a [one-second JFK speech fixture and its provenance](native/audio-codec/README.md#build-and-exercise).
+Distribute the linked `utterlane` executable, or a headless executable incorporating the controller and adapter, under GPL-3.0-only with the corresponding source for that build and the applicable license and attribution notices. Other original production sources retain their Apache-2.0 grant. Dependencies, CrispASR, models and [Mobile-derived artwork](docs/mockup-design/README.md#artwork) retain their own terms. No engine, model weights or FFmpeg libraries are distributed here. The [live-transcription](crates/desktop/tests/fixtures/README.md) and [native codec](native/audio-codec/README.md#build-and-exercise) tests use separately documented JFK speech excerpts.

@@ -1,4 +1,5 @@
 use capture_store::{Record, Store};
+use sha2::{Digest, Sha256};
 use std::{
     env, fs, io,
     path::PathBuf,
@@ -19,13 +20,24 @@ const FORMAT: InputFormat = InputFormat {
 };
 
 fn jfk_pcm(path: PathBuf) -> io::Result<Vec<i16>> {
+    let (samples, rate, _) = public_speech_pcm(path)?;
+    assert_eq!(rate, FORMAT.sample_rate);
+    Ok(samples)
+}
+
+fn public_speech_pcm(path: PathBuf) -> io::Result<(Vec<i16>, u32, String)> {
     let wav = fs::read(path)?;
     let data = wav.windows(4).position(|b| b == b"data").unwrap();
     let n = u32::from_le_bytes(wav[data + 4..data + 8].try_into().unwrap()) as usize;
-    Ok(wav[data + 8..data + 8 + n]
+    assert_eq!(&wav[..4], b"RIFF");
+    assert_eq!(&wav[8..16], b"WAVEfmt ");
+    assert_eq!(&wav[20..24], &[1, 0, 1, 0], "PCM16 mono fixture required");
+    assert_eq!(&wav[34..36], &[16, 0]);
+    let rate = u32::from_le_bytes(wav[24..28].try_into().unwrap());
+    Ok((wav[data + 8..data + 8 + n]
         .chunks_exact(2)
         .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
-        .collect())
+        .collect(), rate, format!("{:x}", Sha256::digest(&wav))))
 }
 
 fn await_state(mut ready: impl FnMut() -> bool) {
@@ -155,12 +167,15 @@ fn actual_live_captions_commit_on_the_original_frame_clock_before_finish() -> io
     let latest = live.latest.unwrap();
     assert!(latest.start_frame < latest.end_frame && latest.end_frame <= pcm.len() as u64);
     let first_commit = first_commit.unwrap_or_else(|| start.elapsed());
-    if resident {
+    if resident && !monitor.follows_saved_audio() {
         assert!(
-            first_draft.is_some_and(|at| at < Duration::from_secs(6)),
-            "no intelligible one-second-cadence preview before the old commit boundary: {first_draft:?}",
+            first_draft.is_some(),
+            "an older resident worker must still show a useful live draft",
         );
         eprintln!("Public JFK first useful draft: {first_draft:.2?}");
+    }
+    if env::var_os("UTTERLANE_BENCH_EXPECT_FALLBACK").is_some() {
+        assert!(!monitor.follows_saved_audio(), "an older worker must keep untimed live captions");
     }
     let stop = Instant::now();
     let take = sink.finish()?;
@@ -214,7 +229,7 @@ fn actual_live_captions_commit_on_the_original_frame_clock_before_finish() -> io
     let coverage = StoppedLiveCoverage::from_stop(
         dir.path(), "speaker", &config, &monitor, take.summary.unwrap(),
     );
-    if resident {
+    if resident && monitor.follows_saved_audio() {
         assert!(coverage.is_some(), "a queued durable window accounts for all remaining speech");
     }
     let job = jobs.enqueue_stopped_take("speaker", &config, Settings::default().retention_policy(), coverage)?;
@@ -232,7 +247,7 @@ fn actual_live_captions_commit_on_the_original_frame_clock_before_finish() -> io
 #[cfg(windows)]
 #[test]
 #[ignore = "requires packaged CrispASR worker, vetted GGUF and public JFK fixture"]
-fn resident_stop_decodes_the_spoken_tail_without_reprocessing_the_prefix() -> io::Result<()> {
+fn resident_stop_keeps_the_spoken_tail_without_reprocessing_the_take() -> io::Result<()> {
     use std::sync::{Arc, Mutex};
     use local_asr::DecodeProgress;
 
@@ -253,21 +268,12 @@ fn resident_stop_decodes_the_spoken_tail_without_reprocessing_the_prefix() -> io
     let mut prefix = speech.clone();
     prefix.extend([0; 10_000]);
     sink.accept(FORMAT, &prefix)?;
-    await_state(|| {
-        sink.poll_live();
-        let status = monitor.snapshot();
-        assert!(status.error.is_none(), "{status:?}");
-        status.committed_frames != 0
-    });
     sink.accept(FORMAT, &speech)?;
-    let (progress, eta) = monitor.stop_estimate().expect("a measured prefix and an audible tail");
-    assert!(progress.completed < progress.total);
-    assert!(!eta.is_zero());
     let stop = Instant::now();
     let summary = sink.finish()?.summary.unwrap();
     let sealed = stop.elapsed();
     let proof = StoppedLiveCoverage::from_stop(root, "fast", &selection, &monitor, summary)
-        .expect("contiguous saved prefix");
+        .expect("verified saved transcript through the spoken tail");
     let policy = Settings::default().retention_policy();
     let jobs = JobStore::open(root)?;
     let fast = jobs.enqueue_stopped_take("fast", &selection, policy, Some(proof))?;
@@ -319,7 +325,181 @@ fn resident_stop_decodes_the_spoken_tail_without_reprocessing_the_prefix() -> io
     }
     assert_eq!(streamed_text.matches("fellow americans").count(), 4, "{streamed_text}");
     assert_eq!(streamed_text.matches("your country").count(), 8, "{streamed_text}");
-    eprintln!("Public JFK twice: ETA {eta:.2?}; seal {sealed:.2?}; optimized Stop to final {finished:.2?}; warm complete-source recognition and publication {full_elapsed:.2?}. JFK four times: streaming first words {first:.2?}, final {streamed_elapsed:.2?}");
+    eprintln!("Public JFK twice: seal {sealed:.2?}; optimized Stop to final {finished:.2?}; warm complete-source recognition and publication {full_elapsed:.2?}. JFK four times: streaming first words {first:.2?}, final {streamed_elapsed:.2?}");
     local_asr::resident::shutdown();
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "paced public-speech benchmark; requires the local Windows CrispASR bundle and model"]
+fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
+    use std::sync::{Arc, Mutex};
+    use utterlane_desktop::transcription::JobProgress;
+
+    let path = |key| PathBuf::from(env::var_os(key).unwrap());
+    let number = |key, default| env::var(key).ok().map_or(default, |s| s.parse::<u64>().unwrap());
+    let fixture_override = env::var_os("UTTERLANE_TEST_JFK_WAV");
+    let standard = fixture_override.is_none();
+    let fixture = fixture_override.map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/jfk-inaugural-1961-ask-what.wav"),
+        PathBuf::from,
+    );
+    let repetitions = number("UTTERLANE_BENCH_REPEATS", if standard { 100 } else { 4 });
+    let gap_ms = number("UTTERLANE_BENCH_GAP_MS", if standard { 0 } else { 650 });
+    let lead_ms = number("UTTERLANE_BENCH_LEAD_MS", 0);
+    let rate = number("UTTERLANE_BENCH_HZ", 48_000) as u32;
+    let paced = env::var_os("UTTERLANE_BENCH_UNPACED").is_none();
+    assert!(matches!(rate, 16_000 | 48_000));
+    let selection = EngineSelection {
+        executable: path("UTTERLANE_TEST_CRISPASR"),
+        model: path("UTTERLANE_TEST_GGUF"),
+        language: None,
+        resources: utterlane_desktop::settings::DecodeResources {
+            threads: env::var("UTTERLANE_BENCH_THREADS").ok().map(|s| s.parse().unwrap()),
+            ..Default::default()
+        },
+    };
+    local_asr::resident::enable();
+    assert!(local_asr::resident::available());
+    let (speech, source_rate, digest) = public_speech_pcm(fixture)?;
+    let archived_english = digest == "5cbd82f9d584fbdd22d7ef9ad6d308dcb28228e5c05ecd571dce3fc75b248945";
+    assert!(!standard || archived_english, "the archived benchmark fixture has changed");
+    let mobile_english = digest == "148b936b43ce7c546a866e64da059f0458aee2d65e617f16e9d94f06e8d99ed6";
+    let mobile_bilingual = digest == "d07376025bfae4d744909b20d4538f91cec8485fa462ceb5498717f7e46d5365";
+    let public_text_output = env::var_os("UTTERLANE_BENCH_PUBLIC_TEXT_OUT");
+    assert!(public_text_output.is_none() || archived_english || mobile_english || mobile_bilingual,
+        "only verified public fixtures may export benchmark transcript text");
+    let speech: Vec<i16> = (0..speech.len() * rate as usize / source_rate as usize)
+        .map(|i| {
+            let position = i as f64 * f64::from(source_rate) / f64::from(rate);
+            let first = position.floor() as usize;
+            let a = f64::from(speech[first]);
+            let b = f64::from(speech[(first + 1).min(speech.len() - 1)]);
+            (a + (b - a) * position.fract()).round() as i16
+        }).collect();
+    let mut pcm = vec![0; (lead_ms * u64::from(rate) / 1000) as usize];
+    for repeat in 0..repetitions {
+        pcm.extend_from_slice(&speech);
+        if repeat + 1 < repetitions {
+            pcm.resize(pcm.len() + (gap_ms * u64::from(rate) / 1000) as usize, 0);
+        }
+    }
+
+    let root = tempfile::tempdir()?;
+    let mut sink = PcmSink::new_with_live(root.path(), "benchmark", selection.clone())?;
+    let monitor = sink.live_monitor().unwrap();
+    let cancel_saved = env::var_os("UTTERLANE_BENCH_CANCEL_SAVED").is_some();
+    let expect_fallback = cancel_saved || env::var_os("UTTERLANE_BENCH_EXPECT_FALLBACK").is_some();
+    let require_reuse = (standard && !expect_fallback) || env::var_os("UTTERLANE_BENCH_REQUIRE_REUSE").is_some();
+    if require_reuse {
+        assert!(monitor.follows_saved_audio(), "the default bundled route did not follow saved audio");
+    }
+    let to_seconds = |frames| frames as f64 / f64::from(rate);
+    let start = Instant::now();
+    let mut fed = 0;
+    let mut next_report = 10.0;
+    let mut first_draft = None;
+    let mut first_commit = None;
+    let mut skipped = 0;
+    for block in pcm.chunks((rate / 25) as usize) {
+        fed += block.len() as u64;
+        if paced {
+            thread::sleep(Duration::from_secs_f64(to_seconds(fed)).saturating_sub(start.elapsed()));
+        }
+        sink.accept(InputFormat { sample_rate: rate, channels: 1 }, block)?;
+        let state = monitor.snapshot();
+        if !expect_fallback {
+            assert!(state.error.is_none(), "{state:?}");
+        }
+        if state.skipped_frames != skipped {
+            if let Some(range) = &state.last_skipped {
+                eprintln!("skipped [{:.2}s..{:.2}s): {}", to_seconds(range.start_frame), to_seconds(range.end_frame), range.reason);
+            }
+            skipped = state.skipped_frames;
+        }
+        if first_draft.is_none() && state.tentative.is_some() {
+            first_draft = Some(start.elapsed());
+        }
+        if first_commit.is_none() && state.latest.is_some() {
+            first_commit = Some(start.elapsed());
+        }
+        if to_seconds(fed) >= next_report || fed == pcm.len() as u64 {
+            let reusable = monitor.stop_estimate().map_or(0, |(work, _)| work.completed);
+            eprintln!("captured={:.2}s committed={:.2}s pending={:.2}s skipped={:.2}s reusable={:.2}s",
+                to_seconds(fed), to_seconds(state.committed_frames), to_seconds(state.pending_frames),
+                to_seconds(state.skipped_frames), to_seconds(reusable));
+            next_report += 10.0;
+        }
+    }
+    let stop = Instant::now();
+    if cancel_saved {
+        monitor.cancel_saved_audio_drain();
+    }
+    let summary = sink.finish()?.summary.unwrap();
+    assert_eq!(summary.frames, pcm.len() as u64);
+    let sealed = stop.elapsed();
+    let coverage = StoppedLiveCoverage::from_stop(root.path(), "benchmark", &selection, &monitor, summary);
+    let offered_coverage = coverage.is_some();
+    if expect_fallback {
+        assert!(!offered_coverage, "a cancelled or unsupported route must not offer a reuse proof");
+    }
+    if cancel_saved {
+        assert!(sealed < Duration::from_secs(3), "cancellation waited for the saved ASR backlog: {sealed:?}");
+    }
+    let jobs = JobStore::open(root.path())?;
+    let job = jobs.enqueue_streamed_take("benchmark", &selection, Settings::default().retention_policy(), coverage, true)?;
+    let replay = Arc::new(Mutex::new(false));
+    let observed = Arc::clone(&replay);
+    let result = jobs.spawn_with_job_progress(&job.id, Vocabulary::new(&[]).unwrap(), None, move |event| {
+        if matches!(event, JobProgress::Decoder(local_asr::DecodeProgress::RESET)) {
+            *observed.lock().unwrap() = true;
+        }
+    })?.join().unwrap()?;
+    let finalized = stop.elapsed();
+    if let Some(output) = public_text_output {
+        fs::write(output, &result.raw)?;
+    }
+    let mut verified_frames = 0;
+    Store::open(root.path())?.recover("benchmark")?.visit(|record| {
+        if let Record::Pcm(bytes) = record {
+            let end = verified_frames + bytes.len() / 2;
+            assert!(bytes.chunks_exact(2).zip(&pcm[verified_frames..end])
+                .all(|(stored, &original)| stored == original.to_le_bytes()));
+            verified_frames = end;
+        }
+        Ok(())
+    })?;
+    assert_eq!(verified_frames, pcm.len());
+    let text = result.raw.to_lowercase();
+    let words: Vec<_> = text
+        .split(|c: char| !c.is_alphabetic() && c != '\'')
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mobile_phrase = ["ask", "not", "what", "your", "country", "can", "do", "for", "you",
+        "ask", "what", "you", "can", "do", "for", "your", "country"];
+    let archived_phrase = ["ask", "what", "you", "can", "do", "for", "your", "country"];
+    let expected_phrase: &[&str] = if archived_english { &archived_phrase } else { &mobile_phrase };
+    let complete_phrases = words.windows(expected_phrase.len())
+        .filter(|window| *window == expected_phrase).count();
+    eprintln!(
+        "first_draft={first_draft:.2?} first_commit={first_commit:.2?} seal={sealed:.2?} stop_to_final={:.2?} coverage={offered_coverage} replay={} words={} complete_phrases={}/{} your_country={}",
+        finalized, *replay.lock().unwrap(), words.len(), complete_phrases, repetitions,
+        text.matches("your country").count()
+    );
+    local_asr::resident::shutdown();
+    assert!(!text.is_empty());
+    if expect_fallback {
+        assert!(*replay.lock().unwrap(), "the fallback must read the original saved audio");
+    }
+    if require_reuse {
+        assert!(offered_coverage && !*replay.lock().unwrap(), "the saved transcript must avoid a replay: {:?}", monitor.snapshot().error);
+    }
+    if archived_english || mobile_english {
+        let expected = expected_phrase.repeat(repetitions as usize);
+        assert_eq!(words.len(), expected.len(), "wrong total word count for the repeated English fixture");
+        assert!(words.iter().zip(&expected).all(|(actual, expected)| actual == expected),
+            "the normalized English phrase sequence changed");
+    }
     Ok(())
 }

@@ -144,9 +144,9 @@ pub(super) struct Watermark {
 }
 
 impl Watermark {
-    pub(super) fn advance(&self, committed: u64) {
+    pub(super) fn advance(&self, committed: u64) -> bool {
         self.bytes.store(committed, Ordering::Release);
-        let _ = self.wake.try_send(());
+        !matches!(self.wake.try_send(()), Err(mpsc::TrySendError::Disconnected(())))
     }
 }
 

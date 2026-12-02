@@ -43,7 +43,7 @@ fn main() {
         println!("{} frames ending in {last}", pcm.len() / 2);
         return;
     }
-    assert_eq!(wav.len(), 44 + 20 * 2);
+    assert_eq!(wav.len(), 44 + 30 * 2);
     assert_eq!(&wav[44..46], &1000i16.to_le_bytes());
     assert!(wav[46..].iter().all(|&v| v == 0));
     if model.file_stem().unwrap() == "oversize" {

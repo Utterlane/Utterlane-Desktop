@@ -175,7 +175,8 @@ impl Store {
             frames: 0,
             failed: false,
             payload: Vec::new(),
-            follower: None,
+            followers: Vec::new(),
+            pcm_ended: false,
         })
     }
 
@@ -367,17 +368,26 @@ pub struct Recorder {
     frames: u64,
     failed: bool,
     payload: Vec<u8>,
-    follower: Option<parts::Watermark>,
+    followers: Vec<parts::Watermark>,
+    pcm_ended: bool,
 }
 
 impl Recorder {
-    /// Follow already committed and future PCM on an independent worker. Only a byte watermark and one wakeup are shared; the existing parts hold the entire backlog. Dropping the writer drains the acknowledged prefix and ends the stream. One subscriber per recorder.
+    /// Follow acknowledged PCM with an independent offset. Parts hold the backlog; each reader has one coalesced wakeup.
     pub fn follow_pcm(&mut self) -> impl std::io::Read + Send + use<> {
         let (watermark, reader) = self
             .parts
             .follow(self.frames * u64::from(self.format.block_align()));
-        self.follower = Some(watermark);
+        if !self.pcm_ended {
+            self.followers.push(watermark);
+        }
         reader
+    }
+
+    /// Release readers after their saved prefix. The writer may still checkpoint recognition before Stop.
+    pub fn end_pcm_followers(&mut self) {
+        self.pcm_ended = true;
+        self.followers.clear();
     }
 
     fn ensure_writable(&self) -> io::Result<()> {
@@ -402,6 +412,9 @@ impl Recorder {
     /// Commit a nonempty, whole-frame block (at most 1 MiB of PCM). Returns cumulative durable frames. Split larger host buffers at frame boundaries.
     pub fn append_pcm(&mut self, samples: &[i16]) -> io::Result<u64> {
         self.ensure_writable()?;
+        if self.pcm_ended {
+            return Err(invalid("PCM input already ended"));
+        }
         let channels = self.format.channels as usize;
         if samples.is_empty()
             || samples.len() > journal::MAX_PAYLOAD / 2
@@ -425,9 +438,8 @@ impl Recorder {
             return Err(error);
         }
         self.frames += (samples.len() / channels) as u64;
-        if let Some(follower) = &self.follower {
-            follower.advance(self.frames * u64::from(self.format.block_align()));
-        }
+        let bytes = self.frames * u64::from(self.format.block_align());
+        self.followers.retain(|follower| follower.advance(bytes));
         Ok(self.frames)
     }
 
@@ -517,6 +529,27 @@ mod common;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_followers_keep_the_same_saved_prefix_and_observe_eof_before_stop() {
+        use std::io::Read;
+        let root = common::Sandbox::new();
+        let store = Store::open(&root.0).unwrap();
+        let mut writer = store.start("two-readers", PcmFormat { sample_rate: 8, channels: 1 }).unwrap();
+        writer.append_pcm(&[1, 2]).unwrap();
+        let mut archive = writer.follow_pcm();
+        let mut speech = writer.follow_pcm();
+        writer.append_pcm(&[3, 4]).unwrap();
+        writer.end_pcm_followers();
+        for reader in [&mut archive, &mut speech] {
+            let mut pcm = Vec::new();
+            reader.read_to_end(&mut pcm).unwrap();
+            assert_eq!(pcm, [1, 0, 2, 0, 3, 0, 4, 0]);
+        }
+        assert!(writer.append_pcm(&[5]).is_err());
+        writer.commit_segment(0, 4, "recognized after input ended").unwrap();
+        writer.finish().unwrap();
+    }
+
     #[test]
     fn follower_delivers_committed_pcm_while_live_and_drains_backlog_after_stop() {
         use std::io::Read;

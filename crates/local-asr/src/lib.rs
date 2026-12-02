@@ -404,6 +404,16 @@ impl CrispAsr {
         false
     }
 
+    /// Ask the installed worker for its negotiated capability before sending any live audio. Call only off the capture path; a cold worker may load the model here.
+    pub fn supports_timed_words(&self) -> Result<bool, AsrError> {
+        #[cfg(windows)]
+        if let Some(resident) = &self.resident {
+            let model_file = open_gguf(&self.model)?;
+            return resident.supports_timed_words(&self.model, &model_file, &self.cancellation, self.threads);
+        }
+        Ok(false)
+    }
+
     /// An optional early draft never waits behind final work and never launches a fallback CLI.
     pub fn draft_pcm16(&self, samples: &[i16], sample_rate: u32, channels: u16) -> Result<String, AsrError> {
         self.transcribe_resident_pcm16(samples, sample_rate, channels)
@@ -413,6 +423,33 @@ impl CrispAsr {
     pub fn transcribe_resident_pcm16(&self, samples: &[i16], sample_rate: u32, channels: u16) -> Result<String, AsrError> {
         let header = pcm_header(samples.len(), sample_rate, channels)?;
         self.transcribe_inner(Input::Pcm { header, samples }, None, true)
+    }
+
+    /// Decode one contextual window and return verified word starts on the source frame clock.
+    /// `None` means this backend cannot prove word ownership; an empty vector is a successful wordless result.
+    pub fn transcribe_timed_pcm16(
+        &self,
+        samples: &[i16],
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<Option<Vec<TimedWord>>, AsrError> {
+        #[cfg(windows)]
+        if let Some(resident) = &self.resident {
+            let header = pcm_header(samples.len(), sample_rate, channels)?;
+            let frames = samples.len() / usize::from(channels);
+            if (frames as u64 * 16_000).div_ceil(u64::from(sample_rate)) > 192_000
+            {
+                return Err(AsrError::Io("Validate owned audio", io::ErrorKind::InvalidInput.into()));
+            }
+            let selected_model = open_gguf(&self.model)?;
+            let result = resident.transcribe(
+                &self.model, &selected_model, &mut Input::Pcm { header, samples }, self.language.as_deref(),
+                &self.cancellation, None, false, self.threads, Some(0..frames as u32),
+            )?;
+            return Ok(result.and_then(|text| parse_timed_words(&text, frames as u32).ok()));
+        }
+        let _ = (samples, sample_rate, channels);
+        Ok(None)
     }
 
     fn transcribe(&self, input: Input<'_>) -> Result<String, AsrError> {
@@ -434,7 +471,7 @@ impl CrispAsr {
         if let Some(resident) = &self.resident {
             if let Some(text) = resident.transcribe(
                 &self.model, &_selected_model, &mut input, self.language.as_deref(),
-                &self.cancellation, observer, draft, self.threads,
+                &self.cancellation, observer, draft, self.threads, None,
             )? {
                 return Ok(text);
             }
@@ -500,6 +537,45 @@ impl CrispAsr {
         }
         command
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TimedWord {
+    pub start_frame: u32,
+    pub text: String,
+}
+
+#[cfg(windows)]
+fn parse_timed_words(mut data: &str, frames: u32) -> io::Result<Vec<TimedWord>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid timed word frame");
+    let mut words = Vec::new();
+    let mut previous = 0;
+    while !data.is_empty() {
+        let (header, bytes) = data.split_once('\n').ok_or_else(invalid)?;
+        let (start, length) = header.split_once(' ').ok_or_else(invalid)?;
+        let start = start.parse().map_err(|_| invalid())?;
+        let length: usize = length.parse().map_err(|_| invalid())?;
+        if start < previous || start >= frames || length == 0 {
+            return Err(invalid());
+        }
+        let text = bytes.get(..length).ok_or_else(invalid)?;
+        words.push(TimedWord { start_frame: start, text: text.to_owned() });
+        previous = start;
+        data = &bytes[length..];
+    }
+    // An older worker can frame a placeholder timestamp without rejecting it. Do not let that response prove saved coverage.
+    if words.len() > 1 && words[0].start_frame == previous {
+        return Err(invalid());
+    }
+    Ok(words)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn older_workers_cannot_claim_ownership_with_collapsed_timing() {
+    assert!(parse_timed_words("0 5\nfirst0 7\n second", 16_000).is_err());
+    assert_eq!(parse_timed_words("0 5\nfirst0 7\n second3840 6\n third", 16_000).unwrap().len(), 3);
+    assert!(parse_timed_words("", 16_000).unwrap().is_empty());
 }
 
 fn open_wav(path: &Path) -> Result<File, AsrError> {

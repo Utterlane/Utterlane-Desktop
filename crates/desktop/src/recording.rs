@@ -8,7 +8,7 @@ pub mod tracks;
 pub mod transient;
 
 use crate::{
-    live::{Live, LiveMonitor},
+    live::{Live, LiveMonitor, OwnedLive},
     transcription::EngineSelection,
 };
 use capture_store::{PcmFormat, Record, Recorder, State, Store, Summary, Tail};
@@ -130,6 +130,7 @@ pub fn visit_segments(
             end_frame,
             text,
         } = record
+            && !text.trim().is_empty()
         {
             visitor(start_frame, end_frame, text)?;
         }
@@ -320,6 +321,7 @@ pub struct PcmSink {
     segments: u64,
     failed: bool,
     live: Option<Live>,
+    owned_live: Option<OwnedLive>,
     live_text: Option<Sender<String>>,
     words: Arc<WordClock>,
 }
@@ -336,6 +338,7 @@ impl PcmSink {
             segments: 0,
             failed: false,
             live: None,
+            owned_live: None,
             live_text: None,
             words: Arc::new(WordClock::default()),
         })
@@ -343,7 +346,11 @@ impl PcmSink {
 
     pub fn new_with_live(root: &Path, id: &str, selection: EngineSelection) -> io::Result<Self> {
         let mut sink = Self::new(root, id)?;
-        sink.live = Some(Live::start(selection));
+        if OwnedLive::can_try(&selection) {
+            sink.owned_live = Some(OwnedLive::new(selection));
+        } else {
+            sink.live = Some(Live::start(selection));
+        }
         Ok(sink)
     }
 
@@ -360,6 +367,7 @@ impl PcmSink {
 
     pub fn live_monitor(&self) -> Option<LiveMonitor> {
         self.live.as_ref().map(|live| live.monitor.clone())
+            .or_else(|| self.owned_live.as_ref().map(|live| live.monitor.clone()))
     }
 
     /// Apply already-computed live results on the sole journal writer. This may synchronize a segment to disk; it never waits for inference. Normal audio callbacks drive this automatically via the storage consumer.
@@ -367,6 +375,13 @@ impl PcmSink {
         if let Some(mut live) = self.live.take() {
             live.drain(|s| self.commit_segment(s.start_frame, s.end_frame, &s.text));
             self.live = Some(live);
+        }
+        if let Some(mut live) = self.owned_live.take() {
+            if let Some(fallback) = live.drain(|s| self.commit_segment(s.start_frame, s.end_frame, &s.text)) {
+                self.live = Some(live.into_untimed(fallback));
+            } else {
+                self.owned_live = Some(live);
+            }
         }
     }
 
@@ -376,9 +391,11 @@ impl PcmSink {
         let result = self.write_pcm(format, samples);
         if result.is_err() {
             self.failed = true;
-        } else if self.live.is_some() {
+        } else if self.live.is_some() || self.owned_live.is_some() {
+            // After a downgrade, the next callback feeds the untimed scheduler. Earlier audio stays in the journal.
+            let was_untimed = self.live.is_some();
             self.poll_live();
-            if let Some(live) = &mut self.live {
+            if was_untimed && let Some(live) = &mut self.live {
                 live.offer(format, self.frames, samples);
             }
         }
@@ -418,6 +435,12 @@ impl PcmSink {
             ));
         }
         self.frames = recorder.append_pcm(samples)?;
+        if let Some(live) = &mut self.owned_live {
+            live.captured(self.frames);
+            if live.needs_reader() {
+                live.attach(InputFormat { sample_rate: format.sample_rate, channels: format.channels }, recorder.follow_pcm());
+            }
+        }
         if let Some(archive) = self.archive.take() {
             let reader = recorder.follow_pcm();
             // After this first acknowledged block the storage worker only advances a watermark. Encoder startup, pipe writes and final validation belong to the archive worker.
@@ -447,7 +470,7 @@ impl PcmSink {
             self.words.received();
         }
         // Only publish durable commits. A closed preview must never make capture or recovery fail.
-        if let Some(preview) = &self.live_text {
+        if let Some(preview) = &self.live_text && !text.trim().is_empty() {
             let _ = preview.send(text.to_owned());
         }
         Ok(())
@@ -455,6 +478,10 @@ impl PcmSink {
 
     /// Called only after native input successfully stopped and drained. Does not rescan a long recording merely to report this writer's known committed counts.
     pub fn finish(mut self) -> io::Result<Take> {
+        self.end_pcm_followers();
+        if let Some(live) = self.owned_live.take() {
+            live.finish(|s| self.commit_segment(s.start_frame, s.end_frame, &s.text));
+        }
         self.poll_live();
         // Keep useful in-flight resident work when it can extend the prefix, even if an audible tail still needs decoding. Native input was already released.
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -478,6 +505,12 @@ impl PcmSink {
                 tail: Tail::Clean,
             },
         ))
+    }
+
+    fn end_pcm_followers(&mut self) {
+        if let Some((_, recorder)) = &mut self.active {
+            recorder.end_pcm_followers();
+        }
     }
 }
 
@@ -622,11 +655,17 @@ impl RunningTake {
     }
 
     pub fn stop(self) -> io::Result<Take> {
+        self.stop_sink()?.finish()
+    }
+
+    pub(super) fn stop_sink(self) -> io::Result<PcmSink> {
         // On source loss/overrun/storage failure, leave the valid prefix interrupted. Never mask a device error by sealing a partially drained session as complete.
         self.input.stop().map_err(io::Error::other)?;
         let sink = Arc::try_unwrap(self.sink)
             .map_err(|_| io::Error::other("capture worker is still attached"))?;
-        sink.into_inner().map_err(|_| worker_failed())?.finish()
+        let mut sink = sink.into_inner().map_err(|_| worker_failed())?;
+        sink.end_pcm_followers();
+        Ok(sink)
     }
 }
 

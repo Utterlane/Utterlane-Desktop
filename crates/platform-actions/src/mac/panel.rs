@@ -10,7 +10,7 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSButton, NSEvent, NSFloatingWindowLevel, NSMenu, NSMenuItem,
+    NSApplication, NSButton, NSColor, NSEvent, NSFloatingWindowLevel, NSFont, NSMenu, NSMenuItem,
     NSResponder, NSScreen, NSTextField, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, NSString, ns_string};
@@ -126,8 +126,10 @@ pub struct MacHudPanel {
     buttons: Vec<Retained<HudButton>>,
     scale_items: [Retained<NSMenuItem>; 2],
     status: Retained<NSTextField>,
+    elapsed: Retained<NSTextField>,
     progress: progress::Progress,
     laid_out_progress: Cell<bool>,
+    laid_out_elapsed: Cell<bool>,
     // AppKit controls do not retain their action target.
     _target: Retained<ButtonTarget>,
     positioned: bool,
@@ -208,6 +210,12 @@ impl MacHudPanel {
         let status = NSTextField::labelWithString(ns_string!("Utterlane"), mtm);
         status.sizeToFit();
         content.addSubview(&status);
+        let elapsed = NSTextField::labelWithString(ns_string!("23h 59min"), mtm);
+        elapsed.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        elapsed.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        elapsed.sizeToFit();
+        elapsed.setHidden(true);
+        content.addSubview(&elapsed);
         let progress = progress::Progress::new(mtm, &content);
         Ok(Self {
             window,
@@ -216,8 +224,10 @@ impl MacHudPanel {
             buttons,
             scale_items,
             status,
+            elapsed,
             progress,
             laid_out_progress: Cell::new(false),
+            laid_out_elapsed: Cell::new(false),
             _target: target,
             positioned: false,
         })
@@ -232,6 +242,17 @@ impl MacHudPanel {
     /// Present only actual status or a bounded caption supplied by the workspace. Updates neither order nor reposition the panel.
     pub fn set_status(&self, text: &str) {
         self.status.setStringValue(&NSString::from_str(text));
+    }
+
+    pub fn set_recording_elapsed(&self, text: Option<&str>, scale: f64) -> io::Result<()> {
+        if let Some(text) = text {
+            self.elapsed.setStringValue(&NSString::from_str(text));
+        }
+        self.elapsed.setHidden(text.is_none());
+        if self.laid_out_elapsed.get() != text.is_some() && self.window.isVisible() {
+            self.resize(scale)?;
+        }
+        Ok(())
     }
 
     pub fn set_transcription(
@@ -299,13 +320,18 @@ impl MacHudPanel {
             [point.x, point.y]
         };
         let controls = std::iter::once(&**self.grip).chain(self.buttons.iter().map(|button| &**button));
-        let sizes: Vec<_> = controls.clone().map(|button| {
+        let mut sizes: Vec<_> = controls.clone().map(|button| {
             let size = button.frame().size;
             [size.width, size.height]
         }).collect();
+        // The fixed-width label follows Stop without moving the controls on each tick.
+        const AFTER_STOP: usize = 3;
+        if !self.elapsed.isHidden() {
+            sizes.insert(AFTER_STOP, [74., self.elapsed.frame().size.height]);
+        }
         let status_height = self.status.frame().size.height;
         let progress_height = if self.progress.visible() { progress::HEIGHT + GAP } else { 0. };
-        let (layout, scale) = PanelLayout::scaled(
+        let (mut layout, scale) = PanelLayout::scaled(
             [
                 area.origin.x,
                 area.origin.y,
@@ -325,6 +351,11 @@ impl MacHudPanel {
         self.window.setFrame_display(NSRect::new(NSPoint::new(x, y), size), false);
         self.content.setFrameSize(size);
         self.content.setBoundsSize(NSSize::new(width / scale, height / scale));
+        if !self.elapsed.isHidden() {
+            let [x, y] = layout.buttons.remove(AFTER_STOP);
+            let [width, height] = sizes[AFTER_STOP];
+            self.elapsed.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)));
+        }
         for (button, [x, y]) in controls.zip(layout.buttons) {
             button.setFrameOrigin(NSPoint::new(x, y));
         }
@@ -339,6 +370,7 @@ impl MacHudPanel {
             ));
         }
         self.laid_out_progress.set(progress_height > 0.);
+        self.laid_out_elapsed.set(!self.elapsed.isHidden());
         Ok(())
     }
 

@@ -16,9 +16,15 @@ use utterlane_audio_input::InputFormat;
 
 const WORDLESS_WINDOW: &str = "Engine returned no text for this window.";
 const QUIET_PEAK: u16 = 256;
+const DEFAULT_QUIET_JOIN_MS: u16 = 250;
+const SHORT_QUIET_JOIN_MS: u16 = 150;
 
 mod final_decode;
 pub(crate) mod final_stream;
+mod owned_live;
+mod owned_seam;
+mod owned_windows;
+pub(crate) use owned_live::OwnedLive;
 pub use final_decode::StoppedLiveCoverage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +93,9 @@ struct MonitorState {
     /// Once a committed join crosses continuous speech, keep only the prefix preceding that join.
     unsafe_join: AtomicBool,
     quiet_prefix: std::sync::atomic::AtomicU64,
+    timestamp_owned: AtomicBool,
+    timestamp_eof: AtomicBool,
+    timestamp_cancel: Mutex<Option<Cancellation>>,
 }
 
 impl LiveMonitor {
@@ -97,6 +106,9 @@ impl LiveMonitor {
             last_commit_quiet: AtomicBool::new(true),
             unsafe_join: AtomicBool::new(false),
             quiet_prefix: Default::default(),
+            timestamp_owned: AtomicBool::new(false),
+            timestamp_eof: AtomicBool::new(false),
+            timestamp_cancel: Mutex::new(None),
             draft_seconds_per_frame: Mutex::new(None),
             status: Mutex::new(LiveStatus {
                 phase: LivePhase::Preparing,
@@ -117,6 +129,16 @@ impl LiveMonitor {
 
     fn state(&self) -> MutexGuard<'_, LiveStatus> {
         self.0.status.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn follows_saved_audio(&self) -> bool {
+        self.0.timestamp_owned.load(Ordering::Relaxed)
+    }
+
+    pub fn cancel_saved_audio_drain(&self) {
+        if let Some(cancel) = self.0.timestamp_cancel.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            cancel.cancel();
+        }
     }
 
     /// Safe to retain after Stop. The lock covers only counters and the latest caption, never audio I/O or inference.
@@ -158,6 +180,9 @@ impl LiveMonitor {
         let total = status.captured_frames;
         if completed == 0 || total < completed || status.error.is_some() {
             return None;
+        }
+        if self.0.timestamp_owned.load(Ordering::Relaxed) {
+            return Some(completed);
         }
         if completed == total && !self.0.unsafe_join.load(Ordering::Relaxed)
             && status.latest.as_ref().is_some_and(|segment| segment.end_frame == completed)
@@ -274,13 +299,22 @@ pub(crate) struct Live {
 
 impl Live {
     pub(crate) fn start(selection: EngineSelection) -> Self {
-        let (sender, work) = mpsc::sync_channel(1);
-        let (send_result, results) = mpsc::sync_channel(2);
         let monitor = LiveMonitor::new(Some(&selection));
+        Self::start_with_monitor(selection, monitor, Cancellation::default(), None)
+    }
+
+    fn start_with_monitor(
+        selection: EngineSelection,
+        monitor: LiveMonitor,
+        cancellation: Cancellation,
+        prepared: Option<CrispAsr>,
+    ) -> Self {
+        // Shorter windows arrive more often. Cover brief CPU stalls without retaining an unbounded queue.
+        let (sender, work) = mpsc::sync_channel(3);
+        let (send_result, results) = mpsc::sync_channel(2);
         let observer = monitor.clone();
         let draft = Arc::new(Mutex::new(None));
         let worker_draft = Arc::clone(&draft);
-        let cancellation = Cancellation::default();
         let decoder = cancellation.clone();
         // Even probing the selected CLI is asynchronous. Failure to start this optional worker never vetoes the recording.
         let worker = thread::Builder::new()
@@ -294,7 +328,9 @@ impl Live {
                 }
                 let _exited = Exited(&observer);
                 // Keep the channels alive until the specific error is published; a concurrent drain must not replace it with a generic disconnection.
-                if let Err(e) = recognize(selection, &work, &worker_draft, &send_result, &observer, decoder) {
+                if let Err(e) = recognize(selection, &work, &worker_draft, &send_result, &observer, &decoder, prepared)
+                    && decoder.check().is_ok()
+                {
                     observer.fail(e.to_string());
                 }
             });
@@ -329,10 +365,10 @@ impl Live {
         }
         let channels = usize::from(format.channels);
         let hz = format.sample_rate as usize;
-        // Prefer a 550 ms quiet boundary after at least two seconds. Bound duration AND bytes, including on high-rate multichannel inputs.
+        // Require enough speech context before cutting. Always bound duration and bytes.
         let hard_cap = hz.saturating_mul(12).min(1_048_576 / channels).max(1);
-        let min_frames = hz.saturating_mul(2);
-        let silence = hz.saturating_mul(55).div_ceil(100).max(1);
+        let min_frames = hz.saturating_mul(3);
+        let silence = hz.saturating_mul(usize::from(SHORT_QUIET_JOIN_MS)).div_ceil(1000).max(1);
         let start_of_block = end - (pcm.len() / channels) as u64;
         let mut copied = 0;
         let mut frames = self.partial.len() / channels;
@@ -394,9 +430,11 @@ impl Live {
             }
         }
         self.partial.extend_from_slice(&pcm[copied..]);
-        // VoiceTypr's Parakeet cadence is one second with the model already loaded. Re-decode the current bounded context; never make a one-second preview a durable cut.
+        // Draft cadence is independent of durable cuts.
+        let draft_interval = hz.saturating_mul(3);
         if self.monitor.0.preview_enabled.load(Ordering::Relaxed)
-            && !self.preview_pending && self.has_signal && frames.saturating_sub(self.previewed_frames) >= hz
+            && draft_interval > 0 && !self.preview_pending && self.has_signal
+            && frames.saturating_sub(self.previewed_frames) >= draft_interval
             // Near the hard cut, save the decoder for the impending durable window rather than run two nearly identical passes.
             && frames.saturating_add(hz.saturating_mul(2)) < hard_cap
         {
@@ -457,7 +495,9 @@ impl Live {
                 Ok(Outcome::Skipped(start, end, why)) => self.monitor.skip(start, end, why),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    self.monitor.fail("Live recognition worker exited.".into());
+                    if self.cancellation.check().is_ok() {
+                        self.monitor.fail("Live recognition worker exited.".into());
+                    }
                     self.disable();
                     break;
                 }
@@ -505,14 +545,23 @@ fn recognize(
     drafts: &Mutex<Option<Window>>,
     results: &SyncSender<Outcome>,
     monitor: &LiveMonitor,
-    cancellation: Cancellation,
+    cancellation: &Cancellation,
+    prepared: Option<CrispAsr>,
 ) -> Result<(), AsrError> {
-    let mut engine =
-        CrispAsr::new_with_cancellation(&selection.executable, &selection.model, cancellation)?
-            .with_resources(selection.resources.threads, selection.resources.processors);
-    if let Some(language) = selection.language {
-        engine = engine.with_language(&language)?;
+    if cancellation.check().is_err() {
+        return Ok(());
     }
+    let engine = match prepared {
+        Some(engine) => engine,
+        None => {
+            let engine = CrispAsr::new_with_cancellation(&selection.executable, &selection.model, cancellation.clone())?
+                .with_resources(selection.resources.threads, selection.resources.processors);
+            match selection.language {
+                Some(language) => engine.with_language(&language)?,
+                None => engine,
+            }
+        }
+    };
     monitor.0.preview_enabled.store(engine.has_resident_session(), Ordering::Relaxed);
     if !monitor.stage(LivePhase::Ready) {
         return Ok(());
@@ -568,10 +617,13 @@ fn recognize(
         } else {
             match decoded {
                 Ok(text) => {
-                    let samples = (window.format.sample_rate.div_ceil(4) as usize)
+                    let samples = (u64::from(window.format.sample_rate) * u64::from(SHORT_QUIET_JOIN_MS))
+                        .div_ceil(1000) as usize;
+                    let samples = samples
                         .saturating_mul(usize::from(window.format.channels));
-                    let end = &window.pcm[window.pcm.len().saturating_sub(samples)..];
-                    let quiet = end.iter().all(|sample| sample.unsigned_abs() <= QUIET_PEAK);
+                    let quiet = window.pcm.len().checked_sub(samples).is_some_and(|start| {
+                        window.pcm[start..].iter().all(|sample| sample.unsigned_abs() <= QUIET_PEAK)
+                    });
                     Outcome::Recognized(segment(text), quiet)
                 }
                 Err(AsrError::NoTranscript) => Outcome::Skipped(window.start, window.end, WORDLESS_WINDOW),
@@ -591,6 +643,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn normal_untimed_recognition_cuts_at_the_validated_short_pause() {
+        let format = InputFormat { sample_rate: 1000, channels: 1 };
+        let (sender, windows) = mpsc::sync_channel(3);
+        let (_reply, results) = mpsc::sync_channel(2);
+        let mut live = Live {
+            monitor: LiveMonitor::new(None),
+            sender: Some(sender),
+            results: Some(results),
+            cancellation: Cancellation::default(),
+            worker: None,
+            partial: Vec::new(),
+            quiet_frames: 0,
+            has_signal: false,
+            draft: Arc::new(Mutex::new(None)),
+            preview_pending: false,
+            previewed_frames: 0,
+            submitted_end: 0,
+        };
+        live.offer(format, 3000, &[900; 3000]);
+        live.offer(format, 3150, &[0; 150]);
+        let window = windows.try_recv().expect("the ordinary fallback must use the short pause");
+        assert_eq!((window.start, window.end), (0, 3150));
+    }
+
+    #[test]
     fn a_measured_draft_can_estimate_a_full_pass_without_claiming_completed_work() {
         let monitor = LiveMonitor::new(None);
         monitor.state().captured_frames = 80;
@@ -602,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn one_second_drafts_do_not_commit_or_replace_the_original_pcm_window() {
+    fn fallback_drafts_do_not_commit_or_replace_the_original_pcm_window() {
         let (tx, windows) = mpsc::sync_channel(1);
         let (reply, results) = mpsc::sync_channel(2);
         let monitor = LiveMonitor::new(None);
@@ -622,26 +699,27 @@ mod tests {
             submitted_end: 0,
         };
         let format = InputFormat { sample_rate: 10, channels: 1 };
-        live.offer(format, 9, &[1_000; 9]);
+        live.offer(format, 29, &[1_000; 29]);
         assert!(windows.try_recv().is_err());
-        live.offer(format, 10, &[1_000]);
+        assert!(live.draft.lock().unwrap().is_none());
+        live.offer(format, 30, &[1_000]);
         assert!(windows.try_recv().is_err());
         let draft = live.draft.lock().unwrap().take().unwrap();
         assert!(draft.preview);
-        assert_eq!((draft.start, draft.end, draft.pcm.len()), (0, 10, 10));
+        assert_eq!((draft.start, draft.end, draft.pcm.len()), (0, 30, 30));
         reply.send(Outcome::Preview(Some(LiveSegment {
-            start_frame: 0, end_frame: 10, text: "Draft words".into(),
+            start_frame: 0, end_frame: 30, text: "Draft words".into(),
         }))).unwrap();
         live.drain(|_| panic!("draft captions are never persisted"));
         let state = monitor.snapshot();
         assert_eq!(state.tentative.unwrap().text, "Draft words");
-        assert_eq!((state.committed_frames, state.pending_frames), (0, 10));
-        live.offer(format, 20, &[0; 10]);
+        assert_eq!((state.committed_frames, state.pending_frames), (0, 30));
+        live.offer(format, 32, &[0; 2]);
         let commit = windows.try_recv().unwrap();
         assert!(!commit.preview);
-        assert_eq!(&commit.pcm[..10], &[1_000; 10]);
-        assert_eq!(&commit.pcm[10..], &[0; 10]);
-        live.offer(format, 21, &[1_000]);
+        assert_eq!(&commit.pcm[..30], &[1_000; 30]);
+        assert_eq!(&commit.pcm[30..], &[0; 2]);
+        live.offer(format, 33, &[1_000]);
         assert!(live.can_drain_live_prefix(), "an audible tail does not make the queued prefix obsolete");
     }
 

@@ -9,6 +9,28 @@ mod progress_bar;
 mod view;
 mod waveform;
 pub(crate) use view::view;
+
+fn format_recording_time(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}min {}s", seconds / 60, seconds % 60),
+        3600..86_400 => format!("{}h {}min", seconds / 3600, seconds / 60 % 60),
+        _ => format!("{}d {}h", seconds / 86_400, seconds / 3600 % 24),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn recording_clock_uses_two_units_and_supports_days() {
+    for (seconds, expected) in [
+        (0, "0s"), (30, "30s"), (59, "59s"), (60, "1min 0s"), (90, "1min 30s"),
+        (3599, "59min 59s"), (3600, "1h 0min"), (5407, "1h 30min"),
+        (86_399, "23h 59min"), (86_400, "1d 0h"), (93_600, "1d 2h"),
+        (8_640_000, "100d 0h"),
+    ] {
+        assert_eq!(format_recording_time(seconds), expected);
+    }
+}
 #[cfg(test)]
 mod tests;
 
@@ -244,6 +266,17 @@ pub(super) fn theme(dark: bool) -> iced::Theme {
 }
 
 impl App {
+    pub(super) fn recording_elapsed(&self) -> Option<String> {
+        self.recording_started.map(|start| format_recording_time(start.elapsed().as_secs()))
+    }
+
+    pub(super) fn recording_clock_visible(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.mac_hud_visible();
+        #[cfg(not(target_os = "macos"))]
+        self.hud.is_some()
+    }
+
     pub(super) fn hud_poll_period(&self) -> Option<Duration> {
         if self.hud.is_none() || !self.hud_state.ready {
             return None;
