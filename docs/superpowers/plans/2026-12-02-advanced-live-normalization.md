@@ -18,5 +18,6 @@ Use the existing models, original PCM and frame clock, 500 ms microphone Stop ta
 
 - [x] Prove a missing preference defaults to off and explicit true survives serialization; check the frozen Start snapshot.
 - [x] Verify anti-aliasing, exact overlapping PCM, source-clock mapping, and fractional EOF at 44.1 kHz. The actual scheduler's two EOF windows use an identical normalized suffix.
-- [ ] Drive the Windows Advanced radio control in light and dark. Compare native timed on/off replay against approved speech; verify output words and original PCM.
-- [ ] Independently review and run the offline suite on the integrated candidate. Classic merge, one minor bump, inspect outgoing history and normal push to `origin/main`.
+- [x] Drive the Windows Advanced radio control in light and dark, enabling and disabling it by keyboard. A controlled native on/off comparison returned the same 80 approved reference words with sample-exact PCM and no replay.
+- [x] Independently review the preprocessing boundary. Kept the scheduler unchanged, enforced compatible source rates, bypassed conversion when it does not shrink the PCM payload, and verified the scheduler's two-window EOF case.
+- [ ] Run the offline suite on the integrated and versioned candidate, inspect outgoing history, and push `origin/main`.

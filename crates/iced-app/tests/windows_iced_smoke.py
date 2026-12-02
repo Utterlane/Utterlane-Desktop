@@ -254,7 +254,7 @@ def check_advanced_normalization(d, home, theme, directory, enabled):
     label = "Pre-normalize to 16 kHz"
     seen = d.observe(settings, SETTINGS, "advanced-control", theme, ["Live recognition audio", label])
     assert json.loads(path.read_text(encoding="utf-8")).get("pre_normalize_live_audio", False) is not enabled
-    d.keyboard_activate(settings, SETTINGS, seen[label], theme, "toggle-normalization")
+    d.keyboard_activate(settings, SETTINGS, seen[label], theme, "toggle-normalization", min_ring_distance=5)
     until(f"Pre-normalize to 16 kHz did not persist {enabled}",
           lambda: json.loads(path.read_text(encoding="utf-8")).get("pre_normalize_live_audio", False) is enabled)
     d.dismiss_on_escape(settings, SETTINGS)
