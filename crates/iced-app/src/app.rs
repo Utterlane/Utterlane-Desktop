@@ -881,6 +881,9 @@ impl App {
             periodic.map_or_else(Subscription::none, |period| {
                 iced::time::every(period).map(|_| Message::Tick)
             }),
+            self.hud.zip(self.hud_motion_period()).map_or_else(Subscription::none, |(id, period)| {
+                iced::time::every(period).with(id).map(|(id, _)| Message::HudEvent(id, hud::Event::Pulse))
+            }),
             if self.recording_started.is_some() && self.recording_clock_visible() {
                 iced::time::every(Duration::from_secs(1)).map(|_| Message::RecordingClock)
             } else {

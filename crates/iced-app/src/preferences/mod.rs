@@ -79,6 +79,7 @@ pub enum Message {
     Theme(ThemeChoice),
     HudScale(u16),
     CollapseHud(bool),
+    AnimateHud(bool),
     OpenHudAtLaunch(bool),
     StartAtSystemStartup(bool),
     HourlyReminders(bool),
@@ -233,6 +234,10 @@ impl Preferences {
 
     pub fn collapse_hud(&self) -> bool {
         self.ui_choice().collapse_hud
+    }
+
+    pub fn animate_hud(&self) -> bool {
+        self.ui_choice().animate_hud
     }
 
     pub fn open_hud_at_launch(&self) -> bool {
@@ -503,6 +508,11 @@ impl Preferences {
             Message::CollapseHud(enabled) => {
                 let mut next = self.ui_choice();
                 next.collapse_hud = enabled;
+                return self.save_ui(next, root);
+            }
+            Message::AnimateHud(enabled) => {
+                let mut next = self.ui_choice();
+                next.animate_hud = enabled;
                 return self.save_ui(next, root);
             }
             Message::OpenHudAtLaunch(enabled) => {

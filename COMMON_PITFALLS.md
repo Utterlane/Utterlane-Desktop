@@ -24,6 +24,10 @@ The original Home fix gave wheel input to one clipped viewport. History still us
 
 To check a new field, use enough wrapped text to overflow. Verify that one wheel event changes only the viewport offset, that the scrollbar and wheel agree, and that Tab and Select All/Copy work without losing the reading position. Check both themes and narrow widths, and append text to Home while scrolled away from the latest caption. This is separate from measuring Tiny-Skia redraw cost.
 
+## Iced can deliver a complete gesture before rebuilding its view
+
+A HUD press and release (or touch cancellation) can be processed in one native event batch. A widget that waits for the application’s next view before recognizing the release can mistake a tap for a hold. Track the gesture owner and the last mouse position in the widget tree, in event order, even while the dot morphs into a panel. Test a complete batch against one tree and include an outside release followed by re-entry. A Windows non-input QA desktop can exercise resizing and keyboard routing but cannot sustain native hover or pointer capture.
+
 ## A completion sound can swallow the next start beep
 
 The [cue player](crates/audio-input/src/cue.rs) allows only one output stream at a time. When a previous take's ready cue owns it, keep the new start request briefly rather than dropping it or opening a second stream. Request the start cue after the first successful audio write, preserve its original deadline across attempts, and clear a pending request on Stop. Never make microphone capture wait for playback. The cue unit tests exercise the busy slot and deadline without sounding an actual device; also listen to consecutive real takes before qualifying a package.

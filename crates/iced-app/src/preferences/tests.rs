@@ -131,10 +131,13 @@ fn open_hud_at_launch_defaults_on_and_remembers_being_disabled() {
     std::fs::write(root.join(storage::FILE), br#"{"collapse_hud":false}"#).unwrap();
     let mut prefs = Preferences::load(root).unwrap();
     assert!(prefs.open_hud_at_launch());
+    assert!(prefs.animate_hud());
     prefs.update(Message::OpenHudAtLaunch(false), root).unwrap();
+    prefs.update(Message::AnimateHud(false), root).unwrap();
     let reopened = Preferences::load(root).unwrap();
     assert!(!reopened.open_hud_at_launch());
     assert!(!reopened.collapse_hud());
+    assert!(!reopened.animate_hud());
 }
 
 #[test]

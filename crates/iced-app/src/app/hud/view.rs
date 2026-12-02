@@ -16,6 +16,135 @@ fn shape(fill: Color, radius: f32) -> container::Style {
         .border(Border::default().rounded(radius))
 }
 
+const DOT_RADIUS: f32 = 8.;
+
+fn mixed_color(from: Color, to: Color, progress: f32) -> Color {
+    let mix = |a, b| motion::mix(a, b, progress);
+    Color::from_rgba(mix(from.r, to.r), mix(from.g, to.g), mix(from.b, to.b), mix(from.a, to.a))
+}
+
+fn dot_color(theme: &Theme, recording: bool) -> Color {
+    if recording { theme.palette().danger } else { color!(0x238763) }
+}
+
+/// One pointer keeps ownership even when the dot has already become a panel.
+struct DotInput {
+    id: window::Id,
+    active: Option<Pointer>,
+    accept_press: bool,
+    origin: Point,
+    scale: f32,
+}
+
+struct DotInputState {
+    active: Option<Pointer>,
+    // Button events carry no point. Keep the last actual move in event order;
+    // Iced's cursor snapshot may already show a later event in the batch.
+    cursor: Option<Option<Point>>,
+    origin: Point,
+}
+
+impl Widget<Message, Theme, Renderer> for DotInput {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<DotInputState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(DotInputState { active: self.active, cursor: None, origin: self.origin })
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.state.downcast_mut::<DotInputState>().active = self.active;
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Fill, Fill)
+    }
+
+    fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::atomic(limits, Fill, Fill)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _: &Renderer,
+        _: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _: &Rectangle,
+    ) {
+        use iced::{Event as Input, touch::Event as Touch};
+        use mouse::{Button::Left, Event as Mouse};
+        let bounds = layout.bounds();
+        let mouse = Pointer::Mouse;
+        let state = tree.state.downcast_mut::<DotInputState>();
+        let pointer_event = matches!(event, Input::Mouse(_) | Input::Touch(_));
+        match *event {
+            Input::Window(window::Event::Moved(point)) => {
+                state.origin = Point::new(point.x * self.scale, point.y * self.scale);
+            }
+            Input::Mouse(Mouse::CursorMoved { position }) => state.cursor = Some(Some(position)),
+            Input::Mouse(Mouse::CursorLeft) => state.cursor = Some(None),
+            Input::Mouse(Mouse::CursorEntered) => state.cursor = Some(cursor.position()),
+            _ => {}
+        }
+        let cursor = state.cursor.unwrap_or_else(|| cursor.position());
+        let screen = |point: Point| state.origin + Vector::new(point.x * self.scale, point.y * self.scale);
+        let inside = |point: Point| bounds.contains(point);
+        let can_press = self.accept_press && state.active.is_none();
+        let action = match *event {
+            Input::Mouse(Mouse::ButtonPressed(Left)) if can_press => {
+                cursor.filter(|&point| inside(point)).map(|point| Event::DotPress(mouse, screen(point)))
+            }
+            Input::Touch(Touch::FingerPressed { id, position }) if can_press && inside(position) => {
+                Some(Event::DotPress(Pointer::Finger(id), screen(position)))
+            }
+            Input::Mouse(Mouse::CursorMoved { position }) if state.active == Some(mouse) => {
+                Some(Event::DotMotion(mouse, screen(position)))
+            }
+            Input::Touch(Touch::FingerMoved { id, position }) if state.active == Some(Pointer::Finger(id)) => {
+                Some(Event::DotMotion(Pointer::Finger(id), screen(position)))
+            }
+            Input::Mouse(Mouse::ButtonReleased(Left)) if state.active == Some(mouse) => {
+                Some(Event::DotUp(mouse, cursor.filter(|&point| inside(point)).map(screen)))
+            }
+            Input::Touch(Touch::FingerLifted { id, position }) if state.active == Some(Pointer::Finger(id)) => {
+                Some(Event::DotUp(Pointer::Finger(id), inside(position).then(|| screen(position))))
+            }
+            Input::Touch(Touch::FingerLost { id, .. }) if state.active == Some(Pointer::Finger(id)) => {
+                Some(Event::DotUp(Pointer::Finger(id), None))
+            }
+            Input::Window(window::Event::Unfocused) => state.active.map(|pointer| Event::DotUp(pointer, None)),
+            _ => None,
+        };
+        if let Some(event) = action {
+            // Apply this before publishing: Iced can deliver a release in this very batch.
+            match event {
+                Event::DotPress(pointer, _) => state.active = Some(pointer),
+                Event::DotUp(_, _) => state.active = None,
+                _ => {}
+            }
+            shell.publish(Message::HudEvent(self.id, event));
+        }
+        if pointer_event && (action.is_some() || state.active.is_some() || self.accept_press) {
+            shell.capture_event();
+        }
+    }
+
+    fn draw(&self, _: &Tree, _: &mut Renderer, _: &Theme, _: &renderer::Style, _: Layout<'_>, _: mouse::Cursor, _: &Rectangle) {}
+
+    fn mouse_interaction(&self, _: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, _: &Rectangle, _: &Renderer) -> mouse::Interaction {
+        if self.accept_press && cursor.is_over(layout.bounds()) {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::None
+        }
+    }
+}
+
 fn hint<'a>(control: Element<'a, Message>, label: &'static str) -> Element<'a, Message> {
     tooltip(
         control,
@@ -305,37 +434,43 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     };
     let event = move |e| Message::HudEvent(id, e);
     let state = &app.hud_state;
-    if state.current.is_some_and(|f| f.collapsed) {
+    let reveal = state.current.map_or(1., |frame| frame.reveal);
+    let active = state.dot_press.map(|press| press.pointer);
+    let input = Element::new(DotInput {
+        id,
+        active,
+        accept_press: state.current.is_some_and(|frame| frame.collapsed && frame.reveal == 0.),
+        origin: state.actual_origin.or_else(|| state.current.map(|frame| frame.rect.position())).unwrap_or(Point::ORIGIN),
+        scale: state.scale(),
+    });
+    if reveal == 0. {
+        let recording = app.workspace.active;
         let spot = container(space())
-            .width(16)
-            .height(16)
-            .style(|theme: &Theme| {
-                shape(color!(0x238763), 8.).border(
+            .width(2. * DOT_RADIUS)
+            .height(2. * DOT_RADIUS)
+            .style(move |theme: &Theme| {
+                shape(dot_color(theme, recording), DOT_RADIUS).border(
                     Border::default()
-                        .rounded(8)
+                        .rounded(DOT_RADIUS)
                         .width(2)
                         .color(theme.extended_palette().secondary.base.color),
                 )
             });
-        let handle = mouse_area(container(spot).center_x(Fill).center_y(Fill))
-            .on_press(event(Event::DotPress))
-            .on_move(move |p| event(Event::DotMotion(p)))
-            .on_release(event(Event::Release))
-            .interaction(mouse::Interaction::Grab);
-        return hint(
+        let keyboard_control = hint(
             named_action_button(
                 "floating-controls-dot",
-                button(handle)
+                button(container(spot).center_x(Fill).center_y(Fill))
                     .width(Fill)
                     .height(Fill)
                     .padding(0)
                     .style(button::text),
                 Some(event(Event::Reveal)),
             ),
-            "Expand floating controls",
+            "Tap to record · Hold to move",
         );
+        return stack![keyboard_control, input].into();
     }
-    responsive(move |size| {
+    let panel = responsive(move |size| {
         let width=tool_width(size.width);
         let ink=app.theme().palette().text;
         let grip_icon=icon!(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-linecap="round" stroke-width="3.4" stroke-dasharray=".1 5" d="M9 6v13m6-13v13"/></svg>"#.as_slice(),ink);
@@ -444,8 +579,19 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             // Fill would pass the current window's remaining height to the sensor as a minimum and prevent shrinking after a caption becomes shorter.
             body=body.push(scrollable(measured).height(Length::Shrink));
         }
-        let paper=container(body).width(Fill).height(Fill).style(|t:&Theme|shape(t.extended_palette().secondary.base.color,18.)
-            .border(Border::default().width(1).rounded(18).color(t.extended_palette().background.strong.color)));
+        let radius = motion::mix(DOT_RADIUS, 18., reveal);
+        let inset = (DOT_SIDE / 2. - DOT_RADIUS) * (1. - reveal);
+        let paper = container(body).width(Fill).height(Fill).clip(true).style(move |t: &Theme| {
+            let palette = t.extended_palette();
+            let fill = mixed_color(dot_color(t, w.active), palette.secondary.base.color, reveal);
+            let outline = mixed_color(palette.secondary.base.color, palette.background.strong.color, reveal);
+            shape(fill, radius).border(
+                Border::default().width(motion::mix(2., 1., reveal)).rounded(radius).color(outline)
+            )
+        });
+        if reveal < 1. {
+            return container(paper).width(Fill).height(Fill).padding(inset).clip(true).into();
+        }
         let mut paper = mouse_area(paper);
         if state.scale_menu {
             paper = paper.on_press(event(Event::DismissScaleMenu));
@@ -456,7 +602,8 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             layers=layers.push(pin(handle).position(rect.position()));
         }
         layers.into()
-    }).into()
+    });
+    stack![panel, input].into()
 }
 
 fn tool_width(hud_width: f32) -> f32 {

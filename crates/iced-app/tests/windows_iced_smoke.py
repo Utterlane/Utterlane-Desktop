@@ -131,6 +131,8 @@ def drive(name, pid, phase, directory, ocr):
             return check_storage(d, hwnd, phase.removesuffix("-storage"))
         if phase.endswith("-quit"):
             return check_quit(d, hwnd, phase.removesuffix("-quit"))
+        if phase.endswith("-hud-motion"):
+            return check_hud_motion(d, phase.removesuffix("-hud-motion"), directory)
         if phase.startswith("launch-"):
             if phase.endswith("-on"):
                 hud = d.window(HUD)
@@ -255,6 +257,39 @@ def check_quit(d, home, theme):
         until("Confirmed Quit did not close the workspace", lambda: not win32gui.IsWindow(home), timeout=8)
 
 
+def check_hud_motion(d, theme, directory):
+    hud = d.window(HUD)
+    dpi = ctypes.windll.user32.GetDpiForWindow(hud) / 96
+    small, large = round(60 * dpi), round(300 * dpi)
+    enabled = ctypes.c_int(1)
+    ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0)
+    animated = theme == "light" and bool(enabled.value)
+
+    def width():
+        return win32gui.GetClientRect(hud)[2]
+
+    def watch_resize(wanted):
+        deadline = time.monotonic() + 4
+        seen = set()
+        while time.monotonic() < deadline:
+            w = width()
+            seen.add(w)
+            if wanted(w):
+                intermediate = [size for size in seen if small < size < large]
+                assert bool(intermediate) == animated, (animated, sorted(seen))
+                return sorted(seen)
+            time.sleep(0.008)
+        raise RuntimeError(f"HUD did not settle after widths {sorted(seen)}")
+
+    collapsed = watch_resize(lambda w: w == round(44 * dpi))
+    d.capture(hud, HUD).save(directory / "dot.png")
+    # The window is on a non-input desktop; its true pointer cannot enter or hold a pressed input. Use the existing keyboard reveal for the native animation witness.
+    d.key(hud, HUD, wc.VK_TAB)
+    expanded = watch_resize(lambda w: w >= round(400 * dpi))
+    d.capture(hud, HUD).save(directory / "expanded.png")
+    print(f"HUD widths collapse={collapsed} reveal={expanded}", flush=True)
+
+
 def run_phase(exe, ocr, desktop, scratch, phase):
     directory = scratch / phase
     directory.mkdir()
@@ -290,10 +325,10 @@ def run_phase(exe, ocr, desktop, scratch, phase):
             "appearance": phase.split("-", 1)[0], "open_hud_at_launch": False,
         }), encoding="utf-8")
         command = [exe, "--data-dir", data, "--no-shortcuts", "--no-tray"]
-    elif phase.endswith("-setup"):
+    elif phase.endswith(("-setup", "-hud-motion")):
         data = directory / "workspace"
         data.mkdir()
-        theme = phase.removesuffix("-setup")
+        theme = phase.split("-")[0]
         settings = {
             "onboarding_complete": True, "keep_history": True, "keep_audio": False,
             "auto_hud": False, "start_cue": False,
@@ -306,7 +341,10 @@ def run_phase(exe, ocr, desktop, scratch, phase):
             model.write_bytes(b"this file must not be loaded")
             settings["model"] = str(model)
         (data / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
-        (data / "ui-preferences.json").write_text(json.dumps({"appearance": theme}), encoding="utf-8")
+        preferences = {"appearance": theme}
+        if phase.endswith("-hud-motion"):
+            preferences["animate_hud"] = theme == "light"
+        (data / "ui-preferences.json").write_text(json.dumps(preferences), encoding="utf-8")
         command = [exe, "--data-dir", data, "--no-shortcuts", "--no-tray"]
     else:
         data = directory / "workspace"
@@ -336,10 +374,10 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         print(f"CLOSE pid={pid} exit=0", flush=True)
         if not driver_ok:
             raise RuntimeError(f"{phase}: driver failed; inspect {directory}")
-    if phase.endswith("-setup"):
+    if phase.endswith(("-setup", "-hud-motion")):
         if list(data.glob("capture-*")) or any((data / "transcription-jobs").glob("*/job.json")):
             raise RuntimeError("Blocked recording produced a capture journal or speech job")
-        print("SETUP opened the correct Settings section without opening a capture", flush=True)
+        print("No capture journal or speech job was created", flush=True)
     elif phase != "probe" and not phase.startswith("launch-") and not phase.endswith(("-storage", "-quit")):
         # Reviewing an item may take it out of the deferred set. Check persistence immediately after the defer action (in the driver) and check source integrity after ordinary close here.
         if journal.read_bytes() != original:
@@ -361,8 +399,9 @@ def main():
     journey.add_argument("--launch", action="store_true", help="verify normal and login launch with the default/disabled HUD and the no-tray workspace fallback")
     journey.add_argument("--storage-retention", action="store_true", help="verify the qualified M4A option and default WAV policy in both themes")
     journey.add_argument("--quit", action="store_true", help="verify the sidebar quit prompt, cancellation and confirmed exit in both themes")
+    journey.add_argument("--hud-motion", action="store_true", help="verify native HUD collapse and keyboard reveal with and without animation")
     args = parser.parse_args()
-    if args.self_test and (args.recording_setup or args.launch or args.storage_retention or args.quit):
+    if args.self_test and (args.recording_setup or args.launch or args.storage_retention or args.quit or args.hud_motion):
         parser.error("this journey needs an app executable")
     exe = args.exe.resolve() if args.exe else None
     if exe and not exe.is_file():
@@ -396,6 +435,8 @@ def main():
             phases = ["light-storage", "dark-storage"]
         if args.quit:
             phases = ["light-quit", "dark-quit"]
+        if args.hud_motion:
+            phases = ["light-hud-motion", "dark-hud-motion"]
         for phase in phases:
             try:
                 run_phase(exe, ocr, name, scratch, phase)
