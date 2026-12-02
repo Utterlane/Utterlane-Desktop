@@ -105,6 +105,11 @@ fn wav_without_the_codec_keeps_the_original_full_context_pass() {
     );
 }
 
+#[test]
+fn pcm_wav_without_the_codec_resumes_at_a_verified_quiet_join() {
+    isolated("pcm_wav_without_the_codec_resumes_at_a_verified_quiet_join", verify_wav_resume);
+}
+
 fn isolated(test: &str, run: fn(&Path)) {
     if let Some(root) = env::var_os(CHILD) {
         run(&PathBuf::from(root));
@@ -486,17 +491,7 @@ fn verify_wav_fallback(root: &Path) {
     )
     .unwrap();
     let pcm = fs::read(&fixture.source).unwrap();
-    let length = pcm.len() as u32;
-    let mut wav = b"RIFF".to_vec();
-    wav.extend_from_slice(&(length + 36).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
-    wav.extend_from_slice(&16_000_u32.to_le_bytes());
-    wav.extend_from_slice(&32_000_u32.to_le_bytes());
-    wav.extend_from_slice(b"\x02\0\x10\0data");
-    wav.extend_from_slice(&length.to_le_bytes());
-    wav.extend_from_slice(&pcm);
-    let path = root.join("original.wav");
-    fs::write(&path, &wav).unwrap();
+    let (path, wav) = write_wav(root, &pcm);
     let jobs = fixture.store();
     let job = jobs
         .enqueue_file_with_retention(&path, &fixture.selection, fixture.policy)
@@ -507,4 +502,40 @@ fn verify_wav_fallback(root: &Path) {
     );
     assert_eq!(fs::read(path).unwrap(), wav);
     Fixture::assert_recognitions(root, &["480003:1000:2001"]);
+}
+
+fn verify_wav_resume(root: &Path) {
+    let fixture = Fixture::new(root, true);
+    fs::rename(binary(root, "utterlane-audio-codec"), binary(root, "codec-inactive")).unwrap();
+    let mut pcm = 1000_i16.to_le_bytes().repeat(17 * 16_000);
+    pcm.extend([0_u8; 2].repeat(16_000));
+    pcm.extend(2000_i16.to_le_bytes().repeat(18 * 16_000 - 1));
+    pcm.extend(2001_i16.to_le_bytes());
+    let (path, wav) = write_wav(root, &pcm);
+    let jobs = fixture.store();
+    let job = jobs.enqueue_file_with_retention(&path, &fixture.selection, fixture.policy).unwrap();
+    let stop = root.join("fail-tail");
+    fs::write(&stop, []).unwrap();
+    assert!(jobs.run_with_retention(&job.id, &fixture.vocabulary, fixture.policy).is_err());
+    assert!(jobs.result(&job.id).unwrap().is_none());
+    fs::remove_file(stop).unwrap();
+    let text = jobs.run_with_retention(&job.id, &fixture.vocabulary, fixture.policy).unwrap();
+    assert_eq!(text.raw, "words from 1000 through 0 words from 2000 through 2001");
+    assert_eq!(fs::read(path).unwrap(), wav);
+    Fixture::assert_recognitions(root, &["288000:1000:0", "288000:2000:2001", "288000:2000:2001"]);
+}
+
+fn write_wav(root: &Path, pcm: &[u8]) -> (PathBuf, Vec<u8>) {
+    let length = pcm.len() as u32;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend_from_slice(&(length + 36).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend_from_slice(&16_000_u32.to_le_bytes());
+    wav.extend_from_slice(&32_000_u32.to_le_bytes());
+    wav.extend_from_slice(b"\x02\0\x10\0data");
+    wav.extend_from_slice(&length.to_le_bytes());
+    wav.extend_from_slice(pcm);
+    let path = root.join("original.wav");
+    fs::write(&path, &wav).unwrap();
+    (path, wav)
 }

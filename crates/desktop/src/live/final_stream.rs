@@ -9,7 +9,7 @@ const MAX_SAMPLES: usize = 1_048_576;
 const MAX_BOUNDARIES: usize = 4096;
 const MIN_STREAM_SECONDS: u64 = 32;
 
-struct Plan {
+pub(crate) struct Plan {
     channels: usize,
     minimum: u64,
     maximum: u64,
@@ -22,16 +22,17 @@ struct Plan {
 }
 
 impl Plan {
-    fn new(format: PcmFormat) -> Option<Self> {
+    pub(crate) fn for_source(format: PcmFormat, frames: u64) -> Option<Self> {
         let rate = u64::from(format.sample_rate);
         let channels = usize::from(format.channels);
         let maximum = (rate * 18).min(MAX_SAMPLES.checked_div(channels)? as u64);
-        if maximum < rate * 4 || rate == 0 { return None; }
+        // A native call has a substantial fixed cost. Prefer the whole pass for short audio.
+        if maximum < rate * 4 || rate == 0 || frames < rate * MIN_STREAM_SECONDS { return None; }
         Some(Self { channels, minimum: rate * 4, maximum, required_quiet: (rate * 55).div_ceil(100),
             start: 0, frames: 0, quiet: 0, last_quiet: None, ends: Vec::new() })
     }
 
-    fn accept(&mut self, pcm: &[u8]) -> bool {
+    pub(crate) fn accept(&mut self, pcm: &[u8]) -> bool {
         for frame in pcm.chunks_exact(self.channels * 2) {
             self.frames += 1;
             let quiet = frame.chunks_exact(2)
@@ -50,7 +51,7 @@ impl Plan {
         true
     }
 
-    fn finish(mut self) -> Option<Vec<u64>> {
+    pub(crate) fn finish(mut self) -> Option<Vec<u64>> {
         if self.ends.last() != Some(&self.frames) {
             self.ends.push(self.frames);
         }
@@ -65,11 +66,7 @@ pub(crate) fn decode(
     mut window: impl FnMut(&[i16], Range<u64>) -> io::Result<()>,
 ) -> io::Result<bool> {
     let summary = take.summary();
-    let Some(mut plan) = Plan::new(summary.format) else { return Ok(false); };
-    // A native call has a substantial fixed cost. Prefer the quicker whole pass for short takes even if they contain safe joins.
-    if summary.frames < u64::from(summary.format.sample_rate) * MIN_STREAM_SECONDS {
-        return Ok(false);
-    }
+    let Some(mut plan) = Plan::for_source(summary.format, summary.frames) else { return Ok(false); };
     let mut suitable = true;
     let scanned = take.visit(|record| {
         check()?;

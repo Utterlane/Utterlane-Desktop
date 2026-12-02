@@ -413,7 +413,7 @@ fn decode(
     })
 }
 
-/// Identity of a complete prefix on the codec's decoded mono PCM16LE clock.
+/// Identity of a complete PCM16LE prefix on the selected input path's frame clock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MediaCheckpoint {
     pub frames: u64,
@@ -428,13 +428,15 @@ pub enum MediaResumeOutcome {
 
 impl CrispAsr {
     /// Validated selection paths and resolved backend used to bind application-owned import checkpoints.
-    pub fn media_recovery_inputs(&self) -> io::Result<(&str, Vec<PathBuf>)> {
+    pub fn media_recovery_inputs(&self, codec: bool) -> io::Result<(&str, Vec<PathBuf>)> {
         let mut files = vec![
             std::env::current_exe()?,
-            worker_path()?,
             self.executable.clone(),
             self.model.clone(),
         ];
+        if codec {
+            files.push(worker_path()?);
+        }
         if self.has_resident_session() {
             // The bundled Windows lease runs the selected backend through these program images instead of necessarily invoking the CLI.
             files.push(self.executable.with_file_name("utterlane-speech-worker.exe"));

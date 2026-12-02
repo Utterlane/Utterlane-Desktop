@@ -520,7 +520,13 @@ fn open_import(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-fn inspect_wav(file: &mut File) -> io::Result<fs::Metadata> {
+struct WavPcm16 {
+    format: capture_store::PcmFormat,
+    start: u64,
+    frames: u64,
+}
+
+fn inspect_wav(file: &mut File) -> io::Result<Option<WavPcm16>> {
     let metadata = file.metadata()?;
     let mut riff = [0; 12];
     file.read_exact(&mut riff)?;
@@ -531,6 +537,7 @@ fn inspect_wav(file: &mut File) -> io::Result<fs::Metadata> {
     let mut pos = 12;
     let mut block = None;
     let mut data = None;
+    let mut pcm16 = None;
     while pos + 8 <= end {
         file.seek(SeekFrom::Start(pos))?;
         let mut chunk = [0; 8];
@@ -565,16 +572,21 @@ fn inspect_wav(file: &mut File) -> io::Result<fs::Metadata> {
                     ));
                 }
                 block = Some(align);
+                // Other valid encodings retain the original decoder path and conversion semantics.
+                let rate = u32::from_le_bytes(fmt[4..8].try_into().unwrap());
+                if fmt[..2] == [1, 0] && bits == 16 && (8_000..=384_000).contains(&rate) {
+                    pcm16 = Some(capture_store::PcmFormat { sample_rate: rate, channels });
+                }
             }
-            b"data" if data.is_none() => data = Some(size),
+            b"data" if data.is_none() => data = Some((pos - size, size)),
             b"data" => return Err(invalid("Multiple WAV data chunks are not supported.")),
             _ => {}
         }
         pos += size % 2;
     }
     match (block, data) {
-        (Some(block), Some(size)) if size > 0 && size.is_multiple_of(u64::from(block)) => {
-            Ok(metadata)
+        (Some(block), Some((start, size))) if size > 0 && size.is_multiple_of(u64::from(block)) => {
+            Ok(pcm16.map(|format| WavPcm16 { format, start, frames: size / u64::from(block) }))
         }
         _ => Err(invalid("Missing or incomplete WAV audio frames.")),
     }

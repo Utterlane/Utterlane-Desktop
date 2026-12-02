@@ -1,9 +1,10 @@
 //! Private, disposable recognition progress for one verified imported file. The original remains external; only completed ASR windows are recorded here.
 use super::{
     ImportReference, ImportVersion, Job, JobProgress, JobStatus, JobStore, Manifest,
-    ProgressObserver, invalid, is_link, is_wav, lock_job, regular_file, sync_dir, unix_now,
+    ProgressObserver, WavPcm16, inspect_wav, invalid, is_link, is_wav, lock_job, regular_file,
+    sync_dir, unix_now,
 };
-use crate::retention::RetentionWindow;
+use crate::{live::final_stream, retention::RetentionWindow};
 use local_asr::{
     AsrError, CrispAsr,
     media::{self, MediaCheckpoint, MediaResumeOutcome},
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, Read, Seek, Write},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -21,7 +22,6 @@ const LOG: &str = "import-prefix-v1";
 const REPAIR: &str = "import-prefix-v1.part";
 const RECORD_LIMIT: usize = 64 * 1024;
 const INITIAL: [u8; 32] = [0; 32];
-const MAX_WINDOW_FRAMES: u64 = 30 * local_asr::media::PLAYBACK_PCM_RATE as u64;
 
 struct Binding {
     digest: [u8; 32],
@@ -29,8 +29,8 @@ struct Binding {
 }
 
 impl Binding {
-    fn new(dir: &Path, manifest: &Manifest, engine: &CrispAsr) -> io::Result<Self> {
-        let (backend, paths) = engine.media_recovery_inputs()?;
+    fn new(dir: &Path, manifest: &Manifest, engine: &CrispAsr, codec: bool) -> io::Result<Self> {
+        let (backend, paths) = engine.media_recovery_inputs(codec)?;
         let dependencies = paths
             .into_iter()
             .map(|path| {
@@ -106,7 +106,7 @@ struct Prefix<'a> {
 
 impl<'a> Prefix<'a> {
     /// The caller holds the job lock through recovery, append, result publication and cleanup.
-    fn open(dir: &'a Path, binding: &Binding, retention: RetentionWindow) -> io::Result<Self> {
+    fn open(dir: &'a Path, binding: &Binding, retention: RetentionWindow, max_window_frames: u64) -> io::Result<Self> {
         remove(&dir.join(REPAIR))?;
         let now = unix_now()?;
         let mut prefix = Self {
@@ -147,7 +147,7 @@ impl<'a> Prefix<'a> {
             let Some(window) = read_record::<Window<String>>(&mut reader, &mut checksum)? else {
                 break;
             };
-            if window.frames <= frames || window.frames - frames > MAX_WINDOW_FRAMES {
+            if window.frames <= frames || window.frames - frames > max_window_frames {
                 break;
             }
             frames = window.frames;
@@ -279,9 +279,23 @@ pub(super) fn transcribe(
     retire_stale(dir, retention, unix_now()?)?;
     original.with_file(|mut file| {
         let wav_only = is_wav(original.path()) && !media::worker_available()?;
-        let engine = store.engine(&manifest.selection, !wav_only)?;
         if wav_only {
+            if let Some(retention) = retention
+                && let Some(wav) = inspect_wav(&mut file)?
+                && let Some(windows) = wav_windows(&mut file, &wav, store)?
+            {
+                let engine = store.engine(&manifest.selection, true)?;
+                if let Ok(binding) = Binding::new(dir, manifest, &engine, false)
+                    && let Some(text) = transcribe_wav_prefix(
+                        store, dir, &mut file, original, &engine, binding, retention, &wav, &windows, progress,
+                    )?
+                {
+                    return Ok(text);
+                }
+            }
+            file.rewind()?;
             clear(dir)?;
+            let engine = store.engine(&manifest.selection, false)?;
             return match progress {
                 Some(observe) => engine.transcribe_wav_file_with_progress(file, &|sample| {
                     observe(JobProgress::Decoder(sample))
@@ -290,10 +304,11 @@ pub(super) fn transcribe(
             }
             .map_err(io::Error::other);
         }
+        let engine = store.engine(&manifest.selection, true)?;
         if let Some(retention) = retention
-            && let Ok(binding) = Binding::new(dir, manifest, &engine)
+            && let Ok(binding) = Binding::new(dir, manifest, &engine, true)
         {
-            let mut prefix = Prefix::open(dir, &binding, retention)?;
+            let mut prefix = Prefix::open(dir, &binding, retention, 30 * u64::from(media::PLAYBACK_PCM_RATE))?;
             let resume = prefix.checkpoint;
             let mut recognized_suffix = false;
             let outcome =
@@ -301,7 +316,7 @@ pub(super) fn transcribe(
                     binding.verify(original, &file)?;
                     prefix.commit(checkpoint, words)?;
                     recognized_suffix = true;
-                    report_progress(progress, checkpoint.frames);
+                    report_progress(progress, checkpoint.frames, media::PLAYBACK_PCM_RATE);
                     Ok(())
                 });
             let eligible = prefix.eligible()?;
@@ -313,7 +328,7 @@ pub(super) fn transcribe(
             if outcome == MediaResumeOutcome::Completed && (eligible || resume.is_none()) {
                 if let Some(resume) = resume.filter(|_| !recognized_suffix) {
                     // This includes retries with no suffix; completeness still required a successful codec exit.
-                    report_progress(progress, resume.frames);
+                    report_progress(progress, resume.frames, media::PLAYBACK_PCM_RATE);
                 }
                 return if prefix.raw.is_empty() {
                     prefix.forget()?;
@@ -334,10 +349,101 @@ pub(super) fn transcribe(
     })
 }
 
-fn report_progress(progress: Option<&ProgressObserver>, frames: u64) {
+fn wav_windows(file: &mut File, wav: &WavPcm16, store: &JobStore) -> io::Result<Option<Vec<u64>>> {
+    let Some(mut plan) = final_stream::Plan::for_source(wav.format, wav.frames) else {
+        return Ok(None);
+    };
+    file.seek(SeekFrom::Start(wav.start))?;
+    let frame_bytes = usize::from(wav.format.channels) * 2;
+    let mut buffer = vec![0; (65_536 / frame_bytes).max(1) * frame_bytes];
+    let mut left = wav.frames * frame_bytes as u64;
+    while left != 0 {
+        store.cancellation.check()?;
+        let count = left.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..count])?;
+        if !plan.accept(&buffer[..count]) {
+            return Ok(None);
+        }
+        left -= count as u64;
+    }
+    Ok(plan.finish())
+}
+
+fn transcribe_wav_prefix(
+    store: &JobStore,
+    dir: &Path,
+    file: &mut File,
+    original: &ImportReference,
+    engine: &CrispAsr,
+    binding: Binding,
+    retention: RetentionWindow,
+    wav: &WavPcm16,
+    windows: &[u64],
+    progress: Option<&ProgressObserver>,
+) -> io::Result<Option<String>> {
+    let max_frames = windows.iter().copied().zip(std::iter::once(0).chain(windows.iter().copied()))
+        .map(|(end, start)| end - start).max().expect("nonempty WAV plan");
+    let mut prefix = Prefix::open(dir, &binding, retention, max_frames)?;
+    let resume = prefix.checkpoint;
+    if resume.is_some_and(|checkpoint| !windows.contains(&checkpoint.frames)) {
+        prefix.forget()?;
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(wav.start))?;
+    let format = wav.format;
+    let mut digest = Sha256::new();
+    let mut bytes = Vec::new();
+    let mut samples = Vec::new();
+    let mut start = 0;
+    for &end in windows {
+        store.cancellation.check()?;
+        bytes.resize((end - start) as usize * usize::from(format.channels) * 2, 0);
+        file.read_exact(&mut bytes)?;
+        start = end;
+        digest.update(&bytes);
+        let checkpoint = MediaCheckpoint { frames: end, pcm_sha256: digest.clone().finalize().into() };
+        if let Some(resume) = resume.filter(|checkpoint| end <= checkpoint.frames) {
+            if end == resume.frames && checkpoint != resume {
+                prefix.forget()?;
+                return Ok(None);
+            }
+            continue;
+        }
+        samples.clear();
+        samples.extend(bytes.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])));
+        let words = if samples.iter().all(|&sample| sample == 0) {
+            String::new()
+        } else {
+            match engine.transcribe_pcm16(&samples, format.sample_rate, format.channels) {
+                Ok(text) => text,
+                Err(AsrError::NoTranscript) => String::new(),
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        };
+        store.cancellation.check()?;
+        binding.verify(original, file)?;
+        prefix.commit(checkpoint, &words)?;
+        report_progress(progress, end, format.sample_rate);
+    }
+    binding.verify(original, file)?;
+    if resume.is_some() && !prefix.eligible()? {
+        prefix.forget()?;
+        return Ok(None);
+    }
+    if resume.is_some_and(|checkpoint| checkpoint.frames == wav.frames) {
+        report_progress(progress, wav.frames, format.sample_rate);
+    }
+    if prefix.raw.is_empty() {
+        prefix.forget()?;
+        return Err(io::Error::other(AsrError::NoTranscript));
+    }
+    Ok(Some(prefix.raw))
+}
+
+fn report_progress(progress: Option<&ProgressObserver>, frames: u64, rate: u32) {
     if let Some(observe) = progress {
         observe(JobProgress::MediaProcessed(Duration::from_millis(
-            frames / (u64::from(media::PLAYBACK_PCM_RATE) / 1000),
+            frames.saturating_mul(1000) / u64::from(rate),
         )));
     }
 }
