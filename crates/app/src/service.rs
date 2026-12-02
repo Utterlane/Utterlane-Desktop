@@ -1,6 +1,8 @@
 pub use crate::history::WritingStatistics;
 pub mod capture_preferences;
 mod delivery;
+#[cfg(any(test, feature = "workspace-ui"))]
+mod stream_text;
 mod overlap;
 mod queue;
 #[cfg(test)]
@@ -82,6 +84,8 @@ pub enum Request {
     FixtureArchiveGate(Sender<()>, Receiver<()>),
     #[cfg(test)]
     FixtureCompleted(String, transcription::JobResult),
+    #[cfg(test)]
+    FixtureFailedStream,
     #[cfg(test)]
     FixtureQueueDestination(String),
     #[cfg(test)]
@@ -2201,6 +2205,10 @@ impl Service {
             cancel.cancel();
         }
         let preferences = self.active_preferences.take().filter(|_| transcribe);
+        #[cfg(any(test, feature = "workspace-ui"))]
+        if discard || !transcribe {
+            self.delivery.finish_stream(&format!("take-{id}"), None);
+        }
         let drain = handle.live_monitor().and_then(|monitor| {
             if !discard && preferences.as_ref().is_some_and(|prefs| prefs.may_reuse_live()) {
                 monitor.follows_saved_audio().then_some(monitor)
@@ -2293,6 +2301,8 @@ impl Service {
             self.finalizer.as_ref().is_some_and(|worker| worker.send(work).is_ok())
         };
         if !accepted {
+            #[cfg(any(test, feature = "workspace-ui"))]
+            self.delivery.finish_stream(&job, None);
             #[cfg(any(test, feature = "workspace-ui"))]
             self.send(Update::HudFinished(job));
             #[cfg(not(any(test, feature = "workspace-ui")))]
@@ -2681,6 +2691,9 @@ impl Service {
             self.publish_catalog();
             self.publish_recovery();
         }
+        // Resolve terminal capture and recognition events before submitting any queued words.
+        #[cfg(any(test, feature = "workspace-ui"))]
+        self.delivery.flush_stream(&self.ui);
         self.helpers.retain(|w| !w.is_finished());
         self.confirm_directed_text();
         if self.label_worker.as_ref().is_some_and(|w| w.is_finished()) {
@@ -2811,6 +2824,13 @@ impl Service {
             }
         } else {
             if session_open {
+                #[cfg(any(test, feature = "workspace-ui"))]
+                let stream = self.delivery.finish_stream(
+                    &id,
+                    result.recovery_warning.is_none().then_some(result.corrected.as_str()),
+                );
+                #[cfg(not(any(test, feature = "workspace-ui")))]
+                let stream = "";
                 let delivery = self
                     .delivery
                     .finished(&id, result.corrected, &self.ui, self.copy);
@@ -2819,7 +2839,7 @@ impl Service {
                 } else {
                     "in History"
                 };
-                self.notice(format!("Transcript ready {available}: {id}.{delivery}"));
+                self.notice(format!("Transcript ready {available}: {id}.{stream}{delivery}"));
             }
             self.confirm_text(&id, TextDestination::Queue);
         }
@@ -2941,9 +2961,14 @@ impl Service {
         } else {
             false
         };
+        let stream_requested = cfg!(any(test, feature = "workspace-ui"))
+            && self.settings.stream_typing && origin == CaptureOrigin::Shortcut
+            && matches!(preferences.mode.as_str(), "Dictation" | "Agentic");
         #[cfg(any(test, feature = "workspace-ui"))]
-        let (live_text, home_segments) = if origin == CaptureOrigin::Home
-            && matches!(preferences.mode.as_str(), "Dictation" | "Agentic")
+        let stream_typing = stream_requested && platform_actions::supports_direct_text_input();
+        #[cfg(any(test, feature = "workspace-ui"))]
+        let (live_text, committed_segments) = if (origin == CaptureOrigin::Home
+            && matches!(preferences.mode.as_str(), "Dictation" | "Agentic")) || stream_typing
         {
             let (send, receive) = mpsc::channel();
             (Some(send), Some(receive))
@@ -2991,10 +3016,19 @@ impl Service {
         }
         let delivery = self
             .delivery
-            .started(&id, &self.mode, origin, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
+            .started(&id, &self.mode, origin, self.settings.auto_copy, self.settings.auto_paste && !stream_requested, &self.ui);
         #[cfg(any(test, feature = "workspace-ui"))]
-        if let Some(home_segments) = home_segments {
-            self.delivery.watch_home_segments(home_segments);
+        if stream_requested && !stream_typing {
+            self.notice("Direct text input is unavailable in this desktop session. Turn off Type while recording to restore the usual delivery settings.");
+        }
+        #[cfg(any(test, feature = "workspace-ui"))]
+        if let Some(committed) = committed_segments {
+            if stream_typing {
+                let allow_partial = preferences.may_reuse_live() && self.settings.vocabulary.is_empty();
+                self.delivery.watch_stream(format!("take-{id}"), committed, allow_partial);
+            } else {
+                self.delivery.watch_home_segments(committed);
+            }
         }
         let job = format!("take-{id}");
         if self.release_keys.contains_key(&job) {
@@ -3068,6 +3102,20 @@ impl Service {
             Request::FixtureCompleted(id, result) => {
                 self.finish_transcription(id, result, true);
                 self.publish_catalog();
+            }
+            #[cfg(test)]
+            Request::FixtureFailedStream => {
+                let id = String::from("take-stream-failure");
+                let (send, receive) = mpsc::channel();
+                send.send("Queued before the failure".into()).unwrap();
+                self.delivery.watch_stream(id.clone(), receive, true);
+                let worker = thread::spawn(|| Err(problem("Fixture recognition failed.")));
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !worker.is_finished() {
+                    assert!(Instant::now() < deadline, "fixture worker must finish before the tick");
+                    thread::yield_now();
+                }
+                self.running.insert(id, worker);
             }
             Request::ChooseOverlap {
                 earlier,

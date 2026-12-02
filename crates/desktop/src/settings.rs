@@ -85,6 +85,8 @@ pub struct Settings {
     pub auto_copy: bool,
     /// Copy and paste global-shortcut dictation into the currently focused field.
     pub auto_paste: bool,
+    /// Type committed shortcut dictation into the focused field instead of automatically pasting the final.
+    pub stream_typing: bool,
     pub background_jobs: u8,
     pub decoder_resources: DecodeResources,
     pub discard_key: DiscardKey,
@@ -128,6 +130,7 @@ impl Default for Settings {
             auto_hud: true,
             auto_copy: true,
             auto_paste: true,
+            stream_typing: false,
             background_jobs: 1,
             decoder_resources: DecodeResources::default(),
             discard_key: DiscardKey::default(),
@@ -328,3 +331,13 @@ mod tests {
         assert_eq!(legacy.audio, None);
     }
 }
+    #[test]
+    fn streaming_typing_is_opt_in_for_new_and_existing_settings() {
+        assert!(!Settings::default().stream_typing);
+        let legacy: Settings = serde_json::from_str(r#"{"auto_paste":true}"#).unwrap();
+        assert!(legacy.auto_paste);
+        assert!(!legacy.stream_typing);
+        let explicit: Settings = serde_json::from_str(r#"{"auto_paste":false,"stream_typing":true}"#).unwrap();
+        assert!(explicit.stream_typing);
+        assert!(!explicit.auto_paste);
+    }

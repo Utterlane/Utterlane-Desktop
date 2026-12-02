@@ -197,6 +197,22 @@ impl Preferences {
             .into()
     }
 
+    pub(super) fn stream_typing_control(&self) -> Element<'_, Message> {
+        let enabled = self.routes.confirmed.as_ref().is_some_and(|prefs| prefs.stream_typing);
+        let supported = platform_actions::supports_direct_text_input();
+        let label = match (supported, enabled) {
+            (true, true) => "Type while recording: On",
+            (true, false) => "Type while recording: Off",
+            (false, true) => "Turn off unavailable typing",
+            (false, false) => "Type while recording: Unavailable",
+        };
+        super::view::action(
+            label,
+            change(CapturePreference::StreamTyping(!enabled)),
+            self.writable == Some(true) && self.routes.confirmed.is_some() && (supported || enabled),
+        )
+    }
+
     pub fn selected_route_label(&self, mode: &str) -> Option<String> {
         let routes = self.routes.confirmed.as_ref()?.routes.get(mode)?;
         Some(

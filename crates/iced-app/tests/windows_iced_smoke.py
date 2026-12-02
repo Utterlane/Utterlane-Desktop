@@ -133,6 +133,9 @@ def drive(name, pid, phase, directory, ocr):
             return check_quit(d, hwnd, phase.removesuffix("-quit"))
         if phase.endswith("-hud-motion"):
             return check_hud_motion(d, phase.removesuffix("-hud-motion"), directory)
+        if "-typing-" in phase:
+            theme, _, action = phase.split("-")
+            return check_stream_typing(d, hwnd, theme, directory, action == "enable")
         if phase.startswith("launch-"):
             if phase.endswith("-on"):
                 hud = d.window(HUD)
@@ -221,6 +224,20 @@ def check_storage(d, home, theme):
     d.observe(settings, SETTINGS, "settings-storage", theme, [
         "History retention", "7 days", "WAV", "Compress retained live audio", "New recordings only",
     ])
+    d.dismiss_on_escape(settings, SETTINGS)
+
+
+def check_stream_typing(d, home, theme, directory, enabled):
+    seen = d.observe(home, HOME, "home-initial", theme, ["Settings"])
+    d.keyboard_activate(home, HOME, seen["Settings"], theme, "open-settings")
+    settings = d.window(SETTINGS)
+    path = directory / "workspace/settings.json"
+    assert json.loads(path.read_text(encoding="utf-8")).get("stream_typing", False) is not enabled
+    label = "Type while recording"
+    seen = d.observe(settings, SETTINGS, "typing-control", theme, ["Voice input", label])
+    d.keyboard_activate(settings, SETTINGS, seen[label], theme, "toggle-typing")
+    until(f"Type while recording did not persist {enabled}",
+          lambda: json.loads(path.read_text(encoding="utf-8")).get("stream_typing", False) is enabled)
     d.dismiss_on_escape(settings, SETTINGS)
 
 
@@ -313,14 +330,17 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         command = [exe, "--data-dir", data, "--no-shortcuts", "--no-tray"]
         if phase.startswith("launch-login-"):
             command.append("--startup")
-    elif phase.endswith(("-storage", "-quit")):
+    elif phase.endswith(("-storage", "-quit")) or "-typing-" in phase:
         data = directory / "workspace"
         data.mkdir()
         # A pre-existing partial settings file uses legacy defaults. Seed a saved copy of the current retention choices, without opting into compression.
-        (data / "settings.json").write_text(json.dumps({
+        settings = {
             "onboarding_complete": True, "keep_history": True, "text_retention": "ThirtyDays",
             "keep_audio": True, "audio_retention": "SevenDays",
-        }), encoding="utf-8")
+        }
+        if phase.endswith("-typing-disable"):
+            settings["stream_typing"] = True
+        (data / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
         (data / "ui-preferences.json").write_text(json.dumps({
             "appearance": phase.split("-", 1)[0], "open_hud_at_launch": False,
         }), encoding="utf-8")
@@ -378,7 +398,12 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         if list(data.glob("capture-*")) or any((data / "transcription-jobs").glob("*/job.json")):
             raise RuntimeError("Blocked recording produced a capture journal or speech job")
         print("No capture journal or speech job was created", flush=True)
-    elif phase != "probe" and not phase.startswith("launch-") and not phase.endswith(("-storage", "-quit")):
+    elif (
+        phase != "probe"
+        and not phase.startswith("launch-")
+        and not phase.endswith(("-storage", "-quit"))
+        and "-typing-" not in phase
+    ):
         # Reviewing an item may take it out of the deferred set. Check persistence immediately after the defer action (in the driver) and check source integrity after ordinary close here.
         if journal.read_bytes() != original:
             raise RuntimeError(f"{phase}: interrupted PCM or committed transcript changed")
@@ -400,8 +425,9 @@ def main():
     journey.add_argument("--storage-retention", action="store_true", help="verify the qualified M4A option and default WAV policy in both themes")
     journey.add_argument("--quit", action="store_true", help="verify the sidebar quit prompt, cancellation and confirmed exit in both themes")
     journey.add_argument("--hud-motion", action="store_true", help="verify native HUD collapse and keyboard reveal with and without animation")
+    journey.add_argument("--stream-typing", action="store_true", help="verify that the live-typing option starts off and can be toggled in both themes")
     args = parser.parse_args()
-    if args.self_test and (args.recording_setup or args.launch or args.storage_retention or args.quit or args.hud_motion):
+    if args.self_test and any((args.recording_setup, args.launch, args.storage_retention, args.quit, args.hud_motion, args.stream_typing)):
         parser.error("this journey needs an app executable")
     exe = args.exe.resolve() if args.exe else None
     if exe and not exe.is_file():
@@ -437,6 +463,9 @@ def main():
             phases = ["light-quit", "dark-quit"]
         if args.hud_motion:
             phases = ["light-hud-motion", "dark-hud-motion"]
+        if args.stream_typing:
+            # Start each action with fresh keyboard focus, so an already focused control cannot satisfy the pixel-difference oracle.
+            phases = [f"{theme}-typing-{action}" for theme in ("light", "dark") for action in ("enable", "disable")]
         for phase in phases:
             try:
                 run_phase(exe, ocr, name, scratch, phase)

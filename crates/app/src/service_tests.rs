@@ -14,6 +14,34 @@ struct Session {
 }
 
 #[test]
+fn failed_stream_drops_queued_words_before_typing() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = utterlane_desktop::app_data::AppData::open(root.path()).unwrap();
+    let (tx, inbox) = mpsc::channel();
+    let (ui, events) = mpsc::channel();
+    let sender = tx.clone();
+    let worker = thread::spawn(move || {
+        service::run_with_platform(workspace, inbox, sender, ui, || Ok(vec![]), || Ok(vec![]), |_| {
+            panic!("failed recognition must not copy text")
+        });
+    });
+    // Both events are ready before the controller tick. The default test adapter panics if it receives any text.
+    tx.send(Request::FixtureFailedStream).unwrap();
+    let mut failure_reported = false;
+    while let Ok(event) = events.recv_timeout(Duration::from_secs(5)) {
+        if matches!(event, Update::Notice(message)
+            if message.contains("take-stream-failure") && message.contains("Fixture recognition failed."))
+        {
+            failure_reported = true;
+            break;
+        }
+    }
+    let _ = tx.send(Request::Quit);
+    worker.join().expect("failed recognition must not submit queued text");
+    assert!(failure_reported);
+}
+
+#[test]
 fn unconfigured_start_does_not_open_an_input_route() {
     for reason in [
         RecordingSetup::ChooseModel,

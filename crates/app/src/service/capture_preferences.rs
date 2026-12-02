@@ -36,6 +36,8 @@ pub enum CapturePreference {
     #[cfg(any(test, feature = "workspace-ui"))]
     AutoPaste(bool),
     #[cfg(any(test, feature = "workspace-ui"))]
+    StreamTyping(bool),
+    #[cfg(any(test, feature = "workspace-ui"))]
     AutoCopy(bool),
     #[cfg(any(test, feature = "workspace-ui"))]
     BackgroundJobs(u8),
@@ -68,6 +70,8 @@ pub struct CapturePreferences {
     pub model_idle: Option<u32>,
     #[cfg(any(test, feature = "workspace-ui"))]
     pub auto_paste: bool,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub stream_typing: bool,
     #[cfg(any(test, feature = "workspace-ui"))]
     pub auto_copy: bool,
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -431,6 +435,8 @@ impl Service {
             #[cfg(any(test, feature = "workspace-ui"))]
             auto_paste: self.settings.auto_paste,
             #[cfg(any(test, feature = "workspace-ui"))]
+            stream_typing: self.settings.stream_typing,
+            #[cfg(any(test, feature = "workspace-ui"))]
             auto_copy: self.settings.auto_copy,
             #[cfg(any(test, feature = "workspace-ui"))]
             background_jobs: self.settings.background_jobs(),
@@ -470,6 +476,8 @@ impl Service {
             }
             #[cfg(any(test, feature = "workspace-ui"))]
             CapturePreference::AutoPaste(enabled) => next.auto_paste = enabled,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::StreamTyping(enabled) => next.stream_typing = enabled,
             #[cfg(any(test, feature = "workspace-ui"))]
             CapturePreference::AutoCopy(enabled) => next.auto_copy = enabled,
             #[cfg(any(test, feature = "workspace-ui"))]

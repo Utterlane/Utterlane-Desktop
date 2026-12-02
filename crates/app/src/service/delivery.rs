@@ -10,6 +10,8 @@ use std::{
 };
 #[cfg(any(test, feature = "workspace-ui"))]
 use std::sync::mpsc::Receiver;
+#[cfg(any(test, feature = "workspace-ui"))]
+use super::stream_text::StreamText;
 
 /// Exact ASR job keys. Sending a paste shortcut cannot confirm delivery.
 #[derive(Debug, PartialEq, Eq)]
@@ -43,6 +45,10 @@ pub(super) struct TakeDelivery {
     capturing_for_home: bool,
     #[cfg(any(test, feature = "workspace-ui"))]
     home_segments: Option<Receiver<String>>,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    stream: Option<StreamText>,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    type_text: fn(&str) -> Insertion,
     confirmed_jobs: Vec<String>,
     // Keep only source IDs so every read still observes the original per-take retention.
     pub(super) joined_groups: BTreeMap<String, Vec<String>>,
@@ -73,6 +79,10 @@ impl TakeDelivery {
             capturing_for_home: false,
             #[cfg(any(test, feature = "workspace-ui"))]
             home_segments: None,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            stream: None,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            type_text,
             confirmed_jobs: Vec::new(),
             joined_groups: BTreeMap::new(),
         }
@@ -96,6 +106,8 @@ impl TakeDelivery {
         if begin == Begin::DuplicateOrStale {
             return StartedDelivery::DuplicateOrStale;
         }
+        #[cfg(any(test, feature = "workspace-ui"))]
+        self.stream.take();
         let eligible = matches!(mode, "Dictation" | "Agentic");
         let paste_current = eligible && auto_paste && origin == CaptureOrigin::Shortcut;
         if eligible && (auto_copy || paste_current) {
@@ -170,6 +182,29 @@ impl TakeDelivery {
         if self.home_preview.is_some() {
             self.home_segments = Some(committed);
         }
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub(super) fn watch_stream(&mut self, job: String, committed: Receiver<String>, allow_partial: bool) {
+        self.stream = Some(StreamText::new(job, committed, allow_partial));
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub(super) fn flush_stream(&mut self, ui: &Sender<Update>) {
+        if let Some(stream) = &mut self.stream {
+            Self::notice(ui, stream.flush(self.type_text).into());
+        }
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub(super) fn finish_stream(&mut self, job: &str, final_text: Option<&str>) -> &'static str {
+        if self.stream.as_ref().is_some_and(|stream| stream.owns(job)) {
+            let stream = self.stream.take().expect("checked stream owner");
+            if let Some(text) = final_text {
+                return stream.finish(text, self.type_text);
+            }
+        }
+        ""
     }
 
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -306,6 +341,8 @@ impl TakeDelivery {
         ui: &Sender<Update>,
         copy: impl FnMut(&str) -> io::Result<()>,
     ) {
+        #[cfg(any(test, feature = "workspace-ui"))]
+        self.finish_stream(job, None);
         let commands = if discarded {
             self.overlap.cancel(job)
         } else {
@@ -436,6 +473,16 @@ impl TakeDelivery {
     }
 }
 
+#[cfg(all(feature = "workspace-ui", not(test)))]
+fn type_text(text: &str) -> Insertion {
+    platform_actions::type_text(text)
+}
+
+#[cfg(test)]
+fn type_text(_: &str) -> Insertion {
+    panic!("automatic delivery tests must supply an isolated input action");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,6 +493,48 @@ mod tests {
     }
     fn no_copy(_: &str) -> io::Result<()> {
         panic!("unexpected clipboard write")
+    }
+
+    #[test]
+    fn new_capture_revokes_old_typing_without_replaying_the_final() {
+        let (ui, _) = mpsc::channel();
+        let (send, receive) = mpsc::channel();
+        let mut delivery = TakeDelivery::new(no_paste);
+        delivery.type_text = |text| {
+            assert_eq!(text, "Already sent");
+            Insertion::Submitted
+        };
+        delivery.started("old", "Dictation", CaptureOrigin::Shortcut, false, false, &ui);
+        delivery.watch_stream("take-old".into(), receive, true);
+        send.send("Already sent".into()).unwrap();
+        delivery.flush_stream(&ui);
+
+        delivery.started("new", "Dictation", CaptureOrigin::Shortcut, false, false, &ui);
+        assert!(send.send("Never send this after new capture".into()).is_err());
+        assert!(delivery.finish_stream("take-old", Some("Already sent late tail")).is_empty());
+        delivery.finished("take-old", "Already sent late tail".into(), &ui, no_copy);
+    }
+
+    #[test]
+    fn blocked_stream_still_copies_the_complete_final_when_enabled() {
+        let (ui, _) = mpsc::channel();
+        let (send, receive) = mpsc::channel();
+        let mut delivery = TakeDelivery::new(no_paste);
+        delivery.type_text = |_| Insertion::Fallback(Fallback::InputBlocked);
+        delivery.started("blocked", "Dictation", CaptureOrigin::Shortcut, true, false, &ui);
+        delivery.watch_stream("take-blocked".into(), receive, true);
+        send.send("Opening words".into()).unwrap();
+        delivery.flush_stream(&ui);
+
+        delivery.type_text = |_| panic!("a blocked stream must not submit the final");
+        let final_text = "Opening words and ending";
+        assert!(delivery.finish_stream("take-blocked", Some(final_text)).contains("stopped"));
+        let mut copied = Vec::new();
+        delivery.finished("take-blocked", final_text.into(), &ui, |text| {
+            copied.push(text.to_owned());
+            Ok(())
+        });
+        assert_eq!(copied, [final_text]);
     }
 
     #[test]
