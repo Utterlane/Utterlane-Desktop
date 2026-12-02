@@ -209,6 +209,8 @@ pub enum Update {
     HomeDiscarded(String),
     HudLive(String, String),
     #[cfg(any(test, feature = "workspace-ui"))]
+    HudSpeakerCaption(Option<String>),
+    #[cfg(any(test, feature = "workspace-ui"))]
     HudFinishing { id: String, caption: String, estimate: Option<utterlane_desktop::live::FinishingEstimate> },
     #[cfg(any(test, feature = "workspace-ui"))]
     HudProgress { id: String, progress: local_asr::DecodeProgress, at: std::time::Instant },
@@ -655,10 +657,10 @@ pub(crate) fn run_with_platform(
     let _ = service.archive_shutdown.set(Instant::now() + Duration::from_secs(3));
     // No more ticks may dispatch queued ASR. Cancel probes, final recognition and speaker inference before joining; pending manifests and capture journals remain recoverable.
     service.recognition.cancel();
-    for mut request in std::mem::take(&mut service.job_speakers).into_values()
+    for request in std::mem::take(&mut service.job_speakers).into_values()
         .chain(service.label_queue.drain(..).map(|(_, request)| request))
     {
-        if let Some(live) = request.live.take() {
+        if let SpeakerRequest::Automatic { live: Some(live), .. } = request {
             live.cancel_and_join();
         }
     }
@@ -670,7 +672,6 @@ pub(crate) fn run_with_platform(
     if let Err(e) = service.stop(false) {
         service.notice(e);
     }
-    #[cfg(windows)]
     local_asr::resident::shutdown();
     drop(service.finalizer.take());
     let _ = finalizer.join();
@@ -717,9 +718,9 @@ pub(crate) fn run_with_platform(
     let _ = service.ui.send(Update::Quit);
 }
 
-struct SpeakerRequest {
-    model: PathBuf,
-    live: Option<LiveSpeakerResult>,
+enum SpeakerRequest {
+    Automatic { model: PathBuf, live: Option<LiveSpeakerResult> },
+    One,
 }
 
 struct Service {
@@ -1228,6 +1229,8 @@ impl Service {
                         for job in listing.jobs {
                             self.remember_job(job);
                         }
+                        self.import_expiries.extend(listing.import_expiries.into_iter()
+                            .filter(|(_, id)| !self.catalog.contains_key(id)));
                         if let Some((id, reason)) = listing.unavailable.first() {
                             self.notice(format!("{} job receipts unavailable, including {id}: {reason}. Other results remain accessible.",listing.unavailable.len()));
                         }
@@ -1266,9 +1269,7 @@ impl Service {
         match Settings::load(self.root()) {
             Ok(settings) => {
                 self.settings = settings;
-                #[cfg(windows)]
                 local_asr::resident::select(self.settings.engine.is_none().then(|| self.settings.model.clone()).flatten());
-                #[cfg(windows)]
                 local_asr::resident::set_idle_minutes(self.settings.speech_model_idle());
                 self.writable = true;
             }
@@ -1393,12 +1394,10 @@ impl Service {
             // Retire all presses and confirmations made under the previous binding.
             self.capture_generation = self.capture_generation.wrapping_add(1);
         }
-        #[cfg(windows)]
         if self.settings.engine != next.engine || self.settings.model != next.model {
             local_asr::resident::select(next.engine.is_none().then(|| next.model.clone()).flatten());
         }
         self.settings = next;
-        #[cfg(windows)]
         local_asr::resident::set_idle_minutes(self.settings.speech_model_idle());
         self.publish_options();
         self.publish_capture();
@@ -1718,7 +1717,9 @@ impl Service {
                     self.speakers_running.remove(&id);
                     let error = match result {
                         Ok(segments) => {
-                            self.advance_release(&id, vec![Confirmation::SpeakersDone]);
+                            if !self.catalog.get(&id).is_some_and(|job| job.one_speaker) {
+                                self.advance_release(&id, vec![Confirmation::SpeakersDone]);
+                            }
                             if !segments.is_empty() {
                                 self.send(Update::SpeakerLabels { id: id.clone(), segments });
                             }
@@ -2481,7 +2482,6 @@ impl Service {
                 });
             }
         }
-        #[cfg(windows)]
         local_asr::resident::maintain(
             self.capture.is_some() || self.finalizing > 0 || !self.running.is_empty() || !self.waiting.is_empty(),
         );
@@ -2490,7 +2490,28 @@ impl Service {
         self.expire_due();
         self.worker_completions();
         self.refresh_background_pause();
-        if let Some(view) = self.capture.as_ref().and_then(|(_, take)| take.caption()) {
+        if let Some((id, take)) = &self.capture
+            && let Some(view) = take.caption()
+        {
+            #[cfg(any(test, feature = "workspace-ui"))]
+            {
+                let caption = if self.active_preferences.as_ref().is_some_and(|p| p.one_speaker) {
+                    let text = view.0.trim();
+                    let first = text.char_indices().rev().nth(95).map_or(0, |(first, _)| first);
+                    (!text.is_empty()).then(|| format!("Speaker 1: {}", &text[first..]))
+                } else {
+                    match self.job_speakers.get(&format!("take-{id}")) {
+                        Some(SpeakerRequest::Automatic { live: Some(live), .. }) => live.caption().map(|caption| match caption.speaker {
+                            Some(speaker) => format!("Speaker {speaker}: {}", caption.text),
+                            None => format!("Speaker unclear: {}", caption.text),
+                        }),
+                        _ => None,
+                    }
+                };
+                self.delivery.speaker_caption(caption, &self.ui);
+            }
+            #[cfg(not(any(test, feature = "workspace-ui")))]
+            let _ = id;
             self.delivery.caption(view, &self.ui);
         }
         if let Some((_, take)) = &self.capture {
@@ -2601,7 +2622,7 @@ impl Service {
                 .map_err(io::Error::other)
                 .and_then(|v| {
                     let mut store = self.store()?.clone();
-                    if let Some(speaker) = self.job_speakers.get(&id).and_then(|request| request.live.as_ref()) {
+                    if let Some(SpeakerRequest::Automatic { live: Some(speaker), .. }) = self.job_speakers.get(&id) {
                         store = store.with_live_speaker_proof(speaker.proof());
                     }
                     if !self.live_jobs.contains(&id) {
@@ -2682,7 +2703,10 @@ impl Service {
                     let plain = store
                         .result(&id)?
                         .ok_or_else(|| problem("Plain transcript is no longer retained."))?;
-                    let segments = store.run_speaker_labels_with_live(&id, &request.model, &plain, request.live)?;
+                    let segments = match request {
+                        SpeakerRequest::Automatic { model, live } => store.run_speaker_labels_with_live(&id, &model, &plain, live),
+                        SpeakerRequest::One => store.run_single_speaker_labels(&id, &plain),
+                    }?;
                     Ok::<_, io::Error>(
                         segments
                             .into_iter()
@@ -2725,10 +2749,7 @@ impl Service {
         let expiry = self.expiries.first().into_iter().chain(self.import_expiries.first()).min().map(|(end, _)| {
             Duration::from_secs(end.saturating_sub(history::now()).min(30))
         });
-        #[cfg(windows)]
-        return expiry.into_iter().chain(local_asr::resident::next_idle_check()).min();
-        #[cfg(not(windows))]
-        expiry
+        expiry.into_iter().chain(local_asr::resident::next_idle_check()).min()
     }
 }
 
@@ -2740,11 +2761,13 @@ impl Service {
         session_open: bool,
     ) {
         self.history_entries = None;
+        let mut one_speaker = false;
         if let Some(job) = self.catalog.get_mut(&id) {
             if session_open && job.status != JobStatus::Completed {
                 history::observe_completion(&mut self.session_statistics, &self.workspace.root, job, &self.takes, &result.corrected);
             }
             job.status = JobStatus::Completed;
+            one_speaker = job.one_speaker;
         }
         let text_was_disabled = self.refresh_assets(&id, history::now());
         let assets = self.managed.get(&id);
@@ -2753,6 +2776,7 @@ impl Service {
             && assets.is_some_and(|s| s.completed) && text_was_disabled
             && !result.corrected.trim().is_empty();
         if let Some(request) = self.job_speakers.remove(&id)
+            .or_else(|| (has_text && one_speaker).then_some(SpeakerRequest::One))
             && session_open
         {
             if has_text {
@@ -2937,7 +2961,7 @@ impl Service {
         } else {
             (None, None)
         };
-        let handle = MultiTrackTake::start_with_live_recognition(
+        let handle = MultiTrackTake::start_with_speaker_behavior(
             self.root(),
             &id,
             preferences.native_sources(),
@@ -2946,6 +2970,7 @@ impl Service {
             preferences.retention,
             live_text,
             speaker_capture,
+            preferences.one_speaker,
         );
         let handle = match handle {
             Ok(handle) => handle,
@@ -2995,9 +3020,9 @@ impl Service {
             }
         }
         if speaker_job_eligible {
-            if let Some(model) = &self.speaker_model {
+            if let Some(model) = model_for_speakers {
                 self.job_speakers
-                    .insert(format!("take-{id}"), SpeakerRequest { model: model.clone(), live: speaker_result });
+                    .insert(format!("take-{id}"), SpeakerRequest::Automatic { model: model.clone(), live: speaker_result });
             }
         } else if preferences.speaker_labels {
             if self.speaker_model.is_none() {
@@ -3117,13 +3142,20 @@ impl Service {
             Request::FixtureLabelGate(entered, release) => self.label_gate = Some((entered, release)),
             #[cfg(any(test, feature = "workspace-ui"))]
             Request::LabelSpeakers(id) => {
-                let error = match (self.completed_job(&id), self.speaker_model.clone()) {
-                    (Err(e), _) => Some(e.to_string()),
-                    (_, None) => Some("Select a local speaker model before labeling.".into()),
-                    (Ok(_), Some(model)) => {
+                let request = self.completed_job(&id).and_then(|job| {
+                    if job.one_speaker {
+                        Ok(SpeakerRequest::One)
+                    } else {
+                        self.speaker_model.clone().map(|model| SpeakerRequest::Automatic { model, live: None })
+                            .ok_or_else(|| problem("Select a local speaker model before labeling."))
+                    }
+                });
+                let error = match request {
+                    Err(error) => Some(error.to_string()),
+                    Ok(request) => {
                         // A manual click may coincide with an opted-in Meeting pass. Both await the same job-scoped completion.
                         if self.speakers_running.insert(id.clone()) {
-                            self.label_queue.push_back((id.clone(), SpeakerRequest { model, live: None }));
+                            self.label_queue.push_back((id.clone(), request));
                         }
                         None
                     }

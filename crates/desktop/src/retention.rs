@@ -10,6 +10,8 @@ use std::{
 };
 
 const TEXT_TOMBSTONE: &str = "text-expired";
+const IMPORT_TIMING: &str = "import-timing.json";
+const IMPORT_TIMING_PART: &str = "import-timing.part";
 // Empty markers are ordinary expiry. Older readers use only the marker's presence.
 const EXPLICIT_TEXT_DELETION: &[u8] = b"deleted";
 
@@ -641,6 +643,12 @@ pub fn status_with_consent(root: &Path, id: &str, now: u64) -> io::Result<Option
 }
 
 pub fn read_text(root: &Path, id: &str, now: u64) -> io::Result<Option<JobResult>> {
+    retained_text_file(root, id, now)?
+        .map(|file| serde_json::from_reader(io::BufReader::new(file)).map_err(io::Error::from))
+        .transpose()
+}
+
+fn retained_text_file(root: &Path, id: &str, now: u64) -> io::Result<Option<File>> {
     let dir = managed_dir(root, id)?;
     let Some(r) = completed_receipt(&dir, id)? else {
         return Ok(None);
@@ -649,9 +657,40 @@ pub fn read_text(root: &Path, id: &str, now: u64) -> io::Result<Option<JobResult
     if !r.has_text(&dir, now)? {
         return Ok(None);
     }
-    Ok(Some(serde_json::from_reader(io::BufReader::new(
-        File::open(path)?,
-    ))?))
+    Ok(Some(File::open(path)?))
+}
+
+pub(crate) fn publish_import_timing(
+    root: &Path, id: &str, now: u64, timing: &crate::transcription::ImportTiming,
+) -> io::Result<()> {
+    let dir = managed_dir(root, id)?;
+    let _guard = writer(&dir, "text.lock")?;
+    if retained_text_file(root, id, now)?.is_some() {
+        payload(&dir, IMPORT_TIMING_PART, &dir.join(IMPORT_TIMING), |file| {
+            serde_json::to_writer(file, timing)?;
+            Ok(ArchiveOutcome::Stored)
+        })?;
+    }
+    Ok(())
+}
+
+pub(crate) fn read_import_timing(
+    root: &Path, id: &str, now: u64,
+) -> io::Result<Option<crate::transcription::ImportTiming>> {
+    let dir = managed_dir(root, id)?;
+    if retained_text_file(root, id, now)?.is_none() {
+        return Ok(None);
+    }
+    let path = dir.join(IMPORT_TIMING);
+    if !exists(&path, false)? {
+        return Ok(None);
+    }
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let file = File::open(path)?;
+    if file.metadata()?.len() > LIMIT {
+        return Err(invalid("Import timing exceeds its storage limit."));
+    }
+    Ok(Some(serde_json::from_reader(io::BufReader::new(file.take(LIMIT)))?))
 }
 
 pub fn open_audio(root: &Path, id: &str, track: u16, now: u64) -> io::Result<Option<File>> {
@@ -876,6 +915,8 @@ pub fn delete_transcript(root: &Path, id: &str) -> io::Result<()> {
 fn unlink_retired_text(dir: &Path, receipt: &Receipt) -> io::Result<()> {
     remove_regular(&dir.join("text.json"))?;
     remove_regular(&dir.join("text.part"))?;
+    remove_regular(&dir.join(IMPORT_TIMING))?;
+    remove_regular(&dir.join(IMPORT_TIMING_PART))?;
     if receipt.manage_speaker_labels {
         remove_regular(&dir.join("labels.part"))?;
         let job = dir.parent().unwrap();

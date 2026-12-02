@@ -26,6 +26,9 @@ use std::{
 #[path = "../tests/speaker/worker.rs"]
 mod speaker_tests;
 mod import_recovery;
+pub(crate) use import_recovery::ImportTiming;
+#[cfg(feature = "controller-test-fixtures")]
+pub use import_recovery::write_pending_import_fixture;
 
 #[cfg(test)]
 #[path = "../tests/speaker/quiet_finalization.rs"]
@@ -98,6 +101,7 @@ pub struct Job {
     pub retention: Option<RetentionPolicy>,
     /// Duration of the verified primary journal prefix used for recognition. Absent for imports and older jobs without timing evidence.
     pub recorded_duration: Option<std::time::Duration>,
+    pub one_speaker: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +130,8 @@ struct Manifest {
     playback_tracks: Vec<PlaybackTrack>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     stream_final: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    one_speaker: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -245,6 +251,31 @@ impl ImportVersion {
     }
 }
 
+/// Identity of the files selected for one recognition route. Check the same instances again before trusting recovered words.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct SpeechInputs(Vec<(PathBuf, ImportVersion)>);
+
+impl SpeechInputs {
+    pub(crate) fn read(paths: Vec<PathBuf>) -> io::Result<Self> {
+        paths.into_iter().map(|path| {
+            let version = ImportVersion::imported(&regular_file(&path)?)?;
+            Ok((path, version))
+        }).collect::<io::Result<_>>().map(Self)
+    }
+
+    pub(crate) fn verify(&self) -> io::Result<()> {
+        if self.0.is_empty() {
+            return Err(invalid("The timed recognition proof has no decoder files."));
+        }
+        for (path, expected) in &self.0 {
+            if ImportVersion::imported(&regular_file(path)?)? != *expected {
+                return Err(invalid("The speech engine, worker or model changed during recognition."));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The displayed pathname is historical metadata. Authority to read it comes from a separate, verified submission-time stamp.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ImportReference {
@@ -314,6 +345,14 @@ impl Manifest {
             JobSource::Take(_) => None,
         }
     }
+}
+
+fn single_speaker_segment(duration: Option<Duration>, plain: &JobResult) -> io::Result<SpeakerSegment> {
+    let end_ms = duration
+        .map(|duration| duration.as_nanos().div_ceil(1_000_000) as u64)
+        .filter(|end| *end > 0)
+        .ok_or_else(|| invalid("The transcript has no verified recorded duration."))?;
+    Ok(SpeakerSegment { start_ms: 0, end_ms, speaker: Some(1), text: plain.raw.trim().to_owned() })
 }
 
 /// Keep only annotations. A second copy of the words would outlive the plain transcript's independent retention decision.
@@ -396,6 +435,7 @@ pub struct Discovery<T = PathBuf> {
 pub struct JobListing {
     pub jobs: Vec<Job>,
     pub unavailable: Vec<(String, String)>,
+    pub import_expiries: Vec<(u64, String)>,
 }
 
 fn invalid(why: &'static str) -> io::Error {
@@ -520,7 +560,13 @@ fn open_import(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-fn inspect_wav(file: &mut File) -> io::Result<fs::Metadata> {
+struct WavPcm16 {
+    format: capture_store::PcmFormat,
+    start: u64,
+    frames: u64,
+}
+
+fn inspect_wav(file: &mut File) -> io::Result<Option<WavPcm16>> {
     let metadata = file.metadata()?;
     let mut riff = [0; 12];
     file.read_exact(&mut riff)?;
@@ -531,6 +577,7 @@ fn inspect_wav(file: &mut File) -> io::Result<fs::Metadata> {
     let mut pos = 12;
     let mut block = None;
     let mut data = None;
+    let mut pcm16 = None;
     while pos + 8 <= end {
         file.seek(SeekFrom::Start(pos))?;
         let mut chunk = [0; 8];
@@ -565,16 +612,21 @@ fn inspect_wav(file: &mut File) -> io::Result<fs::Metadata> {
                     ));
                 }
                 block = Some(align);
+                // Other valid encodings retain the original decoder path and conversion semantics.
+                let rate = u32::from_le_bytes(fmt[4..8].try_into().unwrap());
+                if fmt[..2] == [1, 0] && bits == 16 && (8_000..=384_000).contains(&rate) {
+                    pcm16 = Some(capture_store::PcmFormat { sample_rate: rate, channels });
+                }
             }
-            b"data" if data.is_none() => data = Some(size),
+            b"data" if data.is_none() => data = Some((pos - size, size)),
             b"data" => return Err(invalid("Multiple WAV data chunks are not supported.")),
             _ => {}
         }
         pos += size % 2;
     }
     match (block, data) {
-        (Some(block), Some(size)) if size > 0 && size.is_multiple_of(u64::from(block)) => {
-            Ok(metadata)
+        (Some(block), Some((start, size))) if size > 0 && size.is_multiple_of(u64::from(block)) => {
+            Ok(pcm16.map(|format| WavPcm16 { format, start, frames: size / u64::from(block) }))
         }
         _ => Err(invalid("Missing or incomplete WAV audio frames.")),
     }
@@ -721,6 +773,7 @@ impl JobStore {
                 primary_timing: None,
                 playback_tracks: Vec::new(),
                 stream_final: false,
+                one_speaker: false,
                 live_coverage: None,
                 import_version: original.version,
                 source: JobSource::File(original.path),
@@ -812,18 +865,19 @@ impl JobStore {
         }
         validate_selection(selection)?;
         let mut selection = selection.clone();
-        let retention = if let Some((policy, language)) =
+        let (retention, one_speaker) = if let Some(capture) =
             crate::recording::capture_consent::snapshot(&self.root, take_id)?
         {
-            selection.language = language;
-            Some(policy)
+            selection.language = capture.language;
+            (Some(capture.policy), capture.one_speaker)
         } else {
-            retention
+            (retention, false)
         };
         private_directory(&dir)?;
         let manifest = Manifest {
             primary_timing: None,
             stream_final,
+            one_speaker,
             playback_tracks: if retention.is_some_and(|policy| policy.audio.is_some()) {
                 playback_tracks(&self.root, take_id)
             } else {
@@ -852,11 +906,23 @@ impl JobStore {
         if !id.starts_with("file-") {
             return Ok(None);
         }
-        import_recovery::sweep(&self.directory(id)?, || self.get(id), now)
+        let dir = self.directory(id)?;
+        import_recovery::sweep(&dir, || {
+            let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+            if !matches!(manifest.source, JobSource::File(_)) {
+                return Err(invalid("Expected an imported file job."));
+            }
+            // A damaged result is reported separately. It cannot extend the lifetime of pending words.
+            if retention::status(&self.root, id, now).ok().flatten().is_some_and(|s| s.completed) {
+                return Ok(None);
+            }
+            Ok(manifest.retention.and_then(|policy| policy.text))
+        }, now)
     }
 
     pub fn scan(&self) -> io::Result<JobListing> {
         let mut listing = JobListing::default();
+        let now = unix_now()?;
         for entry in fs::read_dir(&self.jobs)? {
             let entry = entry?;
             if !entry.file_type()?.is_dir() || is_link(&fs::symlink_metadata(entry.path())?) {
@@ -866,17 +932,19 @@ impl JobStore {
             let Some(id) = id.to_str().filter(|s| valid_job_id(s)) else {
                 continue;
             };
+            match self.maintain_import_recovery(id, now) {
+                Ok(Some(deadline)) => listing.import_expiries.push((deadline, id.to_owned())),
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    listing.unavailable.push((id.to_owned(), format!("Import recovery cleanup: {error}")));
+                }
+                _ => {}
+            }
             match self.get(id) {
                 Ok(job) => {
                     if let Err(e) = self.clear_abandoned_export(id) {
                         listing
                             .unavailable
                         .push((id.to_owned(), format!("Temporary audio cleanup: {e}")));
-                    }
-                    if matches!(job.source, JobSource::File(_))
-                        && let Err(error) = self.maintain_import_recovery(id, unix_now()?)
-                    {
-                        listing.unavailable.push((id.to_owned(), format!("Import recovery cleanup: {error}")));
                     }
                     // A legacy delete persists its explicit receipt before unlinking the old payload. Finish just that authorized cleanup on reopening.
                     if retention::transcript_deleted(&self.root, id).unwrap_or_default()
@@ -935,6 +1003,7 @@ impl JobStore {
                 status,
                 retention: manifest.retention,
                 recorded_duration: manifest.primary_timing.and_then(|t| t.duration()),
+                one_speaker: manifest.one_speaker,
             },
             result,
         ))
@@ -1123,6 +1192,7 @@ impl JobStore {
             }
         }
         let mut primary_timing = None;
+        let mut import_timing = None;
         let mut used_timed_words = false;
         let mut replay = ReplayEvidence::Unchecked;
         let speaker_proof = self.speaker_proof.as_ref().filter(|proof| proof.matches(id));
@@ -1135,10 +1205,11 @@ impl JobStore {
                 } else {
                     None
                 };
-                let words = import_recovery::transcribe(
+                let recognized = import_recovery::transcribe(
                     self, &dir, &manifest, &original, checkpoint_window, progress,
                 )?;
-                (words, None)
+                import_timing = recognized.timing;
+                (recognized.text, None)
             }
             JobSource::Take(_) if matches!(session_model, Some((_, SessionAudio::RetainedPrimary))) => {
                 // Only track zero belongs to the primary recognition route. Recheck the receipt and expiry at use, even if the detail view is stale.
@@ -1308,7 +1379,11 @@ impl JobStore {
         if let Some(version) = damaged {
             replace_damaged_result(&dir, version, &result)?;
         } else if let Some(policy) = manifest.retention {
-            let published = retention::publish_result_with_status(&self.root, id, policy, unix_now()?, &result)?;
+            let now = unix_now()?;
+            let published = retention::publish_result_with_status(&self.root, id, policy, now, &result)?;
+            if published && let Some(timing) = import_timing.as_ref() {
+                let _ = retention::publish_import_timing(&self.root, id, now, timing);
+            }
             if published && let Some(proof) = speaker_proof {
                 if used_timed_words { proof.published(id); }
                 proof.publish_replay(replay);
@@ -1476,20 +1551,32 @@ impl JobStore {
     ) -> io::Result<Option<Vec<SpeakerSegment>>> {
         let path = self.directory(id)?.join("speaker-labels.json");
         let now = unix_now()?;
-        let receipt: SpeakerReceipt = if retention::status(&self.root, id, now)?.is_some() {
-            match retention::read_speaker_labels(&self.root, id, now)? {
-                Some(receipt) => receipt,
-                None => return Ok(None),
-            }
+        let receipt: Option<SpeakerReceipt> = if retention::status(&self.root, id, now)?.is_some() {
+            retention::read_speaker_labels(&self.root, id, now)?
         } else {
             match regular_file(&path) {
-                Ok(file) => serde_json::from_reader(io::BufReader::new(file))?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Ok(file) => Some(serde_json::from_reader(io::BufReader::new(file))?),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e),
             }
         };
-        self.check_plain(id, plain)?;
-        receipt.restore(id, &plain.raw).map(Some)
+        if let Some(receipt) = receipt {
+            self.check_plain(id, plain)?;
+            return receipt.restore(id, &plain.raw).map(Some);
+        }
+        if id.starts_with("take-") {
+            let manifest_path = self.directory(id)?.join("job.json");
+            if let Ok(file) = regular_file(&manifest_path) {
+                let manifest: Manifest = serde_json::from_reader(file)?;
+                if manifest.one_speaker && matches!(manifest.source, JobSource::Take(_)) {
+                    // This annotation depends only on the declared choice and retained text, so recovery does not require an annotation write or the original audio.
+                    self.check_plain(id, plain)?;
+                    return single_speaker_segment(manifest.primary_timing.and_then(|timing| timing.duration()), plain)
+                        .map(|segment| Some(vec![segment]));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn check_plain(&self, id: &str, plain: &JobResult) -> io::Result<()> {
@@ -1503,6 +1590,22 @@ impl JobStore {
             ));
         }
         Ok(())
+    }
+
+    /// An explicit one-speaker take needs no speaker model or additional audio pass. Its label covers the verified primary source duration.
+    pub fn run_single_speaker_labels(&self, id: &str, plain: &JobResult) -> io::Result<Vec<SpeakerSegment>> {
+        self.cancellation.check()?;
+        let dir = self.directory(id)?;
+        let _lock = lock_worker(&dir, "speaker.lock")?;
+        if let Some(existing) = self.speaker_labels(id, plain)? {
+            return Ok(existing);
+        }
+        self.check_plain(id, plain)?;
+        let job = self.get(id)?;
+        let duration = job.recorded_duration.filter(|_| matches!(job.source, JobSource::Take(_)));
+        let segments = vec![single_speaker_segment(duration, plain)?];
+        let receipt = SpeakerReceipt::from_segments(id, &segments);
+        self.publish_speaker_segments(id, plain, &dir, receipt, segments)
     }
 
     /// Explicit background action, independent of the core transcription worker. Call after plain delivery, either for an opted-in Meeting or an explicit label/retry request. Surface thread errors as optional failures; do not retry from scan or startup.
@@ -1599,6 +1702,25 @@ impl JobStore {
             }
         }
         let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+        if let Some(original) = manifest.import_reference()
+            && let Some(timing) = retention::read_import_timing(&self.root, id, unix_now()?)?
+        {
+            if local_asr::speaker_stream::bundled_speaker_stream().is_none() {
+                return Err(invalid("The streaming speaker worker is required for this import's verified word clock."));
+            }
+            let mut segments = timing.label(&original, &plain.raw, speaker_model, &self.cancellation)?;
+            if !segments.iter().any(|span| span.speaker.is_some()) {
+                return Ok(Vec::new());
+            }
+            for segment in &mut segments {
+                segment.text = segment.text.trim().to_owned();
+            }
+            let receipt = SpeakerReceipt::from_segments(id, &segments);
+            if receipt.restore(id, &plain.raw)? != segments {
+                return Err(invalid("The timed speaker evidence does not match the retained transcript."));
+            }
+            return self.publish_speaker_segments(id, plain, &dir, receipt, segments);
+        }
         let work = dir.join("speaker-work");
         private_directory(&work)?;
         clear_speaker_scratch(&work)?;

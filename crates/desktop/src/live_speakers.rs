@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     thread,
@@ -32,6 +32,7 @@ pub(crate) struct SpeakerWord {
     pub(crate) start_ms: u64,
     pub(crate) end_ms: u64,
     pub(crate) text: String,
+    pub(crate) journal_boundary: u64,
 }
 
 enum Request {
@@ -47,6 +48,7 @@ pub struct CaptureSpeakers {
     resampler: Resampler,
     source_end: u64,
     finished: bool,
+    committed: Arc<AtomicU64>,
 }
 
 pub struct LiveSpeakerResult {
@@ -55,6 +57,15 @@ pub struct LiveSpeakerResult {
     proof: LiveSpeakerProof,
     worker: Option<thread::JoinHandle<()>>,
     model: PathBuf,
+    caption: Arc<Mutex<Option<LiveSpeakerCaption>>>,
+    committed: Arc<AtomicU64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveSpeakerCaption {
+    pub speaker: Option<u8>,
+    pub text: String,
+    journal_boundary: u64,
 }
 
 /// Set only by the job that publishes new text for this take.
@@ -159,7 +170,16 @@ impl LiveSpeakerResult {
             },
             worker: None,
             model: PathBuf::new(),
+            caption: Arc::default(),
+            committed: Arc::default(),
         }
+    }
+
+    /// Only settled attribution from already-committed words. Never wait for speaker inference or queue text for the UI.
+    pub fn caption(&self) -> Option<LiveSpeakerCaption> {
+        self.caption.lock().ok()?.as_ref()
+            .filter(|caption| caption.journal_boundary <= self.committed.load(Ordering::Acquire))
+            .cloned()
     }
 
     pub fn proof(&self) -> LiveSpeakerProof {
@@ -217,6 +237,22 @@ impl LiveSpeakerResult {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn pending_speaker_text_is_not_visible_before_its_journal_commit() {
+    let result = LiveSpeakerResult::without_worker_for_test("take-pending");
+    *result.caption.lock().unwrap() = Some(LiveSpeakerCaption {
+        speaker: Some(2),
+        text: "pending words".into(),
+        journal_boundary: 320,
+    });
+    assert!(result.caption().is_none());
+    result.committed.store(319, Ordering::Release);
+    assert!(result.caption().is_none());
+    result.committed.store(320, Ordering::Release);
+    assert_eq!(result.caption().unwrap().text, "pending words");
+}
+
 impl CaptureSpeakers {
     pub fn start(take_id: &str, model: PathBuf) -> Option<(Self, LiveSpeakerResult)> {
         let worker = bundled_speaker_stream()?;
@@ -225,10 +261,13 @@ impl CaptureSpeakers {
         let cancel = Cancellation::default();
         let worker_cancel = cancel.clone();
         let worker_model = model.clone();
+        let caption = Arc::new(Mutex::new(None));
+        let worker_caption = Arc::clone(&caption);
+        let committed = Arc::new(AtomicU64::new(0));
         let worker = thread::Builder::new()
             .name("utterlane-live-speakers".into())
             .spawn(move || {
-                let _ = send.send(run(&worker, &worker_model, receive, worker_cancel));
+                let _ = send.send(run(&worker, &worker_model, receive, worker_cancel, worker_caption));
             })
             .ok()?;
         Some((
@@ -238,12 +277,15 @@ impl CaptureSpeakers {
                 resampler: Resampler::default(),
                 source_end: 0,
                 finished: false,
+                committed: Arc::clone(&committed),
             },
             LiveSpeakerResult {
                 result,
                 cancel,
                 worker: Some(worker),
                 model,
+                caption,
+                committed,
                 proof: LiveSpeakerProof {
                     job_id: format!("take-{take_id}"),
                     published: Arc::new(AtomicBool::new(false)),
@@ -251,6 +293,10 @@ impl CaptureSpeakers {
                 },
             },
         ))
+    }
+
+    pub(crate) fn committed_watermark(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.committed)
     }
 
     /// ASR reads back context to reconcile words; Sortformer already owns that history.
@@ -296,9 +342,10 @@ fn run(
     model: &Path,
     receive: Receiver<Request>,
     cancel: Cancellation,
+    caption: Arc<Mutex<Option<LiveSpeakerCaption>>>,
 ) -> io::Result<Vec<SpeakerSegment>> {
     let (pin, mut stream) = open_stream(worker, model, &cancel)?;
-    let mut attribution = Attribution::default();
+    let mut attribution = Attribution { caption: Some(caption), ..Attribution::default() };
     loop {
         cancel.check()?;
         match receive.recv_timeout(Duration::from_millis(25)) {
@@ -393,6 +440,29 @@ fn push_replay(
     Ok(())
 }
 
+pub(crate) fn label_import_pcm(
+    model: &Path,
+    cancel: &Cancellation,
+    format: InputFormat,
+    frames: u64,
+    words: &[TimedWord],
+    input: impl FnOnce(&mut (dyn FnMut(&[i16]) -> io::Result<()> + Send)) -> io::Result<()>,
+) -> io::Result<Vec<SpeakerSegment>> {
+    let worker = bundled_speaker_stream().ok_or_else(unavailable)?;
+    let (pin, mut stream) = open_stream(&worker, model, cancel)?;
+    let mut attribution = Attribution::default();
+    let mut words = speaker_words(words, 0, frames, format.sample_rate).into_iter().peekable();
+    let mut resampler = Resampler::default();
+    input(&mut |pcm| {
+        cancel.check()?;
+        let mono = resampler.accept(format, pcm);
+        push_replay(&mut attribution, &mut stream, &mono, &mut words)
+    })?;
+    push_replay(&mut attribution, &mut stream, &resampler.finish(), &mut words)?;
+    attribution.pending.extend(words);
+    attribution.finish(&mut stream, &pin)
+}
+
 pub(crate) fn speaker_words(
     words: &[TimedWord],
     first: u64,
@@ -428,6 +498,7 @@ pub(crate) fn speaker_words(
                 start_ms,
                 end_ms,
                 text: piece.to_owned(),
+                journal_boundary: 0,
             })
         })
         .collect()
@@ -441,6 +512,7 @@ struct Attribution {
     spans: Vec<SpeakerSegment>,
     initial: InitialSpeaker,
     accepted: u64,
+    caption: Option<Arc<Mutex<Option<LiveSpeakerCaption>>>>,
 }
 
 impl Attribution {
@@ -502,6 +574,7 @@ impl Attribution {
     fn drain(&mut self, eof: bool) -> io::Result<()> {
         let timeline = SpeakerTimeline::new(&self.rows, self.first)?.with_initial(&self.initial);
         let end_ms = (self.first + self.rows.len() as u64) * 10;
+        let mut caption: Option<LiveSpeakerCaption> = None;
         while let Some(word) = self.pending.front() {
             let previous = self.spans.last().and_then(|span| span.speaker);
             let interval = word.start_ms..word.end_ms;
@@ -523,6 +596,20 @@ impl Attribution {
                     .then(|| timeline.speaker(interval, previous, false))
                     .flatten()
             });
+            if lexical && self.caption.is_some() {
+                // Live display uses direct evidence only. A replay may justify additional context-based labels.
+                let preview = caption.get_or_insert_with(|| LiveSpeakerCaption {
+                    speaker: direct,
+                    text: String::new(),
+                    journal_boundary: word.journal_boundary,
+                });
+                if preview.speaker != direct {
+                    preview.speaker = direct;
+                    preview.text.clear();
+                }
+                preview.text.push_str(&word.text);
+                preview.journal_boundary = preview.journal_boundary.max(word.journal_boundary);
+            }
             let start_ms = self
                 .spans
                 .last()
@@ -541,6 +628,14 @@ impl Attribution {
                 speaker,
                 text: word.text,
             });
+        }
+        if let Some(mut caption) = caption
+            && let Some(slot) = &self.caption
+        {
+            let trimmed = caption.text.trim();
+            let first = trimmed.char_indices().rev().nth(95).map_or(0, |(first, _)| first);
+            caption.text = trimmed[first..].to_owned();
+            *slot.lock().expect("speaker caption is not poisoned") = Some(caption);
         }
         Ok(())
     }
@@ -623,6 +718,7 @@ mod tests {
             resampler: Resampler::default(),
             source_end: 0,
             finished: false,
+            committed: Arc::default(),
         };
         let format = InputFormat {
             sample_rate: 16_000,

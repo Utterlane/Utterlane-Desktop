@@ -508,30 +508,45 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
 #[test]
 #[ignore = "requires bundled timed speech and speaker workers, local catalog weights and the public CrispASR multispeaker fixture"]
 fn streaming_speakers_attach_to_the_committed_meeting_without_another_decode() -> io::Result<()> {
-    streaming_meeting_labels(false)
+    streaming_meeting_labels(false, 1)
 }
 
 #[cfg(windows)]
 #[test]
 #[ignore = "requires bundled timed speech and speaker workers, local catalog weights and the public CrispASR multispeaker fixture"]
 fn streaming_speakers_attach_to_the_replayed_meeting_without_another_decode() -> io::Result<()> {
-    streaming_meeting_labels(true)
+    streaming_meeting_labels(true, 1)
 }
 
 #[cfg(windows)]
-fn streaming_meeting_labels(replay: bool) -> io::Result<()> {
+#[test]
+#[ignore = "paces six repetitions of independently selected voices from the approved public multi-speaker fixture"]
+fn streaming_meeting_tracks_returning_speakers() -> io::Result<()> {
+    streaming_meeting_labels(false, 6)
+}
+
+#[cfg(windows)]
+fn streaming_meeting_labels(replay: bool, repetitions: usize) -> io::Result<()> {
     let path = |key| PathBuf::from(env::var_os(key).unwrap());
     let (source, rate, digest) = public_speech_pcm(path("UTTERLANE_TEST_MULTISPEAKER_WAV"))?;
     assert_eq!(digest, "89df66bf07244cdb967d5dea8c944f0920bc0ade2bb429a9c602947ea102784c");
     assert_eq!(rate, FORMAT.sample_rate);
     // Two disjoint voices from the public sample, with an explicit quiet boundary.
-    let pcm = if replay {
+    let mut pcm = if replay {
         source
     } else {
         let mut excerpts = source[260_000..332_000].to_vec();
         excerpts.extend([0; 27_200]);
         excerpts.extend_from_slice(&source[440_000..]);
         excerpts
+    };
+    let period = if repetitions > 1 {
+        pcm.extend([0; 25_600]);
+        let period = pcm.len() as u64 * 1000 / u64::from(rate);
+        pcm = pcm.repeat(repetitions);
+        period
+    } else {
+        0
     };
     let engine = EngineSelection {
         executable: path("UTTERLANE_TEST_CRISPASR"),
@@ -548,12 +563,27 @@ fn streaming_meeting_labels(replay: bool) -> io::Result<()> {
     sink.attach_live_speakers(stream);
     let start = Instant::now();
     let mut fed = 0;
+    let mut first_plain = None;
+    let mut first_label = None;
+    let mut first_excerpt = None;
     for block in pcm.chunks(640) {
         fed += block.len();
         if !replay {
             thread::sleep(Duration::from_secs_f64(fed as f64 / f64::from(rate)).saturating_sub(start.elapsed()));
         }
         sink.accept(FORMAT, block)?;
+        if first_plain.is_none() {
+            let view = monitor.snapshot();
+            if view.latest.is_some() || view.tentative.is_some() {
+                first_plain = Some(start.elapsed());
+            }
+        }
+        if first_label.is_none()
+            && let Some(caption) = speakers.caption().filter(|caption| caption.speaker.is_some())
+        {
+            first_label = Some(start.elapsed());
+            first_excerpt = Some(caption.text);
+        }
     }
     let stopped = Instant::now();
     let summary = sink.finish()?.summary.unwrap();
@@ -589,12 +619,42 @@ fn streaming_meeting_labels(replay: bool) -> io::Result<()> {
         let first = voices_in(16_400, 20_600);
         let last = voices_in(27_900, 31_200);
         assert!(first.len() == 1 && last.len() == 1 && first != last, "{turns:?}");
-    } else {
+    } else if repetitions == 1 {
         assert_eq!(distinct.len(), 2, "{turns:?}");
         assert!(labels.iter().any(|span| span.speaker == Some(1) && span.start_ms < 4500 && span.end_ms < 6200), "{turns:?}");
         // Mobile's onset fallback can backfill up to one second before the second
         // voice starts. It must not place this voice in the first source excerpt.
         assert!(labels.iter().any(|span| span.speaker == Some(2) && span.start_ms >= 5200 && span.end_ms > 6500), "{turns:?}");
+    } else {
+        let mut durations = [[0_u64; 9]; 2];
+        let mut interval_durations = [0; 2];
+        let mut returns = Vec::new();
+        for repetition in 0..repetitions {
+            let offset = repetition as u64 * period;
+            // These cores are inside the two separately identified source excerpts. They do not use ASR words or model output to define the reference.
+            for (voice, (start, end)) in [(800, 3900), (6800, 9500)].into_iter().enumerate() {
+                let (start, end) = (offset + start, offset + end);
+                interval_durations[voice] += end - start;
+                let mut channels = [0; 9];
+                for span in &labels {
+                    let covered = end.min(span.end_ms).saturating_sub(start.max(span.start_ms));
+                    channels[usize::from(span.speaker.unwrap_or(0))] += covered;
+                }
+                for (total, observed) in durations[voice].iter_mut().zip(channels) {
+                    *total += observed;
+                }
+                returns.push((voice, start..end, channels));
+            }
+        }
+        let stable = durations.map(|counts| (1..=8).max_by_key(|&channel| counts[channel]).unwrap());
+        eprintln!("Returning voices: core ms={interval_durations:?}, label ms by channel (0 = unclear)={durations:?}, mapping={stable:?}");
+        assert_ne!(stable[0], stable[1], "{turns:?}");
+        for (voice, interval, channels) in returns {
+            assert!(channels[stable[voice]] * 2 > interval.end - interval.start,
+                "voice {voice} did not retain the same label in {interval:?}: {turns:?}");
+        }
+        assert!(first_plain.is_some() && first_label.is_some(), "no recognized text or labels during capture");
+        assert!(plain.raw.contains(first_excerpt.as_deref().unwrap()), "the live annotation must carry words from this transcript");
     }
     let mut frames = 0;
     Store::open(root.path())?.recover("meeting")?.visit(|record| {
@@ -606,7 +666,7 @@ fn streaming_meeting_labels(replay: bool) -> io::Result<()> {
         Ok(())
     })?;
     assert_eq!(frames, pcm.len());
-    eprintln!("meeting feed-end to plain {plain_time:.2?}, labels {labels_time:.2?}; {} spans, {} speakers, sample-exact PCM", labels.len(), distinct.len());
+    eprintln!("meeting first plain {first_plain:.2?}, first label {first_label:.2?}; feed-end to plain {plain_time:.2?}, labels {labels_time:.2?}; {} spans, {} speakers, sample-exact PCM", labels.len(), distinct.len());
     local_asr::resident::shutdown();
     Ok(())
 }

@@ -26,6 +26,7 @@ fn both_take_id_generations_use_actual_start_even_when_job_directory_is_newer() 
             status: JobStatus::Completed,
             retention: None,
             recorded_duration: None,
+            one_speaker: false,
         };
         fs::create_dir_all(directory.path().join("transcription-jobs").join(&job.id)).unwrap();
         assert_eq!(submission_nanos(directory.path(), &job), expected, "{id}");

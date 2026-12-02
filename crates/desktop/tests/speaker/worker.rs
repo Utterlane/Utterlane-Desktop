@@ -417,7 +417,7 @@ fn speaker_worker_only_enriches_its_published_raw_words_and_preserves_both_input
     let timed_job = jobs
         .enqueue_take_with_retention("dictation-timed", &config, default_policy)
         .unwrap();
-    jobs.run(&timed_job.id, &vocabulary).unwrap();
+    let plain = jobs.run(&timed_job.id, &vocabulary).unwrap();
     crate::recording::discard(root, "dictation-timed").unwrap();
     let reopened = JobStore::open(root).unwrap();
     assert_eq!(
@@ -425,4 +425,10 @@ fn speaker_worker_only_enriches_its_published_raw_words_and_preserves_both_input
         Some(std::time::Duration::from_nanos(62_500))
     );
     assert_eq!(reopened.get(&imported.id).unwrap().recorded_duration, None);
+    let labels = reopened.run_single_speaker_labels(&timed_job.id, &plain).unwrap();
+    assert_eq!(labels.len(), 1);
+    assert_eq!((labels[0].start_ms, labels[0].end_ms, labels[0].speaker), (0, 1, Some(1)));
+    assert_eq!(labels[0].text, plain.raw);
+    assert_eq!(reopened.speaker_labels(&timed_job.id, &plain).unwrap(), Some(labels));
+    assert_eq!(reopened.result(&timed_job.id).unwrap(), Some(plain));
 }

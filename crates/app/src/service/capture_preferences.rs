@@ -53,6 +53,8 @@ pub enum CapturePreference {
     LectureTranscript(bool),
     LectureAudioTracks(bool),
     MeetingSpeakerLabels(bool),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    MeetingOneSpeaker,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -82,6 +84,8 @@ pub struct CapturePreferences {
     pub lecture_keep_transcript: bool,
     pub lecture_keep_audio_tracks: bool,
     pub meeting_speaker_labels: bool,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub meeting_one_speaker: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -270,6 +274,7 @@ pub struct TakePreferences {
 pub(super) struct TakeSnapshot {
     preferences: TakePreferences,
     pub(super) final_decode: bool,
+    pub(super) one_speaker: bool,
 }
 
 impl std::ops::Deref for TakeSnapshot {
@@ -342,8 +347,10 @@ impl TakeSnapshot {
                     resources: settings.decode_resources(),
                 });
         let retention = settings.retention_policy();
+        let one_speaker = mode == "Meeting" && settings.meeting_one_speaker;
         Ok(Self {
             final_decode: settings.final_decode,
+            one_speaker,
             preferences: TakePreferences {
                 mode: mode.into(),
                 routes,
@@ -352,7 +359,7 @@ impl TakeSnapshot {
                 retention,
                 keep_transcript: retention.text.is_some(),
                 keep_audio_tracks: retention.audio.is_some(),
-                speaker_labels: mode == "Meeting" && settings.meeting_speaker_labels,
+                speaker_labels: mode == "Meeting" && settings.meeting_speaker_labels && !one_speaker,
             },
         })
     }
@@ -438,6 +445,8 @@ impl Service {
             lecture_keep_transcript: self.settings.keep_history,
             lecture_keep_audio_tracks: self.settings.keep_audio,
             meeting_speaker_labels: self.settings.meeting_speaker_labels,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            meeting_one_speaker: self.settings.meeting_one_speaker,
         }));
     }
 
@@ -512,7 +521,13 @@ impl Service {
                 return Err(invalid("Lecture follows the shared retention settings in Storage & privacy."));
             }
             CapturePreference::MeetingSpeakerLabels(enabled) => {
-                next.meeting_speaker_labels = enabled
+                next.meeting_speaker_labels = enabled;
+                next.meeting_one_speaker = false;
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::MeetingOneSpeaker => {
+                next.meeting_speaker_labels = false;
+                next.meeting_one_speaker = true;
             }
         }
         self.save(next)
@@ -644,6 +659,17 @@ mod tests {
         );
         toggle(&mut settings, &devices, "Notes", named("Unplugged"), false).unwrap();
         assert!(TakeSnapshot::from_settings(&settings, "Notes", &devices).is_ok());
+    }
+
+    #[test]
+    fn explicit_one_speaker_prevents_automatic_labeling_even_with_a_legacy_opt_in() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"meeting_speaker_labels":true,"meeting_one_speaker":true}"#,
+        ).unwrap();
+        let meeting = TakeSnapshot::from_settings(&settings, "Meeting", &devices()).unwrap();
+        assert!(!meeting.speaker_labels, "fixed attribution must not request the model");
+        assert!(meeting.one_speaker);
+        assert!(!TakeSnapshot::from_settings(&settings, "Notes", &devices()).unwrap().one_speaker);
     }
 
     #[test]

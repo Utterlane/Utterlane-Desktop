@@ -564,6 +564,9 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             if w.active && !app.caption_status.is_empty() {
                 output=output.push(text(&app.caption_status).size(12));
             }
+            if w.active && let Some(speaker) = &app.speaker_caption {
+                output = output.push(text(speaker).size(12));
+            }
             if let Some(warning)=&app.warning {output=output.push(text(warning).size(14).color(app.theme().palette().warning));}
             if let Some(hour)=app.reminder {output=output.push(action_button(button(text(format!("Recording reminder · {hour} h · Dismiss"))),Some(Message::DismissReminder)));}
             if state.modes && !w.can_stop {

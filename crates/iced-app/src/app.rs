@@ -53,6 +53,31 @@ mod shutdown_tests {
     }
 
     #[test]
+    fn meeting_labels_keep_the_current_plain_caption_visible_in_both_themes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        app.hud = Some(iced::window::Id::unique());
+        let capture = |active| Update::Capture {
+            mode: "Meeting".into(), active, can_stop: active, can_start: !active,
+            can_edit_notes: !active, status: String::new(),
+        };
+        let _ = app.service_event(capture(true));
+        let _ = app.service_event(Update::HudLive("Current plain caption".into(), "Listening".into()));
+        for dark in [false, true] {
+            app.system_dark = dark;
+            let _ = app.service_event(Update::HudSpeakerCaption(Some("Speaker 2: Earlier committed words".into())));
+            let widgets = crate::surfaces::surface_words(hud::view(&app));
+            assert!(widgets.iter().any(|text| text == "Current plain caption"), "{widgets:?}");
+            assert!(widgets.iter().any(|text| text == "Speaker 2: Earlier committed words"), "{widgets:?}");
+        }
+        let _ = app.service_event(capture(false));
+        let widgets = crate::surfaces::surface_words(hud::view(&app));
+        assert!(!widgets.iter().any(|text| text.starts_with("Speaker 2:")));
+    }
+
+    #[test]
     fn recording_clock_follows_live_input_across_stop_and_restart() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
@@ -209,7 +234,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("utterlane [--data-dir DIR] [--startup] [--no-tray] [--no-shortcuts]");
         return Ok(());
     }
-    #[cfg(windows)]
     local_asr::resident::enable();
     iced::daemon(move || App::boot(&options), App::update, App::view)
         .title(App::title)
@@ -520,6 +544,7 @@ pub struct App {
     pub caption: String,
     hud_finishing: hud::Finishing,
     pub caption_status: String,
+    pub speaker_caption: Option<String>,
     pub levels: Vec<u8>,
     meter_sequence: u64,
     pub warning: Option<String>,
@@ -762,6 +787,7 @@ impl App {
                 caption: String::new(),
                 hud_finishing: hud::Finishing::default(),
                 caption_status: String::new(),
+                speaker_caption: None,
                 levels: vec![],
                 meter_sequence: 0,
                 warning: None,
@@ -1279,6 +1305,7 @@ impl App {
                 self.caption = text;
                 self.caption_status = status;
             }
+            Update::HudSpeakerCaption(caption) => self.speaker_caption = caption,
             Update::HudFinishing { id, caption, estimate } => self.hud_finishing.begin(id, caption, estimate),
             Update::HudProgress { id, progress, at } => self.hud_finishing.progress(&id, progress, at),
             Update::HudCaption { id, caption } => self.hud_finishing.caption(&id, caption),

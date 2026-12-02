@@ -1,4 +1,4 @@
-//! Owned Windows pipe session for the version-matched bundled CrispASR. External CLI selections never load a companion DLL.
+//! Owned pipe session for the version-matched bundled CrispASR. External CLI selections never load a companion library.
 use super::speech_protocol::{
     CAPTION_PROTOCOL_ENV, CAPTIONS, FULL_SOURCE, FULL_TIMING, FULL_TIMING_ENV,
     MAX_CAPTION_BYTES, MAX_TIMING_BYTES, OWNED_FRAMES, OWNERSHIP_PROTOCOL_ENV, PCM_TIMING_ENV,
@@ -12,11 +12,10 @@ use std::{
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     ops::Range,
-    os::windows::io::{AsHandle, AsRawHandle, OwnedHandle},
     path::{Path, PathBuf},
     process::{ChildStdin, Stdio},
     sync::{
-        Arc, Mutex, TryLockError,
+        Arc, Mutex, TryLockError, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError},
     },
@@ -36,13 +35,8 @@ static WORK_PENDING: AtomicBool = AtomicBool::new(false);
 static ADMISSION: Admission = Admission::new();
 static IDLE: AtomicU32 = AtomicU32::new(20);
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
-static CONTROL: Mutex<Option<OwnedHandle>> = Mutex::new(None);
+static CONTROL: Mutex<Option<Weak<Mutex<OwnedChild>>>> = Mutex::new(None);
 static SELECTED: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn TerminateProcess(process: std::os::windows::io::RawHandle, exit_code: u32) -> i32;
-}
 
 pub fn enable() {
     ADMISSION.set_enabled(true);
@@ -85,35 +79,43 @@ pub fn shutdown() {
 }
 
 fn interrupt_child() {
-    if let Some(handle) = CONTROL
+    let child = CONTROL
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .as_ref()
-    {
-        // This independently owned handle names our child even if it exits during the call.
-        unsafe { TerminateProcess(handle.as_raw_handle(), 1) };
+        .and_then(Weak::upgrade);
+    if let Some(child) = child {
+        let _ = child.lock().unwrap_or_else(|error| error.into_inner()).terminate_and_reap();
     }
 }
 
-struct ChildControl;
+/// Request I/O never takes this lock; Quit can stop the child while the input writer is blocked.
+struct ChildControl(Arc<Mutex<OwnedChild>>);
 
 impl ChildControl {
-    fn attach(child: &OwnedChild) -> io::Result<Self> {
+    fn attach(child: OwnedChild) -> io::Result<Self> {
         let mut control = CONTROL.lock().unwrap_or_else(|error| error.into_inner());
         if !ADMISSION.is_enabled() {
             return Err(super::cancelled_error());
         }
-        *control = Some(child.0.as_handle().try_clone_to_owned()?);
-        Ok(Self)
+        let child = Arc::new(Mutex::new(child));
+        *control = Some(Arc::downgrade(&child));
+        Ok(Self(child))
+    }
+
+    fn terminate_and_reap(&self) -> io::Result<()> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner()).terminate_and_reap()
+    }
+
+    #[cfg(test)]
+    fn id(&self) -> u32 {
+        self.0.lock().unwrap().0.id()
     }
 }
 
 impl Drop for ChildControl {
     fn drop(&mut self) {
-        CONTROL
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
+        CONTROL.lock().unwrap_or_else(|error| error.into_inner()).take();
     }
 }
 
@@ -230,6 +232,10 @@ impl Lease {
             .is_some_and(|session| session.protocol >= TIMED_WORD_PROTOCOL))
     }
 
+    pub(super) fn recovery_inputs(&self) -> [PathBuf; 2] {
+        [self.state.paths.worker.clone(), self.state.paths.dll.clone()]
+    }
+
     fn open_session(
         &self,
         model: &Path,
@@ -268,7 +274,7 @@ impl Lease {
         if !ADMISSION.is_enabled() {
             return Err(wait_error(super::cancelled_error()));
         }
-        if slot.as_ref().is_some_and(|session| session.model != model || session.threads != threads) {
+        if slot.as_ref().is_some_and(|session| !session.matches(&self.state.paths, model, model_file, threads)) {
             slot.take();
         }
         if slot.is_none() {
@@ -364,20 +370,32 @@ impl Drop for LeaseState {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Paths {
     worker: PathBuf,
     dll: PathBuf,
 }
 
+#[cfg(unix)]
+impl Paths {
+    fn identity(&self) -> io::Result<[FileIdentity; 2]> {
+        Ok([file_identity(&File::open(&self.worker)?)?, file_identity(&File::open(&self.dll)?)?])
+    }
+}
+
 fn paths(engine: &Path) -> Option<Paths> {
-    let dll = engine.with_file_name("crispasr.dll");
-    let worker = engine.with_file_name("utterlane-speech-worker.exe");
-    // Do not start a redirected file and do not search PATH, the working directory, or a model directory.
-    (dll.is_file()
-        && worker.is_file()
-        && dll.canonicalize().ok()? == dll
-        && worker.canonicalize().ok()? == worker)
+    let basename = match std::env::consts::OS {
+        "windows" => "crispasr.dll",
+        "linux" => "libcrispasr.so",
+        "macos" => "libcrispasr.dylib",
+        _ => return None,
+    };
+    let expected = engine.with_file_name(basename);
+    let worker = engine.with_file_name(format!("utterlane-speech-worker{}", std::env::consts::EXE_SUFFIX));
+    let dll = expected.canonicalize().ok()?;
+    // POSIX shared-library version aliases may resolve within their own bundle. Never look outside it.
+    let library_local = if cfg!(windows) { dll == expected } else { dll.parent() == engine.parent() };
+    (library_local && dll.is_file() && worker.is_file() && worker.canonicalize().ok()? == worker)
         .then_some(Paths { worker, dll })
 }
 
@@ -472,9 +490,13 @@ fn wav_pcm(file: &mut File) -> io::Result<Option<Pcm>> {
 }
 
 struct Session {
-    _child: OwnedChild,
-    _control: ChildControl,
+    child: ChildControl,
     _model: File,
+    paths: Paths,
+    #[cfg(unix)]
+    model_identity: FileIdentity,
+    #[cfg(unix)]
+    bundle_identity: [FileIdentity; 2],
     model: PathBuf,
     threads: Option<u16>,
     stdin: ChildStdin,
@@ -491,8 +513,36 @@ enum Event {
     Text(Vec<u8>),
 }
 
+#[cfg(unix)]
+type FileIdentity = (u64, u64, u64, i64, i64, i64, i64);
+
+#[cfg(unix)]
+fn file_identity(file: &File) -> io::Result<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().map(|m| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+}
+
 impl Session {
+    fn matches(&self, paths: &Paths, model: &Path, file: &File, threads: Option<u16>) -> bool {
+        if self.model != model || self.threads != threads || &self.paths != paths {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            // POSIX can replace a running image or mapped library without changing its pathname.
+            file_identity(file).is_ok_and(|new| new == self.model_identity)
+                && paths.identity().is_ok_and(|new| new == self.bundle_identity)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file;
+            true
+        }
+    }
+
     fn open(paths: &Paths, model: &Path, handle: &File, cancel: &Cancellation, threads: Option<u16>) -> io::Result<Self> {
+        #[cfg(unix)]
+        let (identity, bundle_identity) = (file_identity(handle)?, paths.identity()?);
         let mut cmd = command(&paths.worker);
         cmd.args([
             paths.dll.as_os_str(),
@@ -509,10 +559,13 @@ impl Session {
         if let Some(threads) = threads {
             cmd.arg(threads.to_string());
         }
-        let mut child = cancel.spawn(&mut cmd).map_err(io::Error::other)?;
-        let control = ChildControl::attach(&child)?;
+        let mut child = cancel.spawn(&mut cmd).map_err(|error| match error {
+            AsrError::Io(_, error) => error,
+            error => io::Error::other(error),
+        })?;
         let stdin = child.0.stdin.take().expect("piped session input");
         let stdout = child.0.stdout.take().expect("piped session output");
+        let child = ChildControl::attach(child)?;
         let (send, output) = mpsc::sync_channel(8);
         thread::Builder::new()
             .name("utterlane-speech-pipe".into())
@@ -529,10 +582,18 @@ impl Session {
         let Event::Ready(protocol) = receive(&output, Duration::from_secs(45), cancel, Duration::ZERO)? else {
             return Err(io::Error::other("Unexpected speech worker handshake"));
         };
+        #[cfg(unix)]
+        if file_identity(&File::open(model)?)? != identity || paths.identity()? != bundle_identity {
+            return Err(io::Error::other("The selected model or bundle changed during worker startup"));
+        }
         Ok(Self {
-            _child: child,
-            _control: control,
+            child,
             _model: handle.try_clone()?,
+            paths: paths.clone(),
+            #[cfg(unix)]
+            model_identity: identity,
+            #[cfg(unix)]
+            bundle_identity,
             model: model.to_owned(),
             threads,
             stdin,
@@ -569,9 +630,10 @@ impl Session {
             let result = (|| {
                 let mut timing = None;
                 let mut deadline = RecognitionDeadline::new(Instant::now(), Duration::from_secs(120));
+                let mut cancelled = None;
                 loop {
                     // A live Stop gives an already-running bounded request a short chance to return warm.
-                    let event = receive_until(output, deadline.end(), cancel, Duration::from_secs(3))
+                    let event = receive_until(output, deadline.end(), cancel, Duration::from_secs(3), &mut cancelled)
                         .map_err(|error| {
                             if error.kind() != io::ErrorKind::TimedOut {
                                 return error;
@@ -623,7 +685,7 @@ impl Session {
                 thread::sleep(Duration::from_millis(5));
             }
             if result.is_err() || !writer.is_finished() {
-                let _ = self._child.terminate_and_reap();
+                let _ = self.child.terminate_and_reap();
             }
             let written = writer
                 .join()
@@ -641,7 +703,7 @@ fn receive(
     cancel: &Cancellation,
     grace: Duration,
 ) -> io::Result<Event> {
-    receive_until(output, Instant::now() + timeout, cancel, grace)
+    receive_until(output, Instant::now() + timeout, cancel, grace, &mut None)
 }
 
 fn receive_until(
@@ -649,8 +711,8 @@ fn receive_until(
     end: Instant,
     cancel: &Cancellation,
     grace: Duration,
+    cancelled: &mut Option<Instant>,
 ) -> io::Result<Event> {
-    let mut cancelled = None;
     loop {
         if cancel.check().is_err()
             && Instant::now() >= *cancelled.get_or_insert_with(|| Instant::now() + grace)
@@ -926,19 +988,36 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the deliberately stalled Windows worker fixture executable"]
+    fn cancellation_deadline_survives_another_native_event() {
+        let _resident = admission_tests::Resident::enabled();
+        let cancel = Cancellation::default();
+        cancel.cancel();
+        let (send, receive) = mpsc::channel();
+        send.send(Ok(Event::Progress(DecodeProgress { completed: 1, total: 3 }))).unwrap();
+        send.send(Ok(Event::Progress(DecodeProgress { completed: 2, total: 3 }))).unwrap();
+        let mut deadline = None;
+        let end = Instant::now() + Duration::from_secs(10);
+        assert!(receive_until(&receive, end, &cancel, Duration::from_secs(3), &mut deadline).is_ok());
+        assert!(deadline.is_some());
+        deadline = Some(Instant::now());
+        assert!(matches!(receive_until(&receive, end, &cancel, Duration::from_secs(3), &mut deadline),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted));
+    }
+
+    #[test]
+    #[ignore = "requires the deliberately stalled worker fixture executable"]
     fn quit_unblocks_a_full_pcm_pipe_before_waiting_for_the_session() {
         let _resident = admission_tests::Resident::enabled();
-        let worker = std::env::var_os("UTTERLANE_TEST_STALLED_WORKER")
+        let worker: PathBuf = std::env::var_os("UTTERLANE_TEST_STALLED_WORKER")
             .unwrap()
             .into();
-        let model = PathBuf::from(std::env::var_os("UTTERLANE_TEST_GGUF").unwrap());
+        let model = worker.clone();
         let (ready, started) = mpsc::sync_channel(0);
         let (closed, finished) = mpsc::sync_channel(0);
         let work = thread::spawn(move || {
             let paths = Paths {
+                dll: worker.clone(), // The stalled fixture ignores the library argument.
                 worker,
-                dll: PathBuf::new(),
             };
             let cancel = Cancellation::default();
             let lease = Lease {
@@ -955,7 +1034,6 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let session = admitted.slot.as_mut().unwrap();
-            ready.send(session._child.0.id()).unwrap();
             let pcm = Pcm {
                 samples: 1_000_000,
                 rate: 16_000,
@@ -966,11 +1044,17 @@ mod tests {
                 header: super::super::pcm_header(samples.len(), pcm.rate, pcm.channels).unwrap(),
                 samples: &samples,
             };
+            let session_pid = session.child.id();
+            let observe = |sample| {
+                assert_eq!(sample, DecodeProgress { completed: 1, total: 2 });
+                ready.send(session_pid).unwrap();
+            };
             assert!(
                 session
-                    .decode(&mut input, pcm, None, &cancel, None, None)
+                    .decode(&mut input, pcm, None, &cancel, Some(DecodeObserver::Progress(&observe)), None)
                     .is_err()
             );
+            assert!(session.child.0.lock().unwrap().0.try_wait().unwrap().is_some());
             admitted.slot.take();
         });
         assert!(started.recv_timeout(Duration::from_secs(4)).is_ok());
@@ -991,6 +1075,56 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a matching resident worker, local catalog weights and approved JFK WAV"]
+    fn active_take_gets_the_next_native_decode_ahead_of_an_older_import() {
+        let _resident = admission_tests::Resident::enabled();
+        let wav = PathBuf::from(std::env::var_os("UTTERLANE_TEST_JFK_WAV").unwrap());
+        let engine = crate::CrispAsr::new(
+            bundled_executable().unwrap(),
+            std::env::var_os("UTTERLANE_TEST_GGUF").unwrap(),
+        ).unwrap();
+        let model = crate::open_gguf(&engine.model).unwrap();
+        let cancel = Cancellation::default();
+        let wait_until_queued = |count| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while ADMISSION.pending() < count {
+                assert!(Instant::now() < deadline, "native request never entered the admission queue");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (done, order) = mpsc::channel();
+        thread::scope(|scope| {
+            let mut in_flight = engine.resident.as_ref().unwrap()
+                .open_session(&engine.model, &model, &cancel, false, None).unwrap().unwrap();
+            let active = engine.clone().for_recording(Some(RecordingPriority::default()));
+            let run = |client: &crate::CrispAsr, name| {
+                let (text, timing) = client.transcribe_wav_with_timing(&wav, None).unwrap();
+                assert!(text.to_lowercase().contains("your country"));
+                assert!(timing.is_some(), "the request must use the native resident path");
+                done.send((name, Instant::now())).unwrap();
+            };
+            let background = &engine;
+            scope.spawn(move || run(background, "import"));
+            wait_until_queued(1);
+            scope.spawn(move || run(&active, "active take"));
+            wait_until_queued(2);
+            let mut input = Input::Wav(crate::open_wav(&wav).unwrap());
+            let pcm = request(&mut input).unwrap().unwrap();
+            let start = Instant::now();
+            let (text, _) = in_flight.slot.as_mut().unwrap().decode(&mut input, pcm, None, &cancel, None, None).unwrap();
+            assert!(String::from_utf8_lossy(&text).to_lowercase().contains("your country"));
+            assert!(order.try_recv().is_err(), "capture must not preempt the in-flight native pass");
+            let released = Instant::now();
+            drop(in_flight);
+            let (first, active_done) = order.recv_timeout(Duration::from_secs(30)).unwrap();
+            let (second, import_done) = order.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!((first, second), ("active take", "import"));
+            eprintln!("In-flight native decode {:.2?}; active result {:.2?} and queued import {:.2?} after admission reopened.",
+                released - start, active_done - released, import_done - released);
+        });
+    }
+
+    #[test]
     #[ignore = "requires the packaged Windows worker, its pinned CrispASR DLL, and the vetted Ultra/JFK fixtures"]
     fn bundled_model_is_reused_then_actually_released_and_reloaded() {
         let _resident = admission_tests::Resident::enabled();
@@ -1001,7 +1135,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .as_ref()
-                .map(|session| session._child.0.id())
+                .map(|session| session.child.id())
         };
         let wav = Path::new(&wav);
         let run = || {

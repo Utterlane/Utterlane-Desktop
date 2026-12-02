@@ -1,44 +1,55 @@
 //! Private, disposable recognition progress for one verified imported file. The original remains external; only completed ASR windows are recorded here.
 use super::{
-    ImportReference, ImportVersion, Job, JobProgress, JobStatus, JobStore, Manifest,
-    ProgressObserver, invalid, is_link, is_wav, lock_job, regular_file, sync_dir, unix_now,
+    ImportReference, JobProgress, JobStore, Manifest, MAX_STREAM_WORD_BYTES, MAX_STREAM_WORDS, SpeechInputs,
+    ProgressObserver, WavPcm16, inspect_wav, invalid, is_link, is_wav, lock_job, regular_file,
+    sync_dir, unix_now,
 };
-use crate::retention::RetentionWindow;
+use crate::{live::final_stream, retention::RetentionWindow};
 use local_asr::{
-    AsrError, CrispAsr,
+    AsrError, Cancellation, CrispAsr, SpeakerSegment, TimedWord,
     media::{self, MediaCheckpoint, MediaResumeOutcome},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, Read, Seek, Write},
-    path::{Path, PathBuf},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
+    path::Path,
     time::Duration,
 };
 
 const LOG: &str = "import-prefix-v1";
 const REPAIR: &str = "import-prefix-v1.part";
 const RECORD_LIMIT: usize = 64 * 1024;
+const MAX_RECOVERED_LOG: u64 = 64 * 1024 * 1024;
 const INITIAL: [u8; 32] = [0; 32];
-const MAX_WINDOW_FRAMES: u64 = 30 * local_asr::media::PLAYBACK_PCM_RATE as u64;
+
+#[cfg(feature = "controller-test-fixtures")]
+pub fn write_pending_import_fixture(root: &Path, id: &str, started: u64) -> io::Result<std::path::PathBuf> {
+    let path = JobStore::open(root)?.directory(id)?.join(LOG);
+    let mut file = OpenOptions::new().create_new(true).write(true).open(&path)?;
+    let previous = write_record(&mut file, &Header { binding: [0; 32], started }, INITIAL)?;
+    write_record(&mut file, &Window::<_, Vec<StoredWord>> {
+        frames: 16_000,
+        pcm_sha256: [0; 32],
+        words: "pending synthetic text",
+        timing: None,
+    }, previous)?;
+    file.sync_all()?;
+    Ok(path)
+}
 
 struct Binding {
     digest: [u8; 32],
-    dependencies: Vec<(PathBuf, ImportVersion)>,
+    dependencies: SpeechInputs,
 }
 
 impl Binding {
-    fn new(dir: &Path, manifest: &Manifest, engine: &CrispAsr) -> io::Result<Self> {
-        let (backend, paths) = engine.media_recovery_inputs()?;
-        let dependencies = paths
-            .into_iter()
-            .map(|path| {
-                let version = stamp(&path)?;
-                Ok((path, version))
-            })
-            .collect::<io::Result<Vec<_>>>()?;
+    fn new(dir: &Path, manifest: &Manifest, engine: &CrispAsr, codec: bool) -> io::Result<Self> {
+        let (backend, paths) = engine.media_recovery_inputs(codec)?;
+        let dependencies = SpeechInputs::read(paths)?;
         let context = (
+            2_u8, // Includes the actual recognition route contract, not simply the selected model.
             dir.file_name().and_then(|name| name.to_str()),
             &manifest.source,
             &manifest.import_version,
@@ -56,19 +67,8 @@ impl Binding {
 
     fn verify(&self, source: &ImportReference, file: &File) -> io::Result<()> {
         source.verify(file)?;
-        for (path, expected) in &self.dependencies {
-            if stamp(path)? != *expected {
-                return Err(invalid(
-                    "The import decoder, engine or model changed during recognition.",
-                ));
-            }
-        }
-        Ok(())
+        self.dependencies.verify()
     }
-}
-
-fn stamp(path: &Path) -> io::Result<ImportVersion> {
-    ImportVersion::imported(&regular_file(path)?)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -87,10 +87,48 @@ impl Header {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Window<T> {
+struct Window<T, W> {
     frames: u64,
     pcm_sha256: [u8; 32],
     words: T,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timing: Option<W>,
+}
+
+type StoredWord = (u32, Option<u32>, String);
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+enum ImportClock {
+    Codec,
+    Wav { rate: u32 },
+}
+
+impl ImportClock {
+    fn rate(self) -> u32 {
+        match self {
+            Self::Codec => media::PLAYBACK_PCM_RATE,
+            Self::Wav { rate } => rate,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ImportTiming {
+    clock: ImportClock,
+    frames: u64,
+    pcm_sha256: [u8; 32],
+    words: Vec<StoredWord>,
+}
+
+pub(super) struct Recognition {
+    pub(super) text: String,
+    pub(super) timing: Option<ImportTiming>,
+}
+
+impl Recognition {
+    fn plain(text: String) -> Self {
+        Self { text, timing: None }
+    }
 }
 
 struct Prefix<'a> {
@@ -100,13 +138,15 @@ struct Prefix<'a> {
     log: Option<File>,
     checksum: [u8; 32],
     writable: bool,
+    log_bytes: u64,
     checkpoint: Option<MediaCheckpoint>,
     raw: String,
+    words: Option<Vec<StoredWord>>,
 }
 
 impl<'a> Prefix<'a> {
     /// The caller holds the job lock through recovery, append, result publication and cleanup.
-    fn open(dir: &'a Path, binding: &Binding, retention: RetentionWindow) -> io::Result<Self> {
+    fn open(dir: &'a Path, binding: &Binding, retention: RetentionWindow, max_window_frames: u64, timing: bool, cancel: &Cancellation) -> io::Result<Self> {
         remove(&dir.join(REPAIR))?;
         let now = unix_now()?;
         let mut prefix = Self {
@@ -119,8 +159,10 @@ impl<'a> Prefix<'a> {
             log: None,
             checksum: INITIAL,
             writable: true,
+            log_bytes: 0,
             checkpoint: None,
             raw: String::new(),
+            words: timing.then(Vec::new),
         };
         let path = dir.join(LOG);
         let file = match regular_file(&path) {
@@ -129,6 +171,11 @@ impl<'a> Prefix<'a> {
             Err(error) => return Err(error),
         };
         let size = file.metadata()?.len();
+        if size > MAX_RECOVERED_LOG {
+            drop(file);
+            clear(dir)?;
+            return Ok(prefix);
+        }
         let mut reader = BufReader::new(file);
         let header = read_record::<Header>(&mut reader, &mut prefix.checksum)?;
         let Some(header) = header
@@ -143,11 +190,12 @@ impl<'a> Prefix<'a> {
         let mut end = reader.stream_position()?;
         let mut frames = 0;
         loop {
+            cancel.check()?;
             let mut checksum = prefix.checksum;
-            let Some(window) = read_record::<Window<String>>(&mut reader, &mut checksum)? else {
+            let Some(window) = read_record::<Window<String, Vec<StoredWord>>>(&mut reader, &mut checksum)? else {
                 break;
             };
-            if window.frames <= frames || window.frames - frames > MAX_WINDOW_FRAMES {
+            if window.frames <= frames || window.frames - frames > max_window_frames {
                 break;
             }
             frames = window.frames;
@@ -155,7 +203,7 @@ impl<'a> Prefix<'a> {
                 frames,
                 pcm_sha256: window.pcm_sha256,
             });
-            push_words(&mut prefix.raw, &window.words);
+            prefix.add(&window.words, window.timing);
             prefix.checksum = checksum;
             end = reader.stream_position()?;
         }
@@ -163,6 +211,7 @@ impl<'a> Prefix<'a> {
         if end != size {
             repair(dir, end)?;
         }
+        prefix.log_bytes = end;
         prefix.log = Some(OpenOptions::new().append(true).open(path)?);
         Ok(prefix)
     }
@@ -177,34 +226,131 @@ impl<'a> Prefix<'a> {
         clear(self.dir)
     }
 
-    fn commit(&mut self, checkpoint: MediaCheckpoint, words: &str) -> io::Result<()> {
-        push_words(&mut self.raw, words);
-        if !self.eligible()? {
-            return self.forget();
+    fn add(&mut self, text: &str, window: Option<Vec<StoredWord>>) {
+        push_words(&mut self.raw, text);
+        if let Some(words) = &mut self.words {
+            match window {
+                Some(window) if window.len() <= MAX_STREAM_WORDS - words.len()
+                    && self.raw.len() <= MAX_STREAM_WORD_BYTES => words.extend(window),
+                _ if text.is_empty() => (),
+                _ => self.words = None,
+            }
         }
-        if self.writable && self.append(checkpoint, words).is_err() {
+    }
+
+    fn commit(&mut self, checkpoint: MediaCheckpoint, words: &str, timing: Option<Vec<TimedWord>>, rate: u32) -> io::Result<()> {
+        let start = self.checkpoint.map_or(0, |previous| previous.frames);
+        let timing = if self.words.is_some() && self.raw.len() + words.len() < MAX_STREAM_WORD_BYTES {
+            timing.filter(|window| window.len() <= MAX_STREAM_WORDS - self.words.as_ref().unwrap().len())
+                .and_then(|window| final_stream::offset_words(window, words, start..checkpoint.frames, rate, !self.raw.is_empty()))
+                .map(store_words)
+        } else {
+            None
+        };
+        self.checkpoint = Some(checkpoint);
+        if !self.eligible()? {
+            self.forget()?;
+        }
+        if self.writable && self.append(checkpoint, words, timing.as_deref()).is_err() {
             // A sidecar failure must not stop successful recognition. The next retry can still recover every complete record before the torn tail.
             self.writable = false;
         }
+        self.add(words, timing);
         Ok(())
     }
 
-    fn append(&mut self, checkpoint: MediaCheckpoint, words: &str) -> io::Result<()> {
+    fn append(&mut self, checkpoint: MediaCheckpoint, words: &str, timing: Option<&[StoredWord]>) -> io::Result<()> {
+        let mut window = Window { frames: checkpoint.frames, pcm_sha256: checkpoint.pcm_sha256, words, timing };
+        let mut bytes = serde_json::to_vec(&window)?;
+        if bytes.len() > RECORD_LIMIT && window.timing.take().is_some() {
+            // Optional timing must not cost us a valid transcript checkpoint.
+            bytes = serde_json::to_vec(&window)?;
+        }
         if self.log.is_none() {
             let mut log = create(&self.dir.join(LOG))?;
             self.checksum = write_record(&mut log, &self.header, INITIAL)?;
             log.sync_all()?;
             sync_dir(self.dir)?;
+            self.log_bytes = log.metadata()?.len();
             self.log = Some(log);
         }
+        let next = self.log_bytes + bytes.len() as u64 + 36;
+        if next > MAX_RECOVERED_LOG {
+            return Err(invalid("Import checkpoint journal reached its size limit."));
+        }
         let log = self.log.as_mut().expect("opened prefix log");
-        let window = Window {
-            frames: checkpoint.frames,
-            pcm_sha256: checkpoint.pcm_sha256,
-            words,
-        };
-        self.checksum = write_record(log, &window, self.checksum)?;
-        log.sync_data()
+        self.checksum = write_record_bytes(log, &bytes, self.checksum)?;
+        log.sync_data()?;
+        self.log_bytes = next;
+        Ok(())
+    }
+
+    fn result(self, clock: ImportClock) -> Recognition {
+        let timing = self.checkpoint.zip(self.words).and_then(|(checkpoint, words)| {
+            (!words.is_empty()).then_some(ImportTiming {
+                clock, frames: checkpoint.frames, pcm_sha256: checkpoint.pcm_sha256, words,
+            })
+        });
+        Recognition { text: self.raw, timing }
+    }
+}
+
+fn store_words(words: Vec<TimedWord>) -> Vec<StoredWord> {
+    words.into_iter().map(|word| (word.start_frame, word.end_frame, word.text)).collect()
+}
+
+impl ImportTiming {
+    pub(super) fn label(
+        self, original: &ImportReference, plain: &str, model: &Path, cancel: &Cancellation,
+    ) -> io::Result<Vec<SpeakerSegment>> {
+        let rate = self.clock.rate();
+        if self.words.len() > MAX_STREAM_WORDS || plain.len() > MAX_STREAM_WORD_BYTES
+            || !(8_000..=384_000).contains(&rate)
+            || (self.words.len() > 1 && self.words.first().map(|word| word.0) == self.words.last().map(|word| word.0))
+        {
+            return Err(invalid("Invalid import word clock."));
+        }
+        let words = self.words.into_iter().map(|(start_frame, end_frame, text)| TimedWord { start_frame, end_frame, text }).collect();
+        let words = final_stream::offset_words(words, plain, 0..self.frames, rate, false)
+            .ok_or_else(|| invalid("Import word timing does not match the retained text."))?;
+        original.with_file(|mut file| {
+            let wav = match self.clock {
+                ImportClock::Codec => None,
+                ImportClock::Wav { rate } => Some(inspect_wav(&mut file)?
+                    .filter(|wav| wav.format.sample_rate == rate && wav.frames == self.frames)
+                    .ok_or_else(super::changed_source)?),
+            };
+            let channels = wav.as_ref().map_or(1, |wav| wav.format.channels);
+            let format = utterlane_audio_input::InputFormat { sample_rate: rate, channels };
+            crate::live_speakers::label_import_pcm(model, cancel, format, self.frames, &words, |consume| {
+                let mut digest = Sha256::new();
+                let mut frames = 0;
+                if let Some(wav) = wav {
+                    let mut samples = Vec::new();
+                    visit_wav(&mut file, &wav, cancel, |bytes| {
+                        digest.update(bytes);
+                        samples.clear();
+                        samples.extend(bytes.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])));
+                        consume(&samples)?;
+                        frames += (samples.len() / usize::from(channels)) as u64;
+                        Ok(true)
+                    })?;
+                } else {
+                    media::visit_pcm16(file, cancel, |pcm| {
+                        frames += pcm.len() as u64;
+                        if frames > self.frames {
+                            return Err(super::changed_source());
+                        }
+                        media::hash_pcm16(&mut digest, pcm);
+                        consume(pcm)
+                    }).map_err(io::Error::other)?;
+                }
+                if frames != self.frames || <[u8; 32]>::from(digest.finalize()) != self.pcm_sha256 {
+                    return Err(super::changed_source());
+                }
+                Ok(())
+            })
+        })
     }
 }
 
@@ -217,7 +363,11 @@ fn push_words(raw: &mut String, words: &str) {
     }
 }
 
-pub(super) fn sweep(dir: &Path, job: impl FnOnce() -> io::Result<Job>, now: u64) -> io::Result<Option<u64>> {
+pub(super) fn sweep(
+    dir: &Path,
+    policy: impl FnOnce() -> io::Result<Option<RetentionWindow>>,
+    now: u64,
+) -> io::Result<Option<u64>> {
     if !present(&dir.join(LOG))? && !present(&dir.join(REPAIR))? {
         return Ok(None);
     }
@@ -227,11 +377,7 @@ pub(super) fn sweep(dir: &Path, job: impl FnOnce() -> io::Result<Job>, now: u64)
         Err(error) => return Err(error),
     };
     // Re-read retention after obtaining the writer's lock: a retry may just have narrowed consent or finished.
-    let job = job()?;
-    let retention = (job.status == JobStatus::Pending)
-        .then(|| job.retention.and_then(|policy| policy.text))
-        .flatten();
-    retire_stale(dir, retention, now)
+    retire_stale(dir, policy()?, now)
 }
 
 pub(super) fn clear(dir: &Path) -> io::Result<()> {
@@ -275,51 +421,104 @@ pub(super) fn transcribe(
     original: &ImportReference,
     retention: Option<RetentionWindow>,
     progress: Option<&ProgressObserver>,
-) -> io::Result<String> {
+) -> io::Result<Recognition> {
     retire_stale(dir, retention, unix_now()?)?;
     original.with_file(|mut file| {
         let wav_only = is_wav(original.path()) && !media::worker_available()?;
-        let engine = store.engine(&manifest.selection, !wav_only)?;
         if wav_only {
+            if let Some(retention) = retention
+                && let Some(wav) = inspect_wav(&mut file)?
+                && let Some(windows) = wav_windows(&mut file, &wav, store)?
+            {
+                let engine = store.engine(&manifest.selection, true)?;
+                if let Ok(binding) = Binding::new(dir, manifest, &engine, false)
+                    && let Some(text) = transcribe_wav_prefix(
+                        store, dir, &mut file, original, &engine, binding, retention, &wav, &windows, progress,
+                    )?
+                {
+                    return Ok(text);
+                }
+            }
+            file.rewind()?;
             clear(dir)?;
+            // Only admit a short bounded whole-file request to the shared decoder. Long continuous WAVs use the independent CLI.
+            file.rewind()?;
+            let wav = inspect_wav(&mut file)?;
+            let bounded = wav.as_ref().is_some_and(|wav| wav.frames <= 18 * u64::from(wav.format.sample_rate));
+            let engine = store.engine(&manifest.selection, bounded)?;
+            if retention.is_some() && engine.has_resident_session()
+                && let Some(wav) = wav
+            {
+                file.rewind()?;
+                let observe = |event| {
+                    if let Some(progress) = progress
+                        && let local_asr::DecodeEvent::Progress(sample) = event
+                    {
+                        progress(JobProgress::Decoder(sample));
+                    }
+                };
+                let (text, timing) = engine.transcribe_open_wav_with_timing(file.try_clone()?, Some(&observe))
+                    .map_err(io::Error::other)?;
+                let timing = timing.filter(|words| words.len() <= MAX_STREAM_WORDS && text.len() <= MAX_STREAM_WORD_BYTES)
+                    .and_then(|words| final_stream::offset_words(words, &text, 0..wav.frames, wav.format.sample_rate, false));
+                let timing = match timing {
+                    Some(words) => {
+                        let mut digest = Sha256::new();
+                        let read = visit_wav(&mut file, &wav, &store.cancellation, |bytes| { digest.update(bytes); Ok(true) });
+                        store.cancellation.check()?;
+                        read.is_ok().then(|| ImportTiming {
+                            clock: ImportClock::Wav { rate: wav.format.sample_rate }, frames: wav.frames,
+                            pcm_sha256: digest.finalize().into(), words: store_words(words),
+                        })
+                    }
+                    None => None,
+                };
+                return Ok(Recognition { text, timing });
+            }
+            file.rewind()?;
             return match progress {
                 Some(observe) => engine.transcribe_wav_file_with_progress(file, &|sample| {
                     observe(JobProgress::Decoder(sample))
                 }),
                 None => engine.transcribe_wav_file(file),
             }
-            .map_err(io::Error::other);
+            .map(Recognition::plain).map_err(io::Error::other);
         }
+        let engine = store.engine(&manifest.selection, true)?;
         if let Some(retention) = retention
-            && let Ok(binding) = Binding::new(dir, manifest, &engine)
+            && let Ok(binding) = Binding::new(dir, manifest, &engine, true)
+            && let Some(mut prefix) = open_checkpoint(
+                dir, &binding, retention, 30 * u64::from(media::PLAYBACK_PCM_RATE),
+                engine.has_resident_session(), &store.cancellation,
+            )?
         {
-            let mut prefix = Prefix::open(dir, &binding, retention)?;
+            let want_timing = prefix.words.is_some();
             let resume = prefix.checkpoint;
             let mut recognized_suffix = false;
             let outcome =
-                engine.transcribe_media_windows(file.try_clone()?, resume, |checkpoint, words| {
+                engine.transcribe_media_windows(file.try_clone()?, resume, want_timing, |checkpoint, words, timing| {
                     binding.verify(original, &file)?;
-                    prefix.commit(checkpoint, words)?;
+                    prefix.commit(checkpoint, words, timing, media::PLAYBACK_PCM_RATE)?;
                     recognized_suffix = true;
-                    report_progress(progress, checkpoint.frames);
+                    report_progress(progress, checkpoint.frames, media::PLAYBACK_PCM_RATE);
                     Ok(())
                 });
+            let fallback = matches!(&outcome, Err(AsrError::Io("Use resident import decoder", error)) if error.kind() == io::ErrorKind::Unsupported);
             let eligible = prefix.eligible()?;
-            if !eligible || matches!(outcome, Ok(MediaResumeOutcome::PrefixMismatch)) {
+            if !eligible || fallback || matches!(outcome, Ok(MediaResumeOutcome::PrefixMismatch)) {
                 prefix.forget()?;
             }
-            let outcome = outcome.map_err(io::Error::other)?;
             binding.verify(original, &file)?;
-            if outcome == MediaResumeOutcome::Completed && (eligible || resume.is_none()) {
+            if !fallback && outcome.map_err(io::Error::other)? == MediaResumeOutcome::Completed && (eligible || resume.is_none()) {
                 if let Some(resume) = resume.filter(|_| !recognized_suffix) {
                     // This includes retries with no suffix; completeness still required a successful codec exit.
-                    report_progress(progress, resume.frames);
+                    report_progress(progress, resume.frames, media::PLAYBACK_PCM_RATE);
                 }
                 return if prefix.raw.is_empty() {
                     prefix.forget()?;
                     Err(io::Error::other(AsrError::NoTranscript))
                 } else {
-                    Ok(prefix.raw)
+                    Ok(prefix.result(ImportClock::Codec))
                 };
             }
             file.rewind()?;
@@ -330,14 +529,130 @@ pub(super) fn transcribe(
             }),
             None => engine.transcribe_media_file(file),
         }
-        .map_err(io::Error::other)
+        .map(Recognition::plain).map_err(io::Error::other)
     })
 }
 
-fn report_progress(progress: Option<&ProgressObserver>, frames: u64) {
+fn open_checkpoint<'a>(
+    dir: &'a Path, binding: &Binding, retention: RetentionWindow, max_window_frames: u64, timing: bool, cancel: &Cancellation,
+) -> io::Result<Option<Prefix<'a>>> {
+    match Prefix::open(dir, binding, retention, max_window_frames, timing, cancel) {
+        Ok(prefix) => Ok(Some(prefix)),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Err(error),
+        Err(_) => {
+            cancel.check()?;
+            Ok(None)
+        }
+    }
+}
+
+fn wav_windows(file: &mut File, wav: &WavPcm16, store: &JobStore) -> io::Result<Option<Vec<u64>>> {
+    let Some(mut plan) = final_stream::Plan::for_source(wav.format, wav.frames) else {
+        return Ok(None);
+    };
+    Ok(visit_wav(file, wav, &store.cancellation, |bytes| Ok(plan.accept(bytes)))?
+        .then(|| plan.finish()).flatten())
+}
+
+fn visit_wav(file: &mut File, wav: &WavPcm16, cancel: &Cancellation, mut visit: impl FnMut(&[u8]) -> io::Result<bool>) -> io::Result<bool> {
+    file.seek(SeekFrom::Start(wav.start))?;
+    let frame_bytes = usize::from(wav.format.channels) * 2;
+    let mut buffer = vec![0; (65_536 / frame_bytes).max(1) * frame_bytes];
+    let mut left = wav.frames * frame_bytes as u64;
+    while left != 0 {
+        cancel.check()?;
+        let count = left.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..count])?;
+        if !visit(&buffer[..count])? {
+            return Ok(false);
+        }
+        left -= count as u64;
+    }
+    Ok(true)
+}
+
+fn transcribe_wav_prefix(
+    store: &JobStore,
+    dir: &Path,
+    file: &mut File,
+    original: &ImportReference,
+    engine: &CrispAsr,
+    binding: Binding,
+    retention: RetentionWindow,
+    wav: &WavPcm16,
+    windows: &[u64],
+    progress: Option<&ProgressObserver>,
+) -> io::Result<Option<Recognition>> {
+    let max_frames = windows.iter().copied().zip(std::iter::once(0).chain(windows.iter().copied()))
+        .map(|(end, start)| end - start).max().expect("nonempty WAV plan");
+    let Some(mut prefix) = open_checkpoint(dir, &binding, retention, max_frames, engine.has_resident_session(), &store.cancellation)? else {
+        return Ok(None);
+    };
+    let resume = prefix.checkpoint;
+    if resume.is_some_and(|checkpoint| !windows.contains(&checkpoint.frames)) {
+        prefix.forget()?;
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(wav.start))?;
+    let format = wav.format;
+    let mut digest = Sha256::new();
+    let mut bytes = Vec::new();
+    let mut samples = Vec::new();
+    let mut start = 0;
+    for &end in windows {
+        store.cancellation.check()?;
+        bytes.resize((end - start) as usize * usize::from(format.channels) * 2, 0);
+        file.read_exact(&mut bytes)?;
+        start = end;
+        digest.update(&bytes);
+        let checkpoint = MediaCheckpoint { frames: end, pcm_sha256: digest.clone().finalize().into() };
+        if let Some(resume) = resume.filter(|checkpoint| end <= checkpoint.frames) {
+            if end == resume.frames && checkpoint != resume {
+                prefix.forget()?;
+                return Ok(None);
+            }
+            continue;
+        }
+        samples.clear();
+        samples.extend(bytes.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])));
+        let (words, timing) = if samples.iter().all(|&sample| sample == 0) {
+            (String::new(), None)
+        } else {
+            let result = engine.transcribe_import_pcm16(&samples, format.sample_rate, format.channels, prefix.words.is_some());
+            match result {
+                Ok(result) => result,
+                Err(AsrError::NoTranscript) => (String::new(), None),
+                Err(AsrError::Io("Use resident import decoder", error)) if error.kind() == io::ErrorKind::Unsupported => {
+                    prefix.forget()?;
+                    return Ok(None);
+                }
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        };
+        store.cancellation.check()?;
+        binding.verify(original, file)?;
+        prefix.commit(checkpoint, &words, timing, format.sample_rate)?;
+        report_progress(progress, end, format.sample_rate);
+    }
+    binding.verify(original, file)?;
+    if resume.is_some() && !prefix.eligible()? {
+        prefix.forget()?;
+        return Ok(None);
+    }
+    if resume.is_some_and(|checkpoint| checkpoint.frames == wav.frames) {
+        report_progress(progress, wav.frames, format.sample_rate);
+    }
+    if prefix.raw.is_empty() {
+        prefix.forget()?;
+        return Err(io::Error::other(AsrError::NoTranscript));
+    }
+    Ok(Some(prefix.result(ImportClock::Wav { rate: format.sample_rate })))
+}
+
+fn report_progress(progress: Option<&ProgressObserver>, frames: u64, rate: u32) {
     if let Some(observe) = progress {
         observe(JobProgress::MediaProcessed(Duration::from_millis(
-            frames / (u64::from(media::PLAYBACK_PCM_RATE) / 1000),
+            frames.saturating_mul(1000) / u64::from(rate),
         )));
     }
 }
@@ -383,14 +698,17 @@ fn write_record(
     record: &impl Serialize,
     previous: [u8; 32],
 ) -> io::Result<[u8; 32]> {
-    let bytes = serde_json::to_vec(record)?;
+    write_record_bytes(file, &serde_json::to_vec(record)?, previous)
+}
+
+fn write_record_bytes(file: &mut File, bytes: &[u8], previous: [u8; 32]) -> io::Result<[u8; 32]> {
     if bytes.len() > RECORD_LIMIT {
         return Err(invalid("Import recovery record exceeds the window limit."));
     }
     let size = (bytes.len() as u32).to_le_bytes();
-    let hash = checksum(previous, size, &bytes);
+    let hash = checksum(previous, size, bytes);
     file.write_all(&size)?;
-    file.write_all(&bytes)?;
+    file.write_all(bytes)?;
     file.write_all(&hash)?;
     Ok(hash)
 }

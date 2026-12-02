@@ -991,6 +991,84 @@ fn completed_job_content_and_saved_preferences_survive_a_new_controller() {
 }
 
 #[test]
+fn idle_controller_expires_pending_import_text_without_another_request() {
+    use crate::history;
+    use std::time::Instant;
+    use utterlane_desktop::{retention::RetentionWindow, transcription::{JobStatus, write_pending_import_fixture}};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let original = include_bytes!("../../desktop/tests/fixtures/jfk-inaugural-1961-ask-what.wav");
+    let source = root.join("source.wav");
+    fs::write(&source, original).unwrap();
+    let settings = Settings {
+        keep_history: true,
+        text_retention: RetentionWindow::OneHour,
+        ..Default::default()
+    };
+    settings.save(root).unwrap();
+    let jobs = JobStore::open(root).unwrap();
+    let selection = EngineSelection {
+        executable: root.join("missing-engine"),
+        model: root.join("missing-model.gguf"),
+        language: None,
+        resources: Default::default(),
+    };
+    let job = jobs.enqueue_file_with_retention(&source, &selection, settings.retention_policy()).unwrap();
+    let expiry = history::now() + 4;
+    let checkpoint = write_pending_import_fixture(root, &job.id, expiry - 3600).unwrap();
+    let session = Session::open(root);
+    session.until(|event| matches!(event, Update::Ready));
+    assert!(checkpoint.exists(), "the controller must start while the saved prefix is still eligible");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while checkpoint.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!checkpoint.exists(), "idle controller did not wake for import expiry");
+    assert!(history::now() >= expiry);
+    assert_eq!(jobs.get(&job.id).unwrap().status, JobStatus::Pending);
+    assert_eq!(fs::read(source).unwrap(), original);
+}
+
+#[test]
+fn idle_import_expiry_survives_a_damaged_publication_receipt() {
+    use crate::history;
+    use std::time::Instant;
+    use utterlane_desktop::{retention::RetentionWindow, transcription::write_pending_import_fixture};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let original = include_bytes!("../../desktop/tests/fixtures/jfk-inaugural-1961-ask-what.wav");
+    let source = root.join("source.wav");
+    fs::write(&source, original).unwrap();
+    let settings = Settings { keep_history: true, text_retention: RetentionWindow::OneHour, ..Default::default() };
+    settings.save(root).unwrap();
+    let selection = EngineSelection {
+        executable: root.join("missing-engine"),
+        model: root.join("missing-model.gguf"),
+        language: None,
+        resources: Default::default(),
+    };
+    let job = JobStore::open(root).unwrap().enqueue_file_with_retention(&source, &selection, settings.retention_policy()).unwrap();
+    let expiry = history::now() + 4;
+    let checkpoint = write_pending_import_fixture(root, &job.id, expiry - 3600).unwrap();
+    let receipt = checkpoint.parent().unwrap().join("retention-v1/receipt.json");
+    fs::create_dir(receipt.parent().unwrap()).unwrap();
+    fs::write(&receipt, b"{truncated").unwrap();
+    let session = Session::open(root);
+    session.until(|event| matches!(event, Update::Notice(note) if note.contains("job receipts unavailable")));
+    assert!(checkpoint.exists());
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while checkpoint.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!checkpoint.exists(), "publication damage must not retain an expired pending prefix");
+    assert!(history::now() >= expiry);
+    assert_eq!(fs::read(source).unwrap(), original);
+    assert_eq!(fs::read(receipt).unwrap(), b"{truncated");
+}
+
+#[test]
 fn reimport_retries_pending_file_once_and_preserves_audio_after_engine_failure() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1661,6 +1739,40 @@ fn configure_synthetic_frame_counter(root: &Path) -> EngineSelection {
     let cfg = EngineSelection { executable: executable.clone(), model: model.clone(), language: None, resources: Default::default() };
     Settings { engine: Some(executable), model: Some(model), keep_history: true, ..Default::default() }.save(root).unwrap();
     cfg
+}
+
+#[test]
+fn a_fixed_speaker_take_recovers_after_failed_recognition_without_a_speaker_model() {
+    use utterlane_desktop::{recording::tracks::release, vocabulary::Vocabulary};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let working = configure_synthetic_frame_counter(root);
+    let mut broken = working.clone();
+    broken.model = root.join("missing.gguf");
+    let take = "meeting-v2-91";
+    let settings = Settings { keep_history: true, keep_audio: false, meeting_speaker_labels: true, ..Default::default() };
+    release::synthetic_stopped_pcm(root, take, settings.retention_policy(), 10, &[7]);
+    // The test fixture stands in for a take registered before capture with the explicit one-speaker option.
+    let registration = root.join(format!("trackset-{take}/routes.json"));
+    let mut document: serde_json::Value = serde_json::from_slice(&fs::read(&registration).unwrap()).unwrap();
+    document["one_speaker"] = true.into();
+    fs::write(&registration, serde_json::to_vec(&document).unwrap()).unwrap();
+    let jobs = JobStore::open(root).unwrap();
+    let job = jobs.enqueue_recovered_take(take, &broken, None).unwrap();
+    let vocabulary = Vocabulary::new(&[]).unwrap();
+    assert!(jobs.run(&job.id, &vocabulary).is_err());
+    drop(jobs);
+    // The failed take still owns its choice, even though future Meetings now use automatic detection.
+    settings.save(root).unwrap();
+    let jobs = JobStore::open(root).unwrap();
+    jobs.reselect(&job.id, &working).unwrap();
+    let plain = jobs.run(&job.id, &vocabulary).unwrap();
+    let labels = jobs.speaker_labels(&job.id, &plain).unwrap().expect("the one-speaker choice survived restart and retry");
+    assert_eq!(labels.len(), 1);
+    assert_eq!((labels[0].start_ms, labels[0].end_ms, labels[0].speaker), (0, 100, Some(1)));
+    assert_eq!(labels[0].text, plain.raw);
+    assert_eq!(jobs.result(&job.id).unwrap(), Some(plain));
 }
 
 #[test]

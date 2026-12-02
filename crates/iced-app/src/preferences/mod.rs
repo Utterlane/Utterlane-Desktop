@@ -205,7 +205,6 @@ impl Preferences {
         Ok(Self {
             saved: UiSettings::read(root)?,
             bundled_engine: local_asr::bundled_executable().is_some(),
-            #[cfg(windows)]
             bundled_resident: local_asr::resident::available(),
             ..Self::default()
         })

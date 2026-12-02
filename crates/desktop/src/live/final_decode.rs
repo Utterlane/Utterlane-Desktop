@@ -1,6 +1,6 @@
 use super::{DEFAULT_QUIET_JOIN_MS, LiveMonitor, LivePhase, QUIET_PEAK, SHORT_QUIET_JOIN_MS};
 use crate::recording::tracks::release::{Stamp, part_stamps};
-use crate::transcription::{EngineSelection, ImportVersion};
+use crate::transcription::{EngineSelection, ImportVersion, SpeechInputs};
 use capture_store::{Record, Recovered, State, Summary, Tail};
 use serde::{Deserialize, Serialize};
 use std::{io, path::Path};
@@ -31,6 +31,8 @@ pub struct StoppedLiveCoverage {
     quiet_join_ms: u16,
     #[serde(default)]
     timestamp_owned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timed_inputs: Option<SpeechInputs>,
 }
 
 fn default_quiet_join_ms() -> u16 {
@@ -71,6 +73,13 @@ impl StoppedLiveCoverage {
         if !possible {
             return None;
         }
+        let timed_inputs = if timestamp_owned {
+            let inputs = monitor.0.timed_inputs.lock().ok()?.clone()?;
+            inputs.verify().ok()?;
+            Some(inputs)
+        } else {
+            None
+        };
         Some(Self {
             take_id: id.to_owned(),
             selection: selection.clone(),
@@ -83,12 +92,14 @@ impl StoppedLiveCoverage {
             checked_joins: false,
             quiet_join_ms: if timestamp_owned { DEFAULT_QUIET_JOIN_MS } else { SHORT_QUIET_JOIN_MS },
             timestamp_owned,
+            timed_inputs,
         })
     }
 
     pub(crate) fn matches(&self, root: &Path, id: &str, selection: &EngineSelection) -> bool {
         self.take_id == id
             && &self.selection == selection
+            && (!self.timestamp_owned || self.timed_inputs.as_ref().is_some_and(|inputs| inputs.verify().is_ok()))
             && ImportVersion::capture(root, id).is_ok_and(|version| version == self.version)
             && part_stamps(root, id).is_ok_and(|parts| parts == self.parts)
     }

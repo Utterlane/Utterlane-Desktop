@@ -41,6 +41,8 @@ pub struct TrackRoute {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TrackReceipt {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_speaker: bool,
     version: u8,
     pub take_id: String,
     pub started_unix_ms: u64,
@@ -406,6 +408,17 @@ impl Prepared {
         language: Option<&str>,
         retention: Option<RetentionPolicy>,
     ) -> io::Result<Self> {
+        Self::new_with_capture_choices(root, id, sources, language, retention, false)
+    }
+
+    fn new_with_capture_choices(
+        root: &Path,
+        id: &str,
+        sources: &[CaptureSource],
+        language: Option<&str>,
+        retention: Option<RetentionPolicy>,
+        one_speaker: bool,
+    ) -> io::Result<Self> {
         let dir = group_dir(root, id)?;
         if !(1..=MAX_ROUTES).contains(&sources.len()) {
             return Err(invalid("a group requires 1–16 distinct routes"));
@@ -413,6 +426,7 @@ impl Prepared {
         let wall = SystemTime::now();
         let epoch = Instant::now();
         let receipt = TrackReceipt {
+            one_speaker,
             version: if retention.is_some() { 2 } else { 1 },
             take_id: id.to_owned(),
             started_unix_ms: wall
@@ -676,7 +690,23 @@ impl MultiTrackTake {
         live_text: Option<std::sync::mpsc::Sender<String>>,
         speakers: Option<crate::live_speakers::CaptureSpeakers>,
     ) -> io::Result<Self> {
-        let group = Prepared::new_with_retention(root, id, &sources, language, Some(retention))?;
+        Self::start_with_speaker_behavior(root, id, sources, selection, language, retention, live_text, speakers, false)
+    }
+
+    /// Freeze the declared speaker choice with the route and retention receipt before opening input.
+    pub fn start_with_speaker_behavior(
+        root: &Path,
+        id: &str,
+        sources: Vec<CaptureSource>,
+        selection: Option<EngineSelection>,
+        language: Option<&str>,
+        retention: RetentionPolicy,
+        live_text: Option<std::sync::mpsc::Sender<String>>,
+        speakers: Option<crate::live_speakers::CaptureSpeakers>,
+        one_speaker: bool,
+    ) -> io::Result<Self> {
+        let group = Prepared::new_with_capture_choices(root, id, &sources, language, Some(retention), one_speaker)?;
+        let speakers = if one_speaker { None } else { speakers };
         Self::open_group(root, group, selection, live_text, speakers)
     }
 

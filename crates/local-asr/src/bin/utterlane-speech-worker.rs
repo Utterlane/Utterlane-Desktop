@@ -1,28 +1,28 @@
-//! Windows CrispASR child process. Runs one request at a time over stdin/stdout, keeping the same model until the parent closes stdin or terminates the worker.
+//! CrispASR child process. Runs one request at a time over stdin/stdout, keeping the same model until the parent closes stdin or terminates the worker.
 //!
 //! Request: LE u32 interleaved PCM16 sample count, LE u32 sample rate, LE u16 channels, u8 language byte count, u8 mode, then language bytes and LE i16 samples. Mode bit 0 selects full-source decoding; bit 1 requests captions and native progress. With READY 4, bit 2 adds a half-open range (two LE u32 source frame indices) after language and before PCM, and TEXT carries framed word starts and text.
 //! Response: READY 1 at startup (READY 2 when the parent requests caption support through the environment). Each decode emits zero or more PROGRESS lines and CAPTION frames, then a terminal TEXT frame or ERROR line. A CAPTION or TEXT header declares the exact UTF-8 byte length of its payload. A bad/incomplete request ends the process; ERROR after a complete request leaves it synchronized.
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn main() -> std::process::ExitCode {
-    eprintln!("utterlane-speech-worker requires Windows");
+    eprintln!("utterlane-speech-worker is unavailable on this platform");
     std::process::ExitCode::FAILURE
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn main() -> std::process::ExitCode {
-    windows::run()
+    native::run()
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 #[path = "../speech_protocol.rs"]
 mod speech_protocol;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 #[path = "utterlane-speech-worker/ownership.rs"]
 mod ownership;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 mod protocol {
     use super::speech_protocol::{CAPTIONS, FULL_SOURCE, FULL_TIMING, MAX_CAPTION_BYTES, MAX_TIMING_BYTES, OWNED_FRAMES, TIMED_WORD_PROTOCOL, supports_optional_timing};
     use std::{
@@ -346,21 +346,34 @@ mod protocol {
     }
 }
 
-#[cfg(windows)]
-mod windows {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "utterlane-speech-worker/unix.rs"]
+mod unix;
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod native {
     use super::protocol::*;
     use std::{
         env,
         ffi::{CStr, CString, c_char, c_int, c_void},
         fs::File,
         io::{self, Read},
-        os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::FromRawHandle},
-        path::{Component, Path, Prefix},
+        path::Path,
         process::ExitCode,
         ptr::{self, NonNull},
     };
 
     type Handle = *mut c_void;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use super::unix::{Library, checked_path, open_model, protocol_output};
+    #[cfg(windows)]
+    use windows::{Library, checked_path, open_model, protocol_output};
+
+    #[cfg(windows)]
+    mod windows {
+    use super::*;
+    use std::{os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::FromRawHandle}, path::{Component, Prefix}};
     const STD_OUTPUT_HANDLE: u32 = -11_i32 as u32;
     const STD_ERROR_HANDLE: u32 = -12_i32 as u32;
     const DUPLICATE_SAME_ACCESS: u32 = 2;
@@ -393,7 +406,7 @@ mod windows {
         fn _dup2(source: c_int, destination: c_int) -> c_int;
     }
 
-    fn protocol_output() -> io::Result<File> {
+    pub(super) fn protocol_output() -> io::Result<File> {
         // Keep a non-inheritable copy of the original stdout pipe. Redirect both the process stdout handle and MSVC's already-initialized CRT stdout before any DLL code can run.
         unsafe {
             let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -425,7 +438,7 @@ mod windows {
         }
     }
 
-    fn checked_path(path: &Path) -> io::Result<std::path::PathBuf> {
+    pub(super) fn checked_path(path: &Path) -> io::Result<std::path::PathBuf> {
         fn require_local_disk(path: &Path) -> io::Result<()> {
             if path.is_absolute()
                 && let Some(Component::Prefix(prefix)) = path.components().next()
@@ -445,10 +458,14 @@ mod windows {
         Ok(path)
     }
 
-    struct Library(NonNull<c_void>);
+    pub(super) fn open_model(path: &Path) -> io::Result<File> {
+        std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)
+    }
+
+    pub(super) struct Library(NonNull<c_void>);
 
     impl Library {
-        fn load(path: &Path) -> io::Result<Self> {
+        pub(super) fn load(path: &Path) -> io::Result<Self> {
             let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
             // Imported libraries resolve beside this DLL or in System32. A later native load without explicit flags is also denied the default application/CWD/PATH search.
             unsafe {
@@ -465,7 +482,7 @@ mod windows {
             }
         }
 
-        fn symbol(&self, name: &CStr) -> io::Result<*const c_void> {
+        pub(super) fn symbol(&self, name: &CStr) -> io::Result<*const c_void> {
             self.find_symbol(name).ok_or_else(|| {
                 io::Error::other(format!(
                     "missing CrispASR export {}: {}",
@@ -475,7 +492,7 @@ mod windows {
             })
         }
 
-        fn find_symbol(&self, name: &CStr) -> Option<*const c_void> {
+        pub(super) fn find_symbol(&self, name: &CStr) -> Option<*const c_void> {
             let address = unsafe { GetProcAddress(self.0.as_ptr(), name.as_ptr()) };
             (!address.is_null()).then_some(address)
         }
@@ -485,6 +502,7 @@ mod windows {
         fn drop(&mut self) {
             unsafe { FreeLibrary(self.0.as_ptr()) };
         }
+    }
     }
 
     type ProgressCallback = unsafe extern "C" fn(c_int, c_int, *mut c_void);
@@ -607,10 +625,7 @@ mod windows {
 
     impl<'a> Session<'a> {
         fn open(api: &'a Api, model: &Path, threads: u16) -> io::Result<Self> {
-            let mut file = File::options()
-                .read(true)
-                .share_mode(FILE_SHARE_READ)
-                .open(model)?;
+            let mut file = open_model(model)?;
             let mut magic = [0; 4];
             if !file.metadata()?.is_file()
                 || file.read_exact(&mut magic).is_err()
@@ -853,7 +868,7 @@ mod windows {
                 Ok((checked_path(Path::new(&dll))?, checked_path(Path::new(&model))?, threads))
             }
             _ => Err(invalid_input(
-                "usage: utterlane-speech-worker <absolute bundled DLL> <absolute checked local GGUF> parakeet [threads]",
+                "usage: utterlane-speech-worker <absolute bundled library> <absolute checked local GGUF> parakeet [threads]",
             )),
         }
     }
@@ -932,7 +947,7 @@ mod windows {
                     assert!(puts(c"native diagnostic".as_ptr()) >= 0);
                     assert_eq!(fflush(ptr::null_mut()), 0);
                 }
-                writeln!(io::stdout().lock(), "Win32 diagnostic").unwrap();
+                writeln!(io::stdout().lock(), "Rust diagnostic").unwrap();
                 output.write_all(b"protocol\n").unwrap();
                 return;
             }
@@ -940,7 +955,7 @@ mod windows {
             let result = Command::new(env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "windows::tests::protocol_pipe_isolates_native_stdout",
+                    "native::tests::protocol_pipe_isolates_native_stdout",
                     "--nocapture",
                 ])
                 .env(CHILD, "1")
@@ -950,14 +965,14 @@ mod windows {
             let stderr = String::from_utf8(result.stderr).unwrap();
             assert!(result.status.success(), "{stdout}\n{stderr}");
             assert!(stdout.ends_with("protocol\n"), "{stdout}");
-            for diagnostic in ["native diagnostic", "Win32 diagnostic"] {
+            for diagnostic in ["native diagnostic", "Rust diagnostic"] {
                 assert!(!stdout.contains(diagnostic), "{stdout}");
                 assert!(stderr.contains(diagnostic), "{stderr}");
             }
         }
 
         #[test]
-        #[ignore = "requires the pinned local Windows CPU CrispASR DLL; does not run inference"]
+        #[ignore = "requires the pinned local CPU CrispASR shared library; does not run inference"]
         fn staged_dll_loads_and_resamples_without_model() {
             let path = env::var_os("UTTERLANE_TEST_CRISPASR_DLL").unwrap();
             let path = checked_path(Path::new(&path)).unwrap();
