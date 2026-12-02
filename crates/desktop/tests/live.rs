@@ -387,7 +387,8 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
     }
 
     let root = tempfile::tempdir()?;
-    let mut sink = PcmSink::new_with_live(root.path(), "benchmark", selection.clone())?;
+    let mut sink = PcmSink::new_with_live(root.path(), "benchmark", selection.clone())?
+        .with_pre_normalized_live_audio(env::var_os("UTTERLANE_BENCH_PRE_NORMALIZE").is_some());
     let monitor = sink.live_monitor().unwrap();
     let cancel_saved = env::var_os("UTTERLANE_BENCH_CANCEL_SAVED").is_some();
     let expect_fallback = cancel_saved || env::var_os("UTTERLANE_BENCH_EXPECT_FALLBACK").is_some();

@@ -9,7 +9,7 @@ use iced::{
 use std::fmt;
 use utterlane_desktop::retention::RetentionWindow;
 
-const SECTIONS: [(Section, &str); 11] = [
+const SECTIONS: [(Section, &str); 12] = [
     (Section::General, "General"),
     (Section::Hotkeys, "Hotkeys"),
     (Section::Floating, "Floating controls"),
@@ -19,6 +19,7 @@ const SECTIONS: [(Section, &str); 11] = [
     (Section::Vocabulary, "Vocabulary"),
     (Section::Audio, "Audio routes"),
     (Section::Engine, "Engine"),
+    (Section::Advanced, "Advanced"),
     (Section::Storage, "Storage & privacy"),
     (Section::About, "About"),
 ];
@@ -303,6 +304,7 @@ impl Preferences {
             Section::Vocabulary => self.vocabulary(),
             Section::Audio => self.routes_view(),
             Section::Engine => self.engine(),
+            Section::Advanced => self.advanced(),
             Section::Storage => self.storage(),
             Section::About => self.about(),
         });
@@ -875,6 +877,7 @@ fn glyph(section: Section) -> iced::widget::Svg<'static> {
             Section::Vocabulary => source!("book"),
             Section::Audio => paths!(r#"<path d="M4 14v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="12" width="4" height="8" rx="2"/><rect x="17" y="12" width="4" height="8" rx="2"/>"#),
             Section::Engine => source!("monitor"),
+            Section::Advanced => paths!(r#"<path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2" fill="white"/><circle cx="16" cy="12" r="2" fill="white"/><circle cx="10" cy="18" r="2" fill="white"/>"#),
             Section::Storage => source!("shield"),
             Section::About => paths!(r#"<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>"#),
         }))

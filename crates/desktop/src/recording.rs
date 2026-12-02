@@ -354,6 +354,14 @@ impl PcmSink {
         Ok(sink)
     }
 
+    /// Set the preference before the capture starts. Only a compatible timed reader uses it.
+    pub fn with_pre_normalized_live_audio(mut self, enabled: bool) -> Self {
+        if let Some(live) = &mut self.owned_live {
+            live.pre_normalize_audio = enabled;
+        }
+        self
+    }
+
     fn with_selection(
         root: &Path,
         id: &str,

@@ -59,4 +59,6 @@ In the [native admission witness](../crates/local-asr/src/resident.rs), an in-fl
 
 ## Why live input still uses the source-rate clock
 
-A 24-second paired handoff experiment compared source-rate windows with one-time conversion to 16 kHz mono. The smaller input reduced request bytes from **5,376,060** to **896,060** and returned identical timed words. Across four observations per variant, median decode time rose from **4.285 s** to **4.510 s**, before counting conversion. The experiment did not establish an end-to-end benefit; source-rate windows remain in use.
+A 24-second paired handoff experiment compared source-rate windows with one-time conversion to 16 kHz mono. The smaller input reduced request bytes from **5,376,060** to **896,060** and returned identical timed words. Across four observations per variant, median decode time rose from **4.285 s** to **4.510 s**, before counting conversion. The experiment did not establish an end-to-end benefit; source-rate windows remain the default.
+
+**Settings → Advanced → Pre-normalize to 16 kHz** opts compatible timed live recognition into bounded one-pass conversion. In a separate Windows CPU regression using Parakeet Ultra Q8_0 and the repeated 30-second public JFK phrase at 48 kHz, both settings returned identical text with all 80 reference words, no replay, and unchanged recorded PCM. This was a buffered-feed correctness check, not a latency comparison. Native Linux/macOS qualification is pending.

@@ -24,6 +24,8 @@ pub(crate) mod final_stream;
 mod owned_live;
 mod owned_seam;
 mod owned_windows;
+mod normalization;
+mod preprocessing;
 pub(crate) use owned_live::OwnedLive;
 pub use final_decode::StoppedLiveCoverage;
 

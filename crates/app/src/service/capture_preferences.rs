@@ -32,6 +32,8 @@ pub enum CapturePreference {
     #[cfg(any(test, feature = "workspace-ui"))]
     FinalDecode(bool),
     #[cfg(any(test, feature = "workspace-ui"))]
+    PreNormalizeLiveAudio(bool),
+    #[cfg(any(test, feature = "workspace-ui"))]
     ModelIdle(Option<u32>),
     #[cfg(any(test, feature = "workspace-ui"))]
     AutoPaste(bool),
@@ -66,6 +68,8 @@ pub struct CapturePreferences {
     pub language: Option<String>,
     #[cfg(any(test, feature = "workspace-ui"))]
     pub final_decode: bool,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub pre_normalize_live_audio: bool,
     #[cfg(any(test, feature = "workspace-ui"))]
     pub model_idle: Option<u32>,
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -278,6 +282,7 @@ pub struct TakePreferences {
 pub(super) struct TakeSnapshot {
     preferences: TakePreferences,
     pub(super) final_decode: bool,
+    pub(super) pre_normalize_live_audio: bool,
     pub(super) one_speaker: bool,
 }
 
@@ -354,6 +359,7 @@ impl TakeSnapshot {
         let one_speaker = mode == "Meeting" && settings.meeting_one_speaker;
         Ok(Self {
             final_decode: settings.final_decode,
+            pre_normalize_live_audio: settings.pre_normalize_live_audio,
             one_speaker,
             preferences: TakePreferences {
                 mode: mode.into(),
@@ -431,6 +437,8 @@ impl Service {
             #[cfg(any(test, feature = "workspace-ui"))]
             final_decode: self.settings.final_decode,
             #[cfg(any(test, feature = "workspace-ui"))]
+            pre_normalize_live_audio: self.settings.pre_normalize_live_audio,
+            #[cfg(any(test, feature = "workspace-ui"))]
             model_idle: self.settings.speech_model_idle(),
             #[cfg(any(test, feature = "workspace-ui"))]
             auto_paste: self.settings.auto_paste,
@@ -467,6 +475,8 @@ impl Service {
             CapturePreference::Language(code) => next.recognition_language = language_code(code)?,
             #[cfg(any(test, feature = "workspace-ui"))]
             CapturePreference::FinalDecode(enabled) => next.final_decode = enabled,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::PreNormalizeLiveAudio(enabled) => next.pre_normalize_live_audio = enabled,
             #[cfg(any(test, feature = "workspace-ui"))]
             CapturePreference::ModelIdle(limit) => {
                 if !utterlane_desktop::settings::SPEECH_MODEL_IDLE_CHOICES.contains(&limit) {
@@ -587,6 +597,16 @@ mod tests {
             &["Desk".into(), "Room".into(), "Twin".into(), "Twin".into()],
             &["Headphones".into(), "Speakers".into()],
         )
+    }
+
+    #[test]
+    fn normalization_choice_is_frozen_at_start() {
+        let mut settings = Settings::default();
+        let first = TakeSnapshot::from_settings(&settings, "Dictation", &devices()).unwrap();
+        settings.pre_normalize_live_audio = true;
+        let second = TakeSnapshot::from_settings(&settings, "Dictation", &devices()).unwrap();
+        assert!(!first.pre_normalize_live_audio);
+        assert!(second.pre_normalize_live_audio);
     }
 
     #[test]

@@ -136,6 +136,9 @@ def drive(name, pid, phase, directory, ocr):
         if "-typing-" in phase:
             theme, _, action = phase.split("-")
             return check_stream_typing(d, hwnd, theme, directory, action == "enable")
+        if "-normalize-" in phase:
+            theme, _, action = phase.split("-")
+            return check_advanced_normalization(d, hwnd, theme, directory, action == "enable")
         if phase.startswith("launch-"):
             if phase.endswith("-on"):
                 hud = d.window(HUD)
@@ -241,6 +244,22 @@ def check_stream_typing(d, home, theme, directory, enabled):
     d.dismiss_on_escape(settings, SETTINGS)
 
 
+def check_advanced_normalization(d, home, theme, directory, enabled):
+    seen = d.observe(home, HOME, "home-initial", theme, ["Settings"])
+    d.keyboard_activate(home, HOME, seen["Settings"], theme, "open-settings")
+    settings = d.window(SETTINGS)
+    seen = d.observe(settings, SETTINGS, "advanced-navigation", theme, ["Advanced"])
+    d.keyboard_activate(settings, SETTINGS, seen["Advanced"], theme, "open-advanced")
+    path = directory / "workspace/settings.json"
+    label = "Pre-normalize to 16 kHz"
+    seen = d.observe(settings, SETTINGS, "advanced-control", theme, ["Live recognition audio", label])
+    assert json.loads(path.read_text(encoding="utf-8")).get("pre_normalize_live_audio", False) is not enabled
+    d.keyboard_activate(settings, SETTINGS, seen[label], theme, "toggle-normalization")
+    until(f"Pre-normalize to 16 kHz did not persist {enabled}",
+          lambda: json.loads(path.read_text(encoding="utf-8")).get("pre_normalize_live_audio", False) is enabled)
+    d.dismiss_on_escape(settings, SETTINGS)
+
+
 def check_quit(d, home, theme):
     # Find the logoff icon relative to its persistent footer label, then verify
     # that this exact point opens the named confirmation rather than exiting.
@@ -330,7 +349,7 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         command = [exe, "--data-dir", data, "--no-shortcuts", "--no-tray"]
         if phase.startswith("launch-login-"):
             command.append("--startup")
-    elif phase.endswith(("-storage", "-quit")) or "-typing-" in phase:
+    elif phase.endswith(("-storage", "-quit")) or "-typing-" in phase or "-normalize-" in phase:
         data = directory / "workspace"
         data.mkdir()
         # A pre-existing partial settings file uses legacy defaults. Seed a saved copy of the current retention choices, without opting into compression.
@@ -340,6 +359,8 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         }
         if phase.endswith("-typing-disable"):
             settings["stream_typing"] = True
+        if phase.endswith("-normalize-disable"):
+            settings["pre_normalize_live_audio"] = True
         (data / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
         (data / "ui-preferences.json").write_text(json.dumps({
             "appearance": phase.split("-", 1)[0], "open_hud_at_launch": False,
@@ -403,6 +424,7 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         and not phase.startswith("launch-")
         and not phase.endswith(("-storage", "-quit"))
         and "-typing-" not in phase
+        and "-normalize-" not in phase
     ):
         # Reviewing an item may take it out of the deferred set. Check persistence immediately after the defer action (in the driver) and check source integrity after ordinary close here.
         if journal.read_bytes() != original:
@@ -426,8 +448,9 @@ def main():
     journey.add_argument("--quit", action="store_true", help="verify the sidebar quit prompt, cancellation and confirmed exit in both themes")
     journey.add_argument("--hud-motion", action="store_true", help="verify native HUD collapse and keyboard reveal with and without animation")
     journey.add_argument("--stream-typing", action="store_true", help="verify that the live-typing option starts off and can be toggled in both themes")
+    journey.add_argument("--advanced-normalization", action="store_true", help="verify the Advanced normalization control in both themes")
     args = parser.parse_args()
-    if args.self_test and any((args.recording_setup, args.launch, args.storage_retention, args.quit, args.hud_motion, args.stream_typing)):
+    if args.self_test and any((args.recording_setup, args.launch, args.storage_retention, args.quit, args.hud_motion, args.stream_typing, args.advanced_normalization)):
         parser.error("this journey needs an app executable")
     exe = args.exe.resolve() if args.exe else None
     if exe and not exe.is_file():
@@ -466,6 +489,8 @@ def main():
         if args.stream_typing:
             # Start each action with fresh keyboard focus, so an already focused control cannot satisfy the pixel-difference oracle.
             phases = [f"{theme}-typing-{action}" for theme in ("light", "dark") for action in ("enable", "disable")]
+        if args.advanced_normalization:
+            phases = [f"{theme}-normalize-{action}" for theme in ("light", "dark") for action in ("enable", "disable")]
         for phase in phases:
             try:
                 run_phase(exe, ocr, name, scratch, phase)

@@ -638,6 +638,12 @@ pub struct MultiTrackTake {
     reminder: HourlyReminder,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct CaptureBehavior {
+    pub one_speaker: bool,
+    pub pre_normalize_live_audio: bool,
+}
+
 impl MultiTrackTake {
     /// Call off the GUI thread. Startup joins device setup, not first samples. A valid group returns all per-route results, even when no requested device could open.
     pub fn start(
@@ -652,7 +658,7 @@ impl MultiTrackTake {
             &sources,
             selection.as_ref().and_then(|s| s.language.as_deref()),
         )?;
-        Self::open_group(root, group, selection, None, None)
+        Self::open_group(root, group, selection, None, None, false)
     }
 
     /// Publish retention and the ordered routes in the same create-only operation, before any device can deliver a frame. The language is frozen even when no model is ready.
@@ -705,9 +711,24 @@ impl MultiTrackTake {
         speakers: Option<crate::live_speakers::CaptureSpeakers>,
         one_speaker: bool,
     ) -> io::Result<Self> {
-        let group = Prepared::new_with_capture_choices(root, id, &sources, language, Some(retention), one_speaker)?;
-        let speakers = if one_speaker { None } else { speakers };
-        Self::open_group(root, group, selection, live_text, speakers)
+        let behavior = CaptureBehavior { one_speaker, ..CaptureBehavior::default() };
+        Self::start_with_behavior(root, id, sources, selection, language, retention, live_text, speakers, behavior)
+    }
+
+    pub fn start_with_behavior(
+        root: &Path,
+        id: &str,
+        sources: Vec<CaptureSource>,
+        selection: Option<EngineSelection>,
+        language: Option<&str>,
+        retention: RetentionPolicy,
+        live_text: Option<std::sync::mpsc::Sender<String>>,
+        speakers: Option<crate::live_speakers::CaptureSpeakers>,
+        behavior: CaptureBehavior,
+    ) -> io::Result<Self> {
+        let group = Prepared::new_with_capture_choices(root, id, &sources, language, Some(retention), behavior.one_speaker)?;
+        let speakers = if behavior.one_speaker { None } else { speakers };
+        Self::open_group(root, group, selection, live_text, speakers, behavior.pre_normalize_live_audio)
     }
 
     fn open_group(
@@ -716,6 +737,7 @@ impl MultiTrackTake {
         selection: Option<EngineSelection>,
         live_text: Option<std::sync::mpsc::Sender<String>>,
         speakers: Option<crate::live_speakers::CaptureSpeakers>,
+        pre_normalize_live_audio: bool,
     ) -> io::Result<Self> {
         let speakers = std::sync::Mutex::new(speakers);
         let handles = group.open(|index, route, mut timeline| {
@@ -723,6 +745,7 @@ impl MultiTrackTake {
             let selection = if index == 0 { selection.clone() } else { None };
             let mut sink = group.sink(root, index, selection)?;
             if index == 0 {
+                sink = sink.with_pre_normalized_live_audio(pre_normalize_live_audio);
                 sink.live_text = live_text.clone();
                 if let Some(speakers) = speakers.lock().unwrap().take() {
                     sink.attach_live_speakers(speakers);
