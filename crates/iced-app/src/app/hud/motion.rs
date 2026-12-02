@@ -19,15 +19,45 @@ pub(super) struct Press {
     origin: Point,
     last: Point,
     moved: bool,
+    #[cfg(windows)]
+    mouse_capture: Option<Instant>,
 }
 
 impl Press {
     pub fn new(pointer: Pointer, start: Instant, origin: Point) -> Self {
-        Self { pointer, start, origin, last: origin, moved: false }
+        Self {
+            pointer, start, origin, last: origin, moved: false,
+            #[cfg(windows)]
+            mouse_capture: None,
+        }
     }
 
     pub fn held(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.start) >= DOT_DELAY
+    }
+
+    pub fn hold_ready(&self, now: Instant) -> bool {
+        #[cfg(windows)]
+        if self.pointer == Pointer::Mouse && self.mouse_capture.is_none() {
+            return false;
+        }
+        self.held(now)
+    }
+
+    #[cfg(windows)]
+    pub fn capture_probe(&self, now: Instant) -> bool {
+        self.pointer == Pointer::Mouse && self.held(now)
+            && self.mouse_capture.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(100))
+    }
+
+    #[cfg(windows)]
+    pub fn started(&self) -> Instant {
+        self.start
+    }
+
+    #[cfg(windows)]
+    pub fn confirm_capture(&mut self, now: Instant) {
+        self.mouse_capture = Some(now);
     }
 
     pub fn moved(&mut self, point: Point) -> Vector {

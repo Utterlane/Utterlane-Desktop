@@ -74,6 +74,8 @@ pub(crate) enum Event {
     DotPress(Pointer, Point),
     DotMotion(Pointer, Point),
     DotUp(Pointer, Option<Point>),
+    #[cfg(windows)]
+    DotCapture(Instant, bool),
     Nudge(Vector, bool),
     Output(f32),
     ToggleModes,
@@ -112,6 +114,8 @@ pub(super) struct State {
     gesture: Option<Gesture>,
     gesture_last: Instant,
     dot_press: Option<Press>,
+    #[cfg(windows)]
+    capture_probe: Option<Instant>,
     morph: Morph,
     linger_until: Instant,
     next_area: Instant,
@@ -138,6 +142,8 @@ impl Default for State {
             gesture: None,
             gesture_last: now,
             dot_press: None,
+            #[cfg(windows)]
+            capture_probe: None,
             morph: Morph::default(),
             linger_until: now,
             next_area: now,
@@ -181,7 +187,7 @@ impl State {
             return false;
         }
         if let Some(press) = self.dot_press {
-            return !press.held(now);
+            return !press.hold_ready(now);
         }
         if let Some(since) = self.hover_since {
             return self.current.is_some_and(|frame| frame.collapsed)
@@ -210,7 +216,7 @@ impl State {
                 Point::new(w.center_x(), w.y + (w.height - 80.).max(w.height * 0.5))
             })
         });
-        if let Some(w) = self.area {
+        if let Some(w) = self.area.filter(|_| !self.dot_press.is_some_and(|press| press.crossed_slop() && press.hold_ready(Instant::now()))) {
             size.height = size.height.min(w.height);
             center.x = center.x.clamp(
                 w.x + size.width / 2.,
@@ -256,12 +262,6 @@ impl State {
         }
     }
 
-    fn dot_screen_point(&self, point: Point) -> Point {
-        self.current.map_or(point, |frame| {
-            self.actual_origin.unwrap_or_else(|| frame.rect.position())
-                + Vector::new(point.x * frame.scale, point.y * frame.scale)
-        })
-    }
 }
 
 pub(super) fn theme(dark: bool) -> iced::Theme {
@@ -318,6 +318,10 @@ impl App {
         }
         if state.morph.moving() {
             return Some(Duration::from_millis(16));
+        }
+        #[cfg(windows)]
+        if state.dot_press.is_some_and(|press| press.pointer == Pointer::Mouse && press.hold_ready(Instant::now())) {
+            return Some(Duration::from_millis(100));
         }
         let waiting = state.current.is_some_and(|frame| frame.collapsed)
             && (state.dot_press.is_some() || state.hover_since.is_some());
@@ -381,6 +385,21 @@ impl App {
             || self.hud_state.scale_menu;
         let s = &mut self.hud_state;
         let mut tasks = Vec::new();
+        #[cfg(windows)]
+        if let Some(press) = s.dot_press.filter(|press| press.capture_probe(now))
+            && s.capture_probe != Some(press.started())
+        {
+            use iced::window::raw_window_handle::RawWindowHandle;
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+            let started = press.started();
+            s.capture_probe = Some(started);
+            tasks.push(window::run(id, |window| {
+                let Ok(handle) = window.window_handle() else { return false; };
+                let RawWindowHandle::Win32(native) = handle.as_raw() else { return false; };
+                // The window task runs on the same thread that owns Winit's mouse capture.
+                unsafe { GetCapture() == native.hwnd.get() as _ }
+            }).map(move |captured| Message::HudEvent(id, Event::DotCapture(started, captured))));
+        }
         if s.gesture.is_some() {
             if now.duration_since(s.gesture_last) < Duration::from_millis(500) {
                 return Task::none();
@@ -529,15 +548,14 @@ impl App {
             }
             Event::DotPress(pointer, point) => {
                 if s.dot_press.is_none() && s.current.is_some_and(|frame| frame.collapsed && frame.reveal == 0.) {
-                    s.dot_press = Some(Press::new(pointer, now, s.dot_screen_point(point)));
+                    s.dot_press = Some(Press::new(pointer, now, point));
                     s.keyboard = false;
                 }
             }
             Event::DotMotion(pointer, point) => {
-                let point = s.dot_screen_point(point);
                 if let Some(press) = s.dot_press.as_mut().filter(|press| press.pointer == pointer) {
                     let delta = press.moved(point);
-                    if press.held(now) && press.crossed_slop() && let Some(anchor) = &mut s.anchor {
+                    if press.hold_ready(now) && press.crossed_slop() && let Some(anchor) = &mut s.anchor {
                         *anchor = *anchor + delta;
                     }
                 }
@@ -546,16 +564,38 @@ impl App {
                 if let Some(mut press) = s.dot_press.filter(|press| press.pointer == pointer) {
                     s.dot_press = None;
                     if let Some(point) = point {
-                        press.moved(s.dot_screen_point(point));
+                        press.moved(point);
                     }
                     let tap = press.tap(now, point.is_some());
-                    if tap || press.held(now) {
+                    if tap || press.hold_ready(now) || (point.is_some() && press.held(now)) {
                         s.linger_until = now + Duration::from_millis(1800);
                     } else {
                         s.hover_since = None;
                     }
+                    if press.crossed_slop() && press.hold_ready(now) {
+                        // The drag can cross displays. Resolve the monitor from the moved window before applying its clamp.
+                        s.next_area = now;
+                    }
                     if tap && self.workspace.can_start {
                         self.send(super::Request::StartFrom(super::CaptureOrigin::Hud));
+                    }
+                }
+            }
+            #[cfg(windows)]
+            Event::DotCapture(started, captured) => {
+                if s.capture_probe == Some(started) {
+                    s.capture_probe = None;
+                }
+                if let Some(press) = s.dot_press.as_mut().filter(|press| press.started() == started) {
+                    if captured {
+                        press.confirm_capture(now);
+                    } else {
+                        if press.hold_ready(now) {
+                            s.linger_until = now + GRACE;
+                            s.next_area = now;
+                        }
+                        s.dot_press = None;
+                        s.hover_since = None;
                     }
                 }
             }

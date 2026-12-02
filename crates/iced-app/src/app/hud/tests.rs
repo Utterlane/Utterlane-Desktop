@@ -102,10 +102,10 @@ fn dot_routes_one_touch_to_record_and_a_hold_to_reposition() {
     };
     reset_dot(&mut app);
 
-    let route = |app: &mut App, input: Input| {
+    let batch = |app: &mut App, inputs: &[Input]| {
         let size = app.hud_state.current.unwrap().rect.size();
         let bounds = Rectangle::with_size(size);
-        let cursor = if matches!(&input, Input::Mouse(_)) {
+        let cursor = if inputs.iter().any(|input| matches!(input, Input::Mouse(_))) {
             mouse::Cursor::Available(Point::new(20., 20.))
         } else {
             mouse::Cursor::Unavailable
@@ -116,10 +116,12 @@ fn dot_routes_one_touch_to_record_and_a_hold_to_reposition() {
             let mut tree = Tree::new(element.as_widget());
             let node = element.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
             let mut messages = Vec::new();
-            element.as_widget_mut().update(
-                &mut tree, &input, Layout::new(&node), cursor, &renderer,
-                &mut clipboard::Null, &mut Shell::new(&mut messages), &bounds,
-            );
+            for input in inputs {
+                element.as_widget_mut().update(
+                    &mut tree, input, Layout::new(&node), cursor, &renderer,
+                    &mut clipboard::Null, &mut Shell::new(&mut messages), &bounds,
+                );
+            }
             messages
         };
         for message in messages {
@@ -129,37 +131,89 @@ fn dot_routes_one_touch_to_record_and_a_hold_to_reposition() {
             }
         }
     };
+    let route = |app: &mut App, input: Input| batch(app, &[input]);
     let finger = touch::Finger(6);
     let position = Point::new(20., 20.);
-    route(&mut app, Input::Touch(touch::Event::FingerPressed { id: finger, position }));
-    route(&mut app, Input::Touch(touch::Event::FingerLifted { id: touch::Finger(7), position }));
-    assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)));
-    route(&mut app, Input::Touch(touch::Event::FingerLifted { id: finger, position }));
+    batch(&mut app, &[
+        Input::Touch(touch::Event::FingerPressed { id: finger, position }),
+        Input::Touch(touch::Event::FingerLifted { id: touch::Finger(7), position }),
+        Input::Touch(touch::Event::FingerLifted { id: finger, position }),
+    ]);
     assert!(matches!(requests.try_recv(), Ok(Request::StartFrom(CaptureOrigin::Hud))));
     route(&mut app, Input::Touch(touch::Event::FingerLifted { id: finger, position }));
     assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
     reset_dot(&mut app);
-    route(&mut app, Input::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
-    assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)));
-    route(&mut app, Input::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+    batch(&mut app, &[
+        Input::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        Input::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+    ]);
     assert!(matches!(requests.try_recv(), Ok(Request::StartFrom(CaptureOrigin::Hud))));
 
     reset_dot(&mut app);
-    route(&mut app, Input::Touch(touch::Event::FingerPressed { id: finger, position }));
-    route(&mut app, Input::Touch(touch::Event::FingerLost { id: finger, position }));
+    batch(&mut app, &[
+        Input::Touch(touch::Event::FingerPressed { id: finger, position }),
+        Input::Touch(touch::Event::FingerLost { id: finger, position }),
+    ]);
+    assert!(app.hud_state.dot_press.is_none());
+    assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    let near_edge = Point::new(DOT_SIDE - 1., 20.);
+    batch(&mut app, &[
+        Input::Mouse(mouse::Event::CursorMoved { position: near_edge }),
+        Input::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        Input::Mouse(mouse::Event::CursorMoved { position: Point::new(DOT_SIDE + 1., 20.) }),
+        Input::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        Input::Mouse(mouse::Event::CursorMoved { position: near_edge }),
+    ]);
     assert!(app.hud_state.dot_press.is_none());
     assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
     let pointer = Pointer::Finger(finger);
-    let point = app.hud_state.dot_screen_point(position);
+    let point = app.hud_state.current.unwrap().rect.position() + Vector::new(position.x, position.y);
     app.hud_state.dot_press = Some(Press::new(pointer, Instant::now() - DOT_DELAY, point));
     let original = app.hud_state.anchor;
-    let _ = app.hud_event(id, Event::DotMotion(pointer, Point::new(35., 20.)));
+    let _ = app.hud_event(id, Event::DotMotion(pointer, point + Vector::new(15., 0.)));
     assert_eq!(app.hud_state.anchor, original.map(|point| point + Vector::new(15., 0.)));
     assert_eq!(app.hud_state.current.unwrap().reveal, 1.);
-    let _ = app.hud_event(id, Event::DotUp(pointer, Some(position)));
+    let panel = app.hud_state.current.unwrap();
+    let last = point + Vector::new(15., 0.);
+    let moved_origin = panel.rect.position() + Vector::new(20., 0.);
+    let local = Point::new(last.x - moved_origin.x, last.y - moved_origin.y);
+    let before = app.hud_state.anchor;
+    batch(&mut app, &[
+        Input::Window(window::Event::Moved(moved_origin)),
+        Input::Touch(touch::Event::FingerMoved { id: finger, position: local }),
+    ]);
+    assert_eq!(app.hud_state.anchor, before, "the native window move was not pointer movement");
+    app.hud_state.area = Some(Rectangle { x: 0., y: 0., width: 900., height: 800. });
+    let _ = app.hud_event(id, Event::DotMotion(pointer, last + Vector::new(250., 0.)));
+    assert!(app.hud_state.current.unwrap().rect.center_x() > 900.);
+    let _ = app.hud_event(id, Event::DotUp(pointer, Some(point)));
     assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_lost_native_mouse_capture_cannot_become_a_long_hold() {
+    let blocked = tempfile::NamedTempFile::new().unwrap();
+    let (mut app, _unexecuted) = App::boot(&crate::launch::Options {
+        root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+    });
+    let id = window::Id::unique();
+    app.hud = Some(id);
+    let now = Instant::now();
+    let start = now - DOT_DELAY;
+    let state = &mut app.hud_state;
+    state.ready = true;
+    state.linger_until = start;
+    state.next_area = now + Duration::from_secs(60);
+    state.current = Some(state.frame(false, 1., 0., true));
+    state.dot_press = Some(Press::new(Pointer::Mouse, start, Point::new(1., 1.)));
+    assert!(state.should_collapse(now, true, false), "a timed-out mouse press needs current capture");
+    let _ = app.hud_event(id, Event::DotCapture(start, false));
+    assert!(app.hud_state.dot_press.is_none());
+    assert!(app.hud_state.current.unwrap().collapsed);
 }
 
 #[test]

@@ -32,9 +32,31 @@ struct DotInput {
     id: window::Id,
     active: Option<Pointer>,
     accept_press: bool,
+    origin: Point,
+    scale: f32,
+}
+
+struct DotInputState {
+    active: Option<Pointer>,
+    // Button events carry no point. Keep the last actual move in event order;
+    // Iced's cursor snapshot may already show a later event in the batch.
+    cursor: Option<Option<Point>>,
+    origin: Point,
 }
 
 impl Widget<Message, Theme, Renderer> for DotInput {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<DotInputState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(DotInputState { active: self.active, cursor: None, origin: self.origin })
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.state.downcast_mut::<DotInputState>().active = self.active;
+    }
+
     fn size(&self) -> Size<Length> {
         Size::new(Fill, Fill)
     }
@@ -45,7 +67,7 @@ impl Widget<Message, Theme, Renderer> for DotInput {
 
     fn update(
         &mut self,
-        _: &mut Tree,
+        tree: &mut Tree,
         event: &iced::Event,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
@@ -58,35 +80,56 @@ impl Widget<Message, Theme, Renderer> for DotInput {
         use mouse::{Button::Left, Event as Mouse};
         let bounds = layout.bounds();
         let mouse = Pointer::Mouse;
+        let state = tree.state.downcast_mut::<DotInputState>();
         let pointer_event = matches!(event, Input::Mouse(_) | Input::Touch(_));
+        match *event {
+            Input::Window(window::Event::Moved(point)) => {
+                state.origin = Point::new(point.x * self.scale, point.y * self.scale);
+            }
+            Input::Mouse(Mouse::CursorMoved { position }) => state.cursor = Some(Some(position)),
+            Input::Mouse(Mouse::CursorLeft) => state.cursor = Some(None),
+            Input::Mouse(Mouse::CursorEntered) => state.cursor = Some(cursor.position()),
+            _ => {}
+        }
+        let cursor = state.cursor.unwrap_or_else(|| cursor.position());
+        let screen = |point: Point| state.origin + Vector::new(point.x * self.scale, point.y * self.scale);
+        let inside = |point: Point| bounds.contains(point);
+        let can_press = self.accept_press && state.active.is_none();
         let action = match *event {
-            Input::Mouse(Mouse::ButtonPressed(Left)) if self.accept_press => {
-                cursor.position_over(bounds).map(|point| Event::DotPress(mouse, point))
+            Input::Mouse(Mouse::ButtonPressed(Left)) if can_press => {
+                cursor.filter(|&point| inside(point)).map(|point| Event::DotPress(mouse, screen(point)))
             }
-            Input::Touch(Touch::FingerPressed { id, position }) if self.accept_press && bounds.contains(position) => {
-                Some(Event::DotPress(Pointer::Finger(id), position))
+            Input::Touch(Touch::FingerPressed { id, position }) if can_press && inside(position) => {
+                Some(Event::DotPress(Pointer::Finger(id), screen(position)))
             }
-            Input::Mouse(Mouse::CursorMoved { position }) if self.active == Some(mouse) => {
-                Some(Event::DotMotion(mouse, position))
+            Input::Mouse(Mouse::CursorMoved { position }) if state.active == Some(mouse) => {
+                Some(Event::DotMotion(mouse, screen(position)))
             }
-            Input::Touch(Touch::FingerMoved { id, position }) if self.active == Some(Pointer::Finger(id)) => {
-                Some(Event::DotMotion(Pointer::Finger(id), position))
+            Input::Touch(Touch::FingerMoved { id, position }) if state.active == Some(Pointer::Finger(id)) => {
+                Some(Event::DotMotion(Pointer::Finger(id), screen(position)))
             }
-            Input::Mouse(Mouse::ButtonReleased(Left)) if self.active == Some(mouse) => {
-                Some(Event::DotUp(mouse, cursor.position_over(bounds)))
+            Input::Mouse(Mouse::ButtonReleased(Left)) if state.active == Some(mouse) => {
+                Some(Event::DotUp(mouse, cursor.filter(|&point| inside(point)).map(screen)))
             }
-            Input::Touch(Touch::FingerLifted { id, position }) if self.active == Some(Pointer::Finger(id)) => {
-                Some(Event::DotUp(Pointer::Finger(id), bounds.contains(position).then_some(position)))
+            Input::Touch(Touch::FingerLifted { id, position }) if state.active == Some(Pointer::Finger(id)) => {
+                Some(Event::DotUp(Pointer::Finger(id), inside(position).then(|| screen(position))))
             }
-            Input::Touch(Touch::FingerLost { id, .. }) if self.active == Some(Pointer::Finger(id)) => {
+            Input::Touch(Touch::FingerLost { id, .. }) if state.active == Some(Pointer::Finger(id)) => {
                 Some(Event::DotUp(Pointer::Finger(id), None))
             }
+            Input::Window(window::Event::Unfocused) => state.active.map(|pointer| Event::DotUp(pointer, None)),
             _ => None,
         };
         if let Some(event) = action {
+            // Apply this before publishing: Iced can deliver a release in this very batch.
+            match event {
+                Event::DotPress(pointer, _) => state.active = Some(pointer),
+                Event::DotUp(_, _) => state.active = None,
+                _ => {}
+            }
             shell.publish(Message::HudEvent(self.id, event));
-            shell.capture_event();
-        } else if pointer_event && (self.active.is_some() || self.accept_press) {
+        }
+        if pointer_event && (action.is_some() || state.active.is_some() || self.accept_press) {
             shell.capture_event();
         }
     }
@@ -393,6 +436,13 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     let state = &app.hud_state;
     let reveal = state.current.map_or(1., |frame| frame.reveal);
     let active = state.dot_press.map(|press| press.pointer);
+    let input = Element::new(DotInput {
+        id,
+        active,
+        accept_press: state.current.is_some_and(|frame| frame.collapsed && frame.reveal == 0.),
+        origin: state.actual_origin.or_else(|| state.current.map(|frame| frame.rect.position())).unwrap_or(Point::ORIGIN),
+        scale: state.scale(),
+    });
     if reveal == 0. {
         let recording = app.workspace.active;
         let spot = container(space())
@@ -418,9 +468,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             ),
             "Tap to record · Hold to move",
         );
-        return stack![keyboard_control, Element::new(DotInput {
-            id, active, accept_press: state.current.is_some_and(|frame| frame.collapsed),
-        })].into();
+        return stack![keyboard_control, input].into();
     }
     let panel = responsive(move |size| {
         let width=tool_width(size.width);
@@ -555,11 +603,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         }
         layers.into()
     });
-    if active.is_some() {
-        stack![panel, Element::new(DotInput { id, active, accept_press: false })].into()
-    } else {
-        panel.into()
-    }
+    stack![panel, input].into()
 }
 
 fn tool_width(hud_width: f32) -> f32 {
