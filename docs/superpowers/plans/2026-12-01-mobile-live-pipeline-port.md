@@ -34,3 +34,11 @@ The maintainer approved both optimizations and requested a single normal applica
 - [x] In `crates/desktop/tests/live.rs`, assert that a normal bundled launch enters the timed route with no profile flags. In `crates/desktop/src/live.rs`, assert that the ordinary fallback recognizes a 150 ms quiet cut after at least 3 s of audio. Observe both assertions fail on the trial build.
 - [x] Remove the runtime trial controls, negotiate timing on the recognition worker, and keep the same monitor if a missing capability requires switching to the existing short-pause scheduler. Exercise with both matching and older workers.
 - [x] Run affected Desktop, controller and Iced checks, plus approved PCM with the ordinary launch path. Stage a single Windows executable with the matching worker, without comparison launchers or optional FFmpeg. Verify the archive and record the precise platform limits.
+
+## Standard archival benchmark and source integration
+
+The maintainer approved committing a short, archive-sourced JFK fixture and integrating the optimized build with a two-parent merge on `main`. Identify the exact archive asset and cut, document its rights separately from the code license, and retain only the excerpt. The existing opt-in benchmark supplies the five-minute duration by repetition, checks the original PCM and spoken words, and reports whether Stop reused recognition. Compare a fresh baseline against the same final fixture; preserve the historical Sherpa results as a separate experiment. Update affected package versions and lockfiles, verify the integrated tree, then push only `main`.
+
+- [x] Add the [archival clip and rights record](../../../crates/desktop/tests/fixtures/README.md); verify the default paced route and the old reference on the same input. Record the results in the [performance recap](../../live-transcription-performance.md).
+
+Record the versioned candidate, outgoing-history review and publication evidence in the merge commit, following the [milestone procedure](../../../TODO.md#publishing-each-milestone).

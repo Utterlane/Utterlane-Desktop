@@ -9,6 +9,8 @@ Source reference: Mobile [`ac53f2da`](https://github.com/lrq3000/Utterlane/tree/
 
 ## Remaining differences worth investigation
 
+**Maintainer priority:** Baseline and port applicable Mobile speaker-labeling optimizations before the other experiments below. Compare time to plain text and time to labels independently; require speaker-accuracy and failure-isolation checks. See the [Desktop performance recap](../../live-transcription-performance.md#priority-multiple-speakers).
+
 The [Windows preview](2026-12-01-mobile-live-pipeline-port-design.md#windows-preview-evidence) removes final replay on both public fixtures, while its first tentative caption can still take more than ten seconds. In the now-default timed route, compare one bounded early draft against the no-extra-decode path and stop requesting drafts when recognition falls behind. Measure its effect on both time to first useful text and final latency.
 
 1. **Normalize once before making overlapping windows.** Mobile captures at 16 kHz when supported and uses a [phase-preserving streaming converter](https://github.com/lrq3000/Utterlane/blob/ac53f2da37714af3a418e7598e92cdc08616e2bc/app/src/main/java/io/github/lrq3000/utterlane/transcribe/StreamingResampler.kt) for other rates and channels. Desktop's native worker [downmixes and resamples each PCM request](../../../crates/local-asr/src/bin/utterlane-speech-worker.rs). Native-rate PCM and overlap are therefore moved and converted repeatedly. Test one-time 16 kHz mono conversion and a fixed source-frame mapping; preserve the saved original at its original rate and channels. Compare conversion, IPC and decoder wall times separately before changing the converter.

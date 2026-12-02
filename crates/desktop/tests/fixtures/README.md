@@ -8,8 +8,14 @@
 
 The [opt-in live benchmark](../live.rs) repeats this short file 100 times with no inserted silence, resamples to 48 kHz, and sends 40 ms blocks at recording speed. It checks all 800 expected words in order, sample-exact recovery, and no restart from saved audio after Stop. The WAV and the expected words are checked into Git; the model, engine, and generated five-minute PCM are not.
 
-On Windows, set `UTTERLANE_TEST_CRISPASR` to the local `crispasr.exe` in the matching timed-worker bundle and `UTTERLANE_TEST_GGUF` to the local Moondream Parakeet Ultra Q8_0 GGUF. Leave `UTTERLANE_TEST_JFK_WAV` and `UTTERLANE_BENCH_*` unset to use the standard workload, then run this from the repository root:
+On Windows, build the test from the repository root:
 
 ```shell
-cargo test --release --locked --manifest-path crates/desktop/Cargo.toml --test live measure_live_backlog_and_stop_replay -- --exact --ignored --nocapture
+cargo test --release --locked --manifest-path crates/desktop/Cargo.toml --test live --no-run
+```
+
+In a scratch directory, copy the reported `live-*.exe` to `live-benchmark.exe` and place the matching timed-worker bundle in `crispasr/` beside it. The resident worker is discovered relative to the test executable. Set `UTTERLANE_TEST_CRISPASR` to the absolute path of that `crispasr/crispasr.exe` and `UTTERLANE_TEST_GGUF` to the local Moondream Parakeet Ultra Q8_0 GGUF. Keep the checkout in place so the executable can find the built-in fixture path. Leave `UTTERLANE_TEST_JFK_WAV` and `UTTERLANE_BENCH_*` unset and run from the scratch directory:
+
+```powershell
+.\live-benchmark.exe --ignored --exact measure_live_backlog_and_stop_replay --nocapture
 ```
