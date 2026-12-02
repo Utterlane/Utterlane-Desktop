@@ -66,13 +66,13 @@ impl<'a> SpeakerTimeline<'a> {
             return None;
         }
         let evidence = self.evidence(word.clone());
-        if coarse
+        if evidence.overlap >= STRONG_MS || (coarse
             && evidence
                 .active
                 .iter()
                 .filter(|&&ms| ms >= STRONG_MS)
                 .count()
-                > 1
+                > 1)
         {
             return None;
         }
@@ -199,6 +199,9 @@ impl<'a> SpeakerTimeline<'a> {
             }
             let weight = span.end.min((frame + 1) * FRAME_MS) - span.start.max(frame * FRAME_MS);
             evidence.voiced += weight;
+            if row.iter().filter(|&&p| f64::from(p) > FLOOR).take(2).count() == 2 {
+                evidence.overlap += weight;
+            }
             for (i, &p) in row.iter().enumerate() {
                 let p = f64::from(p);
                 evidence.mass[i] += p * weight as f64;
@@ -295,6 +298,7 @@ struct Evidence {
     mass: [f64; SPEAKERS],
     active: [u64; SPEAKERS],
     voiced: u64,
+    overlap: u64,
 }
 
 impl Evidence {
@@ -329,6 +333,14 @@ mod tests {
         rows.extend([voice(1); 30]);
         let attributor = SpeakerTimeline::new(&rows, 0).unwrap();
         assert_eq!(attributor.speaker(0..300, None, false), Some(2));
+    }
+
+    #[test]
+    fn overlapping_voices_stay_unknown_even_with_an_obvious_score_leader() {
+        let rows = [[0.95, 0.65, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]; 30];
+        let timeline = SpeakerTimeline::new(&rows, 0).unwrap();
+        assert_eq!(timeline.direct(10..240, Some(1)), None);
+        assert_eq!(timeline.speaker(10..240, Some(1), false), None);
     }
 
     #[test]

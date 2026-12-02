@@ -338,6 +338,7 @@ impl App {
         self.workspace.discard_warning.is_some()
             || self.hud_caption().is_some()
             || (self.workspace.active && !self.caption_status.is_empty())
+            || (self.workspace.active && self.speaker_caption.is_some())
             || self.warning.is_some()
             || self.reminder.is_some()
             || !self.overlaps.is_empty()

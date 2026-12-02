@@ -55,6 +55,13 @@ pub struct LiveSpeakerResult {
     proof: LiveSpeakerProof,
     worker: Option<thread::JoinHandle<()>>,
     model: PathBuf,
+    caption: Arc<Mutex<Option<LiveSpeakerCaption>>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveSpeakerCaption {
+    pub speaker: Option<u8>,
+    pub text: String,
 }
 
 /// Set only by the job that publishes new text for this take.
@@ -159,7 +166,13 @@ impl LiveSpeakerResult {
             },
             worker: None,
             model: PathBuf::new(),
+            caption: Arc::default(),
         }
+    }
+
+    /// Only settled attribution from already-committed words. Never wait for speaker inference or queue text for the UI.
+    pub fn caption(&self) -> Option<LiveSpeakerCaption> {
+        self.caption.lock().ok()?.clone()
     }
 
     pub fn proof(&self) -> LiveSpeakerProof {
@@ -225,10 +238,12 @@ impl CaptureSpeakers {
         let cancel = Cancellation::default();
         let worker_cancel = cancel.clone();
         let worker_model = model.clone();
+        let caption = Arc::new(Mutex::new(None));
+        let worker_caption = Arc::clone(&caption);
         let worker = thread::Builder::new()
             .name("utterlane-live-speakers".into())
             .spawn(move || {
-                let _ = send.send(run(&worker, &worker_model, receive, worker_cancel));
+                let _ = send.send(run(&worker, &worker_model, receive, worker_cancel, worker_caption));
             })
             .ok()?;
         Some((
@@ -244,6 +259,7 @@ impl CaptureSpeakers {
                 cancel,
                 worker: Some(worker),
                 model,
+                caption,
                 proof: LiveSpeakerProof {
                     job_id: format!("take-{take_id}"),
                     published: Arc::new(AtomicBool::new(false)),
@@ -296,9 +312,10 @@ fn run(
     model: &Path,
     receive: Receiver<Request>,
     cancel: Cancellation,
+    caption: Arc<Mutex<Option<LiveSpeakerCaption>>>,
 ) -> io::Result<Vec<SpeakerSegment>> {
     let (pin, mut stream) = open_stream(worker, model, &cancel)?;
-    let mut attribution = Attribution::default();
+    let mut attribution = Attribution { caption: Some(caption), ..Attribution::default() };
     loop {
         cancel.check()?;
         match receive.recv_timeout(Duration::from_millis(25)) {
@@ -464,6 +481,7 @@ struct Attribution {
     spans: Vec<SpeakerSegment>,
     initial: InitialSpeaker,
     accepted: u64,
+    caption: Option<Arc<Mutex<Option<LiveSpeakerCaption>>>>,
 }
 
 impl Attribution {
@@ -525,6 +543,7 @@ impl Attribution {
     fn drain(&mut self, eof: bool) -> io::Result<()> {
         let timeline = SpeakerTimeline::new(&self.rows, self.first)?.with_initial(&self.initial);
         let end_ms = (self.first + self.rows.len() as u64) * 10;
+        let mut caption: Option<LiveSpeakerCaption> = None;
         while let Some(word) = self.pending.front() {
             let previous = self.spans.last().and_then(|span| span.speaker);
             let interval = word.start_ms..word.end_ms;
@@ -546,6 +565,15 @@ impl Attribution {
                     .then(|| timeline.speaker(interval, previous, false))
                     .flatten()
             });
+            if lexical && self.caption.is_some() {
+                // Live display uses direct evidence only. A replay may justify additional context-based labels.
+                let preview = caption.get_or_insert_with(|| LiveSpeakerCaption { speaker: direct, text: String::new() });
+                if preview.speaker != direct {
+                    preview.speaker = direct;
+                    preview.text.clear();
+                }
+                preview.text.push_str(&word.text);
+            }
             let start_ms = self
                 .spans
                 .last()
@@ -564,6 +592,14 @@ impl Attribution {
                 speaker,
                 text: word.text,
             });
+        }
+        if let Some(mut caption) = caption
+            && let Some(slot) = &self.caption
+        {
+            let trimmed = caption.text.trim();
+            let first = trimmed.char_indices().rev().nth(95).map_or(0, |(first, _)| first);
+            caption.text = trimmed[first..].to_owned();
+            *slot.lock().expect("speaker caption is not poisoned") = Some(caption);
         }
         Ok(())
     }

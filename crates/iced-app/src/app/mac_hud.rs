@@ -13,6 +13,7 @@ pub(super) struct FloatingPanel {
     visible: bool,
     state: Option<HudCaptureState>,
     status: String,
+    speaker_caption: Option<String>,
     recording_elapsed: Option<String>,
     transcription: Option<(Option<f64>, String, String, bool)>,
 }
@@ -27,6 +28,7 @@ impl FloatingPanel {
             visible: false,
             state: None,
             status: String::new(),
+            speaker_caption: None,
             recording_elapsed: None,
             transcription: None,
         }, Task::run(signals, |()| Message::Tick)))
@@ -130,6 +132,13 @@ impl App {
             .or(recognition)
             .unwrap_or(&self.workspace.capture_status);
         hud.update(state, status);
+        let speaker = self.speaker_caption.as_deref().filter(|_| self.workspace.active);
+        if hud.speaker_caption.as_deref() != speaker {
+            match hud.panel.set_speaker_caption(speaker, scale) {
+                Ok(()) => hud.speaker_caption = speaker.map(str::to_owned),
+                Err(error) => self.workspace.notice = format!("Could not resize floating controls: {error}"),
+            }
+        }
         if hud.recording_elapsed != recording_elapsed {
             match hud.panel.set_recording_elapsed(recording_elapsed.as_deref(), scale) {
                 Ok(()) => hud.recording_elapsed = recording_elapsed,

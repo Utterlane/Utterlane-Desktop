@@ -58,6 +58,23 @@ const LANGUAGES: [Language; 15] = [
     Language("uk", "Ukrainian"),
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MeetingLabels {
+    Off,
+    Automatic,
+    One,
+}
+
+impl fmt::Display for MeetingLabels {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Off => "Speaker labels off",
+            Self::Automatic => "Identify speakers automatically",
+            Self::One => "One speaker (no speaker model)",
+        })
+    }
+}
+
 fn change(value: CapturePreference) -> Message {
     Message::Routes(RouteMessage::Change(value))
 }
@@ -414,15 +431,6 @@ impl Preferences {
         let Some(state) = &self.routes.confirmed else {
             return hint("Waiting for mode preferences…");
         };
-        let writable = self.writable == Some(true);
-        let option = |value, label: &'static str, update: fn(bool) -> CapturePreference| {
-            let widget = checkbox(value).label(label);
-            if writable {
-                widget.on_toggle(move |enabled| change(update(enabled)))
-            } else {
-                widget
-            }
-        };
         match self.mode.as_str() {
             "Lecture" => card(
                 "Lecture",
@@ -435,24 +443,44 @@ impl Preferences {
                     ),
                 ],
             ),
-            "Meeting" => card(
-                "Meeting",
-                column![
-                    option(
-                        state.meeting_speaker_labels,
-                        "Label speakers when a speaker model is available",
-                        CapturePreference::MeetingSpeakerLabels
-                    ),
-                    hint(
+            "Meeting" => {
+                let selected = if state.meeting_one_speaker {
+                    MeetingLabels::One
+                } else if state.meeting_speaker_labels {
+                    MeetingLabels::Automatic
+                } else {
+                    MeetingLabels::Off
+                };
+                let choice = if self.writable == Some(true) {
+                    pick_list(
+                        [MeetingLabels::Off, MeetingLabels::Automatic, MeetingLabels::One],
+                        Some(selected),
+                        |mode| change(match mode {
+                            MeetingLabels::Off => CapturePreference::MeetingSpeakerLabels(false),
+                            MeetingLabels::Automatic => CapturePreference::MeetingSpeakerLabels(true),
+                            MeetingLabels::One => CapturePreference::MeetingOneSpeaker,
+                        }),
+                    ).into()
+                } else {
+                    hint(selected.to_string())
+                };
+                let mut options = column![
+                    choice,
+                    hint(if selected == MeetingLabels::One {
+                        "All words in a new meeting are attributed to Speaker 1."
+                    } else {
                         "Speaker labeling is optional. Plain transcription and capture continue if labeling is unavailable."
-                    ),
-                    action(
+                    }),
+                ];
+                if selected != MeetingLabels::One {
+                    options = options.push(action(
                         "Choose a speaker model…",
                         Message::Navigate(Section::Models),
                         true
-                    ),
-                ],
-            ),
+                    ));
+                }
+                card("Meeting", options)
+            }
             _ => Column::new().into(),
         }
     }

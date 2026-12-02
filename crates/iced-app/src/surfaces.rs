@@ -37,6 +37,9 @@ pub fn main_body<'a>(app: &'a App, body: Element<'a,Message>) -> Element<'a,Mess
     if app.workspace.active && !app.caption_status.is_empty() && app.workspace.home_status != app.caption_status {
         top = top.push(text(&app.caption_status).size(13));
     }
+    if app.workspace.active && let Some(speaker) = &app.speaker_caption {
+        top = top.push(text(speaker).size(13));
+    }
     if let Some(warning)=&app.warning {top=top.push(text(warning).size(13));}
     let r = &app.recovery;
     if !r.id.is_empty() {

@@ -209,6 +209,8 @@ pub enum Update {
     HomeDiscarded(String),
     HudLive(String, String),
     #[cfg(any(test, feature = "workspace-ui"))]
+    HudSpeakerCaption(Option<String>),
+    #[cfg(any(test, feature = "workspace-ui"))]
     HudFinishing { id: String, caption: String, estimate: Option<utterlane_desktop::live::FinishingEstimate> },
     #[cfg(any(test, feature = "workspace-ui"))]
     HudProgress { id: String, progress: local_asr::DecodeProgress, at: std::time::Instant },
@@ -655,10 +657,10 @@ pub(crate) fn run_with_platform(
     let _ = service.archive_shutdown.set(Instant::now() + Duration::from_secs(3));
     // No more ticks may dispatch queued ASR. Cancel probes, final recognition and speaker inference before joining; pending manifests and capture journals remain recoverable.
     service.recognition.cancel();
-    for mut request in std::mem::take(&mut service.job_speakers).into_values()
+    for request in std::mem::take(&mut service.job_speakers).into_values()
         .chain(service.label_queue.drain(..).map(|(_, request)| request))
     {
-        if let Some(live) = request.live.take() {
+        if let SpeakerRequest::Automatic { live: Some(live), .. } = request {
             live.cancel_and_join();
         }
     }
@@ -716,9 +718,9 @@ pub(crate) fn run_with_platform(
     let _ = service.ui.send(Update::Quit);
 }
 
-struct SpeakerRequest {
-    model: PathBuf,
-    live: Option<LiveSpeakerResult>,
+enum SpeakerRequest {
+    Automatic { model: PathBuf, live: Option<LiveSpeakerResult> },
+    One,
 }
 
 struct Service {
@@ -2484,7 +2486,28 @@ impl Service {
         self.expire_due();
         self.worker_completions();
         self.refresh_background_pause();
-        if let Some(view) = self.capture.as_ref().and_then(|(_, take)| take.caption()) {
+        if let Some((id, take)) = &self.capture
+            && let Some(view) = take.caption()
+        {
+            #[cfg(any(test, feature = "workspace-ui"))]
+            {
+                let caption = if self.active_preferences.as_ref().is_some_and(|p| p.one_speaker) {
+                    let text = view.0.trim();
+                    let first = text.char_indices().rev().nth(95).map_or(0, |(first, _)| first);
+                    (!text.is_empty()).then(|| format!("Speaker 1: {}", &text[first..]))
+                } else {
+                    match self.job_speakers.get(&format!("take-{id}")) {
+                        Some(SpeakerRequest::Automatic { live: Some(live), .. }) => live.caption().map(|caption| match caption.speaker {
+                            Some(speaker) => format!("Speaker {speaker}: {}", caption.text),
+                            None => format!("Speaker unclear: {}", caption.text),
+                        }),
+                        _ => None,
+                    }
+                };
+                self.delivery.speaker_caption(caption, &self.ui);
+            }
+            #[cfg(not(any(test, feature = "workspace-ui")))]
+            let _ = id;
             self.delivery.caption(view, &self.ui);
         }
         if let Some((_, take)) = &self.capture {
@@ -2595,7 +2618,7 @@ impl Service {
                 .map_err(io::Error::other)
                 .and_then(|v| {
                     let mut store = self.store()?.clone();
-                    if let Some(speaker) = self.job_speakers.get(&id).and_then(|request| request.live.as_ref()) {
+                    if let Some(SpeakerRequest::Automatic { live: Some(speaker), .. }) = self.job_speakers.get(&id) {
                         store = store.with_live_speaker_proof(speaker.proof());
                     }
                     if !self.live_jobs.contains(&id) {
@@ -2676,7 +2699,10 @@ impl Service {
                     let plain = store
                         .result(&id)?
                         .ok_or_else(|| problem("Plain transcript is no longer retained."))?;
-                    let segments = store.run_speaker_labels_with_live(&id, &request.model, &plain, request.live)?;
+                    let segments = match request {
+                        SpeakerRequest::Automatic { model, live } => store.run_speaker_labels_with_live(&id, &model, &plain, live),
+                        SpeakerRequest::One => store.run_single_speaker_labels(&id, &plain),
+                    }?;
                     Ok::<_, io::Error>(
                         segments
                             .into_iter()
@@ -2950,7 +2976,8 @@ impl Service {
                 return Err(e);
             }
         };
-        let speaker_job_eligible = model_for_speakers.is_some() && preferences.retention.text.is_some();
+        let speaker_job_eligible = (model_for_speakers.is_some() || preferences.one_speaker)
+            && preferences.retention.text.is_some();
         match release::register(self.root(),&handle,preferences.keep_audio_tracks,speaker_job_eligible) {
             Ok(key) => { self.release_keys.insert(format!("take-{id}"),key); }
             Err(e) => self.notice(format!("Automatic journal release unavailable: {e}. Recording continues; use recovery to review the source.")),
@@ -2986,9 +3013,11 @@ impl Service {
             }
         }
         if speaker_job_eligible {
-            if let Some(model) = &self.speaker_model {
+            if preferences.one_speaker {
+                self.job_speakers.insert(format!("take-{id}"), SpeakerRequest::One);
+            } else if let Some(model) = model_for_speakers {
                 self.job_speakers
-                    .insert(format!("take-{id}"), SpeakerRequest { model: model.clone(), live: speaker_result });
+                    .insert(format!("take-{id}"), SpeakerRequest::Automatic { model: model.clone(), live: speaker_result });
             }
         } else if preferences.speaker_labels {
             if self.speaker_model.is_none() {
@@ -3114,7 +3143,7 @@ impl Service {
                     (Ok(_), Some(model)) => {
                         // A manual click may coincide with an opted-in Meeting pass. Both await the same job-scoped completion.
                         if self.speakers_running.insert(id.clone()) {
-                            self.label_queue.push_back((id.clone(), SpeakerRequest { model, live: None }));
+                            self.label_queue.push_back((id.clone(), SpeakerRequest::Automatic { model, live: None }));
                         }
                         None
                     }

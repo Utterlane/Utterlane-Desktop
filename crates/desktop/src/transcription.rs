@@ -1524,6 +1524,31 @@ impl JobStore {
         Ok(())
     }
 
+    /// An explicit one-speaker take needs no speaker model or additional audio pass. Its label covers the verified primary source duration.
+    pub fn run_single_speaker_labels(&self, id: &str, plain: &JobResult) -> io::Result<Vec<SpeakerSegment>> {
+        self.cancellation.check()?;
+        let dir = self.directory(id)?;
+        let _lock = lock_worker(&dir, "speaker.lock")?;
+        if let Some(existing) = self.speaker_labels(id, plain)? {
+            return Ok(existing);
+        }
+        self.check_plain(id, plain)?;
+        let job = self.get(id)?;
+        let end_ms = job.recorded_duration
+            .filter(|_| matches!(job.source, JobSource::Take(_)))
+            .map(|duration| duration.as_nanos().div_ceil(1_000_000) as u64)
+            .filter(|end| *end > 0)
+            .ok_or_else(|| invalid("The transcript has no verified recorded duration."))?;
+        let segments = vec![SpeakerSegment {
+            start_ms: 0,
+            end_ms,
+            speaker: Some(1),
+            text: plain.raw.trim().to_owned(),
+        }];
+        let receipt = SpeakerReceipt::from_segments(id, &segments);
+        self.publish_speaker_segments(id, plain, &dir, receipt, segments)
+    }
+
     /// Explicit background action, independent of the core transcription worker. Call after plain delivery, either for an opted-in Meeting or an explicit label/retry request. Surface thread errors as optional failures; do not retry from scan or startup.
     pub fn spawn_speaker_labels(
         &self,

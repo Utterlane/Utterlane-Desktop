@@ -126,10 +126,12 @@ pub struct MacHudPanel {
     buttons: Vec<Retained<HudButton>>,
     scale_items: [Retained<NSMenuItem>; 2],
     status: Retained<NSTextField>,
+    speaker: Retained<NSTextField>,
     elapsed: Retained<NSTextField>,
     progress: progress::Progress,
     laid_out_progress: Cell<bool>,
     laid_out_elapsed: Cell<bool>,
+    laid_out_speaker: Cell<bool>,
     // AppKit controls do not retain their action target.
     _target: Retained<ButtonTarget>,
     positioned: bool,
@@ -210,6 +212,12 @@ impl MacHudPanel {
         let status = NSTextField::labelWithString(ns_string!("Utterlane"), mtm);
         status.sizeToFit();
         content.addSubview(&status);
+        let speaker = NSTextField::labelWithString(ns_string!("Speaker"), mtm);
+        speaker.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        speaker.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        speaker.sizeToFit();
+        speaker.setHidden(true);
+        content.addSubview(&speaker);
         let elapsed = NSTextField::labelWithString(ns_string!("23h 59min"), mtm);
         elapsed.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         elapsed.setTextColor(Some(&NSColor::secondaryLabelColor()));
@@ -224,10 +232,12 @@ impl MacHudPanel {
             buttons,
             scale_items,
             status,
+            speaker,
             elapsed,
             progress,
             laid_out_progress: Cell::new(false),
             laid_out_elapsed: Cell::new(false),
+            laid_out_speaker: Cell::new(false),
             _target: target,
             positioned: false,
         })
@@ -242,6 +252,17 @@ impl MacHudPanel {
     /// Present only actual status or a bounded caption supplied by the workspace. Updates neither order nor reposition the panel.
     pub fn set_status(&self, text: &str) {
         self.status.setStringValue(&NSString::from_str(text));
+    }
+
+    pub fn set_speaker_caption(&self, text: Option<&str>, scale: f64) -> io::Result<()> {
+        if let Some(text) = text {
+            self.speaker.setStringValue(&NSString::from_str(text));
+        }
+        self.speaker.setHidden(text.is_none());
+        if self.laid_out_speaker.get() != text.is_some() && self.window.isVisible() {
+            self.resize(scale)?;
+        }
+        Ok(())
     }
 
     pub fn set_recording_elapsed(&self, text: Option<&str>, scale: f64) -> io::Result<()> {
@@ -330,6 +351,7 @@ impl MacHudPanel {
             sizes.insert(AFTER_STOP, [74., self.elapsed.frame().size.height]);
         }
         let status_height = self.status.frame().size.height;
+        let speaker_height = if self.speaker.isHidden() { 0. } else { self.speaker.frame().size.height + GAP };
         let progress_height = if self.progress.visible() { progress::HEIGHT + GAP } else { 0. };
         let (mut layout, scale) = PanelLayout::scaled(
             [
@@ -340,7 +362,7 @@ impl MacHudPanel {
             ],
             top_left,
             &sizes,
-            status_height + progress_height,
+            status_height + progress_height + speaker_height,
             scale,
         )
         .ok_or_else(|| {
@@ -360,17 +382,24 @@ impl MacHudPanel {
             button.setFrameOrigin(NSPoint::new(x, y));
         }
         self.status.setFrame(NSRect::new(
-            NSPoint::new(GAP, GAP),
+            NSPoint::new(GAP, GAP + speaker_height),
             NSSize::new(width / scale - 2.0 * GAP, status_height),
         ));
+        if speaker_height > 0. {
+            self.speaker.setFrame(NSRect::new(
+                NSPoint::new(GAP, GAP),
+                NSSize::new(width / scale - 2. * GAP, speaker_height - GAP),
+            ));
+        }
         if progress_height > 0. {
             self.progress.set_frame(NSRect::new(
-                NSPoint::new(GAP, 2. * GAP + status_height),
+                NSPoint::new(GAP, 2. * GAP + status_height + speaker_height),
                 NSSize::new(width / scale - 2. * GAP, progress::HEIGHT),
             ));
         }
         self.laid_out_progress.set(progress_height > 0.);
         self.laid_out_elapsed.set(!self.elapsed.isHidden());
+        self.laid_out_speaker.set(speaker_height > 0.);
         Ok(())
     }
 

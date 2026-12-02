@@ -37,6 +37,8 @@ pub(super) struct TakeDelivery {
     clipboard: BTreeMap<String, ClipboardRequest>,
     last_clipboard_order: u64,
     last_live: (String, String),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    last_speaker_caption: Option<String>,
     home_preview: Option<String>,
     capturing_for_home: bool,
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -65,6 +67,8 @@ impl TakeDelivery {
             clipboard: BTreeMap::new(),
             last_clipboard_order: 0,
             last_live: Default::default(),
+            #[cfg(any(test, feature = "workspace-ui"))]
+            last_speaker_caption: None,
             home_preview: None,
             capturing_for_home: false,
             #[cfg(any(test, feature = "workspace-ui"))]
@@ -110,6 +114,8 @@ impl TakeDelivery {
         };
         self.capturing_for_home = eligible && origin == CaptureOrigin::Home;
         self.last_live = Default::default();
+        #[cfg(any(test, feature = "workspace-ui"))]
+        self.speaker_caption(None, ui);
         let _ = ui.send(Update::HudLive(String::new(), String::new()));
         if self.capturing_for_home {
             // Only a new Home take supersedes the displayed Home preview. A private take may start before it finishes.
@@ -149,6 +155,14 @@ impl TakeDelivery {
         }
         let _ = ui.send(Update::HudLive(view.0.clone(), view.1.clone()));
         self.last_live = view;
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub(super) fn speaker_caption(&mut self, caption: Option<String>, ui: &Sender<Update>) {
+        if self.last_speaker_caption != caption {
+            let _ = ui.send(Update::HudSpeakerCaption(caption.clone()));
+            self.last_speaker_caption = caption;
+        }
     }
 
     #[cfg(any(test, feature = "workspace-ui"))]
