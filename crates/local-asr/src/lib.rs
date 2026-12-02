@@ -172,8 +172,18 @@ pub struct CrispAsr {
     background_paused: Option<Arc<std::sync::atomic::AtomicBool>>,
     threads: Option<u16>,
     processors: Option<u16>,
+    live: bool,
     #[cfg(windows)]
     resident: Option<resident::Lease>,
+}
+
+static LIVE_CLI: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecodeRoute {
+    AllowCli,
+    Resident,
+    Draft,
 }
 
 /// Completed work reported by the decoder itself. Indivisible passes may report no intermediate slices.
@@ -344,6 +354,7 @@ impl CrispAsr {
             backend,
             language: None,
             background_paused: None,
+            live: false,
             threads: None,
             processors: None,
             #[cfg(windows)]
@@ -380,7 +391,7 @@ impl CrispAsr {
         self.transcribe_inner(
             Input::Wav(open_wav(path.as_ref())?),
             Some(DecodeObserver::Progress(observe)),
-            false,
+            DecodeRoute::AllowCli,
         )
     }
 
@@ -393,7 +404,7 @@ impl CrispAsr {
         self.transcribe_inner(
             Input::Wav(open_wav(path.as_ref())?),
             Some(DecodeObserver::Events(observe)),
-            false,
+            DecodeRoute::AllowCli,
         )
     }
 
@@ -422,7 +433,7 @@ impl CrispAsr {
                 #[cfg(windows)]
                 words: &words,
             }),
-            resident_only,
+            if resident_only { DecodeRoute::Resident } else { DecodeRoute::AllowCli },
         )?;
         #[cfg(windows)]
         let timing = words.into_inner().expect("speech timings receiver is not poisoned");
@@ -445,7 +456,7 @@ impl CrispAsr {
         self.transcribe_inner(
             Input::Wav(validate_wav(file)?),
             Some(DecodeObserver::Progress(observe)),
-            false,
+            DecodeRoute::AllowCli,
         )
     }
 
@@ -458,7 +469,7 @@ impl CrispAsr {
         self.transcribe_inner(
             Input::Wav(validate_wav(file)?),
             Some(DecodeObserver::Events(observe)),
-            false,
+            DecodeRoute::AllowCli,
         )
     }
 
@@ -485,7 +496,7 @@ impl CrispAsr {
         self.transcribe_inner(
             Input::Pcm { header, samples },
             Some(DecodeObserver::Events(observe)),
-            false,
+            DecodeRoute::AllowCli,
         )
     }
 
@@ -509,16 +520,17 @@ impl CrispAsr {
 
     /// An optional early draft never waits behind final work and never launches a fallback CLI.
     pub fn draft_pcm16(&self, samples: &[i16], sample_rate: u32, channels: u16) -> Result<String, AsrError> {
-        self.transcribe_resident_pcm16(samples, sample_rate, channels)
+        let header = pcm_header(samples.len(), sample_rate, channels)?;
+        self.transcribe_inner(Input::Pcm { header, samples }, None, DecodeRoute::Draft)
     }
 
-    /// Decode from an available resident session without waiting behind another job or launching a CLI for this window. The caller can choose a single full-source fallback.
+    /// Queue a durable PCM window without launching a CLI for it. The caller can choose a single full-source fallback.
     pub fn transcribe_resident_pcm16(&self, samples: &[i16], sample_rate: u32, channels: u16) -> Result<String, AsrError> {
         let header = pcm_header(samples.len(), sample_rate, channels)?;
-        self.transcribe_inner(Input::Pcm { header, samples }, None, true)
+        self.transcribe_inner(Input::Pcm { header, samples }, None, DecodeRoute::Resident)
     }
 
-    /// Decode an entire resident PCM window with optional word intervals from the result that supplies its text. Like the plain resident call, this never waits behind another job or starts a CLI.
+    /// Queue a durable resident window and request optional word intervals from the decode that supplies its text.
     pub fn transcribe_resident_pcm16_with_timing(
         &self,
         samples: &[i16],
@@ -557,14 +569,14 @@ impl CrispAsr {
     }
 
     fn transcribe(&self, input: Input<'_>) -> Result<String, AsrError> {
-        self.transcribe_inner(input, None, false)
+        self.transcribe_inner(input, None, DecodeRoute::AllowCli)
     }
 
     fn transcribe_inner(
         &self,
         input: Input<'_>,
         observer: Option<DecodeObserver<'_>>,
-        draft: bool,
+        route: DecodeRoute,
     ) -> Result<String, AsrError> {
         self.wait_for_background()?;
         // Recheck after settings selection: a removed model must never turn into a registry lookup or cached substitute. Windows also holds a read-sharing handle throughout inference.
@@ -575,7 +587,7 @@ impl CrispAsr {
         if let Some(resident) = &self.resident {
             if let Some(text) = resident.transcribe(
                 &self.model, &_selected_model, &mut input, self.language.as_deref(),
-                &self.cancellation, observer, draft, self.threads, None,
+                &self.cancellation, observer, route == DecodeRoute::Draft, self.threads, None,
             )? {
                 return Ok(text);
             }
@@ -583,9 +595,21 @@ impl CrispAsr {
                 file.rewind().map_err(|e| AsrError::Io("Rewind checked audio", e))?;
             }
         }
-        if draft {
+        if route != DecodeRoute::AllowCli {
             return Err(AsrError::NoTranscript);
         }
+        // A failed resident handshake can fall back here on the same call. Apply the single live CLI limit at launch, not when selecting the resident route.
+        let _live_slot = if self.live {
+            Some(match LIVE_CLI.try_lock() {
+                Ok(slot) => slot,
+                Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(AsrError::Io("Start live speech CLI", io::ErrorKind::WouldBlock.into()));
+                }
+            })
+        } else {
+            None
+        };
         let observer = observer.filter(|_| bundled_executable().as_deref() == Some(&self.executable));
         let observe_progress = |sample| {
             if let Some(observer) = observer {
@@ -604,6 +628,7 @@ impl CrispAsr {
 
     /// Associate this worker's durable requests with a recording until its input closes.
     pub fn for_recording(mut self, priority: Option<RecordingPriority>) -> Self {
+        self.live = true;
         #[cfg(windows)]
         if let Some(resident) = &mut self.resident {
             resident.recording = priority;

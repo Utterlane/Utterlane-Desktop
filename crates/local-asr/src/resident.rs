@@ -815,6 +815,85 @@ mod tests {
         assert!(matches!(read_event(&mut b"READY 6\n".as_slice()).unwrap(), Event::Ready(6)));
     }
 
+    struct FixtureDirectory(PathBuf);
+
+    impl FixtureDirectory {
+        fn new(case: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("utterlane-resident-{case}-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for FixtureDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0.join("test.gguf"));
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    fn unavailable_worker(root: &Path) -> super::super::CrispAsr {
+        let model = root.join("test.gguf");
+        std::fs::write(&model, b"GGUF").unwrap();
+        super::super::CrispAsr {
+            cancellation: Cancellation::default(),
+            executable: root.join("no-cli.exe"),
+            model,
+            backend: "parakeet".into(),
+            language: None,
+            background_paused: None,
+            live: false,
+            threads: None,
+            processors: None,
+            resident: Some(Lease {
+                state: Arc::new(LeaseState {
+                    paths: Paths { worker: root.join("no-worker.exe"), dll: PathBuf::new() },
+                    active: AtomicBool::new(false),
+                    usable: AtomicBool::new(true),
+                }),
+                recording: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn finalized_pcm_windows_wait_for_the_decoder_even_when_drafts_yield() {
+        let _resident = admission_tests::Resident::enabled();
+        for timing in [false, true] {
+            let root = FixtureDirectory::new("queued");
+            let engine = unavailable_worker(&root.0);
+            let permit = ADMISSION.acquire(None, &Cancellation::default()).unwrap();
+            assert!(matches!(engine.draft_pcm16(&[100; 160], 16_000, 1), Err(AsrError::NoTranscript)));
+            let (send, received) = mpsc::channel();
+            thread::scope(|scope| {
+                scope.spawn(move || {
+                    let result = if timing {
+                        engine.transcribe_resident_pcm16_with_timing(&[100; 160], 16_000, 1).map(|(text, _)| text)
+                    } else {
+                        engine.transcribe_resident_pcm16(&[100; 160], 16_000, 1)
+                    };
+                    send.send(result).unwrap();
+                });
+                let early = received.recv_timeout(Duration::from_millis(250));
+                drop(permit);
+                assert!(matches!(early, Err(RecvTimeoutError::Timeout)), "a durable window gave up under contention: {early:?}");
+                assert!(matches!(received.recv_timeout(Duration::from_secs(3)), Ok(Err(AsrError::NoTranscript))));
+            });
+        }
+    }
+
+    #[test]
+    fn failed_resident_handshake_cannot_bypass_the_live_cli_slot() {
+        let _resident = admission_tests::Resident::enabled();
+        let root = FixtureDirectory::new("cli");
+        let engine = unavailable_worker(&root.0).for_recording(Some(crate::RecordingPriority::default()));
+        let _occupied_cli = super::super::LIVE_CLI.lock().unwrap();
+        assert!(matches!(
+            engine.transcribe_pcm16(&[100; 160], 16_000, 1),
+            Err(AsrError::Io(_, error)) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+    }
+
     #[test]
     fn malformed_optional_words_do_not_invalidate_the_following_plain_text() {
         let mut bytes = b"WORDS 1\n\xffTEXT 3\noui".as_slice();

@@ -602,27 +602,6 @@ fn recognize(
                 draft
             }
         };
-        // The resident queue orders saved live requests itself. Keep the existing best-effort limit on the other routes.
-        static LIVE_ENGINE: Mutex<()> = Mutex::new(());
-        let resident_recording = resident && monitor.0.recording_priority.is_some();
-        let _slot = match (!resident_recording).then(|| LIVE_ENGINE.try_lock()) {
-            None => None,
-            Some(Ok(slot)) => Some(slot),
-            Some(Err(std::sync::TryLockError::Poisoned(e))) => Some(e.into_inner()),
-            Some(Err(std::sync::TryLockError::WouldBlock)) => {
-                if results
-                    .send(if window.preview { Outcome::Preview(None) } else { Outcome::Skipped(
-                        window.start,
-                        window.end,
-                        "Another live inference is still running.",
-                    )})
-                    .is_err()
-                {
-                    break;
-                }
-                continue;
-            }
-        };
         if !monitor.stage(LivePhase::Recognizing) {
             break;
         }
@@ -655,10 +634,12 @@ fn recognize(
                     Outcome::Recognized(segment(text), quiet)
                 }
                 Err(AsrError::NoTranscript) => Outcome::Skipped(window.start, window.end, WORDLESS_WINDOW),
+                Err(AsrError::Io("Start live speech CLI", e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    Outcome::Skipped(window.start, window.end, "Another live inference is still running.")
+                }
                 Err(e) => return Err(e),
             }
         };
-        drop(_slot);
         if results.send(outcome).is_err() || !monitor.stage(LivePhase::Ready) {
             break;
         }
