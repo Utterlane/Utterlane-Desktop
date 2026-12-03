@@ -1,0 +1,2 @@
+running 33 tests
+test result: ok. 32 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.04s

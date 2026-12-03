@@ -1,5 +1,7 @@
 # Windows HUD QA run 01 · 2026-12-03
 
+> **Superseded for C4.** [Run 02](../2026-12-03-02/manifest.md) replaces the width-set-only collapse witness with chronological samples, monotonicity and a measured settle time. Run 01 remains the first native width-set witness and the original launch/test bundle.
+
 Independent QA evidence for the [W8 matrix](../../../matrix.md). This run used a private Win32 desktop and a synthetic meter/state seed only. It did not open a microphone, start a real take, register a host shortcut or open the Explorer tray.
 
 ## Candidate

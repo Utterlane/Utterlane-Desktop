@@ -1,0 +1,3 @@
+WINDOW desktop=UtterlaneIcedQA-2e783b8bcbeb4dff8e94dcde907a2e9a pid=7916 hwnd=<PyHANDLE:536076> title='Utterlane · Home'
+WINDOW desktop=UtterlaneIcedQA-2e783b8bcbeb4dff8e94dcde907a2e9a pid=7916 hwnd=<PyHANDLE:15543392> title='Utterlane · Floating controls'
+POST WM_CLOSE pid=7916 hwnd=536076

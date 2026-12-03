@@ -4,7 +4,7 @@ This matrix covers the six approved HUD targets and the thirteen required cells.
 
 ## Current verdicts
 
-Candidate: product source `3711880f08ae104fd89a4e8f987acd2f8e73df81` (the plan commit; its product-code delta from `e72e253` is empty), Windows debug executable SHA-256 `ef7631d1ae0b8c54a5a4f4334bc4e6493a7567ef785018883c367d18f0a283ba`. Evidence: [Windows run 01](evidence/windows/2026-12-03-01/manifest.md).
+Candidate: product source `3711880f08ae104fd89a4e8f987acd2f8e73df81` (the plan commit; its product-code delta from `e72e253` is empty), Windows debug executable SHA-256 `ef7631d1ae0b8c54a5a4f4334bc4e6493a7567ef785018883c367d18f0a283ba`. Evidence: [Windows run 02](evidence/windows/2026-12-03-02/manifest.md).
 
 | Target (host now) | C1 state | C2 waveform | C3 dot | C4 collapse | C5 progress | C6 scale | C7 drag | C8 resize | C9 keyboard | C10 shortcut | C11 tray | C12 focus | C13 fallback |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -34,7 +34,7 @@ Candidate: product source `3711880f08ae104fd89a4e8f987acd2f8e73df81` (the plan c
 | OS animation policy | `SPI_GETCLIENTAREAANIMATION=0` (off) | — | — | — | — | — |
 | themes | light and dark | — | — | — | — | — |
 | audio input | synthetic meter only; no microphone | — | — | — | — | — |
-| evidence | [run 01](evidence/windows/2026-12-03-01/manifest.md) | gate | gate | gate | gate | gate |
+| evidence | [run 02](evidence/windows/2026-12-03-02/manifest.md) | gate | gate | gate | gate | gate |
 
 ## Check protocol
 
@@ -65,8 +65,8 @@ Each check below names the native trigger, the fixture, the oracle and the evide
 
 - **Native trigger.** Reveal and collapse the HUD three times per theme, with the OS animation policy recorded, and once with the legacy `animate_hud` preference at each value. Sample the client width every 8 ms.
 - **Oracle.** At least three strictly intermediate widths between the dot and the expanded bar in each direction; the sequence is monotonic except for one deliberate mid-flight reversal; it settles within 250 ms; no capture request and no foreground change; an active take is never hidden. The OS animation setting must not change the result.
-- **Evidence.** Width CSV/JSONL with timestamps, start/mid/end PNGs, and the recorded OS setting. The current Windows harness prints the width sets; a future trace makes the step bound exact.
-- **Current Windows result.** **PASS**: both themes showed intermediate widths with `SPI_GETCLIENTAREAANIMATION=0`, and the retired preference was `true` in light and `false` in dark. See [run 01](evidence/windows/2026-12-03-01/manifest.md).
+- **Evidence.** Chronological width samples with timestamps, start/mid/end PNGs, and the recorded OS setting. The current Windows harness records `(ms, width)`, the intermediate count, monotonic direction and the settle time; a future trace makes the per-frame step bound exact.
+- **Current Windows result.** **PASS**: light and dark both settled in 157.5–161.9 ms with 21–22 intermediate samples and `SPI_GETCLIENTAREAANIMATION=0`; the retired preference was `true` in light and `false` in dark. See [run 02](evidence/windows/2026-12-03-02/manifest.md).
 
 ### C5 · Progress
 

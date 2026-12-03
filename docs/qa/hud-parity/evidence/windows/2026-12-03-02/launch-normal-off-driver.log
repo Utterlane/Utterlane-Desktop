@@ -1,0 +1,2 @@
+WINDOW desktop=UtterlaneIcedQA-2e783b8bcbeb4dff8e94dcde907a2e9a pid=26960 hwnd=<PyHANDLE:12190440> title='Utterlane · Home'
+POST WM_CLOSE pid=26960 hwnd=12190440
