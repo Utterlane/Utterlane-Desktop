@@ -92,16 +92,11 @@ impl Preferences {
     pub(super) fn advanced(&self) -> Element<'_, Message> {
         let enabled = self.routes.confirmed.as_ref().is_some_and(|prefs| prefs.pre_normalize_live_audio);
         let writable = self.writable == Some(true) && self.routes.confirmed.is_some();
-        let label = if enabled {
-            "Pre-normalize to 16 kHz (On)"
-        } else {
-            "Pre-normalize to 16 kHz (Off)"
-        };
         let message = change(CapturePreference::PreNormalizeLiveAudio(!enabled));
-        let control = radio(label, true, Some(enabled), |_| message.clone()).text_size(14);
+        let control = radio("Pre-normalize to 16 kHz", true, Some(enabled), |_| message.clone()).text_size(14);
         let info = tooltip(
             container(text("ⓘ").size(17)).padding([2, 4]),
-            text("Converts audio to 16 kHz mono before live speech recognition.\n\nFor 48 kHz stereo, this sends about one-sixth as much audio data through the pipe. The saved recording keeps its original format.")
+            text("Experimental. For new recordings with compatible live recognition, converts the input to 16 kHz mono when that reduces the data sent. This setting does not change how audio is saved.\n\nFor 48 kHz stereo, this sends about one-sixth as much audio through the pipe.\n\nConversion adds a processing step and has not been shown to speed up decoding.")
                 .size(13)
                 .width(280),
             tooltip::Position::Bottom,
@@ -110,11 +105,11 @@ impl Preferences {
         .padding(9)
         .snap_within_viewport(true)
         .style(container::rounded_box);
+        let info = crate::workspace::focusable_tooltip(info);
         card("Live recognition audio", column![
             row![crate::workspace::keyboard_choice(control.into(), writable.then_some(message)), info]
                 .spacing(6)
                 .align_y(Center),
-            hint("Experimental. Can send less audio to compatible live decoders; it has not been shown to speed up recognition. Applies to new recordings and keeps the original audio unchanged."),
         ])
     }
 

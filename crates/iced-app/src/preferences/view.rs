@@ -308,7 +308,9 @@ impl Preferences {
             Section::Storage => self.storage(),
             Section::About => self.about(),
         });
-        let pane = container(scrollable(body.padding(if compact { 10 } else { 20 })))
+        let content = scrollable(body.padding(if compact { 10 } else { 20 }))
+            .id("settings-content-scroll");
+        let pane = container(content)
             .width(Fill)
             .height(Fill)
             .style(|theme| {

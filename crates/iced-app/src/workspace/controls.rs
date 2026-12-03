@@ -3,12 +3,12 @@ use super::artwork::Glyph;
 use super::style::{Colors, Look, border, semibold, surface};
 use iced::advanced::Renderer as _;
 use iced::advanced::{
-    Clipboard, Layout, Shell, Widget, layout, mouse, renderer,
+    Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer,
     widget::{Operation, Tree, operation::Focusable, tree},
 };
 use iced::keyboard::{Key, key::Named};
 use iced::widget::{Button, Text, button, container, row, text, tooltip};
-use iced::{Center, Color, Element, Event, Fill, Length, Rectangle, Renderer, Size, Theme};
+use iced::{Center, Color, Element, Event, Fill, Length, Rectangle, Renderer, Size, Theme, Vector};
 use std::borrow::Cow;
 
 /// Keep the covered page painted and its scroll/selection state intact, but omit it from pointer, keyboard, clipboard and focus operations while the navigation drawer is open.
@@ -155,10 +155,15 @@ impl Focusable for Focus {
     }
 }
 
-/// Iced 0.14's Button is pointer-only. Participate in the toolkit's normal focus traversal, preserve its mouse/touch behavior, and show focus even on the permanent dark hero.
+enum KeyAction<M> {
+    Activate(M),
+    RevealTooltip,
+}
+
+/// Give Iced's pointer controls normal focus traversal and a visible focus ring.
 struct KeyButton<'a, M> {
     inner: Element<'a, M>,
-    action: Option<M>,
+    action: Option<KeyAction<M>>,
     ring: Option<Color>,
     id: Option<iced::widget::Id>,
 }
@@ -196,7 +201,7 @@ fn key_button<'a, M: Clone + 'a>(
 ) -> Element<'a, M> {
     Element::new(KeyButton {
         inner: button.on_press_maybe(action.clone()).into(),
-        action,
+        action: action.map(KeyAction::Activate),
         ring,
         id,
     })
@@ -207,7 +212,19 @@ pub(crate) fn keyboard_choice<'a, M: Clone + 'a>(
     control: Element<'a, M>,
     action: Option<M>,
 ) -> Element<'a, M> {
-    Element::new(KeyButton { inner: control, action, ring: None, id: None })
+    Element::new(KeyButton { inner: control, action: action.map(KeyAction::Activate), ring: None, id: None })
+}
+
+/// Give a passive information icon a tab stop that reveals the same tooltip as hover.
+pub(crate) fn focusable_tooltip<'a, M: Clone + 'a>(
+    info: tooltip::Tooltip<'a, M, Theme, Renderer>,
+) -> Element<'a, M> {
+    Element::new(KeyButton {
+        inner: info.into(),
+        action: Some(KeyAction::RevealTooltip),
+        ring: None,
+        id: None,
+    })
 }
 
 impl<M: Clone> Widget<M, Theme, Renderer> for KeyButton<'_, M> {
@@ -282,7 +299,7 @@ impl<M: Clone> Widget<M, Theme, Renderer> for KeyButton<'_, M> {
                 || matches!(key, Key::Character(ch) if ch.as_str() == " "))
             && modifiers.is_empty()
             && focus.is_focused()
-            && let Some(action) = &self.action
+            && let Some(KeyAction::Activate(action)) = &self.action
         {
             if !repeat {
                 shell.publish(action.clone());
@@ -300,6 +317,15 @@ impl<M: Clone> Widget<M, Theme, Renderer> for KeyButton<'_, M> {
             focus.unfocus();
             shell.request_redraw();
         }
+        // Iced's Tooltip responds to a cursor over its anchor. Translate keyboard focus only for this passive widget, never for a clickable control.
+        let cursor = if focus.is_focused()
+            && matches!(self.action, Some(KeyAction::RevealTooltip))
+            && let Some(anchor) = viewport.intersection(&layout.bounds())
+        {
+            mouse::Cursor::Available(anchor.center())
+        } else {
+            cursor
+        };
         self.inner.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -369,5 +395,21 @@ impl<M: Clone> Widget<M, Theme, Renderer> for KeyButton<'_, M> {
             viewport,
             renderer,
         )
+    }
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, Theme, Renderer>> {
+        if matches!(self.action, Some(KeyAction::RevealTooltip)) {
+            self.inner.as_widget_mut().overlay(
+                &mut tree.children[0], layout, renderer, viewport, translation,
+            )
+        } else {
+            None
+        }
     }
 }

@@ -120,6 +120,38 @@ fn narrow_settings_catalog_radio_activates_from_the_keyboard() {
 }
 
 #[test]
+fn narrow_advanced_settings_reveals_focused_info_below_a_notice() {
+    use crate::preferences::{self, Section};
+    use utterlane_controller::service::Update;
+
+    let mut preferences = preferences::Preferences::default();
+    preferences.show(Section::Advanced);
+    preferences.observe(&Update::Notice("A service notice takes up room in Settings. ".repeat(20)));
+    let size = Size::new(360., 300.);
+    let mut surface = Surface::at_size(preferences.view().map(Message::Preferences), size);
+    // Shift+Tab with no current focus selects the last control, the info icon.
+    surface.focus(operation::scope(
+        iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
+        operation::focusable::focus_previous(),
+    ));
+    surface.focus(crate::workspace::reveal_operation());
+    surface.event(
+        &Event::Window(iced::window::Event::RedrawRequested(iced::time::Instant::now())),
+        &mut clipboard::Null,
+    );
+    assert!(
+        surface.view.as_widget_mut().overlay(
+            &mut surface.tree,
+            Layout::new(&surface.node),
+            &surface.renderer,
+            &Rectangle::with_size(size),
+            iced::Vector::ZERO,
+        ).is_some(),
+        "keyboard focus did not scroll the Advanced information icon into view",
+    );
+}
+
+#[test]
 fn settings_storage_is_reachable_by_keyboard() {
     use crate::preferences::{self, Section};
     let preferences = preferences::Preferences::default();

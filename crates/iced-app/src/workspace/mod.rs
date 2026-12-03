@@ -15,7 +15,7 @@ mod transcript;
 pub(crate) use transcript::LIVE_SCROLL;
 
 pub use chrome::shell;
-pub(crate) use controls::{action_button, keyboard_choice, named_action_button};
+pub(crate) use controls::{action_button, focusable_tooltip, keyboard_choice, named_action_button};
 pub(crate) use focus::reveal_focus;
 #[cfg(test)]
 pub(crate) use focus::reveal_operation;

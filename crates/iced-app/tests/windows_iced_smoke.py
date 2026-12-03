@@ -7,6 +7,7 @@ Launches the ordinary binary, never switches the input desktop, and retains each
 import argparse
 import base64
 from contextlib import contextmanager
+import csv
 import ctypes
 import hashlib
 import json
@@ -28,7 +29,7 @@ import win32gui
 import win32process
 import win32service
 
-from owned_window import Driver, assert_private, desktop_name, until
+from owned_window import Driver, assert_private, desktop_name, locate, until
 
 
 HOME = "Utterlane · Home"
@@ -245,7 +246,7 @@ def check_stream_typing(d, home, theme, directory, enabled):
 
 
 def check_advanced_normalization(d, home, theme, directory, enabled):
-    seen = d.observe(home, HOME, "home-initial", theme, ["Settings"])
+    seen = d.observe(home, HOME, "home-initial", theme, ["Settings"], stable=True)
     d.keyboard_activate(home, HOME, seen["Settings"], theme, "open-settings")
     settings = d.window(SETTINGS)
     seen = d.observe(settings, SETTINGS, "advanced-navigation", theme, ["Advanced"])
@@ -253,10 +254,20 @@ def check_advanced_normalization(d, home, theme, directory, enabled):
     path = directory / "workspace/settings.json"
     label = "Pre-normalize to 16 kHz"
     seen = d.observe(settings, SETTINGS, "advanced-control", theme, ["Live recognition audio", label])
+    width = d.observation[2].width
+    for evidence in directory.glob("advanced-control.psm*.tsv"):
+        with evidence.open(encoding="utf-8", newline="") as ocr:
+            words = [row for row in csv.DictReader(ocr, delimiter="\t") if row["level"] == "5"]
+        for phrase in (f"{label} On", f"{label} Off", "Experimental"):
+            assert not locate(words, phrase, width), f"{phrase!r} should not appear in the visible Advanced settings"
     assert json.loads(path.read_text(encoding="utf-8")).get("pre_normalize_live_audio", False) is not enabled
     d.keyboard_activate(settings, SETTINGS, seen[label], theme, "toggle-normalization", min_ring_distance=5)
     until(f"Pre-normalize to 16 kHz did not persist {enabled}",
           lambda: json.loads(path.read_text(encoding="utf-8")).get("pre_normalize_live_audio", False) is enabled)
+    d.key(settings, SETTINGS, wc.VK_TAB)
+    d.observe(settings, SETTINGS, "normalization-info", theme, [
+        "Experimental", "one-sixth", "decoding", "saved",
+    ])
     d.dismiss_on_escape(settings, SETTINGS)
 
 
