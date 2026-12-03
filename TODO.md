@@ -32,7 +32,7 @@ The approved direction is in [PRD.md](PRD.md#cross-platform-hud-parity). This se
 | W7 | KDE Plasma HUD component | KDE platform owner | `openchamber/kde-hud` / `kde-hud` | ACTIVE (design/prototype) | KWin/QML component design/prototype against the W5 contract; native Plasma evidence pending |
 | W8 | Parity QA, packaging and evidence matrix | Independent QA owner | `openchamber/hud-parity-qa` / `hud-parity-qa` | QA SCAFFOLD ACCEPTED; cells open | Matrix and Windows C4 PASS merged f1c5d7c; native cells NOCAND; no parity claim |
 
-**Worktree environment exception, 2026-12-03.** OpenChamber placed the first-wave child worktrees under `C:/Users/33632/.local/share/opencode/worktree/064c9447ddc1fa55c82036788d56a92d078e1bb2/<name>`. The lead attempted to move them to the project's required `C:/git/Utterlane-Desktop/.worktrees/<name>` location, but `git worktree move` returned `Permission denied` while the session bootstrap handles were live. The worktrees are isolated, based on `3711880`, and clean; they are not inside another agent's worktree. The lead will move or recreate them under the project location when the owning sessions release their handles, and will record the resulting paths here. This is an environment exception, not a change to the project rule.
+**Worktree environment exception, 2026-12-03.** OpenChamber placed the first-wave child worktrees under `<harness-managed-worktree-root>/<name>`. The lead attempted to move them to the project's required `<repo>/.worktrees/<name>` location, but `git worktree move` returned `Permission denied` while the session bootstrap handles were live. The worktrees are isolated, based on `3711880`, and clean; they are not inside another agent's worktree. The lead will move or recreate them under the project location when the owning sessions release their handles, and will record the resulting paths here. This is an environment exception, not a change to the project rule.
 
 ### W0 · Lead integration and queue
 
@@ -44,7 +44,7 @@ The approved direction is in [PRD.md](PRD.md#cross-platform-hud-parity). This se
 
 ### W1 · Shared `hud-core` model and Iced integration
 
-**State:** ACCEPTED — refactor; no user-facing version bump · claimed 2026-12-03T22:44:59Z · session `ses_dc1ec6f61ffeZSc7yJSk6skylG` · branch `openchamber/hud-core` · source candidate `6c9b1132dfc35ea148168b0f929b07f1364eb88e` (base `3711880`).
+**State:** ACCEPTED — refactor; no user-facing version bump · claimed 2026-12-03T22:44:59Z · session `<child-session>` · branch `openchamber/hud-core` · source candidate `6c9b1132dfc35ea148168b0f929b07f1364eb88e` (base `3711880`).
 
 Use `hud-core` (ASCII name) as the crate name. The PRD calls it the shared HUD model.
 
@@ -66,7 +66,7 @@ The user confirmed the name **Keyboard control**. It is not called focus mode. D
 
 ### W3 · macOS AppKit HUD
 
-**State:** BLOCKED — design and test plan recorded; native implementation and acceptance pending. Claimed ACTIVE 2026-12-03T22:45:15Z by `ses_dc1ec4d4dffe7FzIHmChGXlPi7` on `openchamber/macos-hud`, base `3711880f08ae104fd89a4e8f987acd2f8e73df81`. The assigned Windows x64 environment has no `xcrun`, `xcodebuild`, Rust Darwin target, or authorized macOS WindowServer session. Resume on an isolated macOS desktop with the existing Xcode/SDK, Rust target and offline caches, using the exact integrated W1/W2 revisions. No production code, build, UI run, physical capture or package evidence was produced in this stage.
+**State:** BLOCKED — design and test plan recorded; native implementation and acceptance pending. Claimed ACTIVE 2026-12-03T22:45:15Z by `<child-session>` on `openchamber/macos-hud`, base `3711880f08ae104fd89a4e8f987acd2f8e73df81`. The assigned Windows x64 environment has no `xcrun`, `xcodebuild`, Rust Darwin target, or authorized macOS WindowServer session. Resume on an isolated macOS desktop with the existing Xcode/SDK, Rust target and offline caches, using the exact integrated W1/W2 revisions. No production code, build, UI run, physical capture or package evidence was produced in this stage.
 
 - [ ] Resolve the HUD hover timing discrepancy before a timing-parity claim: the design kit says one second, while the current Iced `HOVER_DELAY` is 115 ms. The lead/user decision is pending; apply the approved value consistently to Iced and AppKit and update the design kit copy if 115 ms is chosen.
 
@@ -92,7 +92,7 @@ The user confirmed the name **Keyboard control**. It is not called focus mode. D
 
 ### W4 · Linux X11 HUD adapter
 
-**ACTIVE 2026-12-03T22:45:28Z** — session `ses_dc1ec2c09ffe9wAKsisYqls9hj`, branch `openchamber/linux-x11-hud`, base `3711880`.
+**ACTIVE 2026-12-03T22:45:28Z** — session `<child-session>`, branch `openchamber/linux-x11-hud`, base `3711880`.
 
 - [x] Reuse the Iced HUD. Configure `_NET_WM_WINDOW_TYPE_UTILITY`, `_NET_WM_STATE_ABOVE`, `_NET_WM_STATE_SKIP_TASKBAR`, `_NET_WM_STATE_SKIP_PAGER` and `WM_HINTS.input = False` on an unmapped, managed X11 window. `show_hud` verifies the properties before Iced maps; the toolkit must own the map because winit undoes an external map while it considers the window hidden. Unsupported sessions and preparation failures keep the existing workspace fallback.
 - [ ] Verify pointer delivery, stacking, drag, resize and the waveform with a private Xvfb/Openbox session and then a native X11 session. Verify ordinary interaction does not take keyboard focus from the active editor; W2 Keyboard control is the explicit route. If a window manager ignores the hints, report that exact configuration and keep the workspace shortcut route.
@@ -122,7 +122,7 @@ In the private session, open a disposable editor, place its caret mid-line and s
 
 ### W5 · wlroots layer-shell HUD
 
-**State:** BLOCKED (native spike); design and source review complete. Claimed 2026-12-03T22:45:39Z by `ses_dc1ebfa00ffeoi26bkb95D4bnr` on `openchamber/wayland-hud`, based on `3711880f08ae104fd89a4e8f987acd2f8e73df81`. The Windows host exposes no running Wayland session (`wsl.exe --list --running`: none; local Hyper-V VM count: zero). No approved sway session was available. The inspected local Cargo source/archive/index did not contain `iced_exwlshell`; its Iced 0.14 compatibility and separate event loop are supplied by the brief, pending pinned source and runtime verification.
+**State:** BLOCKED (native spike); design and source review complete. Claimed 2026-12-03T22:45:39Z by `<child-session>` on `openchamber/wayland-hud`, based on `3711880f08ae104fd89a4e8f987acd2f8e73df81`. The Windows host exposes no running Wayland session (`wsl.exe --list --running`: none; local Hyper-V VM count: zero). No approved sway session was available. The inspected local Cargo source/archive/index did not contain `iced_exwlshell`; its Iced 0.14 compatibility and separate event loop are supplied by the brief, pending pinned source and runtime verification.
 
 #### Proposed architecture
 
