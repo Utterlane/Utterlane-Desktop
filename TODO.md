@@ -22,25 +22,26 @@ The approved direction is in [PRD.md](PRD.md#cross-platform-hud-parity). This se
 
 | ID | Workstream | Owner role | Branch / worktree | State | Acceptance proof |
 | --- | --- | --- | --- | --- | --- |
-| W0 | Lead integration and queue | Lead | `feat/hud-parity` / `transcription-benchmarks` | ACTIVE | Plan committed; child claims, reviews, classic merges and acceptance records |
-| W1 | Shared `hud-core` model and Iced integration | HUD model owner | `openchamber/hud-core` / `hud-core` | ACCEPTED (refactor; no bump) | Merged 08cffd7; 10 hud-core and 143 Iced tests; release build and both-theme HUD smoke passed; no GUI dependency |
+| W0 | Lead integration and queue | Lead | `main` / release integration | RELEASED 0.29.0 | Classic merge 78fdf5f; shared hud-core + X11 adapter + QA scaffold; native limits recorded; W2/W6/W7 next |
+| W1 | Shared `hud-core` model and Iced integration | HUD model owner | `openchamber/hud-core` / `hud-core` | ACCEPTED (refactor; no bump) | Merged 08cffd7 and published in 0.29.0; 10 hud-core and 143 Iced tests; release build and both-theme HUD smoke passed; no GUI dependency |
 | W2 | `Keyboard control` command, shortcut and Iced HUD entry | Input and HUD owner | `openchamber/hud-keyboard-control` / `hud-keyboard-control` | ACTIVE (child working) | Windows suite and focus-restoration witness; native macOS/X11 hooks |
 | W3 | macOS AppKit HUD: waveform, dot, collapse, resize, `Keyboard control` | macOS HUD owner | `openchamber/macos-hud` / `macos-hud` | DESIGN ACCEPTED; native blocked | Design and test plan merged; native macOS implementation and Xcode/UI evidence pending a macOS host |
-| W4 | Linux X11 HUD adapter | Linux platform owner | `openchamber/linux-x11-hud` / `linux-x11-hud` | IMPLEMENTED; native BLOCKED | Candidate merged 9872347; 36 platform-action tests; Xvfb/Openbox and native X11 evidence pending |
+| W4 | Linux X11 HUD adapter | Linux platform owner | `openchamber/linux-x11-hud` / `linux-x11-hud` | IMPLEMENTED; native BLOCKED | Candidate merged 9872347 and published in 0.29.0; 36 platform-action tests; Xvfb/Openbox and native X11 evidence pending |
 | W5 | wlroots layer-shell HUD | Wayland HUD owner | `openchamber/wayland-hud` / `wayland-hud` | DESIGN ACCEPTED; native blocked | Architecture and W5–W7 state/command contract merged; sway spike pending an authorized Wayland host |
 | W6 | GNOME Shell HUD extension | GNOME platform owner | `openchamber/gnome-hud` / `gnome-hud` | ACTIVE (design/prototype) | GNOME extension design/prototype against the W5 contract; native GNOME evidence pending |
 | W7 | KDE Plasma HUD component | KDE platform owner | `openchamber/kde-hud` / `kde-hud` | ACTIVE (design/prototype) | KWin/QML component design/prototype against the W5 contract; native Plasma evidence pending |
-| W8 | Parity QA, packaging and evidence matrix | Independent QA owner | `openchamber/hud-parity-qa` / `hud-parity-qa` | QA SCAFFOLD ACCEPTED; cells open | Matrix and Windows C4 PASS merged 31e7b85; native cells NOCAND; no parity claim |
+| W8 | Parity QA, packaging and evidence matrix | Independent QA owner | `openchamber/hud-parity-qa` / `hud-parity-qa` | QA SCAFFOLD ACCEPTED; cells open | Matrix and Windows C4 PASS merged 31e7b85 and published in 0.29.0; native cells NOCAND; no parity claim |
 
 **Worktree environment exception, 2026-12-03.** OpenChamber placed the first-wave child worktrees under `<harness-managed-worktree-root>/<name>`. The lead attempted to move them to the project's required `<repo>/.worktrees/<name>` location, but `git worktree move` returned `Permission denied` while the session bootstrap handles were live. The worktrees are isolated, based on `3711880`, and clean; they are not inside another agent's worktree. The lead will move or recreate them under the project location when the owning sessions release their handles, and will record the resulting paths here. This is an environment exception, not a change to the project rule.
 
 ### W0 · Lead integration and queue
 
-- [ ] Commit this plan on `feat/hud-parity`; create child sessions from that exact commit; record their session ids in `lead.brief`.
-- [ ] Keep one writer per workstream and one integration writer (the lead) for `feat/hud-parity`.
-- [ ] Review each returned candidate against its stated proof, merge the exact candidate with a classic two-parent merge and a self-contained intention message, and record acceptance separately.
-- [ ] Keep the user digest current with needs, verified state, blockers and next decisions.
-- [ ] Do not push or publish a parity candidate until the exact native evidence exists and the lead records the target-specific clearance.
+- [x] Commit this plan on `feat/hud-parity`; create child sessions from that exact commit; record their session ids in `lead.brief`.
+- [x] Keep one writer per workstream and one integration writer (the lead) for `feat/hud-parity`.
+- [x] Review the W1, W4 and W8 returns against their stated proof, merge the exact candidates with classic two-parent merges and self-contained intention messages, and record acceptance separately. W2, W6 and W7 remain in progress.
+- [x] Keep the user digest current with needs, verified state, blockers and next decisions.
+- [x] Publish only with explicit user clearance and recorded native limits. The user authorized the 0.29.x publication on 2026-12-04; native X11, macOS and Wayland acceptance remains open, and no target is claimed as natively qualified.
+- [x] Release 0.29.0 from classic merge 78fdf5f: shared `hud-core` and Iced integration, the X11 adapter candidate and the parity QA scaffold. The version is 0.29.0; native limits remain explicit.
 
 ### W1 · Shared `hud-core` model and Iced integration
 
