@@ -23,7 +23,7 @@ The approved direction is in [PRD.md](PRD.md#cross-platform-hud-parity). This se
 | ID | Workstream | Owner role | Branch / worktree | State | Acceptance proof |
 | --- | --- | --- | --- | --- | --- |
 | W0 | Lead integration and queue | Lead | `feat/hud-parity` / `transcription-benchmarks` | ACTIVE | Plan committed; child claims, reviews, classic merges and acceptance records |
-| W1 | Shared `hud-core` model and Iced integration | HUD model owner | `openchamber/hud-core` / `hud-core` | ACTIVE (child working) | Crate tests; Iced suite; unchanged Windows behavior; no GUI dependency |
+| W1 | Shared `hud-core` model and Iced integration | HUD model owner | `openchamber/hud-core` / `hud-core` | ACCEPTED (refactor; no bump) | Merged 74388f0; 10 hud-core and 143 Iced tests; release build and both-theme HUD smoke passed; no GUI dependency |
 | W2 | `Keyboard control` command, shortcut and Iced HUD entry | Input and HUD owner | `openchamber/hud-keyboard-control` / `hud-keyboard-control` | ACTIVE (child working) | Windows suite and focus-restoration witness; native macOS/X11 hooks |
 | W3 | macOS AppKit HUD: waveform, dot, collapse, resize, `Keyboard control` | macOS HUD owner | `openchamber/macos-hud` / `macos-hud` | DESIGN ACCEPTED; native blocked | Design and test plan merged; native macOS implementation and Xcode/UI evidence pending a macOS host |
 | W4 | Linux X11 HUD adapter | Linux platform owner | `openchamber/linux-x11-hud` / `linux-x11-hud` | ACTIVE (child working) | Xvfb/Openbox plus native X11 pointer, shortcut, waveform and focus witnesses |
@@ -44,7 +44,7 @@ The approved direction is in [PRD.md](PRD.md#cross-platform-hud-parity). This se
 
 ### W1 · Shared `hud-core` model and Iced integration
 
-**State:** IMPLEMENTED; release verification blocked · claimed 2026-12-03T22:44:59Z · session `ses_dc1ec6f61ffeZSc7yJSk6skylG` · branch `openchamber/hud-core` · source candidate `6c9b1132dfc35ea148168b0f929b07f1364eb88e` (base `3711880`).
+**State:** ACCEPTED — refactor; no user-facing version bump · claimed 2026-12-03T22:44:59Z · session `ses_dc1ec6f61ffeZSc7yJSk6skylG` · branch `openchamber/hud-core` · source candidate `6c9b1132dfc35ea148168b0f929b07f1364eb88e` (base `3711880`).
 
 Use `hud-core` (ASCII name) as the crate name. The PRD calls it the shared HUD model.
 
@@ -53,7 +53,7 @@ Use `hud-core` (ASCII name) as the crate name. The PRD calls it the shared HUD m
 - [x] Move the waveform tests into `hud-core` and retain the Iced pixel tests. Add a golden contract for visible columns given the same sequence, timestamps and sample positions, a fixed-grid redraw test, and reveal tests for reversal and first presentation. AppKit integration and native rendering evidence remain W3.
 - [x] Review the untracked draft in the lead worktree as a starting point; extract from the original Iced implementation to preserve its timing and keep test-only methods out of the public interface.
 - [x] On Windows 11 Pro x64 (build 22631), Rust/Cargo 1.100.1, using the existing shared Cargo target: `cargo test --locked --offline --manifest-path crates/hud-core/Cargo.toml` passed 10 tests; `cargo test --locked --offline --manifest-path crates/iced-app/Cargo.toml` passed 143 tests, including the existing Iced pixel tests. `cargo tree --locked --offline --manifest-path crates/hud-core/Cargo.toml` showed only `hud-core`. No user-facing version bump.
-- [ ] `cargo build --release --locked --offline --manifest-path crates/iced-app/Cargo.toml` exited 101 with `CARGO_BUILD_JOBS=3`: Windows refused to start the `cpal v0.16.0` release build script (`os error 5`, Access denied; script never executed). The exact release executable and both-theme private-desktop motion smoke remain unverified. Resume on the source candidate once the execution denial has been resolved through the authorized host process. Live waveform presentation is a separate native check.
+- [x] The child's first release build was blocked by a stale `utterlane-mobile-audit-trials` target path. The lead reran `cargo build --release --locked --offline --manifest-path crates/iced-app/Cargo.toml` with the established `utterlane-0287-release-target`; it passed. The exact executable `06401460e03953edecc3c5910ce556d6e82eb4cbc37741dc9ee3ed533f123d20` passed `windows_iced_smoke.py --hud-motion` in light and dark with Windows animations off. Candidate merged at `74388f0`; no version bump.
 
 ### W2 · `Keyboard control` command, shortcut and Iced HUD entry
 
