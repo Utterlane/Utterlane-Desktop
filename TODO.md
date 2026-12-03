@@ -42,13 +42,16 @@ The approved direction is in [PRD.md](PRD.md#cross-platform-hud-parity). This se
 
 ### W1 · Shared `hud-core` model and Iced integration
 
+**State:** IMPLEMENTED; release verification blocked · claimed 2026-12-03T22:44:59Z · session `ses_dc1ec6f61ffeZSc7yJSk6skylG` · branch `openchamber/hud-core` · source candidate `6c9b1132dfc35ea148168b0f929b07f1364eb88e` (base `3711880`).
+
 Use `hud-core` (ASCII name) as the crate name. The PRD calls it the shared HUD model.
 
-- [ ] Create `crates/hud-core` as an Apache-2.0, GUI-free crate. Move the waveform clock, six-sample reserve, interpolated envelope, `VISIBLE`, 60 Hz request and `Reveal` from `crates/iced-app/src/app/hud/waveform.rs` and `motion.rs`. Keep the public API small enough for both the Iced HUD and AppKit.
-- [ ] Add the path dependency to `crates/iced-app/Cargo.toml`; replace the Iced module with a thin re-export; make `Morph` use `hud-core::Reveal`; update the lockfiles. Do not change the Windows motion behavior or visuals.
-- [ ] Move the waveform tests into `hud-core`; retain the Iced pixel tests. Add a golden test proving the same sequence and timestamps give the same visible columns in both renderers. Add a test that `Reveal` retargets without jumping.
-- [ ] A draft of `crates/hud-core/src/lib.rs` exists in the lead worktree at `C:/git/Utterlane-Desktop/.worktrees/transcription-benchmarks/crates/hud-core/src/lib.rs`; read it as a starting point only. It is not committed and it has no `Cargo.toml`. Replace anything that does not match the contract.
-- [ ] Proof: `cargo test --locked --offline --manifest-path crates/hud-core/Cargo.toml`; `cargo test --locked --offline --manifest-path crates/iced-app/Cargo.toml`; `cargo build --release --locked --offline --manifest-path crates/iced-app/Cargo.toml`; record the exact candidate. This is a refactor; no user-facing version bump by itself.
+- [x] Create `crates/hud-core` as an Apache-2.0, GUI-free crate. Move the waveform clock, six-sample reserve, interpolated envelope, `VISIBLE`, 60 Hz request and `Reveal` from `crates/iced-app/src/app/hud/waveform.rs` and `motion.rs`. Keep the public API small enough for both the Iced HUD and AppKit.
+- [x] Add the path dependency to `crates/iced-app/Cargo.toml`; replace the Iced module with a thin re-export; make `Morph` use `hud-core::Reveal`; update the lockfiles. Preserve Iced drawing, geometry and redraw call sites.
+- [x] Move the waveform tests into `hud-core` and retain the Iced pixel tests. Add a golden contract for visible columns given the same sequence, timestamps and sample positions, a fixed-grid redraw test, and reveal tests for reversal and first presentation. AppKit integration and native rendering evidence remain W3.
+- [x] Review the untracked draft in the lead worktree as a starting point; extract from the original Iced implementation to preserve its timing and keep test-only methods out of the public interface.
+- [x] On Windows 11 Pro x64 (build 22631), Rust/Cargo 1.100.1, using the existing shared Cargo target: `cargo test --locked --offline --manifest-path crates/hud-core/Cargo.toml` passed 10 tests; `cargo test --locked --offline --manifest-path crates/iced-app/Cargo.toml` passed 143 tests, including the existing Iced pixel tests. `cargo tree --locked --offline --manifest-path crates/hud-core/Cargo.toml` showed only `hud-core`. No user-facing version bump.
+- [ ] `cargo build --release --locked --offline --manifest-path crates/iced-app/Cargo.toml` exited 101 with `CARGO_BUILD_JOBS=3`: Windows refused to start the `cpal v0.16.0` release build script (`os error 5`, Access denied; script never executed). The exact release executable and both-theme private-desktop motion smoke remain unverified. Resume on the source candidate once the execution denial has been resolved through the authorized host process. Live waveform presentation is a separate native check.
 
 ### W2 · `Keyboard control` command, shortcut and Iced HUD entry
 
