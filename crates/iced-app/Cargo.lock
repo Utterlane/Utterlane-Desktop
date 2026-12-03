@@ -1326,6 +1326,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
+name = "hud-core"
+version = "0.1.0"
+
+[[package]]
 name = "iana-time-zone"
 version = "0.1.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3699,6 +3703,7 @@ version = "0.28.11"
 dependencies = [
  "ashpd",
  "embed-resource",
+ "hud-core",
  "iced",
  "image",
  "local-asr",

@@ -1,10 +1,10 @@
+pub(super) use hud_core::Reveal as Morph;
 use iced::{Point, Rectangle, Vector, touch};
 use std::time::{Duration, Instant};
 
 pub(super) const DOT_DELAY: Duration = Duration::from_secs(1);
 pub(super) const DOT_SIDE: f32 = 44.;
 const SLOP: f32 = 8.;
-const DURATION: Duration = Duration::from_millis(180);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Pointer {
@@ -73,43 +73,6 @@ impl Press {
 
     pub fn tap(&self, now: Instant, inside: bool) -> bool {
         inside && !self.moved && !self.held(now)
-    }
-}
-
-#[derive(Default)]
-pub(super) struct Morph {
-    value: f32,
-    target: f32,
-    running: Option<(Instant, f32)>,
-}
-
-impl Morph {
-    pub fn at(&mut self, now: Instant, expanded: bool, animate: bool) -> f32 {
-        let target = if expanded { 1. } else { 0. };
-        if !animate {
-            self.value = target;
-            self.target = target;
-            self.running = None;
-            return self.value;
-        }
-        if let Some((started, from)) = self.running {
-            let t = (now.saturating_duration_since(started).as_secs_f32() / DURATION.as_secs_f32()).min(1.);
-            let eased = t * t * (3. - 2. * t);
-            self.value = mix(from, self.target, eased);
-            if t == 1. {
-                self.running = None;
-                self.value = self.target;
-            }
-        }
-        if target != self.target {
-            self.target = target;
-            self.running = (self.value != target).then_some((now, self.value));
-        }
-        self.value
-    }
-
-    pub fn moving(&self) -> bool {
-        self.running.is_some()
     }
 }
 
