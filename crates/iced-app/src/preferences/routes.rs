@@ -6,7 +6,7 @@ use super::{
 };
 use iced::{
     Center, Element,
-    widget::{Column, checkbox, column, container, pick_list, radio, row, text, tooltip},
+    widget::{Column, checkbox, column, container, pick_list, row, text, toggler, tooltip},
 };
 use std::{collections::BTreeSet, fmt, io};
 use utterlane_controller::service::capture_preferences::{
@@ -93,7 +93,13 @@ impl Preferences {
         let enabled = self.routes.confirmed.as_ref().is_some_and(|prefs| prefs.pre_normalize_live_audio);
         let writable = self.writable == Some(true) && self.routes.confirmed.is_some();
         let message = change(CapturePreference::PreNormalizeLiveAudio(!enabled));
-        let control = radio("Pre-normalize to 16 kHz", true, Some(enabled), |_| message.clone()).text_size(14);
+        let toggle = message.clone();
+        let control = toggler(enabled)
+            .label("Pre-normalize to 16 kHz")
+            .on_toggle_maybe(writable.then_some(move |_| toggle.clone()))
+            .size(22)
+            .text_size(14)
+            .spacing(10);
         let info = tooltip(
             container(text("ⓘ").size(17)).padding([2, 4]),
             text("Experimental. For new recordings with compatible live recognition, converts the input to 16 kHz mono when that reduces the data sent. This setting does not change how audio is saved.\n\nFor 48 kHz stereo, this sends about one-sixth as much audio through the pipe.\n\nConversion adds a processing step and has not been shown to speed up decoding.")
