@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {FixtureState} from './fixture-state.js';
+import * as fixture from './fixture-state.js';
 import {Presentation, scaleStep, dotRelease, localUnixBus} from './utterlane-hud@utterlane.github.io/protocol.js';
 
+const {FixtureState} = fixture;
 const view = {mapped: true, width: 120, hover: false, hold: false, keyboard: 'inactive', serial: 0};
 const frame = {generation: 1, sequence: 1, meterSequence: 4, levels: [0.1, 0.6], reveal: 0.5, stripePhase: 0};
 
@@ -86,6 +87,32 @@ test('keyboard responses cannot acknowledge an older request or a hidden HUD', (
     assert.equal(app.state.keyboardWanted, false);
     assert.equal(app.report({...view, mapped: false, keyboard: 'focused', serial}), false);
     assert.equal(app.command(3, 1, 'KeyboardControl', {action: 'enter'}, 0), 'unavailable');
+});
+
+test('a keyboard release survives a capture transition but cannot release a newer request', () => {
+    const app = new FixtureState();
+    app.report(view);
+    app.command(1, 1, 'KeyboardControl', {action: 'enter'}, 0);
+    const first = app.state.keyboardSerial;
+    app.command(2, 1, 'Record', {}, 1);
+    assert.equal(app.command(3, 1, 'KeyboardControl', {action: 'leave', serial: first}, 2), 'accepted');
+    assert.equal(app.state.keyboardWanted, false);
+    app.command(4, 2, 'KeyboardControl', {action: 'enter'}, 3);
+    assert.equal(app.command(5, 1, 'KeyboardControl', {action: 'leave', serial: first}, 4), 'stale');
+    assert.equal(app.state.keyboardWanted, true);
+});
+
+test('an unacknowledged Open expires despite the unchanged Shell owner', () => {
+    assert.equal(typeof fixture.FixturePeer, 'function', 'fixture requires an expiring provisional session');
+    const lostOpen = new fixture.FixturePeer(':1.4', 'lost', 50);
+    assert.equal(lostOpen.accepts(':1.4', 'lost', 3049), true);
+    assert.equal(lostOpen.accepts(':1.4', 'lost', 3050), false);
+    const attached = new fixture.FixturePeer(':1.4', 'attached', 5000);
+    assert.equal(attached.accepts(':1.9', 'attached', 5001), false);
+    assert.equal(attached.accepts(':1.4', 'lost', 5001), false);
+    assert.equal(attached.accepts(':1.4', 'attached', 5001), true);
+    attached.confirm();
+    assert.equal(attached.accepts(':1.4', 'attached', 10000), true);
 });
 
 test('a short inside tap records; an outside release, a hold or a drag never records', () => {

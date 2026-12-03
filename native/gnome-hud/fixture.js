@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import {FixtureState} from './fixture-state.js';
+import {FixturePeer, FixtureState, OPEN_CONFIRM_MS} from './fixture-state.js';
 import {ARG_TYPES, CAPABILITY, FRAME_TYPES, IFACE, MAJOR, MINOR, NAME, PATH, STATE_TYPES, XML, isCounter}
     from './utterlane-hud@utterlane.github.io/protocol.js';
 import {pack, sessionBus, unpack} from './utterlane-hud@utterlane.github.io/wire.js';
@@ -14,6 +14,7 @@ const bus = sessionBus();
 const app = new FixtureState(GLib.uuid_string_random(), ARGV.includes('--dark') ? 'dark' : 'light',
     ARGV.includes('--lecture') ? 'Lecture' : 'Dictation');
 let peer;
+let confirmTimer = 0;
 let timer = 0;
 let exitCode = 0;
 
@@ -36,12 +37,24 @@ function isShell(sender) {
 }
 
 function revoke() {
+    clearConfirmationTimer();
     peer = null;
     app.resetView();
 }
 
+function clearConfirmationTimer() {
+    if (confirmTimer)
+        GLib.Source.remove(confirmTimer);
+    confirmTimer = 0;
+}
+
+function confirmPeer() {
+    peer.confirm();
+    clearConfirmationTimer();
+}
+
 function changed() {
-    if (!peer || peer.pending ||
+    if (!peer?.confirmed || peer.pending ||
         (app.state.revision <= peer.revision && !(app.frame?.sequence > peer.sequence)))
         return;
     peer.pending = true;
@@ -76,7 +89,7 @@ function respond(invocation, signature, values) {
 }
 
 function bound(invocation, token) {
-    if (peer && invocation.get_sender() === peer.sender && token === peer.session)
+    if (peer?.accepts(invocation.get_sender(), token, now()))
         return true;
     invocation.return_dbus_error(`${IFACE}.Unavailable`, 'No authorized fixture session.');
     return false;
@@ -90,7 +103,12 @@ const object = Gio.DBusExportedObject.wrapJSObject(XML, {
             return;
         }
         revoke();
-        peer = {sender, session: GLib.uuid_string_random(), revision: app.state.revision, sequence: 0, pending: false};
+        peer = new FixturePeer(sender, GLib.uuid_string_random(), now(), app.state.revision);
+        confirmTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, OPEN_CONFIRM_MS, () => {
+            confirmTimer = 0;
+            revoke();
+            return GLib.SOURCE_REMOVE;
+        });
         respond(invocation, '(sa{sv})', [peer.session, pack(app.state, STATE_TYPES)]);
     },
     ReadAsync([token, revision, sequence], invocation) {
@@ -100,6 +118,7 @@ const object = Gio.DBusExportedObject.wrapJSObject(XML, {
             invocation.return_dbus_error(`${IFACE}.Unavailable`, 'Invalid HUD cursor.');
             return;
         }
+        confirmPeer();
         const delta = app.read(revision, sequence);
         peer.revision = delta.state?.revision ?? revision;
         peer.sequence = delta.frame?.sequence ?? sequence;
@@ -109,13 +128,18 @@ const object = Gio.DBusExportedObject.wrapJSObject(XML, {
     ReportViewAsync([token, mapped, width, hover, hold, keyboard, serial], invocation) {
         if (!bound(invocation, token))
             return;
-        app.report({mapped, width, hover, hold, keyboard, serial});
+        if (app.report({mapped, width, hover, hold, keyboard, serial}))
+            confirmPeer();
         respond(invocation, '()', []);
         schedule();
     },
     CommandAsync([token, id, epoch, opcode, args], invocation) {
         if (!bound(invocation, token))
             return;
+        if (!peer.confirmed) {
+            respond(invocation, '(s)', ['unavailable']);
+            return;
+        }
         const result = app.command(id, epoch, opcode, unpack(args, ARG_TYPES), now());
         respond(invocation, '(s)', [result]);
         schedule();
@@ -169,6 +193,7 @@ const controls = [
 loop.run();
 for (const source of controls)
     GLib.Source.remove(source);
+clearConfirmationTimer();
 if (timer)
     GLib.Source.remove(timer);
 Gio.bus_unwatch_name(shellWatch);

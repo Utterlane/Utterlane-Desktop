@@ -26,7 +26,7 @@ export const STATE_TYPES = {
 export const FRAME_TYPES = {
     generation: 't', sequence: 't', meterSequence: 't', levels: 'ad', reveal: 'd', stripePhase: 'd',
 };
-export const ARG_TYPES = {action: 's', step: 'i'};
+export const ARG_TYPES = {action: 's', step: 'i', serial: 't'};
 export const isCounter = value => Number.isSafeInteger(value) && value >= 0;
 const unit = value => Number.isFinite(value) && value >= 0 && value <= 1;
 const text = (value, limit) => typeof value === 'string' && value.length <= limit;

@@ -1,6 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 import {MAX_COLUMNS, isCounter, scaleStep} from './utterlane-hud@utterlane.github.io/protocol.js';
 
+export const OPEN_CONFIRM_MS = 3000;
+
+export class FixturePeer {
+    constructor(sender, session, openedAt, revision = 0) {
+        this.sender = sender;
+        this.session = session;
+        this.revision = revision;
+        this.sequence = 0;
+        this.pending = false;
+        this.expiresAt = openedAt + OPEN_CONFIRM_MS;
+        this.confirmed = false;
+    }
+
+    accepts(sender, token, at) {
+        return this.sender === sender && this.session === token && (this.confirmed || at < this.expiresAt);
+    }
+
+    confirm() {
+        this.confirmed = true;
+    }
+}
+
 // Synthetic authority for the probe. Its scripted samples and easing are not the hud-core clock or a performance oracle.
 export class FixtureState {
     constructor(instance = 'fixture', theme = 'light', mode = 'Dictation') {
@@ -54,7 +76,10 @@ export class FixtureState {
         if (!isCounter(id) || id <= this.highestRequest)
             return 'stale';
         this.highestRequest = id;
-        const result = epoch === this.state.epoch ? this.dispatch(opcode, args, now) : 'stale';
+        const leave = opcode === 'KeyboardControl' && args.action === 'leave';
+        // A release applies to a focus request, which can outlive a capture transition.
+        const current = leave ? args.serial === this.state.keyboardSerial : epoch === this.state.epoch;
+        const result = current ? this.dispatch(opcode, args, now) : 'stale';
         this.replies.set(id, result);
         if (this.replies.size > 64)
             this.replies.delete(this.replies.keys().next().value);

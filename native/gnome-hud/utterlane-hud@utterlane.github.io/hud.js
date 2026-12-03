@@ -32,7 +32,7 @@ export class Hud {
         this.grip = this.button(this.panel, '↕', 'Move floating controls', () => this.toggleScale());
         this.record = this.button(this.panel, '●', 'Start recording', () => this.recordAction(this.state.epoch));
         this.keyboardButton = this.button(this.panel, 'Keyboard control', 'Keyboard control',
-            () => this.send('KeyboardControl', {action: this.state.keyboardWanted ? 'leave' : 'enter'}));
+            () => this.state.keyboardWanted ? this.requestKeyboardLeave() : this.send('KeyboardControl', {action: 'enter'}));
         this.actions = [
             this.button(this.panel, '☷', 'Recent transcripts', () => this.send('Recents')),
             this.button(this.panel, '⚙', 'Settings', () => this.send('Settings')),
@@ -120,6 +120,7 @@ export class Hud {
         this.state = state;
         this.frame = frame;
         if (!state?.visible) {
+            this.scaleMenu.hide();
             this.hover(false);
             this.cancelPress();
             this.leaveKeyboard();
@@ -178,11 +179,12 @@ export class Hud {
         if (Main.sessionMode.isLocked || Main.overview.visible || !Main.layoutManager.monitors[this.monitor] ||
             global.display.get_monitor_in_fullscreen(this.monitor)) {
             this.root.hide();
+            this.scaleMenu.hide();
             this.hover(false);
             this.cancelPress();
             if (this.state.keyboardWanted && (this.keyboard !== 'inactive' || this.attemptedSerial !== this.state.keyboardSerial)) {
                 this.attemptedSerial = this.state.keyboardSerial;
-                this.send('KeyboardControl', {action: 'leave'});
+                this.requestKeyboardLeave();
             }
             this.leaveKeyboard();
             this.report();
@@ -465,11 +467,16 @@ export class Hud {
             global.stage.set_key_focus(null);
     }
 
+    requestKeyboardLeave() {
+        if (this.state)
+            this.send('KeyboardControl', {action: 'leave', serial: this.state.keyboardSerial});
+    }
+
     focusChanged() {
         if (this.keyboard === 'focused' && !this.ownsFocus()) {
             this.keyboard = 'inactive';
             this.report();
-            this.send('KeyboardControl', {action: 'leave'});
+            this.requestKeyboardLeave();
         }
     }
 
@@ -494,7 +501,7 @@ export class Hud {
             else {
                 this.leaveKeyboard();
                 this.report();
-                this.send('KeyboardControl', {action: 'leave'});
+                this.requestKeyboardLeave();
             }
             return Clutter.EVENT_STOP;
         }
