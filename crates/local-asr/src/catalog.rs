@@ -46,13 +46,13 @@ pub const MODEL_CATALOG: &[ModelArtifact] = &[
         bytes: 402_226_496,
         sha256: "c07c7a0c76aa573334df88afc3a0c3bed45f90a35f09c22979e811078be30e6d",
     },
-    // CrispASR PR #624: `convert-parakeet-to-gguf.py --quant q2_0` copies the published ternary codes and FP16 scales into standard ggml Q2_0 blocks, so the stock Parakeet runtime loads it without a new type or loader change. The verified conversion is 217,248,256 bytes with 725 tensors and 264 Q2_0 projections (169,869,312 bytes), and every payload is byte-identical to an independently written control. The digest pins that exact file; `resolve/main` follows the publisher's current revision because the artifact has no commit-pinned revision, so the byte count and SHA-256, not the URL revision, are the integrity contract verified before selection.
+    // CrispASR PR #624: `convert-parakeet-to-gguf.py --quant q2_0` copies the published ternary codes and FP16 scales into standard ggml Q2_0 blocks, so the stock Parakeet runtime loads it without a new type or loader change. The verified conversion is 217,248,256 bytes with 725 tensors and 264 Q2_0 projections (169,869,312 bytes), and every payload is byte-identical to an independently written control. The model card at the pinned revision records the same bytes, SHA-256, source revision and CC-BY-4.0 licence, so the revision pin identifies both the artifact and its provenance.
     ModelArtifact {
         id: "parakeet-redux-q2_0",
         name: "Moondream Parakeet Redux Q2_0",
         kind: ModelKind::Speech,
         filename: "parakeet-redux-q2_0.gguf",
-        url: "https://huggingface.co/cstr/parakeet-redux-GGUF/resolve/main/parakeet-redux-q2_0.gguf",
+        url: "https://huggingface.co/lrq3000/parakeet-redux-GGUF/resolve/7b117b9cbb10d087a971d5de8c9e69b95e75dec8/parakeet-redux-q2_0.gguf",
         bytes: 217_248_256,
         sha256: "227c2a59d5bb7f543edfe40fda44b380c8e7100f2409468029be99fc9b0caaf9",
     },

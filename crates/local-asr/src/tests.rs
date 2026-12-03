@@ -248,7 +248,7 @@ fn redux_q2_0_catalog_entry_pins_the_smaller_standard_quantization() {
     );
     assert_eq!(
         model.url,
-        "https://huggingface.co/cstr/parakeet-redux-GGUF/resolve/main/parakeet-redux-q2_0.gguf"
+        "https://huggingface.co/lrq3000/parakeet-redux-GGUF/resolve/7b117b9cbb10d087a971d5de8c9e69b95e75dec8/parakeet-redux-q2_0.gguf"
     );
     let q4_k = MODEL_CATALOG
         .iter()
