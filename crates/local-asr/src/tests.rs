@@ -229,6 +229,45 @@ fn suggested_speech_artifact_matches_the_chosen_ultra_publisher_pin() {
     );
 }
 
+/// The compact Redux option is the standard Q2_0 conversion from CrispASR PR #624, not the
+/// transcribe.cpp TQ1_G128 layout or an older Redux dequantisation. Pin the publisher bytes so
+/// that a partially uploaded or differently converted file is rejected before it is selected.
+#[test]
+fn redux_q2_0_catalog_entry_pins_the_smaller_standard_quantization() {
+    let model = MODEL_CATALOG
+        .iter()
+        .find(|model| model.id == "parakeet-redux-q2_0")
+        .expect("the compact Moondream Parakeet Redux Q2_0 option is catalogued");
+    assert_eq!(model.name, "Moondream Parakeet Redux Q2_0");
+    assert_eq!(model.kind, ModelKind::Speech);
+    assert_eq!(model.filename, "parakeet-redux-q2_0.gguf");
+    assert_eq!(model.bytes, 217_248_256);
+    assert_eq!(
+        model.sha256,
+        "227c2a59d5bb7f543edfe40fda44b380c8e7100f2409468029be99fc9b0caaf9"
+    );
+    assert_eq!(
+        model.url,
+        "https://huggingface.co/cstr/parakeet-redux-GGUF/resolve/main/parakeet-redux-q2_0.gguf"
+    );
+    let q4_k = MODEL_CATALOG
+        .iter()
+        .find(|model| model.id == "parakeet-redux-q4_k")
+        .unwrap();
+    assert!(
+        model.bytes < q4_k.bytes,
+        "Q2_0 must be the smaller Redux option"
+    );
+    assert_eq!(
+        MODEL_CATALOG
+            .iter()
+            .filter(|model| model.id == "parakeet-redux-q2_0")
+            .count(),
+        1,
+        "one stable id maps to one acquisition source"
+    );
+}
+
 #[test]
 fn catalog_verifies_all_bytes_including_after_the_first_buffer() {
     let root = std::env::temp_dir().join(format!("utterlane-catalog-{}", std::process::id()));
