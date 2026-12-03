@@ -500,14 +500,16 @@ fn serve(address: &str, bindings: Bindings, sink: &EventSink, stop: &Stop) -> io
     for member in ["Activated", "Deactivated", "ShortcutsChanged"] {
         bus.watch(&owner, ROOT, IFACE, Some(member), None)?;
     }
-    let rows = COMMANDS
-        .map(|(id, s)| {
-            format!(
+    let rows = COMMANDS.into_iter()
+        .filter_map(|(id, s)| {
+            let chord = bindings.get(s)?;
+            Some(format!(
                 "('{id}',{{'description': <'{}'>,'preferred_trigger': <'{}'>}})",
                 s.label(),
-                trigger(bindings.get(s))
-            )
+                trigger(chord)
+            ))
         })
+        .collect::<Vec<_>>()
         .join(",");
     let args = format!("(objectpath '{session}',[{rows}],'',{{'handle_token': <'bind'>}})");
     let result = bus.request(&owner, &format!("{req}/bind"), "BindShortcuts", &args)?;

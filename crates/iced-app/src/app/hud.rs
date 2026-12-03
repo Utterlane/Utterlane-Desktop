@@ -4,6 +4,8 @@ use iced::{Element, Point, Rectangle, Size, Task, Vector, keyboard, mouse, windo
 use std::time::{Duration, Instant};
 
 mod finishing;
+mod keyboard_control;
+pub(crate) use keyboard_control::KeyboardVisit;
 mod motion;
 use motion::{DOT_SIDE, Morph, Pointer, Press};
 pub(super) use finishing::Finishing;
@@ -40,6 +42,8 @@ const GRIP: &str = "floating-controls-grip";
 const SCALE_UP: &str = "floating-controls-scale-up";
 const SCALE_DOWN: &str = "floating-controls-scale-down";
 const SCALE_MENU_HEIGHT: f32 = 68.;
+const KEYBOARD_ROW_HEIGHT: f32 = 30.;
+const FOCUS_SCOPE: &str = "floating-controls-scope";
 pub(super) const RECORD_ID: &str = "floating-controls-record";
 const GRACE: Duration = Duration::from_millis(350);
 // A resting dot waits briefly so pointer travel across it does not flash the HUD.
@@ -99,6 +103,7 @@ pub(super) struct State {
     hover_since: Option<Instant>,
     force_expand: bool,
     keyboard: bool,
+    keyboard_visit: Option<KeyboardVisit>,
     focus_grip_when_open: bool,
     gesture: Option<Gesture>,
     gesture_last: Instant,
@@ -128,6 +133,7 @@ impl Default for State {
             hover_since: None,
             force_expand: false,
             keyboard: false,
+            keyboard_visit: None,
             focus_grip_when_open: false,
             gesture: None,
             gesture_last: now,
@@ -186,6 +192,7 @@ impl State {
         now >= self.linger_until
     }
     fn frame(&self, lecture: bool, preferred: f32, output: f32, collapsed: bool) -> Frame {
+        let output = output + KEYBOARD_ROW_HEIGHT;
         let mut scale = preferred;
         let mut size = self.bars[usize::from(lecture)];
         if let Some(work) = self.area {
@@ -508,6 +515,10 @@ impl App {
                 }
             }
             Event::Keyboard(focused) => {
+                if !focused && let Some(visit) = s.keyboard_visit.clone() {
+                    // X11 also emits FocusOut for a temporary keyboard grab. Only a native change of the focus target ends the visit.
+                    return visit.check_on_focus_out(id);
+                }
                 s.keyboard = focused;
                 s.linger_until = now + GRACE;
                 if !focused {
@@ -717,6 +728,15 @@ impl App {
         }
         if mods.control() || mods.alt() || mods.logo() {
             return None;
+        }
+        if *key == Named::Tab && self.hud_state.keyboard_visit.is_some() {
+            use iced::advanced::widget::{Id, operate, operation};
+            let scope = Id::from(FOCUS_SCOPE);
+            return Some(if mods.shift() {
+                operate(operation::scope(scope, operation::focusable::focus_previous()))
+            } else {
+                operate(operation::scope(scope, operation::focusable::focus_next()))
+            });
         }
         if *key == Named::ContextMenu || (*key == Named::F10 && mods.shift()) {
             return Some(iced::widget::operation::is_focused(GRIP).then(move |focused| {

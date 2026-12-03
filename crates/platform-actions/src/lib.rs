@@ -13,7 +13,8 @@ pub use pointer::PointerAnchor;
 mod win;
 #[cfg(windows)]
 pub use win::{
-    PlatformActions, configure_hud, hud_work_area, place_picker, pointer_anchor, show_hud,
+    HudKeyboardFocus, PlatformActions, begin_hud_keyboard_control, configure_hud, hud_work_area,
+    place_picker, pointer_anchor, show_hud,
 };
 #[cfg(windows)]
 use win as native;
@@ -163,6 +164,7 @@ pub enum Shortcut {
     Record,
     Notes,
     Recents,
+    KeyboardControl,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +174,7 @@ pub enum Intent {
     Recents,
     Restore,
     ShowHud,
+    KeyboardControl,
     Quit,
     /// Explorer restarted and could not restore the icon. Make the workspace reachable again.
     TrayUnavailable,
@@ -269,7 +272,7 @@ impl PlatformActions {
     ) -> io::Result<Self> {
         Err(unsupported())
     }
-    pub fn rebind(&mut self, _: Shortcut, _: Chord) -> io::Result<()> {
+    pub fn rebind(&mut self, _: Shortcut, _: Option<Chord>) -> io::Result<()> {
         Err(unsupported())
     }
 }

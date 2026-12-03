@@ -134,7 +134,7 @@ impl Preferences {
 
     fn discard_key_conflicts(&self, key: utterlane_desktop::settings::DiscardKey) -> bool {
         let Ok(chord) = key.to_string().parse::<platform_actions::Chord>() else { return false };
-        platform_actions::Shortcut::ALL.into_iter().any(|shortcut| self.bindings().get(shortcut) == chord)
+        platform_actions::Shortcut::ALL.into_iter().any(|shortcut| self.bindings().get(shortcut) == Some(chord))
     }
 
     pub(super) fn discard_key_control(&self) -> Element<'_, Message> {

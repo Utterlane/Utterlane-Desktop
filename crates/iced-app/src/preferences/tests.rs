@@ -402,6 +402,54 @@ fn hourly_reminders_are_durable_and_emit_the_matching_service_request() {
 }
 
 #[test]
+fn legacy_hotkeys_keep_existing_commands_and_persist_new_default() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join(storage::FILE);
+    fs::write(&path, r#"{"bindings":["Alt+Shift+F9","Ctrl+Space","Alt+Shift+V"]}"#).unwrap();
+    let settings = UiSettings::read(root).unwrap().unwrap();
+    settings.save(root, Some(settings)).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        saved["bindings"],
+        serde_json::json!(["Alt+Shift+F9", "Ctrl+Space", "Alt+Shift+V", "Alt+Shift+K"]),
+    );
+    assert_eq!(UiSettings::read(root).unwrap(), Some(settings));
+}
+
+#[test]
+fn legacy_hotkey_collision_keeps_the_existing_owner() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join(storage::FILE);
+    fs::write(&path, r#"{"bindings":["Ctrl+Space","Alt+Shift+K","Alt+Shift+V"]}"#).unwrap();
+    let settings = UiSettings::read(root).unwrap().unwrap();
+    settings.save(root, Some(settings)).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        saved["bindings"],
+        serde_json::json!(["Ctrl+Space", "Alt+Shift+K", "Alt+Shift+V", null]),
+    );
+    assert_eq!(UiSettings::read(root).unwrap(), Some(settings));
+
+    let mut prefs = Preferences::load(root).unwrap();
+    prefs.set_rebinding_available(true);
+    let command = Shortcut::KeyboardControl;
+    prefs.update(Message::EditHotkey(command), root).unwrap();
+    let chosen: Chord = "Alt+Shift+F7".parse().unwrap();
+    prefs.update(Message::CapturedChord(chosen), root).unwrap();
+    let Effect::Rebind(command, chord) = prefs.update(Message::SaveHotkey, root).unwrap() else {
+        panic!("expected the Keyboard control rebind");
+    };
+    prefs.commit_rebind(command, chord, root, |_, _| Ok(())).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(root.join(storage::FILE)).unwrap()).unwrap();
+    assert_eq!(
+        saved["bindings"],
+        serde_json::json!(["Ctrl+Space", "Alt+Shift+K", "Alt+Shift+V", "Alt+Shift+F7"]),
+    );
+}
+
+#[test]
 fn hotkey_failure_preserves_draft_and_does_not_publish_an_unregistered_chord() {
     use iced::keyboard::{Key, Modifiers};
     let dir = tempdir().unwrap();
@@ -428,7 +476,7 @@ fn hotkey_failure_preserves_draft_and_does_not_publish_an_unregistered_chord() {
             )))
             .is_err()
     );
-    assert_eq!(prefs.bindings().get(shortcut).to_string(), "Alt+Shift+F9");
+    assert_eq!(prefs.bindings().get(shortcut).unwrap().to_string(), "Alt+Shift+F9");
     assert!(matches!(
         prefs.update(Message::SaveHotkey, root).unwrap(),
         Effect::Rebind(_, _)
@@ -438,7 +486,7 @@ fn hotkey_failure_preserves_draft_and_does_not_publish_an_unregistered_chord() {
         .unwrap();
     assert_eq!(
         Preferences::load(root).unwrap().bindings().get(shortcut),
-        chord
+        Some(chord)
     );
 }
 
@@ -457,7 +505,7 @@ fn failed_persistence_restores_the_previously_registered_chord() {
         .unwrap();
     let mut attempts = Vec::new();
     let result = prefs.commit_rebind(Shortcut::Recents, replacement, root, |_, chord| {
-        attempts.push(chord.to_string());
+        attempts.push(chord.unwrap().to_string());
         if attempts.len() == 1 {
             // Simulate a conflicting change after successful OS registration, but before publication.
             fs::write(root.join(storage::FILE), b"future settings")?;
@@ -488,7 +536,7 @@ fn hotkey_conflict_names_its_owner_and_escape_keeps_the_original() {
     assert!(prefs.cancel_hotkey());
     assert!(!prefs.recording_hotkey());
     assert_eq!(
-        prefs.bindings().get(Shortcut::Notes).to_string(),
+        prefs.bindings().get(Shortcut::Notes).unwrap().to_string(),
         "Alt+Shift+F9"
     );
 }

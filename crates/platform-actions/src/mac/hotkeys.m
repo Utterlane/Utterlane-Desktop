@@ -4,14 +4,15 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-enum { Signature = 'UtLn', BindingCount = 3 };
+enum { Signature = 'UtLn' };
 typedef void (*UtterlaneShortcut)(void *, uint32_t);
 
 typedef struct {
     EventHandlerRef handler;
     UtterlaneShortcut dispatch;
     void *context;
-    uint32_t down[BindingCount];
+    uint32_t binding_count;
+    uint32_t down[];
 } UtterlaneHotkeys;
 
 static int layout_observer;
@@ -99,7 +100,7 @@ static OSStatus handle_hotkey(EventHandlerCallRef next, EventRef event, void *co
         || id.signature != Signature || id.id == 0) {
         return eventNotHandledErr;
     }
-    uint32_t *down = &hotkeys->down[id.id % BindingCount];
+    uint32_t *down = &hotkeys->down[id.id % hotkeys->binding_count];
     bool pressed = GetEventKind(event) == kEventHotKeyPressed;
     if (pressed && *down != id.id) {
         *down = id.id;
@@ -110,11 +111,13 @@ static OSStatus handle_hotkey(EventHandlerCallRef next, EventRef event, void *co
     return noErr;
 }
 
-void *utterlane_mac_hotkeys_install(UtterlaneShortcut dispatch, void *context) {
-    UtterlaneHotkeys *hotkeys = calloc(1, sizeof(*hotkeys));
+void *utterlane_mac_hotkeys_install(UtterlaneShortcut dispatch, void *context, uint32_t binding_count) {
+    if (!binding_count) return NULL;
+    UtterlaneHotkeys *hotkeys = calloc(1, sizeof(*hotkeys) + (size_t)binding_count * sizeof(*hotkeys->down));
     if (!hotkeys) return NULL;
     hotkeys->dispatch = dispatch;
     hotkeys->context = context;
+    hotkeys->binding_count = binding_count;
     const EventTypeSpec events[] = {
         { kEventClassKeyboard, kEventHotKeyPressed },
         { kEventClassKeyboard, kEventHotKeyReleased },

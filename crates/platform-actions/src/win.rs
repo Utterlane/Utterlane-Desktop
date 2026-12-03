@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
 mod hud;
-pub use hud::{configure_hud, show_hud};
+pub use hud::{HudKeyboardFocus, begin_hud_keyboard_control, configure_hud, show_hud};
 
 /// [left, top, width, height] in the same window-scaled logical desktop units that Iced uses for get_position and move_to. Query afresh after a DPI/display change.
 pub fn hud_work_area(window: &(impl HasWindowHandle + ?Sized)) -> io::Result<[f32; 4]> {
@@ -288,34 +288,42 @@ const DISCARD_KEY_MESSAGE: u32 = WM_APP + 40;
 // Reserve the replacement before releasing the old shortcut. Two IDs per command let both coexist during that transaction.
 struct Hotkeys {
     bindings: Bindings,
-    ids: [Option<i32>; 3],
+    ids: [Option<i32>; Shortcut::COUNT],
 }
 
 impl Hotkeys {
     fn new(bindings: Bindings) -> Self {
         Self {
             bindings,
-            ids: [None; 3],
+            ids: [None; Shortcut::COUNT],
         }
     }
 
     fn replace(
         &mut self,
         shortcut: Shortcut,
-        chord: Chord,
+        chord: Option<Chord>,
         mut reserve: impl FnMut(i32, Chord) -> io::Result<()>,
         mut release: impl FnMut(i32) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut next = self.bindings;
-        next.set(shortcut, chord)?;
+        next.replace(shortcut, chord)?;
         let slot = shortcut as usize;
         let old = self.ids[slot];
+        let Some(binding) = chord else {
+            if let Some(old) = old {
+                release(old)?;
+            }
+            self.ids[slot] = None;
+            self.bindings = next;
+            return Ok(());
+        };
         if old.is_some() && self.bindings.get(shortcut) == chord {
             return Ok(());
         }
         let first = 1 + slot as i32;
-        let id = if old == Some(first) { first + 3 } else { first };
-        reserve(id, chord)?;
+        let id = if old == Some(first) { first + Shortcut::COUNT as i32 } else { first };
+        reserve(id, binding)?;
         if let Some(old) = old
             && let Err(error) = release(old)
         {
@@ -329,16 +337,17 @@ impl Hotkeys {
 
     fn resolve(&self, wp: usize, lp: isize) -> Option<Shortcut> {
         Shortcut::ALL.into_iter().find(|&shortcut| {
-            let chord = self.bindings.get(shortcut);
             self.ids[shortcut as usize].is_some_and(|id| id as usize == wp)
-                && (lp as u32 & 0xffff) == chord.modifiers
-                && lp as u32 >> 16 == u32::from(chord.key)
+                && self.bindings.get(shortcut).is_some_and(|chord| {
+                    (lp as u32 & 0xffff) == chord.modifiers
+                        && lp as u32 >> 16 == u32::from(chord.key)
+                })
         })
     }
 
     fn register_all(
         &mut self,
-        mut register: impl FnMut(&mut Self, Shortcut, Chord) -> io::Result<()>,
+        mut register: impl FnMut(&mut Self, Shortcut, Option<Chord>) -> io::Result<()>,
     ) -> Vec<(Shortcut, String)> {
         Shortcut::ALL
             .into_iter()
@@ -355,7 +364,7 @@ fn rebind_native(
     keys: &mut Hotkeys,
     hwnd: HWND,
     shortcut: Shortcut,
-    chord: Chord,
+    chord: Option<Chord>,
 ) -> io::Result<()> {
     keys.replace(
         shortcut,
@@ -402,6 +411,7 @@ fn shortcut_event(
         Shortcut::Recents => PlatformEvent::HistoryPicker {
             pointer: pointer(),
         },
+        Shortcut::KeyboardControl => PlatformEvent::Action(Intent::KeyboardControl),
     }
 }
 
@@ -500,7 +510,7 @@ mod tests {
 
     #[test]
     fn record_default_is_control_space_not_a_layout_specific_character() {
-        let chord = Bindings::default().get(Shortcut::Record);
+        let chord = Shortcut::Record.default_chord();
         assert_eq!((chord.key, chord.modifiers), (VK_SPACE, MOD_CONTROL));
     }
 
@@ -522,7 +532,7 @@ mod tests {
             )
         });
         assert_eq!(failures, [(Shortcut::Notes, "already taken".to_string())]);
-        assert_eq!(keys.ids.into_iter().flatten().collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(keys.ids.into_iter().flatten().collect::<Vec<_>>(), [1, 3, 4]);
     }
 
     #[test]
@@ -531,6 +541,8 @@ mod tests {
         let packed = |vk: u16, mods: u32| ((u32::from(vk) << 16) | mods) as isize;
         let ctrl_space = packed(VK_SPACE, MOD_CONTROL);
         let record = Shortcut::Record;
+        let control = Shortcut::KeyboardControl;
+        let alt_shift_k = packed(u16::from(b'K'), MOD_ALT | MOD_SHIFT);
         assert_eq!(keys.resolve(1, ctrl_space), None);
         keys.replace(
             record,
@@ -539,6 +551,7 @@ mod tests {
             |_| panic!(),
         )
         .unwrap();
+        keys.replace(control, keys.bindings.get(control), |_, _| Ok(()), |_| panic!()).unwrap();
         assert_eq!(keys.resolve(1, ctrl_space), Some(record));
         assert_eq!(keys.resolve(1, packed(VK_SPACE, MOD_ALT)), None);
         assert_eq!(keys.resolve(2, ctrl_space), None);
@@ -546,17 +559,18 @@ mod tests {
         assert!(
             keys.replace(
                 record,
-                new_chord,
+                Some(new_chord),
                 |_, _| Err(io::Error::other("in use")),
                 |_| panic!("released working binding")
             )
             .is_err()
         );
         assert_eq!(keys.resolve(1, ctrl_space), Some(record));
-        keys.replace(record, new_chord, |_, _| Ok(()), |_| Ok(()))
+        keys.replace(record, Some(new_chord), |_, _| Ok(()), |_| Ok(()))
             .unwrap();
         assert_eq!(keys.resolve(1, ctrl_space), None);
-        assert_eq!(keys.resolve(4, packed(VK_F7, MOD_ALT)), Some(record));
+        assert_eq!(keys.resolve(5, packed(VK_F7, MOD_ALT)), Some(record));
+        assert_eq!(keys.resolve(4, alt_shift_k), Some(control));
     }
 
     #[test]
@@ -657,7 +671,7 @@ unsafe extern "system" fn discard_key_hook(code: i32, message: WPARAM, data: LPA
 
 struct Rebind {
     shortcut: Shortcut,
-    chord: Chord,
+    chord: Option<Chord>,
     reply: Sender<io::Result<()>>,
 }
 
@@ -908,7 +922,7 @@ impl PlatformActions {
     }
 
     /// A failed edit leaves the existing registration active. Serialize settings requests on a controller worker; never use unacknowledged edits to refresh the displayed shortcut.
-    pub fn rebind(&mut self, shortcut: Shortcut, chord: Chord) -> io::Result<()> {
+    pub fn rebind(&mut self, shortcut: Shortcut, chord: Option<Chord>) -> io::Result<()> {
         if !self.shortcuts_enabled {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,

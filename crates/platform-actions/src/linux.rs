@@ -71,7 +71,7 @@ impl PlatformActions {
             _tray: tray,
         })
     }
-    pub fn rebind(&mut self, cmd: Shortcut, chord: Chord) -> io::Result<()> {
+    pub fn rebind(&mut self, cmd: Shortcut, chord: Option<Chord>) -> io::Result<()> {
         if let Some(worker) = &mut self.x11 {
             worker.rebind(cmd, chord)?;
             self.availability.shortcut_failures = worker.availability.shortcut_failures.clone();

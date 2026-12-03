@@ -3,10 +3,11 @@ use crate::{Bindings, Chord, Intent, PlatformEvent, Shortcut};
 #[cfg(target_os = "linux")]
 use {crate::EventSink, std::io};
 
-const COMMANDS: [(&str, Shortcut); 3] = [
+const COMMANDS: [(&str, Shortcut); Shortcut::COUNT] = [
     ("record", Shortcut::Record),
     ("notes", Shortcut::Notes),
     ("recents", Shortcut::Recents),
+    ("keyboard-control", Shortcut::KeyboardControl),
 ];
 
 fn trigger(chord: Chord) -> String {
@@ -36,8 +37,8 @@ fn trigger(chord: Chord) -> String {
 struct Grants {
     session: String,
     bindings: Bindings,
-    approved: [bool; 3],
-    held: [bool; 3],
+    approved: [bool; Shortcut::COUNT],
+    held: [bool; Shortcut::COUNT],
 }
 
 impl Grants {
@@ -45,18 +46,18 @@ impl Grants {
         Self {
             session,
             bindings,
-            approved: [false; 3],
-            held: [false; 3],
+            approved: [false; Shortcut::COUNT],
+            held: [false; Shortcut::COUNT],
         }
     }
 
     fn update(&mut self, rows: &[(String, String)]) -> Vec<(Shortcut, String)> {
         let mut failures = Vec::new();
         for (id, command) in COMMANDS {
+            let Some(chord) = self.bindings.get(command) else { continue };
             let mut responses = rows.iter().filter(|(key, _)| key == id);
             let description = responses.next().map(|(_, value)| value.as_str());
             // trigger_description is free-form/localized. Never present a suggested key as registered on the basis of an ID alone.
-            let chord = self.bindings.get(command);
             let matched = description.is_some_and(|text| description_matches(text, chord))
                 && responses.next().is_none();
             self.approved[command as usize] = matched;
@@ -84,6 +85,7 @@ impl Grants {
             Shortcut::Recents => PlatformEvent::HistoryPicker {
                 pointer: None,
             },
+            Shortcut::KeyboardControl => PlatformEvent::Action(Intent::KeyboardControl),
         })
     }
 }
@@ -148,10 +150,15 @@ mod tests {
         let mut rows = vec![
             ("record".into(), "Ctrl+Space".into()),
             ("notes".into(), "Super+N".into()),
+            ("keyboard-control".into(), "Alt+Shift+K".into()),
         ];
         assert_eq!(state.update(&rows).len(), 2);
         assert!(state.activation("/session/b", "record", true).is_none());
         assert!(state.activation("/session/a", "notes", true).is_none());
+        assert_eq!(
+            state.activation("/session/a", "keyboard-control", true),
+            Some(PlatformEvent::Action(Intent::KeyboardControl))
+        );
         assert_eq!(
             state.activation("/session/a", "record", true),
             Some(PlatformEvent::Action(Intent::ToggleRecording))

@@ -69,7 +69,7 @@ impl Grabs for RustConnection {
 #[derive(Default)]
 struct Registry {
     bindings: Bindings,
-    active: [BTreeSet<Grab>; 3],
+    active: [BTreeSet<Grab>; Shortcut::COUNT],
 }
 
 impl Registry {
@@ -77,16 +77,16 @@ impl Registry {
         &mut self,
         server: &impl Grabs,
         command: Shortcut,
-        chord: Chord,
+        chord: Option<Chord>,
         wanted: BTreeSet<Grab>,
     ) -> io::Result<()> {
         let mut next = self.bindings;
-        next.set(command, chord)?;
+        next.replace(command, chord)?;
         for other in Shortcut::ALL {
             if other != command && !wanted.is_disjoint(&self.active[other as usize]) {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    format!("{chord} overlaps {} in this layout", other.label()),
+                    format!("{} overlaps {} in this layout", command.label(), other.label()),
                 ));
             }
         }
@@ -101,10 +101,7 @@ impl Registry {
                 }
                 return Err(io::Error::new(
                     error.kind(),
-                    format!(
-                        "{}: {chord} could not be registered: {error}",
-                        command.label()
-                    ),
+                    format!("{} could not be registered: {error}", command.label()),
                 ));
             }
             acquired.push(grab);
@@ -150,6 +147,7 @@ fn action(
         Shortcut::Recents => PlatformEvent::HistoryPicker {
             pointer: pointer(),
         },
+        Shortcut::KeyboardControl => PlatformEvent::Action(Intent::KeyboardControl),
     }
 }
 
@@ -186,7 +184,7 @@ struct Service {
     registry: Registry,
     failures: Failures,
     held: Option<u8>,
-    valid_from: [u64; 3],
+    valid_from: [u64; Shortcut::COUNT],
 }
 
 impl Service {
@@ -246,14 +244,15 @@ impl Service {
             },
             failures: vec![],
             held: None,
-            valid_from: [0; 3],
+            valid_from: [0; Shortcut::COUNT],
         };
         service.register_all()?;
         Ok(service)
     }
 
-    fn rebind(&mut self, command: Shortcut, chord: Chord) -> io::Result<()> {
-        let grabs = self.layout.grabs(chord, &self.roots)?;
+    fn rebind(&mut self, command: Shortcut, chord: Option<Chord>) -> io::Result<()> {
+        let grabs = chord.map(|chord| self.layout.grabs(chord, &self.roots))
+            .transpose()?.unwrap_or_default();
         self.registry.replace(&self.conn, command, chord, grabs)?;
         // Buffered events from an earlier binding or group must not be attributed to a newly registered action. The sequence is extended by x11rb across wire-counter wraparound.
         let barrier = self
@@ -425,7 +424,7 @@ mod tests {
         let new_chord = "Ctrl+K".parse().unwrap();
         assert!(
             registry
-                .replace(&server, Shortcut::Record, new_chord, [new, denied].into())
+                .replace(&server, Shortcut::Record, Some(new_chord), [new, denied].into())
                 .is_err()
         );
         assert_eq!(*server.reserved.borrow(), [old].into());
@@ -435,7 +434,7 @@ mod tests {
         assert_eq!(registry.command(new, 1, 1), None);
         server.denied = None;
         registry
-            .replace(&server, Shortcut::Record, new_chord, [new, denied].into())
+            .replace(&server, Shortcut::Record, Some(new_chord), [new, denied].into())
             .unwrap();
         assert_eq!(registry.command(old, 1, 1), None);
         assert_eq!(registry.command(new, 1, 1), Some(Shortcut::Record));

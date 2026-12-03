@@ -153,7 +153,7 @@ impl PlatformActions {
     pub fn stop(self) -> io::Result<()> {
         Ok(())
     }
-    pub fn rebind(&mut self, shortcut: Shortcut, chord: Chord) -> io::Result<()> {
+    pub fn rebind(&mut self, shortcut: Shortcut, chord: Option<Chord>) -> io::Result<()> {
         self.shortcuts.as_mut().ok_or_else(unsupported)?.rebind(shortcut, chord)?;
         self.availability.shortcut_failures.retain(|(failed, _)| *failed != shortcut);
         Ok(())
