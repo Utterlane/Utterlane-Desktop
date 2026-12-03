@@ -215,7 +215,7 @@ pub(super) fn page(s: &ViewState, c: Colors) -> Element<'_, Action> {
     let primary = activate(
         button(text(next).size(13).font(semibold()))
             .padding([9, 13])
-            .style(Look::Primary.style(c)),
+            .style(Look::Primary.style()),
         Some(if finish {
             Action::GuideComplete
         } else {
@@ -234,18 +234,18 @@ pub(super) fn page(s: &ViewState, c: Colors) -> Element<'_, Action> {
     }
     if !s.guide.back.is_empty() {
         buttons = buttons.push(activate(
-            button(text("Back").size(13))
+            button(text("Back").size(13).font(semibold()))
                 .padding([9, 13])
-                .style(Look::Command.style(c)),
+                .style(Look::Command.style()),
             Some(Action::GuideBack),
             c.blue,
         ));
     }
     if !finish {
         buttons = buttons.push(activate(
-            button(text("Leave guide").size(13))
+            button(text("Leave guide").size(13).font(semibold()))
                 .padding([9, 13])
-                .style(Look::Command.style(c)),
+                .style(Look::Command.style()),
             Some(Action::Navigate(Page::Home)),
             c.blue,
         ));

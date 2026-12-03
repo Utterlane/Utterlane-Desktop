@@ -48,7 +48,7 @@ fn nav_item(
             .width(Fill)
             .height(38)
             .padding([7, 11])
-            .style(Look::Nav(current).style(c)),
+            .style(Look::Nav(current).style()),
         Some(action),
         c.blue,
     );
@@ -67,7 +67,7 @@ fn sidebar(s: &ViewState, l: Layout, c: Colors) -> Element<'_, Action> {
             let brand = activate(
                 button(artwork::brand(compact || s.width <= 880., c.dark))
                     .padding(0)
-                    .style(Look::Link.style(c)),
+                    .style(Look::Link.style()),
                 Some(Action::Navigate(Page::Home)),
                 c.blue,
             );
@@ -109,7 +109,7 @@ fn sidebar(s: &ViewState, l: Layout, c: Colors) -> Element<'_, Action> {
             super::QUIT_BUTTON_ID,
             button(Glyph::Logoff.icon(17., c.ink))
                 .padding(5)
-                .style(Look::Link.style(c)),
+                .style(Look::Link.style()),
             Some(Action::Quit),
         );
         let quit = hint(quit, "Quit Utterlane", tooltip::Position::Top, c);
@@ -187,7 +187,7 @@ fn icon_tool(
     let tool = activate(
         button(glyph.icon(18., color))
             .padding(6)
-            .style(Look::Link.style(c)),
+            .style(Look::Link.style()),
         action,
         c.blue,
     );

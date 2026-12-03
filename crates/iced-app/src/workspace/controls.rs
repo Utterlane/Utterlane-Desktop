@@ -1,6 +1,7 @@
 use super::Action;
 use super::artwork::Glyph;
 use super::style::{Colors, Look, border, semibold, surface};
+use super::style::{BUTTON_PADDING, BUTTON_PADDING_SLIM};
 use iced::advanced::Renderer as _;
 use iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer,
@@ -121,8 +122,8 @@ pub(super) fn command<'a>(
         .align_y(Center)
         .spacing(8),
     )
-    .padding([8, 12])
-    .style(Look::Command.style(c));
+    .padding(BUTTON_PADDING)
+    .style(Look::Command.style());
     activate(btn, action, c.blue)
 }
 
@@ -136,7 +137,7 @@ pub(super) fn link<'a>(label: &'a str, action: Action, c: Colors) -> Element<'a,
         .align_y(Center),
     )
     .padding([5, 3])
-    .style(Look::Link.style(c));
+    .style(Look::Link.style());
     activate(btn, Some(action), c.blue)
 }
 
@@ -182,6 +183,35 @@ pub(crate) fn action_button<'a, M: Clone + 'a>(
     action: Option<M>,
 ) -> Element<'a, M> {
     key_button(button, action, None, None)
+}
+
+/// The one command-button recipe: 13/600 label, 9 x 13 padding, 8 radius and a 1-unit border.
+/// The caller picks the semantic colour through [`Look`]; compact is the 12/600, 6 x 10 HUD form.
+pub(crate) fn standard_button_widget<'a, M>(
+    label: impl Into<Cow<'a, str>>,
+    look: Look,
+    compact: bool,
+) -> Button<'a, M> {
+    button(
+        text(label.into())
+            .size(if compact { 12 } else { 13 })
+            .font(semibold()),
+    )
+    .padding(if compact {
+        BUTTON_PADDING_SLIM
+    } else {
+        BUTTON_PADDING
+    })
+    .style(look.style())
+}
+
+pub(crate) fn standard_button<'a, M: Clone + 'a>(
+    label: impl Into<Cow<'a, str>>,
+    action: Option<M>,
+    look: Look,
+    compact: bool,
+) -> Element<'a, M> {
+    action_button(standard_button_widget(label, look, compact), action)
 }
 
 /// Support explicit focus placement without implicitly activating the action.

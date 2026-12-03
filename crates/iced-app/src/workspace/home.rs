@@ -115,7 +115,7 @@ fn hero(s: &ViewState, c: Colors) -> Element<'_, Action> {
                 .align_y(Center),
         )
         .padding([10, 16])
-        .style(Look::Record(s.can_stop).style(c)),
+        .style(Look::Record(s.can_stop).style()),
         s.record_enabled().then_some(if s.can_stop { Action::Stop } else { Action::Start }),
     );
     let mut actions = row![record].align_y(Center).spacing(12);
@@ -222,7 +222,7 @@ fn modes(s: &ViewState, c: Colors) -> Element<'_, Action> {
                 .width(Fill)
                 .height(53)
                 .padding([6, 7])
-                .style(Look::Mode(selected).style(c));
+                .style(Look::Mode(selected).style());
             let action = s.mode_enabled().then(|| Action::Mode(mode.name.into()));
             tiles = tiles.push(hint(
                 activate(button, action, c.blue),
@@ -298,7 +298,7 @@ pub(super) fn recent(s: &ViewState, c: Colors, home: bool) -> Element<'_, Action
                 .padding([9, 1])
                 .width(Fill)
                 .clip(true)
-                .style(Look::Nav(false).style(c)),
+                .style(Look::Nav(false).style()),
             Some(Action::Open(id.clone())),
             c.blue,
         );
@@ -355,7 +355,7 @@ fn setup<'a>(s: &'a ViewState, c: Colors) -> Element<'a, Action> {
             button(content)
                 .width(Fill)
                 .padding([6, 1])
-                .style(Look::Nav(false).style(c)),
+                .style(Look::Nav(false).style()),
             Some(Action::SettingsSection(section)),
             c.blue,
         ));

@@ -1,5 +1,6 @@
-use crate::{app::{App, Message, Recovery, Search}, workspace::{Action, action_button, named_action_button}};
-use iced::{Element, Fill, widget::{button, column, container, row, scrollable, text}};
+use crate::{app::{App, Message, Recovery, Search}, workspace::{Action, Look, action_button, named_action_button, standard_button, standard_button_widget}};
+use iced::{Element, Fill, widget::{column, container, row, scrollable, text}};
+use std::borrow::Cow;
 
 mod library;
 pub use library::{advance_recents, detail, focus_recents, imports, search, session_results};
@@ -11,8 +12,8 @@ pub(crate) use keyboard_tests::{check_selectable_path, surface_words};
 
 pub(crate) const RECOVERY_KEEP_ID: &str = "recovery-keep-take";
 
-fn command<'a>(label: impl Into<Element<'a, Message>>, action: impl Into<Option<Message>>) -> Element<'a, Message> {
-    action_button(button(label), action.into())
+fn command<'a>(label: impl Into<Cow<'a, str>>, action: impl Into<Option<Message>>) -> Element<'a, Message> {
+    standard_button(label, action.into(), Look::Command, false)
 }
 
 pub fn main_body<'a>(app: &'a App, body: Element<'a,Message>) -> Element<'a,Message> {
@@ -45,10 +46,10 @@ pub fn main_body<'a>(app: &'a App, body: Element<'a,Message>) -> Element<'a,Mess
     if !r.id.is_empty() {
         top = top.push(recovery_panel(r));
     } else if r.deferred > 0 {
-        top = top.push(command(text(format!("Review saved recordings ({})",r.deferred)), Message::RecoveryReview));
+        top = top.push(command(format!("Review saved recordings ({})",r.deferred), Message::RecoveryReview));
     }
     if !app.session_results.is_empty() && !app.viewing_session && app.detail.is_none() {
-        top = top.push(command(text(format!("Session results ({})", app.session_results.len())), Message::SessionResults(true)));
+        top = top.push(command(format!("Session results ({})", app.session_results.len()), Message::SessionResults(true)));
     }
     top.push(body).into()
 }
@@ -63,8 +64,8 @@ fn recovery_panel(r: &Recovery) -> Element<'_, Message> {
     }
     if confirming {
         panel = panel.push(text(&r.loss)).push(row![
-            named_action_button(RECOVERY_KEEP_ID, button("Keep take"), Some(Message::RecoveryKeep)),
-            action_button(button("Discard this take").style(button::danger), (!r.busy).then(|| Message::RecoveryDiscard(r.id.clone())))
+            named_action_button(RECOVERY_KEEP_ID, standard_button_widget("Keep take", Look::Primary, false), Some(Message::RecoveryKeep)),
+            standard_button("Discard this take", (!r.busy).then(|| Message::RecoveryDiscard(r.id.clone())), Look::Danger, false)
         ].spacing(8));
         if !r.text.is_empty() { panel = panel.push(copy()); }
     } else {
@@ -89,7 +90,7 @@ pub(crate) fn overlap_choice(earlier:&str,later:&str)->Element<'static,Message> 
     column![
         text(format!("Take {later} is ready")).size(14),
         row![
-            command(text(format!("Append to take {earlier}")), choose(true)),
+            command(format!("Append to take {earlier}"), choose(true)),
             command("Keep separate", choose(false)),
         ].spacing(6).wrap(),
     ].spacing(6).into()
@@ -97,4 +98,61 @@ pub(crate) fn overlap_choice(earlier:&str,later:&str)->Element<'static,Message> 
 
 pub fn hud(app:&App) -> Element<'_,Message> {
     crate::app::hud::view(app)
+}
+
+#[cfg(test)]
+mod button_tests {
+    use super::*;
+    use iced::advanced::{Layout, Shell, layout, mouse, renderer, renderer::Headless, widget::Tree};
+    use iced::{Color, Event, Font, Pixels, Rectangle, Renderer, Size, window};
+
+    /// The overlap prompt once fell back to Iced's default button because it was built without a
+    /// workspace style. Paint it over black and read the first button's fill.
+    #[test]
+    fn overlap_prompt_buttons_use_the_standard_command_style() {
+        for dark in [false, true] {
+            let theme = crate::workspace::theme(dark);
+            let size = Size::new(640., 96.);
+            let mut element = overlap_choice("2", "3");
+            let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, size),
+            );
+            // Iced records a button's active status on the redraw event, not on draw.
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Window(window::Event::RedrawRequested(std::time::Instant::now())),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &Rectangle::with_size(size),
+            );
+            element.as_widget().draw(
+                &tree,
+                &mut renderer,
+                &theme,
+                &renderer::Style { text_color: theme.palette().text },
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &Rectangle::with_size(size),
+            );
+            // Scale 2 over black. Logical (8, 42) clears the label padding and sits inside the
+            // first button, whose paper fill distinguishes it from Iced's default highlight.
+            let pixels = renderer.screenshot(Size::new(1280, 192), 2., Color::BLACK);
+            let at = |x: u32, y: u32| {
+                let index = ((y * 1280 + x) * 4) as usize;
+                &pixels[index..index + 3]
+            };
+            let paper = theme.extended_palette().secondary.base.color;
+            let expected = [paper.r, paper.g, paper.b].map(|value| (value * 255.).round() as u8);
+            assert_eq!(at(16, 84), &expected, "dark = {dark}");
+        }
+    }
 }

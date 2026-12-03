@@ -16,12 +16,16 @@ mod transcript;
 pub(crate) use transcript::LIVE_SCROLL;
 
 pub use chrome::shell;
-pub(crate) use controls::{action_button, focusable_tooltip, keyboard_choice, named_action_button};
+pub(crate) use controls::{
+    action_button, focusable_tooltip, keyboard_choice, named_action_button, standard_button,
+    standard_button_widget,
+};
 pub(crate) use focus::reveal_focus;
 #[cfg(test)]
 pub(crate) use focus::reveal_operation;
 pub use guide::Guide;
 pub use style::theme;
+pub(crate) use style::{BUTTON_PADDING, Look};
 pub(crate) use switch::animated_switch;
 
 use iced::Element;
