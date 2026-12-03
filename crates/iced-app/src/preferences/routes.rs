@@ -96,7 +96,6 @@ impl Preferences {
         let toggle = crate::workspace::animated_switch(
             enabled,
             writable,
-            crate::app::hud::meter_animation_enabled(),
             message.clone(),
         );
         let choice = row![toggle, text("Pre-normalize to 16 kHz").size(14)]

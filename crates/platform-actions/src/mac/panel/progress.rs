@@ -1,22 +1,17 @@
 use super::NSTextField;
-use block2::RcBlock;
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send,
     rc::Retained,
-    runtime::{NSObjectProtocol, ProtocolObject},
     sel,
 };
 use objc2_app_kit::{
     NSBezierPath, NSColor, NSFont, NSGradient, NSGraphicsContext, NSTextAlignment, NSView,
-    NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
 use objc2_foundation::{
-    NSNotification, NSNotificationCenter, NSOperationQueue, NSPoint, NSRect, NSSize, NSString,
-    NSTimer, ns_string,
+    NSPoint, NSRect, NSSize, NSString, NSTimer, ns_string,
 };
 use std::{
     cell::{Cell, RefCell},
-    ptr::NonNull,
     time::Instant,
 };
 
@@ -113,8 +108,7 @@ impl Track {
                 .paint
                 .get()
                 .fraction
-                .is_some_and(|fraction| fraction > 0. && fraction < 1.)
-            && !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+                .is_some_and(|fraction| fraction > 0. && fraction < 1.);
         let mut timer = self.ivars().timer.borrow_mut();
         if moving == timer.is_some() {
             return;
@@ -147,8 +141,6 @@ pub(super) struct Progress {
     title: Retained<NSTextField>,
     eta: Retained<NSTextField>,
     labels: RefCell<(String, String)>,
-    motion_center: Retained<NSNotificationCenter>,
-    motion_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
 }
 
 impl Progress {
@@ -168,27 +160,11 @@ impl Progress {
         track.addSubview(&eta);
         track.setHidden(true);
         parent.addSubview(&track);
-        let motion_center = NSWorkspace::sharedWorkspace().notificationCenter();
-        let observed_track = track.clone();
-        let on_motion_change = RcBlock::new(move |_: NonNull<NSNotification>| {
-            observed_track.refresh_animation();
-        });
-        // Deliver on the main queue even if the system posts the workspace notification on another thread.
-        let motion_observer = unsafe {
-            motion_center.addObserverForName_object_queue_usingBlock(
-                Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
-                None,
-                Some(&NSOperationQueue::mainQueue()),
-                &on_motion_change,
-            )
-        };
         Self {
             track,
             title,
             eta,
             labels: RefCell::default(),
-            motion_center,
-            motion_observer,
         }
     }
 
@@ -267,11 +243,7 @@ impl Progress {
 
 impl Drop for Progress {
     fn drop(&mut self) {
-        // This is the token returned by this center for our main-queue callback. Stop the timer too: it retains its target.
-        unsafe {
-            self.motion_center
-                .removeObserver((&*self.motion_observer).as_ref())
-        };
+        // Stop the timer; it retains its target.
         if let Some(timer) = self.track.ivars().timer.borrow_mut().take() {
             timer.invalidate();
         }

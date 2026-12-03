@@ -20,7 +20,7 @@ static STRIPES: LazyLock<svg::Handle> = LazyLock::new(|| {
     svg::Handle::from_memory(br#"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="28" viewBox="0 0 240 28"><defs><pattern id="stripe" width="12" height="28" patternUnits="userSpaceOnUse"><path d="M-17 28 1 0 M-5 28 13 0 M7 28 25 0" fill="none" stroke="white" stroke-width="2.5" opacity=".16"/></pattern></defs><rect width="240" height="28" fill="url(#stripe)"/></svg>"#.as_slice())
 });
 
-pub(super) fn view<'a>(take: &Take, bar_width: f32, animate: bool) -> Element<'a, Message> {
+pub(super) fn view<'a>(take: &Take, bar_width: f32) -> Element<'a, Message> {
     let compact = bar_width < 172.;
     let narrow = bar_width < 122.;
     let labels = row![
@@ -38,7 +38,6 @@ pub(super) fn view<'a>(take: &Take, bar_width: f32, animate: bool) -> Element<'a
     stack![
         Element::new(Track {
             progress: take.fraction(),
-            animate
         }),
         container(labels)
             .width(Fill)
@@ -52,15 +51,11 @@ pub(super) fn view<'a>(take: &Take, bar_width: f32, animate: bool) -> Element<'a
 
 struct Track {
     progress: Option<f64>,
-    animate: bool,
 }
 
 impl Track {
     fn moving(&self) -> bool {
-        self.animate
-            && self
-                .progress
-                .is_some_and(|fraction| fraction > 0. && fraction < 1.)
+        self.progress.is_some_and(|fraction| fraction > 0. && fraction < 1.)
     }
 }
 
@@ -182,10 +177,7 @@ mod tests {
             let size = Size::new(200., HEIGHT);
             let bounds = Rectangle::with_size(size);
             let mut render = |progress| {
-                let mut track = Track {
-                    progress,
-                    animate: false,
-                };
+                let mut track = Track { progress };
                 let mut tree = Tree::new(&track as &dyn Widget<Message, Theme, Renderer>);
                 let node =
                     track.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
@@ -215,11 +207,14 @@ mod tests {
                 &full[pixel(198)..pixel(199)],
                 &empty[pixel(198)..pixel(199)]
             );
-            let stripe_column = (7..21).map(|y| quarter[(y * 200 + 24) * 4]);
-            let (low, high) = stripe_column.fold((u8::MAX, u8::MIN), |(low, high), pixel| {
-                (low.min(pixel), high.max(pixel))
+            let has_stripe = (18..34).any(|x| {
+                let stripe_column = (7..21).map(|y| quarter[(y * 200 + x) * 4]);
+                let (low, high) = stripe_column.fold((u8::MAX, u8::MIN), |(low, high), pixel| {
+                    (low.min(pixel), high.max(pixel))
+                });
+                high > low + 5
             });
-            assert!(high > low + 5, "the measured fill has visible soft stripes");
+            assert!(has_stripe, "the measured fill has visible soft stripes");
             // The far corner stays transparent even when the gradient reaches the whole track.
             assert_eq!(full[(200 - 1) * 4 + 3], 0);
         }
@@ -239,7 +234,7 @@ mod tests {
                 },
                 now + Duration::from_secs(elapsed),
             );
-            let mut ui = view(finishing.visible(false).unwrap(), 100., false);
+            let mut ui = view(finishing.visible(false).unwrap(), 100.);
             let mut tree = Tree::new(ui.as_widget());
             let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
             let size = Size::new(100., HEIGHT);
@@ -274,13 +269,13 @@ mod tests {
         let now = Instant::now();
         let renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
         let size = Size::new(200., HEIGHT);
-        for (progress, animate, redraw) in [
-            (None, true, false),
-            (Some(0.4), false, false),
-            (Some(0.4), true, true),
-            (Some(1.), true, false),
+        for (progress, redraw) in [
+            (None, false),
+            (Some(0.), false),
+            (Some(0.4), true),
+            (Some(1.), false),
         ] {
-            let mut track = Track { progress, animate };
+            let mut track = Track { progress };
             let mut tree = Tree::new(&track as &dyn Widget<Message, Theme, Renderer>);
             let node = track.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
             let mut messages = Vec::new();

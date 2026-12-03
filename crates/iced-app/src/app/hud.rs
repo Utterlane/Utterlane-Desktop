@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 mod finishing;
 mod motion;
-use motion::{DOT_DELAY, DOT_SIDE, Morph, Pointer, Press};
+use motion::{DOT_SIDE, Morph, Pointer, Press};
 pub(super) use finishing::Finishing;
 mod progress_bar;
 mod view;
@@ -35,21 +35,6 @@ fn recording_clock_uses_two_units_and_supports_days() {
 }
 #[cfg(test)]
 mod tests;
-
-pub(crate) fn meter_animation_enabled() -> bool {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
-        };
-        let mut enabled: i32 = 1;
-        // The read-only system query writes one Win32 BOOL to this local value.
-        unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut enabled as *mut i32).cast(), 0); }
-        enabled != 0
-    }
-    #[cfg(not(windows))]
-    true
-}
 
 const GRIP: &str = "floating-controls-grip";
 const SCALE_UP: &str = "floating-controls-scale-up";
@@ -360,6 +345,10 @@ impl App {
     }
 
     pub(super) fn sync_hud(&mut self) -> Task<Message> {
+        self.sync_hud_at(Instant::now())
+    }
+
+    fn sync_hud_at(&mut self, now: Instant) -> Task<Message> {
         #[cfg(windows)]
         self.sync_discard_key();
         let Some(id) = self.hud else {
@@ -377,9 +366,7 @@ impl App {
         if self.hud_state.scale_menu {
             output += SCALE_MENU_HEIGHT;
         }
-        let now = Instant::now();
         let pref = self.prefs.hud_scale();
-        let animate = self.prefs.animate_hud() && self.animate_meter && !force_expand;
         if self.workspace.can_stop {
             self.hud_state.modes = false;
         }
@@ -435,12 +422,13 @@ impl App {
                 .map(move |area| Message::HudEvent(id, Event::Area(area))),
             );
         }
-        if s.querying && !force_expand {
+        // A monitor query can finish after the whole reveal. Advance an in-flight transition on the last known geometry and clamp again on reply.
+        if s.querying && !force_expand && !s.morph.moving() {
             return Task::batch(tasks);
         }
         let old = s.current;
         let collapsed = !force_expand && s.should_collapse(now, self.prefs.collapse_hud(), busy);
-        let reveal = s.morph.at(now, !collapsed, animate && old.is_some());
+        let reveal = s.morph.at(now, !collapsed, old.is_some());
         let lecture = self.workspace.mode == "Lecture";
         let mut new = s.frame(lecture, pref, output, false);
         if reveal < 1. {
@@ -539,8 +527,6 @@ impl App {
             Event::Area(area) => {
                 s.querying = false;
                 s.area = area;
-                // Reuse the visible HUD's existing work-area refresh to pick up OS motion changes.
-                self.animate_meter = meter_animation_enabled();
             }
             Event::Moved(pos) => {
                 let actual = Point::new(pos.x * s.scale(), pos.y * s.scale());

@@ -22,13 +22,11 @@ const LABEL_SIZE: f32 = 9.;
 pub(crate) fn animated_switch<'a, M: Clone + 'a>(
     is_on: bool,
     enabled: bool,
-    animate: bool,
     on_toggle: M,
 ) -> Element<'a, M> {
     Element::new(Switch {
         is_on,
         enabled,
-        animate,
         on_toggle,
     })
 }
@@ -36,7 +34,6 @@ pub(crate) fn animated_switch<'a, M: Clone + 'a>(
 struct Switch<M> {
     is_on: bool,
     enabled: bool,
-    animate: bool,
     on_toggle: M,
 }
 
@@ -115,17 +112,9 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Switch<M> {
         };
         if self.is_on != state.target {
             state.target = self.is_on;
-            if self.animate {
-                state
-                    .animation
-                    .go_mut(if self.is_on { 1. } else { 0. }, now);
-            } else {
-                state.animation = animation(self.is_on);
-            }
-            state.progress = state.animation.interpolate_with(|value| value, now);
-        } else {
-            state.progress = state.animation.interpolate_with(|value| value, now);
+            state.animation.go_mut(if self.is_on { 1. } else { 0. }, now);
         }
+        state.progress = state.animation.interpolate_with(|value| value, now);
         let bounds = layout.bounds();
         if self.enabled {
             match event {
@@ -336,11 +325,10 @@ mod tests {
     use iced::advanced::renderer::Renderer as _;
     use iced::window::RedrawRequest;
 
-    fn switch(is_on: bool, enabled: bool, animate: bool) -> Switch<&'static str> {
+    fn switch(is_on: bool, enabled: bool) -> Switch<&'static str> {
         Switch {
             is_on,
             enabled,
-            animate,
             on_toggle: "toggle",
         }
     }
@@ -392,9 +380,9 @@ mod tests {
     fn target_change_animates_and_requests_frames_only_while_moving() {
         let now = Instant::now();
         let renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
-        let mut off = switch(false, true, true);
+        let mut off = switch(false, true);
         let mut tree = tree(&off);
-        let node = self::node(&mut switch(false, true, true), &mut tree, &renderer);
+        let node = self::node(&mut switch(false, true), &mut tree, &renderer);
         let bounds = Rectangle::with_size(Size::new(WIDTH, HEIGHT));
         let (request, messages) = redraw(&mut off, &mut tree, &node, now, &renderer, bounds);
         assert_eq!(request, RedrawRequest::Wait);
@@ -402,7 +390,7 @@ mod tests {
         assert!(messages.is_empty());
 
         let start = now + Duration::from_millis(1);
-        let mut on = switch(true, true, true);
+        let mut on = switch(true, true);
         let (request, messages) = redraw(&mut on, &mut tree, &node, start, &renderer, bounds);
         assert_eq!(request, (start + FRAME_TIME).into());
         assert_eq!(progress(&tree), 0.);
@@ -421,36 +409,11 @@ mod tests {
         assert!(messages.is_empty());
     }
 
-    #[test]
-    fn reduced_motion_jumps_to_the_target_without_frames() {
-        let now = Instant::now();
-        let renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
-        let off = switch(false, true, false);
-        let mut tree = tree(&off);
-        let node = node(&mut switch(false, true, false), &mut tree, &renderer);
-        let bounds = Rectangle::with_size(Size::new(WIDTH, HEIGHT));
-        let mut messages: Vec<&'static str> = Vec::new();
-        let mut shell = Shell::new(&mut messages);
-        let mut on = switch(true, true, false);
-        on.update(
-            &mut tree,
-            &iced::Event::Window(window::Event::RedrawRequested(now)),
-            Layout::new(&node),
-            mouse::Cursor::Unavailable,
-            &renderer,
-            &mut clipboard::Null,
-            &mut shell,
-            &bounds,
-        );
-        assert_eq!(progress(&tree), 1.);
-        assert_eq!(shell.redraw_request(), RedrawRequest::Wait);
-    }
-
     fn activate(enabled: bool, release_inside: bool) -> Vec<&'static str> {
         let renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
-        let mut widget = switch(false, enabled, true);
+        let mut widget = switch(false, enabled);
         let mut tree = tree(&widget);
-        let node = node(&mut switch(false, enabled, true), &mut tree, &renderer);
+        let node = node(&mut switch(false, enabled), &mut tree, &renderer);
         let bounds = Rectangle::with_size(Size::new(WIDTH, HEIGHT));
         let mut messages = Vec::new();
         let mut shell = Shell::new(&mut messages);
@@ -491,12 +454,12 @@ mod tests {
     }
 
     fn render(progress: f32, dark: bool) -> Vec<u8> {
-        let widget = switch(progress >= 0.5, true, false);
+        let widget = switch(progress >= 0.5, true);
         let mut tree = tree(&widget);
         let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
         let bounds = Rectangle::with_size(Size::new(WIDTH, HEIGHT));
         let node = node(
-            &mut switch(progress >= 0.5, true, false),
+            &mut switch(progress >= 0.5, true),
             &mut tree,
             &renderer,
         );

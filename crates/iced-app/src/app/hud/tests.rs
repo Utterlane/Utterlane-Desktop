@@ -1,4 +1,5 @@
 use super::*;
+use super::motion::DOT_DELAY;
 
 #[test]
 fn dot_and_transient_captions_share_the_compact_bar_center_on_a_negative_monitor() {
@@ -78,6 +79,43 @@ fn collapse_waits_for_hover_focus_and_gestures_and_never_hides_an_active_take() 
 }
 
 #[test]
+fn legacy_animation_preference_cannot_disable_the_hud_morph() {
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(
+        data.path().join("ui-preferences.json"),
+        br#"{"animate_hud":false,"appearance":"dark","hud_percent":120}"#,
+    )
+    .unwrap();
+    let blocked = tempfile::NamedTempFile::new().unwrap();
+    let (mut app, _unexecuted) = App::boot(&crate::launch::Options {
+        root: Some(blocked.path().to_owned()),
+        tray: false,
+        shortcuts: false,
+        startup: false,
+        help: false,
+    });
+    app.prefs = crate::preferences::Preferences::load(data.path()).unwrap();
+    assert!(app.dark());
+    assert_eq!(app.prefs.hud_scale(), 1.2);
+
+    let id = window::Id::unique();
+    app.hud = Some(id);
+    app.hud_state.ready = true;
+    app.hud_state.next_area = Instant::now() + Duration::from_secs(3);
+    app.hud_state.linger_until = Instant::now();
+    app.hud_state.current = Some(app.hud_state.frame(false, 1.2, 0., true));
+
+    let _ = app.hud_event(id, Event::Reveal);
+    assert!(app.hud_state.morph.moving(), "reveal must start an animation");
+    let settled = app.hud_state.morph.at(Instant::now() + Duration::from_secs(1), true, true);
+    assert_eq!(settled, 1.);
+    app.hud_state.keyboard = false;
+    app.hud_state.linger_until = Instant::now();
+    let _ = app.hud_event(id, Event::Pulse);
+    assert!(app.hud_state.morph.moving(), "collapse must start an animation");
+}
+
+#[test]
 fn capture_reveal_expands_a_collapsed_hud_without_waiting_for_hover() {
     let blocked = tempfile::NamedTempFile::new().unwrap();
     let (mut app, _unexecuted) = App::boot(&crate::launch::Options {
@@ -89,14 +127,21 @@ fn capture_reveal_expands_a_collapsed_hud_without_waiting_for_hover() {
     });
     let id = window::Id::unique();
     app.hud = Some(id);
-    app.animate_meter = false;
     app.hud_state.ready = true;
     app.hud_state.linger_until = Instant::now();
     app.hud_state.current = Some(app.hud_state.frame(false, 1., 0., true));
+    app.hud_state.querying = true;
 
     let _ = app.hud_event(id, Event::CaptureReveal);
 
     assert!(app.hud_state.current.is_some_and(|frame| !frame.collapsed));
+    assert!(app.hud_state.morph.moving(), "capture must start the reveal immediately");
+    let _ = app.sync_hud_at(Instant::now() + Duration::from_millis(90));
+    assert!(app.hud_state.querying);
+    assert!(
+        app.hud_state.current.is_some_and(|frame| frame.reveal > 0. && frame.reveal < 1.),
+        "the panel must continue growing while the monitor query is pending",
+    );
 }
 
 #[test]
@@ -115,7 +160,6 @@ fn dot_routes_one_touch_to_record_and_a_hold_to_reposition() {
     let (_, intents) = mpsc::channel();
     app.runtime = Some(Runtime { tx, updates, intents, registration: None, platform: None, worker: None });
     app.workspace.can_start = true;
-    app.animate_meter = false;
     let id = window::Id::unique();
     app.hud = Some(id);
     let reset_dot = |app: &mut App| {
@@ -124,6 +168,7 @@ fn dot_routes_one_touch_to_record_and_a_hold_to_reposition() {
         state.linger_until = Instant::now();
         state.next_area = Instant::now() + Duration::from_secs(60);
         state.anchor = Some(Point::new(700., 500.));
+        state.morph.at(Instant::now(), false, false);
         state.current = Some(state.frame(false, 1., 0., true));
     };
     reset_dot(&mut app);
@@ -201,7 +246,7 @@ fn dot_routes_one_touch_to_record_and_a_hold_to_reposition() {
     let original = app.hud_state.anchor;
     let _ = app.hud_event(id, Event::DotMotion(pointer, point + Vector::new(15., 0.)));
     assert_eq!(app.hud_state.anchor, original.map(|point| point + Vector::new(15., 0.)));
-    assert_eq!(app.hud_state.current.unwrap().reveal, 1.);
+    assert!(app.hud_state.morph.moving(), "a held dot starts expanding while it moves");
     let panel = app.hud_state.current.unwrap();
     let last = point + Vector::new(15., 0.);
     let moved_origin = panel.rect.position() + Vector::new(20., 0.);

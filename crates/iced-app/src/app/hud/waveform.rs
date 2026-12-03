@@ -27,7 +27,6 @@ impl Snapshot {
 }
 
 pub(super) struct Waveform {
-    animate: bool,
     lag: usize,
     previous: Snapshot,
     current: Snapshot,
@@ -39,18 +38,12 @@ pub(super) struct Waveform {
 }
 
 impl Waveform {
-    pub(super) fn new(animate: bool) -> Self {
-        Self::with_lag(animate, if animate { LAG } else { 0 })
+    pub(super) fn new() -> Self {
+        Self::with_lag(LAG)
     }
 
-    #[cfg(test)]
-    pub(super) fn without_lag(animate: bool) -> Self {
-        Self::with_lag(animate, 0)
-    }
-
-    fn with_lag(animate: bool, lag: usize) -> Self {
+    fn with_lag(lag: usize) -> Self {
         Self {
-            animate,
             lag,
             previous: Snapshot::default(),
             current: Snapshot::default(),
@@ -60,7 +53,9 @@ impl Waveform {
     }
 
     fn target(&self, now: Instant, newest: f64) -> f64 {
-        self.clock.map_or(0.0, |(anchor, position)| {
+        // No clock means either a settled flat history or the initial wait for enough samples.
+        let still = if newest >= self.lag as f64 { newest } else { 0.0 };
+        self.clock.map_or(still, |(anchor, position)| {
             position + now.saturating_duration_since(anchor).as_secs_f64() / SAMPLE.as_secs_f64()
         }).min(newest)
     }
@@ -84,20 +79,17 @@ impl Waveform {
             self.previous.levels.clear();
         }
         let lag = self.lag as f64;
-        if !self.animate {
-            self.clock = Some((now, newest as f64));
-        } else if !contiguous || flat {
-            // A fresh start shows the newest sample that still has a full reserve ahead of it.
-            self.clock = (newest as f64 >= lag).then(|| (now, newest as f64 - lag));
-        } else if let Some((anchor, position)) = self.clock {
+        if flat {
+            self.clock = None;
+        } else if let Some((anchor, position)) = self.clock.filter(|_| contiguous) {
             let target = position + now.saturating_duration_since(anchor).as_secs_f64() / SAMPLE.as_secs_f64();
             if newest as f64 - target > lag + LEAD_SLACK {
                 // A long stall left more backlog than the reserve can absorb; re-anchor to it.
                 self.clock = Some((now, newest as f64 - lag));
             }
-        } else if newest as f64 >= lag {
-            // The first samples are held at the left edge until a full reserve exists.
-            self.clock = Some((now, 0.0));
+        } else {
+            // Start or resume once there is a full reserve ahead of the visible position.
+            self.clock = (newest as f64 >= lag).then(|| (now, newest as f64 - lag));
         }
     }
 
@@ -184,7 +176,7 @@ mod tests {
     #[test]
     fn samples_slide_between_snapshots_and_stop_at_the_latest_measurement() {
         let start = Instant::now();
-        let mut waveform = Waveform::without_lag(true);
+        let mut waveform = Waveform::with_lag(0);
         waveform.observe(3, &[10, 30, 50], start);
         waveform.observe(5, &[10, 30, 50, 70, 90], start);
 
@@ -206,7 +198,7 @@ mod tests {
     #[test]
     fn a_new_snapshot_during_animation_starts_at_the_painted_position() {
         let start = Instant::now();
-        let mut waveform = Waveform::without_lag(true);
+        let mut waveform = Waveform::with_lag(0);
         waveform.observe(2, &[10, 20], start);
         waveform.observe(4, &[10, 20, 30, 40], start);
         let now = start + Duration::from_millis(30);
@@ -233,7 +225,7 @@ mod tests {
         let levels = |newest: u64| -> Vec<u8> {
             (0..64).map(|index| ((newest as usize + index) % 100) as u8).collect()
         };
-        let mut waveform = Waveform::new(true);
+        let mut waveform = Waveform::new();
         waveform.observe(8, &levels(8), start);
         let mut point = waveform.frame(start).point;
         let mut deltas = Vec::new();
@@ -259,7 +251,7 @@ mod tests {
     #[test]
     fn the_lead_keeps_moving_when_the_next_batch_is_late() {
         let start = Instant::now();
-        let mut waveform = Waveform::new(true);
+        let mut waveform = Waveform::new();
         waveform.observe(10, &[50; 10], start);
         // The visible position starts six samples behind the newest measurement.
         assert_eq!(waveform.frame(start).column(0), Some((0.0, 50.0)));
@@ -271,7 +263,7 @@ mod tests {
     #[test]
     fn resuming_after_a_gap_does_not_interpolate_through_stale_audio() {
         let start = Instant::now();
-        let mut waveform = Waveform::without_lag(true);
+        let mut waveform = Waveform::with_lag(0);
         waveform.observe(64, &[80; 64], start);
         waveform.observe(130, &[20, 30], start);
         assert_eq!(waveform.frame(start).column(0), Some((0.0, 30.0)));
@@ -283,20 +275,17 @@ mod tests {
     #[test]
     fn flat_full_history_does_not_schedule_animation() {
         let start = Instant::now();
-        let mut waveform = Waveform::without_lag(true);
+        let mut waveform = Waveform::new();
         waveform.observe(64, &[20; 64], start);
         waveform.observe(68, &[20; 64], start);
-        assert_eq!(waveform.frame(start).column(63), Some((63.0, 20.0)));
-        assert!(!waveform.frame(start).moving);
-    }
+        assert_eq!(waveform.frame(start).column(VISIBLE - 1), Some(((VISIBLE - 1) as f32, 20.0)));
+        assert_eq!(waveform.request_frame(start), None);
 
-    #[test]
-    fn reduced_motion_shows_latest_measurement_immediately() {
-        let start = Instant::now();
-        let mut waveform = Waveform::new(false);
-        waveform.observe(2, &[10, 20], start);
-        waveform.observe(3, &[10, 20, 50], start);
-        assert_eq!(waveform.frame(start).column(0), Some((0.0, 50.0)));
-        assert!(!waveform.frame(start).moving);
+        let mut varied = [20; 64];
+        varied[63] = 80;
+        let next = start + Duration::from_secs(1);
+        waveform.observe(69, &varied, next);
+        assert_eq!(waveform.frame(next).point, 63.0);
+        assert!(waveform.request_frame(next).is_some());
     }
 }

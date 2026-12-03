@@ -35,7 +35,9 @@ pub(super) struct UiSettings {
     pub appearance: ThemeChoice,
     pub hud_percent: u16,
     pub collapse_hud: bool,
-    pub animate_hud: bool,
+    // Accept the retired key without including its value in the stale-file comparison.
+    #[serde(rename = "animate_hud", deserialize_with = "discard_legacy_motion", skip_serializing)]
+    _legacy_animate_hud: (),
     pub open_hud_at_launch: bool,
     pub hourly_reminders: bool,
     pub desktop_reminders: bool,
@@ -49,13 +51,17 @@ impl Default for UiSettings {
             appearance: ThemeChoice::System,
             hud_percent: 100,
             collapse_hud: true,
-            animate_hud: true,
+            _legacy_animate_hud: (),
             open_hud_at_launch: true,
             hourly_reminders: true,
             desktop_reminders: false,
             bindings: platform_actions::Bindings::default(),
         }
     }
+}
+
+fn discard_legacy_motion<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<(), D::Error> {
+    bool::deserialize(reader).map(drop)
 }
 
 // Persist logical chord spellings, not platform virtual-key codes. Parse the complete triple together so valid permutations of the defaults round-trip.

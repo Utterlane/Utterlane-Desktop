@@ -210,7 +210,6 @@ fn gradient_bar(theme: &Theme) -> container::Style {
 struct Signal<'a> {
     sequence: u64,
     levels: &'a [u8],
-    animate: bool,
 }
 
 impl Widget<Message, Theme, Renderer> for Signal<'_> {
@@ -219,7 +218,7 @@ impl Widget<Message, Theme, Renderer> for Signal<'_> {
     }
 
     fn state(&self) -> tree::State {
-        let mut waveform = Waveform::new(self.animate);
+        let mut waveform = Waveform::new();
         waveform.observe(self.sequence, self.levels, Instant::now());
         tree::State::new(waveform)
     }
@@ -318,7 +317,6 @@ mod waveform_widget_tests {
         let mut signal = Signal {
             sequence: 10,
             levels: &[0, 100, 100, 0, 0, 0, 0, 0, 0, 0],
-            animate: true,
         };
         let mut tree = Tree::new(&signal as &dyn Widget<Message, Theme, Renderer>);
         let size = Size::new(192., 22.);
@@ -354,7 +352,6 @@ mod waveform_widget_tests {
         let mut signal = Signal {
             sequence: 12,
             levels: &[20, 40, 60, 100, 100, 50, 20, 40, 60, 100, 100, 50],
-            animate: true,
         };
         let mut tree = Tree::new(&signal as &dyn Widget<Message, Theme, Renderer>);
         let size = Size::new(192., 22.);
@@ -491,12 +488,12 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         let mode=action_button(button(text(&w.mode).size(12).color(Color::WHITE)).padding([1,3]).style(button::text),
              (!w.can_stop).then_some(event(Event::ToggleModes)));
         let signal = if w.active {
-            Signal { sequence: app.meter_sequence, levels: &app.levels, animate: app.animate_meter }
+            Signal { sequence: app.meter_sequence, levels: &app.levels }
         } else {
-            Signal { sequence: 0, levels: &[], animate: app.animate_meter }
+            Signal { sequence: 0, levels: &[] }
         };
         let wave: Element<'_, Message> = if let Some(take) = finishing {
-            super::progress_bar::view(take, size.width - 16. - 6. * width, app.animate_meter)
+            super::progress_bar::view(take, size.width - 16. - 6. * width)
         } else {
             let mut contents = row![Element::new(signal)].align_y(Center).spacing(4);
             if let Some(elapsed) = app.recording_elapsed() {

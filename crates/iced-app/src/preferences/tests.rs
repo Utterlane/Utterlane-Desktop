@@ -128,16 +128,18 @@ fn local_model_storage_cancel_never_submits_and_a_choice_submits_once() {
 fn open_hud_at_launch_defaults_on_and_remembers_being_disabled() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    std::fs::write(root.join(storage::FILE), br#"{"collapse_hud":false}"#).unwrap();
+    let path = root.join(storage::FILE);
+    std::fs::write(&path, br#"{"collapse_hud":false,"animate_hud":false}"#).unwrap();
     let mut prefs = Preferences::load(root).unwrap();
     assert!(prefs.open_hud_at_launch());
-    assert!(prefs.animate_hud());
     prefs.update(Message::OpenHudAtLaunch(false), root).unwrap();
-    prefs.update(Message::AnimateHud(false), root).unwrap();
+    prefs.update(Message::Theme(ThemeChoice::Dark), root).unwrap();
     let reopened = Preferences::load(root).unwrap();
     assert!(!reopened.open_hud_at_launch());
     assert!(!reopened.collapse_hud());
-    assert!(!reopened.animate_hud());
+    assert_eq!(reopened.appearance(), Some(true));
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(saved.get("animate_hud").is_none());
 }
 
 #[test]

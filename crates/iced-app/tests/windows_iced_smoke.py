@@ -310,7 +310,6 @@ def check_hud_motion(d, theme, directory):
     small, large = round(60 * dpi), round(300 * dpi)
     enabled = ctypes.c_int(1)
     ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0)
-    animated = theme == "light" and bool(enabled.value)
 
     def width():
         return win32gui.GetClientRect(hud)[2]
@@ -323,7 +322,7 @@ def check_hud_motion(d, theme, directory):
             seen.add(w)
             if wanted(w):
                 intermediate = [size for size in seen if small < size < large]
-                assert bool(intermediate) == animated, (animated, sorted(seen))
+                assert intermediate, ("HUD skipped its animation", theme, bool(enabled.value), sorted(seen))
                 return sorted(seen)
             time.sleep(0.008)
         raise RuntimeError(f"HUD did not settle after widths {sorted(seen)}")
@@ -334,7 +333,7 @@ def check_hud_motion(d, theme, directory):
     d.key(hud, HUD, wc.VK_TAB)
     expanded = watch_resize(lambda w: w >= round(400 * dpi))
     d.capture(hud, HUD).save(directory / "expanded.png")
-    print(f"HUD widths collapse={collapsed} reveal={expanded}", flush=True)
+    print(f"HUD widths theme={theme} os_animation={bool(enabled.value)} collapse={collapsed} reveal={expanded}", flush=True)
 
 
 def run_phase(exe, ocr, desktop, scratch, phase):

@@ -407,7 +407,7 @@ impl Preferences {
     }
 
     fn floating(&self) -> Pane<'_> {
-        let mut controls = column![
+        let controls = column![
             iced::widget::checkbox(self.ui_choice().open_hud_at_launch)
                 .label("Open HUD at app launch")
                 .on_toggle(Message::OpenHudAtLaunch),
@@ -415,11 +415,6 @@ impl Preferences {
                 .label("Collapse idle HUD to a green dot")
                 .on_toggle(Message::CollapseHud),
         ];
-        if cfg!(windows) {
-            controls = controls.push(iced::widget::checkbox(self.animate_hud())
-                .label("Animate HUD expansion")
-                .on_toggle(Message::AnimateHud));
-        }
         card(
             "HUD appearance",
             controls
