@@ -9,7 +9,7 @@ use iced::{
 use std::fmt;
 use utterlane_desktop::retention::RetentionWindow;
 
-const SECTIONS: [(Section, &str); 12] = [
+pub(super) const SECTIONS: [(Section, &str); 12] = [
     (Section::General, "General"),
     (Section::Hotkeys, "Hotkeys"),
     (Section::Floating, "Floating controls"),
@@ -19,9 +19,9 @@ const SECTIONS: [(Section, &str); 12] = [
     (Section::Vocabulary, "Vocabulary"),
     (Section::Audio, "Audio routes"),
     (Section::Engine, "Engine"),
-    (Section::Advanced, "Advanced"),
     (Section::Storage, "Storage & privacy"),
     (Section::About, "About"),
+    (Section::Advanced, "Advanced"),
 ];
 
 type Pane<'a> = Element<'a, Message>;

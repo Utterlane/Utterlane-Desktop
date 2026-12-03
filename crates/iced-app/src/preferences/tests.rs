@@ -560,6 +560,15 @@ fn settings_lists_about_in_its_navigation() {
     assert!(words.iter().any(|label| label == "About"));
 }
 
+/// Advanced is a catch-all destination, so it stays below the named sections even when new
+/// screens are added. About is not a terminal marker for that ordering.
+#[test]
+fn advanced_is_the_last_settings_section() {
+    let labels: Vec<&str> = super::view::SECTIONS.iter().map(|(_, label)| *label).collect();
+    assert_eq!(labels.last(), Some(&"Advanced"));
+    assert_eq!(labels.iter().filter(|label| **label == "Advanced").count(), 1);
+}
+
 #[test]
 fn storage_settings_explain_external_originals_instead_of_offering_copy_limits() {
     let mut prefs = Preferences::default();
