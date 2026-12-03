@@ -2,13 +2,26 @@ use super::Shortcut;
 use std::{fmt, io, str::FromStr};
 
 impl Shortcut {
-    pub const ALL: [Self; 3] = [Self::Record, Self::Notes, Self::Recents];
+    pub const COUNT: usize = 4;
+    pub const ALL: [Self; Self::COUNT] =
+        [Self::Record, Self::Notes, Self::Recents, Self::KeyboardControl];
+
+    pub const fn default_chord(self) -> Chord {
+        let (modifiers, key) = match self {
+            Self::Record => (2, 0x20),
+            Self::Notes => (5, 0x78),
+            Self::Recents => (5, b'V' as u16),
+            Self::KeyboardControl => (5, b'K' as u16),
+        };
+        Chord { modifiers, key }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Record => "Record or stop",
             Self::Notes => "Record a note",
             Self::Recents => "Transcript history",
+            Self::KeyboardControl => "Keyboard control",
         }
     }
 }
@@ -100,36 +113,31 @@ impl fmt::Display for Chord {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Bindings([Chord; 3]);
+pub struct Bindings([Option<Chord>; Shortcut::COUNT]);
 
 impl Default for Bindings {
     fn default() -> Self {
-        Self([
-            Chord {
-                modifiers: 2,
-                key: 0x20,
-            },
-            Chord {
-                modifiers: 5,
-                key: 0x78,
-            },
-            Chord {
-                modifiers: 5,
-                key: u16::from(b'V'),
-            },
-        ])
+        Self(Shortcut::ALL.map(|s| Some(s.default_chord())))
     }
 }
 
 impl Bindings {
-    pub fn get(&self, shortcut: Shortcut) -> Chord {
+    pub fn get(&self, shortcut: Shortcut) -> Option<Chord> {
         self.0[shortcut as usize]
     }
 
     pub fn set(&mut self, shortcut: Shortcut, chord: Chord) -> io::Result<()> {
-        if let Some(other) = Shortcut::ALL
+        self.replace(shortcut, Some(chord))
+    }
+
+    pub(crate) fn replace(&mut self, shortcut: Shortcut, chord: Option<Chord>) -> io::Result<()> {
+        if chord.is_none() && shortcut != Shortcut::KeyboardControl {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "This command requires a shortcut."));
+        }
+        if let Some(chord) = chord
+            && let Some(other) = Shortcut::ALL
             .into_iter()
-            .find(|&other| other != shortcut && self.get(other) == chord)
+            .find(|&other| other != shortcut && self.get(other) == Some(chord))
         {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -140,11 +148,23 @@ impl Bindings {
         Ok(())
     }
 
-    /// Load a complete saved configuration, including when two previously assigned shortcuts have traded places.
+    /// Migrate legacy preferences without overriding a customized shortcut.
     pub fn new(record: Chord, notes: Chord, recents: Chord) -> io::Result<Self> {
-        let mut bindings = Self([record, notes, recents]);
+        let preferred = Shortcut::KeyboardControl.default_chord();
+        let keyboard_control = (![record, notes, recents].contains(&preferred)).then_some(preferred);
+        Self::with_keyboard_control(record, notes, recents, keyboard_control)
+    }
+
+    /// Validate the complete saved configuration, including permutations of the defaults.
+    pub fn with_keyboard_control(
+        record: Chord,
+        notes: Chord,
+        recents: Chord,
+        keyboard_control: Option<Chord>,
+    ) -> io::Result<Self> {
+        let mut bindings = Self([Some(record), Some(notes), Some(recents), keyboard_control]);
         for shortcut in Shortcut::ALL {
-            bindings.set(shortcut, bindings.get(shortcut))?;
+            bindings.replace(shortcut, bindings.get(shortcut))?;
         }
         Ok(bindings)
     }

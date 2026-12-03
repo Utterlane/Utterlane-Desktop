@@ -8,6 +8,7 @@ unsafe extern "C" {
     fn utterlane_mac_hotkeys_install(
         dispatch: extern "C" fn(*mut c_void, u32),
         context: *mut c_void,
+        binding_count: u32,
     ) -> *mut c_void;
     fn utterlane_mac_hotkeys_remove(context: *mut c_void);
     fn utterlane_mac_hotkey_code(key: u16, modifiers: u32) -> i32;
@@ -56,7 +57,7 @@ impl Drop for KeyboardLayout {
 }
 
 struct Dispatch {
-    ids: Cell<[Option<u32>; 3]>,
+    ids: Cell<[Option<u32>; Shortcut::COUNT]>,
     events: EventSink,
 }
 
@@ -70,6 +71,7 @@ extern "C" fn emit(context: *mut c_void, id: u32) {
         Shortcut::Record => PlatformEvent::Action(Intent::ToggleRecording),
         Shortcut::Notes => PlatformEvent::Action(Intent::Notes),
         Shortcut::Recents => PlatformEvent::HistoryPicker { pointer: pointer_anchor().ok() },
+        Shortcut::KeyboardControl => PlatformEvent::Action(Intent::KeyboardControl),
     });
 }
 
@@ -78,46 +80,61 @@ pub(super) struct Hotkeys {
     handler: NonNull<c_void>,
     dispatch: Box<Dispatch>,
     bindings: Bindings,
-    native: [Option<NonNull<c_void>>; 3],
-    codes: [Option<u32>; 3],
+    native: [Option<NonNull<c_void>>; Shortcut::COUNT],
+    codes: [Option<u32>; Shortcut::COUNT],
     next_id: u32,
 }
 
 impl Hotkeys {
     pub(super) fn install(bindings: Bindings, events: EventSink) -> io::Result<Self> {
         let main = main_thread()?;
-        let dispatch = Box::new(Dispatch { ids: Cell::new([None; 3]), events });
+        let dispatch = Box::new(Dispatch { ids: Cell::new([None; Shortcut::COUNT]), events });
         let context = (&*dispatch as *const Dispatch).cast_mut().cast::<c_void>();
-        let handler = NonNull::new(unsafe { utterlane_mac_hotkeys_install(emit, context) })
+        let handler = NonNull::new(unsafe { utterlane_mac_hotkeys_install(emit, context, Shortcut::COUNT as u32) })
             .ok_or_else(|| io::Error::other("Could not install the macOS global shortcut handler"))?;
         Ok(Self {
             _main: main,
             handler,
             dispatch,
             bindings,
-            native: [None; 3],
-            codes: [None; 3],
-            next_id: 3,
+            native: [None; Shortcut::COUNT],
+            codes: [None; Shortcut::COUNT],
+            next_id: Shortcut::COUNT as u32,
         })
     }
 
-    pub(super) fn rebind(&mut self, shortcut: Shortcut, chord: Chord) -> io::Result<()> {
+    pub(super) fn rebind(&mut self, shortcut: Shortcut, wanted: Option<Chord>) -> io::Result<()> {
         let slot = shortcut as usize;
+        let mut next = self.bindings;
+        next.replace(shortcut, wanted)?;
+        let Some(chord) = wanted else {
+            if let Some(old) = self.native[slot] {
+                let status = unsafe { utterlane_mac_hotkey_unregister(old.as_ptr()) };
+                if status != 0 {
+                    return Err(io::Error::other(format!("macOS could not release the shortcut (OSStatus {status})")));
+                }
+            }
+            let mut ids = self.dispatch.ids.get();
+            ids[slot] = None;
+            self.dispatch.ids.set(ids);
+            self.native[slot] = None;
+            self.codes[slot] = None;
+            self.bindings = next;
+            return Ok(());
+        };
         if chord.key == u16::from(b'V') && chord.modifiers == 8 {
             return Err(io::Error::other("Cmd+V is reserved for ordinary Paste"));
         }
         let code = u32::try_from(unsafe { utterlane_mac_hotkey_code(chord.key, chord.modifiers) })
             .map_err(|_| io::Error::other(format!("{chord} is unavailable in the active macOS keyboard layout")))?;
         if self.native[slot].is_some() && self.codes[slot] == Some(code)
-            && self.bindings.get(shortcut).modifiers == chord.modifiers
+            && self.bindings.get(shortcut).is_some_and(|binding| binding.modifiers == chord.modifiers)
         {
-            self.bindings.set(shortcut, chord)?;
+            self.bindings = next;
             return Ok(());
         }
-        let mut next = self.bindings;
-        next.set(shortcut, chord)?;
         // Keep the old binding alive on a denied replacement. Unique IDs discard events still queued for the retired binding.
-        let next_id = self.next_id.checked_add(3).ok_or_else(|| io::Error::other("Global shortcut ID exhausted"))?;
+        let next_id = self.next_id.checked_add(Shortcut::COUNT as u32).ok_or_else(|| io::Error::other("Global shortcut ID exhausted"))?;
         let id = self.next_id + slot as u32;
         self.next_id = next_id;
         let mut binding = std::ptr::null_mut();
@@ -146,7 +163,7 @@ impl Hotkeys {
         let bindings = self.bindings;
         for shortcut in Shortcut::ALL {
             let slot = shortcut as usize;
-            let chord = bindings.get(shortcut);
+            let Some(chord) = bindings.get(shortcut) else { continue };
             let code = u32::try_from(unsafe { utterlane_mac_hotkey_code(chord.key, chord.modifiers) }).ok();
             if self.codes[slot] != code && let Some(binding) = self.native[slot] {
                 let mut ids = self.dispatch.ids.get();

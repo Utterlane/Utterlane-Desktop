@@ -64,21 +64,39 @@ fn discard_legacy_motion<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<
     bool::deserialize(reader).map(drop)
 }
 
-// Persist logical chord spellings, not platform virtual-key codes. Parse the complete triple together so valid permutations of the defaults round-trip.
+// Persist logical chord spellings, not platform virtual-key codes. Parse the complete set together so valid permutations of the defaults round-trip.
 mod hotkeys {
     use platform_actions::{Bindings, Shortcut};
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 
     pub fn serialize<S: Serializer>(bindings: &Bindings, writer: S) -> Result<S::Ok, S::Error> {
         Shortcut::ALL
-            .map(|s| bindings.get(s).to_string())
+            .map(|s| bindings.get(s).map(|chord| chord.to_string()))
             .serialize(writer)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(reader: D) -> Result<Bindings, D::Error> {
-        let [record, notes, recents] = <[String; 3]>::deserialize(reader)?;
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum SavedBindings {
+            Current(String, String, String, Option<String>),
+            Legacy(String, String, String),
+        }
         let chord = |value: String| value.parse().map_err(D::Error::custom);
-        Bindings::new(chord(record)?, chord(notes)?, chord(recents)?).map_err(D::Error::custom)
+        match SavedBindings::deserialize(reader)? {
+            SavedBindings::Current(record, notes, recents, keyboard_control) => {
+                Bindings::with_keyboard_control(
+                    chord(record)?,
+                    chord(notes)?,
+                    chord(recents)?,
+                    keyboard_control.map(chord).transpose()?,
+                )
+            }
+            SavedBindings::Legacy(record, notes, recents) => {
+                Bindings::new(chord(record)?, chord(notes)?, chord(recents)?)
+            }
+        }
+        .map_err(D::Error::custom)
     }
 }
 

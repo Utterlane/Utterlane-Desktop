@@ -49,7 +49,7 @@ impl Preferences {
             chord: None,
         });
         if default {
-            self.capture_chord(Bindings::default().get(shortcut))?;
+            self.capture_chord(shortcut.default_chord())?;
         }
         Ok(())
     }
@@ -117,7 +117,7 @@ impl Preferences {
         shortcut: Shortcut,
         chord: Chord,
         root: &Path,
-        mut register: impl FnMut(Shortcut, Chord) -> io::Result<()>,
+        mut register: impl FnMut(Shortcut, Option<Chord>) -> io::Result<()>,
     ) -> io::Result<()> {
         let result = (|| {
             if !self.rebinding_available
@@ -141,7 +141,7 @@ impl Preferences {
                     "UI preferences changed on disk. Reopen the workspace before saving.",
                 ));
             }
-            register(shortcut, chord)?;
+            register(shortcut, Some(chord))?;
             let warning = match next.save(root, self.saved) {
                 Ok(warning) => warning,
                 Err(save_error) => {
@@ -149,7 +149,7 @@ impl Preferences {
                         self.shortcut_status =
                             format!("{}: current OS binding is unconfirmed.", shortcut.label());
                         return Err(io::Error::other(format!(
-                            "Could not save {chord}: {save_error}. Could not restore {previous}: {rollback_error}."
+                            "Could not save {chord}: {save_error}. Could not restore the previous binding: {rollback_error}."
                         )));
                     }
                     return Err(save_error);

@@ -216,22 +216,23 @@ pub fn begin_hud_keyboard_control(
     window: &(impl HasWindowHandle + ?Sized),
 ) -> io::Result<HudKeyboardFocus> {
     let (conn, hud) = connect(window)?;
-    let previous = input_focus(&conn)?;
-    if previous.focus == hud || matches!(previous.focus, x11rb::NONE | POINTER_ROOT) {
-        return Err(io::Error::other(
-            "There is no other X11 input window to restore",
-        ));
-    }
     if read_hints(&conn, hud)?.input != Some(false) {
         return Err(io::Error::other("The X11 HUD is not configured"));
     }
-    conn.set_input_focus(InputFocus::PARENT, hud, x11rb::CURRENT_TIME)
-        .map_err(io::Error::other)?
-        .check()
-        .map_err(io::Error::other)?;
-    if input_focus(&conn)?.focus != hud {
-        return Err(io::Error::other("X11 did not give the HUD keyboard focus"));
-    }
+    let previous = with_focus_change(&conn, || {
+        let previous = input_focus(&conn)?;
+        if previous.focus == hud || matches!(previous.focus, x11rb::NONE | POINTER_ROOT) {
+            return Err(io::Error::other("There is no other X11 input window to restore"));
+        }
+        conn.set_input_focus(InputFocus::PARENT, hud, x11rb::CURRENT_TIME)
+            .map_err(io::Error::other)?
+            .check()
+            .map_err(io::Error::other)?;
+        if input_focus(&conn)?.focus != hud {
+            return Err(io::Error::other("X11 did not give the HUD keyboard focus"));
+        }
+        Ok(previous)
+    })?;
     Ok(HudKeyboardFocus {
         conn: Arc::new(conn),
         hud,
@@ -240,21 +241,30 @@ pub fn begin_hud_keyboard_control(
 }
 
 impl HudKeyboardFocus {
-    pub fn restore(self) -> io::Result<()> {
-        // If a normal window switch already displaced the HUD, leave the user's new target alone.
-        if input_focus(&self.conn)?.focus == self.hud {
-            self.conn
-                .set_input_focus(
-                    self.previous.revert_to,
-                    self.previous.focus,
-                    x11rb::CURRENT_TIME,
-                )
-                .map_err(io::Error::other)?
-                .check()
-                .map_err(io::Error::other)?;
-        }
-        Ok(())
+    pub fn owns_focus(&self) -> io::Result<bool> {
+        Ok(input_focus(&self.conn)?.focus == self.hud)
     }
+
+    pub fn restore(self) -> io::Result<()> {
+        with_focus_change(&self.conn, || {
+            if self.owns_focus()? {
+                self.conn
+                    .set_input_focus(self.previous.revert_to, self.previous.focus, x11rb::CURRENT_TIME)
+                    .map_err(io::Error::other)?
+                    .check()
+                    .map_err(io::Error::other)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+// Keep only the focus read and conditional write together. Always release the server before returning, including when a window disappeared and the change failed.
+fn with_focus_change<T>(conn: &RustConnection, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    conn.grab_server().map_err(io::Error::other)?.check().map_err(io::Error::other)?;
+    let result = operation();
+    conn.ungrab_server().map_err(io::Error::other)?.check().map_err(io::Error::other)?;
+    result
 }
 
 fn input_focus(conn: &RustConnection) -> io::Result<GetInputFocusReply> {

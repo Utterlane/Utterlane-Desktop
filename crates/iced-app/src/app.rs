@@ -406,6 +406,9 @@ pub enum Message {
     HudEvent(window::Id, hud::Event),
     HideHud,
     HudShown(window::Id, Result<(), String>),
+    HudKeyboardControl(window::Id),
+    HudKeyboardStarted(window::Id, hud::KeyboardVisit, Result<(), String>),
+    HudKeyboardFinished(window::Id, hud::KeyboardVisit, Result<(), String>),
     SaveTrack(String, u16),
     OpenQueued(String),
     OpenOriginal(String),
@@ -881,7 +884,7 @@ impl App {
         self.workspace.shortcut = if failures.iter().any(|(key, _)| *key == Shortcut::Record) {
             String::new()
         } else {
-            self.prefs.bindings().get(Shortcut::Record).to_string()
+            self.prefs.bindings().get(Shortcut::Record).map_or_else(String::new, |chord| chord.to_string())
         };
         self.shortcut_notice = failures
             .iter()
@@ -1283,10 +1286,13 @@ impl App {
                 self.send(Request::CancelSearch(serial));
             }
         } else if self.hud == Some(id) {
+            let leave = self.leave_hud_keyboard_control(id, true).unwrap_or_else(Task::none);
+            self.clear_closed_hud_keyboard_visit();
             self.hud = None;
             self.clear_discard_prompt();
             #[cfg(windows)]
             self.sync_discard_key();
+            return leave.chain(window::close(id));
         } else if id == self.main {
             self.detail_audio = Default::default();
             return if self.workspace.can_tray && !self.quitting {
@@ -1745,6 +1751,7 @@ impl App {
         match event {
             Intent::Restore => return self.restore(),
             Intent::ShowHud => return self.open_hud(false),
+            Intent::KeyboardControl => return self.enter_hud_keyboard_control(),
             Intent::ToggleRecording => self.send(Request::Toggle),
             Intent::Notes => self.send(Request::Notes),
             Intent::Recents => return self.open_picker(true, None),
@@ -2282,6 +2289,9 @@ impl App {
                 if let Some(task) = self.dismiss_hud_scale_menu(id) {
                     return task;
                 }
+                if let Some(task) = self.leave_hud_keyboard_control(id, false) {
+                    return task;
+                }
                 if id == self.main && self.workspace.close_drawer() {
                     return Task::none();
                 }
@@ -2471,6 +2481,7 @@ impl App {
             }
             Message::Closed(id) => {
                 if self.hud == Some(id) {
+                    self.clear_closed_hud_keyboard_visit();
                     self.hud = None;
                     self.clear_discard_prompt();
                     #[cfg(windows)]
@@ -2601,6 +2612,10 @@ impl App {
             }
             Message::HudShown(id,Ok(())) if self.hud==Some(id) => return self.hud_event(id,hud::Event::Ready),
             Message::HudShown(..) => {}
+            Message::HudKeyboardControl(id) if self.hud == Some(id) => return self.enter_hud_keyboard_control(),
+            Message::HudKeyboardControl(_) => {}
+            Message::HudKeyboardStarted(id, visit, result) => return self.hud_keyboard_started(id, visit, result),
+            Message::HudKeyboardFinished(id, visit, result) => return self.hud_keyboard_finished(id, visit, result),
             Message::SaveTrack(id, track) => {
                 if let Some((_,format)) = self.audio_tracks.iter().find(|(index,_)| *index == track) {
                     return self.pick(Pick::Track(id,track,*format));

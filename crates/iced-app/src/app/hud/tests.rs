@@ -1,6 +1,38 @@
 use super::*;
 use super::motion::DOT_DELAY;
 
+#[cfg(windows)]
+#[test]
+fn keyboard_control_requires_a_shown_hud_and_escape_keeps_it_open() {
+    use platform_actions::{Intent, PlatformEvent};
+    let blocked = tempfile::NamedTempFile::new().unwrap();
+    let (mut app, _) = App::boot(&crate::launch::Options {
+        root: Some(blocked.path().to_owned()),
+        tray: false, shortcuts: false, startup: false, help: false,
+    });
+    let enter = |app: &mut App| {
+        app.platform_event(PlatformEvent::Action(Intent::KeyboardControl)).units()
+    };
+    assert_eq!(enter(&mut app), 0);
+    let id = window::Id::unique();
+    app.hud = Some(id);
+    assert_eq!(enter(&mut app), 0, "an allocated but hidden window is not a target");
+    app.hud_state.ready = true;
+    assert_eq!(app.update(Message::HudKeyboardControl(window::Id::unique())).units(), 0);
+    assert!(enter(&mut app) > 0);
+    assert_eq!(enter(&mut app), 0, "a repeat must not replace the original focus visit");
+    app.capture_generation = Some(42);
+    let _ = app.update(Message::Escape(id, Instant::now()));
+    let _ = app.update(Message::Escape(id, Instant::now()));
+    assert_eq!(app.hud, Some(id));
+    assert!(app.discard_confirmation.deadline().is_none(), "Escape queued during focus return must not arm discard");
+    assert_eq!(app.update(Message::HudKeyboardControl(id)).units(), 0, "another visit must wait for focus return");
+    let visit = app.hud_state.keyboard_visit.clone().unwrap();
+    visit.return_focus().unwrap();
+    let _ = app.update(Message::HudKeyboardFinished(id, visit, Ok(())));
+    assert!(app.update(Message::HudKeyboardControl(id)).units() > 0, "the current HUD button can start another visit after return");
+}
+
 #[test]
 fn dot_and_transient_captions_share_the_compact_bar_center_on_a_negative_monitor() {
     let mut state = State::default();
@@ -20,12 +52,15 @@ fn dot_and_transient_captions_share_the_compact_bar_center_on_a_negative_monitor
             x: -630.,
             y: 420.,
             width: 400.,
-            height: 40.
+            height: 70.
         }
     );
     assert_eq!(caption.rect.y, blank.rect.y);
-    assert_eq!(caption.rect.height, 88.);
-    assert_eq!(dot.rect.center(), blank.rect.center());
+    assert_eq!(caption.rect.height, 118.);
+    assert_eq!(
+        dot.rect.center(),
+        Point::new(blank.rect.center_x(), blank.rect.y + blank.bar / 2.),
+    );
     assert_eq!(dot.rect.size(), Size::new(DOT_SIDE, DOT_SIDE));
 }
 
@@ -48,7 +83,7 @@ fn tiny_work_area_clamps_the_zoom_and_preserves_independent_lecture_size() {
     s.area = None;
     assert_eq!(
         s.frame(true, 1., 0., false).rect.size(),
-        Size::new(620., 80.)
+        Size::new(620., 110.)
     );
     assert_eq!(s.frame(false, 1., 0., false).rect.width, 400.);
 }

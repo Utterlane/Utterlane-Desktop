@@ -521,7 +521,20 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             tool(settings,"Settings",Some(Message::Workspace(Action::Settings)),width),
             tool(restore,"Show main window",Some(Message::Restore),width),tool(close,"Hide floating controls",Some(Message::HideHud),width)]
             .padding([6,8]).width(Fill).height(state.current.map_or(40.,|f|f.bar)).align_y(Center);
-        let mut body=column![bar];
+        let keyboard_control = hint(
+            standard_button(
+                "Keyboard control",
+                Some(Message::HudKeyboardControl(id)),
+                Look::Command,
+                true,
+            ),
+            "Move keyboard focus into floating controls. Escape returns focus.",
+        );
+        let mut keyboard_row = row![keyboard_control].spacing(8).align_y(Center);
+        if state.keyboard_visit.is_some() {
+            keyboard_row = keyboard_row.push(text("Esc to leave").size(12));
+        }
+        let mut body = column![bar];
         if state.scale_menu {
             let item = |name, label, increase| {
                 named_action_button(
@@ -537,6 +550,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             body = body.push(container(container(menu).width(150).style(container::rounded_box))
                 .height(SCALE_MENU_HEIGHT).padding([0, 8]));
         }
+        body = body.push(container(keyboard_row).padding([0, 8]).height(KEYBOARD_ROW_HEIGHT));
         if app.hud_has_output() {
             let mut output=column![].spacing(4).padding([0,8]).width(Fill);
             if let Some(warning) = &w.discard_warning {
@@ -595,7 +609,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         }
         layers.into()
     });
-    stack![panel, input].into()
+    container(stack![panel, input]).id(FOCUS_SCOPE).into()
 }
 
 fn tool_width(hud_width: f32) -> f32 {

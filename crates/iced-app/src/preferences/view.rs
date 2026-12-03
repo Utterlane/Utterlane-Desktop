@@ -440,7 +440,7 @@ impl Preferences {
         for shortcut in Shortcut::ALL {
             controls = controls
                 .push(heading(shortcut.label(), 15))
-                .push(text(self.bindings().get(shortcut).to_string()).size(14))
+                .push(text(self.bindings().get(shortcut).map_or_else(|| "Unassigned".into(), |chord| chord.to_string())).size(14))
                 .push(
                     row![
                         action(

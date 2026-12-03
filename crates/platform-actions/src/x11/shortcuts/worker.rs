@@ -11,7 +11,7 @@ use std::{
 
 struct Edit {
     command: Shortcut,
-    chord: Chord,
+    chord: Option<Chord>,
     result: Sender<io::Result<Failures>>,
 }
 struct Worker {
@@ -83,7 +83,7 @@ impl PlatformActions {
         })
     }
 
-    pub fn rebind(&mut self, command: Shortcut, chord: Chord) -> io::Result<()> {
+    pub fn rebind(&mut self, command: Shortcut, chord: Option<Chord>) -> io::Result<()> {
         let worker = self.worker.as_mut().ok_or_else(|| {
             io::Error::new(io::ErrorKind::Unsupported, "Global shortcuts are disabled")
         })?;

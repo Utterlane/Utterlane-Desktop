@@ -49,12 +49,16 @@ fn clipboard_write_is_exclusive_through_paste_submission() {
 #[test]
 fn editable_bindings_detect_conflicts_by_command_without_overwriting_the_previous_chord() {
     let mut bindings = Bindings::default();
-    assert_eq!(bindings.get(Shortcut::Recents).to_string(), "Alt+Shift+V");
+    assert_eq!(bindings.get(Shortcut::Recents).unwrap().to_string(), "Alt+Shift+V");
     let error = bindings
         .set(Shortcut::Notes, "shift+alt+v".parse().unwrap())
         .unwrap_err();
     assert!(error.to_string().contains("Transcript history"));
-    assert_eq!(bindings.get(Shortcut::Notes).to_string(), "Alt+Shift+F9");
+    assert_eq!(bindings.get(Shortcut::Notes).unwrap().to_string(), "Alt+Shift+F9");
+    let error = bindings.set(Shortcut::Record, "Alt+Shift+K".parse().unwrap()).unwrap_err();
+    assert!(error.to_string().contains("Keyboard control"));
+    let error = bindings.set(Shortcut::KeyboardControl, "Ctrl+Space".parse().unwrap()).unwrap_err();
+    assert!(error.to_string().contains("Record or stop"));
     for text in [
         "Ctrl+ArrowLeft",
         "F24",
@@ -64,7 +68,7 @@ fn editable_bindings_detect_conflicts_by_command_without_overwriting_the_previou
     ] {
         let chord: Chord = text.parse().unwrap();
         bindings.set(Shortcut::Record, chord).unwrap();
-        assert_eq!(bindings.get(Shortcut::Record).to_string(), text);
+        assert_eq!(bindings.get(Shortcut::Record).unwrap().to_string(), text);
     }
     for invalid in [
         "V",
