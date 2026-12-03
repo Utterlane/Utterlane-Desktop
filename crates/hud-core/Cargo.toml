@@ -1,0 +1,8 @@
+[package]
+name = "hud-core"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.89"
+publish = false
+description = "GUI-independent waveform and reveal motion for the Utterlane Desktop HUD"
