@@ -1,0 +1,132 @@
+{
+  "schema": "utterlane.hud-qa/1",
+  "id": "hud-motion-v1",
+  "purpose": "Presentation-only timeline for the HUD motion, state and progress checks. It never starts capture, loads a model or writes a take.",
+  "requires_feature": "qa-hud",
+  "release_forbidden": true,
+  "themes": [
+    "light",
+    "dark"
+  ],
+  "meter": {
+    "id": "synthetic-meter-v1",
+    "path": "synthetic-meter-v1.json",
+    "sha256": "62328f40edf8f6354c40d2995c5246e52c0d3d766e725d40316692aa2cf7f41f"
+  },
+  "caption_text": "Amber river meets silver lake",
+  "timeline": [
+    {
+      "at_ms": 0,
+      "state": "idle",
+      "reveal": "collapsed",
+      "expect": [
+        "green dot",
+        "no Recording text",
+        "no progress bar"
+      ]
+    },
+    {
+      "at_ms": 500,
+      "state": "idle",
+      "reveal": "expanded",
+      "trigger": "keyboard",
+      "expect": [
+        "intermediate widths during reveal",
+        "no capture request",
+        "same foreground application"
+      ]
+    },
+    {
+      "at_ms": 1000,
+      "state": "recording",
+      "reveal": "expanded",
+      "meter": "running",
+      "expect": [
+        "red capture state",
+        "Stop reachable",
+        "waveform moving at 40 samples/s"
+      ]
+    },
+    {
+      "at_ms": 6000,
+      "state": "stop_tail",
+      "reveal": "expanded",
+      "meter": "running",
+      "expect": [
+        "Stop still shown during the tail",
+        "no progress bar yet"
+      ]
+    },
+    {
+      "at_ms": 6500,
+      "state": "finishing",
+      "reveal": "expanded",
+      "progress": null,
+      "progress_label": "Time unavailable",
+      "expect": [
+        "waveform replaced by progress",
+        "Transcribing label",
+        "no false completion"
+      ]
+    },
+    {
+      "at_ms": 7500,
+      "state": "finishing",
+      "reveal": "expanded",
+      "progress": 0.37,
+      "progress_label": "\u2248 2 s",
+      "expect": [
+        "fill within 1.5 percentage points of 37%",
+        "stripes only inside the visible fill",
+        "last caption remains readable"
+      ]
+    },
+    {
+      "at_ms": 9000,
+      "state": "finishing",
+      "reveal": "expanded",
+      "progress": 1.0,
+      "progress_label": "Finishing\u2026",
+      "expect": [
+        "full static fill",
+        "no animated stripe beyond 100%"
+      ]
+    },
+    {
+      "at_ms": 10000,
+      "state": "result",
+      "reveal": "expanded",
+      "caption": "Amber river meets silver lake",
+      "expect": [
+        "final synthetic caption visible",
+        "progress gone",
+        "workspace controls unchanged"
+      ]
+    },
+    {
+      "at_ms": 11000,
+      "state": "idle",
+      "reveal": "collapsed",
+      "expect": [
+        "green dot restored",
+        "no lingering progress",
+        "foreground application unchanged"
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "at_ms": 3000,
+      "name": "meter-stall",
+      "duration_ms": 300,
+      "expect": "painted position keeps moving through the reserve and does not jump on resume"
+    },
+    {
+      "at_ms": 8000,
+      "name": "scale",
+      "from_percent": 100,
+      "to_percent": 150,
+      "expect": "whole-HUD scale changes and Stop remains reachable"
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+Windows 11 Pro 10.0.22631, x86_64
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+rustc 1.100.1 (20ddd0171 2026-11-25)
+Private Win32 desktop; no microphone; no physical pointer; no Explorer tray.
+SPI_GETCLIENTAREAANIMATION=0 (animations off). The harness reads but does not change it.
+HUD widths are physical pixels at 200% DPI (44 logical -> 88 px; 400 logical -> 800 px).

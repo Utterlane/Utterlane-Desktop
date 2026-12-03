@@ -166,10 +166,30 @@ Next gate: reserve an authorized isolated sway session with the existing Linux b
 
 ### W8 · Parity QA, packaging and evidence matrix
 
-- [ ] Build a matrix with rows for Windows, macOS, X11, sway/wlroots, GNOME and KDE/Plasma, and columns for capture state, waveform, dot, collapse, progress, scale, drag, edge resize, keyboard, global shortcut, tray, focus theft and fallback. Name the exact OS, display server, compositor/extension version, candidate SHA and artifact hash.
-- [ ] Run the shortest real journey on each available target: start, HUD waveform, Stop, final progress, result, and hiding/restoring. Use synthetic audio and a synthetic meter where the platform permits; do not substitute a headless test for a native HUD or a physical input claim.
-- [ ] Record every unverified or unsupported cell with a return gate. Never write "parity" as a blanket claim. Package only after the target-specific gate passes; the lead owns publication.
-- [ ] Proof: the matrix, exact commands, screenshots/OCR or native test reports, artifact hashes, and a list of open gates. No version bump for a docs/test-only acceptance.
+**Claim.** ACTIVE `2026-12-03T22:51:40Z` by the independent QA child session on `openchamber/hud-parity-qa` / `hud-parity-qa`, based on `3711880`. The lead owns the summary table and `PRD.md`; this subsection is the only ledger text this workstream edits. The summary-table row still reads `Planned, depends W3–W7` until the lead updates it; the claim here is authoritative for this worktree.
+
+**First stage · matrix and scaffolding.**
+
+- [x] Define the parity protocol, status key, evidence bundle layout, hash rules and the rule that no build, headless test or single OS can promote a cell: [protocol](docs/qa/hud-parity/README.md).
+- [x] Build the 6 × 13 matrix for Windows, macOS, X11, sway/wlroots, GNOME and KDE/Plasma with all thirteen columns, current verdicts, candidate/environment record and return gates: [matrix](docs/qa/hud-parity/matrix.md).
+- [x] Add the deterministic `synthetic-meter-v1` fixture (480 levels, 40 samples/s, six-sample reserve, 58 visible samples, 60 Hz frame grid) and the `hud-motion-v1` scenario. Recorded hashes: meter `62328f40edf8f6354c40d2995c5246e52c0d3d766e725d40316692aa2cf7f41f`; scenario `e6c4bae590c77a61b9992d18e0571e0ec453a71b40b6fcc26f55d59912242fc1`.
+- [x] Add an independent Python oracle for the fixture and trace contract, with no product-code import: [tests/hud_parity_fixture.py](tests/hud_parity_fixture.py). It rejects a stale hash, an out-of-range level, a flat window, an unordered scenario or a backwards trace.
+- [x] Define the test-only `qa-hud` scenario/trace transport: presentation-only states, no capture or journal, no transcript, a non-default feature, and a release-string rejection check. No production workstream implements it yet, so the affected cells remain PART.
+- [x] Write exact per-target runbooks and cell ledgers: [Windows](docs/qa/hud-parity/targets/windows.md), [macOS](docs/qa/hud-parity/targets/macos.md), [X11](docs/qa/hud-parity/targets/x11.md), [sway/wlroots](docs/qa/hud-parity/targets/wlroots.md), [GNOME](docs/qa/hud-parity/targets/gnome.md), [KDE](docs/qa/hud-parity/targets/kde.md).
+- [x] Stop the Windows HUD motion harness from changing the host animation policy; it now records the policy, asserts the native idle dot colour, and records chronological widths with an intermediate-count, monotonic-direction and 250 ms settle bound. On this host the policy is off and both themes still animate in 157.5–161.9 ms, so the app-owned morph is witnessed independently of the OS setting.
+
+**Current Windows verdicts.** Product source `3711880f08ae104fd89a4e8f987acd2f8e73df81`; debug executable SHA-256 `ef7631d1ae0b8c54a5a4f4334bc4e6493a7567ef785018883c367d18f0a283ba`; Windows 11 10.0.22631 x64; 200% DPI; private desktop; no microphone. Evidence: [run 02](docs/qa/hud-parity/evidence/windows/2026-12-03-02/manifest.md).
+
+- **C4 collapse: PASS.** Light and dark both recorded chronological widths from 88 to 800 physical px with `SPI_GETCLIENTAREAANIMATION=0`. Light collapse settled in 159.8 ms with 22 intermediate samples and reveal in 161.9 ms with 21; dark collapse in 157.5 ms with 21 and reveal in 160.6 ms with 22. The retired `animate_hud` preference was `true` in light and `false` in dark, and both animated.
+- **C1, C2, C3, C5, C6, C7, C8, C10, C11, C12, C13: PART.** Automated model, pixel, geometry, binding and lifecycle checks ran on Windows, and the native idle dot, reveal and no-tray launch were captured. The missing native meter trace, pointer, tray, shortcut and Keyboard-control witnesses are named in the Windows ledger.
+- **C9 keyboard: BLOCK on W2.** The existing Tab reveal is not the approved visible **Keyboard control** button, editable shortcut or Escape focus/caret restoration.
+- **macOS, X11, sway/wlroots, GNOME and KDE: NOCAND and host-blocked.** This checkout has no macOS SDK, Linux display server or Wayland compositor. The target runbooks name the exact return gate; none of these cells is a failure or a pass.
+- **No parity claim.** No package, installer, signature, notarization, version bump or publication is part of this stage.
+
+**Open gates.** `G-HOST-MAC`, `G-HOST-X11`, `G-HOST-SWAY`, `G-HOST-GNOME`, `G-HOST-KDE`, `G-QA-TRANSPORT`, `G-INPUT-DESKTOP`, `G-W2`, and the per-workstream candidate gates. The lead should merge this docs/test candidate only as a QA scaffold, not as acceptance of W3–W7.
+
+**Next permitted action.** Run the shortest real journey on each target when its host and candidate exist; fill the run manifest and promote a cell only when its oracle is met. After W1–W7 land, re-run the Windows keyboard, pointer, tray and shortcut checks in an authorized isolated input session, then package. Publication remains the lead's gate.
+
 
 ## First native checkpoint
 

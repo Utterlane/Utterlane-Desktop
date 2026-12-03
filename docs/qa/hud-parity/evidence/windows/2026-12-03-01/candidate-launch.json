@@ -1,0 +1,6 @@
+{
+  "exe": "<worktree>/crates/iced-app/target/debug/utterlane.exe",
+  "sha256": "ef7631d1ae0b8c54a5a4f4334bc4e6493a7567ef785018883c367d18f0a283ba",
+  "desktop": "UtterlaneIcedQA-0bd8642e60ca40bba672f28559f33cba",
+  "ocr": "C:\\Program Files\\Tesseract-OCR\\tesseract.EXE"
+}
