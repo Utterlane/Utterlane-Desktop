@@ -1127,7 +1127,16 @@ impl App {
                 platform_actions::configure_hud(w)?;
                 platform_actions::show_hud(w)
             })
-            .map(move |result| Message::HudShown(id, result.map_err(|e| e.to_string())))
+            .then(move |result| {
+                let ready = result.is_ok();
+                let shown = Task::done(Message::HudShown(id, result.map_err(|e| e.to_string())));
+                // On X11, winit must own the map so its visibility handler does not undo it.
+                if cfg!(target_os = "linux") && ready {
+                    window::set_mode(id, window::Mode::Windowed).chain(shown)
+                } else {
+                    shown
+                }
+            })
         })
     }
     fn open_settings(&mut self) -> Task<Message> {

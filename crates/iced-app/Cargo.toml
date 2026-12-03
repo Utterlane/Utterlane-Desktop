@@ -14,6 +14,7 @@ binary-license = "GPL-3.0-only"
 embed-resource = "=3.0.11"
 
 [dependencies]
+hud-core = { path = "../hud-core" }
 iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "x11", "wayland", "thread-pool", "svg", "image-without-codecs", "tokio", "advanced"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.16"

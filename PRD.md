@@ -30,6 +30,32 @@ The storage and jobs checkpoint supplies independent text and audio lifetimes fo
 - **Keep speech private.** Capture, ASR, optional diarization, corrections, History, statistics and diagnostics run locally. A user-requested model download is a setup action; external clipboard, insertion, Markdown or export is a deliberate delivery boundary. No analytics or automatic remote reporting.
 - **Build a native desktop product.** Use Rust and Iced on Windows, Linux and macOS, with CrispASR as the sole ASR runtime, including for the intended default Parakeet Ultra. Offer other compatible models and expose what the loaded model can actually do. The optional speaker model has a separate lifecycle. Android supplies prior art and licensed assets; Desktop remains an independent implementation.
 
+## Cross-platform HUD parity
+
+**Approved direction.** The floating HUD is one product on Windows, macOS, Linux X11, wlroots Wayland, GNOME and KDE Plasma. Motion is app-owned and always smooth; no animation toggle and no OS motion gate. The target is full surface parity: live waveform, idle dot, expansion and collapse, transcription progress, caption, scale, drag, edge resize, keyboard access and global shortcuts. Capability gaps are not deliberate differences. The user confirmed the shared Apache-2.0 HUD model, the macOS **Keyboard control** design, and the named Wayland scope; other Wayland compositors are outside this claim.
+
+| Surface | Required HUD capability |
+| --- | --- |
+| Windows | Existing Iced HUD; nonactivating Win32 window; pointer, keyboard, eight-edge resize, tray and global shortcuts. Preserve it while moving the waveform and reveal timing into `hud-core`. |
+| macOS | AppKit `NSPanel`; nonactivating by default; live waveform, idle dot, expansion and collapse, progress, caption, scale, drag and eight edge handles. A visible **Keyboard control** button and a separate global **Keyboard control** shortcut temporarily make the panel key; Escape restores the previous application and caret. Pointer and global Start/Stop never require keyboard control. The name is **Keyboard control**, not "focus mode". |
+| Linux X11 | Existing Iced HUD with the complete waveform, dot, expansion, progress, resize and keyboard behavior. `platform-actions` sets EWMH utility, above, skip-taskbar and input hints before the hidden window is mapped. Preserve keyboard delivery to the active editor while the HUD is not in keyboard control. |
+| wlroots Wayland | A layer-shell HUD using `hud-core`; pointer, global Start/Stop and explicit Keyboard control where the compositor permits it. No promise for compositors without layer-shell. |
+| GNOME | A GNOME Shell extension that draws the HUD and receives state and commands from the app; versioned installation and explicit fallback when the extension is disabled. |
+| KDE Plasma | A KWin script or QML component that draws the HUD and receives state and commands from the app; versioned installation and explicit fallback. |
+
+**Shared model contract.** `crates/hud-core` is an Apache-2.0 crate with no GUI dependency. It owns the waveform clock, six-sample reserve, interpolated envelope, visible-column count, 60 Hz frame request and timed reveal. The Iced HUD and the AppKit panel consume the same model; no renderer reimplements the clock. The crate remains Apache-2.0 when linked into the GPL-3.0-only executable. The model is not placed inside the GPL `platform-actions` crate, and the timing is not duplicated per renderer.
+
+**Platform boundaries and fallbacks.**
+
+- The macOS panel remains nonactivating unless **Keyboard control** is explicitly entered. Entering it is a deliberate action; leaving it restores the previously focused application and caret. A click on an ordinary HUD control does not silently take keyboard focus.
+- X11 uses the existing Iced HUD. The adapter must be configured before the hidden HUD window is mapped; pointer input must remain reliable when the keyboard input hint is disabled. If a window manager ignores the hints, report that configuration and retain a usable workspace route.
+- Wayland layer-shell, the GNOME extension and the KDE component are separate installable integrations with independent lifecycle and version support. When an integration is unavailable, the app keeps the global shortcut and workspace route and explains the missing floating surface. Full parity on every Wayland compositor is not claimed.
+- The app-owned motion policy applies wherever the HUD exists. No integration may reintroduce OS motion gating or a platform-specific animation setting.
+
+**Non-goals.** No capture, ASR, retention, privacy or delivery behavior changes; no universal Wayland overlay guarantee; no duplicate waveform clock; no GPL shared model; no HUD keyboard focus by default; no publication, package signing or release claim from this program until the native checks pass.
+
+**Acceptance.** Each workstream closes only with the exact candidate and environment in `TODO.md`. Windows requires the existing suite, the HUD smoke in both themes with OS motion disabled, and the new **Keyboard control** and edge-resize checks. macOS requires a native build and Xcode/UI checks with a synthetic meter: waveform motion, dot, collapse, `Keyboard control` entry and exit, focus restoration, eight handles, both themes and no focus theft by default. X11 requires Xvfb/Openbox plus a native X11 session: pointer, shortcut, no focus theft, waveform and resize. wlroots requires a sway session; GNOME and KDE require their named extension/component installed and enabled. The parity matrix records each tested combination and every unverified or unsupported one; a build, a headless test or one compositor never stands for another target.
+
 ## Acceptance and ownership
 
 The [core values](CORE_VALUES.md) govern trade-offs. Judge the release by capture-start latency, time to useful text, stop-to-finish time, transcription accuracy, bounded resource use and what survives interruption **together**. A faster decoder that drops the last words fails this test. Real device resources and OS permissions limit what can be delivered; no numerical speed, accuracy or durability guarantee is established here.

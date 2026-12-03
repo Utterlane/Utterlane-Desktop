@@ -2,6 +2,7 @@
 
 Requires Python 3.11+, pywin32, Pillow and local Tesseract with English data on PATH. The probe also uses inbox Windows PowerShell/WinForms.
 Launches the ordinary binary, never switches the input desktop, and retains each run's isolated workspace, application log, client PNGs and OCR TSVs in the printed scratch directory.
+The HUD motion journey records the host's current animation policy without changing it: motion is app-owned, so the native witness must see intermediate widths either way.
 """
 
 import argparse
@@ -308,32 +309,98 @@ def check_hud_motion(d, theme, directory):
     hud = d.window(HUD)
     dpi = ctypes.windll.user32.GetDpiForWindow(hud) / 96
     small, large = round(60 * dpi), round(300 * dpi)
-    enabled = ctypes.c_int(1)
-    ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0)
+    # Record, never change, the host's animation policy. Desktop motion is app-owned, so a host
+    # with animations disabled is the strongest native witness rather than a reason to skip.
+    enabled = ctypes.c_int(0)
+    if not ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0):
+        raise ctypes.WinError()
 
     def width():
         return win32gui.GetClientRect(hud)[2]
 
-    def watch_resize(wanted):
+    def watch_resize(wanted, direction):
         deadline = time.monotonic() + 4
-        seen = set()
+        started = time.monotonic()
+        samples = []
         while time.monotonic() < deadline:
             w = width()
-            seen.add(w)
+            samples.append((round((time.monotonic() - started) * 1000, 1), w))
             if wanted(w):
-                intermediate = [size for size in seen if small < size < large]
-                assert intermediate, ("HUD skipped its animation", theme, bool(enabled.value), sorted(seen))
-                return sorted(seen)
-            time.sleep(0.008)
-        raise RuntimeError(f"HUD did not settle after widths {sorted(seen)}")
+                break
+            time.sleep(0.004)
+        else:
+            raise RuntimeError(f"HUD did not settle {direction} after widths {samples}")
+        widths = [w for _, w in samples]
+        (directory / f"{direction}-samples.json").write_bytes(
+            (json.dumps({"theme": theme, "direction": direction, "samples": samples}, indent=2) + "\n").encode()
+        )
+        intermediate = [w for w in widths if small < w < large]
+        assert len(intermediate) >= 3, (
+            "HUD skipped its animation", direction, theme, bool(enabled.value), widths
+        )
+        first_motion = next((t for t, w in samples if w != widths[0]), samples[-1][0])
+        settle = round(samples[-1][0] - first_motion, 1)
+        assert settle <= 250, ("HUD animation was too slow", direction, theme, settle, samples)
+        # The native window can resize in coarse steps, so do not require a per-poll pixel bound.
+        # A full skip is already rejected by the three-intermediate-width requirement; require the
+        # visible sequence to move toward its target instead of oscillating.
+        collapsing = widths[0] > widths[-1]
+        for before, after in zip(widths, widths[1:]):
+            if collapsing:
+                assert after <= before + 16, ("HUD reversed while collapsing", theme, samples)
+            else:
+                assert after >= before - 16, ("HUD reversed while revealing", theme, samples)
+        return {
+            "direction": direction,
+            "samples_ms_width": samples,
+            "intermediate_samples": len(intermediate),
+            "settle_ms": settle,
+        }
 
-    collapsed = watch_resize(lambda w: w == round(44 * dpi))
-    d.capture(hud, HUD).save(directory / "dot.png")
+    dot_px, expanded_px = round(44 * dpi), round(400 * dpi)
+    pre_reveal = None
+    if width() <= small:
+        # A future default could start collapsed. Reveal once so both directions are measured.
+        d.key(hud, HUD, wc.VK_TAB)
+        pre_reveal = watch_resize(lambda w: w >= expanded_px, "pre-reveal")
+
+    collapsed = watch_resize(lambda w: w == dot_px, "collapse")
+    dot = d.capture(hud, HUD)
+    dot.save(directory / "dot.png")
+    # The idle dot is #238763. Sample the fill at the client centre so the native colour is
+    # witnessed independently of OCR and of the test-only preference seed.
+    centre = dot.getpixel((dot.width // 2, dot.height // 2))[:3]
+    assert all(abs(actual - expected) <= 3 for actual, expected in zip(centre, (0x23, 0x87, 0x63))), (
+        "idle dot colour", theme, centre
+    )
     # The window is on a non-input desktop; its true pointer cannot enter or hold a pressed input. Use the existing keyboard reveal for the native animation witness.
     d.key(hud, HUD, wc.VK_TAB)
-    expanded = watch_resize(lambda w: w >= round(400 * dpi))
+    expanded = watch_resize(lambda w: w >= expanded_px, "reveal")
     d.capture(hud, HUD).save(directory / "expanded.png")
-    print(f"HUD widths theme={theme} os_animation={bool(enabled.value)} collapse={collapsed} reveal={expanded}", flush=True)
+    timing = {
+        "theme": theme,
+        "os_animation": bool(enabled.value),
+        "dpi": dpi,
+        "dot_px": dot_px,
+        "expanded_px": expanded_px,
+        "dot_centre_rgb": list(centre),
+        "pre_reveal": pre_reveal,
+        "collapse": collapsed,
+        "reveal": expanded,
+    }
+    (directory / "timing.json").write_bytes((json.dumps(timing, indent=2) + "\n").encode())
+    print(
+        f"HUD widths theme={theme} os_animation={bool(enabled.value)} "
+        f"collapse={sorted({w for _, w in collapsed['samples_ms_width']})} "
+        f"reveal={sorted({w for _, w in expanded['samples_ms_width']})}",
+        flush=True,
+    )
+    print(
+        f"HUD timing theme={theme} collapse_settle_ms={collapsed['settle_ms']} "
+        f"reveal_settle_ms={expanded['settle_ms']} "
+        f"intermediate={collapsed['intermediate_samples']}/{expanded['intermediate_samples']}",
+        flush=True,
+    )
 
 
 def run_phase(exe, ocr, desktop, scratch, phase):
@@ -456,7 +523,7 @@ def main():
     journey.add_argument("--launch", action="store_true", help="verify normal and login launch with the default/disabled HUD and the no-tray workspace fallback")
     journey.add_argument("--storage-retention", action="store_true", help="verify the qualified M4A option and default WAV policy in both themes")
     journey.add_argument("--quit", action="store_true", help="verify the sidebar quit prompt, cancellation and confirmed exit in both themes")
-    journey.add_argument("--hud-motion", action="store_true", help="verify native HUD collapse and keyboard reveal with and without animation")
+    journey.add_argument("--hud-motion", action="store_true", help="verify native HUD collapse and keyboard reveal in both themes with the retired animation preference at either value; records but does not change the host animation policy")
     journey.add_argument("--stream-typing", action="store_true", help="verify that the live-typing option starts off and can be toggled in both themes")
     journey.add_argument("--advanced-normalization", action="store_true", help="verify the Advanced normalization control in both themes")
     args = parser.parse_args()

@@ -1,0 +1,11 @@
+CANDIDATE <worktree>/crates/iced-app/target/debug/utterlane.exe sha256=ef7631d1ae0b8c54a5a4f4334bc4e6493a7567ef785018883c367d18f0a283ba
+HUD widths theme=light os_animation=False collapse=[88, 90, 93, 98, 109, 121, 134, 145, 156, 170, 204, 223, 265, 291, 317, 351, 379, 407, 438, 464, 486, 509, 542, 576, 612, 670, 777, 800] reveal=[88, 108, 130, 148, 176, 194, 209, 244, 272, 288, 323, 359, 425, 472, 498, 526, 563, 584, 585, 635, 649, 668, 703, 715, 739, 754, 778, 785, 793, 798, 799, 800]
+HUD timing theme=light collapse_settle_ms=159.8 reveal_settle_ms=161.9 intermediate=22/21
+PASS light-hud-motion
+HUD widths theme=dark os_animation=False collapse=[88, 94, 102, 108, 132, 153, 171, 203, 219, 249, 285, 309, 340, 389, 470, 501, 575, 615, 664, 686, 713, 738, 778, 800] reveal=[88, 108, 127, 145, 167, 190, 202, 223, 248, 263, 284, 305, 332, 365, 387, 426, 454, 484, 532, 567, 616, 647, 676, 711, 728, 748, 762, 773, 780, 790, 797, 800]
+HUD timing theme=dark collapse_settle_ms=157.5 reveal_settle_ms=160.6 intermediate=21/22
+PASS dark-hud-motion
+PASS launch-normal-on
+PASS launch-normal-off
+PASS launch-login-on
+PASS launch-login-off
