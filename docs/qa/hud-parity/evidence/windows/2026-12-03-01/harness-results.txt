@@ -1,0 +1,10 @@
+CANDIDATE crates/iced-app/target/debug/utterlane.exe sha256=ef7631d1ae0b8c54a5a4f4334bc4e6493a7567ef785018883c367d18f0a283ba
+PRIVATE desktop=UtterlaneIcedQA-585761355eec47e9bcfd3f90aa372cdb scratch=<local retained>
+HUD widths theme=light os_animation=False collapse=[88, 119, 120, 223, 432, 565, 566, 657, 733, 781, 800] reveal=[88, 112, 152, 214, 278, 342, 409, 495, 553, 626, 627, 691, 742, 768, 795, 800]
+PASS light-hud-motion
+HUD widths theme=dark os_animation=False collapse=[88, 99, 119, 156, 187, 235, 286, 357, 428, 505, 591, 645, 720, 779, 800] reveal=[88, 109, 141, 179, 180, 263, 327, 328, 412, 413, 530, 612, 706, 754, 782, 798, 800]
+PASS dark-hud-motion
+PASS launch-normal-on
+PASS launch-normal-off
+PASS launch-login-on
+PASS launch-login-off
