@@ -57,6 +57,8 @@ const SCALE_DOWN: &str = "floating-controls-scale-down";
 const SCALE_MENU_HEIGHT: f32 = 68.;
 pub(super) const RECORD_ID: &str = "floating-controls-record";
 const GRACE: Duration = Duration::from_millis(350);
+// A resting dot waits briefly so pointer travel across it does not flash the HUD.
+const HOVER_DELAY: Duration = Duration::from_millis(115);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Event {
@@ -65,6 +67,7 @@ pub(crate) enum Event {
     Keyboard(bool),
     Reveal,
     Show,
+    CaptureReveal,
     Ready,
     Moved(Point),
     Rescaled,
@@ -109,6 +112,7 @@ pub(super) struct State {
     actual_origin: Option<Point>,
     ready: bool,
     hover_since: Option<Instant>,
+    force_expand: bool,
     keyboard: bool,
     focus_grip_when_open: bool,
     gesture: Option<Gesture>,
@@ -137,6 +141,7 @@ impl Default for State {
             actual_origin: None,
             ready: false,
             hover_since: None,
+            force_expand: false,
             keyboard: false,
             focus_grip_when_open: false,
             gesture: None,
@@ -191,7 +196,7 @@ impl State {
         }
         if let Some(since) = self.hover_since {
             return self.current.is_some_and(|frame| frame.collapsed)
-                && now.saturating_duration_since(since) < DOT_DELAY;
+                && now.saturating_duration_since(since) < HOVER_DELAY;
         }
         now >= self.linger_until
     }
@@ -363,6 +368,7 @@ impl App {
         if !self.hud_state.ready {
             return Task::none();
         }
+        let force_expand = std::mem::take(&mut self.hud_state.force_expand);
         let mut output = if self.hud_has_output() {
             self.hud_state.output.max(24.)
         } else {
@@ -373,7 +379,7 @@ impl App {
         }
         let now = Instant::now();
         let pref = self.prefs.hud_scale();
-        let animate = self.prefs.animate_hud() && self.animate_meter;
+        let animate = self.prefs.animate_hud() && self.animate_meter && !force_expand;
         if self.workspace.can_stop {
             self.hud_state.modes = false;
         }
@@ -429,11 +435,11 @@ impl App {
                 .map(move |area| Message::HudEvent(id, Event::Area(area))),
             );
         }
-        if s.querying {
+        if s.querying && !force_expand {
             return Task::batch(tasks);
         }
         let old = s.current;
-        let collapsed = s.should_collapse(now, self.prefs.collapse_hud(), busy);
+        let collapsed = !force_expand && s.should_collapse(now, self.prefs.collapse_hud(), busy);
         let reveal = s.morph.at(now, !collapsed, animate && old.is_some());
         let lecture = self.workspace.mode == "Lecture";
         let mut new = s.frame(lecture, pref, output, false);
@@ -496,6 +502,11 @@ impl App {
             Event::Show => {
                 s.linger_until = now + Duration::from_millis(1800);
                 s.hover_since = None;
+            }
+            Event::CaptureReveal => {
+                s.linger_until = now + Duration::from_millis(1800);
+                s.hover_since = None;
+                s.force_expand = true;
             }
             Event::Hover(inside) => {
                 if inside {

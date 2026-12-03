@@ -63,14 +63,40 @@ fn collapse_waits_for_hover_focus_and_gestures_and_never_hides_an_active_take() 
     }
     s.hover_since = Some(now);
     s.current = Some(s.frame(false, 1., 0., true));
-    assert!(s.should_collapse(now + Duration::from_millis(999), true, false));
-    assert!(!s.should_collapse(now + Duration::from_secs(1), true, false));
+    assert!(s.should_collapse(
+        now + HOVER_DELAY - Duration::from_millis(1),
+        true,
+        false
+    ));
+    assert!(!s.should_collapse(now + HOVER_DELAY, true, false));
     s.hover_since = None;
     s.keyboard = true;
     assert!(!s.should_collapse(now, true, false));
     s.keyboard = false;
     s.gesture = Some(Gesture::Move);
     assert!(!s.should_collapse(now, true, false));
+}
+
+#[test]
+fn capture_reveal_expands_a_collapsed_hud_without_waiting_for_hover() {
+    let blocked = tempfile::NamedTempFile::new().unwrap();
+    let (mut app, _unexecuted) = App::boot(&crate::launch::Options {
+        root: Some(blocked.path().to_owned()),
+        tray: false,
+        shortcuts: false,
+        startup: false,
+        help: false,
+    });
+    let id = window::Id::unique();
+    app.hud = Some(id);
+    app.animate_meter = false;
+    app.hud_state.ready = true;
+    app.hud_state.linger_until = Instant::now();
+    app.hud_state.current = Some(app.hud_state.frame(false, 1., 0., true));
+
+    let _ = app.hud_event(id, Event::CaptureReveal);
+
+    assert!(app.hud_state.current.is_some_and(|frame| !frame.collapsed));
 }
 
 #[test]

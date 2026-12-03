@@ -67,7 +67,7 @@ impl App {
         }
     }
 
-    pub(super) fn open_hud(&mut self) -> Task<Message> {
+    pub(super) fn open_hud(&mut self, _reveal: bool) -> Task<Message> {
         let state = self.mac_capture_state();
         let scale = f64::from(self.prefs.hud_scale());
         let up = self.prefs.next_hud_scale(true).is_some();
