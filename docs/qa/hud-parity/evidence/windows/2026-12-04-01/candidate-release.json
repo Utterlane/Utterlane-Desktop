@@ -1,0 +1,11 @@
+{
+  "exe": "<local-temp>/utterlane-0287-release-target/release/utterlane.exe",
+  "sha256": "589b635db5d4f2b0c358896a367702cb69e9f8f1123454a564f8c95603ddf622",
+  "desktop": "UtterlaneIcedQA-78848e5cf4294865a67141ed024f88a2",
+  "ocr": "C:\\Program Files\\Tesseract-OCR\\tesseract.EXE",
+  "profile": "release",
+  "version": "0.29.1",
+  "source_sha": "58e0c9bc28304e1a13b40d2b5378fe49edc14887",
+  "qa_merge": "ac41dc5c7d56afc21b308fdce6d6dfbdf332bf30",
+  "note": "Supplied 0.29.1 release executable; path sanitized to <local-temp>."
+}

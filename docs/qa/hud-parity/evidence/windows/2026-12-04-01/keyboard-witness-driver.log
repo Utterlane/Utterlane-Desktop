@@ -1,0 +1,12 @@
+WINDOW desktop=UtterlaneIcedQA-3c1cfdc717fe45c9be99619e3af1e30c pid=38824 hwnd=<PyHANDLE:5189046> title='Utterlane · Home'
+WINDOW desktop=UtterlaneIcedQA-3c1cfdc717fe45c9be99619e3af1e30c pid=13260 hwnd=<PyHANDLE:22225680> title='Utterlane QA external editor'
+WINDOW desktop=UtterlaneIcedQA-3c1cfdc717fe45c9be99619e3af1e30c pid=38824 hwnd=<PyHANDLE:18558054> title='Utterlane · Floating controls'
+Traceback (most recent call last):
+  File "<qa-worktree>\crates\iced-app\tests\windows_hud_keyboard_focus.py", line 223, in <module>
+    sys.exit(drive(desktop, int(pid), int(editor_pid), Path(directory), ocr))
+             ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<qa-worktree>\crates\iced-app\tests\windows_hud_keyboard_focus.py", line 111, in drive
+    hits = button(app, hud)
+  File "<qa-worktree>\crates\iced-app\tests\windows_hud_keyboard_focus.py", line 78, in button
+    raise RuntimeError(f"No unique visible Keyboard control button: {path}")
+RuntimeError: No unique visible Keyboard control button: <qa-scratch>\light\keyboard-control.png

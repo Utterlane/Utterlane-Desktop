@@ -1,0 +1,2 @@
+WINDOW desktop=UtterlaneIcedQA-3e0d0d4d7d0e4e2d84936e60e98a5f61 pid=124644 hwnd=<PyHANDLE:4205990> title='Utterlane QA external editor'
+UNVERIFIED: Windows did not give the external editor foreground focus on this never-selected desktop.

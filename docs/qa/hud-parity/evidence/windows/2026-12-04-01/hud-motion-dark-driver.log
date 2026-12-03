@@ -1,0 +1,5 @@
+WINDOW desktop=UtterlaneIcedQA-78848e5cf4294865a67141ed024f88a2 pid=122492 hwnd=<PyHANDLE:27404100> title='Utterlane · Home'
+WINDOW desktop=UtterlaneIcedQA-78848e5cf4294865a67141ed024f88a2 pid=122492 hwnd=<PyHANDLE:11480400> title='Utterlane · Floating controls'
+HUD widths theme=dark os_animation=False collapse=[88, 89, 93, 99, 106, 126, 149, 164, 178, 194, 212, 257, 288, 318, 328, 358, 383, 409, 459, 510, 534, 558, 604, 623, 643, 697, 721, 750, 764, 781, 800] reveal=[88, 105, 115, 124, 149, 172, 183, 232, 257, 277, 292, 313, 349, 372, 453, 468, 480, 537, 549, 577, 597, 631, 648, 668, 696, 718, 734, 757, 770, 784, 794, 799, 800]
+HUD timing theme=dark collapse_settle_ms=160.8 reveal_settle_ms=163.6 intermediate=20/22
+POST WM_CLOSE pid=122492 hwnd=27404100

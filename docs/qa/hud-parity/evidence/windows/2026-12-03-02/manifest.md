@@ -1,5 +1,7 @@
 # Windows HUD QA run 02 · 2026-12-03
 
+> **Superseded for the current Windows candidate.** [Run 03](../2026-12-04-01/manifest.md) re-witnesses the published 0.29.1 release executable. Run 02 remains the 0.28.11 debug baseline and the first timed morph evidence.
+
 Independent QA evidence for the [W8 matrix](../../../matrix.md). This run replaces the width-set-only collapse witness in [run 01](../2026-12-03-01/manifest.md) with chronological samples, a monotonicity check and a measured settle time. It still uses a private Win32 desktop, a synthetic presentation state and no microphone.
 
 ## Candidate
