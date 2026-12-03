@@ -92,9 +92,33 @@ The user confirmed the name **Keyboard control**. It is not called focus mode. D
 
 ### W4 · Linux X11 HUD adapter
 
-- [ ] Reuse the complete Iced HUD. Implement `configure_hud` and `show_hud` for X11 in `crates/platform-actions`: set `_NET_WM_WINDOW_TYPE_UTILITY`, `_NET_WM_STATE_ABOVE`, `_NET_WM_STATE_SKIP_TASKBAR`, `_NET_WM_STATE_SKIP_PAGER` and `WM_HINTS.input = False` before the hidden window is mapped. Keep the window hidden until configuration succeeds.
+**ACTIVE 2026-12-03T22:45:28Z** — session `ses_dc1ec2c09ffe9wAKsisYqls9hj`, branch `openchamber/linux-x11-hud`, base `3711880`.
+
+- [x] Reuse the Iced HUD. Configure `_NET_WM_WINDOW_TYPE_UTILITY`, `_NET_WM_STATE_ABOVE`, `_NET_WM_STATE_SKIP_TASKBAR`, `_NET_WM_STATE_SKIP_PAGER` and `WM_HINTS.input = False` on an unmapped, managed X11 window. `show_hud` verifies the properties before Iced maps; the toolkit must own the map because winit undoes an external map while it considers the window hidden. Unsupported sessions and preparation failures keep the existing workspace fallback.
 - [ ] Verify pointer delivery, stacking, drag, resize and the waveform with a private Xvfb/Openbox session and then a native X11 session. Verify ordinary interaction does not take keyboard focus from the active editor; W2 Keyboard control is the explicit route. If a window manager ignores the hints, report that exact configuration and keep the workspace shortcut route.
 - [ ] Proof: Linux X11 build, Xvfb/Openbox smoke, native X11 session screenshots and focus witness; record the WM, display server and HUD hash. No Wayland claim.
+
+**IMPLEMENTED — native runtime BLOCKED.** The X11 focus token matches W2's Win32 API. At integration, widen W2's `NativeFocus`/`begin` selection in `crates/iced-app/src/app/hud/keyboard_control.rs` to Windows or Linux, and exclude both from its fallback. The adapter temporarily directs X input to the HUD only on that explicit intent, retains the actual previous X focus ID, and skips restoration after focus moves elsewhere. Native caret restoration and interactions with the WM remain unverified. The current Iced Linux monitor work-area query is still unsupported; native verification must distinguish WM-managed drag/resize from app-controlled positioning, including moving the collapsed dot, keyboard nudge and work-area clamping.
+
+Windows x64, Rust 1.100.1, warm Cargo target: `cargo test --locked --offline --manifest-path crates/platform-actions/Cargo.toml --config 'profile.test.package.platform-actions.codegen-units=17'` passed **36**, ignored **1**, including four tests of the real X11 property/handle code. `cargo test --locked --offline --manifest-path crates/iced-app/Cargo.toml --config 'profile.test.package.utterlane.codegen-units=17' --config 'profile.test.package.platform-actions.codegen-units=17'` passed **149**. The scoped profile overrides avoid a shared-target collision with other worktrees; a default-cache run returned only the pre-W4 tests. The Windows host has no Linux Rust host target, Xvfb/Openbox executables or confirmed native X11 display; WSL listed only a stopped Ubuntu guest of unverified suitability. The Windows results do not establish native Linux behavior.
+
+**Xvfb/Openbox recipe (requires existing tools and a warm Linux build cache).** Run the platform-actions and Iced tests, then build the exact candidate with `cargo build --release --locked --offline --manifest-path crates/iced-app/Cargo.toml`. Record `git rev-parse HEAD`, `openbox --version`, `Xvfb -version` (or installed package version), and `sha256sum` of the executable. Use only a disposable workspace and synthetic input; an audio-dependent check needs a pre-existing, isolated virtual input and cached model.
+
+```sh
+export UTTERLANE_BIN="$(realpath "${CARGO_TARGET_DIR:-crates/iced-app/target}/release/utterlane")"
+xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' env \
+  -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY \
+  XDG_SESSION_TYPE=x11 sh
+# Run inside the private display shell. Start Openbox; confirm the root advertises the WM before launching the app.
+qa_root="$(mktemp -d)"
+export XDG_CONFIG_HOME="$qa_root/config" XDG_CACHE_HOME="$qa_root/cache" XDG_DATA_HOME="$qa_root/data"
+openbox --sm-disable >"$qa_root/openbox.log" 2>&1 & wm=$!
+xprop -root _NET_SUPPORTING_WM_CHECK _NET_SUPPORTED
+"$UTTERLANE_BIN" --no-tray --data-dir "$qa_root/utterlane" >"$qa_root/utterlane.log" 2>&1 & app=$!
+trap 'kill "$app" "$wm" 2>/dev/null; wait "$app" "$wm" 2>/dev/null' EXIT
+```
+
+In the private session, open a disposable editor, place its caret mid-line and save `xdotool getwindowfocus -f` as the focus reference. Show the HUD and obtain its client XID with `xdotool search --onlyvisible --name '^Utterlane · Floating controls$'`. Inspect `xprop -id "$hud" _NET_WM_WINDOW_TYPE _NET_WM_STATE WM_HINTS WM_PROTOCOLS`: utility, above, skip-taskbar, skip-pager, no keyboard input and no `WM_TAKE_FOCUS`. Verify the HUD is still viewable after visibility notifications and remains above an overlapping normal window without appearing in task or pager lists. Exercise ordinary HUD clicks, grip drag and all eight resize handles; verify focus and the position of typed text in the editor after each gesture. Inspect geometry with `xwininfo -id "$hud"`. Exercise idle dot, hover/reveal, HUD-only animation and progress in both themes with the authorized synthetic fixture. After W1/W2 integration, repeat with the editable Keyboard control shortcut and visible button, check that Escape returns to the exact editor focus and caret, then verify switching to another editor leaves the new focus alone. Hide and reopen the HUD and repeat. In a separate Xvfb run without a WM, verify the HUD remains hidden and the workspace reports why. Repeat on a native local X11 display with the same candidate; attach only synthetic-data evidence, and record which steps used the virtual display versus the native one.
 
 ### W5 · wlroots layer-shell HUD
 
