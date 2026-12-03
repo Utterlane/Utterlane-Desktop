@@ -1,0 +1,8 @@
+{
+  "uuid": "utterlane-hud@utterlane.github.io",
+  "name": "Utterlane HUD (synthetic prototype)",
+  "description": "Development-only GNOME HUD contract probe. Requires a separate local synthetic fixture.",
+  "shell-version": ["46", "48", "50"],
+  "session-modes": ["user"],
+  "version": 1
+}

@@ -110,9 +110,13 @@ Next gate: reserve an authorized isolated sway session with the existing Linux b
 
 ### W6 · GNOME Shell HUD extension
 
-- [ ] Define a small D-Bus contract between the app and a GNOME Shell extension: HUD state, waveform sequence/levels, caption, progress, capture state, scale and commands (Record, Stop, Recents, Settings, Restore, Hide, Keyboard control). Keep it local and privacy-preserving.
-- [ ] Build a versioned GNOME Shell extension that draws the floating HUD and receives the contract. It must be explicitly installed and enabled; when it is unavailable, the app keeps the shortcut and workspace route and says the floating surface is unavailable.
-- [ ] Proof: named GNOME versions with the extension enabled; HUD, waveform, pointer, shortcut, fallback; extension package and version matrix. No GNOME version claim without a run.
+**State:** IMPLEMENTED (synthetic source prototype only); **BLOCKED** (native GNOME arm). Claimed 2026-12-03T22:54:03Z by `ses_dc1e46fc2ffe5N6RZDD00c6yzP` on `openchamber/gnome-hud`, base `ecd46e383f1cbd460bef26fa77b69c5a6fdc57dc`.
+
+- [x] Define the W5-compatible v1 wire probe and security, lifecycle, keyboard, shortcut and fallback design in [the GNOME integration directory](native/gnome-hud/README.md). The fixture uses a separate bus name and synthetic-only state. Confirm production peer identity and the proposed `Close` detach with W5/W7 before serving application data.
+- [x] Source prototype: extension revision 1 with a bounded Shell actor, render-ready waveform, dot/reveal, measured progress/reset, caption, drag/resize, scale and explicit Keyboard control. `node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test native/gnome-hud/protocol.test.js` passed 8 tests on Windows Node 24.22.2; eight JavaScript modules parsed and metadata matches the three proposed Shell majors. No desktop app or dependency changes.
+- [ ] Native acceptance: isolated GNOME Wayland **46.0 / 48.0 / 50.0** are proposed witnesses, all BLOCKED. Windows had no GNOME/GJS command, running WSL distro or Hyper-V VM; no approved GNOME session was available. Reproduce installed lifecycle and sender authentication, pointer and layout, actual keyboard delivery and external caret restoration, portal grant/rebind and fallback, and relocated packaging. The fixture does not establish app integration, actual global shortcut dispatch, or release eligibility.
+
+Next gate: reserve an authorized isolated GNOME Wayland x86_64 session with its existing tools, then run the [native matrix](native/gnome-hud/README.md#native-verification-matrix), starting with lifetime/identity and real editor focus. Keep the first-stage fixture synthetic and the main application untouched until this gate resolves.
 
 ### W7 · KDE Plasma HUD component
 

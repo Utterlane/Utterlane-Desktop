@@ -1,0 +1,514 @@
+// SPDX-License-Identifier: Apache-2.0
+import Clutter from 'gi://Clutter';
+import GLib from 'gi://GLib';
+import Pango from 'gi://Pango';
+import St from 'gi://St';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {dotRelease} from './protocol.js';
+
+const dotSize = 44;
+const edgeWidth = 6;
+const arrows = new Map([
+    [Clutter.KEY_Left, [-12, 0]], [Clutter.KEY_Right, [12, 0]],
+    [Clutter.KEY_Up, [0, -12]], [Clutter.KEY_Down, [0, 12]],
+]);
+const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
+const clock = () => GLib.get_monotonic_time() / 1000;
+const live = state => ['recording', 'stop_tail'].includes(state.capture);
+const within = (box, x, y) => x >= box.x && x <= box.x + box.w && y >= box.y && y <= box.y + box.h;
+
+export class Hud {
+    constructor() {
+        this.reveal = 0;
+        this.monitor = Main.layoutManager.primaryIndex;
+        this.sizes = {compact: {w: 400, h: 40}, lecture: {w: 540, h: 40}};
+        this.keyboard = 'inactive';
+        this.root = new St.Widget({visible: false, layout_manager: new Clutter.FixedLayout(), clip_to_allocation: true});
+        this.dot = new St.Widget({style_class: 'utterlane-dot', reactive: true, accessible_name: 'Start recording'});
+        this.panel = new St.Widget({layout_manager: new Clutter.FixedLayout()});
+        this.root.add_child(this.dot);
+        this.root.add_child(this.panel);
+
+        this.grip = this.button(this.panel, '↕', 'Move floating controls', () => this.toggleScale());
+        this.record = this.button(this.panel, '●', 'Start recording', () => this.recordAction(this.state.epoch));
+        this.keyboardButton = this.button(this.panel, 'Keyboard control', 'Keyboard control',
+            () => this.send('KeyboardControl', {action: this.state.keyboardWanted ? 'leave' : 'enter'}));
+        this.actions = [
+            this.button(this.panel, '☷', 'Recent transcripts', () => this.send('Recents')),
+            this.button(this.panel, '⚙', 'Settings', () => this.send('Settings')),
+            this.button(this.panel, '□', 'Show main window', () => this.send('Restore')),
+            this.button(this.panel, '×', 'Hide controls', () => this.send('Hide')),
+        ];
+        this.meter = new St.DrawingArea({style_class: 'utterlane-meter'});
+        this.meter.connect('repaint', area => this.paintMeter(area));
+        this.panel.add_child(this.meter);
+        this.status = new St.Label({style_class: 'utterlane-status utterlane-meter-label'});
+        this.detail = new St.Label({style_class: 'utterlane-status'});
+        this.caption = new St.Label({style_class: 'utterlane-caption'});
+        this.caption.clutter_text.set_line_wrap(true);
+        this.caption.clutter_text.set_ellipsize(Pango.EllipsizeMode.NONE);
+        this.caption.set_clip_to_allocation(true);
+        this.speaker = new St.Label({style_class: 'utterlane-caption'});
+        this.warning = new St.Label({style_class: 'utterlane-warning'});
+        for (const actor of [this.status, this.detail, this.caption, this.speaker, this.warning])
+            this.panel.add_child(actor);
+
+        this.edges = new Map();
+        for (const edge of ['n', 'e', 's', 'w', 'ne', 'nw', 'se', 'sw']) {
+            const handle = new St.Widget({reactive: true, style_class: 'utterlane-edge'});
+            this.panel.add_child(handle);
+            this.edges.set(edge, handle);
+            this.bindPress(handle, edge);
+        }
+        this.scaleMenu = new St.BoxLayout({style_class: 'utterlane-scale-menu', visible: false});
+        this.panel.add_child(this.scaleMenu);
+        this.button(this.scaleMenu, '− font size', 'Decrease HUD scale', () => this.send('StepScale', {step: -1}));
+        this.button(this.scaleMenu, '+ font size', 'Increase HUD scale', () => this.send('StepScale', {step: 1}));
+
+        this.bindPress(this.dot, 'dot');
+        this.bindPress(this.grip, 'move');
+        this.bindPress(this.record, 'record');
+        this.grip.connect('button-press-event', (_actor, event) => {
+            if (event.get_button() !== 3)
+                return Clutter.EVENT_PROPAGATE;
+            this.toggleScale();
+            return Clutter.EVENT_STOP;
+        });
+        this.root.connect('enter-event', (_, event) => this.hover(true, event));
+        this.root.connect('leave-event', (_, event) => this.hover(false, event));
+        this.root.connect('key-press-event', (_, event) => this.key(event));
+        this.signals = [];
+        const listeners = [
+            [Main.layoutManager, 'monitors-changed', () => this.monitorChanged()],
+            [Main.sessionMode, 'updated', () => this.layout()],
+            [Main.overview, 'showing', () => this.layout()],
+            [Main.overview, 'hidden', () => this.layout()],
+            [global.display, 'in-fullscreen-changed', () => this.layout()],
+            [global.stage, 'notify::key-focus', () => this.focusChanged()],
+        ];
+        try {
+            for (const [actor, signal, callback] of listeners)
+                this.signals.push([actor, actor.connect(signal, callback)]);
+            Main.layoutManager.addChrome(this.root, {affectsStruts: false});
+        } catch (error) {
+            for (const [actor, id] of this.signals)
+                actor.disconnect(id);
+            this.root.destroy();
+            throw error;
+        }
+    }
+
+    button(parent, label, name, action) {
+        const button = new St.Button({label, accessible_name: name, reactive: true, can_focus: true,
+            style_class: 'utterlane-button'});
+        button.connect('clicked', () => action());
+        parent.add_child(button);
+        return button;
+    }
+
+    destroy() {
+        this.present(null, null);
+        for (const [actor, id] of this.signals)
+            actor.disconnect(id);
+        Main.layoutManager.removeChrome(this.root);
+        this.root.destroy();
+    }
+
+    present(state, frame) {
+        const old = this.state;
+        const oldFrame = this.frame;
+        this.state = state;
+        this.frame = frame;
+        if (!state?.visible) {
+            this.hover(false);
+            this.cancelPress();
+            this.leaveKeyboard();
+            this.root.hide();
+            this.report();
+            if (!state) {
+                for (const actor of [this.caption, this.speaker, this.warning, this.status, this.detail])
+                    actor.set_text('');
+                this.attemptedSerial = null;
+                this.reveal = 0;
+            }
+            return;
+        }
+        if (state !== old) {
+            const recording = live(state);
+            const finishing = state.progressKind !== 'unavailable';
+            const elapsed = state.elapsed < 60 ? `${state.elapsed}s` :
+                `${Math.floor(state.elapsed / 60)}min ${state.elapsed % 60}s`;
+            this.record.set_label(recording ? '■' : '●');
+            this.record.accessible_name = recording ? 'Stop recording' : 'Start recording';
+            this.record.reactive = recording || state.capture === 'idle';
+            this.status.set_text(finishing ? 'Transcribing' : `${state.mode}${recording ? ` · ${elapsed}` : ''}`);
+            this.detail.set_text(({finishing: 'Finishing…', estimating: 'Estimating…',
+                measured: state.eta === undefined ? 'Time unavailable' : `≈ ${state.eta}s left`})[state.progressKind] ?? state.status);
+            this.caption.set_text(state.caption ?? '');
+            this.speaker.set_text(state.speaker ?? '');
+            this.warning.set_text(state.warning ?? '');
+            // Visible speech text is plain label text, never Pango markup.
+            if (!state.keyboardWanted)
+                this.leaveKeyboard();
+        }
+        const reveal = frame?.reveal ?? this.reveal;
+        const layoutChanged = state !== old || reveal !== this.reveal;
+        this.reveal = reveal;
+        if (layoutChanged)
+            this.layout();
+        if (frame !== oldFrame || state !== old)
+            this.meter.queue_repaint();
+    }
+
+    place(actor, x, y, w, h) {
+        actor.set_position(x, y);
+        actor.set_size(Math.max(0, w), Math.max(0, h));
+    }
+
+    monitorChanged() {
+        this.cancelPress();
+        this.monitor = Main.layoutManager.primaryIndex;
+        this.anchor = null;
+        this.layout();
+    }
+
+    layout() {
+        if (!this.state?.visible)
+            return;
+        if (Main.sessionMode.isLocked || Main.overview.visible || !Main.layoutManager.monitors[this.monitor] ||
+            global.display.get_monitor_in_fullscreen(this.monitor)) {
+            this.root.hide();
+            this.hover(false);
+            this.cancelPress();
+            if (this.state.keyboardWanted && (this.keyboard !== 'inactive' || this.attemptedSerial !== this.state.keyboardSerial)) {
+                this.attemptedSerial = this.state.keyboardSerial;
+                this.send('KeyboardControl', {action: 'leave'});
+            }
+            this.leaveKeyboard();
+            this.report();
+            return;
+        }
+        const area = Main.layoutManager.getWorkAreaForMonitor(this.monitor);
+        this.area = area;
+        const size = this.sizes[this.state.mode === 'Lecture' ? 'lecture' : 'compact'];
+        const scale = Math.min(this.state.scale / 100, area.width / 260, area.height / 160);
+        this.scale = scale;
+        const wide = Math.min(size.w, area.width / scale);
+        const row = Math.min(size.h, area.height / scale - 112);
+        const panelHeight = row + 30 + (this.state.caption ? 40 : 0) +
+            (this.state.speaker ? 22 : 0) + (this.state.warning ? 35 : 0);
+        const width = dotSize + (wide - dotSize) * this.reveal;
+        const height = dotSize + (panelHeight - dotSize) * this.reveal;
+        const anchor = this.anchor ?? {x: area.x + area.width / 2, y: area.y + area.height - 96};
+        const centerInset = dotSize / 2 + (row / 2 - dotSize / 2) * this.reveal;
+        const x = clamp(anchor.x - width * scale / 2, area.x, area.x + area.width - width * scale);
+        const y = clamp(anchor.y - centerInset * scale, area.y, area.y + area.height - height * scale);
+        this.box = {x, y, w: width * scale, h: height * scale, centerY: y + centerInset * scale};
+        const collapsed = this.reveal === 0;
+        this.root.style_class = `utterlane-hud utterlane-${this.state.theme}${collapsed ? ' utterlane-collapsed' : ''}`;
+        this.root.set_scale(scale, scale);
+        this.place(this.root, x, y, width, height);
+        const expanded = this.reveal >= 1;
+        this.dot.visible = !expanded;
+        this.place(this.dot, (width - 20) / 2, centerInset - 10, 20, 20);
+        this.panel.visible = expanded;
+        this.place(this.panel, 0, 0, width, height);
+        this.place(this.grip, 8, 7, 27, 26);
+        this.place(this.record, 37, 7, 28, 26);
+        const singleRow = width >= 400;
+        const keyboardX = width - 122 - (singleRow ? 4 * 28 : 0);
+        this.place(this.keyboardButton, keyboardX, 7, 114, 26);
+        const meterWidth = Math.max(1, Math.floor(keyboardX - 72));
+        this.place(this.meter, 68, 7, meterWidth, 26);
+        this.place(this.status, 73, 10, meterWidth - 10, 20);
+        this.actions.forEach((action, index) => this.place(action, width - 8 - (4 - index) * 28, singleRow ? 8 : row + 1, 26, 24));
+        this.place(this.detail, 12, row + 2, width - (singleRow ? 24 : 131), 22);
+        let next = row + 30;
+        for (const [actor, value, h] of [[this.caption, this.state.caption, 40],
+            [this.speaker, this.state.speaker, 22], [this.warning, this.state.warning, 35]]) {
+            actor.visible = Boolean(value);
+            this.place(actor, 12, next, width - 24, h);
+            if (value)
+                next += h;
+        }
+        for (const [edge, actor] of this.edges) {
+            const east = edge.includes('e');
+            const west = edge.includes('w');
+            const south = edge.includes('s');
+            const north = edge.includes('n');
+            this.place(actor, east ? width - edgeWidth : west ? 0 : edgeWidth,
+                south ? height - edgeWidth : north ? 0 : edgeWidth,
+                east || west ? edgeWidth : width - 2 * edgeWidth,
+                north || south ? edgeWidth : height - 2 * edgeWidth);
+        }
+        this.place(this.scaleMenu, 8, row, Math.min(196, width - 16), 28);
+        this.meterWidth = meterWidth;
+        this.root.show();
+        this.enterKeyboard(expanded);
+        this.report();
+    }
+
+    paintMeter(area) {
+        const [width, height] = area.get_surface_size();
+        const ctx = area.get_context();
+        try {
+            const frame = this.frame;
+            if (!frame || !this.state)
+                return;
+            const fraction = this.state.fraction;
+            if (fraction !== undefined) {
+                ctx.setSourceRGBA(0.24, 0.58, 0.98, 0.70);
+                ctx.rectangle(0, 0, width * fraction, height);
+                ctx.fill();
+                if (fraction > 0 && fraction < 1) {
+                    ctx.rectangle(0, 0, width * fraction, height);
+                    ctx.clip();
+                    ctx.setSourceRGBA(1, 1, 1, 0.22);
+                    ctx.setLineWidth(4);
+                    for (let x = -height + frame.stripePhase * 14; x < width; x += 14) {
+                        ctx.moveTo(x, height);
+                        ctx.lineTo(x + height, 0);
+                    }
+                    ctx.stroke();
+                }
+            } else if (frame.levels.length) {
+                ctx.setSourceRGBA(1, 1, 1, 0.56);
+                ctx.setLineWidth(1.5);
+                frame.levels.forEach((level, index) => {
+                    const x = (index + 0.5) * width / frame.levels.length;
+                    ctx.moveTo(x, height / 2 - level * height * 0.37);
+                    ctx.lineTo(x, height / 2 + level * height * 0.37);
+                });
+                ctx.stroke();
+            }
+        } finally {
+            ctx.$dispose();
+        }
+    }
+
+    report() {
+        const mapped = this.root.visible && Boolean(this.state?.visible);
+        this.peer?.report(mapped, mapped && this.panel.visible ? this.meterWidth : 0,
+            this.hovered === true, this.press?.held === true || this.scaleMenu.visible,
+            this.keyboard, this.state?.keyboardSerial ?? 0);
+    }
+
+    async send(opcode, args = {}, epoch = this.state?.epoch) {
+        if (epoch === undefined)
+            return;
+        const state = this.state;
+        const result = await this.peer?.command(epoch, opcode, args);
+        if (this.state === state && result === 'unavailable' && ['Recents', 'Settings', 'Restore'].includes(opcode))
+            this.detail.set_text('Requires the Utterlane workspace');
+    }
+
+    recordAction(epoch) {
+        if (this.state)
+            this.send(live(this.state) ? 'Stop' : 'Record', {}, epoch);
+    }
+
+    hover(inside, event) {
+        const related = event?.get_related();
+        if (!inside && related && this.root.contains(related))
+            return Clutter.EVENT_PROPAGATE;
+        if (this.hoverTimer)
+            GLib.Source.remove(this.hoverTimer);
+        this.hoverTimer = 0;
+        this.hovered = inside && this.panel.visible;
+        if (inside && !this.hovered && this.root.visible) {
+            this.hoverTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1000, () => {
+                this.hoverTimer = 0;
+                this.hovered = true;
+                this.report();
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+        if (!inside && this.keyboard !== 'focused')
+            this.scaleMenu.hide();
+        this.report();
+        return Clutter.EVENT_PROPAGATE;
+    }
+
+    bindPress(actor, target) {
+        actor.connect('button-press-event', (_, event) => event.get_button() === 1 ?
+            this.beginPress(target, event, false) : Clutter.EVENT_PROPAGATE);
+        actor.connect('touch-event', (_, event) => event.type() === Clutter.EventType.TOUCH_BEGIN ?
+            this.beginPress(target, event, true) : Clutter.EVENT_PROPAGATE);
+    }
+
+    beginPress(target, event, touch) {
+        if (this.press || !this.state || !this.root.visible)
+            return Clutter.EVENT_PROPAGATE;
+        const [x, y] = event.get_coords();
+        const hit = target === 'dot' ? this.dot : this.record;
+        const [left, top] = hit.get_transformed_position();
+        const [w, h] = hit.get_transformed_size();
+        this.press = {
+            target, touch, device: event.get_device(), sequence: touch ? event.get_event_sequence() : null,
+            x, y, since: clock(), epoch: this.state.epoch, opcode: live(this.state) ? 'Stop' : 'Record',
+            start: {...this.box}, hit: {x: left, y: top, w, h}, moved: false, held: target !== 'dot',
+        };
+        this.captureId = global.stage.connect('captured-event', (_, next) => this.gesture(next));
+        if (target === 'dot') {
+            this.holdTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1000, () => {
+                this.holdTimer = 0;
+                this.press.held = true;
+                this.report();
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+        this.report();
+        return Clutter.EVENT_STOP;
+    }
+
+    gesture(event) {
+        const press = this.press;
+        if (!press)
+            return Clutter.EVENT_PROPAGATE;
+        const t = event.type();
+        const touch = [Clutter.EventType.TOUCH_UPDATE, Clutter.EventType.TOUCH_END, Clutter.EventType.TOUCH_CANCEL].includes(t);
+        if (touch !== press.touch || event.get_device() !== press.device ||
+            (touch && event.get_event_sequence() !== press.sequence))
+            return Clutter.EVENT_PROPAGATE;
+        const [x, y] = event.get_coords();
+        if (t === Clutter.EventType.BUTTON_RELEASE && event.get_button() !== 1)
+            return Clutter.EVENT_PROPAGATE;
+        if ([Clutter.EventType.BUTTON_RELEASE, Clutter.EventType.TOUCH_END, Clutter.EventType.TOUCH_CANCEL].includes(t)) {
+            const inside = within(press.hit, x, y);
+            const elapsed = clock() - press.since;
+            this.cancelPress();
+            if (t !== Clutter.EventType.TOUCH_CANCEL) {
+                if (press.target === 'dot' && dotRelease(elapsed, inside, press.moved))
+                    this.send('Record', {}, press.epoch);
+                else if (press.target === 'record' && inside && !press.moved)
+                    this.send(press.opcode, {}, press.epoch);
+            }
+            return Clutter.EVENT_STOP;
+        }
+        if (t !== Clutter.EventType.MOTION && t !== Clutter.EventType.TOUCH_UPDATE)
+            return Clutter.EVENT_PROPAGATE;
+        const dx = x - press.x;
+        const dy = y - press.y;
+        press.moved ||= Math.hypot(dx, dy) >= 3;
+        if (press.moved && press.held && press.target !== 'record')
+            this.adjust(press.start, press.target, dx, dy, x, y);
+        return Clutter.EVENT_STOP;
+    }
+
+    cancelPress() {
+        if (this.holdTimer)
+            GLib.Source.remove(this.holdTimer);
+        if (this.captureId)
+            global.stage.disconnect(this.captureId);
+        this.holdTimer = this.captureId = 0;
+        this.press = null;
+        this.report();
+    }
+
+    adjust(start, edge, dx, dy, x, y) {
+        const size = this.sizes[this.state.mode === 'Lecture' ? 'lecture' : 'compact'];
+        const s = this.scale;
+        const row = Math.min(size.h, this.area.height / s - 112);
+        if (edge === 'move' || edge === 'dot') {
+            const monitor = Main.layoutManager.monitors.findIndex(m =>
+                within({x: m.x, y: m.y, w: m.width, h: m.height}, x, y));
+            if (monitor >= 0)
+                this.monitor = monitor;
+            this.anchor = {x: start.x + start.w / 2 + dx, y: start.centerY + dy};
+        } else {
+            const west = edge.includes('w');
+            const north = edge.includes('n');
+            const maxW = west ? start.x + start.w - this.area.x : this.area.x + this.area.width - start.x;
+            const maxH = north ? start.y + start.h - this.area.y : this.area.y + this.area.height - start.y;
+            const content = this.press?.content ?? start.h / s - row;
+            if (this.press && this.press.content === undefined)
+                this.press.content = content;
+            const w = clamp(start.w + (west ? -dx : edge.includes('e') ? dx : 0), 260 * s, maxW);
+            const h = clamp(start.h + (north ? -dy : edge.includes('s') ? dy : 0), (40 + content) * s, maxH);
+            if (west || edge.includes('e'))
+                size.w = w / s;
+            if (north || edge.includes('s'))
+                size.h = h / s - content;
+            const left = west ? start.x + start.w - w : start.x;
+            const top = north ? start.y + start.h - h : start.y;
+            this.anchor = {x: left + w / 2, y: top + size.h * s / 2};
+        }
+        this.layout();
+    }
+
+    toggleScale() {
+        this.scaleMenu.visible = !this.scaleMenu.visible;
+        this.report();
+    }
+
+    ownsFocus() {
+        const focus = global.stage.get_key_focus();
+        return focus !== null && this.panel.contains(focus);
+    }
+
+    enterKeyboard(expanded) {
+        const state = this.state;
+        if (!state.keyboardWanted || this.attemptedSerial === state.keyboardSerial)
+            return;
+        this.keyboard = 'pending';
+        if (!expanded)
+            return;
+        this.attemptedSerial = state.keyboardSerial;
+        this.keyboardButton.grab_key_focus();
+        this.keyboard = this.ownsFocus() ? 'focused' : 'unavailable';
+        this.report();
+    }
+
+    leaveKeyboard() {
+        this.keyboard = 'inactive';
+        if (this.ownsFocus())
+            global.stage.set_key_focus(null);
+    }
+
+    focusChanged() {
+        if (this.keyboard === 'focused' && !this.ownsFocus()) {
+            this.keyboard = 'inactive';
+            this.report();
+            this.send('KeyboardControl', {action: 'leave'});
+        }
+    }
+
+    key(event) {
+        if (this.keyboard !== 'focused')
+            return Clutter.EVENT_PROPAGATE;
+        const key = event.get_key_symbol();
+        const shifting = Boolean(event.get_state() & Clutter.ModifierType.SHIFT_MASK);
+        if (key === Clutter.KEY_Tab || key === Clutter.KEY_ISO_Left_Tab) {
+            const order = [this.grip, this.record, this.keyboardButton, ...this.actions]
+                .filter(actor => actor.reactive);
+            if (this.scaleMenu.visible)
+                order.push(...this.scaleMenu.get_children());
+            const index = order.indexOf(global.stage.get_key_focus());
+            const direction = shifting || key === Clutter.KEY_ISO_Left_Tab ? -1 : 1;
+            order[(index + direction + order.length) % order.length].grab_key_focus();
+            return Clutter.EVENT_STOP;
+        }
+        if (key === Clutter.KEY_Escape) {
+            if (this.scaleMenu.visible)
+                this.toggleScale();
+            else {
+                this.leaveKeyboard();
+                this.report();
+                this.send('KeyboardControl', {action: 'leave'});
+            }
+            return Clutter.EVENT_STOP;
+        }
+        if (global.stage.get_key_focus() !== this.grip)
+            return Clutter.EVENT_PROPAGATE;
+        if (key === Clutter.KEY_Menu || (shifting && key === Clutter.KEY_F10)) {
+            this.toggleScale();
+            return Clutter.EVENT_STOP;
+        }
+        if (arrows.has(key)) {
+            const [dx, dy] = arrows.get(key);
+            this.adjust(this.box, shifting ? (dx ? 'e' : 's') : 'move', dx, dy, NaN, NaN);
+            return Clutter.EVENT_STOP;
+        }
+        return Clutter.EVENT_PROPAGATE;
+    }
+}
