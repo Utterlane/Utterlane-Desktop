@@ -6,7 +6,7 @@ use super::{
 };
 use iced::{
     Center, Element,
-    widget::{Column, checkbox, column, container, pick_list, row, text, toggler, tooltip},
+    widget::{Column, checkbox, column, container, pick_list, row, text, tooltip},
 };
 use std::{collections::BTreeSet, fmt, io};
 use utterlane_controller::service::capture_preferences::{
@@ -93,13 +93,16 @@ impl Preferences {
         let enabled = self.routes.confirmed.as_ref().is_some_and(|prefs| prefs.pre_normalize_live_audio);
         let writable = self.writable == Some(true) && self.routes.confirmed.is_some();
         let message = change(CapturePreference::PreNormalizeLiveAudio(!enabled));
-        let toggle = message.clone();
-        let control = toggler(enabled)
-            .label("Pre-normalize to 16 kHz")
-            .on_toggle_maybe(writable.then_some(move |_| toggle.clone()))
-            .size(22)
-            .text_size(14)
-            .spacing(10);
+        let toggle = crate::workspace::animated_switch(
+            enabled,
+            writable,
+            crate::app::hud::meter_animation_enabled(),
+            message.clone(),
+        );
+        let choice = row![toggle, text("Pre-normalize to 16 kHz").size(14)]
+            .spacing(10)
+            .align_y(Center);
+        let control = crate::workspace::keyboard_choice(choice.into(), writable.then_some(message));
         let info = tooltip(
             container(text("ⓘ").size(17)).padding([2, 4]),
             text("Experimental. For new recordings with compatible live recognition, converts the input to 16 kHz mono when that reduces the data sent. This setting does not change how audio is saved.\n\nFor 48 kHz stereo, this sends about one-sixth as much audio through the pipe.\n\nConversion adds a processing step and has not been shown to speed up decoding.")
@@ -113,9 +116,7 @@ impl Preferences {
         .style(container::rounded_box);
         let info = crate::workspace::focusable_tooltip(info);
         card("Live recognition audio", column![
-            row![crate::workspace::keyboard_choice(control.into(), writable.then_some(message)), info]
-                .spacing(6)
-                .align_y(Center),
+            row![control, info].spacing(6).align_y(Center),
         ])
     }
 

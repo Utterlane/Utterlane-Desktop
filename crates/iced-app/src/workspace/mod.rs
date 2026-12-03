@@ -11,6 +11,7 @@ pub(crate) const HOME_RECORD_ID: &str = "home-record";
 pub(crate) const QUIT_BUTTON_ID: &str = "workspace-quit";
 mod statistics;
 mod style;
+mod switch;
 mod transcript;
 pub(crate) use transcript::LIVE_SCROLL;
 
@@ -21,6 +22,7 @@ pub(crate) use focus::reveal_focus;
 pub(crate) use focus::reveal_operation;
 pub use guide::Guide;
 pub use style::theme;
+pub(crate) use switch::animated_switch;
 
 use iced::Element;
 use style::Colors;

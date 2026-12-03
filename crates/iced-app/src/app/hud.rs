@@ -36,7 +36,7 @@ fn recording_clock_uses_two_units_and_supports_days() {
 #[cfg(test)]
 mod tests;
 
-pub(super) fn meter_animation_enabled() -> bool {
+pub(crate) fn meter_animation_enabled() -> bool {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
