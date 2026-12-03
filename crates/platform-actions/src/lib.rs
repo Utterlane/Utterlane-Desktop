@@ -40,7 +40,9 @@ mod x11;
 #[cfg(target_os = "linux")]
 pub use linux::PlatformActions;
 #[cfg(target_os = "linux")]
-pub use x11::pointer_anchor;
+pub use x11::{
+    HudKeyboardFocus, begin_hud_keyboard_control, configure_hud, pointer_anchor, show_hud,
+};
 #[cfg(target_os = "linux")]
 use x11 as native;
 
@@ -229,23 +231,21 @@ pub fn hud_work_area(
     ))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn hud_unavailable() -> io::Error {
     #[cfg(target_os = "macos")]
     let reason = "Interactive nonactivating floating controls require a nonactivating NSPanel created as such; the supplied Iced NSWindow can become key.";
-    #[cfg(target_os = "linux")]
-    let reason = "This Iced window has no verified nonactivating surface. An X11 override-redirect window bypasses window management but cannot preserve keyboard delivery under PointerRoot focus; Wayland requires compositor support.";
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let reason = "Nonactivating floating controls are unavailable on this desktop.";
     io::Error::new(io::ErrorKind::Unsupported, reason)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn configure_hud(_: &(impl raw_window_handle::HasWindowHandle + ?Sized)) -> io::Result<()> {
     Err(hud_unavailable())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn show_hud(_: &(impl raw_window_handle::HasWindowHandle + ?Sized)) -> io::Result<()> {
     Err(hud_unavailable())
 }

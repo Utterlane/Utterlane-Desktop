@@ -10,6 +10,9 @@ use x11rb::{
 
 type Rect = (i32, i32, i32, i32);
 
+mod hud;
+#[cfg(target_os = "linux")]
+pub use hud::{HudKeyboardFocus, begin_hud_keyboard_control, configure_hud, show_hud};
 mod shortcuts;
 #[cfg(target_os = "linux")]
 pub use shortcuts::PlatformActions;
