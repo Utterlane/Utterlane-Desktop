@@ -14,6 +14,89 @@ Use this ledger to decide what may ship. [PRD](PRD.md) defines why each journey 
 | M6 · Meeting, Lecture and awareness — Planned, consumes M2–M4 | Audio routing + optional diarization owners → controller and retention. Hand off source-specific tracks, real level and word events, optional labels and independent stage failures. | Feed distinguishable signals to multiple routes, remove one, compare retained tracks and caption timing. Verify plain Meeting output with labels off or failed, Lecture captions with no archive, low-volume vs stalled-word warnings, hourly reminder while hidden and persistent fallback when denied. Recheck storage choices with M5. |
 | M7 · Three-platform release — Planned, consumes M2–M6 | Platform maintainers + release QA → release integrator. Hand off per-target capability results, packages and reproducible verification. | Run the [platform qualification matrix](SPECIFICATIONS.md#m7--platform-qualification) from installed builds. Check install/upgrade/uninstall, offline use, keyboard and screen reader, high DPI, narrow layouts, privacy, sustained performance and interruption recovery. List actual combinations and unresolved limits; no blanket parity claim. |
 
+## Cross-platform HUD parity program
+
+The approved direction is in [PRD.md](PRD.md#cross-platform-hud-parity). This section is the authoritative queue for the parity program. It is planned before any child session starts so each worker can claim one outcome without inventing the architecture.
+
+**Claim convention.** A workstream is claimed by replacing its `State` with `ACTIVE YYYY-MM-DDTHH:MM:SSZ` and naming the child session and branch in its subsection. A claim is stale after six hours; another owner may take it only with evidence that the previous session stopped or its worktree is unchanged. Only the lead writes `PRD.md` and the summary table. A child writes only its own `Wn` subsection and proposes summary changes in its report. `IMPLEMENTED` means a committed candidate exists. `ACCEPTED` means the lead verified the exact candidate, merged it, and recorded the merge and evidence. A green build, a headless test or one OS never stands for another target.
+
+| ID | Workstream | Owner role | Branch / worktree | State | Acceptance proof |
+| --- | --- | --- | --- | --- | --- |
+| W0 | Lead integration and queue | Lead | `feat/hud-parity` / `transcription-benchmarks` | ACTIVE | Plan committed; child claims, reviews, classic merges and acceptance records |
+| W1 | Shared `hud-core` model and Iced integration | HUD model owner | `feat/hud-core` / `hud-core` | Planned | Crate tests; Iced suite; unchanged Windows behavior; no GUI dependency |
+| W2 | `Keyboard control` command, shortcut and Iced HUD entry | Input and HUD owner | `feat/hud-keyboard-control` / `hud-keyboard-control` | Planned, depends W1 | Windows suite and focus-restoration witness; native macOS/X11 hooks |
+| W3 | macOS AppKit HUD: waveform, dot, collapse, resize, `Keyboard control` | macOS HUD owner | `feat/macos-hud` / `macos-hud` | Planned, depends W1–W2 | Native macOS build and Xcode/UI checks with synthetic meter; both themes |
+| W4 | Linux X11 HUD adapter | Linux platform owner | `feat/linux-x11-hud` / `linux-x11-hud` | Planned, depends W1–W2 | Xvfb/Openbox plus native X11 pointer, shortcut, waveform and focus witnesses |
+| W5 | wlroots layer-shell HUD | Wayland HUD owner | `feat/wayland-wlroots-hud` / `wayland-wlroots-hud` | Planned, depends W1–W2, research first | Sway session with layer-shell HUD; explicit limits; no other-compositor claim |
+| W6 | GNOME Shell HUD extension | GNOME platform owner | `feat/gnome-hud` / `gnome-hud` | Planned, research and IPC contract first | GNOME extension installed and enabled; HUD, shortcut, fallback; version matrix |
+| W7 | KDE Plasma HUD component | KDE platform owner | `feat/kde-hud` / `kde-hud` | Planned, research and IPC contract first | KWin/QML component installed; HUD, shortcut, fallback; Plasma version matrix |
+| W8 | Parity QA, packaging and evidence matrix | Independent QA owner | `feat/hud-parity-qa` / `hud-parity-qa` | Planned, depends W3–W7 | Exact candidate matrix; package and journey evidence; no blanket parity claim |
+
+### W0 · Lead integration and queue
+
+- [ ] Commit this plan on `feat/hud-parity`; create child sessions from that exact commit; record their session ids in `lead.brief`.
+- [ ] Keep one writer per workstream and one integration writer (the lead) for `feat/hud-parity`.
+- [ ] Review each returned candidate against its stated proof, merge the exact candidate with a classic two-parent merge and a self-contained intention message, and record acceptance separately.
+- [ ] Keep the user digest current with needs, verified state, blockers and next decisions.
+- [ ] Do not push or publish a parity candidate until the exact native evidence exists and the lead records the target-specific clearance.
+
+### W1 · Shared `hud-core` model and Iced integration
+
+Use `hud-core` (ASCII name) as the crate name. The PRD calls it the shared HUD model.
+
+- [ ] Create `crates/hud-core` as an Apache-2.0, GUI-free crate. Move the waveform clock, six-sample reserve, interpolated envelope, `VISIBLE`, 60 Hz request and `Reveal` from `crates/iced-app/src/app/hud/waveform.rs` and `motion.rs`. Keep the public API small enough for both the Iced HUD and AppKit.
+- [ ] Add the path dependency to `crates/iced-app/Cargo.toml`; replace the Iced module with a thin re-export; make `Morph` use `hud-core::Reveal`; update the lockfiles. Do not change the Windows motion behavior or visuals.
+- [ ] Move the waveform tests into `hud-core`; retain the Iced pixel tests. Add a golden test proving the same sequence and timestamps give the same visible columns in both renderers. Add a test that `Reveal` retargets without jumping.
+- [ ] A draft of `crates/hud-core/src/lib.rs` exists in the lead worktree at `C:/git/Utterlane-Desktop/.worktrees/transcription-benchmarks/crates/hud-core/src/lib.rs`; read it as a starting point only. It is not committed and it has no `Cargo.toml`. Replace anything that does not match the contract.
+- [ ] Proof: `cargo test --locked --offline --manifest-path crates/hud-core/Cargo.toml`; `cargo test --locked --offline --manifest-path crates/iced-app/Cargo.toml`; `cargo build --release --locked --offline --manifest-path crates/iced-app/Cargo.toml`; record the exact candidate. This is a refactor; no user-facing version bump by itself.
+
+### W2 · `Keyboard control` command, shortcut and Iced HUD entry
+
+The user confirmed the name **Keyboard control**. It is not called focus mode. Default behavior remains pointer plus edge handles plus global shortcuts; Keyboard control is explicit.
+
+- [ ] Add a fourth bindable global command, **Keyboard control**, to the existing bindings model and Settings → Hotkeys, with conflict detection and persistence. Propose `Alt+Shift+K` as the initial default, editable, and verify it on Windows; do not hardcode a layout-dependent character as the only route. The existing Record, Notes and Recents commands must keep their bindings.
+- [ ] Add a visible `Keyboard control` button to the Iced HUD, with an accessible name and tooltip. It acts only while the HUD is visible. Entering keyboard control moves focus into the HUD; Escape leaves it and restores the previously focused application and caret. Ordinary clicks and hover must not take focus by default.
+- [ ] Coordinate the macOS and X11 adapters with W3 and W4; expose a narrow intent or message rather than duplicating focus logic. Do not change capture, ASR, retention or delivery behavior.
+- [ ] Proof: Windows tests for binding conflicts, default persistence, HUD-visible gating, entry, Escape and focus restoration; a manual Windows private-desktop witness with an external editor focused. Record what remains unverified on macOS, X11 and Wayland.
+
+### W3 · macOS AppKit HUD
+
+- [ ] Consume `hud-core` in the AppKit panel. Add a native waveform view at the HUD's 60 Hz grid using `CVDisplayLink`, with a run-loop timer fallback; feed `(sequence, levels)` from `sync_mac_hud_presentation` and keep the motion identical to the Iced HUD.
+- [ ] Add the idle dot, expansion and collapse, progress, caption and both themes to the same nonactivating `NSPanel`. Preserve `canBecomeKeyWindow = false` and pointer operation by default.
+- [ ] Add eight edge handles and persist the resized HUD size per mode. Add the visible **Keyboard control** button and hook the W2 shortcut; while keyboard control is active the panel may become key, and leaving it restores the previously focused application and caret. No ordinary click may silently take focus.
+- [ ] Add accessibility labels and a pointer/keyboard path for Stop, Recents, Settings, Restore and Hide. Do not hide Stop during a take.
+- [ ] Proof: native macOS build and Xcode/UI tests with a synthetic meter and no microphone; waveform motion, dot, collapse, resize, both themes, keyboard entry and exit, focus restoration, and no focus theft by default. If no macOS host is available, report `BLOCKED` with the exact missing environment; do not claim acceptance. A macOS package remains a separate gate.
+
+### W4 · Linux X11 HUD adapter
+
+- [ ] Reuse the complete Iced HUD. Implement `configure_hud` and `show_hud` for X11 in `crates/platform-actions`: set `_NET_WM_WINDOW_TYPE_UTILITY`, `_NET_WM_STATE_ABOVE`, `_NET_WM_STATE_SKIP_TASKBAR`, `_NET_WM_STATE_SKIP_PAGER` and `WM_HINTS.input = False` before the hidden window is mapped. Keep the window hidden until configuration succeeds.
+- [ ] Verify pointer delivery, stacking, drag, resize and the waveform with a private Xvfb/Openbox session and then a native X11 session. Verify ordinary interaction does not take keyboard focus from the active editor; W2 Keyboard control is the explicit route. If a window manager ignores the hints, report that exact configuration and keep the workspace shortcut route.
+- [ ] Proof: Linux X11 build, Xvfb/Openbox smoke, native X11 session screenshots and focus witness; record the WM, display server and HUD hash. No Wayland claim.
+
+### W5 · wlroots layer-shell HUD
+
+- [ ] First run a bounded spike comparing a native `wlr-layer-shell` surface with `iced_exwlshell` (the successor to the deprecated `iced_layershell`). Determine whether the HUD can share the app's Iced state and `hud-core` or must run as a separate process. Do not add a dependency or a second event loop to the main app before the spike proves the lifecycle, input and packaging.
+- [ ] Implement a layer-shell HUD for wlroots compositors, prioritised for sway: waveform, dot, collapse, progress and pointer actions, with an explicit fallback on unsupported compositors. Use the portal/global shortcut for Start/Stop; keyboard control only where the compositor permits it.
+- [ ] Proof: sway/wlroots session with a synthetic meter; HUD, pointer, shortcut, no focus theft, fallback; record the exact compositor versions. Do not claim GNOME, KDE or other compositors from this work.
+
+### W6 · GNOME Shell HUD extension
+
+- [ ] Define a small D-Bus contract between the app and a GNOME Shell extension: HUD state, waveform sequence/levels, caption, progress, capture state, scale and commands (Record, Stop, Recents, Settings, Restore, Hide, Keyboard control). Keep it local and privacy-preserving.
+- [ ] Build a versioned GNOME Shell extension that draws the floating HUD and receives the contract. It must be explicitly installed and enabled; when it is unavailable, the app keeps the shortcut and workspace route and says the floating surface is unavailable.
+- [ ] Proof: named GNOME versions with the extension enabled; HUD, waveform, pointer, shortcut, fallback; extension package and version matrix. No GNOME version claim without a run.
+
+### W7 · KDE Plasma HUD component
+
+- [ ] Reuse the W6 D-Bus contract. Build a KWin script or QML component that draws the floating HUD and receives state and commands. It must be explicitly installed and enabled; when unavailable, the app keeps the shortcut and workspace route and says the floating surface is unavailable.
+- [ ] Proof: named Plasma/KWin versions with the component enabled; HUD, waveform, pointer, shortcut, fallback; component package and version matrix. No Plasma version claim without a run.
+
+### W8 · Parity QA, packaging and evidence matrix
+
+- [ ] Build a matrix with rows for Windows, macOS, X11, sway/wlroots, GNOME and KDE/Plasma, and columns for capture state, waveform, dot, collapse, progress, scale, drag, edge resize, keyboard, global shortcut, tray, focus theft and fallback. Name the exact OS, display server, compositor/extension version, candidate SHA and artifact hash.
+- [ ] Run the shortest real journey on each available target: start, HUD waveform, Stop, final progress, result, and hiding/restoring. Use synthetic audio and a synthetic meter where the platform permits; do not substitute a headless test for a native HUD or a physical input claim.
+- [ ] Record every unverified or unsupported cell with a return gate. Never write "parity" as a blanket claim. Package only after the target-specific gate passes; the lead owns publication.
+- [ ] Proof: the matrix, exact commands, screenshots/OCR or native test reports, artifact hashes, and a list of open gates. No version bump for a docs/test-only acceptance.
+
 ## First native checkpoint
 
 - [ ] Compare [Tiny-Skia redraw responsiveness](COMMON_PITFALLS.md#iced-tiny-skia-repeated-painting-on-gui-updates) on native Linux and macOS: large-window Home and text-field scrolling and repaint correctness in both themes. Include live waveform only on platforms where an Iced HUD is available.
