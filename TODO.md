@@ -116,8 +116,10 @@ Next gate: reserve an authorized isolated sway session with the existing Linux b
 
 ### W7 · KDE Plasma HUD component
 
-- [ ] Reuse the W6 D-Bus contract. Build a KWin script or QML component that draws the floating HUD and receives state and commands. It must be explicitly installed and enabled; when unavailable, the app keeps the shortcut and workspace route and says the floating surface is unavailable.
-- [ ] Proof: named Plasma/KWin versions with the component enabled; HUD, waveform, pointer, shortcut, fallback; component package and version matrix. No Plasma version claim without a run.
+**State:** BLOCKED (native Plasma Wayland stage); QML design and synthetic component prototype in [`native/kde-hud`](native/kde-hud/README.md), prepared in `openchamber/kde-hud` from accepted W5 commit `ecd46e383f1cbd460bef26fa77b69c5a6fdc57dc`. This Windows host has no authorized Plasma session or QML tools on `PATH`. No native support or package claim.
+
+- [x] Select a Qt Quick QML component with a proposed separate Qt/KDE host. Document the shared W5 state/frame/command endpoint, focus and shortcut boundaries and lifecycle/fallback. Add a QML synthetic rehearsal and a portable test for its presentation and gesture guards. No Desktop integration or dependency changes.
+- [ ] Run the first [pinned Plasma/KWin gate](native/kde-hud/TEST_MATRIX.md) on an authorized, already provisioned Plasma Wayland host: QML load, layer-shell input region, passive editor/caret retention, explicit **Keyboard control** via button and global shortcut, and exact focus/caret return on Escape. Then verify native state/frame/command transport, all visual and input cases, enable/disable/reload, and absence/fallback with exact runtime and package hashes. Keep existing shortcut/workspace routes independent; no dependency changes before the contract is proven.
 
 ### W8 · Parity QA, packaging and evidence matrix
 
