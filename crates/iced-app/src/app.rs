@@ -179,7 +179,7 @@ mod shutdown_tests {
     }
 
     #[test]
-    fn sidebar_and_tray_quit_wait_for_confirmation() {
+    fn sidebar_quit_requires_confirmation() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
             root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
@@ -191,17 +191,50 @@ mod shutdown_tests {
         });
         let _ = app.workspace_action(Action::Quit);
         let dialog = app.quit_dialog.unwrap();
-        let _ = app.platform_event(PlatformEvent::Action(Intent::Quit));
-        assert_eq!(app.quit_dialog, Some(dialog));
         assert!(requests.try_recv().is_err());
         let _ = app.update(Message::Escape(dialog, std::time::Instant::now()));
         assert!(app.quit_dialog.is_none());
-        let _ = app.update(Message::ConfirmQuit);
-        assert!(requests.try_recv().is_err());
-        let _ = app.platform_event(PlatformEvent::Action(Intent::Quit));
+        let _ = app.workspace_action(Action::Quit);
         let _ = app.update(Message::ConfirmQuit);
         assert!(matches!(requests.try_recv(), Ok(Request::Quit)));
         assert!(app.quitting && app.quit_dialog.is_none());
+    }
+
+    #[test]
+    fn tray_quit_bypasses_confirmation_and_does_not_restore_the_workspace() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let (tx, requests) = mpsc::channel();
+        app.runtime = Some(Runtime {
+            tx, updates: mpsc::channel().1, intents: mpsc::channel().1,
+            registration: None, platform: None, worker: None,
+        });
+        let task = app.platform_event(PlatformEvent::Action(Intent::Quit));
+        assert_eq!(task.units(), 0, "tray quit must not open or restore a window");
+        assert!(app.quitting);
+        assert!(app.quit_dialog.is_none());
+        assert!(matches!(requests.try_recv(), Ok(Request::Quit)));
+    }
+
+    #[test]
+    fn tray_quit_closes_an_open_confirmation_without_waiting() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let (tx, requests) = mpsc::channel();
+        app.runtime = Some(Runtime {
+            tx, updates: mpsc::channel().1, intents: mpsc::channel().1,
+            registration: None, platform: None, worker: None,
+        });
+        let _ = app.workspace_action(Action::Quit);
+        assert!(app.quit_dialog.is_some());
+        let _ = app.platform_event(PlatformEvent::Action(Intent::Quit));
+        assert!(app.quitting);
+        assert!(app.quit_dialog.is_none());
+        assert!(matches!(requests.try_recv(), Ok(Request::Quit)));
     }
 
     #[test]
@@ -217,7 +250,7 @@ mod shutdown_tests {
             tx, updates: mpsc::channel().1, intents: mpsc::channel().1,
             registration: None, platform: None, worker: Some(worker),
         });
-        let _ = app.quit();
+        let _ = app.quit(false);
         let worker = app.runtime.as_ref().unwrap().worker.as_ref().unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while !worker.is_finished() {
@@ -1196,7 +1229,7 @@ impl App {
         self.quit_dialog = Some(id);
         open.then(|_| iced::widget::operation::focus(QUIT_CANCEL))
     }
-    fn quit(&mut self) -> Task<Message> {
+    fn quit(&mut self, show_workspace: bool) -> Task<Message> {
         if self.quitting {
             return Task::none();
         }
@@ -1207,8 +1240,12 @@ impl App {
             .is_some_and(|r| r.tx.send(Request::Quit).is_ok())
         {
             self.quitting = true;
-            self.workspace.notice = "Closing · preserving audio and finishing active work".into();
-            self.restore()
+            if show_workspace {
+                self.workspace.notice = "Closing · preserving audio and finishing active work".into();
+                self.restore()
+            } else {
+                Task::none()
+            }
         } else {
             iced::exit()
         }
@@ -1246,7 +1283,7 @@ impl App {
             return if self.workspace.can_tray && !self.quitting {
                 window::set_mode(self.main, window::Mode::Hidden)
             } else {
-                self.quit()
+                self.quit(false)
             };
         }
         window::close(id)
@@ -1707,7 +1744,14 @@ impl App {
                 self.platform_notice = "Tray unavailable. Use the workspace controls.".into();
                 return self.restore();
             }
-            Intent::Quit => return self.request_quit(),
+            Intent::Quit => {
+                // Quitting from the system tray is an explicit exit request. Do not ask again or restore the
+                // workspace; close any confirmation that is already open and let the controller shut down.
+                if let Some(dialog) = self.quit_dialog.take() {
+                    return window::close(dialog).chain(self.quit(false));
+                }
+                return self.quit(false);
+            }
         }
         Task::none()
     }
@@ -2166,7 +2210,7 @@ impl App {
             Message::Close(id) => return self.close(id),
             Message::ConfirmQuit => {
                 if let Some(id) = self.quit_dialog.take() {
-                    return window::close(id).chain(self.quit());
+                    return window::close(id).chain(self.quit(true));
                 }
             }
             Message::Key(id, key, mods, at) => {
