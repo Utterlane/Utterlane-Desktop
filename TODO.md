@@ -22,9 +22,9 @@ The approved direction is in [PRD.md](PRD.md#cross-platform-hud-parity). This se
 
 | ID | Workstream | Owner role | Branch / worktree | State | Acceptance proof |
 | --- | --- | --- | --- | --- | --- |
-| W0 | Lead integration and queue | Lead | `main` / release integration | RELEASED 0.29.0 | Classic merge 78fdf5f; 0.29.0 published; W6/W7 designs merged; W2 next |
+| W0 | Lead integration and queue | Lead | `main` / release integration | RELEASED 0.29.1 | Classic merges 78fdf5f and 42b858d; 0.29.0 shared core/X11/QA; 0.29.1 Keyboard control; native limits recorded |
 | W1 | Shared `hud-core` model and Iced integration | HUD model owner | `openchamber/hud-core` / `hud-core` | ACCEPTED (refactor; no bump) | Merged 08cffd7 and published in 0.29.0; 10 hud-core and 143 Iced tests; release build and both-theme HUD smoke passed; no GUI dependency |
-| W2 | `Keyboard control` command, shortcut and Iced HUD entry | Input and HUD owner | `openchamber/hud-keyboard-control` / `hud-keyboard-control` | IMPLEMENTED; 0.29.1 integration | 36 platform-action and 146 Iced tests; same-thread Win32 caret restoration; cross-process focus witness and native accessibility name blocked |
+| W2 | `Keyboard control` command, shortcut and Iced HUD entry | Input and HUD owner | `openchamber/hud-keyboard-control` / `hud-keyboard-control` | RELEASED 0.29.1; focus witness blocked | 36 platform-action and 146 Iced tests; same-thread Win32 caret restoration; cross-process focus witness and native accessibility name blocked |
 | W3 | macOS AppKit HUD: waveform, dot, collapse, resize, `Keyboard control` | macOS HUD owner | `openchamber/macos-hud` / `macos-hud` | DESIGN ACCEPTED; native blocked | Design and test plan merged; native macOS implementation and Xcode/UI evidence pending a macOS host |
 | W4 | Linux X11 HUD adapter | Linux platform owner | `openchamber/linux-x11-hud` / `linux-x11-hud` | IMPLEMENTED; native BLOCKED | Candidate merged 9872347 and published in 0.29.0; 36 platform-action tests; Xvfb/Openbox and native X11 evidence pending |
 | W5 | wlroots layer-shell HUD | Wayland HUD owner | `openchamber/wayland-hud` / `wayland-hud` | DESIGN ACCEPTED; native blocked | Architecture and W5–W7 state/command contract merged; sway spike pending an authorized Wayland host |
@@ -38,10 +38,11 @@ The approved direction is in [PRD.md](PRD.md#cross-platform-hud-parity). This se
 
 - [x] Commit this plan on `feat/hud-parity`; create child sessions from that exact commit; record their session ids in `lead.brief`.
 - [x] Keep one writer per workstream and one integration writer (the lead) for `feat/hud-parity`.
-- [x] Review the W1, W4 and W8 returns against their stated proof, merge the exact candidates with classic two-parent merges and self-contained intention messages, and record acceptance separately. W2, W6 and W7 remain in progress.
+- [x] Review the W1, W4, W6, W7 and W8 returns against their stated proof, merge the exact candidates with classic two-parent merges and self-contained intention messages, and record acceptance separately. W2 is integrated for 0.29.1; native gates remain.
 - [x] Keep the user digest current with needs, verified state, blockers and next decisions.
 - [x] Publish only with explicit user clearance and recorded native limits. The user authorized the 0.29.x publication on 2026-12-04; native X11, macOS and Wayland acceptance remains open, and no target is claimed as natively qualified.
 - [x] Release 0.29.0 from classic merge 78fdf5f: shared `hud-core` and Iced integration, the X11 adapter candidate and the parity QA scaffold. The version is 0.29.0; native limits remain explicit.
+- [x] Release 0.29.1 from classic merge 42b858d: the explicit Keyboard control command, visible HUD entry and focus visit on Windows. The cross-process external-editor caret witness and native accessibility name remain open; no native X11, macOS or Wayland claim.
 
 ### W1 · Shared `hud-core` model and Iced integration
 
@@ -58,7 +59,7 @@ Use `hud-core` (ASCII name) as the crate name. The PRD calls it the shared HUD m
 
 ### W2 · `Keyboard control` command, shortcut and Iced HUD entry
 
-**State:** IMPLEMENTED candidate; native acceptance blocked. Claimed ACTIVE 2026-12-03T22:45:09Z by `<child-session>` on `openchamber/hud-keyboard-control`, synchronized to `918dc61` (W1 and W4 included); final candidate `7638c8b`.
+**State:** RELEASED in 0.29.1; native acceptance blocked. Claimed ACTIVE 2026-12-03T22:45:09Z by `<child-session>` on `openchamber/hud-keyboard-control`, synchronized to `918dc61` (W1 and W4 included); final candidate `7638c8b`.
 
 The user confirmed the name **Keyboard control**. It is not called focus mode. Default behavior remains pointer plus edge handles plus global shortcuts; Keyboard control is explicit.
 
@@ -67,7 +68,8 @@ The user confirmed the name **Keyboard control**. It is not called focus mode. D
 - [x] Dispatch the shared `Intent::KeyboardControl`. The Iced UI-thread focus action selects the same token contract on Windows and W4 X11. W3's AppKit panel can consume the intent separately without an Iced window ID. The portal routes the command, and compositor-specific HUD behavior remains a separate gate.
 - [x] Review follow-up: retain the visit until the UI-thread return action acknowledges it, so a second queued Escape does not arm recording discard or close the HUD. The new assertion reproduced the discard prompt on the initial candidate and passed after the fix. Check native ownership before abandoning a visit on focus-out, including temporary X11 grabs. The X11 adapter now keeps the read and conditional write in a short server-grab scope for both entry and restoration, so a different client cannot change focus between those requests. Native X11 behavior still needs a session witness.
 - [x] Windows source tests on the candidate: `cargo test --locked --offline --manifest-path crates/platform-actions/Cargo.toml` (36 passed, one ignored), the same command with `nonactivating_hud_lifecycle_on_private_desktop -- --ignored` (one passed), and `cargo test --locked --offline --manifest-path crates/iced-app/Cargo.toml` (146 passed). Native Win32 proof covered registration, guarded nonactivation, same-thread entry and exact edit caret restoration, and not overriding a subsequent focus change. The Windows X11 protocol tests do not establish native X11 focus.
-- [ ] Qualify the exact candidate executable in both Windows themes and verify the external editor path and screen-reader name. The ordinary Windows release build on the earlier W2 base was blocked by Windows denying execution of the cached `cpal` build script (OS error 5). `python -B crates/iced-app/tests/windows_hud_keyboard_focus.py --preflight` started an isolated editor but Windows did not give it foreground focus on the never-selected desktop; no cross-process caret restoration was observed. Local preflight `driver.log` SHA-256: `bade6cae5488e7cd93e33052671f5a7076bb7ab9adddf8e6296db32cfd85c6db`. The scripted witness uses targeted window messages. The complete foreground check also needs OS-routed shortcut and Escape input and a typed sentinel at the returned caret on an approved isolated Windows desktop. The Iced button has visible text and a tooltip; the current toolkit does not expose a verified native accessibility node for it. Native X11, macOS Carbon/AppKit and Wayland compositor verification remain open.
+- [x] Qualify the exact 0.29.1 executable in both Windows themes: HUD motion passed (light collapse 160.3 ms/reveal 159.8 ms, dark collapse 160.7 ms/reveal 161.5 ms; OS animation off) and launch smoke passed all four variants. Release executable SHA-256 `589b635db5d4f2b0c358896a367702cb69e9f8f1123454a564f8c95603ddf622`.
+- [ ] Verify the cross-process external-editor caret path and native screen-reader name on an approved isolated Windows desktop. The 0.29.1 preflight started the editor but Windows did not give it foreground focus on the never-selected desktop (`exit 77`); no cross-process caret restoration was observed. Native X11, macOS and Wayland remain unverified.
 
 ### W3 · macOS AppKit HUD
 
