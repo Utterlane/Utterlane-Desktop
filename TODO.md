@@ -22,13 +22,13 @@ The approved direction is in [PRD.md](PRD.md#cross-platform-hud-parity). This se
 
 | ID | Workstream | Owner role | Branch / worktree | State | Acceptance proof |
 | --- | --- | --- | --- | --- | --- |
-| W0 | Lead integration and queue | Lead | `main` / release integration | RELEASED 0.29.0 | Classic merge 78fdf5f; shared hud-core + X11 adapter + QA scaffold; native limits recorded; W2/W6/W7 next |
+| W0 | Lead integration and queue | Lead | `main` / release integration | RELEASED 0.29.0 | Classic merge 78fdf5f; 0.29.0 published; W6/W7 designs merged; W2 next |
 | W1 | Shared `hud-core` model and Iced integration | HUD model owner | `openchamber/hud-core` / `hud-core` | ACCEPTED (refactor; no bump) | Merged 08cffd7 and published in 0.29.0; 10 hud-core and 143 Iced tests; release build and both-theme HUD smoke passed; no GUI dependency |
 | W2 | `Keyboard control` command, shortcut and Iced HUD entry | Input and HUD owner | `openchamber/hud-keyboard-control` / `hud-keyboard-control` | ACTIVE (child working) | Windows suite and focus-restoration witness; native macOS/X11 hooks |
 | W3 | macOS AppKit HUD: waveform, dot, collapse, resize, `Keyboard control` | macOS HUD owner | `openchamber/macos-hud` / `macos-hud` | DESIGN ACCEPTED; native blocked | Design and test plan merged; native macOS implementation and Xcode/UI evidence pending a macOS host |
 | W4 | Linux X11 HUD adapter | Linux platform owner | `openchamber/linux-x11-hud` / `linux-x11-hud` | IMPLEMENTED; native BLOCKED | Candidate merged 9872347 and published in 0.29.0; 36 platform-action tests; Xvfb/Openbox and native X11 evidence pending |
 | W5 | wlroots layer-shell HUD | Wayland HUD owner | `openchamber/wayland-hud` / `wayland-hud` | DESIGN ACCEPTED; native blocked | Architecture and W5–W7 state/command contract merged; sway spike pending an authorized Wayland host |
-| W6 | GNOME Shell HUD extension | GNOME platform owner | `openchamber/gnome-hud` / `gnome-hud` | ACTIVE (design/prototype) | GNOME extension design/prototype against the W5 contract; native GNOME evidence pending |
+| W6 | GNOME Shell HUD extension | GNOME platform owner | `openchamber/gnome-hud` / `gnome-hud` | DESIGN/PROTOTYPE ACCEPTED; native blocked | GNOME Shell design and synthetic prototype merged; 10/10 Node checks; native GNOME 46/48/50 gates blocked |
 | W7 | KDE Plasma HUD component | KDE platform owner | `openchamber/kde-hud` / `kde-hud` | DESIGN/PROTOTYPE ACCEPTED; native blocked | Qt Quick design and synthetic prototype merged; 6/6 Node checks; native Plasma 6.4.5/6.5.0 gates blocked |
 | W8 | Parity QA, packaging and evidence matrix | Independent QA owner | `openchamber/hud-parity-qa` / `hud-parity-qa` | QA SCAFFOLD ACCEPTED; cells open | Matrix and Windows C4 PASS merged 31e7b85 and published in 0.29.0; native cells NOCAND; no parity claim |
 
@@ -156,9 +156,13 @@ Next gate: reserve an authorized isolated sway session with the existing Linux b
 
 ### W6 · GNOME Shell HUD extension
 
-- [ ] Define a small D-Bus contract between the app and a GNOME Shell extension: HUD state, waveform sequence/levels, caption, progress, capture state, scale and commands (Record, Stop, Recents, Settings, Restore, Hide, Keyboard control). Keep it local and privacy-preserving.
-- [ ] Build a versioned GNOME Shell extension that draws the floating HUD and receives the contract. It must be explicitly installed and enabled; when it is unavailable, the app keeps the shortcut and workspace route and says the floating surface is unavailable.
-- [ ] Proof: named GNOME versions with the extension enabled; HUD, waveform, pointer, shortcut, fallback; extension package and version matrix. No GNOME version claim without a run.
+**State:** IMPLEMENTED (synthetic source prototype only); **BLOCKED** (native GNOME arm). Claimed 2026-12-03T22:54:03Z by `<child-session>` on `openchamber/gnome-hud`, base `ecd46e383f1cbd460bef26fa77b69c5a6fdc57dc`.
+
+- [x] Define the W5-compatible v1 wire probe and security, lifecycle, keyboard, shortcut and fallback design in [the GNOME integration directory](native/gnome-hud/README.md). The fixture uses a separate bus name and synthetic-only state. Confirm production peer identity and the proposed `Close` detach with W5/W7 before serving application data.
+- [x] Source prototype: extension revision 1 with a bounded Shell actor, render-ready waveform, dot/reveal, measured progress/reset, caption, drag/resize, scale and explicit Keyboard control. Read-only review found three lifecycle issues: guard keyboard release by focus request serial, expire unconfirmed Open sessions, and clear the scale menu on Hide or owner loss. `node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test native/gnome-hud/protocol.test.js` passed 10 tests on Windows Node 24.22.2; eight JavaScript modules parsed and metadata matches the three proposed Shell majors. No desktop app or dependency changes.
+- [ ] Native acceptance: isolated GNOME Wayland **46.0 / 48.0 / 50.0** are proposed witnesses, all BLOCKED. Windows had no GNOME/GJS command, running WSL distro or Hyper-V VM; no approved GNOME session was available. Reproduce installed lifecycle and sender authentication, pointer and layout, actual keyboard delivery and external caret restoration, portal grant/rebind and fallback, and relocated packaging. The fixture does not establish app integration, actual global shortcut dispatch, or release eligibility.
+
+Next gate: reserve an authorized isolated GNOME Wayland x86_64 session with its existing tools, then run the [native matrix](native/gnome-hud/README.md#native-verification-matrix), starting with lifetime/identity and real editor focus. Keep the first-stage fixture synthetic and the main application untouched until this gate resolves.
 
 ### W7 · KDE Plasma HUD component
 

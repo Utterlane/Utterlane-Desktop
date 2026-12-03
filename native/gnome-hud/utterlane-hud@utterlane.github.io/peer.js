@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: Apache-2.0
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import {ARG_TYPES, CAPABILITY, FRAME_TYPES, IFACE, MAJOR, MINOR, NAME, PATH, Presentation, STATE_TYPES} from './protocol.js';
+import {call, pack, sessionBus, unpack} from './wire.js';
+
+export class Peer {
+    constructor(render) {
+        this.render = render;
+        this.bus = sessionBus();
+        this.model = new Presentation();
+        this.watch = Gio.bus_watch_name_on_connection(this.bus, NAME, Gio.BusNameWatcherFlags.NONE,
+            (_bus, _name, owner) => this.attach(owner), () => this.detach());
+    }
+
+    detach(close = false) {
+        const peer = this.peer;
+        this.peer = null;
+        if (peer) {
+            peer.cancel.cancel();
+            this.bus.signal_unsubscribe(peer.signal);
+            if (close && peer.session)
+                this.send(peer, 'Close', '(s)', [peer.session], '()', null).catch(() => {});
+        }
+        this.model.clear();
+        this.render(null, null);
+    }
+
+    destroy() {
+        Gio.bus_unwatch_name(this.watch);
+        this.detach(true);
+    }
+
+    send(peer, method, signature, args, reply, cancellable = peer.cancel) {
+        return call(this.bus, peer.owner, PATH, IFACE, method, new GLib.Variant(signature, args), reply, cancellable);
+    }
+
+    async attach(owner) {
+        this.detach();
+        const peer = {owner, cancel: new Gio.Cancellable(), dirty: true, request: 0};
+        this.peer = peer;
+        peer.signal = this.bus.signal_subscribe(owner, IFACE, 'Changed', PATH, null, Gio.DBusSignalFlags.NONE,
+            (_bus, _sender, _path, _iface, _signal, args) => {
+                if (peer.session && args.deepUnpack()[0] !== peer.session)
+                    return;
+                peer.dirty = true;
+                this.read(peer);
+            });
+        try {
+            // Opening is bounded but not cancelled: a reply arriving after disable must still detach its token.
+            const [session, initial] = await this.send(peer, 'Open', '(uuas)', [MAJOR, MINOR, [CAPABILITY]], '(sa{sv})', null);
+            if (this.peer !== peer) {
+                await this.send(peer, 'Close', '(s)', [session], '()', null);
+                return;
+            }
+            peer.session = session;
+            if (!session || session.length > 64 || !this.model.acceptState(unpack(initial, STATE_TYPES)))
+                throw new Error('Invalid HUD negotiation.');
+            this.render(this.model.state, null);
+            this.read(peer);
+        } catch {
+            if (this.peer === peer)
+                this.detach(true);
+        }
+    }
+
+    async read(peer) {
+        if (this.peer !== peer || !peer.session || peer.reading)
+            return;
+        peer.reading = true;
+        try {
+            while (this.peer === peer && peer.dirty) {
+                peer.dirty = false;
+                const [state, frame] = await this.send(peer, 'Read', '(stt)',
+                    [peer.session, this.model.state.revision, this.model.lastFrame], '(a{sv}a{sv})');
+                if (this.peer !== peer)
+                    return;
+                if (Object.keys(state).length && !this.model.acceptState(unpack(state, STATE_TYPES)))
+                    throw new Error('Invalid HUD snapshot.');
+                if (Object.keys(frame).length && !this.model.acceptFrame(unpack(frame, FRAME_TYPES)))
+                    throw new Error('Invalid HUD frame.');
+                this.render(this.model.state, this.model.frame);
+            }
+        } catch {
+            if (this.peer === peer)
+                this.detach(true);
+        } finally {
+            peer.reading = false;
+        }
+    }
+
+    async command(epoch, opcode, args = {}) {
+        const peer = this.peer;
+        if (!peer?.session)
+            return 'unavailable';
+        try {
+            const [result] = await this.send(peer, 'Command', '(sttsa{sv})',
+                [peer.session, ++peer.request, epoch, opcode, pack(args, ARG_TYPES)], '(s)');
+            return this.peer === peer ? result : 'unavailable';
+        } catch {
+            return 'unavailable';
+        }
+    }
+
+    report(mapped, width, hover, hold, keyboard, serial) {
+        const peer = this.peer;
+        if (!peer?.session)
+            return;
+        const view = [mapped, width, hover, hold, keyboard, serial];
+        if (String(view) === String(peer.view))
+            return;
+        peer.view = view;
+        // Keep only the newest geometry/focus report during a slow call.
+        if (!peer.reporting)
+            this.flushView(peer);
+    }
+
+    async flushView(peer) {
+        peer.reporting = true;
+        try {
+            let sent;
+            while (this.peer === peer && sent !== peer.view) {
+                sent = peer.view;
+                await this.send(peer, 'ReportView', '(sbubbst)', [peer.session, ...sent], '()');
+            }
+        } catch {
+            if (this.peer === peer)
+                this.detach(true);
+        } finally {
+            peer.reporting = false;
+        }
+    }
+}
