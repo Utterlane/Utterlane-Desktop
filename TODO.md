@@ -23,14 +23,16 @@ The approved direction is in [PRD.md](PRD.md#cross-platform-hud-parity). This se
 | ID | Workstream | Owner role | Branch / worktree | State | Acceptance proof |
 | --- | --- | --- | --- | --- | --- |
 | W0 | Lead integration and queue | Lead | `feat/hud-parity` / `transcription-benchmarks` | ACTIVE | Plan committed; child claims, reviews, classic merges and acceptance records |
-| W1 | Shared `hud-core` model and Iced integration | HUD model owner | `feat/hud-core` / `hud-core` | Planned | Crate tests; Iced suite; unchanged Windows behavior; no GUI dependency |
-| W2 | `Keyboard control` command, shortcut and Iced HUD entry | Input and HUD owner | `feat/hud-keyboard-control` / `hud-keyboard-control` | Planned, depends W1 | Windows suite and focus-restoration witness; native macOS/X11 hooks |
-| W3 | macOS AppKit HUD: waveform, dot, collapse, resize, `Keyboard control` | macOS HUD owner | `feat/macos-hud` / `macos-hud` | Planned, depends W1–W2 | Native macOS build and Xcode/UI checks with synthetic meter; both themes |
-| W4 | Linux X11 HUD adapter | Linux platform owner | `feat/linux-x11-hud` / `linux-x11-hud` | Planned, depends W1–W2 | Xvfb/Openbox plus native X11 pointer, shortcut, waveform and focus witnesses |
-| W5 | wlroots layer-shell HUD | Wayland HUD owner | `feat/wayland-wlroots-hud` / `wayland-wlroots-hud` | Planned, depends W1–W2, research first | Sway session with layer-shell HUD; explicit limits; no other-compositor claim |
-| W6 | GNOME Shell HUD extension | GNOME platform owner | `feat/gnome-hud` / `gnome-hud` | Planned, research and IPC contract first | GNOME extension installed and enabled; HUD, shortcut, fallback; version matrix |
-| W7 | KDE Plasma HUD component | KDE platform owner | `feat/kde-hud` / `kde-hud` | Planned, research and IPC contract first | KWin/QML component installed; HUD, shortcut, fallback; Plasma version matrix |
-| W8 | Parity QA, packaging and evidence matrix | Independent QA owner | `feat/hud-parity-qa` / `hud-parity-qa` | Planned, depends W3–W7 | Exact candidate matrix; package and journey evidence; no blanket parity claim |
+| W1 | Shared `hud-core` model and Iced integration | HUD model owner | `openchamber/hud-core` / `hud-core` | ACTIVE (child working) | Crate tests; Iced suite; unchanged Windows behavior; no GUI dependency |
+| W2 | `Keyboard control` command, shortcut and Iced HUD entry | Input and HUD owner | `openchamber/hud-keyboard-control` / `hud-keyboard-control` | ACTIVE (child working) | Windows suite and focus-restoration witness; native macOS/X11 hooks |
+| W3 | macOS AppKit HUD: waveform, dot, collapse, resize, `Keyboard control` | macOS HUD owner | `openchamber/macos-hud` / `macos-hud` | ACTIVE (design/test stage) | Native macOS design and executable test plan; implementation gated on W1–W2 and a macOS host |
+| W4 | Linux X11 HUD adapter | Linux platform owner | `openchamber/linux-x11-hud` / `linux-x11-hud` | ACTIVE (child working) | Xvfb/Openbox plus native X11 pointer, shortcut, waveform and focus witnesses |
+| W5 | wlroots layer-shell HUD | Wayland HUD owner | `openchamber/wayland-hud` / `wayland-hud` | ACTIVE (research stage) | Layer-shell architecture, state/command contract and spike plan; implementation gated on a Wayland host |
+| W6 | GNOME Shell HUD extension | GNOME platform owner | `feat/gnome-hud` / `gnome-hud` | Planned, starts after W5 contract | GNOME extension installed and enabled; HUD, shortcut, fallback; version matrix |
+| W7 | KDE Plasma HUD component | KDE platform owner | `feat/kde-hud` / `kde-hud` | Planned, starts after W5 contract | KWin/QML component installed; HUD, shortcut, fallback; Plasma version matrix |
+| W8 | Parity QA, packaging and evidence matrix | Independent QA owner | `openchamber/hud-parity-qa` / `hud-parity-qa` | ACTIVE (first stage) | Exact candidate matrix; package and journey evidence; no blanket parity claim |
+
+**Worktree environment exception, 2026-12-03.** OpenChamber placed the first-wave child worktrees under `C:/Users/33632/.local/share/opencode/worktree/064c9447ddc1fa55c82036788d56a92d078e1bb2/<name>`. The lead attempted to move them to the project's required `C:/git/Utterlane-Desktop/.worktrees/<name>` location, but `git worktree move` returned `Permission denied` while the session bootstrap handles were live. The worktrees are isolated, based on `3711880`, and clean; they are not inside another agent's worktree. The lead will move or recreate them under the project location when the owning sessions release their handles, and will record the resulting paths here. This is an environment exception, not a change to the project rule.
 
 ### W0 · Lead integration and queue
 
