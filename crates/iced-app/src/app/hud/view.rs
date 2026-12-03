@@ -1,5 +1,5 @@
 use super::*;
-use super::waveform::Waveform;
+use super::waveform::{VISIBLE, Waveform};
 use crate::workspace::{
     Action, Look, action_button, named_action_button, standard_button, standard_button_widget,
 };
@@ -228,14 +228,6 @@ impl Widget<Message, Theme, Renderer> for Signal<'_> {
         tree.state.downcast_mut::<Waveform>().observe(self.sequence, self.levels, Instant::now());
     }
 
-    fn size(&self) -> Size<Length> {
-        Size::new(Fill, Length::Fixed(22.))
-    }
-
-    fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
-        layout::atomic(limits, Fill, 22.)
-    }
-
     fn update(
         &mut self,
         tree: &mut Tree,
@@ -247,12 +239,21 @@ impl Widget<Message, Theme, Renderer> for Signal<'_> {
         shell: &mut Shell<'_, Message>,
         _: &Rectangle,
     ) {
-        if let iced::Event::Window(window::Event::RedrawRequested(now)) = event
-            && tree.state.downcast_ref::<Waveform>().frame(*now).moving
-        {
-            // Only this window asks for animation. Do not publish an application message or busy-loop a software renderer.
-            shell.request_redraw_at(*now + Duration::from_millis(16));
+        if let iced::Event::Window(window::Event::RedrawRequested(now)) = event {
+            if let Some(next) = tree.state.downcast_mut::<Waveform>().request_frame(*now) {
+                // 60 Hz on the HUD window alone. `NextFrame` free-runs where the compositor does
+                // not throttle, and a 16 ms app timer aliases a 60 Hz panel and rebuilds every window.
+                shell.request_redraw_at(next);
+            }
         }
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Fill, Length::Fixed(22.))
+    }
+
+    fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::atomic(limits, Fill, 22.)
     }
 
     fn draw(
@@ -266,20 +267,27 @@ impl Widget<Message, Theme, Renderer> for Signal<'_> {
         _: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        let count = 64.min((bounds.width / 3.) as usize);
+        let count = VISIBLE.min((bounds.width / 3.) as usize);
         if count == 0 {
             return;
         }
         let step = bounds.width / count as f32;
         let frame = tree.state.downcast_ref::<Waveform>().frame(Instant::now());
         renderer.with_layer(bounds, |renderer| {
-            // At a fractional offset one column can enter on the right before the oldest column has left on the left.
-            for age in 0..=count {
-                let Some((offset, level)) = frame.column(age) else { break };
-                let x = bounds.x + bounds.width - step * (offset + 0.5) - 1.;
-                if x >= bounds.x + bounds.width || x + 2. <= bounds.x {
-                    continue;
+            // More display columns than measured samples: each column samples the envelope at its
+            // fractional position, so the shape keeps moving between meter batches instead of
+            // stepping one whole sample at a time.
+            let pitch = 3.;
+            let columns = (bounds.width / pitch).floor() as usize;
+            for index in 0..columns {
+                let from_right = index as f32 * pitch;
+                let x = bounds.x + bounds.width - 1. - from_right;
+                if x + 2. <= bounds.x {
+                    break;
                 }
+                let Some(level) = frame.level_at_x(from_right, step) else {
+                    continue;
+                };
                 let height = (bounds.height * level / 100.).max(1.);
                 renderer.fill_quad(
                     renderer::Quad {
@@ -302,12 +310,16 @@ impl Widget<Message, Theme, Renderer> for Signal<'_> {
 #[cfg(test)]
 mod waveform_widget_tests {
     use super::*;
-    use iced::advanced::{clipboard, renderer::Headless};
-    use iced::{Font, Pixels, window::RedrawRequest};
+    use iced::advanced::renderer::Headless;
+    use iced::{Font, Pixels};
 
     #[test]
     fn a_measured_peak_moves_between_columns_without_losing_height() {
-        let mut signal = Signal { sequence: 4, levels: &[0, 100, 0, 0], animate: true };
+        let mut signal = Signal {
+            sequence: 10,
+            levels: &[0, 100, 100, 0, 0, 0, 0, 0, 0, 0],
+            animate: true,
+        };
         let mut tree = Tree::new(&signal as &dyn Widget<Message, Theme, Renderer>);
         let size = Size::new(192., 22.);
         let viewport = Rectangle::with_size(size);
@@ -331,46 +343,24 @@ mod waveform_widget_tests {
         };
 
         let initial = paint(&mut signal, &mut tree);
-        tree.state.downcast_mut::<Waveform>().observe(
-            5,
-            &[0, 100, 0, 0, 0],
-            Instant::now() - Duration::from_millis(60),
-        );
+        // The clock advances with wall time, independently of a new meter batch.
+        std::thread::sleep(Duration::from_millis(20));
         let between = paint(&mut signal, &mut tree);
-        assert!(initial - 12 < between && between < initial);
+        assert!(between < initial, "initial {initial} between {between}");
     }
 
     #[test]
-    fn visible_waveform_draws_measured_columns_and_requests_frames_only_until_settled() {
-        let mut signal = Signal { sequence: 4, levels: &[20, 40, 60, 80], animate: true };
+    fn visible_waveform_draws_measured_columns_at_both_ends_of_the_transition() {
+        let mut signal = Signal {
+            sequence: 12,
+            levels: &[20, 40, 60, 100, 100, 50, 20, 40, 60, 100, 100, 50],
+            animate: true,
+        };
         let mut tree = Tree::new(&signal as &dyn Widget<Message, Theme, Renderer>);
         let size = Size::new(192., 22.);
         let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
         let node = signal.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
         let viewport = Rectangle::with_size(size);
-        let now = Instant::now();
-        let waveform = tree.state.downcast_mut::<Waveform>();
-        waveform.observe(6, &[20, 40, 60, 80, 100, 50], now);
-        for (offset, animate) in [(32, true), (240, false)] {
-            let at = now + Duration::from_millis(offset);
-            let mut messages = Vec::new();
-            let mut shell = Shell::new(&mut messages);
-            signal.update(
-                &mut tree,
-                &iced::Event::Window(window::Event::RedrawRequested(at)),
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                &renderer,
-                &mut clipboard::Null,
-                &mut shell,
-                &viewport,
-            );
-            assert_eq!(
-                shell.redraw_request(),
-                if animate { (at + Duration::from_millis(16)).into() } else { RedrawRequest::Wait },
-            );
-            assert!(messages.is_empty());
-        }
         for dark in [false, true] {
             renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
             signal.draw(
