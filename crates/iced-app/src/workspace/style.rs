@@ -117,24 +117,36 @@ pub(super) fn surface(
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Look {
+pub(crate) enum Look {
     Nav(bool),
+    List,
     Mode(bool),
     Command,
     Link,
     Primary,
+    Danger,
     Record(bool),
 }
 
+pub(crate) const BUTTON_PADDING: [f32; 2] = [9., 13.];
+pub(crate) const BUTTON_PADDING_SLIM: [f32; 2] = [6., 10.];
+
 impl Look {
-    pub fn style(self, c: Colors) -> impl Fn(&Theme, button::Status) -> button::Style {
-        move |_, status| {
+    pub(crate) fn style(self) -> impl Fn(&Theme, button::Status) -> button::Style {
+        move |theme, status| {
+            let c = Colors::new(theme.extended_palette().is_dark);
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             let (mut bg, mut ink, mut edge, radius) = match self {
                 Self::Nav(true) => (c.tint, c.blue, c.outline, 8.),
                 Self::Nav(false) => (
                     if hovered { c.bg } else { Color::TRANSPARENT },
                     c.ink,
+                    Color::TRANSPARENT,
+                    8.,
+                ),
+                Self::List => (
+                    if hovered { c.tint } else { c.paper },
+                    if hovered { c.on_tint } else { c.ink },
                     Color::TRANSPARENT,
                     8.,
                 ),
@@ -161,6 +173,7 @@ impl Look {
                     6.,
                 ),
                 Self::Primary => (c.blue, c.on_primary, c.blue, 8.),
+                Self::Danger => (c.recording, c.on_recording, c.recording, 8.),
                 Self::Record(false) => (
                     if hovered {
                         color!(0xEAF1FF)
@@ -184,6 +197,33 @@ impl Look {
                 border: border(edge, radius, 1.),
                 ..Default::default()
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standard_button_variants_follow_blue_harmony() {
+        for dark in [false, true] {
+            let palette = theme(dark);
+            let colors = Colors::new(dark);
+            let command = Look::Command.style()(&palette, button::Status::Active);
+            assert_eq!(command.background, Some(Background::Color(colors.paper)));
+            assert_eq!(command.text_color, colors.ink);
+            assert_eq!(command.border.color, colors.outline);
+            assert_eq!(command.border.width, 1.);
+            assert_eq!(command.border.radius, 8.0.into());
+
+            let primary = Look::Primary.style()(&palette, button::Status::Active);
+            assert_eq!(primary.background, Some(Background::Color(colors.blue)));
+            assert_eq!(primary.text_color, colors.on_primary);
+
+            let danger = Look::Danger.style()(&palette, button::Status::Active);
+            assert_eq!(danger.background, Some(Background::Color(colors.recording)));
+            assert_eq!(danger.text_color, colors.on_recording);
         }
     }
 }

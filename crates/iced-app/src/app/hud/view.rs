@@ -1,6 +1,8 @@
 use super::*;
 use super::waveform::Waveform;
-use crate::workspace::{Action, action_button, named_action_button};
+use crate::workspace::{
+    Action, Look, action_button, named_action_button, standard_button, standard_button_widget,
+};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer, widget::{Tree, tree}};
 use iced::widget::{
     button, column, container, mouse_area, pin, responsive, row, scrollable, sensor, space, stack,
@@ -537,7 +539,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             let item = |name, label, increase| {
                 named_action_button(
                     name,
-                    button(text(label).size(13)).width(Fill).height(28).style(button::secondary),
+                    standard_button_widget(label, Look::Command, true).width(Fill).height(28),
                     app.prefs.next_hud_scale(increase).map(|_| event(Event::StepScale(increase))),
                 )
             };
@@ -568,11 +570,11 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
                 output = output.push(text(speaker).size(12));
             }
             if let Some(warning)=&app.warning {output=output.push(text(warning).size(14).color(app.theme().palette().warning));}
-            if let Some(hour)=app.reminder {output=output.push(action_button(button(text(format!("Recording reminder · {hour} h · Dismiss"))),Some(Message::DismissReminder)));}
+            if let Some(hour)=app.reminder {output=output.push(standard_button(format!("Recording reminder · {hour} h · Dismiss"),Some(Message::DismissReminder),Look::Command,true));}
             if state.modes && !w.can_stop {
                 let mut choices=row![].spacing(4);
                 for mode in utterlane_controller::service::capture_preferences::MODES {
-                    choices=choices.push(action_button(button(text(mode).size(13)),Some(event(Event::Mode(mode)))));
+                    choices=choices.push(standard_button(mode,Some(event(Event::Mode(mode))),Look::Command,true));
                 }
                 output=output.push(choices.wrap());
             }

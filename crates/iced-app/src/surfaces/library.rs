@@ -1,6 +1,7 @@
 //! History, the transcript picker, and the import queue share stable job IDs. Preview strings are never used as the source for delivery or export.
 use super::{Action, App, Message, Search, action_button, named_action_button};
 use crate::app::{detail_audio::{Action as AudioAction, Source}, playback::PlaybackStatus};
+use crate::workspace::{BUTTON_PADDING, Look as WorkspaceLook};
 use iced::advanced::text::{self as shaping, Paragraph};
 use iced::advanced::{
     Layout, Widget, layout, mouse, renderer,
@@ -95,53 +96,15 @@ fn chip<'a>(value: impl Into<Cow<'a, str>>) -> Element<'a, Message> {
         .into()
 }
 
-#[derive(Clone, Copy)]
-enum Look {
-    Primary,
-    Secondary,
-    List,
-}
-
-fn button_style(look: Look) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |theme, status| {
-        let colors = theme.extended_palette();
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        let surface = match look {
-            Look::Primary => colors.primary.base,
-            _ if hovered => colors.primary.weak,
-            _ => colors.secondary.base,
-        };
-        let mut edge = match look {
-            Look::List => Color::TRANSPARENT,
-            Look::Primary => colors.primary.base.color,
-            Look::Secondary if hovered => colors.primary.base.color,
-            Look::Secondary => colors.background.strong.color,
-        };
-        let mut fill = surface.color;
-        let mut ink = surface.text;
-        if status == button::Status::Disabled {
-            fill.a *= 0.55;
-            ink.a *= 0.55;
-            edge.a *= 0.55;
-        }
-        button::Style {
-            background: Some(fill.into()),
-            text_color: ink,
-            border: Border::default().color(edge).width(1).rounded(8),
-            ..Default::default()
-        }
-    }
-}
-
 fn command<'a>(
     label: impl Into<Cow<'a, str>>,
-    look: Look,
+    look: WorkspaceLook,
     action: Option<Message>,
 ) -> Element<'a, Message> {
     action_button(
         button(strong(label, 13.))
-            .padding([7, 11])
-            .style(button_style(look)),
+            .padding(BUTTON_PADDING)
+            .style(look.style()),
         action,
     )
 }
@@ -397,7 +360,7 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
             .height(if picker { Length::Fixed(RECENT_ROW_HEIGHT - 1.) } else { Length::Shrink })
             .width(Fill)
             .clip(true)
-            .style(button_style(Look::List));
+            .style(WorkspaceLook::List.style());
         let action = Some(Message::Recent(picker, id.clone()));
         let result = if search.first_older == Some(index) {
             named_action_button(
@@ -445,7 +408,7 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
     if let Some((id, global)) = popup {
         let close = named_action_button(
             "recents-close",
-            button(text("×").size(22)).padding([0, 8]).style(button_style(Look::List)),
+            button(text("×").size(22)).padding([0, 8]).style(WorkspaceLook::List.style()),
             Some(Message::Close(id)),
         );
         let heading = row![
@@ -458,7 +421,7 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
                 .width(Fill)
         ].align_y(Center);
         if search.has_more || search.recents_hidden_rows.unwrap_or(search.rows.len() > RECENT_VISIBLE_ROWS) {
-            let older = command("↓", Look::Secondary, (!search.loading()).then_some(Message::OlderRecents(id)));
+            let older = command("↓", WorkspaceLook::Command, (!search.loading()).then_some(Message::OlderRecents(id)));
             footer = footer.push(tooltip(older, "Older matching transcripts", tooltip::Position::Top));
         }
         return container(
@@ -493,7 +456,7 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
     let more = search.has_more.then(|| {
         command(
             if search.loading() { "Loading older matches…" } else { "↓  Older matches" },
-            Look::Secondary,
+            WorkspaceLook::Command,
             more,
         )
     });
@@ -506,9 +469,9 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
                 String::from(label)
             },
             if selected {
-                Look::Primary
+                WorkspaceLook::Primary
             } else {
-                Look::Secondary
+                WorkspaceLook::Command
             },
             Some(Message::Filter(imports)),
         )
@@ -568,13 +531,13 @@ pub fn imports(app: &App) -> Element<'_, Message> {
     let tools = row![
         command(
             "Add audio files",
-            Look::Primary,
+            WorkspaceLook::Primary,
             Some(Message::Workspace(Action::ImportFiles))
         ),
-        command("Add folder", Look::Secondary, Some(Message::ImportFolder)),
+        command("Add folder", WorkspaceLook::Command, Some(Message::ImportFolder)),
         command(
             "View imports in History",
-            Look::Secondary,
+            WorkspaceLook::Command,
             Some(Message::CompletedImports)
         )
     ]
@@ -595,14 +558,14 @@ pub fn imports(app: &App) -> Element<'_, Message> {
         let action = if stage.starts_with("Completed") {
             command(
                 "Open result",
-                Look::Secondary,
+                WorkspaceLook::Command,
                 (stage != "Completed · no retained result")
                     .then(|| Message::OpenQueued(id.clone())),
             )
         } else {
             command(
                 "Retry",
-                Look::Secondary,
+                WorkspaceLook::Command,
                 stage
                     .starts_with("Pending")
                     .then(|| Message::Retry(id.clone())),
@@ -683,9 +646,9 @@ pub fn imports(app: &App) -> Element<'_, Message> {
         }
         if last > 0 {
             skipped = skipped.push(row![
-                command("Previous", Look::Secondary, current.checked_sub(1).map(Message::SkippedImportPage)),
+                command("Previous", WorkspaceLook::Command, current.checked_sub(1).map(Message::SkippedImportPage)),
                 muted(format!("Page {} of {}", current + 1, last + 1)),
-                command("Next", Look::Secondary, (current < last).then_some(Message::SkippedImportPage(current + 1))),
+                command("Next", WorkspaceLook::Command, (current < last).then_some(Message::SkippedImportPage(current + 1))),
             ].align_y(Center).spacing(8));
         }
         sections = sections.push(card(skipped));
@@ -710,7 +673,7 @@ pub fn session_results(results: &[(String, String)]) -> Element<'_, Message> {
                     .width(Fill),
                 command(
                     "Open result",
-                    Look::Secondary,
+                    WorkspaceLook::Command,
                     Some(Message::OpenQueued(id.clone()))
                 )
             ]
@@ -731,7 +694,7 @@ pub fn session_results(results: &[(String, String)]) -> Element<'_, Message> {
             card(list),
             command(
                 "Back to workspace",
-                Look::Secondary,
+                WorkspaceLook::Command,
                 Some(Message::SessionResults(false))
             )
         ],
@@ -751,7 +714,7 @@ pub fn detail(app: &App) -> Element<'_, Message> {
             strong(d.title.as_str(), 24.)
                 .width(Fill)
                 .wrapping(text::Wrapping::WordOrGlyph),
-            command("Close", Look::Secondary, Some(Message::CloseDetail))
+            command("Close", WorkspaceLook::Command, Some(Message::CloseDetail))
         ]
         .align_y(Center)
         .spacing(8),
@@ -773,17 +736,17 @@ pub fn detail(app: &App) -> Element<'_, Message> {
         row![
             command(
                 "Copy transcript",
-                Look::Primary,
+                WorkspaceLook::Primary,
                 has_text.then_some(Message::CopyDetail)
             ),
             command(
                 "Save as…",
-                Look::Secondary,
+                WorkspaceLook::Command,
                 has_text.then_some(Message::SaveDetail)
             ),
             command(
                 "Delete transcript…",
-                Look::Secondary,
+                WorkspaceLook::Command,
                 (has_text && app.deleting_transcript.is_none() && app.labeling.as_ref() != Some(&d.id))
                     .then(|| Message::ConfirmDeleteTranscript(d.id.clone())),
             ),
@@ -798,10 +761,10 @@ pub fn detail(app: &App) -> Element<'_, Message> {
             row![
                 named_action_button(
                     "keep-transcript",
-                    button(strong("Keep transcript", 13.)).padding([7, 11]).style(button_style(Look::Primary)),
+                    button(strong("Keep transcript", 13.)).padding(BUTTON_PADDING).style(WorkspaceLook::Primary.style()),
                     Some(Message::CancelDeleteTranscript),
                 ),
-                command("Delete transcript", Look::Secondary, Some(Message::DeleteTranscript(d.id.clone()))),
+                command("Delete transcript", WorkspaceLook::Command, Some(Message::DeleteTranscript(d.id.clone()))),
             ].spacing(8).wrap(),
         ].spacing(8));
     } else if app.deleting_transcript.as_ref() == Some(&d.id) {
@@ -817,7 +780,7 @@ pub fn detail(app: &App) -> Element<'_, Message> {
         };
         transcript = transcript.push(command(
             label,
-            Look::Secondary,
+            WorkspaceLook::Command,
             Some(action),
         ));
     }
@@ -831,7 +794,7 @@ pub fn detail(app: &App) -> Element<'_, Message> {
             let path = original.reference.path();
             let label = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
             audio.push(player(app, Source::Imported, label, None))
-                .push(command("Open original", Look::Secondary, Some(Message::OpenOriginal(d.id.clone()))))
+                .push(command("Open original", WorkspaceLook::Command, Some(Message::OpenOriginal(d.id.clone()))))
         } else {
             audio.push(muted("The original file is missing, changed, or cannot be verified. This is its last known path."))
         };
@@ -844,7 +807,7 @@ pub fn detail(app: &App) -> Element<'_, Message> {
                 .push(player(app, Source::Track(track), label, metadata.and_then(|source| source.duration)))
                 .push(command(
                     format!("Save {}…", format.extension().to_ascii_uppercase()),
-                    Look::Secondary,
+                    WorkspaceLook::Command,
                     Some(Message::SaveTrack(d.id.clone(), track)),
                 ));
         }
@@ -891,12 +854,12 @@ pub fn detail(app: &App) -> Element<'_, Message> {
                 } else {
                     "Label speakers"
                 },
-                Look::Secondary,
+                WorkspaceLook::Command,
                 can_label.then(|| Message::LabelSpeakers(d.id.clone()))
             ),
             command(
                 "Speaker model…",
-                Look::Secondary,
+                WorkspaceLook::Command,
                 Some(Message::Workspace(Action::SettingsSection("Models")))
             )
         ]
@@ -936,10 +899,10 @@ fn player(app: &App, source: Source, label: String, hint: Option<std::time::Dura
     let mut body = column![
         strong(label, 15.),
         row![
-            command(if playing { "Pause" } else { "Play" }, Look::Primary, Some(Message::DetailAudio(
+            command(if playing { "Pause" } else { "Play" }, WorkspaceLook::Primary, Some(Message::DetailAudio(
                 if playing { AudioAction::Pause } else { AudioAction::Play(source) },
             ))),
-            command("Stop", Look::Secondary, active.is_some().then_some(Message::DetailAudio(AudioAction::Stop))),
+            command("Stop", WorkspaceLook::Command, active.is_some().then_some(Message::DetailAudio(AudioAction::Stop))),
             muted(format!("{} / {}", playback_time(position), duration.map_or_else(|| "—".into(), playback_time))),
         ].align_y(Center).spacing(8).wrap(),
     ].spacing(6);
@@ -948,10 +911,10 @@ fn player(app: &App, source: Source, label: String, hint: Option<std::time::Dura
             0.0..=duration.as_secs_f64(), position.as_secs_f64().min(duration.as_secs_f64()),
             move |value| Message::DetailAudio(AudioAction::Seek(source, value)),
         ).step(0.01)).push(row![
-            command("Back 10 s", Look::Secondary, (position > Duration::ZERO).then(|| {
+            command("Back 10 s", WorkspaceLook::Command, (position > Duration::ZERO).then(|| {
                 Message::DetailAudio(AudioAction::Seek(source, position.saturating_sub(Duration::from_secs(10)).as_secs_f64()))
             })),
-            command("Forward 10 s", Look::Secondary, (position < duration).then(|| {
+            command("Forward 10 s", WorkspaceLook::Command, (position < duration).then(|| {
                 Message::DetailAudio(AudioAction::Seek(source, position.saturating_add(Duration::from_secs(10)).min(duration).as_secs_f64()))
             })),
         ].spacing(8).wrap());

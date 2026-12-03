@@ -90,11 +90,11 @@ pub(super) fn card<'a>(title: &'a str, content: Column<'a, Message>) -> Pane<'a>
 }
 
 pub(super) fn action<'a>(label: &'a str, message: Message, enabled: bool) -> Pane<'a> {
-    crate::workspace::action_button(
-        button(text(label).size(14))
-            .padding([7, 11])
-            .style(button::secondary),
+    crate::workspace::standard_button(
+        label,
         enabled.then_some(message),
+        crate::workspace::Look::Command,
+        false,
     )
 }
 
@@ -190,9 +190,11 @@ impl Preferences {
             row![
                 heading("Settings", 21),
                 space().width(Fill),
-                crate::workspace::action_button(
-                    button(text("Close").size(14)).style(button::secondary),
+                crate::workspace::standard_button(
+                    "Close",
                     Some(Message::Close),
+                    crate::workspace::Look::Command,
+                    false,
                 )
             ]
             .align_y(Alignment::Center)

@@ -978,13 +978,15 @@ impl App {
     }
     fn view(&self, id: window::Id) -> Element<'_, Message> {
         if self.quit_dialog == Some(id) {
-            use iced::widget::{button, column, container, row, text};
+            use iced::widget::{column, container, row, text};
             let cancel = workspace::named_action_button(
-                QUIT_CANCEL, button("Cancel").padding([7, 12]).style(button::secondary),
+                QUIT_CANCEL,
+                workspace::standard_button_widget("Cancel", workspace::Look::Command, false),
                 Some(Message::Close(id)),
             );
             let quit = workspace::named_action_button(
-                QUIT_CONFIRM, button("Quit Utterlane").padding([7, 12]).style(button::danger),
+                QUIT_CONFIRM,
+                workspace::standard_button_widget("Quit Utterlane", workspace::Look::Danger, false),
                 Some(Message::ConfirmQuit),
             );
             return container(column![
@@ -996,19 +998,19 @@ impl App {
         if let Some(dialog) = &self.recording_setup
             && id == dialog.id
         {
-            use iced::widget::{button, column, container, row, text};
+            use iced::widget::{column, container, row, text};
             let action = match dialog.issue {
                 RecordingSetup::EngineUnavailable => "Open Engine",
                 _ => "Open Models",
             };
             let close = workspace::named_action_button(
                 RECORDING_SETUP_CANCEL,
-                button("Cancel").padding([7, 12]).style(button::secondary),
+                workspace::standard_button_widget("Cancel", workspace::Look::Command, false),
                 Some(Message::Close(id)),
             );
             let settings = workspace::named_action_button(
                 RECORDING_SETUP_OPEN,
-                button(action).padding([7, 12]).style(button::primary),
+                workspace::standard_button_widget(action, workspace::Look::Primary, false),
                 Some(Message::OpenRecordingSetup),
             );
             return container(

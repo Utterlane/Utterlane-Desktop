@@ -86,7 +86,7 @@ fn choice(label: String, selected: bool, next: Filters, c: Colors) -> Element<'s
     activate(
         button(text(label).size(13))
             .padding([6, 10])
-            .style(Look::Mode(selected).style(c)),
+            .style(Look::Mode(selected).style()),
         Some(Action::StatisticsFilter(next)),
         c.blue,
     )
