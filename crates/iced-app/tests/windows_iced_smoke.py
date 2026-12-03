@@ -2,6 +2,7 @@
 
 Requires Python 3.11+, pywin32, Pillow and local Tesseract with English data on PATH. The probe also uses inbox Windows PowerShell/WinForms.
 Launches the ordinary binary, never switches the input desktop, and retains each run's isolated workspace, application log, client PNGs and OCR TSVs in the printed scratch directory.
+The HUD motion journey records the host's current animation policy without changing it: motion is app-owned, so the native witness must see intermediate widths either way.
 """
 
 import argparse
@@ -308,8 +309,11 @@ def check_hud_motion(d, theme, directory):
     hud = d.window(HUD)
     dpi = ctypes.windll.user32.GetDpiForWindow(hud) / 96
     small, large = round(60 * dpi), round(300 * dpi)
-    enabled = ctypes.c_int(1)
-    ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0)
+    # Record, never change, the host's animation policy. Desktop motion is app-owned, so a host
+    # with animations disabled is the strongest native witness rather than a reason to skip.
+    enabled = ctypes.c_int(0)
+    if not ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0):
+        raise ctypes.WinError()
 
     def width():
         return win32gui.GetClientRect(hud)[2]
@@ -328,7 +332,14 @@ def check_hud_motion(d, theme, directory):
         raise RuntimeError(f"HUD did not settle after widths {sorted(seen)}")
 
     collapsed = watch_resize(lambda w: w == round(44 * dpi))
-    d.capture(hud, HUD).save(directory / "dot.png")
+    dot = d.capture(hud, HUD)
+    dot.save(directory / "dot.png")
+    # The idle dot is #238763. Sample the fill at the client centre so the native colour is
+    # witnessed independently of OCR and of the test-only preference seed.
+    centre = dot.getpixel((dot.width // 2, dot.height // 2))[:3]
+    assert all(abs(actual - expected) <= 3 for actual, expected in zip(centre, (0x23, 0x87, 0x63))), (
+        "idle dot colour", theme, centre
+    )
     # The window is on a non-input desktop; its true pointer cannot enter or hold a pressed input. Use the existing keyboard reveal for the native animation witness.
     d.key(hud, HUD, wc.VK_TAB)
     expanded = watch_resize(lambda w: w >= round(400 * dpi))
@@ -456,7 +467,7 @@ def main():
     journey.add_argument("--launch", action="store_true", help="verify normal and login launch with the default/disabled HUD and the no-tray workspace fallback")
     journey.add_argument("--storage-retention", action="store_true", help="verify the qualified M4A option and default WAV policy in both themes")
     journey.add_argument("--quit", action="store_true", help="verify the sidebar quit prompt, cancellation and confirmed exit in both themes")
-    journey.add_argument("--hud-motion", action="store_true", help="verify native HUD collapse and keyboard reveal with and without animation")
+    journey.add_argument("--hud-motion", action="store_true", help="verify native HUD collapse and keyboard reveal in both themes with the retired animation preference at either value; records but does not change the host animation policy")
     journey.add_argument("--stream-typing", action="store_true", help="verify that the live-typing option starts off and can be toggled in both themes")
     journey.add_argument("--advanced-normalization", action="store_true", help="verify the Advanced normalization control in both themes")
     args = parser.parse_args()
