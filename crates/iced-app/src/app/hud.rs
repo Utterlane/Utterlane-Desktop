@@ -10,6 +10,8 @@ mod tests;
 
 const GRIP: &str = "floating-controls-grip";
 const GRACE: Duration = Duration::from_millis(350);
+// A resting dot waits briefly so pointer travel across it does not flash the HUD.
+const HOVER_DELAY: Duration = Duration::from_millis(115);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Event {
@@ -17,6 +19,7 @@ pub(crate) enum Event {
     Keyboard(bool),
     Reveal,
     Show,
+    CaptureReveal,
     Ready,
     Moved(Point),
     Rescaled,
@@ -53,6 +56,7 @@ pub(super) struct State {
     current: Option<Frame>,
     ready: bool,
     hover_since: Option<Instant>,
+    force_expand: bool,
     keyboard: bool,
     gesture: Option<Gesture>,
     gesture_last: Instant,
@@ -76,6 +80,7 @@ impl Default for State {
             current: None,
             ready: false,
             hover_since: None,
+            force_expand: false,
             keyboard: false,
             gesture: None,
             gesture_last: now,
@@ -125,6 +130,18 @@ impl State {
             && !self.dot_press
             && self.hover_since.is_none()
             && now >= self.linger_until
+    }
+
+    fn wants_collapsed(&self, now: Instant, enabled: bool, busy: bool, force_expand: bool) -> bool {
+        !force_expand
+            && (self.should_collapse(now, enabled, busy)
+                || (enabled
+                    && !busy
+                    && !self.keyboard
+                    && self.current.is_some_and(|f| f.collapsed)
+                    && (self.hover_since.is_some_and(|t| {
+                        now >= self.linger_until && now.duration_since(t) < HOVER_DELAY
+                    }) || self.dot_press)))
     }
     fn frame(&self, lecture: bool, preferred: f32, output: f32, collapsed: bool) -> Frame {
         let mut scale = preferred;
@@ -264,6 +281,7 @@ impl App {
             // Re-query before clamping: the drag may have crossed a monitor seam.
             s.next_area = now;
         }
+        let force_expand = std::mem::take(&mut s.force_expand);
         if !s.querying && now >= s.next_area {
             s.querying = true;
             s.next_area = now + Duration::from_secs(3);
@@ -282,19 +300,10 @@ impl App {
                 .map(move |area| Message::HudEvent(id, Event::Area(area))),
             );
         }
-        if s.querying {
+        if s.querying && !force_expand {
             return Task::batch(tasks);
         }
-        let hover_delay = now >= s.linger_until
-            && s.current.is_some_and(|f| f.collapsed)
-            && s.hover_since
-                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(230));
-        let collapsed = s.should_collapse(now, self.prefs.collapse_hud(), busy)
-            || (self.prefs.collapse_hud()
-                && !busy
-                && !s.keyboard
-                && s.current.is_some_and(|f| f.collapsed)
-                && (hover_delay || s.dot_press));
+        let collapsed = s.wants_collapsed(now, self.prefs.collapse_hud(), busy, force_expand);
         let new = s.frame(self.workspace.mode == "Lecture", pref, output, collapsed);
         let old = s.current;
         if old != Some(new) {
@@ -338,6 +347,11 @@ impl App {
             Event::Show => {
                 s.linger_until = now + Duration::from_millis(1800);
                 s.hover_since = None;
+            }
+            Event::CaptureReveal => {
+                s.linger_until = now + Duration::from_millis(1800);
+                s.hover_since = None;
+                s.force_expand = true;
             }
             Event::Hover(inside) => {
                 s.hover_since = inside.then_some(now);

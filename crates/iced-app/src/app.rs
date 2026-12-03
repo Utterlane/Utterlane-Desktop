@@ -593,9 +593,16 @@ impl App {
         self.send(request);
     }
     #[cfg(not(target_os = "macos"))]
-    fn open_hud(&mut self) -> Task<Message> {
+    fn open_hud(&mut self, reveal: bool) -> Task<Message> {
         if let Some(id) = self.hud {
-            return self.hud_event(id,hud::Event::Show);
+            return self.hud_event(
+                id,
+                if reveal {
+                    hud::Event::CaptureReveal
+                } else {
+                    hud::Event::Show
+                },
+            );
         }
         let scale = self.prefs.hud_scale();
         let (size,position) = self.hud_state.initial_window(self.workspace.mode == "Lecture",scale);
@@ -999,7 +1006,12 @@ impl App {
                     confirming,
                 };
             }
-            Update::ShowHud => return self.open_hud(),
+            Update::ShowHud => return self.open_hud(true),
+            Update::RevealHud => {
+                if let Some(id) = self.hud {
+                    return self.hud_event(id, hud::Event::CaptureReveal);
+                }
+            }
             Update::Quit => return iced::exit(),
             _ => {}
         }
@@ -1026,7 +1038,7 @@ impl App {
         };
         match event {
             Intent::Restore => return self.restore(),
-            Intent::ShowHud => return self.open_hud(),
+            Intent::ShowHud => return self.open_hud(false),
             Intent::ToggleRecording(target) => self.send(Request::Toggle(target)),
             Intent::Notes => self.send(Request::Notes),
             Intent::Recents => return self.open_picker(true, None, None),
@@ -1262,7 +1274,7 @@ impl App {
             }
             Action::ToggleRail => self.workspace.expanded = !self.workspace.expanded,
             Action::Settings => return self.open_settings(),
-            Action::Hud => return self.open_hud(),
+            Action::Hud => return self.open_hud(false),
             Action::Tray => {
                 let has_tray = self.workspace.can_tray;
                 return if has_tray {

@@ -1,6 +1,48 @@
 use super::*;
 
 #[test]
+fn capture_reveal_skips_hover_delay_and_hover_reveals_after_115_milliseconds() {
+    let now = Instant::now();
+    let mut s = State::default();
+    s.linger_until = now;
+    s.current = Some(s.frame(false, 1., 0., true));
+
+    // A settled hover still holds the dot briefly before expanding.
+    assert!(s.wants_collapsed(now, true, false, false));
+    s.hover_since = Some(now);
+    assert!(s.wants_collapsed(
+        now + HOVER_DELAY - Duration::from_millis(1),
+        true,
+        false,
+        false
+    ));
+    assert!(!s.wants_collapsed(now + HOVER_DELAY, true, false, false));
+
+    // Recording-start reveal bypasses the hover hold entirely.
+    assert!(!s.wants_collapsed(now, true, false, true));
+}
+
+#[test]
+fn capture_reveal_event_expands_an_existing_collapsed_hud() {
+    let blocked = tempfile::NamedTempFile::new().unwrap();
+    let (mut app, _unexecuted) = App::boot(&crate::launch::Options {
+        root: Some(blocked.path().to_owned()),
+        tray: false,
+        shortcuts: false,
+        help: false,
+    });
+    let id = window::Id::unique();
+    app.hud = Some(id);
+    app.hud_state.ready = true;
+    app.hud_state.linger_until = Instant::now();
+    app.hud_state.current = Some(app.hud_state.frame(false, 1., 0., true));
+
+    let _ = app.hud_event(id, Event::CaptureReveal);
+
+    assert!(app.hud_state.current.is_some_and(|f| !f.collapsed));
+}
+
+#[test]
 fn dot_and_transient_captions_share_the_compact_bar_center_on_a_negative_monitor() {
     let mut state = State::default();
     state.area = Some(Rectangle {

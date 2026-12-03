@@ -50,7 +50,7 @@ impl App {
         }
     }
 
-    pub(super) fn open_hud(&mut self) -> Task<Message> {
+    pub(super) fn open_hud(&mut self, _reveal: bool) -> Task<Message> {
         let state = self.mac_capture_state();
         let mut show = || -> io::Result<()> {
             if self.mac_hud.is_none() {

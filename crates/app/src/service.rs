@@ -203,6 +203,7 @@ pub enum Update {
         status: String,
     },
     ShowHud,
+    RevealHud,
     ClearDraft(String, String),
     Catalog {
         completed: Vec<Row>,
@@ -1698,9 +1699,14 @@ impl Service {
                 InputStatus::Ready if !self.capture_ready => {
                     self.capture_ready = true;
                     self.publish_capture();
-                    // Showing a new native window can activate it. Keep a shortcut-captured insertion target undisturbed.
-                    if self.settings.auto_hud && !self.delivery.protects_focus() {
-                        self.send(Update::ShowHud);
+                    // Showing a new native window can activate it. A shortcut-captured insertion target must stay
+                    // undisturbed, so only reveal an existing HUD instead of opening one.
+                    if self.settings.auto_hud {
+                        self.send(if self.delivery.protects_focus() {
+                            Update::RevealHud
+                        } else {
+                            Update::ShowHud
+                        });
                     }
                 }
                 InputStatus::Failed(e) => {
