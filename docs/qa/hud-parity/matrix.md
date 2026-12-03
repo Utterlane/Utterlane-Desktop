@@ -4,37 +4,37 @@ This matrix covers the six approved HUD targets and the thirteen required cells.
 
 ## Current verdicts
 
-Candidate: product source `3711880f08ae104fd89a4e8f987acd2f8e73df81` (the plan commit; its product-code delta from `e72e253` is empty), Windows debug executable SHA-256 `ef7631d1ae0b8c54a5a4f4334bc4e6493a7567ef785018883c367d18f0a283ba`. Evidence: [Windows run 02](evidence/windows/2026-12-03-02/manifest.md).
+Candidate: Utterlane Desktop **0.29.1**, product source `58e0c9bc28304e1a13b40d2b5378fe49edc14887`, QA merge `ac41dc5c7d56afc21b308fdce6d6dfbdf332bf30`; supplied release executable SHA-256 `589b635db5d4f2b0c358896a367702cb69e9f8f1123454a564f8c95603ddf622`. Evidence: [Windows run 03](evidence/windows/2026-12-04-01/manifest.md). Run 02 remains the 0.28.11 debug baseline.
 
 | Target (host now) | C1 state | C2 waveform | C3 dot | C4 collapse | C5 progress | C6 scale | C7 drag | C8 resize | C9 keyboard | C10 shortcut | C11 tray | C12 focus | C13 fallback |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Windows 11 x64 (this host) | PART | PART | PART | **PASS** | PART | PART | PART | PART | BLOCK W2 | PART | PART | PART | PART |
+| Windows 11 x64 (this host) | PART | PART | PART | **PASS** | PART | PART | PART | PART | **UNVERIFIED** | PART | PART | PART | PART |
 | macOS (no host) | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND |
 | Linux X11 (no host) | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND |
 | sway/wlroots (no host) | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND |
 | GNOME Shell (no host) | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND |
 | KDE Plasma (no host) | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND | NOCAND |
 
-`PART` cells on Windows name their missing native witness in [the Windows runbook](targets/windows.md#cell-ledger). Every non-Windows cell is also **host-blocked on this machine**: this checkout has no macOS SDK, no Linux display server and no Wayland compositor. That is an environment gate, not a product verdict.
+`UNVERIFIED` means the native precondition could not be established: the check neither passed nor failed. C9 is in that state because the 0.29.1 preflight could not obtain foreground focus for the separate editor and the full witness stopped at the OCR label locator. `PART` cells on Windows name their missing native witness in [the Windows runbook](targets/windows.md#cell-ledger). Every non-Windows cell is also **host-blocked on this machine**: this checkout has no macOS SDK, no Linux display server and no Wayland compositor. That is an environment gate, not a product verdict.
 
 ## Candidate and environment record
 
-| Field | Windows run 01 | macOS | X11 | sway/wlroots | GNOME | KDE |
+| Field | Windows run 03 | macOS | X11 | sway/wlroots | GNOME | KDE |
 | --- | --- | --- | --- | --- | --- | --- |
 | OS / architecture | Windows 11 Pro 10.0.22631, x86_64 | not available | not available | not available | not available | not available |
 | display server | Win32 / DWM, private desktop | Aqua/Quartz | X11 | Wayland | Wayland | Wayland or X11 |
 | WM/compositor/shell | DWM 10.0.22631 | WindowServer | Openbox (planned) | sway (planned) | GNOME Shell (planned) | KWin (planned) |
 | HUD renderer | Iced 0.14 + Tiny-Skia | AppKit `NSPanel` | Iced 0.14 | layer-shell surface | Shell extension | KWin/QML |
-| source revision | `3711880f08ae104fd89a4e8f987acd2f8e73df81` | — | — | — | — | — |
-| artifact | `crates/iced-app/target/debug/utterlane.exe` | — | — | — | — | — |
-| artifact SHA-256 | `ef7631d1ae0b8c54a5a4f4334bc4e6493a7567ef785018883c367d18f0a283ba` | — | — | — | — | — |
-| build | `cargo build --locked --offline --manifest-path crates/iced-app/Cargo.toml` | — | — | — | — | — |
-| toolchain | cargo 1.100.1, rustc 1.100.1 | — | — | — | — | — |
+| source revision | `58e0c9bc28304e1a13b40d2b5378fe49edc14887` (0.29.1) | — | — | — | — | — |
+| artifact | `<local-temp>/utterlane-0287-release-target/release/utterlane.exe` | — | — | — | — | — |
+| artifact SHA-256 | `589b635db5d4f2b0c358896a367702cb69e9f8f1123454a564f8c95603ddf622` | — | — | — | — | — |
+| build | supplied 0.29.1 release executable; source main `58e0c9b` | — | — | — | — | — |
+| toolchain | source tests: cargo 1.100.1, rustc 1.100.1 | — | — | — | — | — |
 | scale / DPI | 200% (88 px = 44 logical) | — | — | — | — | — |
 | OS animation policy | `SPI_GETCLIENTAREAANIMATION=0` (off) | — | — | — | — | — |
 | themes | light and dark | — | — | — | — | — |
 | audio input | synthetic meter only; no microphone | — | — | — | — | — |
-| evidence | [run 02](evidence/windows/2026-12-03-02/manifest.md) | gate | gate | gate | gate | gate |
+| evidence | [run 03](evidence/windows/2026-12-04-01/manifest.md) | gate | gate | gate | gate | gate |
 
 ## Check protocol
 
@@ -66,7 +66,7 @@ Each check below names the native trigger, the fixture, the oracle and the evide
 - **Native trigger.** Reveal and collapse the HUD three times per theme, with the OS animation policy recorded, and once with the legacy `animate_hud` preference at each value. Sample the client width every 8 ms.
 - **Oracle.** At least three strictly intermediate widths between the dot and the expanded bar in each direction; the sequence is monotonic except for one deliberate mid-flight reversal; it settles within 250 ms; no capture request and no foreground change; an active take is never hidden. The OS animation setting must not change the result.
 - **Evidence.** Chronological width samples with timestamps, start/mid/end PNGs, and the recorded OS setting. The current Windows harness records `(ms, width)`, the intermediate count, monotonic direction and the settle time; a future trace makes the per-frame step bound exact.
-- **Current Windows result.** **PASS**: light and dark both settled in 157.5–161.9 ms with 21–22 intermediate samples and `SPI_GETCLIENTAREAANIMATION=0`; the retired preference was `true` in light and `false` in dark. See [run 02](evidence/windows/2026-12-03-02/manifest.md).
+- **Current Windows result.** **PASS**: the exact 0.29.1 release executable settled in 159.5–163.6 ms with 20–22 intermediate samples and `SPI_GETCLIENTAREAANIMATION=0`; the retired preference was `true` in light and `false` in dark. See [run 03](evidence/windows/2026-12-04-01/manifest.md).
 
 ### C5 · Progress
 
@@ -101,14 +101,14 @@ Each check below names the native trigger, the fixture, the oracle and the evide
 - **Native trigger.** With an external editor focused at a known caret marker: click the visible **Keyboard control** button; press the separate global shortcut; traverse the HUD with Tab and arrows; press Escape; type a marker in the editor. Then click an ordinary HUD control and hover the dot.
 - **Oracle.** Entry makes the HUD the key surface and the platform focus API says so; the button has an accessible name and tooltip; every required control is reachable; Escape restores the previously focused application and caret; the typed marker lands at the saved caret; ordinary click and hover leave focus and caret untouched; the command is editable, conflict-checked and gated to a visible HUD.
 - **Evidence.** Focus trace with app identifiers, caret/selection before and after, PNGs, and the binding JSON. No window titles or editor contents beyond the synthetic marker.
-- **Current gate.** W2 has not produced the command or the button. The existing Iced Tab reveal is not Keyboard control, so Windows C9 is BLOCK, not PART.
+- **Current gate.** 0.29.1 contains the visible button and the fourth binding. C9 is **UNVERIFIED**: the standalone editor preflight returned **exit 77** because Windows did not give the separate editor foreground focus on a never-selected private desktop, and the full witness stopped at the OCR label locator. The native capture visibly shows the button, but no cross-process entry, Escape return or caret restoration was observed. Use `G-INPUT-DESKTOP` and a native accessibility locator.
 
 ### C10 · Global shortcut
 
 - **Native trigger.** With an external editor focused: press Record/Stop, Notes, Recents and Keyboard control; register a conflicting chord; rebind and restart; force a registration refusal.
 - **Oracle.** Each command fires exactly once while the editor keeps focus; Record/Stop does not inspect or steal the field; Notes and Recents follow their delivery rules; a conflict is reported by command and does not overwrite the old chord; a refusal leaves a usable binding or an on-screen action; the binding persists.
 - **Evidence.** Shortcut event log with timestamps, focus trace, binding JSON, and the conflict/refusal dialog PNG. Unit tests of the binding table are PART.
-- **Current gate.** The private desktop does not receive the physical chord; W2 adds the fourth command. Windows C10 is PART until a real input session runs.
+- **Current gate.** The private desktop does not receive the physical chord. 0.29.1 adds the fourth command and its binding tests; Windows C10 remains PART until a real input session exercises it.
 
 ### C11 · Tray
 
@@ -141,10 +141,10 @@ Each check below names the native trigger, the fixture, the oracle and the evide
 | G-HOST-GNOME | GNOME C1–C13 | W6 + QA | A named GNOME Shell version with the extension installed and enabled; D-Bus and accessibility tools. |
 | G-HOST-KDE | KDE C1–C13 | W7 + QA | A named Plasma/KWin version with the component installed and enabled; qdbus/kpackagetool6 and a focus oracle. |
 | G-QA-TRANSPORT | C1, C2, C4 exact steps, C5, C9, C12, C13 | W1 + W3–W7 | The test-only `qa-hud` scenario/trace is implemented, cannot start capture, and is absent from release. |
-| G-INPUT-DESKTOP | Windows C3/C6/C7/C8/C10/C11/C12 native pointer/shortcut/tray | QA + maintainer | An authorized isolated input session or VM where the real pointer, chords and Explorer tray are available. |
-| G-W2 | C9 everywhere, C10 fourth command | W2 | The visible button, separate editable shortcut, focus restoration and tests exist. |
+| G-INPUT-DESKTOP | Windows C3/C6/C7/C8/C9/C10/C11/C12 native pointer, focus, shortcut and tray | QA + maintainer | An authorized isolated input session or VM where the real pointer, foreground editor, chords and Explorer tray are available. C9 additionally needs a native accessibility locator; the 2026-12-04 preflight exited 77. |
+| G-W2 | C9 everywhere, C10 fourth command | W2 | 0.29.1 supplies the visible button, separate editable shortcut and tests. The cross-process focus/caret witness and native accessibility name remain open. |
 | G-W3–G-W7 | The target rows | Each workstream | A committed candidate with the target-specific build and the checks above. |
 
 ## Packaging boundary
 
-No package is accepted here. After the target cells pass, packaging adds a separate gate: install/upgrade/uninstall, offline launch, code signature/notarization or distribution policy, and the release artifact hash. The lead owns that gate and publication; this matrix only records the cells that must be true before it starts.
+No package is accepted here. The 0.29.1 release executable is a candidate, not an accepted package. After the target cells pass, packaging adds a separate gate: install/upgrade/uninstall, offline launch, code signature/notarization or distribution policy, and the release artifact hash. The lead owns that gate and publication; this matrix only records the cells that must be true before it starts.

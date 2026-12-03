@@ -179,7 +179,7 @@ Next gate: reserve an authorized isolated GNOME Wayland x86_64 session with its 
 
 ### W8 · Parity QA, packaging and evidence matrix
 
-**Claim.** ACTIVE `2026-12-03T22:51:40Z` by the independent QA child session on `openchamber/hud-parity-qa` / `hud-parity-qa`, based on `3711880`. The lead owns the summary table and `PRD.md`; this subsection is the only ledger text this workstream edits. The summary-table row still reads `Planned, depends W3–W7` until the lead updates it; the claim here is authoritative for this worktree.
+**Claim.** ACTIVE `2026-12-03T22:51:40Z` by the independent QA child session on `openchamber/hud-parity-qa` / `hud-parity-qa`, based on `3711880`. The lead owns the summary table and `PRD.md`; this subsection is the only ledger text this workstream edits. The lead's summary row records `QA SCAFFOLD ACCEPTED; cells open`; its current state is the lead's record, not this claim.
 
 **First stage · matrix and scaffolding.**
 
@@ -191,17 +191,24 @@ Next gate: reserve an authorized isolated GNOME Wayland x86_64 session with its 
 - [x] Write exact per-target runbooks and cell ledgers: [Windows](docs/qa/hud-parity/targets/windows.md), [macOS](docs/qa/hud-parity/targets/macos.md), [X11](docs/qa/hud-parity/targets/x11.md), [sway/wlroots](docs/qa/hud-parity/targets/wlroots.md), [GNOME](docs/qa/hud-parity/targets/gnome.md), [KDE](docs/qa/hud-parity/targets/kde.md).
 - [x] Stop the Windows HUD motion harness from changing the host animation policy; it now records the policy, asserts the native idle dot colour, and records chronological widths with an intermediate-count, monotonic-direction and 250 ms settle bound. On this host the policy is off and both themes still animate in 157.5–161.9 ms, so the app-owned morph is witnessed independently of the OS setting.
 
-**Current Windows verdicts.** Product source `3711880f08ae104fd89a4e8f987acd2f8e73df81`; debug executable SHA-256 `ef7631d1ae0b8c54a5a4f4334bc4e6493a7567ef785018883c367d18f0a283ba`; Windows 11 10.0.22631 x64; 200% DPI; private desktop; no microphone. Evidence: [run 02](docs/qa/hud-parity/evidence/windows/2026-12-03-02/manifest.md).
+**0.29.1 re-witness · 2026-12-04.** Candidate: Utterlane Desktop **0.29.1**, source main `58e0c9bc28304e1a13b40d2b5378fe49edc14887`, QA merge `ac41dc5c7d56afc21b308fdce6d6dfbdf332bf30`; supplied release executable SHA-256 `589b635db5d4f2b0c358896a367702cb69e9f8f1123454a564f8c95603ddf622`. Windows 11 10.0.22631 x64; 200% DPI; private desktop; no microphone. Evidence: [run 03](docs/qa/hud-parity/evidence/windows/2026-12-04-01/manifest.md).
 
-- **C4 collapse: PASS.** Light and dark both recorded chronological widths from 88 to 800 physical px with `SPI_GETCLIENTAREAANIMATION=0`. Light collapse settled in 159.8 ms with 22 intermediate samples and reveal in 161.9 ms with 21; dark collapse in 157.5 ms with 21 and reveal in 160.6 ms with 22. The retired `animate_hud` preference was `true` in light and `false` in dark, and both animated.
-- **C1, C2, C3, C5, C6, C7, C8, C10, C11, C12, C13: PART.** Automated model, pixel, geometry, binding and lifecycle checks ran on Windows, and the native idle dot, reveal and no-tray launch were captured. The missing native meter trace, pointer, tray, shortcut and Keyboard-control witnesses are named in the Windows ledger.
-- **C9 keyboard: BLOCK on W2.** The existing Tab reveal is not the approved visible **Keyboard control** button, editable shortcut or Escape focus/caret restoration.
-- **macOS, X11, sway/wlroots, GNOME and KDE: NOCAND and host-blocked.** This checkout has no macOS SDK, Linux display server or Wayland compositor. The target runbooks name the exact return gate; none of these cells is a failure or a pass.
-- **No parity claim.** No package, installer, signature, notarization, version bump or publication is part of this stage.
+- [x] Re-ran the fixture oracle: meter `62328f40edf8f6354c40d2995c5246e52c0d3d766e725d40316692aa2cf7f41f`; scenario `e6c4bae590c77a61b9992d18e0571e0ec453a71b40b6fcc26f55d59912242fc1`; both PASS.
+- [x] Re-ran the Windows smoke on the release executable: `--hud-motion` PASS in light and dark; `--launch` PASS in all four HUD on/off and normal/login cases. The OS animation policy was off and both themes animated.
+- [x] Re-ran the source suites on the merged tree, whose product-code delta from `58e0c9b` is empty: `hud-core` 10 passed; `iced-app` 146 passed; `platform-actions` 36 passed with one ignored; the ignored private-desktop lifecycle test 1 passed.
+- [ ] C9 cross-process focus witness: **UNVERIFIED**. The 0.29.1 HUD visibly shows the **Keyboard control** button, but the standalone editor preflight returned exit 77 because Windows did not give the separate editor foreground focus on a never-selected private desktop. The full witness then stopped at the OCR label locator (Tesseract returned only `Bs`) before entry, Escape or caret checks. No cross-process entry, return or caret restoration was observed. See [keyboard-witness.md](docs/qa/hud-parity/evidence/windows/2026-12-04-01/keyboard-witness.md).
 
-**Open gates.** `G-HOST-MAC`, `G-HOST-X11`, `G-HOST-SWAY`, `G-HOST-GNOME`, `G-HOST-KDE`, `G-QA-TRANSPORT`, `G-INPUT-DESKTOP`, `G-W2`, and the per-workstream candidate gates. The lead should merge this docs/test candidate only as a QA scaffold, not as acceptance of W3–W7.
+**Current Windows verdicts (0.29.1).**
 
-**Next permitted action.** Run the shortest real journey on each target when its host and candidate exist; fill the run manifest and promote a cell only when its oracle is met. After W1–W7 land, re-run the Windows keyboard, pointer, tray and shortcut checks in an authorized isolated input session, then package. Publication remains the lead's gate.
+- **C4 collapse: PASS.** The exact release executable recorded chronological widths from 88 to 800 physical px with `SPI_GETCLIENTAREAANIMATION=0`. Light collapse settled in 160.7 ms with 21 intermediate samples and reveal in 159.5 ms with 21; dark collapse in 160.8 ms with 20 and reveal in 163.6 ms with 22. The retired `animate_hud` preference was `true` in light and `false` in dark, and both animated.
+- **C1, C2, C3, C5, C6, C7, C8, C10, C11, C12, C13: PART.** The release smoke proves the native idle dot, reveal and no-tray launch; the 10 `hud-core`, 146 Iced and 36 platform-action tests cover model, pixel, geometry, binding and lifecycle behavior. The missing native meter trace, pointer, tray, shortcut and finishing-state witnesses are named in the Windows ledger.
+- **C9 keyboard: UNVERIFIED.** Not BLOCK on W2: 0.29.1 supplies the visible button and fourth binding. The remaining witness needs a foreground-focused external editor and a native accessibility locator; the preflight could not obtain focus and the OCR locator failed.
+- **macOS, X11, sway/wlroots, GNOME and KDE: NOCAND and host-blocked.** This checkout has no macOS SDK, Linux display server or Wayland compositor. The target runbooks name the exact return gate; none of these cells is a failure or a pass. **No native X11, macOS, Wayland, GNOME or KDE acceptance is claimed.**
+- **No parity claim.** The 0.29.1 release executable is a candidate, not an accepted package. No installer, signature, notarization, version bump or publication is part of this QA stage.
+
+**Open gates.** `G-HOST-MAC`, `G-HOST-X11`, `G-HOST-SWAY`, `G-HOST-GNOME`, `G-HOST-KDE`, `G-QA-TRANSPORT`, `G-INPUT-DESKTOP`, `G-W2`, and the per-workstream candidate gates. C9 specifically requires `G-INPUT-DESKTOP` plus a native accessibility locator. The lead should treat this as a Windows QA evidence update, not acceptance of W3–W7.
+
+**Next permitted action.** Re-run the C9 cross-process focus and caret witness on an authorized isolated Windows input desktop or VM with a foreground-capable editor and a native accessibility locator; keep C9 UNVERIFIED until it passes. Continue each native target only when its host and candidate exist, fill the run manifest, and promote a cell only when its oracle is met. Packaging and publication remain the lead's gates.
 
 
 ## First native checkpoint

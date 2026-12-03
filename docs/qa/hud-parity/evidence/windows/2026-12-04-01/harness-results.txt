@@ -1,0 +1,16 @@
+CANDIDATE <local-temp>/utterlane-0287-release-target/release/utterlane.exe sha256=589b635db5d4f2b0c358896a367702cb69e9f8f1123454a564f8c95603ddf622
+HUD widths theme=light os_animation=False collapse=[88, 90, 92, 96, 105, 117, 127, 139, 178, 193, 221, 235, 259, 336, 353, 394, 440, 463, 490, 514, 541, 579, 595, 612, 636, 660, 689, 705, 717, 754, 770, 782, 800] reveal=[88, 108, 118, 142, 176, 195, 204, 224, 245, 265, 289, 331, 355, 380, 444, 471, 520, 554, 628, 649, 674, 705, 729, 743, 759, 769, 781, 794, 798, 800]
+HUD timing theme=light collapse_settle_ms=160.7 reveal_settle_ms=159.5 intermediate=21/21
+PASS light-hud-motion
+HUD widths theme=dark os_animation=False collapse=[88, 89, 93, 99, 106, 126, 149, 164, 178, 194, 212, 257, 288, 318, 328, 358, 383, 409, 459, 510, 534, 558, 604, 623, 643, 697, 721, 750, 764, 781, 800] reveal=[88, 105, 115, 124, 149, 172, 183, 232, 257, 277, 292, 313, 349, 372, 453, 468, 480, 537, 549, 577, 597, 631, 648, 668, 696, 718, 734, 757, 770, 784, 794, 799, 800]
+HUD timing theme=dark collapse_settle_ms=160.8 reveal_settle_ms=163.6 intermediate=20/22
+PASS dark-hud-motion
+PASS launch-normal-on
+PASS launch-normal-off
+PASS launch-login-on
+PASS launch-login-off
+KEYBOARD PREFLIGHT exit=77
+UNVERIFIED: Windows did not give the external editor foreground focus on this never-selected desktop.
+FULL KEYBOARD WITNESS exit=1
+Visible Keyboard control button is present in keyboard-control.png, but Tesseract OCR returned only "Bs" and did not uniquely locate the label; the witness stopped before entry, Escape or caret checks.
+Source tests: hud-core 10 passed (6 unit + 4 motion contract); iced-app 146 passed; platform-actions 36 passed, 1 ignored; ignored private-desktop lifecycle 1 passed.
