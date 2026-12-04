@@ -332,7 +332,8 @@ def check_quit(d, home, theme):
     d.keyboard_activate(home, HOME, quit_button, theme, "sidebar-logoff", half_width=4)
     title = "Quit Utterlane"
     dialog = d.window(title)
-    d.observe(dialog, title, "quit-confirmation", theme, ["Quit Utterlane", "active recording"])
+    # The window title is verified independently. The prompt title and the destructive button repeat the same words, so they are not a unique OCR target.
+    d.observe(dialog, title, "quit-confirmation", theme, ["Cancel", "active recording"])
     image = d.observation[2]
     scale = image.width / 460
     pixel = lambda x, y: image.getpixel((round(x * scale), round(y * scale)))
@@ -345,6 +346,18 @@ def check_quit(d, home, theme):
     if theme == "light":
         d.dismiss_on_escape(dialog, title)
         d.observe(home, HOME, "quit-cancelled", theme, ["Local workspace"])
+        d.click(home, HOME, quit_button)
+        dialog = d.window(title)
+        seen = d.observe(dialog, title, "quit-click-cancel", theme, ["Cancel", "active recording"])
+        d.click(dialog, title, seen["Cancel"])
+        until("Cancel did not close the Quit prompt", lambda: not win32gui.IsWindow(dialog))
+        d.observe(home, HOME, "quit-cancel-button-returned", theme, ["Local workspace"])
+        d.click(home, HOME, quit_button)
+        dialog = d.window(title)
+        d.observe(dialog, title, "quit-window-close", theme, ["Cancel", "active recording"])
+        d.post(dialog, title, wc.WM_CLOSE)
+        until("Closing the Quit prompt did not cancel", lambda: not win32gui.IsWindow(dialog))
+        d.observe(home, HOME, "quit-window-close-returned", theme, ["Local workspace"])
     else:
         d.keyboard_activate(dialog, title, [(round(153 * scale), round(137 * scale))], theme, "confirm-quit")
         until("Confirmed Quit did not close the workspace", lambda: not win32gui.IsWindow(home), timeout=8)

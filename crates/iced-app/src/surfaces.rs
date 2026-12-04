@@ -4,6 +4,8 @@ use std::borrow::Cow;
 use utterlane_controller::service::RecordingSetup;
 
 mod library;
+mod dialog_events;
+pub(crate) use dialog_events::ordered_dialog;
 pub use library::{advance_recents, delete_confirmation, detail, imports, note_detail, reveal_recent, search, session_results};
 pub(crate) use library::{DELETE_INVOKER, DELETE_KEEP, DELETE_SCOPE, RECENTS_PANE};
 

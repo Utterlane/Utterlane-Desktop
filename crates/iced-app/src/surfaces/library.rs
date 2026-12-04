@@ -324,7 +324,7 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
     } else {
         "history-search"
     })
-    .on_input(move |s| Message::Search(picker, s))
+    .on_input(move |s| Message::Search(popup.map(|(id, _)| id), s))
     .size(14)
     .padding([8, 10])
     .style(|t: &Theme, status| {
@@ -433,7 +433,9 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
             tooltip(close, "Close recent transcripts", tooltip::Position::Bottom),
         ].align_y(Center);
         let delivery = if global { "Paste into focused field" } else { "Copy transcript" };
-        let selected = search.selected.as_ref().map(|selected| Message::Recent(Some(id), selected.clone()));
+        let selected = search.selected.as_ref()
+            .filter(|selected| search.rows.iter().any(|row| row.0 == **selected))
+            .map(|selected| Message::Recent(Some(id), selected.clone()));
         let mut footer = row![
             container(command(delivery, WorkspaceLook::Command, selected)).width(Fill),
         ].align_y(Center);

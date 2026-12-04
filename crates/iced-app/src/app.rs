@@ -91,7 +91,7 @@ mod shutdown_tests {
         let (app, _) = App::boot(&launch::Options {
             root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
         });
-        assert_eq!(app.subscriptions().units(), 5, "only window, theme and input events are needed while idle");
+        assert_eq!(app.subscriptions().units(), 4, "only window, theme and input events are needed while idle");
     }
 
     #[test]
@@ -511,7 +511,7 @@ pub enum Message {
     Preferences(preferences::Message),
     OpenRecordingSetup,
     ImportFolder,
-    Search(bool, String),
+    Search(Option<window::Id>, String),
     More(bool),
     OlderRecents(window::Id),
     RecentsScrolled(window::Id, bool),
@@ -822,6 +822,8 @@ pub struct App {
     picker: Option<window::Id>,
     picker_global: bool,
     picker_focused: bool,
+    #[cfg(target_os = "linux")]
+    picker_scale_anchor: Option<PointerAnchor>,
     after_close: Option<(window::Id, String)>,
     deliver_result: Option<(u64, String)>,
     inserting: bool,
@@ -903,7 +905,12 @@ mod recent_picker_tests {
         }
         assert_eq!(app.picker, Some(id));
         assert!(app.after_close.is_none(), "focusing or selecting must not deliver");
-        app.recents.rows.swap(0, 1);
+        let mut reordered = app.recents.rows.clone();
+        reordered.swap(0, 1);
+        let _ = app.service_event(Update::Catalog { completed: vec![], queue: vec![] });
+        let request_id = app.recents.pending.unwrap();
+        assert!(app.recents.rows.is_empty());
+        let _ = app.service_event(Update::HistoryPage { request_id, rows: reordered, has_more: false, unavailable: 0 });
         let _ = app.update(press(Named::Enter, Modifiers::SHIFT));
         assert_eq!(app.picker, Some(id));
         let _ = app.update(press(Named::Enter, Modifiers::empty()));
@@ -939,7 +946,7 @@ mod recent_picker_tests {
         });
         let first = ready_picker(&mut app);
         let _ = app.update(Message::Key(first, keyboard::Key::Named(Named::ArrowDown), Modifiers::empty(), Instant::now()));
-        let _ = app.update(Message::Search(true, "no matches yet".into()));
+        let _ = app.update(Message::Search(Some(first), "no matches yet".into()));
         let _ = app.update(Message::Recent(Some(first), "recent".into()));
         let _ = app.update(Message::Key(first, keyboard::Key::Named(Named::Enter), Modifiers::empty(), Instant::now()));
         assert!(app.after_close.is_none());
@@ -1147,6 +1154,8 @@ impl App {
                 picker: None,
                 picker_global: false,
                 picker_focused: false,
+                #[cfg(target_os = "linux")]
+                picker_scale_anchor: None,
                 after_close: None,
                 deliver_result: None,
                 inserting: false,
@@ -1303,7 +1312,6 @@ impl App {
             } else {
                 Subscription::none()
             },
-            window::close_requests().map(Message::Close),
             window::close_events().map(Message::Closed),
             window::resize_events().map(|(id, size)| Message::Resize(id, size)),
             iced::system::theme_changes().map(Message::Theme),
@@ -1313,21 +1321,23 @@ impl App {
                     repeat: false,
                     modifiers,
                     ..
-                }) if modifiers.is_empty() => Some(Message::Escape(id, std::time::Instant::now())),
-                iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(keyboard::key::Named::Enter),
-                    ..
-                }) if status == iced::event::Status::Captured => None,
+                }) if modifiers.is_empty() && status == iced::event::Status::Ignored =>
+                    Some(Message::Escape(id, std::time::Instant::now())),
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key,
                     modifiers,
                     repeat: false,
                     ..
-                }) => Some(Message::Key(id, key, modifiers, std::time::Instant::now())),
+                }) if status == iced::event::Status::Ignored =>
+                    Some(Message::Key(id, key, modifiers, std::time::Instant::now())),
+                iced::Event::Window(window::Event::CloseRequested) if status == iced::event::Status::Ignored =>
+                    Some(Message::Close(id)),
                 iced::Event::Window(window::Event::Moved(p)) => Some(Message::HudEvent(id,hud::Event::Moved(p))),
                 iced::Event::Window(window::Event::Rescaled(_)) => Some(Message::HudEvent(id,hud::Event::Rescaled)),
-                iced::Event::Window(window::Event::Focused) => Some(Message::HudEvent(id,hud::Event::Keyboard(true))),
-                iced::Event::Window(window::Event::Unfocused) => Some(Message::HudEvent(id,hud::Event::Keyboard(false))),
+                iced::Event::Window(window::Event::Focused) if status == iced::event::Status::Ignored =>
+                    Some(Message::HudEvent(id,hud::Event::Keyboard(true))),
+                iced::Event::Window(window::Event::Unfocused) if status == iced::event::Status::Ignored =>
+                    Some(Message::HudEvent(id,hud::Event::Keyboard(false))),
                 iced::Event::Mouse(iced::mouse::Event::CursorEntered) => Some(Message::HudEvent(id,hud::Event::Hover(true))),
                 iced::Event::Mouse(iced::mouse::Event::CursorLeft) => Some(Message::HudEvent(id,hud::Event::Hover(false))),
                 iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Message::HudEvent(id,hud::Event::Release)),
@@ -1348,11 +1358,12 @@ impl App {
                 workspace::standard_button_widget("Quit Utterlane", workspace::Look::Danger, false),
                 Some(Message::ConfirmQuit(id)),
             );
-            return container(column![
+            let body = container(column![
                 text("Quit Utterlane?").size(22),
                 text("Any active recording will stop. Recoverable audio is kept according to your settings.").size(15),
                 container(row![cancel, quit].spacing(8)).id("quit-controls"),
             ].spacing(15)).padding(22).into();
+            return surfaces::ordered_dialog(body, id, true, false);
         }
         if let Some(dialog) = &self.recording_setup
             && id == dialog.id
@@ -1369,7 +1380,7 @@ impl App {
                 workspace::standard_button_widget(action, workspace::Look::Primary, false),
                 Some(Message::OpenRecordingSetup),
             );
-            return container(
+            let body = container(
                 column![
                     text("Recording setup required").size(22),
                     text(dialog.issue.message()),
@@ -1380,12 +1391,13 @@ impl App {
             .padding(22)
             .id(RECORDING_SETUP_SCOPE)
             .into();
+            return surfaces::ordered_dialog(body, id, true, false);
         }
         if Some(id) == self.settings {
-            return self.prefs.view().map(Message::Preferences);
+            return surfaces::ordered_dialog(self.prefs.view().map(Message::Preferences), id, true, false);
         }
         if Some(id) == self.picker {
-            return surfaces::search(&self.recents, Some((id, self.picker_global)));
+            return surfaces::ordered_dialog(surfaces::search(&self.recents, Some((id, self.picker_global))), id, true, true);
         }
         if Some(id) == self.hud {
             return surfaces::hud(self);
@@ -1413,11 +1425,12 @@ impl App {
             self.dark(),
         );
         let body = iced::widget::container(body).id(workspace::FOCUS_SCOPE);
-        if let Some(take) = self.delete_confirmation.as_deref() {
+        let body = if let Some(take) = self.delete_confirmation.as_deref() {
             iced::widget::stack![workspace::covered(body.into()), surfaces::delete_confirmation(take)].into()
         } else {
             iced::widget::stack![body].into()
-        }
+        };
+        surfaces::ordered_dialog(body, id, self.delete_confirmation.is_some(), false)
     }
     fn refresh_search(&mut self, picker: bool, more: bool) {
         let existing = if picker {
@@ -1438,7 +1451,6 @@ impl App {
         search.append = more;
         if !more {
             search.rows.clear();
-            search.selected = None;
             search.first_older = None;
             search.has_more = false;
             search.recents_hidden_rows = None;
@@ -1549,7 +1561,9 @@ impl App {
         }
         let focus = workspace::focus_in(target.scope, target.control);
         if target.window == self.main {
-            window::gain_focus(target.window).chain(focus)
+            workspace::focus_target_exists(target.scope, target.control).then(move |_| {
+                window::gain_focus(target.window).chain(workspace::focus_in(target.scope, target.control))
+            })
         } else {
             // The HUD is nonactivating. Returning a widget highlight must not forcibly activate it.
             focus
@@ -1561,7 +1575,7 @@ impl App {
             return Task::none();
         }
         if let Some(dialog) = self.quit_dialog {
-            return window::gain_focus(dialog);
+            return window::gain_focus(dialog).chain(workspace::focus_in("quit-controls", QUIT_CANCEL));
         }
         if let Some(id) = self.settings {
             // Another open command does not create a new Settings visit or replace its return target.
@@ -1615,6 +1629,10 @@ impl App {
         }
         self.picker_global = global;
         self.picker_focused = false;
+        #[cfg(target_os = "linux")]
+        {
+            self.picker_scale_anchor = pointer;
+        }
         self.recents = Search::default();
         self.refresh_search(true, false);
         let (id, open) = window::open(window::Settings {
@@ -1740,6 +1758,10 @@ impl App {
         } else if self.picker == Some(id) {
             self.picker = None;
             self.picker_focused = false;
+            #[cfg(target_os = "linux")]
+            {
+                self.picker_scale_anchor = None;
+            }
             if let Some(serial) = self.recents.pending.take() {
                 self.send(Request::CancelSearch(serial));
             }
@@ -3039,12 +3061,16 @@ impl App {
                 Err(e) => self.workspace.notice = e.to_string(),
             },
             Message::Search(picker, query) => {
-                if picker {
+                if let Some(id) = picker {
+                    if self.picker != Some(id) {
+                        return Task::none();
+                    }
+                    self.recents.selected = None;
                     self.recents.query = query;
                 } else {
                     self.history.query = query;
                 }
-                self.refresh_search(picker, false);
+                self.refresh_search(picker.is_some(), false);
             }
             Message::Filter(only) => {
                 self.history.imports_only = only;
@@ -3260,6 +3286,12 @@ impl App {
             }
             Message::HudEvent(id, hud::Event::Keyboard(true)) if self.picker == Some(id) => {
                 self.picker_focused = true;
+            }
+            #[cfg(target_os = "linux")]
+            Message::HudEvent(id, hud::Event::Rescaled) if self.picker == Some(id) => {
+                if let Some(anchor) = self.picker_scale_anchor.take() {
+                    return Self::place_recents(id, anchor);
+                }
             }
             Message::HudEvent(id,event) => return self.hud_event(id,event),
             Message::HideHud => {

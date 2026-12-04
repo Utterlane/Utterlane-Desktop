@@ -62,6 +62,11 @@ pub(crate) fn focus_in<M: Send + 'static>(
         .chain(reveal_in(scope))
 }
 
+pub(crate) fn focus_target_exists(scope: &'static str, target: &'static str) -> Task<bool> {
+    // The operation has no outcome when the control is absent or disabled, even if its window still exists.
+    operate(operation::scope(Id::from(scope), operation::focusable::is_focused(Id::from(target))))
+}
+
 fn reveal_in<M: Send + 'static>(scope: &'static str) -> Task<M> {
     operate(operation::scope(Id::from(scope), reveal_operation()))
 }

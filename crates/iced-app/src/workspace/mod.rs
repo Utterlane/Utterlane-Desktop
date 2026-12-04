@@ -22,7 +22,7 @@ pub(crate) use controls::{
     action_button, covered, focusable_tooltip, keyboard_choice, named_action_button,
     named_keyboard_choice, standard_button, standard_button_widget,
 };
-pub(crate) use focus::{cycle_focus, focus_in, reveal_focus};
+pub(crate) use focus::{cycle_focus, focus_in, focus_target_exists, reveal_focus};
 #[cfg(test)]
 pub(crate) use focus::{cycle_operation, reveal_operation};
 pub use guide::Guide;

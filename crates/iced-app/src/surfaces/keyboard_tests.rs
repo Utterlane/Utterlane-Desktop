@@ -250,6 +250,26 @@ fn delete_confirmation_wraps_through_its_actions_only() {
     assert!(matches!(view.press(Named::Enter, false).as_slice(), [Message::CancelDeleteTranscript]));
 }
 
+#[test]
+fn earlier_dismissal_wins_over_activation_in_one_widget_batch() {
+    let id = iced::window::Id::unique();
+    let mut delete = Surface::new(ordered_dialog(library::delete_confirmation("selected"), id, true, false));
+    delete.focus(operation::focusable::focus(DELETE_KEEP.into()));
+    delete.focus(crate::workspace::cycle_operation(DELETE_SCOPE, false));
+    assert!(matches!(delete.press(Named::Escape, false).as_slice(), [Message::Escape(window, _)] if *window == id));
+    assert!(delete.press(Named::Enter, false).is_empty(), "queued Enter must not delete");
+
+    let mut state = Search::default();
+    state.rows.push(("selected".into(), "Title".into(), "Preview".into()));
+    let view = search(&state, Some((id, true)));
+    let mut picker = Surface::new(ordered_dialog(view, id, true, true));
+    picker.focus(operation::focusable::focus("recent-search".into()));
+    picker.focus(operation::focusable::focus_next());
+    assert!(matches!(picker.event(&Event::Window(iced::window::Event::Unfocused), &mut clipboard::Null).as_slice(),
+        [Message::Close(window)] if *window == id));
+    assert!(picker.press(Named::Enter, false).is_empty(), "a closed picker must not commit");
+}
+
 /// Tab through the actual detail controls and copy the complete expected value into an in-process clipboard.
 pub(crate) fn check_selectable_text(view: Element<'_, Message>, expected: &str, dark: bool) {
     use iced::advanced::renderer::{Headless, Style};
