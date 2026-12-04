@@ -22,13 +22,13 @@ The approved direction is in [PRD.md](PRD.md#cross-platform-hud-parity). This se
 
 | ID | Workstream | Owner role | Branch / worktree | State | Acceptance proof |
 | --- | --- | --- | --- | --- | --- |
-| W0 | Lead integration and queue | Lead | `main` / release integration | RELEASED 0.29.1 | Classic merges 78fdf5f and 42b858d; 0.29.0 shared core/X11/QA; 0.29.1 Keyboard control; native limits recorded |
+| W0 | Lead integration and queue | Lead | `main` / release integration | RELEASED 0.29.2 | Classic merges 78fdf5f, 42b858d, fa71ebe, 8845a03 and 44677f9; 0.29.0 shared core/X11/QA; 0.29.1 Keyboard control; 0.29.2 GNOME app publisher; native limits recorded |
 | W1 | Shared `hud-core` model and Iced integration | HUD model owner | `openchamber/hud-core` / `hud-core` | ACCEPTED (refactor; no bump) | Merged 08cffd7 and published in 0.29.0; 10 hud-core and 143 Iced tests; release build and both-theme HUD smoke passed; no GUI dependency |
 | W2 | `Keyboard control` command, shortcut and Iced HUD entry | Input and HUD owner | `openchamber/hud-keyboard-control` / `hud-keyboard-control` | RELEASED 0.29.1; focus witness blocked | 36 platform-action and 146 Iced tests; same-thread Win32 caret restoration; cross-process focus witness and native accessibility name blocked |
 | W3 | macOS AppKit HUD: waveform, dot, collapse, resize, `Keyboard control` | macOS HUD owner | `openchamber/macos-hud` / `macos-hud` | DESIGN ACCEPTED; native blocked | Design and test plan merged; native macOS implementation and Xcode/UI evidence pending a macOS host |
 | W4 | Linux X11 HUD adapter | Linux platform owner | `openchamber/linux-x11-hud` / `linux-x11-hud` | IMPLEMENTED; native BLOCKED | Candidate merged 9872347 and published in 0.29.0; 36 platform-action tests; Xvfb/Openbox and native X11 evidence pending |
 | W5 | wlroots layer-shell HUD | Wayland HUD owner | `openchamber/wayland-hud` / `wayland-hud` | DESIGN ACCEPTED; native blocked | Architecture and W5–W7 state/command contract merged; sway spike pending an authorized Wayland host |
-| W6 | GNOME Shell HUD extension | GNOME platform owner | `openchamber/gnome-hud` / `gnome-hud` | IMPLEMENTED (extension package milestone; no bump); app integration/native pending | Installable extension package and synthetic fixture merged; 12 protocol + 2 lifecycle tests; app publisher/mutual identity and native GNOME 46/48/50 pending |
+| W6 | GNOME Shell HUD extension | GNOME platform owner | `openchamber/gnome-hud` / `gnome-hud` | RELEASED 0.29.2; native GNOME validation pending | GNOME extension and app-side publisher integrated; 46 platform-action (10 publisher), 146 Iced, 95 headless, 10 hud-core, 13 protocol and 2 package tests; native GNOME 46/48/50 GIO/focus/packaging and HUD-relative Recents pending |
 | W7 | KDE Plasma HUD component | KDE platform owner | `openchamber/kde-hud` / `kde-hud` | IMPLEMENTED (component 0.1.0 staging; no Desktop bump); app integration/native pending | Standalone Qt/LayerShellQt host, W6-compatible client, synthetic publisher and lifecycle manager merged; 7 Node + 5 lifecycle tests; native Plasma 6.4.5/6.5.0 deferred; app publisher/launcher/shortcuts pending |
 | W8 | Parity QA, packaging and evidence matrix | Independent QA owner | `openchamber/hud-parity-qa` / `hud-parity-qa` | 0.29.1 WINDOWS RE-WITNESSED; C4 PASS, C9 UNVERIFIED | Windows C4 PASS on the 0.29.1 release executable; C9 blocked on foreground focus/accessibility; native cells NOCAND; no parity claim |
 
@@ -43,6 +43,7 @@ The approved direction is in [PRD.md](PRD.md#cross-platform-hud-parity). This se
 - [x] Publish only with explicit user clearance and recorded native limits. The user authorized the 0.29.x publication on 2026-12-04; native X11, macOS and Wayland acceptance remains open, and no target is claimed as natively qualified.
 - [x] Release 0.29.0 from classic merge 78fdf5f: shared `hud-core` and Iced integration, the X11 adapter candidate and the parity QA scaffold. The version is 0.29.0; native limits remain explicit.
 - [x] Release 0.29.1 from classic merge 42b858d: the explicit Keyboard control command, visible HUD entry and focus visit on Windows. The cross-process external-editor caret witness and native accessibility name remain open; no native X11, macOS or Wayland claim.
+- [x] Release 0.29.2 from classic merge 44677f9: the GNOME app-side publisher and mutual identity binding. Native GNOME 46/48/50 GIO, Shell-owned extension API, focus/caret, relocated packaging and HUD-relative Recents remain open; no native claim.
 
 ### W1 · Shared `hud-core` model and Iced integration
 
@@ -162,7 +163,7 @@ Next gate: reserve an authorized isolated sway session with the existing Linux b
 
 ### W6 · GNOME Shell HUD extension
 
-**State:** IMPLEMENTED (installable extension, extension-side app binding, and synthetic fixture); native GNOME verification **DEFERRED** to the user's VMs. Branch `openchamber/gnome-hud`, base `ecd46e383f1cbd460bef26fa77b69c5a6fdc57dc`.
+**State:** RELEASED in 0.29.2; native GNOME verification deferred. The installable extension and app-side publisher are integrated. Branch `openchamber/gnome-hud`, base `ecd46e383f1cbd460bef26fa77b69c5a6fdc57dc`.
 
 - [x] Implement the W5–W7 v1 renderer semantics in [the GNOME integration directory](native/gnome-hud/README.md). Keep revision 1. The packer creates a standard Shell ZIP; the fixture profile uses a separate bus name and synthetic-only state. The paired profile verifies and pins the local app owner's executable before Open, with no synthetic fallback. Agree on the exact W6 wire signatures and prove app-side integration identity/detach before connecting real app data.
 - [x] Preserve waveform, dot/reveal, progress/reset, caption, stacking policy, nonactivation, drag and eight resize handles, scale and explicit Keyboard control. The approved **115 ms** hover no longer overlaps the one-second hold, and name loss sends best-effort Close to the last unique publisher. On Windows, `node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test native/gnome-hud/protocol.test.js` passed 12 tests, and `python -B native/gnome-hud/package.test.py` passed two cases covering relocated lifecycle, hover/hold, constrained layout and name-loss teardown. These tests substitute the GNOME runtime and bus transport.
