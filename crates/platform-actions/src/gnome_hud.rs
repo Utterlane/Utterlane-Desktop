@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(all(target_os = "linux", feature = "wlroots-hud"))]
+pub use crate::linux_portal::gnome::{Client, CompositorPeer, Parent, Presentation};
 #[cfg(target_os = "linux")]
 pub use crate::linux_portal::gnome::{DisplayIdentity, Publisher};
 pub mod layer_host;
@@ -53,10 +55,23 @@ impl Renderer {
 
     #[cfg(target_os = "linux")]
     pub fn current() -> Option<Self> {
-        Self::from_session(
-            &std::env::var("XDG_SESSION_TYPE").ok()?,
-            &std::env::var("XDG_CURRENT_DESKTOP").ok()?,
-        )
+        let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        if session.eq_ignore_ascii_case("x11") {
+            return None;
+        }
+        let wayland = session.eq_ignore_ascii_case("wayland")
+            || std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var_os("WAYLAND_SOCKET").is_some();
+        if !wayland {
+            return None;
+        }
+        Self::from_session("wayland", &desktop)
+            .or_else(|| cfg!(feature = "wlroots-hud").then_some(Self::Wlroots))
+    }
+
+    pub fn uses_helper(self) -> bool {
+        matches!(self, Self::Kde | Self::Wlroots)
     }
 
     fn capability(self) -> &'static str {
@@ -98,9 +113,9 @@ pub(crate) trait Identity {
     fn launched_helper(&self, renderer: Renderer, sender: &str, credential: Credentials) -> bool;
 }
 
-pub(crate) struct KdePeer(String);
+pub(crate) struct HelperPeer(String);
 
-impl KdePeer {
+impl HelperPeer {
     pub fn from_echo(challenge: &str, packet: &[u8]) -> Option<Self> {
         let (owner, nonce) = std::str::from_utf8(packet).ok()?.split_once(' ')?;
         let (left, right) = owner.strip_prefix(':')?.split_once('.')?;

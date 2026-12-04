@@ -10,6 +10,9 @@ publish = false
 # The executable statically links the GPL-3.0-only platform-actions adapter.
 binary-license = "GPL-3.0-only"
 
+[features]
+wlroots-hud = ["platform-actions/wlroots-hud"]
+
 [build-dependencies]
 embed-resource = "=3.0.11"
 

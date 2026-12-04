@@ -1771,7 +1771,7 @@ impl App {
             Intent::ShowHud => return self.open_hud(false),
             Intent::KeyboardControl => {
                 #[cfg(target_os = "linux")]
-                if self.gnome_hud.keyboard_enter() || self.gnome_hud.uses_kde() {
+                if self.gnome_hud.keyboard_enter() || self.gnome_hud.uses_wayland_helper() {
                     return Task::none();
                 }
                 return self.enter_hud_keyboard_control();

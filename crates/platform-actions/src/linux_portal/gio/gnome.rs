@@ -1,4 +1,4 @@
-//! Shared private GIO session-bus publisher for GNOME and KDE. Renderers receive only the fixed v1 HUD presentation.
+//! Shared private GIO session-bus publisher. Renderers receive only the fixed v1 HUD presentation.
 use super::*;
 use crate::gnome_hud::{
     self as hud, Credentials, Endpoint, Event, Frame, Identity, Keyboard, Meter, NAME, Open,
@@ -13,8 +13,13 @@ use std::{
     sync::Mutex,
 };
 
-mod kde;
+mod helper;
 mod wire;
+#[cfg(feature = "wlroots-hud")]
+mod wlroots_client;
+
+#[cfg(feature = "wlroots-hud")]
+pub use wlroots_client::{Client, CompositorPeer, Parent, Presentation};
 
 const PATH: &CStr = c"/io/github/lrq3000/Utterlane/Hud";
 const EXTENSIONS: &str = "org.gnome.Shell.Extensions";
@@ -102,7 +107,7 @@ pub struct Publisher {
 impl Publisher {
     pub fn start(
         renderer: Renderer,
-        kde_root: PathBuf,
+        helper_root: PathBuf,
         display: DisplayIdentity,
         snapshot: Snapshot,
         meter: Meter,
@@ -111,8 +116,7 @@ impl Publisher {
         + 'static,
         events: impl Fn(Event) -> bool + Send + 'static,
     ) -> io::Result<Self> {
-        if renderer == Renderer::Wlroots {
-            // The common endpoint understands the W5 lane, but only a verified native launcher can admit a W5 peer.
+        if renderer == Renderer::Wlroots && !cfg!(feature = "wlroots-hud") {
             return Err(unsupported(
                 "The wlroots floating component is unavailable in this build",
             ));
@@ -139,7 +143,7 @@ impl Publisher {
                 if let Err(reason) = serve(
                     &address,
                     renderer,
-                    kde_root,
+                    helper_root,
                     &display,
                     &worker_mailbox,
                     &cancel,
@@ -208,7 +212,7 @@ struct Broker<'a> {
     display: &'a DisplayIdentity,
     digest: Option<&'a str>,
     package_watch: RefCell<Option<OwnedFd>>,
-    kde: RefCell<Option<kde::Launcher>>,
+    helper: RefCell<Option<helper::Launcher>>,
 }
 
 impl Identity for Broker<'_> {
@@ -330,11 +334,10 @@ impl Identity for Broker<'_> {
     }
 
     fn launched_helper(&self, renderer: Renderer, sender: &str, credential: Credentials) -> bool {
-        renderer == Renderer::Kde
-            && self.kde
-                .borrow_mut()
-                .as_mut()
-                .is_some_and(|launcher| launcher.authorizes(sender, credential))
+        self.helper
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|launcher| launcher.authorizes(renderer, sender, credential))
     }
 }
 
@@ -450,7 +453,7 @@ impl Service<'_> {
                     let name = body.child(0).ok();
                     let old = body.child(1).ok();
                     if self.renderer == Renderer::Kde
-                        && name.as_ref().and_then(|name| name.string().ok()) == Some(kde::LOCKER)
+                        && name.as_ref().and_then(|name| name.string().ok()) == Some(helper::LOCKER)
                     {
                         return Err("The Plasma screen locker changed its session bus owner");
                     }
@@ -466,8 +469,8 @@ impl Service<'_> {
                             return Err("The HUD publisher lost its bus name");
                         }
                         Some(OwnerLoss::Renderer) => {
-                            let reason = if self.renderer == Renderer::Kde {
-                                kde::LOST
+                            let reason = if self.renderer.uses_helper() {
+                                helper::LOST
                             } else {
                                 "GNOME Shell changed its session bus owner"
                             };
@@ -494,11 +497,11 @@ impl Service<'_> {
                         .child(0)
                         .and_then(|value| wire::boolean(&value))
                         .map_err(|_| "The Plasma screen lock could not be verified")?;
-                    if let Some(launcher) = self.broker.kde.borrow_mut().as_mut() {
+                    if let Some(launcher) = self.broker.helper.borrow_mut().as_mut() {
                         launcher.set_locked(locked);
                     }
                     if locked {
-                        self.end_kde_helper(state, kde::LOCKED);
+                        self.end_helper(state, helper::LOCKED);
                     }
                 }
                 _ => {}
@@ -515,19 +518,19 @@ impl Service<'_> {
         {
             self.retire(state, "The installed GNOME HUD package changed");
         }
-        if self.renderer == Renderer::Kde {
+        if self.renderer.uses_helper() {
             let visible = self.mailbox.lock().unwrap().presentation.0.visible;
             let changed = self
                 .broker
-                .kde
+                .helper
                 .borrow_mut()
                 .as_mut()
-                .expect("KDE launcher is initialized before serving")
+                .expect("HUD launcher is initialized before serving")
                 .refresh(&self.broker, self.owner, visible)?;
             match changed {
-                Some(kde::Change::Replace(reason)) => self.end_kde_helper(state, reason),
-                Some(kde::Change::Disconnect) => {
-                    self.retire(state, kde::LOST);
+                Some(helper::Change::Replace(reason)) => self.end_helper(state, reason),
+                Some(helper::Change::Disconnect) => {
+                    self.retire(state, helper::LOST);
                 }
                 None => {}
             }
@@ -536,18 +539,18 @@ impl Service<'_> {
                 .notification_deadline()
                 .is_some_and(|deadline| Instant::now() >= deadline)
             {
-                return Err("The KDE floating component did not acknowledge a view update");
+                return Err("The Wayland floating component did not acknowledge a view update");
             }
         }
         Ok(())
     }
 
-    fn end_kde_helper(&self, state: &mut State, reason: &'static str) {
+    fn end_helper(&self, state: &mut State, reason: &'static str) {
         // Invalidate queued commands before closing the old process and attempting a fresh launch.
         if !self.retire(state, reason) {
             (self.events)(Event::Unavailable(reason));
         }
-        if let Some(launcher) = self.broker.kde.borrow_mut().as_mut() {
+        if let Some(launcher) = self.broker.helper.borrow_mut().as_mut() {
             launcher.stop_helper();
         }
     }
@@ -571,7 +574,7 @@ impl Service<'_> {
     fn retire(&self, state: &mut State, reason: &'static str) -> bool {
         if let Some((destination, token, notify)) = state.endpoint.revoke_peer() {
             self.broker.package_watch.replace(None);
-            if let Some(launcher) = self.broker.kde.borrow_mut().as_mut() {
+            if let Some(launcher) = self.broker.helper.borrow_mut().as_mut() {
                 launcher.disconnected();
                 launcher.clear_watch(self.broker.bus);
             }
@@ -622,8 +625,8 @@ impl Service<'_> {
         if let Request::Open(major, minor, capabilities) = call {
             // A failed attempt from an unrelated process never disturbs the working presentation.
             let caps: Vec<_> = capabilities.iter().map(String::as_str).collect();
-            if self.renderer == Renderer::Kde && state.endpoint.owner().is_some() {
-                return Err(unsupported("A KDE HUD session is already open"));
+            if self.renderer.uses_helper() && state.endpoint.owner().is_some() {
+                return Err(unsupported("A Wayland HUD session is already open"));
             }
             let token = random_hex::<24>()?;
             let open = Open {
@@ -641,7 +644,7 @@ impl Service<'_> {
                 }
                 return Err(unsupported("Unverified HUD"));
             }
-            if let Some(launcher) = self.broker.kde.borrow_mut().as_mut()
+            if let Some(launcher) = self.broker.helper.borrow_mut().as_mut()
                 && let Err(error) = launcher.watch_peer(self.broker.bus, sender)
             {
                 state.endpoint.revoke_peer();
@@ -703,7 +706,7 @@ impl Service<'_> {
                     && snapshot.keyboard_serial == view.serial
                     && (!view.mapped
                         || view.keyboard == Keyboard::Unavailable
-                        || (self.renderer == Renderer::Kde
+                        || (self.renderer.uses_helper()
                             && view.keyboard == Keyboard::Inactive
                             && previous.is_some_and(|previous| {
                                 previous.serial == view.serial
@@ -718,7 +721,7 @@ impl Service<'_> {
                 if !state.endpoint.close(sender, &token) {
                     return Err(bad());
                 }
-                if let Some(launcher) = self.broker.kde.borrow_mut().as_mut() {
+                if let Some(launcher) = self.broker.helper.borrow_mut().as_mut() {
                     launcher.disconnected();
                     launcher.clear_watch(self.broker.bus);
                 }
@@ -759,13 +762,13 @@ impl Service<'_> {
             Request::Open(..) => unreachable!(),
         };
         if !attached && state.endpoint.attached() {
-            if let Some(launcher) = self.broker.kde.borrow_mut().as_mut() {
+            if let Some(launcher) = self.broker.helper.borrow_mut().as_mut() {
                 launcher.mapped();
             }
             (self.events)(Event::Attached);
         } else if attached && !state.endpoint.attached() && state.endpoint.state.visible {
             (self.events)(Event::Unavailable(
-                "The KDE floating component is not mapped",
+                "The Wayland floating component is not mapped",
             ));
         }
         Ok(reply)
@@ -819,7 +822,7 @@ impl Drop for Registration<'_> {
 fn serve(
     address: &str,
     renderer: Renderer,
-    kde_root: PathBuf,
+    helper_root: PathBuf,
     display: &DisplayIdentity,
     mailbox: &Mutex<Mailbox>,
     stop: &Stop,
@@ -841,12 +844,12 @@ fn serve(
     let instance = random_hex::<24>().map_err(|_| "Could not create a private HUD session")?;
     let bus = Bus::connect(&gio, address, stop)
         .map_err(|_| "Could not connect to the local HUD session bus")?;
-    let external = if renderer == Renderer::Gnome {
-        SHELL
-    } else {
-        kde::LOCKER
+    let external = match renderer {
+        Renderer::Gnome => Some(SHELL),
+        Renderer::Kde => Some(helper::LOCKER),
+        Renderer::Wlroots => None,
     };
-    for name in [NAME, external] {
+    for name in [NAME].into_iter().chain(external) {
         bus.watch(DBUS, DBUS_PATH, DBUS, Some("NameOwnerChanged"), Some(name))
             .map_err(|_| "Could not monitor HUD ownership")?;
     }
@@ -857,11 +860,11 @@ fn serve(
                     .map_err(|_| "Could not monitor the GNOME HUD integration")?;
             }
         }
-    } else {
+    } else if renderer == Renderer::Kde {
         bus.watch(
-            kde::LOCKER,
-            kde::LOCKER_PATH,
-            kde::LOCKER,
+            helper::LOCKER,
+            helper::LOCKER_PATH,
+            helper::LOCKER,
             Some("ActiveChanged"),
             None,
         )
@@ -875,7 +878,7 @@ fn serve(
             display,
             digest: digest.as_deref(),
             package_watch: RefCell::new(None),
-            kde: RefCell::new(None),
+            helper: RefCell::new(None),
         },
         owner,
         mailbox,
@@ -891,12 +894,12 @@ fn serve(
             fatal: None,
         }),
     };
-    if renderer == Renderer::Kde {
-        let launcher = kde::Launcher::new(kde_root, &service.broker, owner)?;
+    if renderer.uses_helper() {
+        let launcher = helper::Launcher::new(helper_root, &service.broker, owner, renderer)?;
         if launcher.locked() {
-            events(Event::Unavailable(kde::LOCKED));
+            events(Event::Unavailable(helper::LOCKED));
         }
-        service.broker.kde.replace(Some(launcher));
+        service.broker.helper.replace(Some(launcher));
     }
     let node = unsafe { (gio.g_dbus_node_info_new_for_xml)(wire::XML.as_ptr(), null_mut()) };
     if node.is_null() {

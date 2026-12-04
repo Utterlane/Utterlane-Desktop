@@ -10,8 +10,8 @@ struct FakeBus {
     compositor: Credentials,
     approved_shell: bool,
     paired: bool,
-    kde: Option<(KdePeer, Credentials)>,
-    wlroots: Option<(KdePeer, Credentials)>,
+    kde: Option<(HelperPeer, Credentials)>,
+    wlroots: Option<(HelperPeer, Credentials)>,
 }
 
 impl Default for FakeBus {
@@ -115,7 +115,7 @@ fn wlroots_requires_its_own_capabilities_a_live_child_and_a_native_map() {
     };
     assert!(!open(&mut endpoint, &bus, ":1.42", caps));
     bus.kde = Some((
-        KdePeer::from_echo(&challenge, format!(":1.42 {challenge}").as_bytes()).unwrap(),
+        HelperPeer::from_echo(&challenge, format!(":1.42 {challenge}").as_bytes()).unwrap(),
         child,
     ));
     assert!(
@@ -198,7 +198,7 @@ fn kde_opens_only_for_the_challenged_live_child_on_the_publisher_bus() {
     endpoint.update(state());
     let mut bus = FakeBus::default();
     let challenge = "ab".repeat(32);
-    bus.kde = KdePeer::from_echo(&challenge, format!(":1.42 {challenge}").as_bytes())
+    bus.kde = HelperPeer::from_echo(&challenge, format!(":1.42 {challenge}").as_bytes())
         .map(|peer| (peer, Credentials { uid: 1000, pid: 87 }));
     let open = |endpoint: &mut Endpoint, bus: &FakeBus, sender, caps, token: &str| {
         endpoint.open(
@@ -240,7 +240,7 @@ fn kde_opens_only_for_the_challenged_live_child_on_the_publisher_bus() {
     assert!(endpoint.state.caption.is_none());
 
     bus.replaced.set(true);
-    bus.kde = KdePeer::from_echo(&challenge, format!(":1.43 {challenge}").as_bytes())
+    bus.kde = HelperPeer::from_echo(&challenge, format!(":1.43 {challenge}").as_bytes())
         .map(|peer| (peer, Credentials { uid: 1000, pid: 88 }));
     endpoint.update(state());
     assert!(open(&mut endpoint, &bus, ":1.43", caps, "second"));
@@ -265,10 +265,10 @@ fn kde_bootstrap_rejects_wrong_challenge_and_malformed_bus_names() {
         format!(":1.4 {challenge}\n"),
         format!(":1.4.2 {challenge}"),
     ] {
-        assert!(KdePeer::from_echo(&challenge, echo.as_bytes()).is_none());
+        assert!(HelperPeer::from_echo(&challenge, echo.as_bytes()).is_none());
     }
     let echo = format!(":1.4 {challenge}");
-    let peer = KdePeer::from_echo(&challenge, echo.as_bytes()).unwrap();
+    let peer = HelperPeer::from_echo(&challenge, echo.as_bytes()).unwrap();
     let child = Credentials { uid: 1000, pid: 87 };
     assert!(!peer.matches(":1.5", child, child));
     assert!(!peer.matches(":1.4", child, Credentials { uid: 1000, pid: 88 }));
@@ -283,7 +283,7 @@ fn kde_requires_a_mapped_view_for_keyboard_and_commands() {
     let challenge = "ab".repeat(32);
     let bus = FakeBus {
         kde: Some((
-            KdePeer::from_echo(&challenge, format!(":1.42 {challenge}").as_bytes()).unwrap(),
+            HelperPeer::from_echo(&challenge, format!(":1.42 {challenge}").as_bytes()).unwrap(),
             Credentials { uid: 1000, pid: 87 },
         )),
         ..FakeBus::default()
@@ -353,7 +353,7 @@ fn kde_view_probe_and_updates_require_read_acknowledgement() {
     let challenge = "ab".repeat(32);
     let bus = FakeBus {
         kde: Some((
-            KdePeer::from_echo(&challenge, format!(":1.42 {challenge}").as_bytes()).unwrap(),
+            HelperPeer::from_echo(&challenge, format!(":1.42 {challenge}").as_bytes()).unwrap(),
             Credentials { uid: 1000, pid: 87 },
         )),
         ..FakeBus::default()
