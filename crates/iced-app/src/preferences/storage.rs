@@ -29,12 +29,14 @@ impl fmt::Display for ThemeChoice {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct UiSettings {
     pub appearance: ThemeChoice,
     pub hud_percent: u16,
     pub collapse_hud: bool,
+    #[serde(skip_serializing_if = "MacHudBars::is_empty")]
+    pub mac_hud_bars: MacHudBars,
     // Accept the retired key without including its value in the stale-file comparison.
     #[serde(rename = "animate_hud", deserialize_with = "discard_legacy_motion", skip_serializing)]
     _legacy_animate_hud: (),
@@ -51,12 +53,51 @@ impl Default for UiSettings {
             appearance: ThemeChoice::System,
             hud_percent: 100,
             collapse_hud: true,
+            mac_hud_bars: MacHudBars::default(),
             _legacy_animate_hud: (),
             open_hud_at_launch: true,
             hourly_reminders: true,
             desktop_reminders: false,
             bindings: platform_actions::Bindings::default(),
         }
+    }
+}
+
+// Keep the sizing data when reading/writing this preferences file on another desktop OS,
+// but leave the key absent on installs that have never changed an AppKit HUD's size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "lowercase")]
+pub(super) struct MacHudBars {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dictation: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notes: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    meeting: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lecture: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agentic: Option<[f64; 2]>,
+}
+
+impl MacHudBars {
+    fn is_empty(&self) -> bool { *self == Self::default() }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn slot(&mut self, mode: &str) -> Option<&mut Option<[f64; 2]>> {
+        Some(match mode {
+            "Dictation" => &mut self.dictation,
+            "Notes" => &mut self.notes,
+            "Meeting" => &mut self.meeting,
+            "Lecture" => &mut self.lecture,
+            "Agentic" => &mut self.agentic,
+            _ => return None,
+        })
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn valid([width, height]: [f64; 2]) -> bool {
+        width.is_finite() && height.is_finite() && width >= 260. && height >= 40.
     }
 }
 

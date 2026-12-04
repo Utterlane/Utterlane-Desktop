@@ -16,7 +16,7 @@ mod hotkeys;
 mod panel;
 mod unicode;
 pub use hud_controls::{HudAction, HudCaptureState};
-pub use panel::MacHudPanel;
+pub use panel::{MacHudPanel, MacHudPresentation, MacHudProgress};
 
 fn main_thread() -> io::Result<MainThreadMarker> {
     MainThreadMarker::new()

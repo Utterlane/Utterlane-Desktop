@@ -165,6 +165,24 @@ fn appearance_and_hud_size_survive_restart_without_touching_controller_settings(
 }
 
 #[test]
+fn mac_hud_bar_sizes_survive_restart_independently_and_reject_invalid_geometry() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join(storage::FILE), br#"{"collapse_hud":false}"#).unwrap();
+    let mut prefs = Preferences::load(root).unwrap();
+    assert_eq!(prefs.mac_hud_bar_size("Lecture"), [540., 40.]);
+    assert_eq!(prefs.mac_hud_bar_size("Dictation"), [400., 40.]);
+    prefs.save_mac_hud_bar("Dictation", [480.5, 58.], root).unwrap();
+    prefs.save_mac_hud_bar("Lecture", [640., 72.], root).unwrap();
+    assert!(prefs.save_mac_hud_bar("Dictation", [f64::NAN, 55.], root).is_err());
+    let prefs = Preferences::load(root).unwrap();
+    assert_eq!(prefs.mac_hud_bar_size("Dictation"), [480.5, 58.]);
+    assert_eq!(prefs.mac_hud_bar_size("Lecture"), [640., 72.]);
+    assert_eq!(prefs.mac_hud_bar_size("Notes"), [400., 40.]);
+    assert!(!prefs.collapse_hud());
+}
+
+#[test]
 fn hud_menu_steps_through_saved_presets_without_wrapping() {
     let dir = tempdir().unwrap();
     let root = dir.path();

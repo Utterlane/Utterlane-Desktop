@@ -1,5 +1,8 @@
+use hud_core::{Frame, VISIBLE, Waveform};
+use std::time::{Duration, Instant};
+
 /// A HUD press has a fixed meaning. In particular, dispatch Stop as Stop even if the take ends before the workspace receives it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum HudAction {
     Record,
     Stop,
@@ -8,6 +11,10 @@ pub enum HudAction {
     Restore,
     Hide,
     StepScale(bool),
+    KeyboardControl,
+    KeyboardUnavailable,
+    Mode(usize),
+    Resize { mode: usize, size: [f64; 2] },
 }
 
 /// Set from the controller's current snapshot; the panel never infers a recording state from a click.
@@ -28,6 +35,39 @@ impl HudCaptureState {
     }
 }
 
+pub(super) fn announcement(
+    capture: HudCaptureState,
+    finishing: bool,
+    status: &str,
+) -> &'static str {
+    if capture != HudCaptureState::Recording {
+        return if finishing {
+            "Transcribing"
+        } else if capture == HudCaptureState::Idle {
+            "Floating controls ready"
+        } else {
+            "Recording unavailable"
+        };
+    }
+    let status = status.strip_prefix("Draft caption · ").unwrap_or(status);
+    if status.starts_with("Preparing live") {
+        "Preparing live recognition"
+    } else if status.starts_with("Live recognition failed")
+        || status.starts_with("Live captions unavailable")
+        || status.starts_with("Captions unavailable")
+    {
+        "Live recognition unavailable"
+    } else if status.starts_with("Listening for a caption")
+        || status.starts_with("Recognizing a local segment")
+        || status.starts_with("Live captions ·")
+    {
+        // Segment starts and quiet gaps alternate throughout a take, so share one speech announcement.
+        "Recording · Live recognition"
+    } else {
+        "Recording controls active"
+    }
+}
+
 /// AppKit points, positive y upwards. Assign a shared edge to the display whose top or left edge it is, including the very top row of the desktop.
 pub(super) fn contains_pointer([left, bottom, width, height]: [f64; 4], x: f64, y: f64) -> bool {
     left <= x && x < left + width && bottom < y && y <= bottom + height
@@ -35,84 +75,344 @@ pub(super) fn contains_pointer([left, bottom, width, height]: [f64; 4], x: f64, 
 
 pub(super) const GAP: f64 = 6.0;
 
-pub(super) struct PanelLayout {
-    pub frame: [f64; 4],
-    pub buttons: Vec<[f64; 2]>,
+pub(super) const DOT: f64 = 44.;
+pub(super) const HOVER: Duration = Duration::from_millis(115);
+const HOLD: Duration = Duration::from_secs(1);
+pub(super) const GRACE: Duration = Duration::from_millis(350);
+pub(super) const LINGER: Duration = Duration::from_millis(1800);
+pub(super) const FRAME: Duration = Duration::from_micros(16_667);
+
+/// Sample the shared envelope at the same three-point column pitch as the Iced HUD.
+pub(super) fn waveform_columns(
+    frame: Frame<'_>,
+    width: f32,
+) -> impl Iterator<Item = (f32, f32)> + '_ {
+    let columns = (width / 3.) as usize;
+    let step = width / VISIBLE.min(columns).max(1) as f32;
+    (0..columns).filter_map(move |index| {
+        let from_right = index as f32 * 3.;
+        frame
+            .level_at_x(from_right, step)
+            .map(|level| (width - 1. - from_right, level))
+    })
 }
 
-impl PanelLayout {
-    /// Apply the preferred scale to AppKit points while keeping child positions in unscaled content coordinates.
-    pub(super) fn scaled(
-        area: [f64; 4],
-        top_left: [f64; 2],
-        sizes: &[[f64; 2]],
-        status_height: f64,
-        preferred: f64,
-    ) -> Option<(Self, f64)> {
-        let fit = |scale: f64| {
-            if !scale.is_finite() || scale <= 0.0 {
-                return None;
-            }
-            let mut layout = Self::fit(
-                area.map(|point| point / scale),
-                top_left.map(|point| point / scale),
-                sizes.iter().copied(),
-                status_height,
-            )?;
-            layout.frame = layout.frame.map(|point| point * scale);
-            Some((layout, scale))
-        };
-        fit(preferred).or_else(|| {
-            // A narrow display may need one button per row. Shrink only when wrapping alone cannot fit.
-            let width = sizes.iter().map(|size| size[0]).fold(0.0, f64::max) + 2.0 * GAP;
-            let height = sizes.iter().map(|size| size[1] + GAP).sum::<f64>() + status_height + 2.0 * GAP;
-            fit(preferred.min(area[2] / width).min(area[3] / height) * 0.999)
-        })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Edge {
+    NW,
+    N,
+    NE,
+    E,
+    SE,
+    S,
+    SW,
+    W,
+}
+
+impl Edge {
+    pub(super) fn at([w, h]: [f64; 2], [x, y]: [f64; 2]) -> Option<Self> {
+        if x < 0. || y < 0. || x >= w || y >= h {
+            return None;
+        }
+        let west = x < 10.;
+        let east = x >= w - 10.;
+        let south = y < 10.;
+        let north = y >= h - 10.;
+        match (west, east, south, north) {
+            (true, _, _, true) => Some(Self::NW),
+            (_, true, _, true) => Some(Self::NE),
+            (true, _, true, _) => Some(Self::SW),
+            (_, true, true, _) => Some(Self::SE),
+            _ if x < 6. => Some(Self::W),
+            _ if x >= w - 6. => Some(Self::E),
+            _ if y < 6. => Some(Self::S),
+            _ if y >= h - 6. => Some(Self::N),
+            _ => None,
+        }
     }
 
-    /// Lay out controls in reading order in Cocoa points. Reject an unusable work area before moving even the first control.
+    pub(super) fn west(self) -> bool {
+        matches!(self, Self::W | Self::NW | Self::SW)
+    }
+    pub(super) fn north(self) -> bool {
+        matches!(self, Self::N | Self::NW | Self::NE)
+    }
+
+    pub(super) fn resize(
+        self,
+        [x, y, w, h]: [f64; 4],
+        [dx, dy]: [f64; 2],
+        [min_w, min_h]: [f64; 2],
+        [left, bottom, aw, ah]: [f64; 4],
+    ) -> [f64; 4] {
+        let (mut l, mut b, mut r, mut t) = (x, y, x + w, y + h);
+        if self.west() {
+            l = (l + dx).clamp(left, (r - min_w).max(left));
+        } else if matches!(self, Self::E | Self::NE | Self::SE) {
+            r = (r + dx).clamp((l + min_w).min(left + aw), left + aw);
+        }
+        if self.north() {
+            t = (t + dy).clamp((b + min_h).min(bottom + ah), bottom + ah);
+        } else if matches!(self, Self::S | Self::SW | Self::SE) {
+            b = (b + dy).clamp(bottom, (t - min_h).max(bottom));
+        }
+        [l, b, r - l, t - b]
+    }
+}
+
+pub(super) const INSET: f64 = 10.;
+pub(super) const UTILITY_HEIGHT: f64 = 26.;
+pub(super) const UTILITY_WIDTHS: [f64; 5] = [112., 60., 66., 38., 42.];
+pub(super) const MIN_BAR: [f64; 2] = [260., 40.];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct HudGeometry {
+    pub scale: f64,
+    pub width: f64,
+    pub bar: f64,
+    pub height: f64,
+    pub utilities: [[f64; 2]; 5],
+    pub output_top: f64,
+    area: [f64; 4],
+    pub center: [f64; 2],
+}
+
+impl HudGeometry {
     pub(super) fn fit(
         area: [f64; 4],
-        top_left: [f64; 2],
-        sizes: impl IntoIterator<Item = [f64; 2]>,
-        status_height: f64,
+        center: [f64; 2],
+        size: [f64; 2],
+        preferred: f64,
+        output: f64,
     ) -> Option<Self> {
-        let [left, bottom, available_width, available_height] = area;
-        if !area.into_iter().chain(top_left).all(f64::is_finite) || !(status_height > 0.0) {
+        let [_, _, aw, ah] = area;
+        if !area
+            .into_iter()
+            .chain(center)
+            .chain(size)
+            .chain([preferred, output])
+            .all(f64::is_finite)
+            || aw <= 0.
+            || ah <= 0.
+            || preferred <= 0.
+        {
             return None;
         }
-        let mut x = GAP;
-        let mut depth = GAP;
-        let mut width: f64 = 0.0;
-        let mut row_height: f64 = 0.0;
-        let mut buttons = Vec::new();
-        for [w, h] in sizes {
-            if !(w > 0.0 && h > 0.0 && w + 2.0 * GAP <= available_width) {
-                return None;
+        let mut scale = preferred.min(aw / size[0].max(MIN_BAR[0]));
+        loop {
+            let width = size[0].max(MIN_BAR[0]).min(aw / scale);
+            let mut utilities = [[0.; 2]; 5];
+            let mut x = INSET;
+            let mut depth = 0.;
+            for (position, button) in utilities.iter_mut().zip(UTILITY_WIDTHS) {
+                if x + button + INSET > width {
+                    x = INSET;
+                    depth += UTILITY_HEIGHT;
+                }
+                *position = [x, depth];
+                x += button + 4.;
             }
-            if x + w + GAP > available_width {
-                x = GAP;
-                depth += row_height + GAP;
-                row_height = 0.0;
+            let fixed = 2. * INSET + depth + UTILITY_HEIGHT + output;
+            if (fixed + MIN_BAR[1]) * scale <= ah + 0.0001 {
+                let bar = size[1]
+                    .max(MIN_BAR[1])
+                    .min((ah / scale - fixed).max(MIN_BAR[1]));
+                let height = bar + fixed;
+                let output_top = INSET + bar + depth + UTILITY_HEIGHT;
+                for position in &mut utilities {
+                    position[1] = height - INSET - bar - position[1] - UTILITY_HEIGHT;
+                }
+                return Some(Self {
+                    scale,
+                    width,
+                    bar,
+                    height,
+                    utilities,
+                    output_top,
+                    area,
+                    center,
+                });
             }
-            buttons.push([x, depth + h]);
-            x += w + GAP;
-            width = width.max(x);
-            row_height = row_height.max(h);
+            scale = ah / (fixed + MIN_BAR[1]);
         }
-        let height = depth + row_height + GAP + status_height + GAP;
-        if buttons.is_empty() || height > available_height {
-            return None;
+    }
+
+    pub(super) fn frame(self, reveal: f64) -> [f64; 4] {
+        let [left, bottom, aw, ah] = self.area;
+        let dot = (DOT * self.scale).min(aw.min(ah));
+        let w = dot + (self.width * self.scale - dot) * reveal;
+        let h = dot + (self.height * self.scale - dot) * reveal;
+        let above = dot / 2. + ((INSET + self.bar / 2.) * self.scale - dot / 2.) * reveal;
+        let x = (self.center[0] - w / 2.).clamp(left, (left + aw - w).max(left));
+        let y = (self.center[1] + above - h).clamp(bottom, (bottom + ah - h).max(bottom));
+        [x, y, w, h]
+    }
+
+    pub(super) fn anchor(self, frame: [f64; 4]) -> [f64; 2] {
+        [
+            frame[0] + frame[2] / 2.,
+            frame[1] + frame[3] - (INSET + self.bar / 2.) * self.scale,
+        ]
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DotGesture {
+    hover: Option<Instant>,
+    press: Option<(Instant, [f64; 2])>,
+    held: bool,
+    wandered: bool,
+}
+
+#[derive(PartialEq, Eq, Debug)]
+pub(super) enum DotRelease {
+    None,
+    Record,
+    Held,
+}
+
+impl DotGesture {
+    pub(super) fn hover(&mut self, entered: bool, now: Instant) {
+        self.hover = (entered && self.press.is_none()).then_some(now + HOVER);
+    }
+
+    pub(super) fn press(&mut self, origin: [f64; 2], now: Instant) {
+        self.hover = None;
+        self.press = Some((now + HOLD, origin));
+        self.held = false;
+        self.wandered = false;
+    }
+
+    pub(super) fn held(&self) -> bool {
+        self.held
+    }
+
+    pub(super) fn moved(&mut self, [x, y]: [f64; 2]) {
+        if let Some((_, [ox, oy])) = self.press {
+            self.wandered |= (x - ox).hypot(y - oy) > 8.;
         }
-        for [_, y] in &mut buttons {
-            *y = height - *y;
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.press
+            .filter(|_| !self.held)
+            .map(|(at, _)| at)
+            .or(self.hover)
+    }
+
+    pub(super) fn advance(&mut self, now: Instant) -> bool {
+        if !self.deadline().is_some_and(|at| now >= at) {
+            return false;
         }
-        let x = top_left[0].clamp(left, left + (available_width - width));
-        let y = (top_left[1] - height).clamp(bottom, bottom + (available_height - height));
-        Some(Self {
-            frame: [x, y, width, height],
-            buttons,
-        })
+        self.held = self.press.is_some();
+        self.hover = None;
+        true
+    }
+
+    pub(super) fn release(&mut self, point: [f64; 2], inside: bool, now: Instant) -> DotRelease {
+        self.moved(point);
+        self.advance(now);
+        let result = if self.held {
+            DotRelease::Held
+        } else if self.press.is_some() && inside && !self.wandered {
+            DotRelease::Record
+        } else {
+            DotRelease::None
+        };
+        self.cancel();
+        result
+    }
+
+    pub(super) fn cancel(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FrameClock {
+    next: Option<Instant>,
+    watchdog: Option<Instant>,
+    link: bool,
+}
+
+impl FrameClock {
+    pub(super) fn start(&mut self, now: Instant, link: bool) {
+        self.next = Some(now + FRAME);
+        self.link = link;
+        self.watchdog = link.then_some(now + Duration::from_millis(250));
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.next.is_some()
+    }
+    pub(super) fn stop(&mut self) {
+        *self = Self::default();
+    }
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        if self.link { self.watchdog } else { self.next }
+    }
+    pub(super) fn stalled(&self, now: Instant) -> bool {
+        self.watchdog.is_some_and(|at| now >= at)
+    }
+
+    pub(super) fn tick(&mut self, now: Instant, link: bool) -> bool {
+        let Some(next) = self.next.filter(|_| link == self.link) else {
+            return false;
+        };
+        if link {
+            self.watchdog = Some(now + Duration::from_millis(250));
+        }
+        let boundary = if link {
+            now + Duration::from_micros(2000)
+        } else {
+            now
+        };
+        if boundary < next {
+            return false;
+        }
+        // Consume one slot and skip any missed slots. Keep the phase through 59.94/60 Hz and high-refresh input.
+        let missed = boundary.duration_since(next).as_micros() / FRAME.as_micros();
+        self.next = Some(next + FRAME * (missed.min(u128::from(u32::MAX - 1)) as u32 + 1));
+        true
+    }
+}
+
+#[derive(Default)]
+pub(super) struct HudMeter {
+    pub wave: Waveform,
+    generation: Option<u32>,
+    snapshot: (u64, Vec<u8>),
+    waiting: bool,
+    active: bool,
+}
+
+impl HudMeter {
+    pub(super) fn observe(
+        &mut self,
+        generation: Option<u32>,
+        active: bool,
+        meter: (u64, &[u8]),
+        now: Instant,
+    ) -> bool {
+        let same_meter = meter.0 == self.snapshot.0 && meter.1 == self.snapshot.1;
+        let changed_take = generation != self.generation;
+        let reset = changed_take || self.active != active || meter.1.is_empty() && !same_meter;
+        if reset {
+            self.wave = Waveform::new();
+        }
+        self.generation = generation;
+        self.active = active;
+        self.waiting =
+            active && !meter.1.is_empty() && same_meter && (self.waiting || changed_take);
+        if !same_meter {
+            self.snapshot.0 = meter.0;
+            self.snapshot.1.clear();
+            self.snapshot.1.extend_from_slice(meter.1);
+        }
+        if active && !self.waiting {
+            self.wave.observe(meter.0, meter.1, now);
+        }
+        reset || !same_meter
     }
 }
 
@@ -142,23 +442,6 @@ mod tests {
     }
 
     #[test]
-    fn scaled_panel_grows_at_its_anchor_and_stays_reachable_on_a_small_monitor() {
-        let buttons = [[85.0, 24.0], [75.0, 24.0]];
-        let (big, scale) = PanelLayout::scaled(
-            [-800., 0., 800., 600.], [-750., 400.], &buttons, 18., 2.,
-        ).unwrap();
-        assert_eq!(scale, 2.);
-        assert_eq!(big.frame, [-750., 280., 356., 120.]);
-        assert_eq!(big.buttons, [[6., 30.], [97., 30.]]);
-        let (small, scale) = PanelLayout::scaled(
-            [-100., 12., 100., 80.], [-20., 13.], &buttons, 18., 3.,
-        ).unwrap();
-        assert!(scale < 1.);
-        let [x, y, width, height] = small.frame;
-        assert!(x >= -100. && y >= 12. && x + width <= 0.01 && y + height <= 92.01);
-    }
-
-    #[test]
     fn cocoa_monitor_hits_include_top_left_and_exclude_bottom_right() {
         let left = [-1440.0, -120.0, 1440.0, 900.0];
         let main = [0.0, 0.0, 1920.0, 1080.0];
@@ -173,12 +456,22 @@ mod tests {
 
     #[test]
     fn panel_wraps_at_the_work_area_edge_and_keeps_the_last_button_reachable() {
-        let area = [-1200.0, 150.0, 150.0, 950.0];
-        let buttons = [[85.0, 24.0], [75.0, 24.0]];
-        let layout = PanelLayout::fit(area, [-1055.0, 152.0], buttons, 18.0).unwrap();
-        assert_eq!(layout.frame, [-1147.0, 150.0, 97.0, 90.0]);
-        assert_eq!(layout.buttons, [[6.0, 60.0], [6.0, 30.0]]);
-        assert!(PanelLayout::fit([0.0, 0.0, 96.0, 900.0], [0.0; 2], buttons, 18.0).is_none());
-        assert!(PanelLayout::fit([0.0, 0.0, 150.0, 89.0], [0.0; 2], buttons, 18.0).is_none());
+        let panel = HudGeometry::fit(
+            [-1200., 150., 320., 950.],
+            [-900., 152.],
+            [260., 40.],
+            1.,
+            18.,
+        )
+        .unwrap();
+        assert_eq!(panel.frame(1.), [-1140., 150., 260., 130.]);
+        assert!(panel.utilities[4][1] < panel.utilities[0][1]);
+        for ([x, y], width) in panel.utilities.into_iter().zip(UTILITY_WIDTHS) {
+            assert!(x >= INSET && x + width <= panel.width - INSET);
+            assert!(y > 18.);
+        }
     }
 }
+#[cfg(test)]
+#[path = "hud_controls/tests.rs"]
+mod parity_tests;

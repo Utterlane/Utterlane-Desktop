@@ -364,6 +364,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
+name = "hud-core"
+version = "0.1.0"
+
+[[package]]
 name = "iana-time-zone"
 version = "0.1.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -745,6 +749,7 @@ version = "0.6.0"
 dependencies = [
  "arboard",
  "block2",
+ "hud-core",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",

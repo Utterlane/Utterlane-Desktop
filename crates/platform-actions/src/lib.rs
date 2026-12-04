@@ -21,11 +21,12 @@ use win as native;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
-pub use mac::{HudAction, HudCaptureState, MacHudPanel, PlatformActions, place_picker, pointer_anchor};
+pub use mac::{HudAction, HudCaptureState, MacHudPanel, MacHudPresentation, MacHudProgress, PlatformActions, place_picker, pointer_anchor};
 #[cfg(target_os = "macos")]
 use mac as native;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "mac/hud_controls.rs"]
+#[allow(dead_code)] // Some contract items are only called by the AppKit consumer.
 mod mac_hud_controls;
 #[cfg(target_os = "linux")]
 mod linux;

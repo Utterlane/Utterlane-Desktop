@@ -2,7 +2,11 @@ use std::{env, path::PathBuf, process::Command};
 
 // The bridges use the macOS SDK's notification and hotkey APIs. Other targets need no native compiler for this adapter.
 fn main() {
-    let bridges = [("src/reminders/macos.m", "reminders.o"), ("src/mac/hotkeys.m", "hotkeys.o")];
+    let bridges = [
+        ("src/reminders/macos.m", "reminders.o"),
+        ("src/mac/hotkeys.m", "hotkeys.o"),
+        ("src/mac/panel/display_link.m", "hud_display_link.o"),
+    ];
     for (source, _) in bridges {
         println!("cargo:rerun-if-changed={source}");
     }
@@ -38,4 +42,7 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=UserNotifications");
     println!("cargo:rustc-link-lib=framework=Foundation");
     println!("cargo:rustc-link-lib=framework=Carbon");
+    println!("cargo:rustc-link-lib=framework=AppKit");
+    println!("cargo:rustc-link-lib=framework=CoreVideo");
+    println!("cargo:rustc-link-lib=framework=CoreGraphics");
 }

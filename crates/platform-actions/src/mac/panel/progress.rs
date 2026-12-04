@@ -1,15 +1,9 @@
 use super::NSTextField;
-use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send,
-    rc::Retained,
-    sel,
-};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send, rc::Retained};
 use objc2_app_kit::{
     NSBezierPath, NSColor, NSFont, NSGradient, NSGraphicsContext, NSTextAlignment, NSView,
 };
-use objc2_foundation::{
-    NSPoint, NSRect, NSSize, NSString, NSTimer, ns_string,
-};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
 use std::{
     cell::{Cell, RefCell},
     time::Instant,
@@ -25,7 +19,6 @@ struct Paint {
 
 struct TrackState {
     paint: Cell<Paint>,
-    timer: RefCell<Option<Retained<NSTimer>>>,
     epoch: Instant,
 }
 
@@ -36,15 +29,6 @@ define_class!(
     struct Track;
 
     impl Track {
-        #[unsafe(method(utterlaneProgressFrame:))]
-        fn frame(&self, _: &NSTimer) {
-            if self.is_presented() {
-                self.setNeedsDisplay(true);
-            } else {
-                self.refresh_animation();
-            }
-        }
-
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _: NSRect) {
             let paint = self.ivars().paint.get();
@@ -76,62 +60,25 @@ define_class!(
                 colors[1].setFill();
                 NSBezierPath::fillRect(fill);
             }
-            let phase = if self.ivars().timer.borrow().is_some() {
-                (self.ivars().epoch.elapsed().as_secs_f64() / 1.85).fract() * 12.
-            } else {
-                0.
-            };
-            let stripes = NSBezierPath::bezierPath();
-            let mut x = phase - 24.;
-            while x < width {
-                stripes.moveToPoint(NSPoint::new(x, 0.));
-                stripes.lineToPoint(NSPoint::new(x + 18., HEIGHT));
-                x += 12.;
+            if paint.fraction.is_some_and(|fraction| fraction > 0. && fraction < 1.) {
+                let phase = (self.ivars().epoch.elapsed().as_secs_f64() / 1.85).fract() * 12.;
+                let stripes = NSBezierPath::bezierPath();
+                let mut x = phase - 24.;
+                while x < width {
+                    stripes.moveToPoint(NSPoint::new(x, 0.));
+                    stripes.lineToPoint(NSPoint::new(x + 18., HEIGHT));
+                    x += 12.;
+                }
+                stripes.setLineWidth(2.5);
+                rgb(0xffffff, 0.16).setStroke();
+                stripes.stroke();
             }
-            stripes.setLineWidth(2.5);
-            rgb(0xffffff, 0.16).setStroke();
-            stripes.stroke();
             NSGraphicsContext::restoreGraphicsState_class();
         }
     }
 );
 
-impl Track {
-    fn is_presented(&self) -> bool {
-        !self.isHidden() && self.window().is_some_and(|window| window.isVisible())
-    }
-
-    fn refresh_animation(&self) {
-        let moving = self.is_presented()
-            && self
-                .ivars()
-                .paint
-                .get()
-                .fraction
-                .is_some_and(|fraction| fraction > 0. && fraction < 1.);
-        let mut timer = self.ivars().timer.borrow_mut();
-        if moving == timer.is_some() {
-            return;
-        }
-        if moving {
-            // The timer invokes this track's one-argument selector on the main run loop. It never posts an Iced message.
-            *timer = Some(unsafe {
-                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                    0.033,
-                    self,
-                    sel!(utterlaneProgressFrame:),
-                    None,
-                    true,
-                )
-            });
-        } else if let Some(timer) = timer.take() {
-            timer.invalidate();
-        }
-        self.setNeedsDisplay(true);
-    }
-}
-
-fn rgb(hex: u32, alpha: f64) -> Retained<NSColor> {
+pub(super) fn rgb(hex: u32, alpha: f64) -> Retained<NSColor> {
     let channel = |shift| f64::from((hex >> shift) & 255_u32) / 255.;
     NSColor::colorWithSRGBRed_green_blue_alpha(channel(16), channel(8), channel(0), alpha)
 }
@@ -141,6 +88,7 @@ pub(super) struct Progress {
     title: Retained<NSTextField>,
     eta: Retained<NSTextField>,
     labels: RefCell<(String, String)>,
+    active: Cell<bool>,
 }
 
 impl Progress {
@@ -148,7 +96,6 @@ impl Progress {
         let track: Retained<Track> = unsafe {
             msg_send![super(mtm.alloc::<Track>().set_ivars(TrackState {
                 paint: Cell::default(),
-                timer: RefCell::default(),
                 epoch: Instant::now(),
             })),
                 initWithFrame: NSRect::ZERO]
@@ -165,31 +112,63 @@ impl Progress {
             title,
             eta,
             labels: RefCell::default(),
+            active: Cell::new(false),
         }
     }
 
     pub(super) fn visible(&self) -> bool {
-        !self.track.isHidden()
+        self.active.get()
     }
 
-    pub(super) fn refresh_animation(&self) {
-        self.track.refresh_animation();
+    pub(super) fn show_track(&self, show: bool) {
+        self.track.setHidden(!show);
+    }
+
+    pub(super) fn moving(&self) -> bool {
+        self.visible()
+            && !self.track.isHidden()
+            && self
+                .track
+                .ivars()
+                .paint
+                .get()
+                .fraction
+                .is_some_and(|fraction| fraction > 0. && fraction < 1.)
+    }
+
+    pub(super) fn frame(&self) {
+        self.track.setNeedsDisplay(true);
     }
 
     pub(super) fn set(&self, fraction: Option<f64>, labels: Option<(&str, &str)>, dark: bool) {
-        self.track.setHidden(labels.is_none());
+        let active = labels.is_some();
+        let changed_visibility = self.active.replace(active) != active;
+        if !active && changed_visibility {
+            self.show_track(false);
+        }
         if let Some((normal, compact)) = labels {
             let paint = Paint { fraction, dark };
-            if self.track.ivars().paint.replace(paint) != paint {
+            let previous = self.track.ivars().paint.replace(paint);
+            if previous != paint || changed_visibility {
                 self.track.setNeedsDisplay(true);
             }
+            if previous.fraction != fraction || changed_visibility {
+                unsafe {
+                    super::utterlane_hud_progress_ax(&self.track, fraction.unwrap_or(-1.));
+                }
+            }
             let mut labels = self.labels.borrow_mut();
-            normal.clone_into(&mut labels.0);
-            compact.clone_into(&mut labels.1);
-            drop(labels);
-            self.layout_labels();
+            if labels.0 != normal
+                || labels.1 != compact
+                || previous.dark != dark
+                || changed_visibility
+            {
+                normal.clone_into(&mut labels.0);
+                compact.clone_into(&mut labels.1);
+                drop(labels);
+                self.layout_labels();
+            }
         }
-        self.refresh_animation();
     }
 
     pub(super) fn set_frame(&self, frame: NSRect) {
@@ -238,14 +217,5 @@ impl Progress {
             NSPoint::new(inset + title_width, 4.),
             NSSize::new((width - 2. * inset - title_width).max(0.), 18.),
         ));
-    }
-}
-
-impl Drop for Progress {
-    fn drop(&mut self) {
-        // Stop the timer; it retains its target.
-        if let Some(timer) = self.track.ivars().timer.borrow_mut().take() {
-            timer.invalidate();
-        }
     }
 }

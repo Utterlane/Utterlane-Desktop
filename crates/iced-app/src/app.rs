@@ -1252,6 +1252,8 @@ impl App {
             .is_some_and(|r| r.tx.send(Request::Quit).is_ok())
         {
             self.quitting = true;
+            #[cfg(target_os = "macos")]
+            if let Some(hud) = &self.mac_hud { hud.hide(); }
             if show_workspace {
                 self.workspace.notice = "Closing · preserving audio and finishing active work".into();
                 self.restore()
@@ -1472,6 +1474,13 @@ impl App {
             }
             Update::CaptureGeneration(generation) => {
                 if self.capture_generation != generation {
+                    #[cfg(target_os = "macos")]
+                    {
+                        // Capture state and meter batches are separate messages. Keep the HUD blank until the new take publishes its own samples.
+                        self.levels.clear();
+                        self.meter_sequence = 0;
+                        self.warning = None;
+                    }
                     self.capture_generation = generation;
                     self.clear_discard_prompt();
                 }
@@ -1751,7 +1760,12 @@ impl App {
         match event {
             Intent::Restore => return self.restore(),
             Intent::ShowHud => return self.open_hud(false),
-            Intent::KeyboardControl => return self.enter_hud_keyboard_control(),
+            Intent::KeyboardControl => {
+                #[cfg(target_os = "macos")]
+                return self.mac_keyboard_control();
+                #[cfg(not(target_os = "macos"))]
+                return self.enter_hud_keyboard_control();
+            }
             Intent::ToggleRecording => self.send(Request::Toggle),
             Intent::Notes => self.send(Request::Notes),
             Intent::Recents => return self.open_picker(true, None),
@@ -1787,6 +1801,9 @@ impl App {
             let _ = self.update(Message::ModelProgress(p));
         }
         let Some(runtime) = &self.runtime else {
+            #[cfg(target_os = "macos")]
+            return Task::batch(self.mac_panel_updates());
+            #[cfg(not(target_os = "macos"))]
             return self.sync_hud();
         };
         let mut updates = Vec::new();
@@ -1822,7 +1839,8 @@ impl App {
             self.workspace.notice =
                 "Workspace service stopped. Reopen to inspect saved audio.".into();
             #[cfg(target_os = "macos")]
-            self.sync_mac_hud_presentation(false);
+            return Task::batch(self.mac_panel_updates());
+            #[cfg(not(target_os = "macos"))]
             return self.sync_hud();
         }
         let mut tasks: Vec<_> = updates.into_iter().map(|u| self.service_event(u)).collect();
@@ -2152,6 +2170,8 @@ impl App {
         let prior_hud_scale = matches!(&message, Message::Preferences(_)).then(|| self.prefs.hud_scale());
         #[cfg(target_os = "macos")]
         let prior_dark = self.dark();
+        #[cfg(target_os = "macos")]
+        let prior_collapse = self.prefs.collapse_hud();
         match message {
             Message::Idle => {}
             Message::MainOpened(options) => {
@@ -2770,14 +2790,13 @@ impl App {
         if prior_hud_scale.is_some_and(|prior| prior != self.prefs.hud_scale()) {
             #[cfg(target_os = "macos")]
             {
-                self.sync_mac_hud_scale();
                 return Task::done(Message::Tick);
             }
             #[cfg(not(target_os = "macos"))]
             return self.sync_hud();
         }
         #[cfg(target_os = "macos")]
-        if prior_dark != self.dark() {
+        if prior_dark != self.dark() || prior_collapse != self.prefs.collapse_hud() {
             return Task::done(Message::Tick);
         }
         Task::none()
