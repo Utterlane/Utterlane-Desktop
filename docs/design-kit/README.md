@@ -153,6 +153,8 @@ While imported files are waiting or being transcribed, place a compact **Backgro
 
 In Imports, label a file **Queued** before it starts. Show a bar and decoded percentage when the decoder supplies a total, and **Finishing…** after all measured work while the result commits. If only processed audio time is known, show that duration; use **Progress unavailable** while no useful measurement is available. Progress belongs to the file's active job and disappears when the job completes or fails.
 
+Offer **Cancel** for each queued or running import. Show **Cancelling…** until a running worker exits; if a result commits first, keep it under **Open result**. Otherwise show **Cancelled** with an explicit **Retry** action for that job. Cancelling leaves the original and neighboring jobs untouched.
+
 **Settings → General → Background transcription** defaults to one parallel file job. Allow up to eight as a deliberate choice; several jobs may load separate model copies. While a live take is active or finishing, wait to start other imports and show **Yielding to live transcription** on in-flight files as they yield at a decoder boundary. Their last genuine measurement remains visible.
 
 **Settings → Engine** separates CrispASR CPU threads from processors (decoder instances per request). Both default to **Auto**, which preserves the backend's defaults. Explicit CPU threads apply to the bundled resident decoder too. Multiple processors need the CrispASR CLI and can increase memory use; this is separate from the number of parallel files.

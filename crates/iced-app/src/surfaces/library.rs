@@ -580,11 +580,13 @@ pub fn imports(app: &App) -> Element<'_, Message> {
     ].spacing(12));
     let mut jobs = Column::new().width(Fill).spacing(8);
     let mut count = 0;
+    let mut cancelling = false;
     for (id, name, stage) in &app.queue {
         if id.starts_with("take-") {
             continue;
         }
         count += 1;
+        cancelling |= stage == "Cancelling…";
         let action = if stage.starts_with("Completed") {
             command(
                 "Open result",
@@ -592,14 +594,16 @@ pub fn imports(app: &App) -> Element<'_, Message> {
                 (stage != "Completed · no retained result")
                     .then(|| Message::OpenQueued(id.clone())),
             )
-        } else {
+        } else if matches!(stage.as_str(), "Queued" | "Transcribing locally" | "Yielding to live transcription") {
+            command("Cancel", WorkspaceLook::Command, Some(Message::CancelImport(id.clone())))
+        } else if stage.starts_with("Pending") || stage.starts_with("Cancelled") {
             command(
                 "Retry",
                 WorkspaceLook::Command,
-                stage
-                    .starts_with("Pending")
-                    .then(|| Message::Retry(id.clone())),
+                Some(Message::Retry(id.clone())),
             )
+        } else {
+            space().width(0).into()
         };
         let mut description = column![
             strong(name.as_str(), 15.).wrapping(text::Wrapping::WordOrGlyph),
@@ -647,7 +651,9 @@ pub fn imports(app: &App) -> Element<'_, Message> {
         ));
     }
     let remaining = app.workspace.imports_remaining;
-    let status = if remaining == 0 {
+    let status = if remaining == 0 && cancelling {
+        "Cancelling…".to_owned()
+    } else if remaining == 0 {
         "Ready".to_owned()
     } else {
         format!("{remaining} remaining")

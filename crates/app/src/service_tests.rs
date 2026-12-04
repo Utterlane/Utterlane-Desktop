@@ -1556,6 +1556,68 @@ fn idle_import_expiry_survives_a_damaged_publication_receipt() {
 }
 
 #[test]
+fn import_cancel_is_job_bound_and_retry_is_explicit_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (selection, _owner) = service::shutdown_tests::synthetic_selection(root);
+    Settings { engine: Some(selection.executable.clone()), model: Some(selection.model.clone()), ..Default::default() }.save(root).unwrap();
+    let mut sink = PcmSink::new(root, "import-fixture").unwrap();
+    sink.accept(InputFormat { channels: 1, sample_rate: 16000 }, &[123; 32]).unwrap();
+    sink.finish().unwrap();
+    let files = ["running.wav", "cancel-queued.wav", "sibling.wav"].map(|name| root.join(name));
+    for path in &files {
+        recording::export_wav(root, "import-fixture", path).unwrap();
+    }
+    let original = fs::read(&files[0]).unwrap();
+    let store = JobStore::open(root).unwrap();
+    let jobs = files.each_ref().map(|path| store.enqueue_file(path, &selection).unwrap());
+    let [running, queued, sibling] = jobs.each_ref().map(|job| job.id.as_str());
+
+    let session = Session::open(root);
+    session.until(|update| matches!(update, Update::Ready));
+    session.tx.send(Request::RetryJob(running.into())).unwrap();
+    let _witness = service::shutdown_tests::started_child(&selection.model, None).unwrap();
+    for id in [queued, sibling] {
+        session.tx.send(Request::RetryJob(id.into())).unwrap();
+    }
+    session.until(|update| matches!(update, Update::Catalog { queue, .. } if
+        [queued, sibling].iter().all(|id| queue.iter().any(|row| row.0 == *id && row.2 == "Queued"))
+    ));
+    session.tx.send(Request::CancelImport(queued.into())).unwrap();
+    session.until(|update| matches!(update, Update::Catalog { queue, .. } if
+        queue.iter().any(|row| row.0 == queued && row.2.starts_with("Cancelled"))
+        && queue.iter().any(|row| row.0 == running && row.2 == "Transcribing locally")
+    ));
+    fs::write(selection.model.with_extension("allow"), []).unwrap();
+    session.tx.send(Request::CancelImport(running.into())).unwrap();
+    session.until(|update| matches!(update, Update::Catalog { completed, queue } if
+        completed.iter().any(|row| row.0 == sibling)
+        && [queued, running].iter().all(|id| queue.iter().any(|row| row.0 == *id && row.2.starts_with("Cancelled")))
+    ));
+    session.tx.send(Request::CancelImport(sibling.into())).unwrap();
+    assert_eq!(store.result(sibling).unwrap().unwrap().corrected, "synthetic recovery");
+    for id in [queued, running] {
+        assert!(store.result(id).unwrap().is_none());
+    }
+    drop(session);
+
+    let reopened = Session::open(root);
+    reopened.until(|update| matches!(update, Update::Ready));
+    assert_eq!(store.result(sibling).unwrap().unwrap().corrected, "synthetic recovery");
+    reopened.tx.send(Request::Import(vec![files[1].clone(), files[1].clone()])).unwrap();
+    reopened.until(|update| matches!(update, Update::SkippedImports(reasons) if reasons.len() == 1 && reasons[0].contains("Retry")));
+    assert_eq!(store.list().unwrap().len(), 3);
+    assert!(store.get(queued).unwrap().import_cancelled);
+    reopened.tx.send(Request::RetryJob(queued.into())).unwrap();
+    reopened.until(|update| matches!(update, Update::Catalog { completed, .. } if completed.iter().any(|row| row.0 == queued)));
+    assert!(store.get(running).unwrap().import_cancelled);
+    assert_eq!(store.result(queued).unwrap().unwrap().corrected, "synthetic recovery");
+    for path in files {
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
+}
+
+#[test]
 fn reimport_retries_pending_file_once_and_preserves_audio_after_engine_failure() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

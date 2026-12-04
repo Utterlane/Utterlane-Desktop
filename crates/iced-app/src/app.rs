@@ -525,6 +525,7 @@ pub enum Message {
     SkippedImportPage(usize),
     CopyText(String),
     Retry(String),
+    CancelImport(String),
     RecoveryReview,
     RecoveryTranscribe(String),
     RecoverSession(String),
@@ -3210,6 +3211,7 @@ impl App {
                     });
             }
             Message::Retry(id) => self.send(Request::RetryJob(id)),
+            Message::CancelImport(id) => self.send(Request::CancelImport(id)),
             Message::RecoveryReview => self.send(Request::Review),
             Message::RecoveryTranscribe(id) => {
                 if self.recovery.actionable(&id) && self.recovery.can_transcribe {

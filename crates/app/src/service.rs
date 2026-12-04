@@ -6,7 +6,7 @@ mod stream_text;
 mod overlap;
 mod queue;
 #[cfg(test)]
-mod shutdown_tests;
+pub(crate) mod shutdown_tests;
 use crate::{
     history::{self, Entry, ReadRequest},
     recovery::RecoveryList,
@@ -144,6 +144,7 @@ pub enum Request {
     RemoveWord(String),
     Import(Vec<PathBuf>),
     Imported(io::Result<(Vec<Job>, Vec<String>)>),
+    CancelImport(String),
     Open(String),
     OpenQueued(String),
     CopyQueued(String),
@@ -734,6 +735,7 @@ pub(crate) fn run_with_platform(
         searches: BTreeMap::new(),
         waiting: VecDeque::new(),
         running: BTreeMap::new(),
+        import_runs: BTreeMap::new(),
         live_jobs: BTreeSet::new(),
         background_paused: Arc::new(AtomicBool::new(false)),
         failures: BTreeMap::new(),
@@ -763,6 +765,9 @@ pub(crate) fn run_with_platform(
     let _ = service.archive_shutdown.set(Instant::now() + Duration::from_secs(3));
     // No more ticks may dispatch queued ASR. Cancel probes, final recognition and speaker inference before joining; pending manifests and capture journals remain recoverable.
     service.recognition.cancel();
+    for run in service.import_runs.values() {
+        run.cancel.cancel();
+    }
     for request in std::mem::take(&mut service.job_speakers).into_values()
         .chain(service.label_queue.drain(..).map(|(_, request)| request))
     {
@@ -787,8 +792,13 @@ pub(crate) fn run_with_platform(
     }
     service.worker_completions();
     for (id, worker) in std::mem::take(&mut service.running) {
-        if let Ok(Ok(result)) = worker.join() && !service.session_retries.contains_key(&id) {
-            service.finish_transcription(id, result, false);
+        let cancelled = service.import_runs.remove(&id).is_some_and(|run| run.user_cancelled);
+        match worker.join() {
+            Ok(Ok(result)) if !service.session_retries.contains_key(&id) => {
+                service.finish_transcription(id, result, false);
+            }
+            _ if cancelled => service.finish_import_cancellation(&id),
+            _ => {}
         }
     }
     for worker in service.helpers.drain(..) {
@@ -907,12 +917,18 @@ struct Service {
     searches: BTreeMap<u64, Weak<AtomicBool>>,
     waiting: VecDeque<String>,
     running: BTreeMap<String, JoinHandle<io::Result<transcription::JobResult>>>,
+    import_runs: BTreeMap<String, ImportRun>,
     live_jobs: BTreeSet<String>,
     background_paused: Arc<AtomicBool>,
     failures: BTreeMap<String, String>,
     helpers: Vec<JoinHandle<()>>,
     configuring: bool,
-    importing: Option<RetentionPolicy>,
+    importing: Option<(RetentionPolicy, EngineSelection)>,
+}
+
+struct ImportRun {
+    cancel: local_asr::Cancellation,
+    user_cancelled: bool,
 }
 
 enum Capture {
@@ -2072,6 +2088,10 @@ impl Service {
                         (false, false) => "Completed · no retained result".into(),
                     },
                 }
+            } else if self.import_runs.get(id).is_some_and(|run| run.user_cancelled) {
+                "Cancelling…".into()
+            } else if job.import_cancelled {
+                "Cancelled · Retry to resume".into()
             } else if job.status == JobStatus::DamagedResult
                 && matches!(job.source, JobSource::File(_))
                 && self.managed.contains_key(id)
@@ -2443,9 +2463,16 @@ impl Service {
         };
         self.queue(job, &cfg)
     }
-    fn queue(&mut self, mut job: Job, cfg: &EngineSelection) -> io::Result<()> {
+    fn queue(&mut self, job: Job, cfg: &EngineSelection) -> io::Result<()> {
+        self.queue_job(job, cfg, false)
+    }
+
+    fn queue_job(&mut self, mut job: Job, cfg: &EngineSelection, explicit_retry: bool) -> io::Result<()> {
         if self.busy(&job.id) {
             return Ok(());
+        }
+        if job.import_cancelled && !explicit_retry {
+            return Err(problem("This import was cancelled. Use Retry to resume it."));
         }
         if job.status != JobStatus::Completed {
             let mut selection = cfg.clone();
@@ -2455,11 +2482,51 @@ impl Service {
             if job.selection != selection {
                 job = self.store()?.reselect(&job.id, &selection)?;
             }
-            self.waiting.push_back(job.id.clone());
+            if job.import_cancelled {
+                job = self.store()?.set_import_cancelled(&job.id, false)?;
+            }
+            if job.status != JobStatus::Completed {
+                self.waiting.push_back(job.id.clone());
+            }
         }
         self.failures.remove(&job.id);
         self.remember_job(job);
         Ok(())
+    }
+
+    fn finish_import_cancellation(&mut self, id: &str) {
+        self.retry_policies.remove(id);
+        match self.store().and_then(|store| store.set_import_cancelled(id, true)) {
+            Ok(job) => {
+                self.failures.remove(id);
+                self.remember_job(job);
+            }
+            Err(error) => {
+                if let Some(job) = self.catalog.get_mut(id) {
+                    // This attempt is stopped even if storage could not save the choice across a restart.
+                    job.import_cancelled = true;
+                }
+                self.failures.insert(id.into(), format!("Could not save cancellation: {error}"));
+                self.notice(format!("Import stopped, but its cancellation could not be saved: {error}"));
+            }
+        }
+    }
+
+    fn cancel_import(&mut self, id: &str) {
+        if !self.catalog.get(id).is_some_and(|job| matches!(job.source, JobSource::File(_))) {
+            return;
+        }
+        if let Some(run) = self.import_runs.get_mut(id) {
+            if !run.user_cancelled {
+                run.user_cancelled = true;
+                run.cancel.cancel();
+                self.publish_catalog();
+            }
+        } else if let Some(index) = self.waiting.iter().position(|waiting| waiting == id) {
+            self.waiting.remove(index);
+            self.finish_import_cancellation(id);
+            self.publish_catalog();
+        }
     }
     fn stop(&mut self, transcribe: bool) -> io::Result<()> {
         self.stop_capture(transcribe, false)
@@ -2878,6 +2945,7 @@ impl Service {
         }
         while let Some(id) = self.running.iter().find_map(|(id, worker)| worker.is_finished().then(|| id.clone())) {
             let w = self.running.remove(&id).expect("finished worker");
+            let cancelled_import = self.import_runs.remove(&id).is_some_and(|run| run.user_cancelled);
             let live = self.live_jobs.remove(&id);
             if live {
                 self.history_entries = None;
@@ -2914,6 +2982,7 @@ impl Service {
                     let _ = live;
                     self.finish_transcription(id, result, true);
                 }
+                Err(_) if cancelled_import => self.finish_import_cancellation(&id),
                 Err(e) => {
                     if id.starts_with("file-") {
                         self.refresh_import_expiry(&id, history::now());
@@ -2941,10 +3010,15 @@ impl Service {
             |id| self.live_jobs.contains(id),
         ) {
             let retry_policy = self.retry_policies.remove(&id);
+            let import = self.catalog.get(&id).filter(|job| matches!(job.source, JobSource::File(_)))
+                .map(|_| ImportRun { cancel: local_asr::Cancellation::default(), user_cancelled: false });
             let started = Vocabulary::new(&self.settings.vocabulary)
                 .map_err(io::Error::other)
                 .and_then(|v| {
                     let mut store = self.store()?.clone();
+                    if let Some(import) = &import {
+                        store = store.with_cancellation(import.cancel.clone());
+                    }
                     if let Some(SpeakerRequest::Automatic { live: Some(speaker), .. }) = self.job_speakers.get(&id) {
                         store = store.with_live_speaker_proof(speaker.proof());
                     }
@@ -2989,7 +3063,12 @@ impl Service {
                     }
                 });
             match started {
-                Ok(worker) => { self.running.insert(id, worker); }
+                Ok(worker) => {
+                    if let Some(import) = import {
+                        self.import_runs.insert(id.clone(), import);
+                    }
+                    self.running.insert(id, worker);
+                }
                 Err(e) => {
                     self.live_jobs.remove(&id);
                     #[cfg(any(test, feature = "workspace-ui"))]
@@ -3793,7 +3872,7 @@ impl Service {
                 let store = self.store()?.clone();
                 let policy = self.settings.retention_policy();
                 let tx = self.tx.clone();
-                self.importing = Some(policy);
+                self.importing = Some((policy, cfg.clone()));
                 self.notice("Inspecting local audio files…");
                 self.helpers.push(thread::spawn(move || {
                     let mut queued = vec![];
@@ -3817,9 +3896,6 @@ impl Service {
                                 for file in discovery.files {
                                     if seen.insert(file.clone()) {
                                         let job = match pending.get(&file) {
-                                            Some(job) if job.selection != cfg => {
-                                                store.reselect(&job.id, &cfg)
-                                            }
                                             Some(job) => Ok(job.clone()),
                                             None => store.enqueue_discovered_with_retention(
                                                 &file, &cfg, policy,
@@ -3841,17 +3917,24 @@ impl Service {
                 }));
             }
             Request::Imported(result) => {
-                let policy = self.importing.take();
-                let (jobs, skipped) = result?;
-                let count = jobs.len();
+                let Some((policy, cfg)) = self.importing.take() else { return Ok(()) };
+                let (jobs, mut skipped) = result?;
+                let mut count = 0;
                 for job in jobs {
-                    let cfg = job.selection.clone();
-                    if job.status != JobStatus::Completed
-                        && let Some(policy) = policy
-                    {
-                        self.retry_policies.insert(job.id.clone(), policy);
+                    let id = job.id.clone();
+                    // Discovery can finish after a cancellation, retry or publication for the same job. The controller's newer state takes precedence.
+                    let job = self.catalog.get(&id).cloned().unwrap_or(job);
+                    if self.busy(&id) || job.status == JobStatus::Completed {
+                        continue;
                     }
-                    self.queue(job, &cfg)?;
+                    let title = source_title(&job);
+                    match self.queue(job, &cfg) {
+                        Ok(()) => {
+                            self.retry_policies.insert(id, policy);
+                            count += 1;
+                        }
+                        Err(error) => skipped.push(format!("{title}: {error}")),
+                    }
                 }
                 self.publish_catalog();
                 let notice = format!("{count} audio files queued; {} skipped.", skipped.len());
@@ -3861,6 +3944,7 @@ impl Service {
                 let notice = if skipped.is_empty() { notice } else { format!("{notice}\n{}", skipped.join("\n")) };
                 self.notice(notice);
             }
+            Request::CancelImport(id) => self.cancel_import(&id),
             Request::Open(id) | Request::OpenQueued(id) => {
                 if queued_result && self.delivery.joined_groups.contains_key(&id) {
                     let text = self.text_for_action(&id, true)?;
@@ -4028,14 +4112,17 @@ impl Service {
                 self.publish_recovery();
             }
             Request::RetryJob(id) => {
-                let job = self.store()?.get(&id)?;
-                if !self.busy(&id) && job.status != JobStatus::Completed {
-                    self.retry_policies.insert(id.clone(), self.settings.retention_policy());
+                if self.busy(&id) {
+                    return Ok(());
                 }
+                let job = self.store()?.get(&id)?;
                 let cfg = self
                     .selection()
                     .ok_or_else(|| problem("Choose a compatible local model to retry."))?;
-                self.queue(job, &cfg)?;
+                self.queue_job(job, &cfg, true)?;
+                if self.waiting.contains(&id) {
+                    self.retry_policies.insert(id, self.settings.retention_policy());
+                }
                 self.publish_catalog();
                 self.publish_recovery();
             }
