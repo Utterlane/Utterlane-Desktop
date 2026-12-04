@@ -145,10 +145,15 @@ fn append(
         {
             return Err(conflict());
         }
-        if let Some(original) = saved.original
-            && stamp(&mut file, original.len)? != original
-        {
-            return Err(conflict());
+        match (saved.original, allowed) {
+            (Some(original), _) if stamp(&mut file, original.len)? != original => {
+                return Err(conflict());
+            }
+            (None, Some(allowed)) if !allowed.contains(&stamp(&mut file, saved.offset)?) => {
+                // A managed legacy intent omitted the prefix stamp. Its saved suffix alone cannot rule out edits earlier in the notebook.
+                return Err(conflict());
+            }
+            _ => {}
         }
         saved
     } else {
@@ -432,6 +437,42 @@ fn staged_entry(dir: &Path) -> io::Result<Option<String>> {
     }
 }
 
+/// Checkpoint a text-off result before its job completion becomes durable. The selected Notes plan is the authority for this separate private copy.
+pub(crate) fn stage_for_delivery(root: &Path, id: &str, transcript: &str) -> io::Result<()> {
+    let dir = directory(root, id)?;
+    let plan = match load_plan(&dir, id) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        plan => plan?,
+    };
+    if plan.unverified_notebook || transcript.trim().is_empty() {
+        return Ok(());
+    }
+    // This stage only touches the same take, so a notebook write for another take need not delay the checkpoint.
+    let _take_lock = lock(&dir)?;
+    if terminal(&dir)?.is_none() {
+        let _ = stage_entry(&dir, &plan, || Ok(transcript))?;
+    }
+    Ok(())
+}
+
+fn stage_entry<S: AsRef<str>>(
+    dir: &Path,
+    plan: &Plan,
+    transcript: impl FnOnce() -> io::Result<S>,
+) -> io::Result<String> {
+    if let Some(body) = staged_entry(dir)? {
+        return Ok(body);
+    }
+    let source = transcript()?;
+    let source = source.as_ref();
+    if source.is_empty() {
+        return Err(invalid("No committed text to deliver"));
+    }
+    let body = format!("{}{source}", plan.prefix);
+    publish(dir, "body.json", &body)?;
+    Ok(body)
+}
+
 /// Use the frozen entry, or format still-available text using the same capture-start plan. Never read the notebook to display an entry.
 pub fn prepared_entry(
     root: &Path,
@@ -567,6 +608,7 @@ pub fn text(root: &Path, id: &str) -> io::Result<String> {
     let dir = directory(root, id)?;
     let _lock = lock(root)?;
     load_plan(&dir, id)?;
+    let _take_lock = lock(&dir)?;
     if let Some(state) = terminal(&dir)? {
         clear_retry_files(&dir)?;
         return Err(invalid(match state {
@@ -601,6 +643,7 @@ pub fn deliver_take_using<S: AsRef<str>>(
     let dir = directory(root, id)?;
     let _lock = lock(root)?;
     let plan = load_plan(&dir, id)?;
+    let _take_lock = lock(&dir)?;
     if let Some(state) = terminal(&dir)? {
         clear_retry_files(&dir)?;
         let Terminal::Delivered(completed) = state else {
@@ -614,20 +657,7 @@ pub fn deliver_take_using<S: AsRef<str>>(
     if plan.unverified_notebook {
         return Err(invalid("The selected notebook was unavailable when recording started. Save or copy the prepared entry."));
     }
-    let body: String = match load(dir.join("body.json")) {
-        Ok(saved) => saved,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let source = transcript()?;
-            let source = source.as_ref();
-            if source.is_empty() {
-                return Err(invalid("No committed text to deliver"));
-            }
-            let body = format!("{}{source}", plan.prefix);
-            publish(&dir, "body.json", &body)?;
-            body
-        }
-        Err(e) => return Err(e),
-    };
+    let body = stage_entry(&dir, &plan, transcript)?;
     if dir.join("skipped.json").try_exists()? {
         return Err(invalid("Delivery was explicitly skipped; use notes text"));
     }
@@ -724,6 +754,7 @@ pub fn discard(root: &Path, id: &str) -> io::Result<()> {
     let dir = directory(root, id)?;
     let _lock = lock(root)?;
     load_plan(&dir, id)?;
+    let _take_lock = lock(&dir)?;
     if terminal(&dir)?.is_none() {
         publish(&dir, "discarded.json", &true)?;
     }
@@ -735,6 +766,7 @@ pub fn cleanup_confirmed(root: &Path, id: &str) -> io::Result<bool> {
     let dir = directory(root, id)?;
     let _lock = lock(root)?;
     load_plan(&dir, id)?;
+    let _take_lock = lock(&dir)?;
     if terminal(&dir)?.is_none() {
         return Ok(false);
     }

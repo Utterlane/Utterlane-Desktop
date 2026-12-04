@@ -1299,6 +1299,8 @@ fn unavailable_note_reopens_under_the_same_id_and_retries_without_history() {
     retention::publish_result(root, &job, policy, crate::history::now(), &JobResult {
         raw: "Exact text".into(), corrected: "Exact text".into(), recovery_warning: None,
     }).unwrap();
+    assert!(notes::delivery_state(root, id).unwrap().has_staged_entry);
+    assert_eq!(fs::read(&notebook).unwrap(), b"Earlier\nUnrelated entry");
     fs::rename(&notebook, &moved).unwrap();
     assert!(notes::deliver_take(root, id, Some("Exact text")).is_err());
     let prepared = "## Entry\nExact text";
@@ -1318,6 +1320,8 @@ fn unavailable_note_reopens_under_the_same_id_and_retries_without_history() {
     assert_eq!(fs::read_to_string(&export).unwrap(), prepared);
     fs::rename(&moved, &notebook).unwrap();
     s.tx.send(Request::DeliverNote(job.clone())).unwrap();
+    s.until(|u| matches!(u, Update::NotesResults(rows) if rows.iter().any(|row|
+        row.id == job && row.state == notes::DeliveryState::Pending && row.busy)));
     s.until(|u| matches!(u, Update::NotesResults(rows) if rows.iter().any(|row|
         row.id == job && row.state == notes::DeliveryState::Confirmed)));
     s.tx.send(Request::OpenNote { id: job.clone(), request_id: 18 }).unwrap();

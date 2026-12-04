@@ -9,7 +9,7 @@ pub use library::{advance_recents, detail, focus_recents, imports, note_detail, 
 #[cfg(test)]
 mod keyboard_tests;
 #[cfg(test)]
-pub(crate) use keyboard_tests::{check_selectable_path, surface_words};
+pub(crate) use keyboard_tests::{check_selectable_text, surface_words};
 
 pub(crate) const RECOVERY_KEEP_ID: &str = "recovery-keep-take";
 

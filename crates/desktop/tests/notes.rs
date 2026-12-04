@@ -83,6 +83,27 @@ fn retry_recognizes_a_complete_unconfirmed_append_and_preserves_a_later_entry() 
 }
 
 #[test]
+fn legacy_managed_retry_checks_for_an_edit_before_the_saved_boundary() {
+    let root = tempdir().unwrap();
+    let book = root.path().join("notebook.md");
+    let original = "a".repeat(5000);
+    fs::write(&book, &original).unwrap();
+    let prefs = NotesPreferences::selected(Destination::Notebook(book.clone()), "".into(), "\n".into()).unwrap();
+    notes::prepare(root.path(), "notes-a", std::time::SystemTime::now(), &prefs).unwrap();
+    let dir = root.path().join("notes/note-notes-a");
+    fs::write(dir.join("body.json"), r#""New entry""#).unwrap();
+    fs::write(dir.join("markdown-delivery.json"), serde_json::json!({
+        "destination": book.canonicalize().unwrap(), "offset": original.len(),
+        "preceding": original.as_bytes()[904..], "addition": "\nNew entry",
+    }).to_string()).unwrap();
+    let edited = format!("b{}", &original[1..]);
+    fs::write(&book, &edited).unwrap();
+    assert!(notes::deliver_take(root.path(), "notes-a", None).is_err());
+    assert_eq!(fs::read_to_string(&book).unwrap(), edited);
+    assert!(notes::delivery_state(root.path(), "notes-a").unwrap().has_staged_entry);
+}
+
+#[test]
 fn startup_scrubs_only_matching_direct_retry_without_needing_the_notebook() {
     let root = tempdir().unwrap();
     let external = tempdir().unwrap();

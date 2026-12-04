@@ -105,7 +105,7 @@ fn notes_retry_uses_the_open_result_id_and_is_disabled_while_pending() {
     for busy in [false, true] {
         result.busy = busy;
         let mut surface = Surface::at_size(
-            library::note_detail(&result, "## Prepared\nPrivate text"),
+            library::note_detail(&result, "## Prepared\nPrivate text", false),
             Size::new(440., 560.),
         );
         let mut retry = false;
@@ -119,6 +119,10 @@ fn notes_retry_uses_the_open_result_id_and_is_disabled_while_pending() {
             }
         }
         assert_eq!(retry, !busy);
+    }
+    let prepared = "## Prepared\nPrivate text";
+    for dark in [false, true] {
+        check_selectable_text(library::note_detail(&result, prepared, false), prepared, dark);
     }
 }
 
@@ -205,8 +209,8 @@ fn settings_storage_is_reachable_by_keyboard() {
     panic!("Tab could not reach Settings → Storage & privacy");
 }
 
-/// Tab through the real detail controls and select/copy into an in-process clipboard. The keyboard shortcut must copy the complete path independently of the words in the transcript editor.
-pub(crate) fn check_selectable_path(view: Element<'_, Message>, path: &str, dark: bool) {
+/// Tab through the actual detail controls and copy the complete expected value into an in-process clipboard.
+pub(crate) fn check_selectable_text(view: Element<'_, Message>, expected: &str, dark: bool) {
     use iced::advanced::renderer::{Headless, Style};
     #[derive(Default)]
     struct LocalClipboard(String);
@@ -256,11 +260,11 @@ pub(crate) fn check_selectable_path(view: Element<'_, Message>, path: &str, dark
                 &mut board,
             );
         }
-        if board.0 == path {
+        if board.0 == expected {
             return;
         }
     }
-    panic!("The full source path could not be selected and copied");
+    panic!("The full expected text could not be selected and copied");
 }
 
 // Native widget operations expose the text that actually made it into the laid-out result.
@@ -489,7 +493,7 @@ fn recovery_words_are_selectable_without_an_audio_save_action() {
         ..Default::default()
     };
     for dark in [false, true] {
-        check_selectable_path(recovery_panel(&take), &take.text, dark);
+        check_selectable_text(recovery_panel(&take), &take.text, dark);
     }
     let mut surface = Surface::new(recovery_panel(&take));
     let mut copied = false;

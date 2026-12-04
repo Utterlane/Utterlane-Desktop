@@ -71,6 +71,8 @@ mod notes_tests {
         let _ = app.service_event(Update::NotesResults(vec![
             row(old, DeliveryState::Confirmed), row(selected, DeliveryState::Uncertain),
         ]));
+        // Audio can expire independently of the text. Notes availability is governed by the Notes catalog.
+        let _ = app.service_event(Update::HistoryChanged { id: selected.into() });
         let _ = app.service_event(Update::NoteDetail {
             id: old.into(), request_id: old_request, entry: Ok("Old entry".into()),
         });
@@ -502,6 +504,9 @@ pub enum Message {
     RetryNote(String),
     CopyNote(String),
     SaveNote(String),
+    ConfirmDiscardNoteRetry(String),
+    KeepNoteRetry,
+    DiscardNoteRetry(String),
     OpenOriginal(String),
     OriginalOpened(String, Result<(), String>),
     AboutLinkOpened(Result<(), String>),
@@ -741,6 +746,7 @@ pub struct App {
     pub notes_results: Vec<NoteResult>,
     note_detail: Option<(String, String)>,
     opening_note: Option<(u64, String)>,
+    discard_note_confirmation: Option<String>,
     pub viewing_session: bool,
     pub history: Search,
     pub recents: Search,
@@ -988,6 +994,7 @@ impl App {
                 notes_results: vec![],
                 note_detail: None,
                 opening_note: None,
+                discard_note_confirmation: None,
                 viewing_session: false,
                 history: Search::default(),
                 recents: Search::default(),
@@ -1209,7 +1216,7 @@ impl App {
             self.notes_results.iter().find(|row| row.id == *id).map(|row| (row, entry.as_str()))
         });
         let body = if let Some((note, entry)) = opened_note {
-            surfaces::note_detail(note, entry)
+            surfaces::note_detail(note, entry, self.discard_note_confirmation.as_ref() == Some(&note.id))
         } else if self.detail.is_some() {
             surfaces::detail(self)
         } else if self.viewing_session {
@@ -1631,6 +1638,7 @@ impl App {
             Update::NotesResults(rows) => {
                 if self.note_detail.as_ref().is_some_and(|(id, _)| !rows.iter().any(|note| &note.id == id)) {
                     self.note_detail = None;
+                    self.discard_note_confirmation = None;
                 }
                 self.notes_results = rows;
             }
@@ -1871,9 +1879,6 @@ impl App {
                 }
             }
             Update::HistoryChanged { id } => {
-                if self.note_detail.as_ref().is_some_and(|(note, _)| note == &id) {
-                    self.note_detail = None;
-                }
                 if self.detail.as_ref().is_some_and(|d| d.id == id) {
                     self.detail = None;
                     self.speaker_labels.clear();
@@ -2315,6 +2320,7 @@ impl App {
                 self.detail = None;
                 self.note_detail = None;
                 self.opening_note = None;
+                self.discard_note_confirmation = None;
                 self.detail_audio = Default::default();
                 self.delete_confirmation = None;
                 self.viewing_session = false;
@@ -2555,11 +2561,14 @@ impl App {
                 if id == self.main && self.delete_confirmation.take().is_some() {
                     return Task::none();
                 }
+                if id == self.main && self.discard_note_confirmation.take().is_some() {
+                    return Task::none();
+                }
                 if (id == self.main || self.hud == Some(id))
                     && self.prefs.discard_key() == utterlane_desktop::settings::DiscardKey::Escape
                     && self.recovery.confirming.is_none()
                     && self.detail.is_none()
-                    && self.note_detail.is_none()
+                    && (id != self.main || self.note_detail.is_none())
                     && let Some(generation) = self.capture_generation
                 {
                     return self.discard_pressed(generation, at);
@@ -2857,6 +2866,7 @@ impl App {
                 self.detail = None;
                 self.note_detail = None;
                 self.opening_note = None;
+                self.discard_note_confirmation = None;
                 self.detail_audio = Default::default();
                 self.delete_confirmation = None;
             }
@@ -2924,6 +2934,7 @@ impl App {
             }
             Message::OpenNote(id) => {
                 if self.viewing_session && self.notes_results.iter().any(|note| note.id == id) {
+                    self.discard_note_confirmation = None;
                     self.sequence += 1;
                     self.opening_note = Some((self.sequence, id.clone()));
                     self.send(Request::OpenNote { id, request_id: self.sequence });
@@ -2931,6 +2942,7 @@ impl App {
             }
             Message::RetryNote(id) => {
                 if self.note_detail.as_ref().is_some_and(|(shown, _)| *shown == id)
+                    && self.discard_note_confirmation.is_none()
                     && let Some(note) = self.notes_results.iter_mut().find(|note| note.id == id && note.can_retry && !note.busy)
                 {
                     note.busy = true;
@@ -2945,6 +2957,25 @@ impl App {
             Message::SaveNote(id) => {
                 if self.note_detail.as_ref().is_some_and(|(shown, _)| *shown == id) {
                     return self.pick(Pick::Note(id));
+                }
+            }
+            Message::ConfirmDiscardNoteRetry(id) => {
+                if self.note_detail.as_ref().is_some_and(|(shown, _)| *shown == id)
+                    && self.notes_results.iter().any(|note| note.id == id && note.can_retry && !note.busy)
+                {
+                    self.discard_note_confirmation = Some(id);
+                    return iced::widget::operation::focus("keep-note-retry").chain(workspace::reveal_focus());
+                }
+            }
+            Message::KeepNoteRetry => self.discard_note_confirmation = None,
+            Message::DiscardNoteRetry(id) => {
+                if self.discard_note_confirmation.as_ref() == Some(&id)
+                    && self.note_detail.as_ref().is_some_and(|(shown, _)| *shown == id)
+                {
+                    self.discard_note_confirmation = None;
+                    // This view may contain the only staged copy, so clear it once the user confirms discard.
+                    self.note_detail = None;
+                    self.send(Request::DiscardNoteRetry(id));
                 }
             }
             Message::OpenOriginal(id) => {
@@ -2970,6 +3001,7 @@ impl App {
                 self.viewing_session = open;
                 self.note_detail = None;
                 self.opening_note = None;
+                self.discard_note_confirmation = None;
             }
             Message::CopyDetail => {
                 if let Some(d) = &self.detail {

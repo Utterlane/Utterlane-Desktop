@@ -727,7 +727,7 @@ fn note_status(note: &utterlane_controller::service::NoteResult) -> &'static str
     }
 }
 
-pub fn note_detail<'a>(note: &'a utterlane_controller::service::NoteResult, entry: &'a str) -> Element<'a, Message> {
+pub fn note_detail<'a>(note: &'a utterlane_controller::service::NoteResult, entry: &'a str, confirming_discard: bool) -> Element<'a, Message> {
     let header = row![
         column![eyebrow("NOTES RESULT"), strong(note.title.as_str(), 24.).wrapping(text::Wrapping::WordOrGlyph)]
             .width(Fill),
@@ -747,6 +747,10 @@ pub fn note_detail<'a>(note: &'a utterlane_controller::service::NoteResult, entr
     if note.has_staged_entry {
         delivery = delivery.push(muted("The private retry copy remains available across relaunch until delivery is confirmed or the retry copy is explicitly discarded."));
     }
+    if note.state == utterlane_desktop::notes::DeliveryState::Confirmed {
+        delivery = delivery.push(muted("Confirmation describes the recorded delivery. The entry below comes from the available take text; the notebook is not opened."));
+    }
+    let can_retry = note.can_retry && !note.busy && !confirming_discard;
     let prepared = column![
         strong("Prepared entry", 18.),
         crate::workspace::result_transcript(entry).map(Message::Workspace),
@@ -756,10 +760,29 @@ pub fn note_detail<'a>(note: &'a utterlane_controller::service::NoteResult, entr
             command(
                 "Retry delivery",
                 WorkspaceLook::Command,
-                (note.can_retry && !note.busy).then(|| Message::RetryNote(note.id.clone())),
+                can_retry.then(|| Message::RetryNote(note.id.clone())),
+            ),
+            command(
+                "Discard retry…",
+                WorkspaceLook::Command,
+                can_retry.then(|| Message::ConfirmDiscardNoteRetry(note.id.clone())),
             ),
         ].spacing(8).wrap(),
     ].spacing(10);
+    if confirming_discard {
+        delivery = delivery.push(column![
+            strong("Discard this Notes retry?", 16.),
+            muted("This removes any private retry copy and releases this take’s place in the notebook. The source recording, any separately retained transcript, and the destination stay unchanged. Save the prepared entry first if you need a copy."),
+            row![
+                named_action_button(
+                    "keep-note-retry",
+                    button(text("Keep retry")).padding(BUTTON_PADDING).style(WorkspaceLook::Primary.style()),
+                    Some(Message::KeepNoteRetry),
+                ),
+                command("Discard retry", WorkspaceLook::Danger, Some(Message::DiscardNoteRetry(note.id.clone()))),
+            ].spacing(8).wrap(),
+        ].spacing(8));
+    }
     document("note-result", column![header, card(delivery), card(prepared)])
 }
 

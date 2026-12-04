@@ -124,6 +124,8 @@ pub enum Request {
     CopyNote(String),
     #[cfg(any(test, feature = "workspace-ui"))]
     ExportNote(String, PathBuf),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    DiscardNoteRetry(String),
     Mode(String),
     RefreshInputs,
     Microphone(String),
@@ -1384,10 +1386,10 @@ impl Service {
         }
         #[cfg(any(test, feature = "workspace-ui"))]
         {
-            let completed: Vec<_> = self.catalog.values().filter(|job| job.status == JobStatus::Completed)
+            let prepared: Vec<_> = self.catalog.values()
                 .filter_map(|job| self.note_source(&job.id).map(|take| (job.id.clone(), take)))
                 .collect();
-            for (id, take) in completed {
+            for (id, take) in prepared {
                 self.refresh_note_result(&id, &take);
             }
         }
@@ -2141,7 +2143,8 @@ impl Service {
             .filter_map(|(_, id)| self.note_results.get(id))
             .filter(|note| {
                 note.has_staged_entry || self.immediate.contains_key(&note.id)
-                    || self.managed.get(&note.id).is_none_or(|assets| assets.has_text)
+                    || (self.completed_job(&note.id).is_ok()
+                        && self.managed.get(&note.id).is_none_or(|assets| assets.has_text))
             })
             .cloned()
             .collect();
@@ -2151,10 +2154,11 @@ impl Service {
     #[cfg(any(test, feature = "workspace-ui"))]
     fn note_entry(&mut self, id: &str) -> io::Result<String> {
         self.expire_due();
-        self.completed_job(id)?;
         let take = self.note_source(id).ok_or_else(|| problem("Select a completed Notes take."))?;
         if self.note_results.get(id).is_some_and(|note| note.destination.is_some()) {
-            notes::prepared_entry(self.root(), &take, || self.text_for_action(id, true))
+            notes::prepared_entry(self.root(), &take, || {
+                self.immediate.get(id).cloned().map_or_else(|| self.text_for_action(id, true), Ok)
+            })
         } else {
             self.text_for_action(id, true)
         }
@@ -3494,10 +3498,14 @@ impl Service {
                 self.notice("Note format saved for future takes.");
             }
             Request::DeliverNote(id) => {
-                self.completed_job(&id)?;
                 let take = self
                     .note_source(&id)
                     .ok_or_else(|| problem("Select a completed Notes take."))?;
+                if self.completed_job(&id).is_err()
+                    && !notes::delivery_state(self.root(), &take).is_ok_and(|note| note.has_staged_entry)
+                {
+                    return Err(problem("This take has no completed text or prepared entry."));
+                }
                 #[cfg(any(test, feature = "workspace-ui"))]
                 if !self.immediate.contains_key(&id)
                     && self.managed.get(&id).is_some_and(|status| status.text_was_disabled)
@@ -3522,6 +3530,18 @@ impl Service {
             Request::ExportNote(id, dest) => {
                 save_text_file(&dest, &self.note_entry(&id)?)?;
                 self.notice(format!("Prepared entry saved to {}", dest.display()));
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            Request::DiscardNoteRetry(id) => {
+                let take = self.note_source(&id).ok_or_else(|| problem("Select a Notes take."))?;
+                let status = notes::delivery_state(self.root(), &take)?;
+                if !status.can_retry {
+                    return Err(problem("This take has no active Notes delivery to discard."));
+                }
+                notes::discard(self.root(), &take)?;
+                self.refresh_note_result(&id, &take);
+                self.publish_notes_results();
+                self.notice("Notes retry discarded. The source recording and Markdown destination were left unchanged.");
             }
             Request::Start => self.start(CaptureOrigin::Hud)?,
             Request::StartFrom(origin) => self.start(origin)?,
