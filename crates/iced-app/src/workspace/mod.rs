@@ -40,6 +40,10 @@ pub(crate) fn original_path(value: &str) -> Element<'_, Action> {
     multiline::read_only(value, 56.)
 }
 
+pub(crate) fn recovery_transcript<'a, M: 'a>(value: &'a str) -> Element<'a, M> {
+    multiline::read_only_in(value, "recovery-transcript-viewport", 92.)
+}
+
 pub(crate) fn diagnostic_log<'a, M: 'a>(
     content: &'a iced::widget::text_editor::Content,
     on_action: fn(iced::widget::text_editor::Action) -> M,

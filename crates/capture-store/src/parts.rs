@@ -207,6 +207,15 @@ pub(super) struct Reader<'a> {
     pcm: Vec<u8>,
 }
 
+/// Validate the structure of the index's PCM checkpoint independently of the payload it describes.
+pub(super) fn checkpoint(record: &[u8], align: u16) -> Option<(u32, usize)> {
+    let &[a, b, c, d, e, f, g, h, ..]: &[u8; 12] = record.try_into().ok()?;
+    let number = u32::from_le_bytes([a, b, c, d]);
+    let size = u32::from_le_bytes([e, f, g, h]) as usize;
+    (size > 0 && size <= journal::MAX_PAYLOAD && size.is_multiple_of(usize::from(align)))
+        .then_some((number, size))
+}
+
 impl<'a> Reader<'a> {
     pub(super) fn new(dir: &'a Path) -> Self {
         Self {
@@ -246,14 +255,9 @@ impl<'a> Reader<'a> {
 
     /// Missing or torn sample bytes mark the end of the verified prefix. Other OS errors (such as permissions or media removal) propagate rather than presenting them as permanent data loss.
     pub(super) fn block(&mut self, record: &[u8], align: u16) -> io::Result<Option<&[u8]>> {
-        if record.len() != 12 {
+        let Some((number, size)) = checkpoint(record, align) else {
             return Ok(None);
-        }
-        let number = u32::from_le_bytes(record[..4].try_into().unwrap());
-        let size = u32::from_le_bytes(record[4..8].try_into().unwrap()) as usize;
-        if size == 0 || size > journal::MAX_PAYLOAD || !size.is_multiple_of(usize::from(align)) {
-            return Ok(None);
-        }
+        };
         if self.current.as_ref().map(|(n, _)| *n) != Some(number) {
             self.leftover |= !self.current_exhausted()?;
             let next = self

@@ -119,17 +119,28 @@ fn decode<'a>(kind: u8, data: &'a [u8], summary: &mut Summary) -> Option<Record<
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Audio<'a> {
+    Inline,
+    WavParts(&'a Path),
+    CheckpointsOnly,
+}
+
 pub(super) fn scan(
     file: &mut File,
     format: PcmFormat,
     end: u64,
-    parts_dir: Option<&Path>,
+    audio: Audio<'_>,
     mut visit: impl FnMut(Record<'_>) -> io::Result<()>,
 ) -> io::Result<(Summary, u64)> {
     file.seek(SeekFrom::Start(HEADER_LEN))?;
     let mut position = HEADER_LEN;
     let mut data = Vec::new();
-    let mut parts = parts_dir.map(crate::parts::Reader::new);
+    let mut parts = match audio {
+        Audio::WavParts(dir) => Some(crate::parts::Reader::new(dir)),
+        _ => None,
+    };
+    let mut checkpoint_part = 0u32;
     let mut summary = Summary {
         format,
         frames: 0,
@@ -175,6 +186,21 @@ pub(super) fn scan(
                 break;
             }
             summary.state = State::Completed;
+        } else if prefix[0] == PCM && matches!(audio, Audio::CheckpointsOnly) {
+            // These counters check text ranges against durable index records. No PCM has been verified, and this summary must never leave the text reader.
+            let Some((part, frames)) = crate::parts::checkpoint(&data, format.block_align())
+                .filter(|(part, _)| *part == checkpoint_part
+                    || summary.frames > 0 && checkpoint_part.checked_add(1) == Some(*part))
+                .and_then(|(part, bytes)| {
+                    summary.frames.checked_add((bytes / usize::from(format.block_align())) as u64)
+                        .map(|frames| (part, frames))
+                })
+            else {
+                summary.tail = Tail::Damaged(remaining);
+                break;
+            };
+            checkpoint_part = part;
+            summary.frames = frames;
         } else {
             let payload = match (&mut parts, prefix[0]) {
                 (Some(parts), PCM) => parts.block(&data, format.block_align())?,

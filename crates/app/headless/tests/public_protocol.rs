@@ -41,7 +41,9 @@ fn standalone_hosts_can_still_match_the_public_protocol_exhaustively() {
             | Update::ClearDraft(..)
             | Update::Catalog { .. }
             | Update::Detail { id: _, title: _, info: _, text: _ }
-            | Update::Recovery { .. }
+            | Update::Recovery {
+                id: _, title: _, info: _, text: _, loss: _, can_transcribe: _, busy: _, deferred: _,
+            }
             | Update::Quit => false,
         }
     }

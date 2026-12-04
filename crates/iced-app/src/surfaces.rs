@@ -1,5 +1,5 @@
-use crate::{app::{App, Message, Recovery, Search}, workspace::{Action, Look, action_button, named_action_button, standard_button, standard_button_widget}};
-use iced::{Element, Fill, widget::{column, container, row, scrollable, text}};
+use crate::{app::{App, Message, Recovery, Search}, workspace::{Action, Look, action_button, named_action_button, recovery_transcript, standard_button, standard_button_widget}};
+use iced::{Element, Fill, widget::{column, container, row, text}};
 use std::borrow::Cow;
 use utterlane_controller::service::RecordingSetup;
 
@@ -56,7 +56,8 @@ pub fn main_body<'a>(app: &'a App, body: Element<'a,Message>) -> Element<'a,Mess
     let r = &app.recovery;
     if !r.id.is_empty() {
         top = top.push(recovery_panel(r));
-    } else if r.deferred > 0 {
+    }
+    if r.deferred > 0 {
         top = top.push(command(format!("Review saved recordings ({})",r.deferred), Message::RecoveryReview));
     }
     if !app.session_results.is_empty() && !app.viewing_session && app.detail.is_none() {
@@ -69,29 +70,52 @@ fn recovery_panel(r: &Recovery) -> Element<'_, Message> {
     let mut panel = column![text(&r.title).size(18),text(&r.info).size(14)].spacing(6);
     let copy = || command("Copy committed text", Message::CopyText(r.text.clone()));
     let confirming = r.confirming.as_ref() == Some(&r.id);
+    let actionable = r.actionable(&r.id);
+    if r.busy {
+        panel = panel.push(text("Recovery work in progress…").size(14));
+    }
+    if let Some(outcome) = &r.export_outcome {
+        panel = panel.push(text(match outcome {
+            Ok(message) => message.clone(),
+            Err(message) => format!("{message}. The take is still available; choose a different destination or retry."),
+        }).size(14));
+    }
     if !r.text.is_empty() {
-        panel = panel.push(scrollable(text(&r.text)).height(58));
+        panel = panel.push(recovery_transcript(&r.text));
         if !confirming { panel = panel.push(copy()); }
+    } else {
+        panel = panel.push(text("No committed text available.").size(14));
     }
     if confirming {
         panel = panel.push(text(&r.loss)).push(row![
             named_action_button(RECOVERY_KEEP_ID, standard_button_widget("Keep take", Look::Primary, false), Some(Message::RecoveryKeep)),
-            standard_button("Discard this take", (!r.busy).then(|| Message::RecoveryDiscard(r.id.clone())), Look::Danger, false)
-        ].spacing(8));
+            standard_button("Discard this take", actionable.then(|| Message::RecoveryDiscard(r.id.clone())), Look::Danger, false)
+        ].spacing(8).wrap());
         if !r.text.is_empty() { panel = panel.push(copy()); }
     } else {
-        panel = panel.push(row![
-            command(if r.session_retry { "Transcribe for this session" } else { "Transcribe saved audio" },
-                (r.can_transcribe && !r.busy).then(|| if r.session_retry { Message::RecoverSession(r.id.clone()) } else { Message::RecoveryTranscribe(r.id.clone()) })),
-            if r.speech_setup == Some(RecordingSetup::EngineUnavailable) {
-                command("Open Engine", Message::Workspace(Action::SettingsSection("Engine")))
-            } else {
-                command("Choose model…", Message::Workspace(Action::SettingsSection("Models")))
-            },
-            command("Save audio as…", (!r.busy).then(|| Message::ExportAudio(r.id.clone()))),
-            command("Keep for later", (!r.busy).then(|| Message::RecoveryDefer(r.id.clone()))),
-            command("Discard…", (!r.busy).then(|| Message::RecoveryConfirm(r.id.clone())))
-        ].spacing(6).wrap());
+        let mut actions = row![].spacing(6);
+        if r.can_transcribe || r.speech_setup.is_some() {
+            actions = actions.push(command(
+                if r.session_retry { "Transcribe for this session" } else { "Transcribe saved audio" },
+                (r.can_transcribe && actionable).then(|| if r.session_retry {
+                    Message::RecoverSession(r.id.clone())
+                } else {
+                    Message::RecoveryTranscribe(r.id.clone())
+                }),
+            )).push(match r.speech_setup {
+                Some(RecordingSetup::EngineUnavailable) =>
+                    command("Open Engine", Message::Workspace(Action::SettingsSection("Engine"))),
+                _ => command("Choose model…", Message::Workspace(Action::SettingsSection("Models"))),
+            });
+        }
+        if r.can_export {
+            let label = if r.export_outcome.as_ref().is_some_and(Result::is_err) { "Retry audio export…" } else { "Save audio as…" };
+            actions = actions.push(command(label, r.can_choose_export().then(|| Message::ExportAudio(r.id.clone()))));
+        }
+        panel = panel.push(actions
+            .push(command("Keep for later", actionable.then(|| Message::RecoveryDefer(r.id.clone()))))
+            .push(command("Discard…", actionable.then(|| Message::RecoveryConfirm(r.id.clone()))))
+            .wrap());
     }
     container(panel).padding(12).width(Fill).style(container::rounded_box).into()
 }
