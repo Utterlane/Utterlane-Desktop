@@ -56,4 +56,4 @@ If close reports `unresolved`, the receipt gives the reason. Restore missing or 
 
 ## Verify the tooling
 
-Run `python -B tests/test_build_scratch.py` (or `python3 -B tests/test_build_scratch.py`). It uses separately created fixture checkouts and targets, a synthetic Cargo process and synthetic release bytes. It neither compiles the Desktop application nor modifies the real build and release stores.
+Run `python -B tests/test_build_scratch.py` (or `python3 -B tests/test_build_scratch.py`). It uses separately created fixture checkouts and targets, a synthetic Cargo process, controlled free-space readings and synthetic release bytes. The dry run above separately exercises the real volume probe. The tests neither compile the Desktop application nor modify the real build and release stores.

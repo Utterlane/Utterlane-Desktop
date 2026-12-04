@@ -6,10 +6,10 @@ import io
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -23,6 +23,15 @@ except ModuleNotFoundError:
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+FIXTURE_FREE = 128 * 1024 * 1024
+FIXTURE_DRAW = 1024 * 1024
+
+
+def fixture_disk_usage(path):
+    free = FIXTURE_FREE - FIXTURE_DRAW if (path / "fixture.exe").exists() else FIXTURE_FREE
+    return SimpleNamespace(free=free)
 
 
 class BatchTests(unittest.TestCase):
@@ -46,7 +55,9 @@ class BatchTests(unittest.TestCase):
     def call(self, *args, cwd=None, version="fixture 1", expect=0):
         out, err = io.StringIO(), io.StringIO()
         cargo = [sys.executable, "-B", str(Path(__file__).resolve()), "fixture-cargo"]
+        # Live dry-run checks cover the OS query; simulated free space keeps shared-volume activity out of the assertions.
         with patch.object(build_scratch, "cargo_tools", return_value=(cargo, version)), \
+                patch.object(build_scratch.shutil, "disk_usage", side_effect=fixture_disk_usage), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = build_scratch.main([
                 "--scratch", str(self.scratch), "--store", str(self.store), *args
@@ -62,13 +73,14 @@ class BatchTests(unittest.TestCase):
         return self.call("close", batch["receipt"], *options, expect=expect)
 
     def test_admission_refuses_before_creating_scratch_and_lane_writes_stay_external(self):
-        free = shutil.disk_usage(self.root).free
-        denied = self.call("run", "--peak-bytes", "4096", "--reserve-bytes", str(free + (1 << 30)),
+        denied = self.call("run", "--peak-bytes", "4096", "--reserve-bytes", str(FIXTURE_FREE - 4095),
                            "--", "build", expect=1)
         self.assertFalse(denied["admitted"])
+        self.assertEqual(denied["required_free_bytes"], FIXTURE_FREE + 1)
         self.assertFalse(self.scratch.exists())
 
-        batch = self.start()
+        batch = self.call("run", "--peak-bytes", "4096", "--reserve-bytes", str(FIXTURE_FREE - 4096),
+                          "--", "build", "--release", "--features", "qa-hud")
         target = Path(batch["target"])
         child = json.loads((target / "invocation.json").read_text(encoding="utf-8"))
         self.assertEqual(child["args"], ["build", "--locked", "--offline", "--release", "--features", "qa-hud"])
@@ -76,9 +88,9 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(Path(child["build_dir"]), target)
         self.assertEqual(Path(child["temp"]).parent, target)
         self.assertFalse((self.checkout / "target").exists())
-        self.assertGreaterEqual(batch["baseline_free_bytes"], batch["minimum_free_bytes"])
-        self.assertEqual(batch["observed_peak_bytes"],
-                         batch["baseline_free_bytes"] - batch["minimum_free_bytes"])
+        self.assertEqual(batch["baseline_free_bytes"], FIXTURE_FREE)
+        self.assertEqual(batch["minimum_free_bytes"], FIXTURE_FREE - FIXTURE_DRAW)
+        self.assertEqual(batch["observed_peak_bytes"], FIXTURE_DRAW)
         self.assertEqual(self.close(batch, "--confirm-safe")["status"], "clean")
 
     def test_lane_identity_separates_checkout_toolchain_and_features(self):
