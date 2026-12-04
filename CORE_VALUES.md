@@ -227,6 +227,7 @@ and duration, notably via using incremental and bounded processing (eg, streamin
   its license. Make contributions and corrections welcome, with verification
   proportionate to their impact.
 - Abstraction and portability must earn their complexity. Prefer the simplest architecture that preserves these values on the primary platform; cross-platform reuse is beneficial only when it does not materially weaken performance, reliability, maintainability, or access to platform capabilities.
+- Keep the audio, transcription, timing and speaker-labeling pipeline in shared, platform-independent Rust code, separate from the GUI. Put platform-specific code in GUI and host integration and in native packaging, not in the core pipeline. A platform capability that cannot be shared must sit behind a narrow boundary, and the shared path remains the default on every supported target. The core must be buildable and testable without the GUI.
 
 ## 9. Evidence-guided adaptation: measure the whole experience
 
@@ -234,6 +235,7 @@ and duration, notably via using incremental and bounded processing (eg, streamin
 
 **In practice:**
 
+- Protect transcription latency first. Optional stages such as speaker labeling must yield CPU, memory and I/O to capture and transcription. Never trade time-to-useful-text or stop-to-finish for label parallelism; pause or throttle background labeling when it would degrade them.
 - Measure latency and correctness together. A change that reduces inference time but increases missing last words is not an optimization. A backend that wins a synthetic benchmark but takes longer to initialize may not improve the user's experience. A lower-latency preview that makes finalization slower can be a regression. Emphasize those metrics without being limited to them: time-to-capture, time-to-useful-text, stop-to-finish, accuracy, resources and failure survival.
 - Prefer representative workloads and on-device behavior (eg, in emulator or real device) when deciding what to optimize.
 - Use adaptive defaults and detected capabilities where practical instead of hard-coded assumptions. If defaults cannot be adaptively set automatically, offer to add a user-facing option.
