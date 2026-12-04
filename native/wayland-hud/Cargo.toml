@@ -1,0 +1,28 @@
+[package]
+name = "utterlane-wlroots-hud"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata.distribution]
+binary-license = "GPL-3.0-only"
+
+[features]
+wlroots-hud = ["dep:iced", "dep:iced_exwlshell", "dep:platform-actions", "dep:tokio", "dep:wayland-client", "dep:wayland-backend"]
+
+[[bin]]
+name = "utterlane-wlroots-hud"
+path = "src/main.rs"
+required-features = ["wlroots-hud"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+iced = { version = "=0.14.0", default-features = false, features = ["canvas", "tiny-skia", "tokio", "wayland"], optional = true }
+iced_exwlshell = { version = "=0.21.4", optional = true }
+platform-actions = { path = "../../crates/platform-actions", features = ["wlroots-hud"], optional = true }
+tokio = { version = "1", features = ["sync", "time"], optional = true }
+wayland-backend = { version = "=0.3.17", features = ["client_system"], optional = true }
+wayland-client = { version = "=0.31.15", optional = true }
+
+[patch.crates-io]
+iced_tiny_skia = { path = "../../crates/iced-app/vendor/iced_tiny_skia" }

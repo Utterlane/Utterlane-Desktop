@@ -1,6 +1,6 @@
-//! Launch only a verified W7 payload, and keep its executable, broker identity and admission generation tied to one child lifetime.
+//! Keep the reviewed executable, broker identity and admission generation tied to one launched Wayland HUD child.
 use super::*;
-use crate::gnome_hud::KdePeer;
+use crate::gnome_hud::HelperPeer;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{Dir, Mode, OFlags, inotify, open, openat},
@@ -12,23 +12,21 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-const COMPONENT: &str = "io.github.lrq3000.Utterlane.KdeHud";
-const HOST: &str = "utterlane-kde-hud";
 const PIN: &str = "trusted-host.sha256";
 const RECEIPT: &str = "installed.json";
 const MARKER: &str = "enabled";
 pub(super) const LOCKER: &str = "org.freedesktop.ScreenSaver";
 pub(super) const LOCKER_PATH: &str = "/ScreenSaver";
 pub(super) const LOCKED: &str = "The Plasma session is locked";
-pub(super) const LOST: &str = "The KDE floating component disconnected";
+pub(super) const LOST: &str = "The Wayland floating component disconnected";
 const INVALID: &str =
-    "The KDE floating component is missing, disabled or does not match the trusted package";
+    "The Wayland floating component is missing, disabled or does not match the trusted package";
 const STARTUP: Duration = Duration::from_secs(8);
 const CLOSE_GRACE: Duration = Duration::from_millis(500);
 const OUTPUT_REMOVED: i32 = 75;
 const SCREEN_LOCKED: i32 = 76;
 
-const SOURCES: [(&str, &[u8]); 5] = [
+const KDE_SOURCES: [(&str, &[u8]); 5] = [
     (
         "manifest.json",
         include_bytes!("../../../../../../native/kde-hud/manifest.json"),
@@ -50,6 +48,43 @@ const SOURCES: [(&str, &[u8]); 5] = [
         include_bytes!("../../../../../LICENSE-APACHE"),
     ),
 ];
+
+const WLROOTS_SOURCES: [(&str, &[u8]); 3] = [
+    (
+        "manifest.json",
+        include_bytes!("../../../../../../native/wayland-hud/manifest.json"),
+    ),
+    (
+        "LICENSE-GPL",
+        include_bytes!("../../../../../../licenses/GPL-3.0-only.txt"),
+    ),
+    (
+        "LICENSE-APACHE",
+        include_bytes!("../../../../../LICENSE-APACHE"),
+    ),
+];
+
+fn payload(
+    renderer: Renderer,
+) -> (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static [u8])],
+) {
+    match renderer {
+        Renderer::Kde => (
+            "io.github.lrq3000.Utterlane.KdeHud",
+            "utterlane-kde-hud",
+            &KDE_SOURCES,
+        ),
+        Renderer::Wlroots => (
+            "io.github.lrq3000.Utterlane.WlrootsHud",
+            "utterlane-wlroots-hud",
+            &WLROOTS_SOURCES,
+        ),
+        Renderer::Gnome => unreachable!("Shell extensions are not launched as children"),
+    }
+}
 
 const FILE_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
@@ -81,7 +116,8 @@ fn private_dir(file: &File, uid: u32) -> io::Result<()> {
 }
 
 impl Package {
-    fn discover(root: &Path, uid: u32, bus: &Bus<'_>) -> io::Result<Self> {
+    fn discover(root: &Path, uid: u32, bus: &Bus<'_>, renderer: Renderer) -> io::Result<Self> {
+        let (component, host, sources) = payload(renderer);
         if !root.is_absolute() {
             return Err(bad());
         }
@@ -91,7 +127,7 @@ impl Package {
         watch_fd(&watch, &root, DIRECTORY_EVENTS)?;
         let dir = File::from(openat(
             &root,
-            COMPONENT,
+            component,
             FILE_FLAGS | OFlags::DIRECTORY,
             Mode::empty(),
         )?);
@@ -105,8 +141,9 @@ impl Package {
         for entry in Dir::read_from(&dir)? {
             let entry = entry?;
             let name = entry.file_name().to_str().map_err(io::Error::other)?;
-            if !matches!(name, "." | ".." | HOST | PIN | RECEIPT | MARKER)
-                && !SOURCES.iter().any(|(source, _)| *source == name)
+            if !matches!(name, "." | ".." | PIN | RECEIPT | MARKER)
+                && name != host
+                && !sources.iter().any(|(source, _)| *source == name)
             {
                 return Err(bad());
             }
@@ -141,7 +178,7 @@ impl Package {
             bus.gio,
             std::str::from_utf8(&receipt).map_err(io::Error::other)?,
         )?;
-        if receipt.kind() != "a{ss}" || receipt.len() != SOURCES.len() + 1 {
+        if receipt.kind() != "a{ss}" || receipt.len() != sources.len() + 1 {
             return Err(bad());
         }
         let recorded = |name: &str, digest: &str| -> io::Result<()> {
@@ -154,7 +191,7 @@ impl Package {
             }
             if matches == 1 { Ok(()) } else { Err(bad()) }
         };
-        for (name, source) in SOURCES {
+        for &(name, source) in sources {
             let payload = bytes(name, source.len() as u64)?;
             if payload != source {
                 return Err(bad());
@@ -164,7 +201,7 @@ impl Package {
                 &digest(bus.gio, payload.as_slice(), bus.stop, payload.len() as u64)?,
             )?;
         }
-        let binary = file(HOST)?;
+        let binary = file(host)?;
         if binary.metadata()?.mode() & 0o100 == 0 {
             return Err(bad());
         }
@@ -172,7 +209,7 @@ impl Package {
         if sha.as_bytes() != pin {
             return Err(bad());
         }
-        recorded(HOST, &sha)?;
+        recorded(host, &sha)?;
         if !unchanged_package(&watch) {
             return Err(bad());
         }
@@ -195,15 +232,22 @@ struct Helper {
     child: Child,
     lifeline: OwnedFd,
     challenge: String,
-    peer: Option<KdePeer>,
+    peer: Option<HelperPeer>,
     credentials: Credentials,
     deadline: Option<Instant>,
     revoked: bool,
 }
 
 impl Helper {
-    fn start(root: &Path, broker: &Broker<'_>, owner: &str, uid: u32) -> io::Result<Self> {
-        let package = Package::discover(root, uid, broker.bus)?;
+    fn start(
+        root: &Path,
+        broker: &Broker<'_>,
+        owner: &str,
+        uid: u32,
+        renderer: Renderer,
+    ) -> io::Result<Self> {
+        let (component, host, _) = payload(renderer);
+        let package = Package::discover(root, uid, broker.bus, renderer)?;
         let display = broker.display.credentials().ok_or_else(bad)?;
         let (lifeline, endpoint) = socketpair(
             AddressFamily::UNIX,
@@ -227,8 +271,7 @@ impl Helper {
         // Execute the reviewed inode even if the package path was replaced between checking and spawn. Of the launcher descriptors, only the child endpoint (FD 3) survives exec.
         let mut command = Command::new(format!("/proc/self/fd/{}", executable.as_raw_fd()));
         command
-            .arg0(root.join(COMPONENT).join(HOST))
-            .env("QT_QPA_PLATFORM", "wayland")
+            .arg0(root.join(component).join(host))
             .env(
                 "UTTERLANE_HUD_COMPOSITOR",
                 format!("{}:{}", display.pid, display.uid),
@@ -237,6 +280,9 @@ impl Helper {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if renderer == Renderer::Kde {
+            command.env("QT_QPA_PLATFORM", "wayland");
+        }
         unsafe {
             command.pre_exec(move || {
                 if dup2(endpoint.as_raw_fd(), 3) < 0 {
@@ -292,7 +338,7 @@ impl Helper {
             if length >= packet.len() {
                 return false;
             }
-            self.peer = KdePeer::from_echo(&self.challenge, &packet[..length]);
+            self.peer = HelperPeer::from_echo(&self.challenge, &packet[..length]);
         }
         self.peer
             .as_ref()
@@ -323,8 +369,9 @@ impl Drop for Helper {
 
 pub(super) struct Launcher {
     root: PathBuf,
+    renderer: Renderer,
     uid: u32,
-    locker: String,
+    locker: Option<String>,
     locked: bool,
     helper: Option<Helper>,
     watch: Option<u32>,
@@ -345,17 +392,33 @@ fn screen_locked(bus: &Bus<'_>, owner: &str) -> Result<bool, &'static str> {
 }
 
 impl Launcher {
-    pub fn new(root: PathBuf, broker: &Broker<'_>, owner: &str) -> Result<Self, &'static str> {
-        let locker = broker
-            .owner(LOCKER)
-            .ok_or("The Plasma screen locker is unavailable")?;
-        let locked = screen_locked(broker.bus, &locker)?;
+    pub fn new(
+        root: PathBuf,
+        broker: &Broker<'_>,
+        owner: &str,
+        renderer: Renderer,
+    ) -> Result<Self, &'static str> {
+        let locker = if renderer == Renderer::Kde {
+            Some(
+                broker
+                    .owner(LOCKER)
+                    .ok_or("The Plasma screen locker is unavailable")?,
+            )
+        } else {
+            None
+        };
+        let locked = locker
+            .as_deref()
+            .map(|name| screen_locked(broker.bus, name))
+            .transpose()?
+            .unwrap_or(false);
         let uid = broker
             .credentials(owner)
-            .ok_or("The KDE publisher credentials are unavailable")?
+            .ok_or("The HUD publisher credentials are unavailable")?
             .uid;
         Ok(Self {
             root,
+            renderer,
             uid,
             locker,
             locked,
@@ -376,8 +439,14 @@ impl Launcher {
         self.helper = None;
     }
 
-    pub fn authorizes(&mut self, sender: &str, credential: Credentials) -> bool {
-        !self.locked
+    pub fn authorizes(
+        &mut self,
+        renderer: Renderer,
+        sender: &str,
+        credential: Credentials,
+    ) -> bool {
+        self.renderer == renderer
+            && !self.locked
             && self
                 .helper
                 .as_mut()
@@ -433,29 +502,31 @@ impl Launcher {
             return Ok(self
                 .helper
                 .as_ref()
-                .map(|_| Change::Replace("The KDE floating component was hidden")));
+                .map(|_| Change::Replace("The Wayland floating component was hidden")));
         }
         let Some(helper) = &mut self.helper else {
-            self.helper =
-                Some(Helper::start(&self.root, broker, owner, self.uid).map_err(|_| INVALID)?);
+            self.helper = Some(
+                Helper::start(&self.root, broker, owner, self.uid, self.renderer)
+                    .map_err(|_| INVALID)?,
+            );
             return Ok(None);
         };
         // Discard the old session before considering a new admission generation. A fresh discovery that finds the marker removed will fail closed.
         if !unchanged_package(&helper.package.watch) {
             return Ok(Some(Change::Replace(
-                "The installed KDE floating component changed",
+                "The installed Wayland floating component changed",
             )));
         }
         if let Some(exit) = helper.child.try_wait().map_err(|_| LOST)? {
             match exit.code() {
                 Some(OUTPUT_REMOVED) => {
                     return Ok(Some(Change::Replace(
-                        "The KDE floating component's display was removed",
+                        "The Wayland floating component's display was removed",
                     )));
                 }
-                Some(SCREEN_LOCKED) => {
+                Some(SCREEN_LOCKED) if self.locker.is_some() => {
                     // The child can see lock before this connection receives ActiveChanged. Use current state so a prior unlock is respected.
-                    self.locked = screen_locked(broker.bus, &self.locker)?;
+                    self.locked = screen_locked(broker.bus, self.locker.as_deref().unwrap())?;
                     return Ok(Some(Change::Replace(LOCKED)));
                 }
                 _ => return Err(LOST),
@@ -465,7 +536,7 @@ impl Launcher {
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
-            return Err("The KDE floating component did not become available");
+            return Err("The Wayland floating component did not become available");
         }
         if !socket_open(&helper.lifeline) {
             self.disconnected();

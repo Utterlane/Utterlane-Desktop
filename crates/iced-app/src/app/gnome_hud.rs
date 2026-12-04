@@ -85,8 +85,8 @@ impl Controller {
         true
     }
 
-    pub(super) fn uses_kde(&self) -> bool {
-        self.renderer == Some(Renderer::Kde)
+    pub(super) fn uses_wayland_helper(&self) -> bool {
+        self.renderer.is_some_and(Renderer::uses_helper)
     }
 
     fn has_take(&self) -> bool {
@@ -282,7 +282,7 @@ impl App {
                 .as_ref()
                 .filter(|worker| worker.running())
         {
-            if renderer == Renderer::Kde && explicit {
+            if renderer.uses_helper() && explicit {
                 worker.probe_view();
             }
             return Task::none();
@@ -330,7 +330,10 @@ impl App {
         let wake = std::sync::Mutex::new(wake);
         match Publisher::start(
             renderer,
-            self.root.join("kde-hud"),
+            self.root.join(match renderer {
+                Renderer::Wlroots => "wayland-hud",
+                _ => "kde-hud",
+            }),
             display,
             snapshot,
             meter,
@@ -441,7 +444,7 @@ impl App {
                     {
                         continue;
                     }
-                    if self.gnome_hud.uses_kde()
+                    if self.gnome_hud.uses_wayland_helper()
                         && matches!(
                             command,
                             Command::Recents | Command::Settings | Command::Restore
