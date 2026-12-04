@@ -297,6 +297,9 @@ impl Preferences {
         if let Some(error) = &self.error {
             feedback = feedback.push(hint(format!("Not saved: {error}")));
         }
+        if self.service_sync_warning {
+            feedback = feedback.push(hint("Preferences are published. Their survival after a power failure could not be confirmed."));
+        }
         if self.ui_draft.is_some() {
             feedback = feedback.push(card(
                 "Unsaved local preference",
@@ -344,7 +347,7 @@ impl Preferences {
         let content = scrollable(body.padding(if compact { 10 } else { 20 }))
             .id("settings-content-scroll");
         // Navigation starts a new viewport. Background updates and explicit refreshes keep the same reader position.
-        let content = keyed_column([((self.section, self.home_route_context(), self.reviewed_log.is_some()), content)])
+        let content = keyed_column([((self.section, self.home_route_context(), self.reviewed_log.is_some()), content.into())])
             .width(Fill).height(Fill);
         let pane = container(content)
             .id(SETTINGS_CONTENT_SCOPE)
@@ -748,10 +751,10 @@ impl Preferences {
                 self.speech_resource_control(false),
                 hint("Auto uses CrispASR’s defaults. More than one processor uses CrispASR’s CLI and may load additional model copies; this is separate from parallel file jobs."),
                 heading("Active take decoder", 14),
-                hint(if self.live_status.is_empty() {
-                    "No live decoder status reported."
-                } else {
-                    &self.live_status
+                hint(match (self.capture_open, self.live_status.is_empty()) {
+                    (false, _) => "No active take. A saved selection does not indicate a loaded decoder.",
+                    (true, true) => "Waiting for the active take’s decoder status.",
+                    (true, false) => &self.live_status,
                 }),
                 action(
                     "Open model selection",

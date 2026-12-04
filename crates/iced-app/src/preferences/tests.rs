@@ -263,6 +263,7 @@ fn duplicate_correction_stays_in_editor_and_late_ack_never_clears_newer_typing()
     prefs
         .update(Message::Written("Newer typing".into()), root)
         .unwrap();
+    prefs.observe(&options(true, &[("utter lane", "Utterlane"), ("new phrase", "Something else")]));
     prefs.observe(&Update::CorrectionSaved { submission: 1, applied: true });
     assert_eq!(prefs.written, "Newer typing");
     prefs.update(Message::SaveCorrection, root).unwrap();

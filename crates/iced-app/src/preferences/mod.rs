@@ -196,6 +196,7 @@ pub struct Preferences {
     saved: Option<UiSettings>,
     ui_draft: Option<UiSettings>,
     writable: Option<bool>,
+    service_sync_warning: bool,
     system_startup: Option<bool>,
     engine: Option<PathBuf>,
     bundled_engine: bool,
@@ -207,6 +208,7 @@ pub struct Preferences {
     inputs: Option<BTreeMap<String, usize>>,
     mode: String,
     editable_capture: bool,
+    capture_open: bool,
     capture_status: String,
     live_status: String,
     notes: Option<NotesPreferences>,
@@ -439,6 +441,7 @@ impl Preferences {
                 self.record_transfer(if *applied { TransferStage::Selected } else { TransferStage::Failed });
             }
             Update::ArchiveCapability(ready) => self.retention.can_compress = *ready,
+            Update::SettingsSyncWarning(warning) => self.service_sync_warning = *warning,
             Update::SpeechPairChecked(checked) => self.speech_pair_checked = *checked,
             // An unreadable settings file makes the service publish fallback defaults. They do not establish the user's saved consent.
             Update::RetentionPolicy(policy) if self.writable == Some(true) => {
@@ -483,11 +486,13 @@ impl Preferences {
             }
             Update::Capture {
                 mode,
+                can_stop,
                 can_edit_notes,
                 status,
                 ..
             } => {
                 self.mode.clone_from(mode);
+                self.capture_open = *can_stop;
                 // Unlike `active`, this is already false before the first audio block, while the service is opening the input.
                 self.editable_capture = *can_edit_notes;
                 self.capture_status.clone_from(status);

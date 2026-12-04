@@ -301,30 +301,23 @@ pub fn shell<'a, M: Clone + 'a>(
         (s.width * 0.025).clamp(22., 38.)
     };
     let fills_viewport = body.as_widget().size_hint().height.is_fill();
-    let mut content = Column::new()
-        .spacing(if l.narrow { 17. } else { 23. })
-        .width(Fill);
-    if !fills_viewport {
-        content = content.push(page_head(s, c).map(map));
-    }
+    let title = (!fills_viewport).then(|| (0, page_head(s, c).map(map)));
     let notice = (!s.notice.is_empty()).then(|| {
-        container(text(&s.notice).size(14))
+        let panel = container(text(&s.notice).size(14))
             .width(Fill)
             .padding([9, 13])
-            .style(surface(c.tint, c.on_tint, c.outline, 8., 1.))
+            .style(surface(c.tint, c.on_tint, c.outline, 8., 1.));
+        (1, panel.into())
     });
-    if s.page == Page::Statistics && !fills_viewport {
+    let body = Some((2, body));
+    let sections = if s.page == Page::Statistics && !fills_viewport {
         // A background notice must not move the chart down while it is being read.
-        content = content.push(body);
-        if let Some(notice) = notice {
-            content = content.push(notice);
-        }
+        [title, body, notice]
     } else {
-        if let Some(notice) = notice {
-            content = content.push(notice);
-        }
-        content = content.push(body);
-    }
+        [title, notice, body]
+    };
+    let content = keyed_column(sections.into_iter().flatten())
+        .spacing(if l.narrow { 17. } else { 23. }).width(Fill);
     // Keep scroll position across live updates, but never open the next destination halfway down the previous page.
     let viewport: Element<M> = if fills_viewport {
         content.height(Fill).into()
@@ -363,13 +356,12 @@ pub fn shell<'a, M: Clone + 'a>(
     } else {
         viewport.into()
     };
-    let mut pane = column![toolbar(s, l, c).map(map)].width(Fill).height(Fill);
-    if let Some(warning) = &s.discard_warning {
-        pane = pane.push(container(text(warning).size(14).color(c.warning))
-            .width(Fill)
-            .padding([9, 13]));
-    }
-    let pane = pane.push(page);
+    let warning = s.discard_warning.as_ref().map(|warning| {
+        let panel = container(text(warning).size(14).color(c.warning)).width(Fill).padding([9, 13]);
+        (1, panel.into())
+    });
+    let pane = keyed_column([Some((0, toolbar(s, l, c).map(map))), warning, Some((2, page))].into_iter().flatten())
+        .width(Fill).height(Fill);
     let root: Element<M> = if l.sidebar > 0. && !l.drawer {
         row![sidebar(s, l, c).map(map), pane]
             .width(Fill)

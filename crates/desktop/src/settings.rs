@@ -210,17 +210,33 @@ impl Settings {
     }
 
     pub fn save(&self, root: &Path) -> io::Result<()> {
+        self.save_with_sync_warning(root)?.map_or(Ok(()), Err)
+    }
+
+    /// Once the replacement is visible, report a directory sync failure separately from an unpublished write.
+    pub fn save_with_sync_warning(&self, root: &Path) -> io::Result<Option<io::Error>> {
+        self.publish(root, |directory| {
+            #[cfg(unix)]
+            fs::File::open(directory)?.sync_all()?;
+            #[cfg(not(unix))]
+            let _ = directory;
+            Ok(())
+        })
+    }
+
+    fn publish(
+        &self,
+        root: &Path,
+        sync_directory: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<Option<io::Error>> {
         self.retention_policy().validate()?;
-        // Never truncate the only copy of a user's dictionary. Publish the fully
-        // written replacement in the same directory, avoiding cross-volume moves.
+        // Never truncate the only copy of a user's dictionary. Publish the fully written replacement in the same directory, avoiding cross-volume moves.
         let mut next = tempfile::NamedTempFile::new_in(root)?;
         serde_json::to_writer_pretty(next.as_file_mut(), self)?;
         next.write_all(b"\n")?;
         next.as_file().sync_all()?;
         next.persist(root.join("settings.json"))?;
-        #[cfg(unix)]
-        fs::File::open(root)?.sync_all()?;
-        Ok(())
+        Ok(sync_directory(root).err())
     }
 }
 
@@ -242,6 +258,22 @@ mod speech_model_idle_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_directory_sync_failure_is_reported_after_the_replacement_is_visible() {
+        use super::{Settings, io};
+        let root = tempfile::tempdir().unwrap();
+        Settings::default().save(root.path()).unwrap();
+        let next = Settings {
+            vocabulary: vec![("new words".into(), "Replacement".into())],
+            ..Settings::default()
+        };
+        let warning = next.publish(root.path(), |directory| {
+            assert_eq!(Settings::load(directory).unwrap().vocabulary, next.vocabulary);
+            Err(io::Error::other("injected directory sync failure"))
+        }).unwrap().unwrap();
+        assert_eq!(warning.to_string(), "injected directory sync failure");
+    }
+
     #[test]
     fn older_workspaces_default_to_original_audio_and_save_an_explicit_opt_in() {
         let legacy: super::Settings = serde_json::from_str("{}").unwrap();

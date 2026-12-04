@@ -135,7 +135,8 @@ impl SessionLog {
 
     fn job_subject(&mut self, id: &str) -> Option<Correlation> {
         let key = self.hashes.hash_one(id);
-        let known = self.jobs.get(&key).and_then(|(subject, _)| *subject)
+        let known = self.capture_subject.filter(|subject| subject.2 == Some(key))
+            .or_else(|| self.jobs.get(&key).and_then(|(subject, _)| *subject))
             .or_else(|| {
                 self.entries.iter().rev().filter_map(|event| event.subject)
                     .find(|subject| subject.2 == Some(key))
@@ -425,6 +426,7 @@ mod tests {
     #[test]
     fn capture_and_decoder_deduplicate_high_frequency_events_without_storing_payloads() {
         let mut log = SessionLog::default();
+        log.observe(&Update::Ready);
         let active = |active| Update::Capture {
             mode: "private mode".into(),
             active,
@@ -464,5 +466,26 @@ mod tests {
         assert!(!report.contains("Take #2") && !report.contains("Recording #"));
         assert!(report.contains("[ERROR] Decoder"));
         assert!(!report.contains("private") && !report.contains("omitted"));
+    }
+
+    #[test]
+    fn the_active_take_keeps_its_ordinal_when_the_log_rolls_over() {
+        let mut log = SessionLog::default();
+        let id = String::from("take-private");
+        let capture = |active| Update::Capture {
+            mode: "Dictation".into(), active, can_start: !active, can_stop: active,
+            ready_to_capture: true, can_edit_notes: !active, status: String::new(),
+        };
+        log.observe(&Update::DiagnosticTake(id.clone()));
+        log.observe(&capture(true));
+        for _ in 0..MAX_EVENTS {
+            log.failure(DiagnosticFailure::Application);
+        }
+        log.observe(&Update::HudFinishing { id: id.clone(), caption: "private".into(), estimate: None });
+        log.observe(&capture(false));
+        log.observe(&Update::HomeFinal { id, text: "private".into(), copied: false });
+        let report = log.report();
+        assert_eq!(report.matches("Take #1").count(), 3);
+        assert!(!report.contains("Take #2") && !report.contains("private"));
     }
 }

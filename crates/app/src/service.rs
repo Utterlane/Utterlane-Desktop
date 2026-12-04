@@ -231,6 +231,8 @@ pub struct NoteResult {
 pub enum Update {
     #[cfg(any(test, feature = "workspace-ui"))]
     CorrectionSaved { submission: u64, applied: bool },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    SettingsSyncWarning(bool),
     #[cfg(test)]
     FixtureCaptureOpened(String),
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -1484,16 +1486,20 @@ impl Service {
                 .filter(|path| !matches!(change, SpeechChange::Engine) || path.is_file());
             #[cfg(any(test, feature = "workspace-ui"))]
             let pair_checked = engine.is_some() && model.is_some();
-            let result = match (engine, model) {
-                (Some(executable), Some(model)) => {
-                    local_asr::CrispAsr::new_with_cancellation(executable, model, cancellation).map(drop)
-                }
-                (Some(executable), None) => local_asr::validate_executable(&executable).map(drop),
-                (None, Some(model)) => local_asr::validate_model_file(model),
-                (None, None) => Ok(()),
+            let result = if engine.is_none() && matches!(change, SpeechChange::Engine) {
+                Err(problem("Bundled CrispASR is unavailable. The current engine selection was kept."))
+            } else {
+                match (engine, model) {
+                    (Some(executable), Some(model)) => {
+                        local_asr::CrispAsr::new_with_cancellation(executable, model, cancellation).map(drop)
+                    }
+                    (Some(executable), None) => local_asr::validate_executable(&executable).map(drop),
+                    (None, Some(model)) => local_asr::validate_model_file(model),
+                    (None, None) => Ok(()),
+                }.map_err(io::Error::other)
             };
             let _ = tx.send(Request::SpeechConfigured {
-                result: result.map(|_| paths).map_err(io::Error::other),
+                result: result.map(|_| paths),
                 model_selection,
                 #[cfg(any(test, feature = "workspace-ui"))]
                 pair_checked,
@@ -1514,7 +1520,7 @@ impl Service {
         next.engine = paths.engine;
         next.model = paths.model;
         if let Err(error) = self.save(next) {
-            // On Unix the settings rename can succeed before the directory sync fails. Do not remove a model the file may already reference.
+            // Reclaim the staged copy only when the on-disk settings do not refer to it.
             if let Some(path) = installed
                 && Settings::load(self.root()).is_ok_and(|saved| saved.model.as_ref() != Some(&path))
             {
@@ -1565,7 +1571,7 @@ impl Service {
                 "Preferences cannot be changed until the existing settings file is readable.",
             ));
         }
-        next.save(self.root())?;
+        let sync_warning = next.save_with_sync_warning(self.root())?;
         if next.discard_key != self.settings.discard_key && self.capture.is_some() {
             // Retire all presses and confirmations made under the previous binding.
             self.capture_generation = self.capture_generation.wrapping_add(1);
@@ -1578,6 +1584,12 @@ impl Service {
         self.publish_options();
         self.publish_capture();
         self.publish_recovery();
+        #[cfg(any(test, feature = "workspace-ui"))]
+        self.send(Update::SettingsSyncWarning(sync_warning.is_some()));
+        #[cfg(not(any(test, feature = "workspace-ui")))]
+        if sync_warning.is_some() {
+            self.notice("Preferences are published. Their survival after a power failure could not be confirmed.");
+        }
         Ok(())
     }
 
@@ -3869,9 +3881,6 @@ impl Service {
                 })?;
             }
             Request::SelectEngine(engine) => {
-                if engine.is_none() && local_asr::bundled_executable().is_none() {
-                    return Err(problem("Bundled CrispASR is unavailable. The current engine selection was kept."));
-                }
                 self.configure_speech(SpeechPaths {
                     engine,
                     model: self.settings.model.clone(),
