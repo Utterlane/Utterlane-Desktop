@@ -294,6 +294,7 @@ impl App {
         self.gnome_fallback(match renderer {
             Renderer::Gnome => "Waiting for the enabled, paired GNOME Shell extension",
             Renderer::Kde => "Waiting for the enabled, paired KDE component",
+            Renderer::Wlroots => "Waiting for the enabled, paired wlroots component",
         });
         iced::window::run(self.main, |window| {
             DisplayIdentity::from_window(window).map_err(|error| error.to_string())

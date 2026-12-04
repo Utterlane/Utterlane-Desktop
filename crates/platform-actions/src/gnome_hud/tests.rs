@@ -1,6 +1,8 @@
 use super::*;
 use std::cell::Cell;
 
+mod layer_host;
+
 struct FakeBus {
     shell: Cell<bool>,
     publisher: Cell<bool>,
@@ -9,6 +11,7 @@ struct FakeBus {
     approved_shell: bool,
     paired: bool,
     kde: Option<(KdePeer, Credentials)>,
+    wlroots: Option<(KdePeer, Credentials)>,
 }
 
 impl Default for FakeBus {
@@ -21,6 +24,7 @@ impl Default for FakeBus {
             approved_shell: true,
             paired: true,
             kde: None,
+            wlroots: None,
         }
     }
 }
@@ -65,10 +69,14 @@ impl Identity for FakeBus {
         self.paired
     }
 
-    fn launched_kde(&self, sender: &str, credential: Credentials) -> bool {
-        self.kde
-            .as_ref()
-            .is_some_and(|(peer, child)| peer.matches(sender, *child, credential))
+    fn launched_helper(&self, renderer: Renderer, sender: &str, credential: Credentials) -> bool {
+        match renderer {
+            Renderer::Kde => &self.kde,
+            Renderer::Wlroots => &self.wlroots,
+            Renderer::Gnome => return false,
+        }
+        .as_ref()
+        .is_some_and(|(peer, child)| peer.matches(sender, *child, credential))
     }
 }
 
@@ -78,6 +86,109 @@ fn state() -> Snapshot {
         caption: Some("Synthetic caption".into()),
         ..Snapshot::default()
     }
+}
+
+#[test]
+fn wlroots_requires_its_own_capabilities_a_live_child_and_a_native_map() {
+    let now = Instant::now();
+    let mut endpoint = Endpoint::for_renderer("instance".into(), Renderer::Wlroots);
+    endpoint.update(Snapshot {
+        capture: Capture::Idle,
+        ..state()
+    });
+    let challenge = "12".repeat(32);
+    let child = Credentials { uid: 1000, pid: 87 };
+    let mut bus = FakeBus::default();
+    let caps = &["wlroots-layer-shell", "wlroots-verified-wayland-peer"];
+    let open = |endpoint: &mut Endpoint, bus: &FakeBus, sender, capabilities| {
+        endpoint.open(
+            Open {
+                publisher: ":1.9",
+                sender,
+                version: (1, 0),
+                capabilities,
+            },
+            bus,
+            "token".into(),
+            now,
+        )
+    };
+    assert!(!open(&mut endpoint, &bus, ":1.42", caps));
+    bus.kde = Some((
+        KdePeer::from_echo(&challenge, format!(":1.42 {challenge}").as_bytes()).unwrap(),
+        child,
+    ));
+    assert!(
+        !open(&mut endpoint, &bus, ":1.42", caps),
+        "KDE admission is not transferable"
+    );
+    bus.wlroots = bus.kde.take();
+    assert!(!open(&mut endpoint, &bus, ":1.43", caps));
+    assert!(!open(&mut endpoint, &bus, ":1.42", &caps[..1]));
+    assert!(open(&mut endpoint, &bus, ":1.42", caps));
+    let mut host = crate::gnome_hud::layer_host::Host::new(4).unwrap();
+    let initial = endpoint
+        .read(":1.42", "token", 0, 0, now)
+        .unwrap()
+        .0
+        .unwrap();
+    assert!(host.snapshot(initial.clone(), now));
+    assert!(host.configured());
+    endpoint
+        .report(":1.42", "token", host.view(0), now)
+        .unwrap();
+    assert_eq!(
+        endpoint.command(":1.42", "token", 1, 0, Command::Record, now),
+        Some(Receipt::Unavailable)
+    );
+    assert!(host.mapped(now));
+    endpoint
+        .report(":1.42", "token", host.view(0), now)
+        .unwrap();
+    assert!(host.capture_press(true, now));
+    let record = host.capture_release(true, now).unwrap();
+    assert_eq!(
+        endpoint.command(":1.42", "token", 2, record.epoch, record.command, now),
+        Some(Receipt::Dispatch)
+    );
+    endpoint.receipt(2, Receipt::Accepted);
+    assert_eq!(
+        endpoint.command(":1.42", "token", 2, record.epoch, record.command, now),
+        Some(Receipt::Accepted)
+    );
+    endpoint.update(Snapshot {
+        epoch: 1,
+        capture: Capture::Recording,
+        ..state()
+    });
+    assert_eq!(
+        endpoint.command(":1.42", "token", 3, record.epoch, record.command, now),
+        Some(Receipt::Stale)
+    );
+    endpoint.frame(Frame {
+        reveal: 1.0,
+        levels: vec![0.4],
+        ..Frame::default()
+    });
+    assert_eq!(endpoint.notify(now), Some((":1.42", "token")));
+    assert_eq!(
+        endpoint.notification_deadline(),
+        Some(now + Duration::from_secs(3))
+    );
+    let (revision, sequence) = host.cursors();
+    let (snapshot, frame) = endpoint
+        .read(":1.42", "token", revision, sequence, now)
+        .unwrap();
+    assert!(host.snapshot(snapshot.unwrap().clone(), now));
+    assert!(host.frame(frame.unwrap().clone()));
+    assert_eq!(host.presentation().unwrap().1.unwrap().levels, [0.4]);
+    let current = endpoint.command_guard().unwrap();
+    endpoint.revoke_peer().unwrap();
+    host.closed();
+    assert!(host.presentation().is_none());
+    assert!(!current.load(Ordering::Acquire));
+    assert!(endpoint.read(":1.42", "token", 0, 0, now).is_none());
+    assert!(endpoint.state.caption.is_none());
 }
 
 #[test]
