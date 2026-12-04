@@ -1,4 +1,4 @@
-pub use crate::history::WritingStatistics;
+pub use crate::history::{HistoryFilter, WritingStatistics};
 pub mod capture_preferences;
 mod delivery;
 #[cfg(any(test, feature = "workspace-ui"))]
@@ -165,7 +165,7 @@ pub enum Request {
         query: String,
         offset: usize,
         limit: usize,
-        imports_only: bool,
+        filter: HistoryFilter,
     },
     ExportTrack {
         id: String,
@@ -1947,6 +1947,7 @@ impl Service {
                         Entry {
                             id: job.id.clone(),
                             title: source_title(job),
+                            source: HistoryFilter::for_source(&job.source),
                             day: start.and_then(local_start_day),
                             imported: kind == Kind::Import,
                             personal: kind == Kind::Writing,
@@ -1957,9 +1958,18 @@ impl Service {
                                 .is_some_and(|s| !s.audio_tracks.is_empty()),
                         }
                     })
-                    .chain(self.managed.iter().filter(|(_, s)| !s.completed && !s.audio_tracks.is_empty()).map(|(id,_)| Entry {
-                        id:id.clone(), title:format!("Live recording · {id}"), imported:false, personal:false, seconds:None, day:None, has_audio:true,
-                    }))
+                    .chain(self.managed.iter()
+                        .filter(|(id, s)| !self.live_jobs.contains(*id) && !s.completed && !s.audio_tracks.is_empty())
+                        .map(|(id, _)| Entry {
+                            id: id.clone(),
+                            title: format!("Live recording · {id}"),
+                            source: id.strip_prefix("take-").and_then(HistoryFilter::for_take),
+                            imported: false,
+                            personal: false,
+                            seconds: None,
+                            day: None,
+                            has_audio: true,
+                        }))
                     .collect()
             })
             .clone()
@@ -2868,6 +2878,9 @@ impl Service {
         while let Some(id) = self.running.iter().find_map(|(id, worker)| worker.is_finished().then(|| id.clone())) {
             let w = self.running.remove(&id).expect("finished worker");
             let live = self.live_jobs.remove(&id);
+            if live {
+                self.history_entries = None;
+            }
             #[cfg(any(test, feature = "workspace-ui"))]
             let completed_take = id.clone();
             let session_retry = self.session_retries.remove(&id).is_some();
@@ -3880,20 +3893,16 @@ impl Service {
                     });
                 }
             }
-            Request::SearchHistory {
-                request_id,
-                query,
-                offset,
-                limit,
-                imports_only,
-            }
-            | Request::SearchLibrary {
-                request_id,
-                query,
-                offset,
-                limit,
-                imports_only,
-            } => {
+            search @ (Request::SearchHistory { .. } | Request::SearchLibrary { .. }) => {
+                let (request_id, query, offset, limit, filter) = match search {
+                    Request::SearchHistory { request_id, query, offset, limit, imports_only } => (
+                        request_id, query, offset, limit,
+                        if imports_only { HistoryFilter::Imports } else { HistoryFilter::All },
+                    ),
+                    Request::SearchLibrary { request_id, query, offset, limit, filter } =>
+                        (request_id, query, offset, limit, filter),
+                    _ => unreachable!(),
+                };
                 let entries = self.history_snapshot();
                 self.searches.retain(|_, flag| flag.strong_count() != 0);
                 let cancelled = Arc::new(AtomicBool::new(false));
@@ -3905,7 +3914,7 @@ impl Service {
                     query,
                     offset,
                     limit,
-                    imports_only,
+                    filter,
                     include_audio,
                 })?;
             }

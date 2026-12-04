@@ -17,7 +17,10 @@ use iced::{
 };
 use std::borrow::Cow;
 use std::sync::LazyLock;
+use utterlane_controller::service::HistoryFilter;
 use utterlane_desktop::transcription::JobProgress;
+
+pub(crate) const HISTORY_RESULTS: &str = "history-results";
 
 fn strong<'a>(value: impl Into<Cow<'a, str>>, size: f32) -> Text<'a> {
     text(value.into()).size(size).font(Font {
@@ -409,8 +412,10 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
             "No matching recordings."
         } else if picker {
             "No retained transcripts to show."
-        } else if search.imports_only {
+        } else if search.filter == HistoryFilter::Imports {
             "No retained imports to show."
+        } else if search.filter != HistoryFilter::All {
+            "No retained recordings of this type."
         } else {
             "No retained recordings to show."
         }));
@@ -479,8 +484,8 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
             more,
         )
     });
-    let filter = |label, imports| {
-        let selected = search.imports_only == imports;
+    let filter = |label, kind| {
+        let selected = search.filter == kind;
         command(
             if selected {
                 format!("✓ {label}")
@@ -492,7 +497,7 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
             } else {
                 WorkspaceLook::Command
             },
-            Some(Message::Filter(imports)),
+            Some(Message::Filter(kind)),
         )
     };
     let count = search.rows.len();
@@ -514,15 +519,21 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
     let panel = column![
         heading,
         column![strong("Search recordings", 13.), field].spacing(6),
-        row![filter("All", false), filter("Imports", true)]
-            .spacing(8)
-            .wrap(),
+        row![
+            filter("All", HistoryFilter::All),
+            filter("Imports", HistoryFilter::Imports),
+            filter("Dictation", HistoryFilter::Dictation),
+            filter("Notes", HistoryFilter::Notes),
+            filter("Meeting", HistoryFilter::Meeting),
+            filter("Lecture", HistoryFilter::Lecture),
+            filter("Agentic", HistoryFilter::Agentic),
+        ].spacing(8).wrap(),
         list
     ]
     .extend(more)
     .spacing(12);
     document(
-        "history-results",
+        HISTORY_RESULTS,
         column![
             page(
                 "History",
@@ -557,7 +568,7 @@ pub fn imports(app: &App) -> Element<'_, Message> {
         command(
             "View imports in History",
             WorkspaceLook::Command,
-            Some(Message::CompletedImports)
+            Some(Message::ShowHistory(HistoryFilter::Imports))
         )
     ]
     .spacing(8)

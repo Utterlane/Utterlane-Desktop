@@ -1,4 +1,4 @@
-use crate::service::{self, RecordingSetup, Request, Update};
+use crate::service::{self, HistoryFilter, RecordingSetup, Request, Update};
 use std::{
     fs, path::Path, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc}, thread,
     time::{Duration, Instant},
@@ -1773,6 +1773,64 @@ fn statistics_counts_only_completed_personal_writing_and_pairs_time_with_its_wor
 }
 
 #[test]
+fn history_filters_durable_sources_before_paging_and_preserves_legacy_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for id in ["dictation-91", "notes-82", "meeting-73", "lecture-64", "agentic-55", "notes-unclassified", "meeting-103"] {
+        retained_take(root, id, if id == "meeting-103" { "different words" } else { "needle" });
+    }
+    let mut sink = PcmSink::new(root, "fixture-1").unwrap();
+    sink.accept(InputFormat { channels: 1, sample_rate: 16000 }, &[1; 8]).unwrap();
+    sink.finish().unwrap();
+    let input = root.join("meeting-source.wav");
+    recording::export_wav(root, "fixture-1", &input).unwrap();
+    let import = JobStore::open(root).unwrap().enqueue_file(
+        &input,
+        &EngineSelection { executable: root.join("engine"), model: root.join("model"), language: None, resources: Default::default() },
+    ).unwrap();
+    publish_fixture_result(root, &import.id, "needle");
+    let session = Session::open(root);
+    session.until(|update| matches!(update, Update::Ready));
+    let mut request_id = 0;
+    let mut page = |filter, offset, limit| {
+        request_id += 1;
+        session.tx.send(Request::SearchLibrary {
+            request_id, query: "needle".into(), offset, limit, filter,
+        }).unwrap();
+        let mut answer = None;
+        session.until(|update| match update {
+            Update::HistoryPage { request_id: id, rows, has_more, unavailable } if id == request_id => {
+                assert_eq!(unavailable, 0);
+                answer = Some((rows.into_iter().map(|row| row.0).collect::<Vec<_>>(), has_more));
+                true
+            }
+            _ => false,
+        });
+        answer.unwrap()
+    };
+    for (filter, expected) in [
+        (HistoryFilter::Dictation, "take-dictation-91"),
+        (HistoryFilter::Notes, "take-notes-82"),
+        (HistoryFilter::Meeting, "take-meeting-73"),
+        (HistoryFilter::Lecture, "take-lecture-64"),
+        (HistoryFilter::Agentic, "take-agentic-55"),
+        (HistoryFilter::Imports, import.id.as_str()),
+    ] {
+        assert_eq!(page(filter, 0, 1), (vec![expected.to_owned()], false));
+    }
+    let (mut first, more) = page(HistoryFilter::All, 0, 2);
+    assert!(more);
+    assert_eq!(page(HistoryFilter::Meeting, 2, 2), (vec![], false));
+    let (older, more) = page(HistoryFilter::All, 2, 10);
+    assert!(!more);
+    first.extend(older);
+    first.sort();
+    let mut expected = ["take-dictation-91", "take-notes-82", "take-meeting-73", "take-lecture-64", "take-agentic-55", "take-notes-unclassified", &import.id];
+    expected.sort();
+    assert_eq!(first.iter().map(String::as_str).collect::<Vec<_>>(), expected);
+}
+
+#[test]
 fn picker_returns_only_its_requested_original_or_an_id_bound_error() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static COPIES: AtomicUsize = AtomicUsize::new(0);
@@ -2596,7 +2654,7 @@ fn completed_lecture_meeting_and_notes_follow_independent_history_retention() {
                 _ => false,
             });
             reopened.tx.send(Request::SearchLibrary {
-                request_id: 43, query: String::new(), offset: 0, limit: 8, imports_only: false,
+                request_id: 43, query: String::new(), offset: 0, limit: 8, filter: HistoryFilter::All,
             }).unwrap();
             reopened.until(|event| match event {
                 Update::HistoryPage { request_id: 43, rows, unavailable: 0, .. } => {
@@ -2733,7 +2791,7 @@ fn compressed_stop_drains_on_quit_and_audio_only_history_reopens_in_its_actual_f
     assert!(root.join(format!("capture-{take}.ulc")).exists());
     let session = Session::open(root);
     session.until(|e| matches!(e,Update::Ready));
-    session.tx.send(Request::SearchLibrary { request_id:89, query:String::new(), offset:0, limit:10, imports_only:false }).unwrap();
+    session.tx.send(Request::SearchLibrary { request_id:89, query:String::new(), offset:0, limit:10, filter:HistoryFilter::All }).unwrap();
     session.until(|e| matches!(e, Update::HistoryPage { request_id:89,rows,.. } if rows.iter().any(|row| row.0 == job)));
     session.tx.send(Request::Open(job.clone())).unwrap();
     session.until(|e| matches!(e,Update::Detail{id,text,..} if id==job && text.is_empty()));
@@ -2885,7 +2943,7 @@ fn import_queue_keeps_words_without_an_owned_recording() {
                 query: String::new(),
                 offset: 0,
                 limit: 5,
-                imports_only: true,
+                filter: HistoryFilter::Imports,
             })
             .unwrap();
         session.until(|u| match u {
@@ -3218,7 +3276,7 @@ fn audio_only_history_opens_and_exports_the_original_without_appearing_in_recent
             query: "meeting".into(),
             offset: 0,
             limit: 8,
-            imports_only: false,
+            filter: HistoryFilter::All,
         })
         .unwrap();
     session.until(|e|matches!(e,Update::HistoryPage{request_id:46,rows,..} if rows.len()==1 && rows[0].0==job.id));

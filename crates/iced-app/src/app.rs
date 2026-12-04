@@ -3,14 +3,14 @@ use iced::futures::channel::mpsc as async_mpsc;
 use iced::{Element, Size, Subscription, Task, Theme, keyboard, window};
 use platform_actions::{Intent, PlatformActions, PlatformEvent, PointerAnchor, Shortcut};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use utterlane_controller::service::{self, CaptureOrigin, NoteResult, RecordingSetup, Request, Row, Update};
+use utterlane_controller::service::{self, CaptureOrigin, HistoryFilter, NoteResult, RecordingSetup, Request, Row, Update};
 use utterlane_desktop::{app_data::AppData, notes::Destination, transcription::JobProgress};
 use workspace::{Action, Page};
 mod discard;
@@ -516,12 +516,12 @@ pub enum Message {
     OlderRecents(window::Id),
     RecentsScrolled(window::Id, bool),
     RecentsAdvanced(window::Id, Option<bool>),
-    Filter(bool),
+    Filter(HistoryFilter),
     Recent(Option<window::Id>, String),
     Closed(window::Id),
     DismissReminder,
     StopReminder,
-    CompletedImports,
+    ShowHistory(HistoryFilter),
     SkippedImportPage(usize),
     CopyText(String),
     Retry(String),
@@ -678,7 +678,7 @@ mod recovery_tests {
 pub struct Search {
     pub query: String,
     pub rows: Vec<Row>,
-    pub imports_only: bool,
+    pub filter: HistoryFilter,
     pub has_more: bool,
     pub unavailable: usize,
     pub first_older: Option<usize>,
@@ -728,6 +728,48 @@ impl Search {
 #[cfg(test)]
 mod search_tests {
     use super::*;
+
+    #[test]
+    fn completed_imports_handoff_clears_a_hidden_query_and_rejects_its_late_page() {
+        let blocked = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let _ = app.workspace_action(Action::Navigate(Page::History));
+        let _ = app.update(Message::Filter(HistoryFilter::Meeting));
+        let _ = app.update(Message::Search(None, "hidden query".into()));
+        let stale = app.history.pending.unwrap();
+        let _ = app.workspace_action(Action::Navigate(Page::Imports));
+        let _ = app.update(Message::ShowHistory(HistoryFilter::Imports));
+        assert_eq!(app.workspace.page, Page::History);
+        assert_eq!(app.history.filter, HistoryFilter::Imports);
+        assert!(app.history.query.is_empty());
+        let current = app.history.pending.unwrap();
+        for (request_id, id) in [(stale, "stale"), (current, "import"), (stale, "late")] {
+            let _ = app.service_event(Update::HistoryPage {
+                request_id, rows: vec![(id.into(), id.into(), id.into())], has_more: false, unavailable: 0,
+            });
+        }
+        assert_eq!(app.history.rows.len(), 1);
+        assert_eq!(app.history.rows[0].0, "import");
+    }
+
+    #[test]
+    fn live_finishing_summary_keeps_the_other_take_when_one_finishes() {
+        let blocked = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        for id in ["take-first", "take-second"] {
+            let _ = app.service_event(Update::HudFinishing { id: id.into(), caption: String::new(), estimate: None });
+        }
+        let _ = app.service_event(Update::HudFinished("take-first".into()));
+        let _ = app.service_event(Update::HudFinished("file-unrelated".into()));
+        assert_eq!(app.finishing_count(), 1);
+        assert!(app.workspace.history.is_empty());
+        let _ = app.service_event(Update::HudFinished("take-second".into()));
+        assert_eq!(app.finishing_count(), 0);
+    }
 
     #[test]
     fn only_an_explicit_page_request_reveals_the_first_new_match() {
@@ -848,6 +890,7 @@ pub struct App {
     sequence: u64,
     pub caption: String,
     hud_finishing: hud::Finishing,
+    finishing_takes: HashSet<String>,
     pub caption_status: String,
     pub speaker_caption: Option<String>,
     pub levels: Vec<u8>,
@@ -1180,6 +1223,7 @@ impl App {
                 sequence: 0,
                 caption: String::new(),
                 hud_finishing: hud::Finishing::default(),
+                finishing_takes: HashSet::new(),
                 caption_status: String::new(),
                 speaker_caption: None,
                 levels: vec![],
@@ -1432,6 +1476,10 @@ impl App {
         };
         surfaces::ordered_dialog(body, id, self.delete_confirmation.is_some(), false)
     }
+    pub(crate) fn finishing_count(&self) -> usize {
+        self.finishing_takes.len()
+    }
+
     fn refresh_search(&mut self, picker: bool, more: bool) {
         let existing = if picker {
             self.recents.pending
@@ -1453,19 +1501,19 @@ impl App {
             search.rows.clear();
             search.first_older = None;
             search.has_more = false;
+            search.unavailable = 0;
             search.recents_hidden_rows = None;
         }
         let request_id = self.sequence;
         let query = search.query.clone();
         let offset = search.rows.len();
-        let imports_only = search.imports_only;
         let request = if picker {
             Request::SearchHistory {
                 request_id,
                 query,
                 offset,
                 limit: 8,
-                imports_only,
+                imports_only: false,
             }
         } else {
             Request::SearchLibrary {
@@ -1473,7 +1521,7 @@ impl App {
                 query,
                 offset,
                 limit: 40,
-                imports_only,
+                filter: search.filter,
             }
         };
         self.send(request);
@@ -1847,10 +1895,16 @@ impl App {
                 self.caption_status = status;
             }
             Update::HudSpeakerCaption(caption) => self.speaker_caption = caption,
-            Update::HudFinishing { id, caption, estimate } => self.hud_finishing.begin(id, caption, estimate),
+            Update::HudFinishing { id, caption, estimate } => {
+                self.finishing_takes.insert(id.clone());
+                self.hud_finishing.begin(id, caption, estimate);
+            }
             Update::HudProgress { id, progress, at } => self.hud_finishing.progress(&id, progress, at),
             Update::HudCaption { id, caption } => self.hud_finishing.caption(&id, caption),
-            Update::HudFinished(id) => self.hud_finishing.finish(&id),
+            Update::HudFinished(id) => {
+                self.finishing_takes.remove(&id);
+                self.hud_finishing.finish(&id);
+            }
             Update::ImportProgress { id, progress } => {
                 if self.import_progress.contains_key(&id)
                     || self.queue.iter().any(|(job, _, stage)| job == &id && import_is_pending(job, stage))
@@ -2364,6 +2418,7 @@ impl App {
             self.capture_generation = None;
             self.clear_discard_prompt();
             self.hud_finishing = hud::Finishing::default();
+            self.finishing_takes.clear();
             self.hud_state.catalog(&[]);
             self.workspace.imports_remaining = 0;
             self.import_progress.clear();
@@ -3072,11 +3127,18 @@ impl App {
                 }
                 self.refresh_search(picker.is_some(), false);
             }
-            Message::Filter(only) => {
-                self.history.imports_only = only;
-                self.refresh_search(false, false);
+            Message::Filter(filter) => {
+                if self.history.filter != filter {
+                    self.history.filter = filter;
+                    self.refresh_search(false, false);
+                }
             }
-            Message::More(picker) => self.refresh_search(picker, true),
+            Message::More(picker) => {
+                let search = if picker { &self.recents } else { &self.history };
+                if search.has_more && !search.loading() {
+                    self.refresh_search(picker, true);
+                }
+            }
             Message::OlderRecents(id) if self.picker == Some(id) => {
                 return surfaces::advance_recents().map(move |result| Message::RecentsAdvanced(id, result));
             }
@@ -3094,9 +3156,12 @@ impl App {
                 }
             }
             Message::OlderRecents(_) | Message::RecentsScrolled(..) | Message::RecentsAdvanced(..) => {}
-            Message::CompletedImports => {
-                self.history.imports_only = true;
-                return self.workspace_action(Action::Navigate(Page::History));
+            Message::ShowHistory(filter) => {
+                self.history.filter = filter;
+                self.history.query.clear();
+                return self.workspace_action(Action::Navigate(Page::History)).chain(
+                    iced::widget::operation::snap_to(surfaces::HISTORY_RESULTS, iced::widget::scrollable::RelativeOffset::START),
+                );
             }
             Message::DismissReminder => self.clear_reminder(),
             Message::StopReminder => {
