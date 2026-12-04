@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn workspace_skip_scope_contains_content_but_is_unreachable_behind_the_drawer() {
+    use iced::advanced::{Layout, layout::Limits, widget::{Id, Operation, Tree, operation}};
+    use iced::{Font, Pixels, Renderer, Size};
+    let renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+    for (width, expanded, covered) in [(360., false, false), (360., true, true), (641., false, false), (1101., false, false)] {
+        let state = ViewState { width, expanded, can_start: true, ..Default::default() };
+        let mut view = view(&state, None, false);
+        let mut tree = Tree::new(view.as_widget());
+        let node = view.as_widget_mut().layout(
+            &mut tree, &renderer, &Limits::new(Size::ZERO, Size::new(width, 720.)),
+        );
+        let mut count = operation::scope(Id::from(CONTENT_SCOPE), operation::focusable::count());
+        view.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut count);
+        assert!(matches!(count.finish(), operation::Outcome::Some(result)
+            if (result.total == 0) == covered && result.focused.is_none()));
+    }
+}
+
+#[test]
 fn narrow_drawer_removes_covered_record_button_from_widget_traversal() {
     use iced::advanced::{
         Layout,

@@ -180,7 +180,10 @@ fn modes(s: &ViewState, c: Colors) -> Element<'_, Action> {
     let gap = if s.width > 1100. { 9 } else { 6 };
     let mut group = column![
         row![
-            heading("Capture mode", 21, c.ink).width(Fill),
+            column![
+                heading("Capture mode", 21, c.ink),
+                text(format!("Selected: {}", s.mode)).size(12).color(c.muted),
+            ].width(Fill).spacing(3),
             link(
                 "Configure modes",
                 Action::SettingsSection("Capture modes", "home-capture-settings"),

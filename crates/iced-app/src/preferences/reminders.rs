@@ -5,7 +5,7 @@ use super::{
 };
 use iced::{
     Element,
-    widget::{checkbox, column, row},
+    widget::{column, row},
 };
 use platform_actions::reminders::{Command, Outcome, Reminder};
 use std::{io, path::Path};
@@ -339,9 +339,10 @@ impl Preferences {
     pub(super) fn reminders_view(&self) -> Element<'_, Message> {
         let saved = self.saved.unwrap_or_default();
         let mut body = column![
-            checkbox(self.ui_choice().hourly_reminders)
-                .label("Remind me every hour while recording")
-                .on_toggle(Message::HourlyReminders),
+            crate::workspace::keyboard_toggle(
+                self.ui_choice().hourly_reminders, "Remind me every hour while recording", true,
+                Message::HourlyReminders,
+            ),
             hint(
                 "Only live recording time counts. After a pause or suspension, at most one current reminder appears. Stop ends reminders for that take."
             )

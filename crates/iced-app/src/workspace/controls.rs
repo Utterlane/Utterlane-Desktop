@@ -10,7 +10,7 @@ use iced::advanced::{
 use iced::keyboard::{Key, key::Named};
 use iced::widget::{Button, Text, button, container, row, text, tooltip};
 use iced::{Center, Color, Element, Event, Fill, Length, Rectangle, Renderer, Size, Theme, Vector};
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 
 /// Keep the covered page painted and its scroll/selection state intact, but omit it from pointer, keyboard, clipboard and focus operations while the navigation drawer is open.
 pub(crate) fn covered<'a, M: 'a>(body: Element<'a, M>) -> Element<'a, M> {
@@ -91,11 +91,11 @@ pub(super) fn line(c: Colors) -> Element<'static, Action> {
 
 pub(super) fn hint<'a>(
     control: Element<'a, Action>,
-    label: &'a str,
+    label: impl Into<Cow<'a, str>>,
     position: tooltip::Position,
     c: Colors,
 ) -> Element<'a, Action> {
-    tooltip(control, text(label).size(12), position)
+    tooltip(control, text(label.into()).size(12), position)
         .gap(5)
         .padding(6)
         .snap_within_viewport(true)
@@ -172,7 +172,30 @@ impl Focusable for Focus {
 
 enum KeyAction<M> {
     Activate(M),
+    ActivateWithHint(M),
+    Choose { previous: Option<M>, next: Option<M> },
     RevealTooltip,
+}
+
+pub(super) fn hinted_button<'a>(
+    id: Option<&'static str>,
+    button: Button<'a, Action>,
+    action: Option<Action>,
+    label: impl Into<Cow<'a, str>>,
+    position: tooltip::Position,
+    colors: Colors,
+) -> Element<'a, Action> {
+    let inner = hint(button.on_press_maybe(action.clone()).into(), label, position, colors);
+    if let Some(action) = action {
+        Element::new(KeyButton {
+            inner,
+            action: Some(KeyAction::ActivateWithHint(action)),
+            ring: None,
+            id: id.map(Into::into),
+        })
+    } else {
+        inner
+    }
 }
 
 /// Give Iced's pointer controls normal focus traversal and a visible focus ring.
@@ -269,6 +292,44 @@ pub(crate) fn named_keyboard_choice<'a, M: Clone + 'a>(
     })
 }
 
+/// Iced's pick list handles pointer selection. The focused field also accepts the standard directional keys without opening its pointer menu.
+pub(crate) fn keyboard_pick_list<'a, T, M>(
+    options: impl Borrow<[T]> + 'a,
+    selected: Option<T>,
+    placeholder: &str,
+    on_select: impl Fn(T) -> M + 'a,
+) -> Element<'a, M>
+where
+    T: ToString + PartialEq + Clone + 'a,
+    M: Clone + 'a,
+{
+    let choices = options.borrow();
+    let index = selected.as_ref().and_then(|current| choices.iter().position(|choice| choice == current));
+    let previous = index.and_then(|index| index.checked_sub(1)).and_then(|index| choices.get(index));
+    let next = choices.get(index.map_or(0, |index| index + 1));
+    let action = (!choices.is_empty()).then(|| KeyAction::Choose {
+        previous: previous.cloned().map(&on_select),
+        next: next.cloned().map(&on_select),
+    });
+    let picker = iced::widget::pick_list(options, selected, on_select)
+        .width(Fill)
+        .placeholder(placeholder);
+    Element::new(KeyButton { inner: picker.into(), action, ring: None, id: None })
+}
+
+pub(crate) fn keyboard_toggle<'a, M: Clone + 'a>(
+    checked: bool,
+    label: impl Into<String>,
+    enabled: bool,
+    on_toggle: impl Fn(bool) -> M + 'a,
+) -> Element<'a, M> {
+    let action = enabled.then(|| on_toggle(!checked));
+    let widget = iced::widget::checkbox(checked).label(label)
+        .text_wrapping(text::Wrapping::WordOrGlyph)
+        .on_toggle_maybe(enabled.then_some(on_toggle));
+    keyboard_choice(widget.into(), action)
+}
+
 /// Give a passive information icon a tab stop that reveals the same tooltip as hover.
 pub(crate) fn focusable_tooltip<'a, M: Clone + 'a>(
     info: tooltip::Tooltip<'a, M, Theme, Renderer>,
@@ -343,6 +404,24 @@ impl<M: Clone> Widget<M, Theme, Renderer> for KeyButton<'_, M> {
             return;
         }
         let focus = tree.state.downcast_mut::<Focus>();
+        if focus.is_focused()
+            && let Some(KeyAction::Choose { previous, next }) = &self.action
+            && let Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, repeat, .. }) = event
+            && modifiers.is_empty()
+        {
+            let choice = match key {
+                Key::Named(Named::ArrowUp | Named::ArrowLeft) => Some(previous),
+                Key::Named(Named::ArrowDown | Named::ArrowRight) => Some(next),
+                _ => None,
+            };
+            if let Some(choice) = choice {
+                if !repeat && let Some(message) = choice {
+                    shell.publish(message.clone());
+                }
+                shell.capture_event();
+                return;
+            }
+        }
         if let Event::Keyboard(iced::keyboard::Event::KeyPressed {
             key,
             modifiers,
@@ -353,7 +432,7 @@ impl<M: Clone> Widget<M, Theme, Renderer> for KeyButton<'_, M> {
                 || matches!(key, Key::Character(ch) if ch.as_str() == " "))
             && modifiers.is_empty()
             && focus.is_focused()
-            && let Some(KeyAction::Activate(action)) = &self.action
+            && let Some(KeyAction::Activate(action) | KeyAction::ActivateWithHint(action)) = &self.action
         {
             if !repeat {
                 shell.publish(action.clone());
@@ -371,9 +450,11 @@ impl<M: Clone> Widget<M, Theme, Renderer> for KeyButton<'_, M> {
             focus.unfocus();
             shell.request_redraw();
         }
-        // Iced's Tooltip responds to a cursor over its anchor. Translate keyboard focus only for this passive widget, never for a clickable control.
+        // A focused icon reveals the same hint as hover. Synthesize a position only during redraw for clickable controls, never for an input event.
         let cursor = if focus.is_focused()
-            && matches!(self.action, Some(KeyAction::RevealTooltip))
+            && (matches!(self.action, Some(KeyAction::RevealTooltip))
+                || (matches!(self.action, Some(KeyAction::ActivateWithHint(_)))
+                    && matches!(event, Event::Window(iced::window::Event::RedrawRequested(_)))))
             && let Some(anchor) = viewport.intersection(&layout.bounds())
         {
             mouse::Cursor::Available(anchor.center())
@@ -458,7 +539,7 @@ impl<M: Clone> Widget<M, Theme, Renderer> for KeyButton<'_, M> {
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, M, Theme, Renderer>> {
-        if matches!(self.action, Some(KeyAction::RevealTooltip)) {
+        if matches!(self.action, Some(KeyAction::RevealTooltip | KeyAction::Choose { .. } | KeyAction::ActivateWithHint(_))) {
             self.inner.as_widget_mut().overlay(
                 &mut tree.children[0], layout, renderer, viewport, translation,
             )

@@ -4,9 +4,10 @@ use super::{
     Effect, Message, Preferences, Request, Section, invalid,
     view::{action, card, heading, hint},
 };
+use crate::workspace::{keyboard_pick_list, keyboard_toggle};
 use iced::{
     Center, Element,
-    widget::{Column, checkbox, column, container, pick_list, row, text, tooltip},
+    widget::{Column, column, container, row, text, tooltip},
 };
 use std::{collections::BTreeSet, fmt, io};
 use utterlane_controller::service::capture_preferences::{
@@ -149,7 +150,7 @@ impl Preferences {
         } else {
             &[]
         };
-        pick_list(options, Some(self.configured_discard_key()), |key| change(CapturePreference::DiscardKey(key))).into()
+        keyboard_pick_list(options, Some(self.configured_discard_key()), "", |key| change(CapturePreference::DiscardKey(key)))
     }
 
     pub(super) fn speech_resource_control(&self, threads: bool) -> Element<'_, Message> {
@@ -173,7 +174,7 @@ impl Preferences {
         } else {
             Vec::new()
         };
-        pick_list(choices, Some(ResourceCount(selected.unwrap_or(0))), move |count| change(update(count.0))).into()
+        keyboard_pick_list(choices, Some(ResourceCount(selected.unwrap_or(0))), "", move |count| change(update(count.0)))
     }
 
     pub(super) fn cue_control(&self, kind: CueKind) -> Element<'_, Message> {
@@ -188,8 +189,10 @@ impl Preferences {
             CueKind::Completed => "Play a cue when the transcript is ready",
         };
         column![
-            checkbox(current.is_none_or(|(enabled, _)| *enabled)).label(label)
-                .on_toggle_maybe(writable.then_some(move |enabled| change(CapturePreference::CueEnabled(kind, enabled)))),
+            keyboard_toggle(
+                current.is_none_or(|(enabled, _)| *enabled), label, writable,
+                move |enabled| change(CapturePreference::CueEnabled(kind, enabled)),
+            ),
             hint(custom.and_then(|path| path.file_name()).map_or_else(
                 || "Built-in cue".into(), |name| name.to_string_lossy().into_owned(),
             )),
@@ -207,29 +210,27 @@ impl Preferences {
         } else {
             &[]
         };
-        iced::widget::pick_list(choices, selected, |limit| {
+        keyboard_pick_list(choices, selected, "", |limit| {
             change(CapturePreference::BackgroundJobs(limit))
-        }).into()
+        })
     }
 
     pub(super) fn auto_copy_control(&self) -> Element<'_, Message> {
-        iced::widget::checkbox(self.routes.confirmed.as_ref().is_none_or(|prefs| prefs.auto_copy))
-            .label("Copy final dictation to clipboard")
-            .on_toggle_maybe(
-                (self.writable == Some(true) && self.routes.confirmed.is_some())
-                    .then_some(|enabled| change(CapturePreference::AutoCopy(enabled))),
-            )
-            .into()
+        keyboard_toggle(
+            self.routes.confirmed.as_ref().is_none_or(|prefs| prefs.auto_copy),
+            "Copy final dictation to clipboard",
+            self.writable == Some(true) && self.routes.confirmed.is_some(),
+            |enabled| change(CapturePreference::AutoCopy(enabled)),
+        )
     }
 
     pub(super) fn auto_paste_control(&self) -> Element<'_, Message> {
-        iced::widget::checkbox(self.routes.confirmed.as_ref().is_none_or(|prefs| prefs.auto_paste))
-            .label("Paste after shortcut dictation")
-            .on_toggle_maybe(
-                (self.writable == Some(true) && self.routes.confirmed.is_some())
-                    .then_some(|enabled| change(CapturePreference::AutoPaste(enabled))),
-            )
-            .into()
+        keyboard_toggle(
+            self.routes.confirmed.as_ref().is_none_or(|prefs| prefs.auto_paste),
+            "Paste after shortcut dictation",
+            self.writable == Some(true) && self.routes.confirmed.is_some(),
+            |enabled| change(CapturePreference::AutoPaste(enabled)),
+        )
     }
 
     pub(super) fn stream_typing_control(&self) -> Element<'_, Message> {
@@ -321,9 +322,10 @@ impl Preferences {
             column![
                 hint("Choose sources for each mode. Changes apply to its next recording."),
                 heading("Configure routes for", 14),
-                pick_list(
+                keyboard_pick_list(
                     MODES,
                     MODES.iter().copied().find(|name| *name == mode),
+                    "",
                     |name| Message::Routes(RouteMessage::EditMode(name.into()))
                 ),
             ]
@@ -390,19 +392,14 @@ impl Preferences {
                 } else {
                     format!("{} · unavailable or ambiguous", route_label(&source))
                 };
-                let control = checkbox(checked).label(label);
                 let mode = mode.to_owned();
-                body = body.push(if enabled {
-                    control.on_toggle(move |enabled| {
-                        change(CapturePreference::Route {
-                            mode: mode.clone(),
-                            source: source.clone(),
-                            enabled,
-                        })
+                body = body.push(keyboard_toggle(checked, label, enabled, move |enabled| {
+                    change(CapturePreference::Route {
+                        mode: mode.clone(),
+                        source: source.clone(),
+                        enabled,
                     })
-                } else {
-                    control
-                });
+                }));
             }
             if devices.is_empty() {
                 body = body.push(hint(if playback {
@@ -427,13 +424,11 @@ impl Preferences {
         let current = LANGUAGES.into_iter().find(|language| language.0 == code);
         if self.writable == Some(true) {
             body = body.push(
-                pick_list(LANGUAGES, current, |language| {
+                keyboard_pick_list(LANGUAGES, current, code, |language| {
                     change(CapturePreference::Language(
                         (!language.0.is_empty()).then(|| language.0.to_owned()),
                     ))
-                })
-                .placeholder(code)
-                .width(iced::Fill),
+                }),
             );
         } else {
             body = body.push(hint(current.map_or(code, |language| language.1)));
@@ -448,13 +443,10 @@ impl Preferences {
         let Some(state) = &self.routes.confirmed else {
             return hint("Waiting for final decoding settings…");
         };
-        checkbox(state.final_decode)
-            .label("Run a full final decode after Stop")
-            .on_toggle_maybe(
-                (self.writable == Some(true))
-                    .then_some(|on| change(CapturePreference::FinalDecode(on))),
-            )
-            .into()
+        keyboard_toggle(
+            state.final_decode, "Run a full final decode after Stop", self.writable == Some(true),
+            |on| change(CapturePreference::FinalDecode(on)),
+        )
     }
 
     pub(super) fn model_idle_view(&self) -> Element<'_, Message> {
@@ -475,11 +467,12 @@ impl Preferences {
             return hint("Waiting for speech model settings…");
         };
         let choices = if available && self.writable == Some(true) {
-            pick_list(
+            keyboard_pick_list(
                 utterlane_desktop::settings::SPEECH_MODEL_IDLE_CHOICES.map(Idle),
                 Some(Idle(state.model_idle)),
+                "",
                 |limit| change(CapturePreference::ModelIdle(limit.0)),
-            ).into()
+            )
         } else {
             hint(Idle(state.model_idle).to_string())
         };
@@ -518,15 +511,16 @@ impl Preferences {
                     MeetingLabels::Off
                 };
                 let choice = if self.writable == Some(true) {
-                    pick_list(
+                    keyboard_pick_list(
                         [MeetingLabels::Off, MeetingLabels::Automatic, MeetingLabels::One],
                         Some(selected),
+                        "",
                         |mode| change(match mode {
                             MeetingLabels::Off => CapturePreference::MeetingSpeakerLabels(false),
                             MeetingLabels::Automatic => CapturePreference::MeetingSpeakerLabels(true),
                             MeetingLabels::One => CapturePreference::MeetingOneSpeaker,
                         }),
-                    ).into()
+                    )
                 } else {
                     hint(selected.to_string())
                 };

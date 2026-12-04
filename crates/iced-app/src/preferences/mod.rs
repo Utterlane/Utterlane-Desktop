@@ -9,7 +9,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 mod view;
-pub(crate) use view::{MODEL_CANCEL_ID, MODEL_CONFIRM_SCOPE, SETTINGS_CLOSE_ID, SETTINGS_FOCUS_SCOPE, catalog_control_id};
+pub(crate) use view::{DIAGNOSTICS_OPEN_ID, MODEL_CANCEL_ID, MODEL_CONFIRM_SCOPE, SETTINGS_CLOSE_ID, SETTINGS_CONTENT_SCOPE, SETTINGS_FOCUS_SCOPE, catalog_control_id};
 
 pub use diagnostics::{DiagnosticFailure, TransferStage};
 pub use reminders::ReminderAction;
@@ -133,6 +133,7 @@ impl Message {
             Self::PickCue(CueKind::Started) => "settings-pick-start-cue",
             Self::PickCue(CueKind::Completed) => "settings-pick-ready-cue",
             Self::CancelModelImport => view::MODEL_CANCEL_ID,
+            Self::ReviewDiagnostics => view::DIAGNOSTICS_OPEN_ID,
             _ => return None,
         })
     }
@@ -143,6 +144,8 @@ pub enum Effect {
     OpenAboutLink(AboutLink),
     OpenGuide,
     FocusCorrection,
+    FocusSection,
+    FocusDiagnosticsInvoker,
     Notify(u64, platform_actions::reminders::Command),
     ClearDesktopReminder,
     ClearTestReminder,
@@ -550,12 +553,20 @@ impl Preferences {
             Message::Reminder(action) => return self.reminder_action(action, root),
             Message::ReviewDiagnostics => {
                 if self.section == Section::Engine {
+                    let opening = self.reviewed_log.is_none();
                     self.reviewed_log =
                         Some(text_editor::Content::with_text(&self.diagnostics.report()));
                     self.diagnostic_feedback = None;
+                    if opening {
+                        return Ok(Effect::FocusSection);
+                    }
                 }
             }
-            Message::LeaveDiagnostics => self.reviewed_log = None,
+            Message::LeaveDiagnostics => {
+                if self.reviewed_log.take().is_some() {
+                    return Ok(Effect::FocusDiagnosticsInvoker);
+                }
+            }
             Message::ReadDiagnostics(action) => {
                 if !action.is_edit()
                     && let Some(review) = &mut self.reviewed_log
@@ -600,7 +611,14 @@ impl Preferences {
                 }
                 self.retention.edit(edit);
             }
-            Message::Navigate(section) => self.show(section),
+            Message::Navigate(section) => {
+                let changed = self.section != section || self.home_route_context() || self.reviewed_log.is_some();
+                self.show(section);
+                self.reviewed_log = None;
+                if changed {
+                    return Ok(Effect::FocusSection);
+                }
+            }
             Message::OpenAboutLink(link) => return Ok(Effect::OpenAboutLink(link)),
             Message::OpenGuide => return Ok(Effect::OpenGuide),
             Message::Close => {

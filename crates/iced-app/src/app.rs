@@ -2767,8 +2767,22 @@ impl App {
                 if page == Page::Statistics {
                     self.send(Request::Statistics);
                 }
+                return workspace::focus_first_in(workspace::FOCUS_SCOPE, workspace::CONTENT_SCOPE);
             }
-            Action::ToggleRail => self.workspace.expanded = !self.workspace.expanded,
+            Action::SkipWorkspace => {
+                self.workspace.close_drawer();
+                return workspace::focus_first_in(workspace::FOCUS_SCOPE, workspace::CONTENT_SCOPE);
+            }
+            Action::ToggleRail => {
+                let was_drawer = self.workspace.drawer_open();
+                self.workspace.expanded = !self.workspace.expanded;
+                if self.workspace.drawer_open() {
+                    return workspace::focus_in(workspace::FOCUS_SCOPE, workspace::SKIP_BUTTON_ID);
+                }
+                if was_drawer {
+                    return workspace::focus_in(workspace::FOCUS_SCOPE, workspace::RAIL_BUTTON_ID);
+                }
+            }
             Action::Settings => return self.open_settings(Some(self.workspace_invoker(workspace::SETTINGS_BUTTON_ID))),
             Action::Hud => return self.open_hud(false),
             Action::Quit => return self.request_quit(Some(self.workspace_invoker(workspace::QUIT_BUTTON_ID))),
@@ -2793,7 +2807,7 @@ impl App {
             Action::ImportFiles => return self.pick(Pick::Files),
             Action::GuideComplete => {
                 self.send(Request::Onboard);
-                self.workspace.navigate(Page::Home);
+                return self.workspace_action(Action::Navigate(Page::Home));
             }
             Action::RecordingPreference(message) => return self.update(Message::Preferences(message)),
             Action::HomeRoutes(mode) => {
@@ -2992,6 +3006,12 @@ impl App {
                     return self.discard_pressed(generation, at);
                 }
                 if let Some(task) = self.hud_key(id,&key,mods) { return task; }
+                if id == self.main && self.delete_confirmation.is_none()
+                    && key == keyboard::Key::Named(keyboard::key::Named::F6)
+                    && mods == keyboard::Modifiers::CTRL
+                {
+                    return self.workspace_action(Action::SkipWorkspace);
+                }
                 if key == keyboard::Key::Named(keyboard::key::Named::Tab)
                     && (mods.is_empty() || mods == keyboard::Modifiers::SHIFT)
                 {
@@ -3010,6 +3030,8 @@ impl App {
                     if id == self.main {
                         let scope = if self.delete_confirmation.is_some() {
                             surfaces::DELETE_SCOPE
+                        } else if self.workspace.drawer_open() {
+                            workspace::DRAWER_SCOPE
                         } else {
                             workspace::FOCUS_SCOPE
                         };
@@ -3033,7 +3055,7 @@ impl App {
                     return self.update(Message::CancelDeleteTranscript);
                 }
                 if id == self.main && self.workspace.close_drawer() {
-                    return Task::none();
+                    return workspace::focus_in(workspace::FOCUS_SCOPE, workspace::RAIL_BUTTON_ID);
                 }
                 if id == self.main && self.discard_note_confirmation.take().is_some() {
                     return Task::none();
@@ -3094,6 +3116,12 @@ impl App {
                     }
                 }
                 Ok(preferences::Effect::FocusCorrection) => return self.focus_correction(),
+                Ok(preferences::Effect::FocusSection) => {
+                    return workspace::focus_first_in(preferences::SETTINGS_FOCUS_SCOPE, preferences::SETTINGS_CONTENT_SCOPE);
+                }
+                Ok(preferences::Effect::FocusDiagnosticsInvoker) => {
+                    return workspace::focus_in(preferences::SETTINGS_FOCUS_SCOPE, preferences::DIAGNOSTICS_OPEN_ID);
+                }
                 Ok(preferences::Effect::SetSystemStartup(enabled)) => {
                     self.prefs.set_system_startup(launch::set_system_startup(enabled));
                 }

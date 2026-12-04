@@ -12,6 +12,10 @@ pub(crate) const QUIT_BUTTON_ID: &str = "workspace-quit";
 pub(crate) const SETTINGS_BUTTON_ID: &str = "workspace-settings";
 pub(crate) const HOME_ROUTES_ID: &str = "home-recording-routes";
 pub(crate) const FOCUS_SCOPE: &str = "workspace-focus";
+pub(crate) const CONTENT_SCOPE: &str = "workspace-content";
+pub(crate) const DRAWER_SCOPE: &str = "workspace-drawer";
+pub(crate) const RAIL_BUTTON_ID: &str = "workspace-rail";
+pub(crate) const SKIP_BUTTON_ID: &str = "workspace-skip";
 mod statistics;
 mod style;
 mod switch;
@@ -20,10 +24,10 @@ pub(crate) use transcript::LIVE_SCROLL;
 
 pub use chrome::shell;
 pub(crate) use controls::{
-    action_button, covered, focusable_tooltip, keyboard_choice, named_action_button,
+    action_button, covered, focusable_tooltip, keyboard_choice, keyboard_pick_list, keyboard_toggle, named_action_button,
     named_keyboard_choice, standard_button, standard_button_widget,
 };
-pub(crate) use focus::{cycle_focus, focus_in, focus_target_exists, reveal_focus};
+pub(crate) use focus::{cycle_focus, focus_first_in, focus_in, focus_target_exists, reveal_focus};
 #[cfg(test)]
 pub(crate) use focus::{cycle_operation, reveal_operation};
 pub use guide::Guide;
@@ -91,6 +95,7 @@ impl Page {
 pub enum Action {
     Navigate(Page),
     ToggleRail,
+    SkipWorkspace,
     Settings,
     Hud,
     Tray,
@@ -202,6 +207,10 @@ impl ViewState {
             return true;
         }
         false
+    }
+
+    pub(crate) fn drawer_open(&self) -> bool {
+        self.layout().drawer
     }
 
     fn record_enabled(&self) -> bool {

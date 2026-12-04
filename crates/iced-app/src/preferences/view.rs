@@ -1,8 +1,9 @@
 use super::*;
+use crate::workspace::{keyboard_pick_list, keyboard_toggle};
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Theme, color, font, gradient,
     widget::{
-        Column, Text, button, column, container, pick_list, radio, responsive, row, scrollable, space,
+        Column, Text, button, column, container, keyed_column, radio, responsive, row, scrollable, space,
         stack, svg, text, text_input,
     },
 };
@@ -27,6 +28,8 @@ pub(super) const SECTIONS: [(Section, &str); 12] = [
 type Pane<'a> = Element<'a, Message>;
 pub(crate) const SETTINGS_FOCUS_SCOPE: &str = "settings-focus-scope";
 pub(crate) const SETTINGS_CLOSE_ID: &str = "settings-close";
+pub(crate) const SETTINGS_CONTENT_SCOPE: &str = "settings-content";
+pub(crate) const DIAGNOSTICS_OPEN_ID: &str = "settings-diagnostics-open";
 pub(crate) const MODEL_CONFIRM_SCOPE: &str = "model-confirmation";
 pub(crate) const MODEL_CANCEL_ID: &str = "model-confirmation-cancel";
 pub(super) const CORRECTION_HEARD: &str = "correction-heard";
@@ -169,17 +172,16 @@ fn history_asset(
     change: fn(RetentionWindow) -> RetentionMessage,
 ) -> Pane<'static> {
     let mut controls = column![
-        iced::widget::checkbox(on)
-            .label(name)
-            .on_toggle_maybe(writable.then_some(move |on| Message::Retention(toggle(on))))
+        keyboard_toggle(on, name, writable, move |on| Message::Retention(toggle(on)))
     ]
     .spacing(6);
     if on {
         controls = controls.push(heading("Keep for", 14));
         if writable {
-            controls = controls.push(pick_list(
+            controls = controls.push(keyboard_pick_list(
                 WindowChoice::ALL.map(WindowChoice),
                 Some(WindowChoice(window)),
+                "",
                 move |selected| Message::Retention(change(selected.0)),
             ));
         } else {
@@ -254,7 +256,10 @@ impl Preferences {
             if !compact {
                 content = content.push(glyph(section));
             }
-            content = content.push(heading(label, if compact { 13 } else { 14 }));
+            let title = if selected { format!("✓ {label}") } else { label.to_owned() };
+            content = content.push(text(title)
+                .size(if compact { 13 } else { 14 })
+                .wrapping(text::Wrapping::WordOrGlyph));
             navigation = navigation.push(crate::workspace::action_button(
                 button(content)
                     .width(Fill)
@@ -338,7 +343,11 @@ impl Preferences {
         });
         let content = scrollable(body.padding(if compact { 10 } else { 20 }))
             .id("settings-content-scroll");
+        // Navigation starts a new viewport. Background updates and explicit refreshes keep the same reader position.
+        let content = keyed_column([((self.section, self.home_route_context(), self.reviewed_log.is_some()), content)])
+            .width(Fill).height(Fill);
         let pane = container(content)
+            .id(SETTINGS_CONTENT_SCOPE)
             .width(Fill)
             .height(Fill)
             .style(|theme| {
@@ -374,19 +383,21 @@ impl Preferences {
     }
 
     fn general(&self) -> Pane<'_> {
-        let mut startup = iced::widget::checkbox(self.system_startup.unwrap_or_default())
-            .label("Start at system startup");
-        if self.system_startup.is_some() {
-            startup = startup.on_toggle(Message::StartAtSystemStartup);
-        }
+        let startup = keyboard_toggle(
+            self.system_startup.unwrap_or_default(),
+            "Start at system startup",
+            self.system_startup.is_some(),
+            Message::StartAtSystemStartup,
+        );
         column![
             card(
                 "Appearance",
                 column![
                     heading("Theme", 14),
-                    pick_list(
+                    keyboard_pick_list(
                         [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark],
                         Some(self.ui_choice().appearance),
+                        "",
                         Message::Theme
                     ),
                     hint("System follows your device’s light or dark appearance.")
@@ -442,20 +453,17 @@ impl Preferences {
 
     fn floating(&self) -> Pane<'_> {
         let controls = column![
-            iced::widget::checkbox(self.ui_choice().open_hud_at_launch)
-                .label("Open HUD at app launch")
-                .on_toggle(Message::OpenHudAtLaunch),
-            iced::widget::checkbox(self.collapse_hud())
-                .label("Collapse idle HUD to a green dot")
-                .on_toggle(Message::CollapseHud),
+            keyboard_toggle(self.ui_choice().open_hud_at_launch, "Open HUD at app launch", true, Message::OpenHudAtLaunch),
+            keyboard_toggle(self.collapse_hud(), "Collapse idle HUD to a green dot", true, Message::CollapseHud),
         ];
         card(
             "HUD appearance",
             controls
                 .push(heading("HUD scale", 14))
-                .push(pick_list(
+                .push(keyboard_pick_list(
                     storage::SCALES.map(Percent),
                     Some(Percent(self.ui_choice().hud_percent)),
+                    "",
                     |scale| Message::HudScale(scale.0)
                 ))
                 .push(hint(
@@ -759,9 +767,10 @@ impl Preferences {
         let editable = self.editable_capture && self.writable == Some(true);
         let mut modes = column![heading("Current capture mode", 14)];
         if editable {
-            modes = modes.push(pick_list(
+            modes = modes.push(keyboard_pick_list(
                 MODES,
                 MODES.iter().copied().find(|m| *m == self.mode),
+                "",
                 |value| Message::Mode(value.into()),
             ));
         } else {
@@ -907,9 +916,10 @@ impl Preferences {
                 hint(format!("Saved policy · Text: {} · Audio: {audio_description}", summarize(saved.text))),
                 history_asset("Keep transcripts in History", editor.text, editor.text_window, writable, RetentionMessage::Text, RetentionMessage::TextWindow),
                 history_asset("Keep audio from live recordings", editor.audio, editor.audio_window, writable, RetentionMessage::Audio, RetentionMessage::AudioWindow),
-                iced::widget::checkbox(editor.compress)
-                    .label("Compress retained live audio (M4A / AAC-LC)")
-                    .on_toggle_maybe(edit_compression.then_some(|on| Message::Retention(RetentionMessage::Compress(on)))),
+                keyboard_toggle(
+                    editor.compress, "Compress retained live audio (M4A / AAC-LC)", edit_compression,
+                    |on| Message::Retention(RetentionMessage::Compress(on)),
+                ),
                 hint(if editor.can_compress {
                     "New recordings only. The audio retention window starts at Stop. Capture uses lossless WAV, which History keeps if compression fails."
                 } else {
