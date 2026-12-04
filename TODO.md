@@ -30,6 +30,14 @@ Use this ledger to decide what may ship. [PRD](PRD.md) defines why each journey 
 - **Open gaps carried forward:** W2 cross-process focus witness and native accessibility name; C9; W3 native AppKit; W4 native X11; W5 crate/lockfile/compile/sway; W6 and W7 native validation; HUD-relative Recents; HUD geometry persistence across relaunch; relocated packaging. No native X11, macOS, Wayland, GNOME or KDE acceptance is claimed.
 - **Evidence:** W8 manifest `4a259af4`; the local `openchamber/hud-parity-qa` branch; per-target runbooks under [docs/qa/hud-parity/targets](docs/qa/hud-parity/targets).
 
+### Storage and scratch controls (2026-12-04)
+
+- **Cleanup:** reclaimed **14.36 GiB** on C: (12.105 GiB first pass, 2.250 GiB follow-up), leaving **31.50 GiB free**. The 0.29.4 and 0.29.3 pinned executables matched their SHA-256 before and after; the accepted Windows previews and smoke log were kept; the W6 tarballs matched all 253 source and fixture files before the extracted trees were removed. Receipt: `%TEMP%\opencode\2026-12-04-storage-cleanup-receipt.md`.
+- **Kept shared cache:** `%TEMP%\opencode\utterlane-mobile-audit-trials\controller-target` (10.33 GiB) remains the shared warm Cargo target recorded in project memory. Retiring it is a separate opt-in and would be undone by the next Windows build; the new batch wrapper manages only newly registered targets and does not adopt it.
+- **Controls:** [build-scratch workflow](docs/build-scratch.md) provides a project-scoped per-lane target outside registered checkouts, a 5 GiB default admission reserve against a measured or explicitly seeded peak, exact release promotion with SHA-256, and checked teardown recording `clean`, `retained intentionally` or `unresolved`. [AGENTS.md](AGENTS.md#local-build-and-qa-batches) carries the policy; [COMMON_PITFALLS.md](COMMON_PITFALLS.md#a-shared-cargo-target-can-return-the-previous-worktrees-tests) records the shared-target collision.
+- **Verification:** 13 Windows fixtures pass on the merged tree. A dry run with an 8 GiB seed and 5 GiB reserve passes; a 1,000 GiB reserve is refused. The 8 GiB value is a seed, not a measured Desktop peak. Native Linux/macOS execution and production peak calibration remain open; no existing cache was migrated.
+- **No version bump:** developer tooling only; Desktop remains 0.29.5.
+
 ## Cross-platform HUD parity program
 
 **Pause, 2026-12-04.** All platform implementations are source-complete at 0.29.5. The program is paused for native validation; resume from the [Short-term roadmap](#short-term-roadmap). No native target is qualified.
