@@ -1,9 +1,17 @@
 use super::controls::{activate, body, heading, panel};
-use super::style::Look;
+use super::style::{Look, surface};
 use super::{Action, Colors, ViewState};
-use iced::widget::{button, column, container, progress_bar, row, text};
+use iced::widget::{button, column, container, progress_bar, responsive, row, space, text};
 use iced::{Center, Color, Element, Fill};
 use utterlane_desktop::statistics::{Activity, Counts, Day, Days, Kind, Period, Report, today};
+
+#[cfg(test)]
+#[test]
+fn activity_bar_scales_the_two_counts_against_the_same_peak() {
+    assert_eq!(activity_widths(200., 5, 2, 3), (80., 120.));
+    assert_eq!(activity_widths(200., 10, 0, 5), (0., 100.));
+    assert_eq!(activity_widths(200., 0, 0, 0), (0., 0.));
+}
 
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 pub enum Source {
@@ -127,6 +135,24 @@ fn writing(total: Counts, pad: f32, c: Colors) -> Element<'static, Action> {
     ].spacing(12), pad, c)
 }
 
+fn activity_widths(width: f32, peak: usize, live: usize, imports: usize) -> (f32, f32) {
+    let scale = if peak == 0 { 0. } else { f64::from(width) / peak as f64 };
+    ((live as f64 * scale) as f32, (imports as f64 * scale) as f32)
+}
+
+fn activity_bar(peak: usize, live: usize, imports: usize, colors: Colors) -> Element<'static, Action> {
+    container(responsive(move |size| {
+        let (live_width, import_width) = activity_widths(size.width, peak, live, imports);
+        let segment = |width, color| container(space()).width(width).height(Fill)
+            .style(surface(color, colors.ink, color, 0., 0.));
+        row![segment(live_width, colors.blue), segment(import_width, colors.violet)]
+            .width(Fill).height(Fill).into()
+    }))
+    .height(8).width(Fill).clip(true)
+    .style(surface(colors.tint, colors.ink, colors.line, 4., 0.))
+    .into()
+}
+
 fn activity(report: &Report, pad: f32, c: Colors) -> Element<'static, Action> {
     let mut content = column![
         heading("Activity by date", 18, c.ink),
@@ -141,31 +167,28 @@ fn activity(report: &Report, pad: f32, c: Colors) -> Element<'static, Action> {
     let peak = report
         .rows
         .iter()
-        .map(|r| r.live + r.imports)
+        .map(|r| r.live.saturating_add(r.imports))
         .max()
         .unwrap_or(0);
-    if peak == 0 {
-        content = content.push(body("No dated completions in this range.", c.muted));
-    } else {
-        for r in &report.rows {
-            let date = if r.first == r.last {
-                r.first.format("%b %d").to_string()
-            } else {
-                format!("{} – {}", r.first.format("%b %d"), r.last.format("%b %d"))
-            };
-            content = content.push(
-                row![
-                    text(date).size(13).width(108).color(c.ink),
-                    progress_bar(0.0..=peak as f32, (r.live + r.imports) as f32).girth(7),
-                    text(format!("{} live · {} imports", r.live, r.imports))
-                        .size(13)
-                        .width(106)
-                        .color(c.muted)
-                ]
-                .align_y(Center)
-                .spacing(8),
-            );
-        }
+    // Keep dated rows in place when the first completion arrives; a zero-count row has an empty track.
+    for r in &report.rows {
+        let date = if r.first == r.last {
+            r.first.format("%b %d").to_string()
+        } else {
+            format!("{} – {}", r.first.format("%b %d"), r.last.format("%b %d"))
+        };
+        content = content.push(
+            row![
+                text(date).size(13).width(108).color(c.ink),
+                activity_bar(peak, r.live, r.imports, c),
+                text(format!("{} live · {} imports", r.live, r.imports))
+                    .size(13)
+                    .width(106)
+                    .color(c.muted)
+            ]
+            .align_y(Center)
+            .spacing(8),
+        );
     }
     content = content.push(body(
         "Grouped by local start date. Each completed job counts once.",
@@ -244,16 +267,21 @@ pub(super) fn page(s: &ViewState, c: Colors) -> Element<'_, Action> {
     let next = [1_000, 10_000, 50_000, 100_000, 250_000, 500_000, 1_000_000]
         .into_iter()
         .find(|&n| n > report.all_words);
-    let milestone = next.map_or_else(
-        || format!("{} words · all milestones reached", report.all_words),
-        |n| format!("{} of {n} words", report.all_words),
-    );
+    let (milestone, progress): (&str, Element<'_, Action>) = if let Some(target) = next {
+        ("Next word milestone", column![
+            body(format!("{} of {target} words", report.all_words), c.ink),
+            progress_bar(0.0..=target as f32, report.all_words as f32).girth(8),
+        ].spacing(6).into())
+    } else {
+        ("All word milestones reached", body(format!("{} words", report.all_words), c.ink).into())
+    };
     page.push(activity(&report, pad, c))
         .push(writing(report.total, pad, c))
         .push(panel(column![
             heading("All-time writing progress", 18, c.ink),
             row![metric("Current writing streak", format!("{} days", report.current_streak), c.ink, c), metric("Best writing streak", format!("{} days", report.best_streak), c.ink, c)].spacing(12).wrap(),
-            body(milestone, c.ink),
+            heading(milestone, 14, c.ink),
+            progress,
             body("A writing day has at least one writing word. The current streak ends today or yesterday.", c.muted)
         ].spacing(10), pad, c))
         .push(body("Statistics keeps only aggregate counts in memory. Session totals reset when the app closes. Statistics does not store transcripts, file names or audio.", c.muted)).into()

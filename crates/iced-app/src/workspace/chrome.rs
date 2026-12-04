@@ -307,19 +307,23 @@ pub fn shell<'a, M: Clone + 'a>(
     if !fills_viewport {
         content = content.push(page_head(s, c).map(map));
     }
-    if !s.notice.is_empty() {
-        content = content.push(
-            container(text(&s.notice).size(14))
-                .width(Fill)
-                .padding([9, 13])
-                .style(surface(c.tint, c.on_tint, c.outline, 8., 1.)),
-        );
+    let notice = (!s.notice.is_empty()).then(|| {
+        container(text(&s.notice).size(14))
+            .width(Fill)
+            .padding([9, 13])
+            .style(surface(c.tint, c.on_tint, c.outline, 8., 1.))
+    });
+    if s.page == Page::Statistics && !fills_viewport {
+        // A background notice must not move the chart down while it is being read.
+        content = content.push(body).push_maybe(notice);
+    } else {
+        content = content.push_maybe(notice).push(body);
     }
     // Keep scroll position across live updates, but never open the next destination halfway down the previous page.
     let viewport: Element<M> = if fills_viewport {
-        content.push(body).height(Fill).into()
+        content.height(Fill).into()
     } else {
-        let content = container(content.push(body).padding([inset_y, l.inset]))
+        let content = container(content.padding([inset_y, l.inset]))
             .max_width(1390)
             .width(Fill);
         scrollable(container(content).center_x(Fill))
