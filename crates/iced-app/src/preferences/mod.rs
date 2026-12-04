@@ -235,6 +235,28 @@ impl Preferences {
         self.ui_choice().collapse_hud
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub fn mac_hud_bar_size(&self, mode: &str) -> [f64; 2] {
+        self.saved.unwrap_or_default().mac_hud_bars.slot(mode)
+            .and_then(|size| *size).filter(|&size| storage::MacHudBars::valid(size))
+            .unwrap_or([if mode == "Lecture" { 540. } else { 400. }, 40.])
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn save_mac_hud_bar(&mut self, mode: &str, size: [f64; 2], root: &Path) -> io::Result<()> {
+        let mut next = self.saved.unwrap_or_default();
+        let slot = next.mac_hud_bars.slot(mode).filter(|_| storage::MacHudBars::valid(size))
+            .ok_or_else(|| invalid("Invalid floating control dimensions or mode."))?;
+        if *slot == Some(size) { return Ok(()); }
+        *slot = Some(size);
+        let warning = next.save(root, self.saved)?;
+        self.saved = Some(next);
+        // A failed save of another Settings field must not get published as part of this geometry write.
+        if let Some(draft) = &mut self.ui_draft { draft.mac_hud_bars = next.mac_hud_bars; }
+        self.report_sync_warning(warning);
+        Ok(())
+    }
+
     pub fn open_hud_at_launch(&self) -> bool {
         self.saved.unwrap_or_default().open_hud_at_launch
     }

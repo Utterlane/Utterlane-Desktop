@@ -1,78 +1,45 @@
-//! AppKit owns this nonactivating panel; it has no Iced window ID. Keep its callback a queue of fixed intentions and perform controller/window actions on the normal event loop.
-use super::{App, CaptureOrigin, Message, Request, async_mpsc, wake_on_input};
-use iced::Task;
-use platform_actions::{HudAction, HudCaptureState, MacHudPanel};
-use std::{
-    io,
-    sync::mpsc::Receiver,
+//! AppKit has no Iced window ID. The native callback queues fixed intentions and the app routes them through its ordinary controller/window entry points.
+use super::{
+    App, CaptureOrigin, Intent, Message, PlatformEvent, Request, async_mpsc, wake_on_input,
 };
+use iced::Task;
+use platform_actions::{
+    HudAction, HudCaptureState, MacHudPanel, MacHudPresentation, MacHudProgress,
+};
+use std::{io, sync::mpsc::Receiver, time::Instant};
+use utterlane_controller::service::capture_preferences::MODES;
 
 pub(super) struct FloatingPanel {
     panel: MacHudPanel,
     actions: Receiver<HudAction>,
-    visible: bool,
-    state: Option<HudCaptureState>,
-    status: String,
-    speaker_caption: Option<String>,
-    recording_elapsed: Option<String>,
-    transcription: Option<(Option<f64>, String, String, bool)>,
 }
 
 impl FloatingPanel {
     fn new() -> io::Result<(Self, Task<Message>)> {
         let (wake, signals) = async_mpsc::channel(0);
         let (sender, actions) = wake_on_input("hud-events", wake)?;
-        Ok((Self {
-            panel: MacHudPanel::new(sender)?,
-            actions,
-            visible: false,
-            state: None,
-            status: String::new(),
-            speaker_caption: None,
-            recording_elapsed: None,
-            transcription: None,
-        }, Task::run(signals, |()| Message::Tick)))
+        let panel = MacHudPanel::new(sender, &MODES)?;
+        Ok((
+            Self { panel, actions },
+            Task::run(signals, |()| Message::Tick),
+        ))
     }
 
-    fn update(&mut self, state: HudCaptureState, status: &str) {
-        if self.state != Some(state) {
-            self.state = Some(state);
-            self.panel.set_capture_state(state);
-        }
-        if self.status != status {
-            self.panel.set_status(status);
-            status.clone_into(&mut self.status);
-        }
-    }
-
-    fn show(&mut self, state: HudCaptureState, scale: f64) -> io::Result<()> {
-        self.panel.show(state, scale)?;
-        self.visible = true;
-        Ok(())
+    pub(super) fn hide(&self) {
+        self.panel.hide();
     }
 }
 
 impl App {
     pub(super) fn mac_hud_visible(&self) -> bool {
-        self.mac_hud.as_ref().is_some_and(|hud| hud.visible)
+        self.mac_hud.as_ref().is_some_and(|hud| hud.panel.visible())
     }
 
-    fn mac_capture_state(&self) -> HudCaptureState {
-        if self.workspace.can_stop {
-            HudCaptureState::Recording
-        } else if self.workspace.can_start {
-            HudCaptureState::Idle
-        } else {
-            HudCaptureState::Unavailable
+    pub(super) fn open_hud(&mut self, reveal: bool) -> Task<Message> {
+        if self.quitting {
+            return Task::none();
         }
-    }
-
-    pub(super) fn open_hud(&mut self, _reveal: bool) -> Task<Message> {
-        let state = self.mac_capture_state();
-        let scale = f64::from(self.prefs.hud_scale());
-        let up = self.prefs.next_hud_scale(true).is_some();
-        let down = self.prefs.next_hud_scale(false).is_some();
-        let mut show = || -> io::Result<Task<Message>> {
+        let show = (|| -> io::Result<Task<Message>> {
             let events = if self.mac_hud.is_none() {
                 let (panel, events) = FloatingPanel::new()?;
                 self.mac_hud = Some(panel);
@@ -80,83 +47,125 @@ impl App {
             } else {
                 Task::none()
             };
-            self.sync_mac_hud_presentation(true);
-            if let Some(hud) = &mut self.mac_hud {
-                hud.panel.set_scale_actions(up, down);
-                hud.show(state, scale)?;
+            self.present_mac_hud(true)?;
+            if let Some(hud) = &self.mac_hud {
+                hud.panel.show(reveal)?;
             }
             Ok(events)
-        };
-        match show() {
+        })();
+        match show {
             Ok(events) => events,
-            Err(e) => {
+            Err(error) => {
                 self.mac_hud = None;
                 self.workspace.notice = format!(
-                    "Floating controls unavailable: {e}. Recording controls remain in the workspace."
+                    "Floating controls unavailable: {error}. Recording controls remain in the workspace."
                 );
                 Task::none()
             }
         }
     }
 
-    pub(super) fn sync_mac_hud_scale(&mut self) {
-        let Some(hud) = &self.mac_hud else { return };
-        hud.panel.set_scale_actions(
-            self.prefs.next_hud_scale(true).is_some(),
-            self.prefs.next_hud_scale(false).is_some(),
-        );
-        if hud.visible && let Err(error) = hud.panel.resize(f64::from(self.prefs.hud_scale())) {
-            self.workspace.notice = format!("Could not resize floating controls: {error}");
+    pub(super) fn sync_mac_hud_presentation(&mut self, include_hidden: bool) {
+        if let Err(error) = self.present_mac_hud(include_hidden) {
+            self.workspace.notice = format!("Could not update floating controls: {error}");
         }
     }
 
-    pub(super) fn sync_mac_hud_presentation(&mut self, include_hidden: bool) {
-        let state = self.mac_capture_state();
+    fn present_mac_hud(&mut self, include_hidden: bool) -> io::Result<()> {
+        if self
+            .mac_hud
+            .as_ref()
+            .is_none_or(|hud| !include_hidden && !hud.panel.visible())
+        {
+            return Ok(());
+        }
+        let capture = if self.workspace.can_stop {
+            HudCaptureState::Recording
+        } else if self.workspace.can_start {
+            HudCaptureState::Idle
+        } else {
+            HudCaptureState::Unavailable
+        };
         let dark = self.dark();
         let finishing = self.hud_finishing.visible(self.workspace.can_stop);
-        let recording_elapsed = self.recording_elapsed();
+        let elapsed = self.recording_elapsed();
         let scale = f64::from(self.prefs.hud_scale());
-        let Some(hud) = self.mac_hud.as_mut().filter(|hud| hud.visible || include_hidden) else {
-            return;
-        };
-        let recognition = self.workspace.active.then_some(self.caption_status.as_str())
+        let recognition = self
+            .workspace
+            .active
+            .then_some(self.caption_status.as_str())
             .filter(|status| !status.is_empty());
-        let failure = recognition.filter(|status| {
-            status.starts_with("Live recognition failed") || *status == "Live captions unavailable"
+        let caption = finishing
+            .map(|take| take.caption.as_str())
+            .or((self.workspace.active && !self.caption.is_empty())
+                .then_some(self.caption.as_str()));
+        let eta = finishing.map(|take| {
+            (
+                take.fraction(),
+                take.measurement(false),
+                take.measurement(true),
+            )
         });
-        let status = self.workspace.discard_warning.as_deref()
-            .or(finishing.map(|take| take.caption.as_str()))
-            .or(failure)
-            .or(self.warning.as_deref())
-            .or((self.workspace.active && !self.caption.is_empty()).then_some(self.caption.as_str()))
-            .or(recognition)
-            .unwrap_or(&self.workspace.capture_status);
-        hud.update(state, status);
-        let speaker = self.speaker_caption.as_deref().filter(|_| self.workspace.active);
-        if hud.speaker_caption.as_deref() != speaker {
-            match hud.panel.set_speaker_caption(speaker, scale) {
-                Ok(()) => hud.speaker_caption = speaker.map(str::to_owned),
-                Err(error) => self.workspace.notice = format!("Could not resize floating controls: {error}"),
-            }
+        let progress = eta
+            .as_ref()
+            .map(|(fraction, normal, compact)| MacHudProgress {
+                fraction: *fraction,
+                normal_eta: normal,
+                compact_eta: compact,
+            });
+        let mode = self.workspace.mode.as_str();
+        let snapshot = MacHudPresentation {
+            capture,
+            mode,
+            capture_generation: self.capture_generation,
+            meter: if self.workspace.active && self.capture_generation.is_some() {
+                (self.meter_sequence, &self.levels)
+            } else {
+                (0, &[])
+            },
+            busy: self.workspace.can_stop
+                || finishing.is_some()
+                || self.reminder.is_some()
+                || !self.overlaps.is_empty(),
+            status: recognition.unwrap_or(&self.workspace.capture_status),
+            caption: caption.map(|text| crate::caption::tail(text, 560)),
+            speaker_caption: self
+                .speaker_caption
+                .as_deref()
+                .filter(|_| self.workspace.active),
+            warning: self
+                .workspace
+                .discard_warning
+                .as_deref()
+                .or(self.warning.as_deref()),
+            elapsed: elapsed.as_deref(),
+            progress,
+            dark,
+            collapse_idle: self.prefs.collapse_hud(),
+            scale,
+            bar_size: self.prefs.mac_hud_bar_size(mode),
+        };
+        if let Some(hud) = &mut self.mac_hud {
+            hud.panel.set_scale_actions(
+                self.prefs.next_hud_scale(true).is_some(),
+                self.prefs.next_hud_scale(false).is_some(),
+            );
+            hud.panel.present(snapshot, Instant::now())?;
         }
-        if hud.recording_elapsed != recording_elapsed {
-            match hud.panel.set_recording_elapsed(recording_elapsed.as_deref(), scale) {
-                Ok(()) => hud.recording_elapsed = recording_elapsed,
-                Err(error) => self.workspace.notice = format!("Could not resize floating controls: {error}"),
-            }
+        Ok(())
+    }
+
+    pub(super) fn mac_keyboard_control(&self) -> Task<Message> {
+        if !self.quitting
+            && let Some(hud) = &self.mac_hud
+            && hud.panel.visible()
+        {
+            hud.panel.keyboard_control();
         }
-        let transcription = finishing.map(|take| (take.fraction(), take.measurement(false), take.measurement(true), dark));
-        if hud.transcription != transcription {
-            let labels = transcription.as_ref().map(|(_, normal, compact, _)| (normal.as_str(), compact.as_str()));
-            match hud.panel.set_transcription(finishing.and_then(|take| take.fraction()), labels, dark, scale) {
-                Ok(()) => hud.transcription = transcription,
-                Err(error) => self.workspace.notice = format!("Could not resize floating controls: {error}"),
-            }
-        }
+        Task::none()
     }
 
     pub(super) fn mac_panel_updates(&mut self) -> Vec<Task<Message>> {
-        self.sync_mac_hud_presentation(false);
         let Some(hud) = &self.mac_hud else {
             return Vec::new();
         };
@@ -172,19 +181,44 @@ impl App {
             match action {
                 HudAction::Record => self.send(Request::StartFrom(CaptureOrigin::Hud)),
                 HudAction::Stop => self.send(Request::Stop),
-                HudAction::Recents => tasks.push(self.open_picker(false, None)),
-                HudAction::Settings => tasks.push(self.open_settings()),
-                HudAction::Restore => tasks.push(self.restore()),
+                HudAction::Recents | HudAction::Settings | HudAction::Restore => {
+                    if let Some(hud) = &self.mac_hud {
+                        hud.panel.handoff();
+                    }
+                    tasks.push(match action {
+                        HudAction::Recents => self.open_picker(false, None),
+                        HudAction::Settings => self.open_settings(),
+                        _ => self.restore(),
+                    });
+                }
                 HudAction::StepScale(increase) => tasks.push(self.step_hud_scale(increase)),
+                HudAction::KeyboardControl => {
+                    tasks.push(self.platform_event(PlatformEvent::Action(Intent::KeyboardControl)))
+                }
+                HudAction::KeyboardUnavailable => {
+                    self.workspace.notice = "Could not enter Keyboard control. Pointer and workspace controls remain available.".into();
+                }
+                HudAction::Mode(index) => {
+                    if let Some(mode) = MODES.get(index).filter(|_| !self.workspace.can_stop) {
+                        tasks.push(
+                            self.workspace_action(super::workspace::Action::Mode((*mode).into())),
+                        );
+                    }
+                }
+                HudAction::Resize { mode, size } => {
+                    if let Some(mode) = MODES.get(mode)
+                        && let Err(error) = self.prefs.save_mac_hud_bar(mode, size, &self.root)
+                    {
+                        self.workspace.notice =
+                            format!("Could not save floating control size: {error}");
+                    }
+                }
                 HudAction::Hide => {
                     self.clear_discard_prompt();
-                    if let Some(hud) = &mut self.mac_hud {
-                        hud.panel.hide();
-                        hud.visible = false;
-                    }
                 }
             }
         }
+        self.sync_mac_hud_presentation(false);
         tasks
     }
 }
