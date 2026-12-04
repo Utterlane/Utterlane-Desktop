@@ -96,6 +96,18 @@ class LifecycleTest(unittest.TestCase):
         self.cli("uninstall", success=False)
         self.assertEqual(binary.read_bytes(), b"not the recorded package")
 
+    def test_disable_revokes_a_malformed_marker_and_preserves_package(self):
+        self.cli("install", str(self.package))
+        self.cli("enable")
+        component = Path(self.status()["host"]).parent
+        marker = component / "enabled"
+        marker.write_text("invalid", encoding="ascii")
+        self.assertEqual(self.status()["state"], "invalid")
+        self.cli("disable")
+        self.assertEqual(self.status()["state"], "disabled")
+        self.assertFalse(marker.exists())
+        self.assertEqual((component / "utterlane-kde-hud").read_bytes(), b"synthetic component bytes")
+
 
 if __name__ == "__main__":
     unittest.main()

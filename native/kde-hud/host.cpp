@@ -16,6 +16,7 @@
 #include <QFileSystemWatcher>
 #include <QGuiApplication>
 #include <QPainterPath>
+#include <QPlatformSurfaceEvent>
 #include <QPolygonF>
 #include <QQuickItem>
 #include <QQuickView>
@@ -26,8 +27,10 @@
 #include <QTimer>
 #include <QtGui/qguiapplication_platform.h>
 #include <wayland-client.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
 #include <cstring>
@@ -70,10 +73,18 @@ std::optional<Bootstrap> handshake() {
 }
 
 QByteArray admission(const QString &path) {
-    QFile file(path);
-    if (QFileInfo(file).isSymLink() || !file.open(QIODevice::ReadOnly))
+    // A replacement symlink or FIFO is a revoke, never a GUI-thread wait.
+    const int fd = open(QFile::encodeName(path).constData(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
         return {};
-    const auto bytes = file.read(33);
+    struct stat status {};
+    char data[33];
+    const auto length = fstat(fd, &status) == 0 && S_ISREG(status.st_mode) &&
+                        status.st_uid == getuid() && status.st_size == 32 ? ::read(fd, data, sizeof(data)) : -1;
+    close(fd);
+    if (length != 32)
+        return {};
+    const QByteArray bytes(data, length);
     static const QRegularExpression token(QStringLiteral("\\A[0-9a-f]{32}\\z"));
     return token.match(QString::fromLatin1(bytes)).hasMatch() ? bytes : QByteArray{};
 }
@@ -324,9 +335,22 @@ private slots:
 
 private:
     bool eventFilter(QObject *watched, QEvent *event) override {
-        if (watched == &view_ && event->type() == QEvent::Expose) {
+        if (watched != &view_ || closing_)
+            return QObject::eventFilter(watched, event);
+        if (event->type() == QEvent::Close) {
+            shutdown(0);
+            return true;
+        }
+        if (event->type() == QEvent::PlatformSurface && view_.isVisible() &&
+            static_cast<QPlatformSurfaceEvent *>(event)->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed) {
+            // Avoid reentering QWindow::destroy from the platform's own destruction event.
+            QTimer::singleShot(0, this, [this] { shutdown(0); });
+        }
+        if (event->type() == QEvent::Expose) {
             if (view_.isExposed())
                 mapTimeout_.stop();
+            else if (view_.isVisible() && !mapTimeout_.isActive())
+                mapTimeout_.start();
             queueReport();
         }
         return QObject::eventFilter(watched, event);
@@ -372,9 +396,10 @@ private:
             return;
         queryNeeded_ = false;
         reading_ = true;
+        const bool resyncReport = reportNeedsRead_;
         auto *watch = new QDBusPendingCallWatcher(bus_.asyncCall(
             request("Read", {token_, revision_, frameSequence_}), busTimeoutMs), this);
-        connect(watch, &QDBusPendingCallWatcher::finished, this, [this, watch] {
+        connect(watch, &QDBusPendingCallWatcher::finished, this, [this, watch, resyncReport] {
             const QDBusPendingReply<QVariantMap, QVariantMap> reply = *watch;
             watch->deleteLater();
             reading_ = false;
@@ -384,8 +409,13 @@ private:
                 shutdown(1);
                 return;
             }
-            if (apply(reply.argumentAt<0>(), reply.argumentAt<1>()))
+            if (apply(reply.argumentAt<0>(), reply.argumentAt<1>())) {
+                if (resyncReport) {
+                    reportNeedsRead_ = false;
+                    queueReport();
+                }
                 read();
+            }
         });
     }
 
@@ -459,25 +489,32 @@ private:
     }
 
     void report() {
-        if (closing_ || reporting_ || token_.isEmpty())
+        if (closing_ || reporting_ || reportNeedsRead_ || token_.isEmpty())
             return;
         const bool mapped = view_.isVisible() && view_.isExposed();
         const QVariantList next{token_, mapped, mapped ? width_ : 0u,
                                 mapped && hover_, mapped && hold_, keyboard_, serial_};
         if (next == lastReport_)
             return;
-        lastReport_ = next;
         reporting_ = true;
         auto *watch = new QDBusPendingCallWatcher(bus_.asyncCall(request("ReportView", next), busTimeoutMs), this);
-        connect(watch, &QDBusPendingCallWatcher::finished, this, [this, watch] {
+        connect(watch, &QDBusPendingCallWatcher::finished, this, [this, watch, next] {
             const QDBusPendingReply<> reply = *watch;
             watch->deleteLater();
             reporting_ = false;
-            // A newer state/serial can race a view report; Read owns the transport failure path.
             if (reply.isError()) {
+                // A newer serial can race delivery. Read fresh state before one bounded retry.
+                if (reportRetries_++ > 0) {
+                    shutdown(1);
+                    return;
+                }
+                reportNeedsRead_ = true;
                 queryNeeded_ = true;
                 read();
+                return;
             }
+            lastReport_ = next;
+            reportRetries_ = 0;
             queueReport();
         });
     }
@@ -539,9 +576,9 @@ private:
     QString token_, instance_, keyboard_ = "inactive";
     QVariantList lastReport_;
     qulonglong revision_ = 0, generation_ = 0, epoch_ = 0, serial_ = 0, frameSequence_ = 0, requestId_ = 0;
-    uint width_ = 0, outstanding_ = 0;
+    uint width_ = 0, outstanding_ = 0, reportRetries_ = 0;
     bool hover_ = false, hold_ = false, keyboardWanted_ = false, closing_ = false, queryNeeded_ = false;
-    bool reading_ = false, reporting_ = false, reportScheduled_ = false;
+    bool reading_ = false, reporting_ = false, reportScheduled_ = false, reportNeedsRead_ = false;
 };
 }
 

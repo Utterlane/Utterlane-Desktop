@@ -29,11 +29,20 @@ function applyRead(view, snapshot, frame) {
     }
 
     if (frame && current && frame.generation === current.generation
-        && newer(frame.sequence, sequence) && fraction(frame.reveal) && fraction(frame.stripePhase)
-        && Array.isArray(frame.levels) && frame.levels.length <= 512 && frame.levels.every(fraction)) {
-        sequence = frame.sequence;
-        if (current.visible)
-            painted = frame;
+        && newer(frame.sequence, sequence) && fraction(frame.reveal) && fraction(frame.stripePhase)) {
+        // Qt can expose a QVariantList as a sequence, rather than a JavaScript Array.
+        const samples = frame.levels;
+        const count = samples && typeof samples === "object" ? samples.length : -1;
+        if (Number.isInteger(count) && count >= 0 && count <= 512) {
+            const levels = Array.from(samples);
+            if (levels.length === count && levels.every(fraction)) {
+                sequence = frame.sequence;
+                if (current.visible) {
+                    painted = { generation: frame.generation, sequence, meterSequence: frame.meterSequence,
+                                levels, reveal: frame.reveal, stripePhase: frame.stripePhase };
+                }
+            }
+        }
     }
     return { snapshot: current, frame: painted, frameSequence: sequence };
 }

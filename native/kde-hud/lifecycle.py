@@ -121,9 +121,7 @@ def change(root, action, source):
             # Revocation must work even when a payload file fails its receipt check.
             if present(component) and (component.is_symlink() or not component.is_dir()):
                 raise ValueError("Invalid component directory")
-            if present(marker):
-                generation(marker)
-                marker.unlink()
+            marker.unlink(missing_ok=True)  # Remove only the marker entry; never follow a malformed link.
             return
         current = status(component)["state"]
         if current == "absent":
