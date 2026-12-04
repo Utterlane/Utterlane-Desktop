@@ -1,5 +1,8 @@
 use crate::service::{self, RecordingSetup, Request, Update};
-use std::{fs, path::Path, sync::mpsc, thread, time::Duration};
+use std::{
+    fs, path::Path, sync::mpsc, thread,
+    time::{Duration, Instant},
+};
 use utterlane_desktop::{
     recording::{self, InputFormat, PcmSink},
     settings::Settings,
@@ -398,6 +401,53 @@ impl Session {
                     .expect("workspace event"),
             ) {
                 return;
+            }
+        }
+    }
+
+    #[track_caller]
+    fn expect_recognition<T>(
+        &self,
+        expected: &str,
+        is_job: impl Fn(&str) -> bool,
+        receipt: impl Fn(&Update) -> Option<T>,
+    ) -> T {
+        // A quiet inbox is normal while the external engine probes, decodes, and publishes. Use an overall deadlock watchdog and fail immediately on a terminal job outcome.
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut last_job = None;
+        let mut last_notice = None;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "{expected}: job {last_job:?}; notice {last_notice:?}; watchdog expired"
+            );
+            let event = self.events.recv_timeout(remaining).unwrap_or_else(|error| {
+                panic!("{expected}: job {last_job:?}; notice {last_notice:?}; {error}")
+            });
+            if let Some(result) = receipt(&event) {
+                return result;
+            }
+            match event {
+                Update::Catalog { queue, .. } => {
+                    if let Some((id, _, status)) = queue.into_iter().find(|row| is_job(&row.0)) {
+                        assert!(
+                            !status.starts_with("Pending retry"),
+                            "{expected}: {id}: {status}; notice {last_notice:?}"
+                        );
+                        last_job = Some((id, status));
+                    }
+                }
+                Update::Notice(notice) => last_notice = Some(notice),
+                Update::HudFinished(id) if is_job(&id) => {
+                    panic!(
+                        "{expected}: {id} terminated without the expected receipt; job {last_job:?}; notice {last_notice:?}"
+                    );
+                }
+                Update::Quit => {
+                    panic!("{expected}: workspace shut down; job {last_job:?}; notice {last_notice:?}");
+                }
+                _ => (),
             }
         }
     }
@@ -804,11 +854,17 @@ fn legacy_note_recovery_offers_session_text_and_retries_delivery_without_history
         let s = Session::open(&root);
         s.until(|u| matches!(u, Update::Ready));
         s.tx.send(Request::Transcribe(id.into())).unwrap();
-        s.until(
-            |u| matches!(u, Update::SessionResults(rows) if rows.iter().any(|row| row.0 == job)),
+        s.expect_recognition(
+            "legacy Notes transcript in Session results",
+            |id| id == job,
+            |event| {
+                matches!(event, Update::SessionResults(rows) if rows.iter().any(|row| row.0 == job))
+                    .then_some(())
+            },
         );
         s.tx.send(Request::OpenQueued(job.clone())).unwrap();
-        s.until(|u| matches!(u, Update::QueuedDetail {text, ..} if text.contains("Bonjour.")));
+        s.until(|u| matches!(u, Update::QueuedDetail { id, text, session_only: true, .. }
+            if id == job && text.contains("Bonjour.")));
     }
     let delivered = fs::read_to_string(&notebook).unwrap();
     assert!(delivered.contains("Bonjour."));
@@ -2155,22 +2211,23 @@ fn import_queue_keeps_words_without_an_owned_recording() {
         let session = Session::open(root);
         session.until(|u| matches!(u, Update::Ready));
         session.tx.send(Request::Import(vec![wav.clone()])).unwrap();
-        let mut id = String::new();
-        session.until(|u| match u {
-            Update::Catalog { queue, .. }
-                if queue.len() == 1 && queue[0].2.starts_with("Completed") =>
-            {
-                id = queue[0].0.clone();
-                true
-            }
-            Update::Catalog { queue, .. } if queue.iter().any(|row| row.2.starts_with("Pending retry")) => {
-                panic!("synthetic import could not be recognized: {queue:?}");
-            }
-            _ => false,
-        });
+        let id = session.expect_recognition(
+            "completed synthetic file import",
+            |id| id.starts_with("file-"),
+            |event| match event {
+                Update::Catalog { queue, .. }
+                    if queue.len() == 1 && queue[0].0.starts_with("file-")
+                        && queue[0].2.starts_with("Completed") =>
+                {
+                    Some(queue[0].0.clone())
+                }
+                _ => None,
+            },
+        );
         session.tx.send(Request::OpenQueued(id.clone())).unwrap();
-        session.until(|u| matches!(u, Update::QueuedDetail { text, original: Some(original), session_only, .. }
-            if text == "4096 frames ending in 234" && session_only != keep_history && original.reference.path() == wav && original.available));
+        session.until(|u| matches!(u, Update::QueuedDetail { id: job, text, original: Some(original), session_only, .. }
+            if job == id && text == "4096 frames ending in 234" && session_only != keep_history
+                && original.reference.path() == wav && original.available));
         session
             .tx
             .send(Request::SearchLibrary {
@@ -2237,15 +2294,29 @@ fn import_queue_keeps_words_without_an_owned_recording() {
             });
             reopened.until(|u| matches!(u, Update::Ready));
             reopened.tx.send(Request::Import(vec![wav.clone()])).unwrap();
-            reopened.until(|u| match u {
-                Update::Catalog { queue, .. } if queue.iter().any(|row| row.2 == "Transcribing locally") => {
-                    assert!(queue.iter().any(|row| row.0 != id && row.2 == "Transcribing locally"),
-                        "a fresh selection must not try to overwrite damaged retained text");
-                    true
-                }
-                _ => false,
-            });
-            reopened.until(|u| matches!(u, Update::Catalog { completed, .. } if completed.iter().any(|row| row.0 != id)));
+            let fresh = reopened.expect_recognition(
+                "new import admitted after damaged retained text",
+                |job| job.starts_with("file-") && job != id,
+                |event| match event {
+                    Update::Catalog { queue, .. } => {
+                        assert!(
+                            !queue.iter().any(|row| row.0 == id && row.2 == "Transcribing locally"),
+                            "a fresh selection must not try to overwrite damaged retained text"
+                        );
+                        queue.iter().find(|row| row.0 != id && row.2 == "Transcribing locally")
+                            .map(|row| row.0.clone())
+                    }
+                    _ => None,
+                },
+            );
+            reopened.expect_recognition(
+                "new import completed after damaged retained text",
+                |job| job == fresh,
+                |event| {
+                    matches!(event, Update::Catalog { completed, .. } if completed.iter().any(|row| row.0 == fresh))
+                        .then_some(())
+                },
+            );
             assert_eq!(fs::read(damaged).unwrap(), b"{");
         }
     }
