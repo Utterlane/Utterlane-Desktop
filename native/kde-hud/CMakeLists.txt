@@ -12,6 +12,9 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(Wayland REQUIRED IMPORTED_TARGET wayland-client)
 
 qt_add_executable(utterlane-kde-hud host.cpp)
+qt_add_resources(utterlane-kde-hud hud_payload
+    PREFIX "/utterlane-hud"
+    FILES Surface.qml HudView.qml view-state.js)
 set_target_properties(utterlane-kde-hud PROPERTIES AUTOMOC ON)
 target_compile_features(utterlane-kde-hud PRIVATE cxx_std_17)
 target_link_libraries(utterlane-kde-hud PRIVATE

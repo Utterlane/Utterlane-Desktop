@@ -88,6 +88,7 @@ impl DisplayIdentity {
 struct Mailbox {
     presentation: (Snapshot, Meter),
     version: u64,
+    probe: bool,
     wake: Option<(usize, unsafe extern "C" fn(Ptr))>,
 }
 
@@ -121,6 +122,7 @@ impl Publisher {
         let mailbox = Arc::new(Mutex::new(Mailbox {
             presentation: (snapshot, meter),
             version: 1,
+            probe: false,
             wake: None,
         }));
         let worker_mailbox = mailbox.clone();
@@ -162,6 +164,12 @@ impl Publisher {
         self.thread
             .as_ref()
             .is_some_and(|thread| !thread.is_finished())
+    }
+
+    pub fn probe_view(&self) {
+        let mut mailbox = self.mailbox.lock().unwrap();
+        mailbox.probe = true;
+        wake(&mailbox);
     }
 }
 
@@ -482,8 +490,8 @@ impl Service<'_> {
                     if let Some(launcher) = self.broker.kde.borrow_mut().as_mut() {
                         launcher.set_locked(locked);
                     }
-                    if locked && !self.retire(state, kde::LOCKED) {
-                        (self.events)(Event::Unavailable(kde::LOCKED));
+                    if locked {
+                        self.end_kde_helper(state, kde::LOCKED);
                     }
                 }
                 _ => {}
@@ -509,20 +517,42 @@ impl Service<'_> {
                 .as_mut()
                 .expect("KDE launcher is initialized before serving")
                 .refresh(&self.broker, self.owner, visible)?;
-            if let Some(reason) = changed
-                && !self.retire(state, reason)
+            match changed {
+                Some(kde::Change::Replace(reason)) => self.end_kde_helper(state, reason),
+                Some(kde::Change::Disconnect) => {
+                    self.retire(state, kde::LOST);
+                }
+                None => {}
+            }
+            if state
+                .endpoint
+                .notification_deadline()
+                .is_some_and(|deadline| Instant::now() >= deadline)
             {
-                (self.events)(Event::Unavailable(reason));
+                return Err("The KDE floating component did not acknowledge a view update");
             }
         }
         Ok(())
+    }
+
+    fn end_kde_helper(&self, state: &mut State, reason: &'static str) {
+        // Invalidate queued commands before closing the old process and attempting a fresh launch.
+        if !self.retire(state, reason) {
+            (self.events)(Event::Unavailable(reason));
+        }
+        if let Some(launcher) = self.broker.kde.borrow_mut().as_mut() {
+            launcher.stop_helper();
+        }
     }
 
     fn update(&self, state: &mut State) {
         if state.endpoint.owner().is_none() {
             return;
         }
-        let mailbox = self.mailbox.lock().unwrap();
+        let mut mailbox = self.mailbox.lock().unwrap();
+        if std::mem::take(&mut mailbox.probe) {
+            state.endpoint.probe();
+        }
         if mailbox.version != state.mailbox_version {
             state.dirty_frame = true;
             state.mailbox_version = mailbox.version;
@@ -931,7 +961,7 @@ fn serve(
             } else {
                 state.next_frame = None;
             }
-            if let Some((destination, token)) = state.endpoint.notify()
+            if let Some((destination, token)) = state.endpoint.notify(now)
                 && service.changed(destination, token).is_err()
             {
                 service.retire(&mut state, "Could not notify the HUD");
@@ -940,6 +970,7 @@ fn serve(
                 .next_frame
                 .into_iter()
                 .chain(state.endpoint.deadline())
+                .chain(state.endpoint.notification_deadline())
                 .min()
         };
         wait(&bus, next);

@@ -234,6 +234,62 @@ fn kde_route_only_applies_to_a_plasma_wayland_session() {
     );
 }
 
+#[test]
+fn kde_view_probe_and_updates_require_read_acknowledgement() {
+    let now = Instant::now();
+    let mut endpoint = Endpoint::for_renderer("instance".into(), Renderer::Kde);
+    endpoint.update(state());
+    let challenge = "ab".repeat(32);
+    let bus = FakeBus {
+        kde: Some((
+            KdePeer::from_echo(&challenge, format!(":1.42 {challenge}").as_bytes()).unwrap(),
+            Credentials { uid: 1000, pid: 87 },
+        )),
+        ..FakeBus::default()
+    };
+    assert!(endpoint.open(
+        Open {
+            publisher: ":1.9",
+            sender: ":1.42",
+            version: (1, 0),
+            capabilities: &["kde-plasma-layer-shell", "kde-verified-wayland-peer"],
+        },
+        &bus,
+        "token".into(),
+        now,
+    ));
+    endpoint
+        .report(
+            ":1.42",
+            "token",
+            View {
+                mapped: true,
+                ..View::default()
+            },
+            now,
+        )
+        .unwrap();
+    assert!(endpoint.notification_deadline().is_none());
+    endpoint.probe();
+    assert_eq!(endpoint.notify(now), Some((":1.42", "token")));
+    assert_eq!(
+        endpoint.notification_deadline(),
+        Some(now + Duration::from_secs(3))
+    );
+    endpoint.probe();
+    assert!(endpoint.notify(now + Duration::from_millis(100)).is_none());
+    assert_eq!(
+        endpoint.notification_deadline(),
+        Some(now + Duration::from_secs(3))
+    );
+    assert!(
+        endpoint
+            .read(":1.42", "token", 0, 0, now + Duration::from_millis(200))
+            .is_some()
+    );
+    assert!(endpoint.notification_deadline().is_none());
+}
+
 fn open(
     model: &mut Endpoint,
     bus: &FakeBus,
@@ -371,18 +427,18 @@ fn notifications_coalesce_and_read_drops_frames_from_an_old_presentation() {
         reveal: 0.5,
         ..Frame::default()
     });
-    assert_eq!(model.notify(), Some((":1.42", "token")));
+    assert_eq!(model.notify(now), Some((":1.42", "token")));
     model.frame(Frame {
         reveal: 0.7,
         ..Frame::default()
     });
-    assert_eq!(model.notify(), None);
+    assert_eq!(model.notify(now), None);
     let (_, frame) = model
         .read(":1.42", "token", initial.revision, 0, now)
         .unwrap();
     assert_eq!(frame.unwrap().reveal, 0.7);
     assert_eq!(
-        model.notify(),
+        model.notify(now),
         None,
         "a Read acknowledgment must not create another update"
     );

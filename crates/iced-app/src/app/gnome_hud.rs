@@ -267,19 +267,24 @@ impl App {
         )
     }
 
-    pub(super) fn open_gnome_hud(&mut self, renderer: Renderer) -> Task<Message> {
+    pub(super) fn open_gnome_hud(&mut self, renderer: Renderer, explicit: bool) -> Task<Message> {
         if self.runtime.is_none() || self.quitting || self.gnome_hud.workspace_closed {
             return Task::none();
         }
         self.gnome_hud.desired = true;
-        if self.gnome_hud.resolving_display
-            || (self.gnome_hud.attached
-                && self
-                    .gnome_hud
-                    .worker
-                    .as_ref()
-                    .is_some_and(Publisher::running))
+        if self.gnome_hud.resolving_display {
+            return Task::none();
+        }
+        if self.gnome_hud.attached
+            && let Some(worker) = self
+                .gnome_hud
+                .worker
+                .as_ref()
+                .filter(|worker| worker.running())
         {
+            if renderer == Renderer::Kde && explicit {
+                worker.probe_view();
+            }
             return Task::none();
         }
         // The W6 peer attaches on a new publisher name owner. Explicit Show after a failed handshake starts a fresh owner.

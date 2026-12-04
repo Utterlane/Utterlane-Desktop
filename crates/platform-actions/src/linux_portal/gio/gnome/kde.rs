@@ -3,7 +3,7 @@ use super::*;
 use crate::gnome_hud::KdePeer;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
-    fs::{Mode, OFlags, inotify, open, openat},
+    fs::{Dir, Mode, OFlags, inotify, open, openat},
     net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, recv, send, socketpair},
 };
 use std::{
@@ -26,6 +26,7 @@ const INVALID: &str =
 const STARTUP: Duration = Duration::from_secs(8);
 const CLOSE_GRACE: Duration = Duration::from_millis(500);
 const OUTPUT_REMOVED: i32 = 75;
+const SCREEN_LOCKED: i32 = 76;
 
 const SOURCES: [(&str, &[u8]); 5] = [
     (
@@ -101,6 +102,15 @@ impl Package {
             &dir,
             FILE_EVENTS | Watch::CREATE | Watch::DELETE | Watch::MOVED_FROM | Watch::MOVED_TO,
         )?;
+        for entry in Dir::read_from(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_str().map_err(io::Error::other)?;
+            if !matches!(name, "." | ".." | HOST | PIN | RECEIPT | MARKER)
+                && !SOURCES.iter().any(|(source, _)| *source == name)
+            {
+                return Err(bad());
+            }
+        }
         let file = |name| -> io::Result<File> {
             let file = File::from(openat(&dir, name, FILE_FLAGS, Mode::empty())?);
             let metadata = file.metadata()?;
@@ -314,9 +324,24 @@ impl Drop for Helper {
 pub(super) struct Launcher {
     root: PathBuf,
     uid: u32,
+    locker: String,
     locked: bool,
     helper: Option<Helper>,
     watch: Option<u32>,
+}
+
+pub(super) enum Change {
+    Replace(&'static str),
+    Disconnect,
+}
+
+fn screen_locked(bus: &Bus<'_>, owner: &str) -> Result<bool, &'static str> {
+    let lock = bus
+        .call(owner, LOCKER_PATH, LOCKER, "GetActive", "()")
+        .map_err(|_| "The Plasma screen locker is unavailable")?;
+    lock.child(0)
+        .and_then(|value| wire::boolean(&value))
+        .map_err(|_| "The Plasma screen lock could not be verified")
 }
 
 impl Launcher {
@@ -324,14 +349,7 @@ impl Launcher {
         let locker = broker
             .owner(LOCKER)
             .ok_or("The Plasma screen locker is unavailable")?;
-        let lock = broker
-            .bus
-            .call(&locker, LOCKER_PATH, LOCKER, "GetActive", "()")
-            .map_err(|_| "The Plasma screen locker is unavailable")?;
-        let locked = lock
-            .child(0)
-            .and_then(|value| wire::boolean(&value))
-            .map_err(|_| "The Plasma screen lock could not be verified")?;
+        let locked = screen_locked(broker.bus, &locker)?;
         let uid = broker
             .credentials(owner)
             .ok_or("The KDE publisher credentials are unavailable")?
@@ -339,6 +357,7 @@ impl Launcher {
         Ok(Self {
             root,
             uid,
+            locker,
             locked,
             helper: None,
             watch: None,
@@ -351,9 +370,10 @@ impl Launcher {
 
     pub fn set_locked(&mut self, locked: bool) {
         self.locked = locked;
-        if locked {
-            self.helper = None;
-        }
+    }
+
+    pub fn stop_helper(&mut self) {
+        self.helper = None;
     }
 
     pub fn authorizes(&mut self, sender: &str, credential: Credentials) -> bool {
@@ -405,15 +425,15 @@ impl Launcher {
         broker: &Broker<'_>,
         owner: &str,
         visible: bool,
-    ) -> Result<Option<&'static str>, &'static str> {
+    ) -> Result<Option<Change>, &'static str> {
         if self.locked {
             return Ok(None);
         }
         if !visible {
             return Ok(self
                 .helper
-                .take()
-                .map(|_| "The KDE floating component was hidden"));
+                .as_ref()
+                .map(|_| Change::Replace("The KDE floating component was hidden")));
         }
         let Some(helper) = &mut self.helper else {
             self.helper =
@@ -422,15 +442,24 @@ impl Launcher {
         };
         // Discard the old session before considering a new admission generation. A fresh discovery that finds the marker removed will fail closed.
         if !unchanged_package(&helper.package.watch) {
-            self.helper = None;
-            return Ok(Some("The installed KDE floating component changed"));
+            return Ok(Some(Change::Replace(
+                "The installed KDE floating component changed",
+            )));
         }
         if let Some(exit) = helper.child.try_wait().map_err(|_| LOST)? {
-            self.helper = None;
-            if exit.code() == Some(OUTPUT_REMOVED) {
-                return Ok(Some("The KDE floating component's display was removed"));
+            match exit.code() {
+                Some(OUTPUT_REMOVED) => {
+                    return Ok(Some(Change::Replace(
+                        "The KDE floating component's display was removed",
+                    )));
+                }
+                Some(SCREEN_LOCKED) => {
+                    // The child can see lock before this connection receives ActiveChanged. Use current state so a prior unlock is respected.
+                    self.locked = screen_locked(broker.bus, &self.locker)?;
+                    return Ok(Some(Change::Replace(LOCKED)));
+                }
+                _ => return Err(LOST),
             }
-            return Err(LOST);
         }
         if helper
             .deadline
@@ -440,7 +469,7 @@ impl Launcher {
         }
         if !socket_open(&helper.lifeline) {
             self.disconnected();
-            return Ok(Some(LOST));
+            return Ok(Some(Change::Disconnect));
         }
         Ok(None)
     }

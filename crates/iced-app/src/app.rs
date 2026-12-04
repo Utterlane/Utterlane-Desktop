@@ -1110,7 +1110,7 @@ impl App {
     fn open_hud(&mut self, reveal: bool) -> Task<Message> {
         #[cfg(target_os = "linux")]
         if let Some(renderer) = platform_actions::gnome_hud::Renderer::current() {
-            return self.open_gnome_hud(renderer);
+            return self.open_gnome_hud(renderer, !reveal);
         }
         if let Some(id) = self.hud {
             return self.hud_event(

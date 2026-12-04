@@ -41,6 +41,7 @@ For the first native host probe, require already available Qt/KDE build/runtime 
 ```sh
 cmake -S native/kde-hud -B "$scratch/build" -DCMAKE_BUILD_TYPE=Release -DW7_FIXTURE=ON -DFETCHCONTENT_FULLY_DISCONNECTED=ON
 cmake --build "$scratch/build" --parallel 2
+"$scratch/build/utterlane-kde-hud-fixture" --check-wire
 cmake --install "$scratch/build" --prefix "$scratch/staged"
 sha256sum "$scratch/staged"/payload/* "$scratch/build/utterlane-kde-hud-fixture"
 python3 -B "$scratch/staged/lifecycle.py" --root "$scratch/installed" install "$scratch/staged/payload"
@@ -51,7 +52,7 @@ python3 -B "$scratch/staged/lifecycle.py" --root "$scratch/installed" enable
 
 First confirm the mapped surface actually has the layer role and a correct input region, using KWin's native surface diagnostics and an editor pointer witness. A layer-shell global and successful Qt expose event do not prove either. Keep the fixture foreground and an independent teardown route available; stop if the surface is an ordinary toplevel or intercepts clicks outside the HUD.
 
-In another terminal on the same isolated desktop, run `lifecycle.py --root "$scratch/installed" reload` during an active synthetic take. Expect the current fixture/host to exit without dispatching Record/Stop; then start a fresh fixture with the command above and confirm the old keyboard state and captions are gone. Repeat with `disable`, compositor close and invalid marker replacement. Verify direct launch without FD 3 and fixture launch while disabled produce no HUD, then `uninstall` and `status` in that root. The C++ fixture is for validating launch admission and the D-Bus path, using synthetic steady envelope values and explicit endpoints rather than live W1 timing. It does not register portal shortcuts or drive Desktop workspace/tray. Use the QML rehearsal for theme and intermediate-state variety, and a later integrated app candidate for full pacing, keyboard hotkeys and real fallback.
+In another terminal on the same isolated desktop, run `lifecycle.py --root "$scratch/installed" reload` during an active synthetic take. Expect the current fixture/host to exit without dispatching Record/Stop; then start a fresh fixture with the command above and confirm the old keyboard state and captions are gone. Repeat with `disable`, compositor close and invalid marker replacement. Verify direct launch without FD 3 and fixture launch while disabled produce no HUD, then `uninstall` and `status` in that root. The C++ fixture is for validating launch admission and the D-Bus path, using synthetic steady envelope values and explicit endpoints rather than live W1 timing. It does not register portal shortcuts or drive Desktop workspace/tray. Use the QML rehearsal for theme and intermediate-state variety. Pair the Desktop candidate as described in the [README](README.md#component-lifecycle-and-fallback) for full pacing, keyboard shortcuts and fallback. Include Cold Stop with no progress estimate, unlock after the host sees lock first, and a mapped helper that stops answering `Changed` (including an idle probe from **Show HUD**).
 
 ## Required cells
 

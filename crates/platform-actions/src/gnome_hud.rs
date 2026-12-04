@@ -281,7 +281,7 @@ struct Session {
     sender: String,
     token: String,
     provisional: Option<Instant>,
-    notified: bool,
+    notified: Option<Instant>,
     dirty: bool,
     current: Arc<AtomicBool>,
     view: View,
@@ -356,7 +356,7 @@ impl Endpoint {
             sender: request.sender.into(),
             token,
             provisional: Some(now + CONFIRM_TIMEOUT),
-            notified: false,
+            notified: None,
             dirty: false,
             current: Arc::new(AtomicBool::new(true)),
             view: View::default(),
@@ -385,7 +385,7 @@ impl Endpoint {
         let notice = (
             session.sender.clone(),
             session.token.clone(),
-            !session.notified && session.provisional.is_none(),
+            session.notified.is_none() && session.provisional.is_none(),
         );
         self.revoke();
         self.state.caption = None;
@@ -510,12 +510,23 @@ impl Endpoint {
         }
     }
 
-    pub fn notify(&mut self) -> Option<(&str, &str)> {
+    pub fn probe(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.dirty = true;
+        }
+    }
+
+    pub fn notification_deadline(&self) -> Option<Instant> {
+        (self.renderer == Renderer::Kde).then_some(())?;
+        Some(self.session.as_ref()?.notified? + CONFIRM_TIMEOUT)
+    }
+
+    pub fn notify(&mut self, now: Instant) -> Option<(&str, &str)> {
         let s = self
             .session
             .as_mut()
-            .filter(|s| s.provisional.is_none() && s.dirty && !s.notified)?;
-        s.notified = true;
+            .filter(|s| s.provisional.is_none() && s.dirty && s.notified.is_none())?;
+        s.notified = Some(now);
         Some((&s.sender, &s.token))
     }
 
@@ -532,7 +543,7 @@ impl Endpoint {
         }
         let s = self.session(sender, token, now)?;
         s.provisional = None;
-        s.notified = false;
+        s.notified = None;
         s.dirty = false;
         Some((
             (revision < self.state.revision).then_some(&self.state),

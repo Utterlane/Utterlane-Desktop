@@ -25,6 +25,16 @@ public:
                   {"keyboardSerial", qulonglong(0)}};
     }
 
+    bool checkWire() const {
+        auto stopped = state_;
+        stopped.insert("progressKind", "measured");
+        const auto snapshot = wire::snapshot(stopped);
+        if (!snapshot)
+            return false;
+        const auto progress = snapshot->value("progress").toMap();
+        return progress.value("etaLabel").toString() == "Time unavailable" && !progress.contains("fraction");
+    }
+
     bool launch(const QString &binary) {
         int pair[2];
         if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0)
@@ -263,6 +273,8 @@ private:
 
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
+    if (app.arguments() == QStringList{app.arguments().first(), "--check-wire"})
+        return Fixture(QDBusConnection("wire-only")).checkWire() ? 0 : 1;
     const auto address = qgetenv("DBUS_SESSION_BUS_ADDRESS");
     if (app.arguments().size() != 2 || address.contains(';') ||
         !(address.startsWith("unix:path=/") || address.startsWith("unix:abstract="))) {

@@ -41,6 +41,7 @@ const QString locker = "org.freedesktop.ScreenSaver";
 constexpr int bootstrapFd = 3;
 constexpr int busTimeoutMs = 1500;
 constexpr int outputRemoved = 75;
+constexpr int screenLocked = 76;
 
 struct Bootstrap {
     QString owner;
@@ -191,32 +192,34 @@ public:
         });
     }
 
-    bool start(const QStringList &capabilities) {
+    int start(const QStringList &capabilities) {
         if (!files_.addPath(marker_) || !files_.addPath(directory_) ||
             !files_.addPath(QFileInfo(directory_).absolutePath()) || admission(marker_) != admission_)
-            return false;
+            return 1;
         if (!bus_.connect(owner_, wire::path, wire::interface, "Changed", this, SLOT(changed(QString))) ||
             !bus_.connect(locker, "/ScreenSaver", locker, "ActiveChanged", this, SLOT(lockChanged(bool))))
-            return false;
+            return 1;
         const QDBusReply<bool> locked(bus_.call(message(locker, "/ScreenSaver", locker, "GetActive", {}),
                                                QDBus::Block, busTimeoutMs));
-        if (!locked.isValid() || locked.value() || !qGuiApp->primaryScreen())
-            return false;
+        if (!locked.isValid() || !qGuiApp->primaryScreen())
+            return 1;
+        if (locked.value())
+            return screenLocked;
 
         view_.setScreen(qGuiApp->primaryScreen());
         updateScreen(view_.screen());
         layer_ = LayerShellQt::Window::get(&view_);
         if (!layer_)
-            return false;
+            return 1;
         layer_->setLayer(LayerShellQt::Window::LayerTop);
         layer_->setAnchors(LayerShellQt::Window::AnchorTop | LayerShellQt::Window::AnchorBottom |
                            LayerShellQt::Window::AnchorLeft | LayerShellQt::Window::AnchorRight);
         layer_->setExclusiveZone(0);
         layer_->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
         view_.setInitialProperties({{"host", QVariant::fromValue(static_cast<QObject *>(this))}});
-        view_.setSource(QUrl::fromLocalFile(directory_ + "/Surface.qml"));
+        view_.setSource(QUrl("qrc:/utterlane-hud/Surface.qml"));
         if (view_.status() != QQuickView::Ready)
-            return false;
+            return 1;
 
         auto *watch = new QDBusPendingCallWatcher(bus_.asyncCall(
             request("Open", {uint(1), uint(0), capabilities}), busTimeoutMs), this);
@@ -236,7 +239,7 @@ public:
             read(); // Confirms Open even if no frame or view has been mapped.
             queueReport();
         });
-        return true;
+        return 0;
     }
 
     QRect workArea() const { return area_; }
@@ -309,12 +312,21 @@ public:
         } else if (!QStringList{"Record", "Stop", "Recents", "Settings", "Restore", "Hide"}.contains(opcode)) {
             return;
         }
-        if (opcode == "Recents" || opcode == "Settings" || opcode == "Restore" || opcode == "Hide")
+        if (opcode == "Recents" || opcode == "Settings" || opcode == "Restore" || opcode == "Hide") {
             releaseKeyboard("inactive");
+            // A capture change may reject the handoff's epoch. Leaving the current keyboard serial must still succeed.
+            if (keyboardWanted_ && !sendCommand("KeyboardControl", epoch, {{"action", "leave"}, {"serial", serial_}}))
+                return;
+        }
+        sendCommand(opcode, epoch, typed);
+    }
+
+private:
+    bool sendCommand(const QString &opcode, qulonglong epoch, const QVariantMap &typed) {
         // Avoid unbounded calls on a dead or stalled app. If delivery is uncertain never replay a command.
         if (outstanding_ >= 16) {
             shutdown(1);
-            return;
+            return false;
         }
         ++outstanding_;
         auto *watch = new QDBusPendingCallWatcher(bus_.asyncCall(
@@ -326,6 +338,7 @@ public:
             if (reply.isError() || !QStringList{"accepted", "stale", "unavailable"}.contains(reply.value()))
                 shutdown(1);
         });
+        return true;
     }
 
 signals:
@@ -342,7 +355,7 @@ private slots:
 
     void lockChanged(bool locked) {
         if (locked)
-            shutdown(0); // Do not keep private captions or input hooks across lock.
+            shutdown(screenLocked); // Do not keep private captions or input hooks across lock.
     }
 
 private:
@@ -623,9 +636,9 @@ int main(int argc, char **argv) {
     auto capabilities = wire::capabilities;
     if (!expectedCompositor.isEmpty())
         capabilities.append("kde-verified-wayland-peer");
-    if (!host.start(capabilities)) {
+    if (const int code = host.start(capabilities); code != 0) {
         qCritical("W7: QML, screen-lock capability or session setup unavailable");
-        return 1;
+        return code;
     }
     return app.exec();
 }
