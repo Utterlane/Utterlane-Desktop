@@ -763,6 +763,24 @@ mod search_tests {
     }
 
     #[test]
+    fn escape_dismisses_a_queued_result_even_before_its_detail_arrives() {
+        let blocked = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let _ = app.workspace_action(Action::Navigate(Page::Imports));
+        let _ = app.update(Message::OpenQueued("pending-import".into()));
+        let request_id = app.opening_detail.as_ref().unwrap().0;
+        let _ = app.update(Message::Escape(app.main, Instant::now()));
+        let _ = app.service_event(Update::QueuedDetail {
+            request_id: Some(request_id),
+            id: "pending-import".into(), title: "Pending import".into(), info: String::new(),
+            text: "Previously requested text".into(), original: None, session_only: false,
+        });
+        assert!(app.detail.is_none(), "Escape must prevent a late detail from covering the list");
+    }
+
+    #[test]
     fn live_finishing_summary_keeps_the_other_take_when_one_finishes() {
         let blocked = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
@@ -2804,7 +2822,12 @@ impl App {
                 if page == Page::Guide {
                     return self.focus_guide_step();
                 }
-                return iced::widget::operation::snap_to(workspace::DOCUMENT_SCROLL_ID, iced::widget::scrollable::RelativeOffset::START)
+                let viewport = match page {
+                    Page::History => surfaces::HISTORY_RESULTS,
+                    Page::Imports => surfaces::IMPORT_JOBS,
+                    _ => workspace::DOCUMENT_SCROLL_ID,
+                };
+                return iced::widget::operation::snap_to(viewport, iced::widget::scrollable::RelativeOffset::START)
                     .chain(workspace::focus_first_in(workspace::FOCUS_SCOPE, workspace::CONTENT_SCOPE));
             }
             Action::SkipWorkspace => {
@@ -3125,6 +3148,7 @@ impl App {
                         self.invalidate_workspace_invokers();
                         let note_closed = self.note_detail.take().is_some() || self.opening_note.is_some();
                         self.opening_note = None;
+                        self.opening_detail = None;
                         if self.detail.take().is_none() && !note_closed { self.viewing_session = false; }
                         self.detail_audio = Default::default();
                     }

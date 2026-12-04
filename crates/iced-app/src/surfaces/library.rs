@@ -21,6 +21,7 @@ use utterlane_controller::service::HistoryFilter;
 use utterlane_desktop::transcription::JobProgress;
 
 pub(crate) const HISTORY_RESULTS: &str = "history-results";
+pub(crate) const IMPORT_JOBS: &str = "import-jobs";
 
 fn strong<'a>(value: impl Into<Cow<'a, str>>, size: f32) -> Text<'a> {
     text(value.into()).size(size).font(Font {
@@ -691,7 +692,7 @@ pub fn imports(app: &App) -> Element<'_, Message> {
         sections = sections.push(card(skipped));
     }
     document(
-        "import-jobs",
+        IMPORT_JOBS,
         sections.push(muted(
                 "Imports read the original file in place. History keeps the transcript only when text retention is on."
             )
