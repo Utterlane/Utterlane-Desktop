@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the actual CLI with inert package bytes in an isolated filesystem."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -107,6 +108,23 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(self.status()["state"], "disabled")
         self.assertFalse(marker.exists())
         self.assertEqual((component / "utterlane-kde-hud").read_bytes(), b"synthetic component bytes")
+
+    def test_only_an_explicit_matching_host_pin_pairs_an_installation(self):
+        digest = hashlib.sha256(b"synthetic component bytes").hexdigest()
+        self.cli("install", str(self.package), "--host-sha256", "0" * 64, success=False)
+        self.assertEqual(self.status()["state"], "absent")
+        self.cli("install", str(self.package), "--host-sha256", digest)
+        installed = self.status()
+        self.assertEqual(installed["state"], "disabled")
+        component = Path(installed["host"]).parent
+        self.assertEqual((component / "trusted-host.sha256").read_text(encoding="ascii"), digest)
+        self.cli("enable")
+        first = self.status()["generation"]
+        self.cli("reload")
+        self.assertNotEqual(self.status()["generation"], first)
+        self.cli("disable")
+        self.cli("uninstall")
+        self.assertEqual(self.status()["state"], "absent")
 
 
 if __name__ == "__main__":

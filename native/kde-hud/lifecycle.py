@@ -17,6 +17,7 @@ HOST = "utterlane-kde-hud"
 FILES = ("manifest.json", HOST, "HudView.qml", "Surface.qml", "view-state.js", "LICENSE-APACHE")
 RECEIPT = "installed.json"
 ENABLED = "enabled"
+HOST_PIN = "trusted-host.sha256"
 
 
 def present(path):
@@ -80,13 +81,15 @@ def status(component):
         return {"state": "invalid"}
 
 
-def install(source, component):
+def install(source, component, host_pin):
     if present(component):
         raise ValueError("A component already exists; replacement requires explicit uninstall")
     if source.is_symlink() or not source.is_dir():
         raise ValueError("Select a regular staged component directory")
     read_manifest(source / "manifest.json")
     expected = hashes(source)
+    if host_pin is not None and host_pin != expected[HOST]:
+        raise ValueError("The host does not match the explicitly trusted SHA-256")
     if os.name == "posix" and not os.access(source / HOST, os.X_OK):
         raise ValueError("The staged host is not executable")
     with tempfile.TemporaryDirectory(prefix=".install-", dir=component.parent) as scratch:
@@ -97,10 +100,12 @@ def install(source, component):
         if hashes(staged) != expected:
             raise ValueError("Staged package changed during installation")
         (staged / RECEIPT).write_text(json.dumps(expected), encoding="utf-8")
+        if host_pin is not None:
+            (staged / HOST_PIN).write_text(host_pin, encoding="ascii")
         staged.rename(component)
 
 
-def change(root, action, source):
+def change(root, action, source, host_pin):
     if root.is_symlink():
         raise ValueError("Installation root may not be a symlink")
     component = root / COMPONENT
@@ -114,7 +119,7 @@ def change(root, action, source):
     lock.mkdir(mode=0o700)  # Atomic claim among installers; a busy or abandoned claim is never stolen.
     try:
         if action == "install":
-            install(source, component)
+            install(source, component, host_pin)
             return
         marker = component / ENABLED
         if action == "disable":
@@ -140,7 +145,7 @@ def change(root, action, source):
                 staged.write_text(uuid.uuid4().hex, encoding="ascii")
                 staged.replace(marker)
         elif action == "uninstall":
-            known = {*FILES, RECEIPT, ENABLED}
+            known = {*FILES, RECEIPT, ENABLED, HOST_PIN}
             if any(path.name not in known for path in component.iterdir()):
                 raise ValueError("Component directory contains files outside the installation receipt")
             with tempfile.TemporaryDirectory(prefix=".uninstall-", dir=root) as scratch:
@@ -159,11 +164,13 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     installation = commands.add_parser("install")
     installation.add_argument("source", type=Path)
+    installation.add_argument("--host-sha256", help="explicitly trusted hash of the reviewed host build")
     for action in ("enable", "disable", "reload", "uninstall", "status"):
         commands.add_parser(action)
     args = parser.parse_args()
     try:
-        change(args.root.absolute(), args.action, getattr(args, "source", None))
+        change(args.root.absolute(), args.action, getattr(args, "source", None),
+               getattr(args, "host_sha256", None))
     except (OSError, ValueError) as error:
         print(f"W7 component: {error}", file=sys.stderr)
         return 1

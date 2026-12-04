@@ -17,8 +17,58 @@ pub(crate) mod wire;
 pub(crate) const NAME: &str = "io.github.lrq3000.Utterlane.Hud1";
 pub(crate) const SHELL: &str = "org.gnome.Shell";
 pub(crate) const CAPABILITY: &str = "gnome-shell-hud";
+const KDE_CAPABILITY: &str = "kde-plasma-layer-shell";
+const KDE_DISPLAY_CAPABILITY: &str = "kde-verified-wayland-peer";
 const MAX_COUNTER: u64 = (1 << 53) - 1;
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Renderer {
+    Gnome,
+    Kde,
+}
+
+impl Renderer {
+    pub fn from_session(session: &str, desktop: &str) -> Option<Self> {
+        if !session.eq_ignore_ascii_case("wayland") {
+            return None;
+        }
+        let has = |name| {
+            desktop
+                .split(':')
+                .any(|part| part.eq_ignore_ascii_case(name))
+        };
+        if has("GNOME") {
+            Some(Self::Gnome)
+        } else if has("KDE") || has("Plasma") {
+            Some(Self::Kde)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn current() -> Option<Self> {
+        Self::from_session(
+            &std::env::var("XDG_SESSION_TYPE").ok()?,
+            &std::env::var("XDG_CURRENT_DESKTOP").ok()?,
+        )
+    }
+
+    fn capability(self) -> &'static str {
+        match self {
+            Self::Gnome => CAPABILITY,
+            Self::Kde => KDE_CAPABILITY,
+        }
+    }
+
+    pub(crate) fn renderer_name(self, unique: &str) -> &str {
+        match self {
+            Self::Gnome => SHELL,
+            Self::Kde => unique,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Credentials {
@@ -32,28 +82,67 @@ pub(crate) trait Identity {
     fn compositor(&self) -> Option<Credentials>;
     fn approved_shell(&self, pid: u32) -> bool;
     fn paired_extension(&self, owner: &str) -> bool;
+    fn launched_kde(&self, sender: &str, credential: Credentials) -> bool;
 }
 
-pub(crate) fn attest(identity: &impl Identity, publisher: &str, sender: &str) -> bool {
+pub(crate) struct KdePeer(String);
+
+impl KdePeer {
+    pub fn from_echo(challenge: &str, packet: &[u8]) -> Option<Self> {
+        let (owner, nonce) = std::str::from_utf8(packet).ok()?.split_once(' ')?;
+        let (left, right) = owner.strip_prefix(':')?.split_once('.')?;
+        (nonce == challenge
+            && owner.len() <= 255
+            && [left, right]
+                .into_iter()
+                .all(|half| !half.is_empty() && half.bytes().all(|byte| byte.is_ascii_digit())))
+        .then(|| Self(owner.into()))
+    }
+
+    pub fn matches(&self, sender: &str, expected: Credentials, actual: Credentials) -> bool {
+        self.0 == sender && expected.pid > 1 && expected == actual
+    }
+}
+
+pub(crate) fn attest(
+    identity: &impl Identity,
+    renderer: Renderer,
+    publisher: &str,
+    sender: &str,
+) -> bool {
     let owns_names = || {
-        identity.owner(SHELL).as_deref() == Some(sender)
+        identity.owner(renderer.renderer_name(sender)).as_deref() == Some(sender)
             && identity.owner(NAME).as_deref() == Some(publisher)
     };
     if !sender.starts_with(':') || !owns_names() {
         return false;
     }
-    let Some(shell) = identity.credentials(sender) else {
+    let Some(peer) = identity.credentials(sender) else {
         return false;
     };
-    shell.pid > 0
-        && identity.credentials(publisher).is_some_and(|app| app.uid == shell.uid)
-        && identity.compositor() == Some(shell)
-        && identity.approved_shell(shell.pid)
-        && identity.paired_extension(sender)
-        // Reconfirm after consulting the external process and installed files.
-        && identity.credentials(sender) == Some(shell)
-        && identity.approved_shell(shell.pid)
+    if peer.pid == 0
+        || !identity
+            .credentials(publisher)
+            .is_some_and(|app| app.uid == peer.uid)
+    {
+        return false;
+    }
+    let verified = match renderer {
+        Renderer::Gnome => {
+            identity.compositor() == Some(peer)
+                && identity.approved_shell(peer.pid)
+                && identity.paired_extension(sender)
+        }
+        Renderer::Kde => identity.launched_kde(sender, peer),
+    };
+    // Reconfirm after consulting the external process and installed files.
+    verified
+        && identity.credentials(sender) == Some(peer)
         && owns_names()
+        && match renderer {
+            Renderer::Gnome => identity.approved_shell(peer.pid),
+            Renderer::Kde => identity.launched_kde(sender, peer),
+        }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -192,7 +281,7 @@ struct Session {
     sender: String,
     token: String,
     provisional: Option<Instant>,
-    notified: bool,
+    notified: Option<Instant>,
     dirty: bool,
     current: Arc<AtomicBool>,
     view: View,
@@ -208,6 +297,7 @@ impl Drop for Session {
 }
 
 pub(crate) struct Endpoint {
+    renderer: Renderer,
     pub state: Snapshot,
     latest: Option<Frame>,
     frame_sequence: u64,
@@ -228,8 +318,14 @@ pub(crate) enum OwnerLoss {
 }
 
 impl Endpoint {
+    #[cfg(test)]
     pub fn new(instance: String) -> Self {
+        Self::for_renderer(instance, Renderer::Gnome)
+    }
+
+    pub fn for_renderer(instance: String, renderer: Renderer) -> Self {
         Self {
+            renderer,
             state: Snapshot {
                 instance,
                 ..Snapshot::default()
@@ -248,8 +344,10 @@ impl Endpoint {
         now: Instant,
     ) -> bool {
         if request.version != (1, 0)
-            || !request.capabilities.contains(&CAPABILITY)
-            || !attest(identity, request.publisher, request.sender)
+            || !request.capabilities.contains(&self.renderer.capability())
+            || (self.renderer == Renderer::Kde
+                && !request.capabilities.contains(&KDE_DISPLAY_CAPABILITY))
+            || !attest(identity, self.renderer, request.publisher, request.sender)
         {
             return false;
         }
@@ -258,7 +356,7 @@ impl Endpoint {
             sender: request.sender.into(),
             token,
             provisional: Some(now + CONFIRM_TIMEOUT),
-            notified: false,
+            notified: None,
             dirty: false,
             current: Arc::new(AtomicBool::new(true)),
             view: View::default(),
@@ -287,7 +385,7 @@ impl Endpoint {
         let notice = (
             session.sender.clone(),
             session.token.clone(),
-            !session.notified && session.provisional.is_none(),
+            session.notified.is_none() && session.provisional.is_none(),
         );
         self.revoke();
         self.state.caption = None;
@@ -303,7 +401,11 @@ impl Endpoint {
     pub fn owner_lost(&self, name: &str, previous: &str, publisher: &str) -> Option<OwnerLoss> {
         match name {
             NAME if previous == publisher => Some(OwnerLoss::Publisher),
-            SHELL if self.owner() == Some(previous) => Some(OwnerLoss::Renderer),
+            _ if self.owner() == Some(previous)
+                && name == self.renderer.renderer_name(previous) =>
+            {
+                Some(OwnerLoss::Renderer)
+            }
             _ => None,
         }
     }
@@ -408,12 +510,23 @@ impl Endpoint {
         }
     }
 
-    pub fn notify(&mut self) -> Option<(&str, &str)> {
+    pub fn probe(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.dirty = true;
+        }
+    }
+
+    pub fn notification_deadline(&self) -> Option<Instant> {
+        (self.renderer == Renderer::Kde).then_some(())?;
+        Some(self.session.as_ref()?.notified? + CONFIRM_TIMEOUT)
+    }
+
+    pub fn notify(&mut self, now: Instant) -> Option<(&str, &str)> {
         let s = self
             .session
             .as_mut()
-            .filter(|s| s.provisional.is_none() && s.dirty && !s.notified)?;
-        s.notified = true;
+            .filter(|s| s.provisional.is_none() && s.dirty && s.notified.is_none())?;
+        s.notified = Some(now);
         Some((&s.sender, &s.token))
     }
 
@@ -430,7 +543,7 @@ impl Endpoint {
         }
         let s = self.session(sender, token, now)?;
         s.provisional = None;
-        s.notified = false;
+        s.notified = None;
         s.dirty = false;
         Some((
             (revision < self.state.revision).then_some(&self.state),
@@ -469,6 +582,11 @@ impl Endpoint {
             .map(|s| s.view)
     }
 
+    pub fn attached(&self) -> bool {
+        self.view()
+            .is_some_and(|view| self.renderer == Renderer::Gnome || view.mapped)
+    }
+
     pub fn command(
         &mut self,
         sender: &str,
@@ -483,6 +601,7 @@ impl Endpoint {
         let current_epoch = self.state.epoch;
         let capture = self.state.capture;
         let visible = self.state.visible;
+        let attached = self.attached();
         let s = self.session(sender, token, now)?;
         if s.provisional.is_some() {
             return None;
@@ -506,7 +625,7 @@ impl Endpoint {
             Command::Stop if !matches!(capture, Capture::Recording | Capture::StopTail) => {
                 Receipt::Unavailable
             }
-            _ if !visible => Receipt::Unavailable,
+            _ if !visible || !attached => Receipt::Unavailable,
             _ => Receipt::Dispatch,
         };
         if result != Receipt::Dispatch {

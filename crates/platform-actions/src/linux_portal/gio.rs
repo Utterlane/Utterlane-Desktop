@@ -267,13 +267,13 @@ struct Bus<'a> {
     context: Ptr,
     cancel: Ptr,
     inbox: Box<Inbox<'a>>,
-    subs: Vec<u32>,
+    subs: RefCell<Vec<u32>>,
     stop: &'a Stop,
 }
 impl Drop for Bus<'_> {
     fn drop(&mut self) {
         unsafe {
-            for id in self.subs.drain(..) {
+            for id in self.subs.get_mut().drain(..) {
                 (self.gio.g_dbus_connection_signal_unsubscribe)(self.conn, id);
             }
             if !self.conn.is_null() {
@@ -313,7 +313,7 @@ impl<'a> Bus<'a> {
                 queue: RefCell::default(),
                 overflow: Default::default(),
             }),
-            subs: Vec::new(),
+            subs: RefCell::default(),
             stop,
         };
         *stop.cancel.lock().map_err(|_| bad())? = Some((cancel as usize, gio.g_cancellable_cancel));
@@ -373,13 +373,13 @@ impl<'a> Bus<'a> {
         Ok(Variant(self.gio, response))
     }
     fn watch(
-        &mut self,
+        &self,
         to: &str,
         path: &str,
         iface: &str,
         member: Option<&str>,
         arg0: Option<&str>,
-    ) -> io::Result<()> {
+    ) -> io::Result<u32> {
         let member = member.map(c).transpose()?;
         let arg0 = arg0.map(c).transpose()?;
         let id = unsafe {
@@ -399,8 +399,12 @@ impl<'a> Bus<'a> {
         if id == 0 {
             return Err(bad());
         }
-        self.subs.push(id);
-        Ok(())
+        self.subs.borrow_mut().push(id);
+        Ok(id)
+    }
+    fn unwatch(&self, id: u32) {
+        self.subs.borrow_mut().retain(|&active| active != id);
+        unsafe { (self.gio.g_dbus_connection_signal_unsubscribe)(self.conn, id) };
     }
     fn next(&self, deadline: Option<Instant>) -> io::Result<(String, String, Variant<'a>)> {
         loop {

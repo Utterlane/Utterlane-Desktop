@@ -311,7 +311,7 @@ fn registered(bus: &Bus<'_>, owner: &str, ours: &str) -> io::Result<bool> {
 
 pub(super) fn serve(address: &str, sink: &EventSink, stop: &Stop) -> io::Result<()> {
     let g = Gio::load()?;
-    let mut bus = Bus::connect(&g, address, stop)?;
+    let bus = Bus::connect(&g, address, stop)?;
     let item = Item {
         g: &g,
         sink,

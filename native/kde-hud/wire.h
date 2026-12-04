@@ -70,7 +70,6 @@ inline std::optional<QVariantMap> snapshot(const QVariantMap &map) {
         (map.contains("take") && !has<qulonglong>(map, "take")) ||
         (map.contains("eta") && !has<uint>(map, "eta")) ||
         (map.contains("fraction") && (!has<double>(map, "fraction") || !normalized(progress))) ||
-        (kind == "measured" && !map.contains("fraction")) ||
         map.value("revision").toULongLong() == 0)
         return std::nullopt;
 
@@ -96,7 +95,7 @@ inline std::optional<QVariantMap> snapshot(const QVariantMap &map) {
             if (map.contains("eta"))
                 bar.insert("etaLabel", QObject::tr("≈ %1 left").arg(time(map.value("eta").toUInt())));
             else
-                bar.insert("etaLabel", kind == "unavailable" ? QObject::tr("Time unavailable") : QObject::tr("Estimating…"));
+                bar.insert("etaLabel", kind == "estimating" ? QObject::tr("Estimating…") : QObject::tr("Time unavailable"));
         }
         result.insert("progress", bar);
     }
