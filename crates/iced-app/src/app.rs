@@ -2767,6 +2767,9 @@ impl App {
                 if page == Page::Statistics {
                     self.send(Request::Statistics);
                 }
+                if page == Page::Guide {
+                    return self.focus_guide_step();
+                }
                 return workspace::focus_first_in(workspace::FOCUS_SCOPE, workspace::CONTENT_SCOPE);
             }
             Action::SkipWorkspace => {
@@ -2851,11 +2854,23 @@ impl App {
             }
             Action::HomeScroll(false) => {}
             Action::ResizeHome(height) => self.workspace.home_height = height.clamp(64., 640.),
-            Action::GuideTo(step) => self.workspace.guide.go_to(step),
-            Action::GuideBack => self.workspace.guide.back(),
+            Action::GuideTo(step) => {
+                self.workspace.guide.go_to(step);
+                return self.focus_guide_step();
+            }
+            Action::GuideBack => {
+                self.workspace.guide.back();
+                return self.focus_guide_step();
+            }
+            Action::GuidePractice(action) => self.workspace.guide.practice(action),
             Action::StatisticsFilter(filters) => self.workspace.statistics_filters = filters,
         }
         Task::none()
+    }
+
+    fn focus_guide_step(&self) -> Task<Message> {
+        iced::widget::operation::snap_to(workspace::DOCUMENT_SCROLL_ID, iced::widget::scrollable::RelativeOffset::START)
+            .chain(workspace::focus_in(workspace::FOCUS_SCOPE, workspace::GUIDE_HEADING_ID))
     }
 
     fn step_hud_scale(&mut self, increase: bool) -> Task<Message> {

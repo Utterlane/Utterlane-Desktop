@@ -175,6 +175,11 @@ enum KeyAction<M> {
     ActivateWithHint(M),
     Choose { previous: Option<M>, next: Option<M> },
     RevealTooltip,
+    FocusAnchor,
+}
+
+pub(super) fn focus_anchor<'a, M: Clone + 'a>(id: &'static str, inner: Element<'a, M>) -> Element<'a, M> {
+    Element::new(KeyButton { inner, action: Some(KeyAction::FocusAnchor), ring: None, id: Some(id.into()) })
 }
 
 pub(super) fn hinted_button<'a>(
@@ -324,6 +329,7 @@ pub(crate) fn keyboard_toggle<'a, M: Clone + 'a>(
     on_toggle: impl Fn(bool) -> M + 'a,
 ) -> Element<'a, M> {
     let action = enabled.then(|| on_toggle(!checked));
+    let label: String = label.into();
     let widget = iced::widget::checkbox(checked).label(label)
         .text_wrapping(text::Wrapping::WordOrGlyph)
         .on_toggle_maybe(enabled.then_some(on_toggle));

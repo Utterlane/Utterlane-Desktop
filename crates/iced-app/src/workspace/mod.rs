@@ -16,6 +16,8 @@ pub(crate) const CONTENT_SCOPE: &str = "workspace-content";
 pub(crate) const DRAWER_SCOPE: &str = "workspace-drawer";
 pub(crate) const RAIL_BUTTON_ID: &str = "workspace-rail";
 pub(crate) const SKIP_BUTTON_ID: &str = "workspace-skip";
+pub(crate) const DOCUMENT_SCROLL_ID: &str = "workspace-document";
+pub(crate) use guide::GUIDE_HEADING_ID;
 mod statistics;
 mod style;
 mod switch;
@@ -115,6 +117,7 @@ pub enum Action {
     ResizeHome(f32),
     GuideTo(usize),
     GuideBack,
+    GuidePractice(guide::PracticeAction),
     StatisticsFilter(statistics::Filters),
 }
 
@@ -194,6 +197,9 @@ impl ViewState {
     }
 
     pub fn navigate(&mut self, page: Page) {
+        if self.page == Page::Guide && page != Page::Guide {
+            self.guide.leave_step();
+        }
         self.page = page;
         if self.width <= 880. {
             self.expanded = false;

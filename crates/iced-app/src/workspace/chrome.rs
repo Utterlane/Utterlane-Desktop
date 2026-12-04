@@ -315,9 +315,15 @@ pub fn shell<'a, M: Clone + 'a>(
     });
     if s.page == Page::Statistics && !fills_viewport {
         // A background notice must not move the chart down while it is being read.
-        content = content.push(body).push_maybe(notice);
+        content = content.push(body);
+        if let Some(notice) = notice {
+            content = content.push(notice);
+        }
     } else {
-        content = content.push_maybe(notice).push(body);
+        if let Some(notice) = notice {
+            content = content.push(notice);
+        }
+        content = content.push(body);
     }
     // Keep scroll position across live updates, but never open the next destination halfway down the previous page.
     let viewport: Element<M> = if fills_viewport {
@@ -327,7 +333,7 @@ pub fn shell<'a, M: Clone + 'a>(
             .max_width(1390)
             .width(Fill);
         scrollable(container(content).center_x(Fill))
-            .id("workspace-document")
+            .id(super::DOCUMENT_SCROLL_ID)
             .width(Fill)
             .height(Fill)
             .into()

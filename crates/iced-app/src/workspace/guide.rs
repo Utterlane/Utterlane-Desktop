@@ -5,6 +5,8 @@ use super::{Action, Page, ViewState};
 use iced::widget::{Column, button, column, container, row, text};
 use iced::{Center, Element, Fill};
 
+pub(crate) const GUIDE_HEADING_ID: &str = "guide-step-heading";
+
 const STEPS: [(&str, &str, &str); 9] = [
     ("Discover", "Less typing. More freedom.", "Let’s begin"),
     ("Discover", "Your voice has a head start.", "Make it yours"),
@@ -25,6 +27,26 @@ const STEPS: [(&str, &str, &str); 9] = [
 pub struct Guide {
     step: usize,
     back: Vec<usize>,
+    voice: VoiceExample,
+    file_open: bool,
+    speaker_labels: bool,
+    folder_preview: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum VoiceExample {
+    #[default]
+    Idle,
+    Running,
+    Complete,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum PracticeAction {
+    Voice,
+    File,
+    SpeakerLabels,
+    FolderPreview,
 }
 
 impl Guide {
@@ -34,6 +56,7 @@ impl Guide {
 
     pub fn go_to(&mut self, step: usize) {
         if step != self.step && step < STEPS.len() {
+            self.leave_step();
             self.back.push(self.step);
             self.step = step;
         }
@@ -41,9 +64,44 @@ impl Guide {
 
     pub fn back(&mut self) {
         if let Some(previous) = self.back.pop() {
+            self.leave_step();
             self.step = previous;
         }
     }
+
+    pub(super) fn leave_step(&mut self) {
+        if self.voice == VoiceExample::Running {
+            self.voice = VoiceExample::Idle;
+        }
+    }
+
+    pub(crate) fn practice(&mut self, action: PracticeAction) {
+        match (self.step, action) {
+            (4, PracticeAction::FolderPreview) => self.folder_preview = !self.folder_preview,
+            (5, PracticeAction::SpeakerLabels) => self.speaker_labels = !self.speaker_labels,
+            (6, PracticeAction::Voice) => {
+                self.voice = if self.voice == VoiceExample::Running { VoiceExample::Complete } else { VoiceExample::Running };
+            }
+            (7, PracticeAction::File) => self.file_open = !self.file_open,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn leaving_a_running_guide_example_does_not_complete_it() {
+    let mut guide = Guide::default();
+    guide.go_to(6);
+    guide.practice(PracticeAction::Voice);
+    assert_eq!(guide.voice, VoiceExample::Running);
+    guide.go_to(7);
+    guide.practice(PracticeAction::Voice);
+    guide.back();
+    assert_eq!(guide.voice, VoiceExample::Idle);
+    guide.practice(PracticeAction::Voice);
+    guide.practice(PracticeAction::Voice);
+    assert_eq!(guide.voice, VoiceExample::Complete);
 }
 
 fn illustrated<'a>(
@@ -67,6 +125,7 @@ fn step_body(s: &ViewState, c: Colors) -> Column<'_, Action> {
     let detail = |label| body(label, c.muted);
     let settings =
         |label, glyph, section| command(label, glyph, Some(Action::SettingsSection(section, label)), c);
+    let example = |label, glyph, action| command(label, glyph, Some(Action::GuidePractice(action)), c);
     let content = match s.guide.step {
         0 => column![
             illustrated(
@@ -119,12 +178,16 @@ fn step_body(s: &ViewState, c: Colors) -> Column<'_, Action> {
                 "Add a recording or select a folder from Imports. You can return to the workspace while the queue runs.",
                 c
             ),
-            command(
-                "Open imports",
-                Glyph::Folder,
-                Some(Action::Navigate(Page::Imports)),
-                c
+            example(
+                if s.guide.folder_preview { "Hide folder example" } else { "Show folder example" },
+                Glyph::Folder, PracticeAction::FolderPreview,
             ),
+            detail(if s.guide.folder_preview {
+                "Example: a recording arrives in Voice notes and appears in the queue. No folder is watched."
+            } else {
+                "Use Imports to select individual recordings or a folder."
+            }),
+            command("Open imports", Glyph::Folder, Some(Action::Navigate(Page::Imports)), c),
         ],
         5 => column![
             illustrated(
@@ -133,12 +196,28 @@ fn step_body(s: &ViewState, c: Colors) -> Column<'_, Action> {
                 "Labels distinguish voices; they do not identify people. Plain transcription does not need a speaker model.",
                 c
             ),
+            example(
+                if s.guide.speaker_labels { "Hide example speaker labels" } else { "Show example speaker labels" },
+                Glyph::Meeting, PracticeAction::SpeakerLabels,
+            ),
+            detail(if s.guide.speaker_labels {
+                "Speaker 1: Shall we meet tomorrow?\nSpeaker 2: Yes, that works for me."
+            } else {
+                "Shall we meet tomorrow?\nYes, that works for me."
+            }),
             settings("View model settings", Glyph::Layers, "Models"),
         ],
         6 => column![
-            detail(
-                "Open Home, choose Dictation and start recording when you are ready. Stop the take to finish. You can skip recording and try a file instead."
+            detail("Try a prepared sentence. The microphone stays closed and no History entry is created."),
+            example(
+                if s.guide.voice == VoiceExample::Running { "Stop sample" } else { "Start sample" },
+                Glyph::Mic, PracticeAction::Voice,
             ),
+            detail(match s.guide.voice {
+                VoiceExample::Idle => "Sample ready.",
+                VoiceExample::Running => "Sample take in progress.",
+                VoiceExample::Complete => "Prepared transcript: Meet you at the usual place.",
+            }),
             command(
                 "Go to Home",
                 Glyph::Home,
@@ -149,10 +228,19 @@ fn step_body(s: &ViewState, c: Colors) -> Column<'_, Action> {
         7 => column![
             illustrated(
                 Glyph::Note,
-                "Choose a local audio file.",
-                "Import a recording without configuring a microphone. Completed retained results are available in History.",
+                "Station message.wav",
+                "Example recording. No file is read or transcribed.",
                 c
             ),
+            example(
+                if s.guide.file_open { "Close sample recording" } else { "Open sample recording" },
+                Glyph::Folder, PracticeAction::File,
+            ),
+            detail(if s.guide.file_open {
+                "Illustrative transcript: The train arrives at six. I will call when I am nearby."
+            } else {
+                "Import a real recording without setting up a microphone. Retained results appear in History."
+            }),
             command(
                 "Choose audio files…",
                 Glyph::Upload,
@@ -183,7 +271,7 @@ fn step_body(s: &ViewState, c: Colors) -> Column<'_, Action> {
                 .spacing(3)
             };
             column![
-                detail("Revisit this guide from the sidebar at any time."),
+                detail("Revisit this guide from Settings → General or the sidebar at any time."),
                 line(c),
                 summary("Speech model", &s.model_name),
                 line(c),
@@ -201,6 +289,11 @@ fn step_body(s: &ViewState, c: Colors) -> Column<'_, Action> {
 pub(super) fn page(s: &ViewState, c: Colors) -> Element<'_, Action> {
     let step = s.guide.step;
     let (phase, title, next) = STEPS[step];
+    let next = match step {
+        6 if s.guide.voice != VoiceExample::Complete => "Skip voice example",
+        7 if !s.guide.file_open => "Skip file example",
+        _ => next,
+    };
     let badge = container(
         text(format!("{phase} · {}/{}", step + 1, STEPS.len()))
             .size(12)
@@ -208,9 +301,12 @@ pub(super) fn page(s: &ViewState, c: Colors) -> Element<'_, Action> {
     )
     .padding([3, 8])
     .style(surface(c.tint, c.on_tint, c.tint, 6., 0.));
-    let header = row![heading(title, 18, c.ink).width(Fill), badge]
-        .align_y(Center)
-        .spacing(10);
+    let title = super::controls::focus_anchor(GUIDE_HEADING_ID, heading(title, 18, c.ink).width(Fill).into());
+    let header: Element<_> = if s.width - s.layout().sidebar < 580. {
+        column![title, badge].spacing(8).into()
+    } else {
+        row![title, badge].align_y(Center).spacing(10).into()
+    };
     let finish = step + 1 == STEPS.len();
     let primary = activate(
         button(text(next).size(13).font(semibold()))
