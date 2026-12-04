@@ -375,6 +375,8 @@ struct Plan {
     prefix: String,
     separator: String,
     baseline: Option<Stamp>,
+    #[serde(default)]
+    unverified_notebook: bool,
 }
 
 fn load_plan(dir: &Path, id: &str) -> io::Result<Plan> {
@@ -388,6 +390,69 @@ fn load_plan(dir: &Path, id: &str) -> io::Result<Plan> {
 enum Terminal {
     Delivered(Stamp),
     Discarded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryState {
+    Pending,
+    Confirmed,
+    Uncertain,
+}
+
+pub struct DeliveryStatus {
+    pub destination: PathBuf,
+    pub state: DeliveryState,
+    pub can_retry: bool,
+    pub has_staged_entry: bool,
+}
+
+/// Project the last durable delivery state without opening the external destination.
+pub fn delivery_state(root: &Path, id: &str) -> io::Result<DeliveryStatus> {
+    let dir = directory(root, id)?;
+    let plan = load_plan(&dir, id)?;
+    let terminal = terminal(&dir)?;
+    let has_staged_entry = terminal.is_none() && dir.join("body.json").try_exists()?;
+    let can_retry = terminal.is_none() && !plan.unverified_notebook && !dir.join("skipped.json").try_exists()?;
+    let state = match terminal {
+        Some(Terminal::Delivered(_)) => DeliveryState::Confirmed,
+        _ if has_staged_entry || !can_retry => DeliveryState::Uncertain,
+        _ => DeliveryState::Pending,
+    };
+    Ok(DeliveryStatus { destination: plan.path, state, can_retry, has_staged_entry })
+}
+
+fn staged_entry(dir: &Path) -> io::Result<Option<String>> {
+    if terminal(dir)?.is_some() {
+        return Ok(None);
+    }
+    match load(dir.join("body.json")) {
+        Ok(body) => Ok(Some(body)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Use the frozen entry, or format still-available text using the same capture-start plan. Never read the notebook to display an entry.
+pub fn prepared_entry(
+    root: &Path,
+    id: &str,
+    transcript: impl FnOnce() -> io::Result<String>,
+) -> io::Result<String> {
+    let dir = directory(root, id)?;
+    let plan = load_plan(&dir, id)?;
+    match staged_entry(&dir)? {
+        Some(body) => Ok(body),
+        None => Ok(format!("{}{}", plan.prefix, transcript()?)),
+    }
+}
+
+/// Recover a session's transcript from the frozen delivery copy before a confirming retry removes it.
+pub fn staged_transcript(root: &Path, id: &str) -> io::Result<Option<String>> {
+    let dir = directory(root, id)?;
+    let plan = load_plan(&dir, id)?;
+    staged_entry(&dir)?.map(|body| {
+        body.strip_prefix(&plan.prefix).map(str::to_owned).ok_or_else(conflict)
+    }).transpose()
 }
 
 // Only a readable completion receipt or positive discard decision authorizes removing the two known retry files.
@@ -412,6 +477,26 @@ pub fn prepare(
     started: SystemTime,
     prefs: &NotesPreferences,
 ) -> io::Result<PathBuf> {
+    prepare_plan(root, id, started, prefs, false)
+}
+
+/// Recording can still produce a prepared entry when the notebook is unavailable at Start.
+pub fn prepare_for_capture(
+    root: &Path,
+    id: &str,
+    started: SystemTime,
+    prefs: &NotesPreferences,
+) -> io::Result<PathBuf> {
+    prepare_plan(root, id, started, prefs, true)
+}
+
+fn prepare_plan(
+    root: &Path,
+    id: &str,
+    started: SystemTime,
+    prefs: &NotesPreferences,
+    keep_unverified: bool,
+) -> io::Result<PathBuf> {
     let dir = directory(root, id)?;
     let _lock = lock(root)?;
     match load::<Plan>(dir.join("plan.json")) {
@@ -430,12 +515,20 @@ pub fn prepare(
         .prefix
         .replace("{date}", &local.format("%Y-%m-%d").to_string())
         .replace("{time}", &local.format("%H:%M").to_string());
-    let (path, baseline) = match &prefs.destination {
+    let (path, baseline, unverified_notebook) = match &prefs.destination {
         Destination::Notebook(path) => {
-            let mut file = File::open(path)?;
-            file.try_lock_shared()?;
-            let len = file.metadata()?.len();
-            (path.clone(), Some(stamp(&mut file, len)?))
+            let baseline = (|| -> io::Result<Stamp> {
+                let mut file = File::open(path)?;
+                file.try_lock_shared()?;
+                let len = file.metadata()?.len();
+                stamp(&mut file, len)
+            })();
+            // Preserve the selected destination and format for explicit export. Without a starting boundary there is no safe notebook append to retry.
+            match baseline {
+                Ok(stamp) => (path.clone(), Some(stamp), false),
+                Err(_) if keep_unverified => (path.clone(), None, true),
+                Err(error) => return Err(error),
+            }
         }
         Destination::Folder(folder) => {
             let mut path = folder.join(format!("{id}.md"));
@@ -444,7 +537,7 @@ pub fn prepare(
                 suffix += 1;
                 path = folder.join(format!("{id}-{suffix}.md"));
             }
-            (path, None)
+            (path, None, false)
         }
     };
     fs::create_dir_all(&dir)?;
@@ -463,6 +556,7 @@ pub fn prepare(
             prefix,
             separator: prefs.separator.clone(),
             baseline,
+            unverified_notebook,
         },
     )?;
     Ok(path)
@@ -516,6 +610,9 @@ pub fn deliver_take_using<S: AsRef<str>>(
             io::Error::new(e.kind(), format!("Already delivered, but the saved destination can no longer be verified: {e}. No new delivery attempted"))
         })?;
         return Ok(plan.path);
+    }
+    if plan.unverified_notebook {
+        return Err(invalid("The selected notebook was unavailable when recording started. Save or copy the prepared entry."));
     }
     let body: String = match load(dir.join("body.json")) {
         Ok(saved) => saved,

@@ -118,6 +118,12 @@ pub enum Request {
     NoteDestination(Destination),
     NoteFormat(String, String),
     DeliverNote(String),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    OpenNote { id: String, request_id: u64 },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    CopyNote(String),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    ExportNote(String, PathBuf),
     Mode(String),
     RefreshInputs,
     Microphone(String),
@@ -196,6 +202,19 @@ enum SpeechChange {
     Model,
 }
 
+#[cfg(any(test, feature = "workspace-ui"))]
+#[derive(Clone, Debug)]
+pub struct NoteResult {
+    pub id: String,
+    pub title: String,
+    pub destination: Option<PathBuf>,
+    pub state: notes::DeliveryState,
+    pub can_retry: bool,
+    pub has_staged_entry: bool,
+    pub busy: bool,
+    pub issue: Option<String>,
+}
+
 pub enum Update {
     #[cfg(test)]
     FixtureCaptureOpened(String),
@@ -208,6 +227,10 @@ pub enum Update {
     /// Explicit, current-process access only. Contains take identifiers/titles, never transcript previews.
     #[cfg(any(test, feature = "workspace-ui"))]
     SessionResults(Vec<(String, String)>),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    NotesResults(Vec<NoteResult>),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    NoteDetail { id: String, request_id: u64, entry: Result<String, String> },
     OverlapChoices(Vec<(String, String)>),
     Ready,
     Guide,
@@ -394,6 +417,16 @@ impl Update {
 
 fn problem(msg: impl Into<String>) -> io::Error {
     io::Error::other(msg.into())
+}
+
+fn save_text_file(destination: &Path, text: &str) -> io::Result<()> {
+    use std::io::Write;
+    let parent = destination.parent().ok_or_else(|| problem("Select a local destination."))?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(text.as_bytes())?;
+    staged.as_file().sync_all()?;
+    staged.persist_noclobber(destination)?;
+    Ok(())
 }
 
 fn duration(frames: u64, hz: u32) -> String {
@@ -676,6 +709,8 @@ pub(crate) fn run_with_platform(
         expiries: BTreeSet::new(),
         import_expiries: BTreeSet::new(),
         immediate: BTreeMap::new(),
+        #[cfg(any(test, feature = "workspace-ui"))]
+        note_results: BTreeMap::new(),
         session_retries: BTreeMap::new(),
         retry_policies: BTreeMap::new(),
         reader: read_tx,
@@ -846,6 +881,8 @@ struct Service {
     import_expiries: BTreeSet<(u64, String)>,
     // Only immediate jobs for which text was explicitly not retained. Never load an expired transcript into this map.
     immediate: BTreeMap<String, String>,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    note_results: BTreeMap<String, NoteResult>,
     session_retries: BTreeMap<String, (EngineSelection, SessionAudio)>,
     retry_policies: BTreeMap<String, RetentionPolicy>,
     reader: Sender<(JobStore, ReadRequest)>,
@@ -1344,6 +1381,15 @@ impl Service {
             Err(e) => self.notice(format!(
                 "Could not verify pending journal releases: {e}. Recovery remains available."
             )),
+        }
+        #[cfg(any(test, feature = "workspace-ui"))]
+        {
+            let completed: Vec<_> = self.catalog.values().filter(|job| job.status == JobStatus::Completed)
+                .filter_map(|job| self.note_source(&job.id).map(|take| (job.id.clone(), take)))
+                .collect();
+            for (id, take) in completed {
+                self.refresh_note_result(&id, &take);
+            }
         }
         self.publish_catalog();
         self.expire_payloads(self.managed.keys().cloned().collect(), history::now());
@@ -2058,8 +2104,60 @@ impl Service {
             }
         }
         #[cfg(any(test, feature = "workspace-ui"))]
-        self.send(Update::SessionResults(session));
+        {
+            self.send(Update::SessionResults(session));
+            self.publish_notes_results();
+        }
         self.send(Update::Catalog { completed, queue });
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    fn refresh_note_result(&mut self, id: &str, take: &str) {
+        let projected = notes::delivery_state(self.root(), take);
+        let (destination, state, can_retry, has_staged_entry, issue) = match projected {
+            Ok(status) => {
+                let issue = (!status.can_retry && status.state == notes::DeliveryState::Uncertain)
+                    .then(|| "This destination cannot be retried safely. Copy or save the entry separately.".into());
+                (Some(status.destination), status.state, status.can_retry, status.has_staged_entry, issue)
+            }
+            Err(error) => {
+                let issue = if error.kind() == io::ErrorKind::NotFound {
+                    "No Markdown destination was prepared for this take."
+                } else {
+                    "The private delivery record could not be verified. No delivery will be attempted."
+                };
+                (None, notes::DeliveryState::Uncertain, false, false, Some(issue.into()))
+            }
+        };
+        let title = self.catalog.get(id).map_or_else(|| take.to_owned(), source_title);
+        self.note_results.insert(id.into(), NoteResult {
+            id: id.into(), title, destination, state, can_retry, has_staged_entry, busy: false, issue,
+        });
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    fn publish_notes_results(&self) {
+        let rows = self.submission_order.iter().rev()
+            .filter_map(|(_, id)| self.note_results.get(id))
+            .filter(|note| {
+                note.has_staged_entry || self.immediate.contains_key(&note.id)
+                    || self.managed.get(&note.id).is_none_or(|assets| assets.has_text)
+            })
+            .cloned()
+            .collect();
+        self.send(Update::NotesResults(rows));
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    fn note_entry(&mut self, id: &str) -> io::Result<String> {
+        self.expire_due();
+        self.completed_job(id)?;
+        let take = self.note_source(id).ok_or_else(|| problem("Select a completed Notes take."))?;
+        if self.note_results.get(id).is_some_and(|note| note.destination.is_some()) {
+            notes::prepared_entry(self.root(), &take, || self.text_for_action(id, true))
+        } else {
+            self.text_for_action(id, true)
+        }
     }
     #[cfg(any(test, feature = "workspace-ui"))]
     fn queue_session_retry(&mut self, job: String, source: SessionAudio) -> io::Result<()> {
@@ -3014,8 +3112,8 @@ impl Service {
         self.archive_completed(&id);
         if let Some(take) = self.note_source(&id) {
             self.delivery.terminal(&id, false, &self.ui, self.copy);
-            match self.deliver_note(&take, &result.corrected) {
-                Ok(()) => self.confirm_text(&id, TextDestination::Notebook),
+            match self.deliver_note(&id, &take, Some(&result.corrected)) {
+                Ok(()) => (),
                 Err(error) => self.notice(error),
             }
         } else {
@@ -3046,10 +3144,36 @@ impl Service {
             _ => None,
         }
     }
-    fn deliver_note(&self, take: &str, text: &str) -> io::Result<()> {
-        let path = notes::deliver_take(self.root(),take,Some(text)).map_err(|e|problem(format!("Note delivery for {take} was not confirmed: {e}. {}",
-            if self.immediate.contains_key(&format!("take-{take}")) { "Open Session results to copy or save the text before quitting." } else { "Check the retained result or retry note delivery." })))?;
+    fn deliver_note(&mut self, id: &str, take: &str, text: Option<&str>) -> io::Result<()> {
+        // All attempts use the controller's single request loop and the same take receipt, so another attempt cannot overtake this completion.
+        #[cfg(any(test, feature = "workspace-ui"))]
+        {
+            self.refresh_note_result(id, take);
+            if let Some(note) = self.note_results.get_mut(id).filter(|note| note.can_retry) {
+                note.state = notes::DeliveryState::Pending;
+                note.busy = true;
+                note.issue = None;
+                self.publish_notes_results();
+            }
+        }
+        let result = notes::deliver_take_using(self.root(), take, || {
+            text.map(str::to_owned).map_or_else(|| self.text_for_action(id, true), Ok)
+        });
+        #[cfg(any(test, feature = "workspace-ui"))]
+        {
+            self.refresh_note_result(id, take);
+            if let Err(error) = &result
+                && let Some(note) = self.note_results.get_mut(id)
+                && note.state != notes::DeliveryState::Confirmed
+            {
+                note.state = notes::DeliveryState::Uncertain;
+                note.issue = Some(error.to_string());
+            }
+            self.publish_notes_results();
+        }
+        let path = result.map_err(|error| problem(format!("Note delivery for {take} was not confirmed: {error}. Open Session results to copy or save the available text.")))?;
         self.notice(format!("Note delivered to {}", path.display()));
+        self.confirm_text(id, TextDestination::Notebook);
         Ok(())
     }
 
@@ -3146,16 +3270,16 @@ impl Service {
         }
         let planned = if transcribing && self.mode == "Notes" {
             match self.settings.notes.as_ref() {
-                Some(prefs) => match notes::prepare(self.root(), &id, started, prefs) {
+                Some(prefs) => match notes::prepare_for_capture(self.root(), &id, started, prefs) {
                     Ok(_) => true,
                     Err(e) => {
-                        self.notice(format!("Note destination unavailable: {e}. Recording locally; export the final text from History."));
+                        self.notice(format!("Note destination unavailable: {e}. Recording locally; copy or save the final text from Session results."));
                         false
                     }
                 },
                 None => {
                     self.notice(
-                        "No Notes destination selected. Recording locally; export from History.",
+                        "No Notes destination selected. Recording locally; copy or save the final text from Session results.",
                     );
                     false
                 }
@@ -3370,13 +3494,34 @@ impl Service {
                 self.notice("Note format saved for future takes.");
             }
             Request::DeliverNote(id) => {
+                self.completed_job(&id)?;
                 let take = self
                     .note_source(&id)
                     .ok_or_else(|| problem("Select a completed Notes take."))?;
-                // A delivered legacy note or a frozen conflict copy remains retryable after its session-only transcript is gone.
-                let path = notes::deliver_take_using(self.root(), &take, || self.text_for_action(&id, true))?;
-                self.notice(format!("Note delivered to {}", path.display()));
-                self.confirm_text(&id, TextDestination::Notebook);
+                #[cfg(any(test, feature = "workspace-ui"))]
+                if !self.immediate.contains_key(&id)
+                    && self.managed.get(&id).is_some_and(|status| status.text_was_disabled)
+                    && let Ok(Some(transcript)) = notes::staged_transcript(self.root(), &take)
+                {
+                    // This explicit action may clear the last durable copy. Keep the recovered words available until Quit, without creating History text.
+                    self.immediate.insert(id.clone(), transcript);
+                }
+                self.deliver_note(&id, &take, None)?;
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            Request::OpenNote { id, request_id } => {
+                let entry = self.note_entry(&id).map_err(|error| error.to_string());
+                self.send(Update::NoteDetail { id, request_id, entry });
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            Request::CopyNote(id) => {
+                (self.copy)(&self.note_entry(&id)?)?;
+                self.notice("Prepared entry copied.");
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            Request::ExportNote(id, dest) => {
+                save_text_file(&dest, &self.note_entry(&id)?)?;
+                self.notice(format!("Prepared entry saved to {}", dest.display()));
             }
             Request::Start => self.start(CaptureOrigin::Hud)?,
             Request::StartFrom(origin) => self.start(origin)?,
@@ -3820,14 +3965,7 @@ impl Service {
                         &text,
                     )?;
                 } else {
-                    use std::io::Write;
-                    let mut staged = tempfile::NamedTempFile::new_in(
-                        dest.parent()
-                            .ok_or_else(|| problem("Select a local destination."))?,
-                    )?;
-                    staged.write_all(text.as_bytes())?;
-                    staged.as_file().sync_all()?;
-                    staged.persist_noclobber(&dest)?;
+                    save_text_file(&dest, &text)?;
                 }
                 self.notice(format!("Transcript saved to {}", dest.display()));
             }
