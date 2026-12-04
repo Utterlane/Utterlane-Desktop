@@ -1109,8 +1109,8 @@ impl App {
     #[cfg(not(target_os = "macos"))]
     fn open_hud(&mut self, reveal: bool) -> Task<Message> {
         #[cfg(target_os = "linux")]
-        if platform_actions::gnome_hud::Publisher::applies() {
-            return self.open_gnome_hud();
+        if let Some(renderer) = platform_actions::gnome_hud::Renderer::current() {
+            return self.open_gnome_hud(renderer);
         }
         if let Some(id) = self.hud {
             return self.hud_event(
@@ -1771,7 +1771,7 @@ impl App {
             Intent::ShowHud => return self.open_hud(false),
             Intent::KeyboardControl => {
                 #[cfg(target_os = "linux")]
-                if self.gnome_hud.keyboard_enter() {
+                if self.gnome_hud.keyboard_enter() || self.gnome_hud.uses_kde() {
                     return Task::none();
                 }
                 return self.enter_hud_keyboard_control();

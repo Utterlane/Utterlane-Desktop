@@ -40,6 +40,7 @@ const QString broker = "org.freedesktop.DBus";
 const QString locker = "org.freedesktop.ScreenSaver";
 constexpr int bootstrapFd = 3;
 constexpr int busTimeoutMs = 1500;
+constexpr int outputRemoved = 75;
 
 struct Bootstrap {
     QString owner;
@@ -113,6 +114,15 @@ uint32_t layerShellVersion(QGuiApplication &app) {
     auto *display = native ? native->display() : nullptr;
     if (!display)
         return 0;
+    // The real launcher supplies the credentials from Iced's live Wayland socket. The synthetic fixture deliberately has no app display to match.
+    const auto expected = qgetenv("UTTERLANE_HUD_COMPOSITOR");
+    if (!expected.isEmpty()) {
+        struct ucred peer {};
+        socklen_t size = sizeof(peer);
+        if (getsockopt(wl_display_get_fd(display), SOL_SOCKET, SO_PEERCRED, &peer, &size) != 0 ||
+            expected != QByteArray::number(peer.pid) + ':' + QByteArray::number(peer.uid))
+            return 0;
+    }
     uint32_t version = 0;
     auto *queue = wl_display_create_queue(display);
     if (!queue)
@@ -163,7 +173,7 @@ public:
         connect(&view_, &QWindow::screenChanged, this, [this](QScreen *screen) { updateScreen(screen); });
         connect(qGuiApp, &QGuiApplication::screenRemoved, this, [this](QScreen *screen) {
             if (screen == output_)
-                shutdown(0); // Recreate the layer role on the replacement output through a fresh Open.
+                shutdown(outputRemoved); // Recreate the layer role on the replacement output through a fresh Open.
         });
         connect(&lifeline_, &QSocketNotifier::activated, this, [this] { shutdown(0); });
         connect(&owners_, &QDBusServiceWatcher::serviceOwnerChanged, this,
@@ -288,7 +298,9 @@ public:
                 return;
             if (action == "leave")
                 releaseKeyboard("inactive");
-            typed = {{"action", action}, {"serial", serial_}};
+            typed = {{"action", action}};
+            if (action == "leave")
+                typed.insert("serial", serial_);
         } else if (opcode == "StepScale") {
             const int step = args.value("delta").toInt();
             if (step != 1 && step != -1)
@@ -585,7 +597,8 @@ private:
 int main(int argc, char **argv) {
     const auto parent = handshake();
     const auto address = qgetenv("DBUS_SESSION_BUS_ADDRESS");
-    if (!parent || address.contains(';') || !(address.startsWith("unix:path=/") || address.startsWith("unix:abstract="))) {
+    if (!parent || fcntl(bootstrapFd, F_SETFD, FD_CLOEXEC) < 0 ||
+        address.contains(';') || !(address.startsWith("unix:path=/") || address.startsWith("unix:abstract="))) {
         qCritical("W7: an authorized local app launcher is required");
         return 1;
     }

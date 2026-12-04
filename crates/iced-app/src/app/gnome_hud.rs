@@ -1,8 +1,8 @@
-//! Project Iced's current take into the Shell HUD and route its fixed commands through the existing app/controller paths.
+//! Project Iced's current take into the paired Wayland HUD and route its fixed commands through the existing app/controller paths.
 use super::{App, CaptureOrigin, Message, Request, async_mpsc};
 use iced::Task;
 use platform_actions::gnome_hud::{
-    Capture, Command, DisplayIdentity, Event, Frame, Meter, Publisher, Snapshot, View,
+    Capture, Command, DisplayIdentity, Event, Frame, Meter, Publisher, Renderer, Snapshot, View,
 };
 use std::{
     sync::{
@@ -21,6 +21,7 @@ struct Lifecycle {
 
 #[derive(Default)]
 pub(super) struct Controller {
+    renderer: Option<Renderer>,
     worker: Option<Publisher>,
     events: Option<Receiver<Event>>,
     lifecycle: Option<Arc<Mutex<Lifecycle>>>,
@@ -82,6 +83,10 @@ impl Controller {
             self.keyboard_wanted = true;
         }
         true
+    }
+
+    pub(super) fn uses_kde(&self) -> bool {
+        self.renderer == Some(Renderer::Kde)
     }
 
     fn has_take(&self) -> bool {
@@ -262,7 +267,7 @@ impl App {
         )
     }
 
-    pub(super) fn open_gnome_hud(&mut self) -> Task<Message> {
+    pub(super) fn open_gnome_hud(&mut self, renderer: Renderer) -> Task<Message> {
         if self.runtime.is_none() || self.quitting || self.gnome_hud.workspace_closed {
             return Task::none();
         }
@@ -279,8 +284,12 @@ impl App {
         }
         // The W6 peer attaches on a new publisher name owner. Explicit Show after a failed handshake starts a fresh owner.
         self.gnome_hud.stop();
+        self.gnome_hud.renderer = Some(renderer);
         self.gnome_hud.resolving_display = true;
-        self.gnome_fallback("Waiting for the enabled, paired GNOME Shell extension");
+        self.gnome_fallback(match renderer {
+            Renderer::Gnome => "Waiting for the enabled, paired GNOME Shell extension",
+            Renderer::Kde => "Waiting for the enabled, paired KDE component",
+        });
         iced::window::run(self.main, |window| {
             DisplayIdentity::from_window(window).map_err(|error| error.to_string())
         })
@@ -292,6 +301,9 @@ impl App {
         display: Result<DisplayIdentity, String>,
     ) -> Task<Message> {
         self.gnome_hud.resolving_display = false;
+        let Some(renderer) = self.gnome_hud.renderer else {
+            return Task::none();
+        };
         if self.runtime.is_none() || self.quitting || self.gnome_hud.workspace_closed {
             return Task::none();
         }
@@ -311,6 +323,8 @@ impl App {
         // A single Iced wake is enough for the bounded burst. Rendering and D-Bus round trips never wake the workspace.
         let wake = std::sync::Mutex::new(wake);
         match Publisher::start(
+            renderer,
+            self.root.join("kde-hud"),
             display,
             snapshot,
             meter,
@@ -421,6 +435,14 @@ impl App {
                     {
                         continue;
                     }
+                    if self.gnome_hud.uses_kde()
+                        && matches!(
+                            command,
+                            Command::Recents | Command::Settings | Command::Restore
+                        )
+                    {
+                        self.gnome_hud.keyboard_wanted = false;
+                    }
                     match command {
                         Command::Record if self.workspace.can_start => {
                             self.send(Request::StartAfterRelease {
@@ -471,6 +493,43 @@ mod tests {
             help: false,
         })
         .0
+    }
+
+    #[test]
+    fn kde_shortcut_requests_keyboard_only_on_the_attached_visible_surface() {
+        use platform_actions::{Intent, PlatformEvent};
+
+        let mut app = app();
+        let lifecycle = Arc::new(Mutex::new(Lifecycle::default()));
+        app.gnome_hud.lifecycle = Some(lifecycle.clone());
+        app.gnome_hud.renderer = Some(Renderer::Kde);
+        app.gnome_hud.desired = true;
+        let shortcut = || PlatformEvent::Action(Intent::KeyboardControl);
+
+        let _ = app.platform_event(shortcut());
+        assert_eq!(app.gnome_hud.keyboard_serial, 0);
+        lifecycle.lock().unwrap().attachment = Some(Event::Attached);
+        let _ = app.gnome_hud_updates();
+        let _ = app.platform_event(shortcut());
+        assert!(app.gnome_hud.keyboard_wanted);
+        assert_eq!(app.gnome_hud.keyboard_serial, 1);
+        let _ = app.platform_event(shortcut());
+        assert_eq!(app.gnome_hud.keyboard_serial, 1);
+
+        app.gnome_hud.capture(4, true, true, false, false);
+        lifecycle.lock().unwrap().attachment = Some(Event::Unavailable(
+            "The KDE floating component disconnected",
+        ));
+        let _ = app.gnome_hud_updates();
+        let _ = app.platform_event(shortcut());
+        assert!(!app.gnome_hud.keyboard_wanted);
+        assert_eq!(app.gnome_hud.keyboard_serial, 1);
+        assert_eq!(app.gnome_snapshot().0.take, Some(4));
+        assert!(
+            app.workspace
+                .notice
+                .contains("Recording controls remain in the workspace")
+        );
     }
 
     #[test]

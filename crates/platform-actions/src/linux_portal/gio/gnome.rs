@@ -1,18 +1,19 @@
-//! Private GIO session-bus publisher. The Shell receives only the fixed v1 HUD presentation and cannot access the app's transcript store.
+//! Shared private GIO session-bus publisher for GNOME and KDE. Renderers receive only the fixed v1 HUD presentation.
 use super::*;
 use crate::gnome_hud::{
     self as hud, Credentials, Endpoint, Event, Frame, Identity, Keyboard, Meter, NAME, Open,
-    OwnerLoss, Receipt, SHELL, Snapshot, View,
+    OwnerLoss, Receipt, Renderer, SHELL, Snapshot, View,
 };
 use std::{
     fs::{self, File},
     io::Read,
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
     os::unix::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Mutex,
 };
 
+mod kde;
 mod wire;
 
 const PATH: &CStr = c"/io/github/lrq3000/Utterlane/Hud";
@@ -98,16 +99,9 @@ pub struct Publisher {
 }
 
 impl Publisher {
-    pub fn applies() -> bool {
-        std::env::var("XDG_SESSION_TYPE").is_ok_and(|value| value.eq_ignore_ascii_case("wayland"))
-            && std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|value| {
-                value
-                    .split(':')
-                    .any(|part| part.eq_ignore_ascii_case("GNOME"))
-            })
-    }
-
     pub fn start(
+        renderer: Renderer,
+        kde_root: PathBuf,
         display: DisplayIdentity,
         snapshot: Snapshot,
         meter: Meter,
@@ -117,10 +111,10 @@ impl Publisher {
         events: impl Fn(Event) -> bool + Send + 'static,
     ) -> io::Result<Self> {
         let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")
-            .map_err(|_| unsupported("No local GNOME session bus"))?;
+            .map_err(|_| unsupported("No local HUD session bus"))?;
         if !local_session(&address) {
             return Err(unsupported(
-                "The GNOME HUD requires one local Unix session bus",
+                "The floating controls require one local Unix session bus",
             ));
         }
         let stop = Arc::new(Stop::default());
@@ -132,10 +126,12 @@ impl Publisher {
         let worker_mailbox = mailbox.clone();
         let cancel = stop.clone();
         let thread = thread::Builder::new()
-            .name("gnome-hud".into())
+            .name("wayland-hud".into())
             .spawn(move || {
                 if let Err(reason) = serve(
                     &address,
+                    renderer,
+                    kde_root,
                     &display,
                     &worker_mailbox,
                     &cancel,
@@ -196,8 +192,9 @@ impl Drop for WakeRegistration<'_> {
 struct Broker<'a> {
     bus: &'a Bus<'a>,
     display: &'a DisplayIdentity,
-    digest: &'a str,
+    digest: Option<&'a str>,
     package_watch: RefCell<Option<OwnedFd>>,
+    kde: RefCell<Option<kde::Launcher>>,
 }
 
 impl Identity for Broker<'_> {
@@ -311,11 +308,18 @@ impl Identity for Broker<'_> {
                 file.take(128 * 1024 + 1).read_to_end(&mut bytes).ok()?;
                 (bytes.len() <= 128 * 1024).then_some(bytes)
             };
-            (hud::matches_package(read, self.digest) && unchanged_package(&watch)).then_some(())?;
+            (hud::matches_package(read, self.digest?) && unchanged_package(&watch)).then_some(())?;
             self.package_watch.replace(Some(watch));
             Some(())
         })()
         .is_some()
+    }
+
+    fn launched_kde(&self, sender: &str, credential: Credentials) -> bool {
+        self.kde
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|launcher| launcher.authorizes(sender, credential))
     }
 }
 
@@ -350,13 +354,13 @@ impl Drop for Checksum<'_> {
     }
 }
 
-fn publisher_digest(gio: &Gio, stop: &Stop) -> io::Result<String> {
+fn digest(gio: &Gio, source: impl Read, stop: &Stop, limit: u64) -> io::Result<String> {
     let ptr = unsafe { (gio.g_checksum_new)(2) }; // G_CHECKSUM_SHA256
     if ptr.is_null() {
         return Err(bad());
     }
     let checksum = Checksum(gio, ptr);
-    let mut file = File::open("/proc/self/exe")?.take(256 * 1024 * 1024 + 1);
+    let mut file = source.take(limit + 1);
     let mut buffer = vec![0; 128 * 1024];
     let mut total = 0;
     loop {
@@ -367,17 +371,17 @@ fn publisher_digest(gio: &Gio, stop: &Stop) -> io::Result<String> {
         if length == 0 {
             break;
         }
-        total += length;
+        total += length as u64;
         unsafe { (gio.g_checksum_update)(checksum.1, buffer.as_ptr(), length as isize) };
     }
-    if total == 0 || total > 256 * 1024 * 1024 {
+    if total == 0 || total > limit {
         return Err(bad());
     }
     Ok(unsafe { text((gio.g_checksum_get_string)(checksum.1)) }?.into())
 }
 
-fn random_token() -> io::Result<String> {
-    let mut bytes = [0; 24];
+fn random_hex<const N: usize>() -> io::Result<String> {
+    let mut bytes = [0; N];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
@@ -397,22 +401,32 @@ struct Service<'a> {
     owner: &'a str,
     mailbox: &'a Mutex<Mailbox>,
     events: &'a Events,
+    renderer: Renderer,
     state: RefCell<State>,
 }
 
 impl Service<'_> {
     fn check_transport(&self, state: &mut State) -> Result<(), &'static str> {
-        let bus = self.broker.bus;
         if let Some(reason) = state.fatal {
             return Err(reason);
         }
+        let result = self.poll_transport(state);
+        if let Err(reason) = result {
+            state.fatal = Some(reason);
+            self.retire(state, reason);
+        }
+        result
+    }
+
+    fn poll_transport(&self, state: &mut State) -> Result<(), &'static str> {
+        let bus = self.broker.bus;
         if !self.broker.display.connected() {
             return Err("The workspace Wayland connection closed");
         }
         if bus.inbox.overflow.get()
             || unsafe { (bus.gio.g_dbus_connection_is_closed)(bus.conn) } != 0
         {
-            return Err("The GNOME HUD session bus disconnected");
+            return Err("The HUD session bus disconnected");
         }
         while let Some(message) = bus.inbox.queue.borrow_mut().pop_front() {
             let body = Variant(bus.gio, message.body);
@@ -420,6 +434,11 @@ impl Service<'_> {
                 "NameOwnerChanged" if body.kind() == "(sss)" => {
                     let name = body.child(0).ok();
                     let old = body.child(1).ok();
+                    if self.renderer == Renderer::Kde
+                        && name.as_ref().and_then(|name| name.string().ok()) == Some(kde::LOCKER)
+                    {
+                        return Err("The Plasma screen locker changed its session bus owner");
+                    }
                     let lost = name.as_ref().zip(old.as_ref()).and_then(|(name, old)| {
                         state.endpoint.owner_lost(
                             name.string().ok()?,
@@ -429,12 +448,15 @@ impl Service<'_> {
                     });
                     match lost {
                         Some(OwnerLoss::Publisher) => {
-                            let reason = "The GNOME HUD publisher lost its bus name";
-                            state.fatal = Some(reason);
-                            return Err(reason);
+                            return Err("The HUD publisher lost its bus name");
                         }
                         Some(OwnerLoss::Renderer) => {
-                            self.retire(state, "GNOME Shell changed its session bus owner")
+                            let reason = if self.renderer == Renderer::Kde {
+                                kde::LOST
+                            } else {
+                                "GNOME Shell changed its session bus owner"
+                            };
+                            self.retire(state, reason);
                         }
                         _ => {}
                     }
@@ -452,10 +474,23 @@ impl Service<'_> {
                 {
                     self.retire(state, "The GNOME HUD extension is no longer enabled");
                 }
+                "ActiveChanged" if self.renderer == Renderer::Kde => {
+                    let locked = body
+                        .child(0)
+                        .and_then(|value| wire::boolean(&value))
+                        .map_err(|_| "The Plasma screen lock could not be verified")?;
+                    if let Some(launcher) = self.broker.kde.borrow_mut().as_mut() {
+                        launcher.set_locked(locked);
+                    }
+                    if locked && !self.retire(state, kde::LOCKED) {
+                        (self.events)(Event::Unavailable(kde::LOCKED));
+                    }
+                }
                 _ => {}
             }
         }
-        if state.endpoint.owner().is_some()
+        if self.renderer == Renderer::Gnome
+            && state.endpoint.owner().is_some()
             && !self
                 .broker
                 .package_watch
@@ -464,6 +499,21 @@ impl Service<'_> {
                 .is_some_and(unchanged_package)
         {
             self.retire(state, "The installed GNOME HUD package changed");
+        }
+        if self.renderer == Renderer::Kde {
+            let visible = self.mailbox.lock().unwrap().presentation.0.visible;
+            let changed = self
+                .broker
+                .kde
+                .borrow_mut()
+                .as_mut()
+                .expect("KDE launcher is initialized before serving")
+                .refresh(&self.broker, self.owner, visible)?;
+            if let Some(reason) = changed
+                && !self.retire(state, reason)
+            {
+                (self.events)(Event::Unavailable(reason));
+            }
         }
         Ok(())
     }
@@ -481,9 +531,13 @@ impl Service<'_> {
         }
     }
 
-    fn retire(&self, state: &mut State, reason: &'static str) {
+    fn retire(&self, state: &mut State, reason: &'static str) -> bool {
         if let Some((destination, token, notify)) = state.endpoint.revoke_peer() {
             self.broker.package_watch.replace(None);
+            if let Some(launcher) = self.broker.kde.borrow_mut().as_mut() {
+                launcher.disconnected();
+                launcher.clear_watch(self.broker.bus);
+            }
             // Prompt a still-running peer to Read and unmap on the failed token; never include presentation data.
             if notify {
                 let _ = self.changed(&destination, &token);
@@ -491,6 +545,9 @@ impl Service<'_> {
             state.next_frame = None;
             state.mailbox_version = 0;
             (self.events)(Event::Unavailable(reason));
+            true
+        } else {
+            false
         }
     }
 
@@ -514,24 +571,24 @@ impl Service<'_> {
     fn handle(&self, sender: &str, method: &str, args: Variant<'_>) -> io::Result<String> {
         use wire::Request;
         let mut state = self.state.borrow_mut();
-        if let Err(reason) = self.check_transport(&mut state) {
-            self.retire(&mut state, reason);
-            return Err(unsupported(reason));
-        }
+        self.check_transport(&mut state).map_err(unsupported)?;
         let now = Instant::now();
         if state
             .endpoint
             .deadline()
             .is_some_and(|deadline| now >= deadline)
         {
-            self.retire(&mut state, "The GNOME HUD did not confirm its session");
+            self.retire(&mut state, "The HUD did not confirm its session");
         }
         let call = wire::request(method, &args)?;
         self.update(&mut state);
         if let Request::Open(major, minor, capabilities) = call {
             // A failed attempt from an unrelated process never disturbs the working presentation.
             let caps: Vec<_> = capabilities.iter().map(String::as_str).collect();
-            let token = random_token()?;
+            if self.renderer == Renderer::Kde && state.endpoint.owner().is_some() {
+                return Err(unsupported("A KDE HUD session is already open"));
+            }
+            let token = random_hex::<24>()?;
             let open = Open {
                 publisher: self.owner,
                 sender,
@@ -543,16 +600,19 @@ impl Service<'_> {
                 .open(open, &self.broker, token.clone(), Instant::now())
             {
                 if state.endpoint.owner() == Some(sender) {
-                    self.retire(
-                        &mut state,
-                        "The GNOME HUD integration could not be verified",
-                    );
+                    self.retire(&mut state, "The HUD integration could not be verified");
                 }
-                return Err(unsupported("Unverified GNOME HUD"));
+                return Err(unsupported("Unverified HUD"));
+            }
+            if let Some(launcher) = self.broker.kde.borrow_mut().as_mut()
+                && let Err(error) = launcher.watch_peer(self.broker.bus, sender)
+            {
+                state.endpoint.revoke_peer();
+                return Err(error);
             }
             self.check_transport(&mut state).map_err(unsupported)?;
             if !state.endpoint.authorizes(sender, &token) {
-                return Err(unsupported("Unverified GNOME HUD"));
+                return Err(unsupported("Unverified HUD"));
             }
             self.update(&mut state);
             // A replacement session may Open before the app has processed the old session's loss. It must not inherit a focus request.
@@ -567,14 +627,18 @@ impl Service<'_> {
                 wire::snapshot(&state.endpoint.state)
             ));
         }
-        let confirmed = state.endpoint.view().is_some();
+        let attached = state.endpoint.attached();
         if let Request::Read(token, ..) | Request::Command(token, ..) = &call
             && state.endpoint.authorizes(sender, token)
-            && (self.broker.owner(SHELL).as_deref() != Some(sender)
+            && (self
+                .broker
+                .owner(self.renderer.renderer_name(sender))
+                .as_deref()
+                != Some(sender)
                 || self.broker.owner(NAME).as_deref() != Some(self.owner))
         {
-            self.retire(&mut state, "The GNOME HUD bus ownership changed");
-            return Err(unsupported("The GNOME HUD bus ownership changed"));
+            self.retire(&mut state, "The HUD bus ownership changed");
+            return Err(unsupported("The HUD bus ownership changed"));
         }
         self.check_transport(&mut state).map_err(unsupported)?;
         let now = Instant::now();
@@ -600,7 +664,14 @@ impl Service<'_> {
                 let snapshot = &state.endpoint.state;
                 if snapshot.keyboard_wanted
                     && snapshot.keyboard_serial == view.serial
-                    && (!view.mapped || view.keyboard == Keyboard::Unavailable)
+                    && (!view.mapped
+                        || view.keyboard == Keyboard::Unavailable
+                        || (self.renderer == Renderer::Kde
+                            && view.keyboard == Keyboard::Inactive
+                            && previous.is_some_and(|previous| {
+                                previous.serial == view.serial
+                                    && previous.keyboard == Keyboard::Focused
+                            })))
                 {
                     (self.events)(Event::KeyboardLost(view.serial));
                 }
@@ -610,13 +681,15 @@ impl Service<'_> {
                 if !state.endpoint.close(sender, &token) {
                     return Err(bad());
                 }
+                if let Some(launcher) = self.broker.kde.borrow_mut().as_mut() {
+                    launcher.disconnected();
+                    launcher.clear_watch(self.broker.bus);
+                }
                 self.broker.package_watch.replace(None);
                 state.mailbox_version = 0;
                 state.next_frame = None;
-                (self.events)(Event::Unavailable(
-                    "The GNOME HUD was disabled or disconnected",
-                ));
-                "()".into()
+                (self.events)(Event::Unavailable("The HUD was disabled or disconnected"));
+                return Ok("()".into());
             }
             Request::Command(token, id, epoch, command) => {
                 let result = state
@@ -648,8 +721,15 @@ impl Service<'_> {
             }
             Request::Open(..) => unreachable!(),
         };
-        if !confirmed && state.endpoint.view().is_some() {
+        if !attached && state.endpoint.attached() {
+            if let Some(launcher) = self.broker.kde.borrow_mut().as_mut() {
+                launcher.mapped();
+            }
             (self.events)(Event::Attached);
+        } else if attached && !state.endpoint.attached() && state.endpoint.state.visible {
+            (self.events)(Event::Unavailable(
+                "The KDE floating component is not mapped",
+            ));
         }
         Ok(reply)
     }
@@ -701,6 +781,8 @@ impl Drop for Registration<'_> {
 
 fn serve(
     address: &str,
+    renderer: Renderer,
+    kde_root: PathBuf,
     display: &DisplayIdentity,
     mailbox: &Mutex<Mailbox>,
     stop: &Stop,
@@ -708,36 +790,62 @@ fn serve(
     events: &Events,
 ) -> Result<(), &'static str> {
     let gio = Gio::load().map_err(|_| "GIO is unavailable")?;
-    // Hash the executable before advertising the name so Open stays inside the renderer's bounded timeout.
-    let digest = publisher_digest(&gio, stop)
-        .map_err(|_| "The installed Utterlane executable could not be verified")?;
-    let instance = random_token().map_err(|_| "Could not create a private HUD session")?;
-    let mut bus = Bus::connect(&gio, address, stop)
-        .map_err(|_| "Could not connect to the local GNOME session bus")?;
-    for name in [NAME, SHELL] {
+    // Hash the app for the GNOME paired profile before advertising the name, so Open stays inside the peer's timeout.
+    let digest = if renderer == Renderer::Gnome {
+        let app = fs::File::open("/proc/self/exe")
+            .map_err(|_| "The installed Utterlane executable could not be verified")?;
+        Some(
+            digest(&gio, app, stop, 256 * 1024 * 1024)
+                .map_err(|_| "The installed Utterlane executable could not be verified")?,
+        )
+    } else {
+        None
+    };
+    let instance = random_hex::<24>().map_err(|_| "Could not create a private HUD session")?;
+    let bus = Bus::connect(&gio, address, stop)
+        .map_err(|_| "Could not connect to the local HUD session bus")?;
+    let external = if renderer == Renderer::Gnome {
+        SHELL
+    } else {
+        kde::LOCKER
+    };
+    for name in [NAME, external] {
         bus.watch(DBUS, DBUS_PATH, DBUS, Some("NameOwnerChanged"), Some(name))
-            .map_err(|_| "Could not monitor GNOME HUD ownership")?;
+            .map_err(|_| "Could not monitor HUD ownership")?;
     }
-    for path in EXT_PATHS {
-        for member in ["ExtensionStateChanged", "ExtensionStatusChanged"] {
-            bus.watch(SHELL, path, EXTENSIONS, Some(member), Some(UUID))
-                .map_err(|_| "Could not monitor the GNOME HUD integration")?;
+    if renderer == Renderer::Gnome {
+        for path in EXT_PATHS {
+            for member in ["ExtensionStateChanged", "ExtensionStatusChanged"] {
+                bus.watch(SHELL, path, EXTENSIONS, Some(member), Some(UUID))
+                    .map_err(|_| "Could not monitor the GNOME HUD integration")?;
+            }
         }
+    } else {
+        bus.watch(
+            kde::LOCKER,
+            kde::LOCKER_PATH,
+            kde::LOCKER,
+            Some("ActiveChanged"),
+            None,
+        )
+        .map_err(|_| "Could not monitor the Plasma screen lock")?;
     }
     let owner = unsafe { text((gio.g_dbus_connection_get_unique_name)(bus.conn)) }
-        .map_err(|_| "The GNOME session bus did not assign a unique publisher name")?;
+        .map_err(|_| "The session bus did not assign a unique publisher name")?;
     let service = Service {
         broker: Broker {
             bus: &bus,
             display,
-            digest: &digest,
+            digest: digest.as_deref(),
             package_watch: RefCell::new(None),
+            kde: RefCell::new(None),
         },
         owner,
         mailbox,
         events,
+        renderer,
         state: RefCell::new(State {
-            endpoint: Endpoint::new(instance),
+            endpoint: Endpoint::for_renderer(instance, renderer),
             mailbox_version: 0,
             meter: Meter::default(),
             next_frame: None,
@@ -746,9 +854,16 @@ fn serve(
             fatal: None,
         }),
     };
+    if renderer == Renderer::Kde {
+        let launcher = kde::Launcher::new(kde_root, &service.broker, owner)?;
+        if launcher.locked() {
+            events(Event::Unavailable(kde::LOCKED));
+        }
+        service.broker.kde.replace(Some(launcher));
+    }
     let node = unsafe { (gio.g_dbus_node_info_new_for_xml)(wire::XML.as_ptr(), null_mut()) };
     if node.is_null() {
-        return Err("The GNOME HUD interface could not be initialized");
+        return Err("The HUD interface could not be initialized");
     }
     let interface =
         unsafe { (gio.g_dbus_node_info_lookup_interface)(node, c(NAME).unwrap().as_ptr()) };
@@ -765,7 +880,7 @@ fn serve(
     };
     unsafe { (gio.g_dbus_node_info_unref)(node) };
     if id == 0 {
-        return Err("The GNOME HUD interface could not be registered");
+        return Err("The HUD interface could not be registered");
     }
     let _registration = Registration(&bus, id);
     let reply = bus
@@ -776,9 +891,9 @@ fn serve(
             "RequestName",
             &format!("('{NAME}', uint32 4)"),
         )
-        .map_err(|_| "The local bus refused the GNOME HUD publisher name")?;
+        .map_err(|_| "The local bus refused the HUD publisher name")?;
     if reply.child(0).and_then(|value| wire::uint32(&value)).ok() != Some(1) {
-        return Err("Another application owns the GNOME HUD publisher name");
+        return Err("Another application owns the HUD publisher name");
     }
     mailbox.lock().unwrap().wake = Some((bus.context as usize, gio.g_main_context_wakeup));
     let _wake = WakeRegistration(mailbox);
@@ -792,7 +907,7 @@ fn serve(
                 .deadline()
                 .is_some_and(|deadline| now >= deadline)
             {
-                service.retire(&mut state, "The GNOME HUD did not confirm its session");
+                service.retire(&mut state, "The HUD did not confirm its session");
             }
             service.update(&mut state);
             if let Some(view) = state
@@ -819,7 +934,7 @@ fn serve(
             if let Some((destination, token)) = state.endpoint.notify()
                 && service.changed(destination, token).is_err()
             {
-                service.retire(&mut state, "Could not notify the GNOME HUD");
+                service.retire(&mut state, "Could not notify the HUD");
             }
             state
                 .next_frame

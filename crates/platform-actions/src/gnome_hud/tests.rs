@@ -8,6 +8,7 @@ struct FakeBus {
     compositor: Credentials,
     approved_shell: bool,
     paired: bool,
+    kde: Option<(KdePeer, Credentials)>,
 }
 
 impl Default for FakeBus {
@@ -19,6 +20,7 @@ impl Default for FakeBus {
             compositor: Credentials { uid: 1000, pid: 87 },
             approved_shell: true,
             paired: true,
+            kde: None,
         }
     }
 }
@@ -35,6 +37,8 @@ impl Identity for FakeBus {
                 .into(),
             ),
             NAME if self.publisher.get() => Some(":1.9".into()),
+            ":1.42" if !self.replaced.get() => Some(":1.42".into()),
+            ":1.43" if self.replaced.get() => Some(":1.43".into()),
             _ => None,
         }
     }
@@ -60,6 +64,12 @@ impl Identity for FakeBus {
     fn paired_extension(&self, _: &str) -> bool {
         self.paired
     }
+
+    fn launched_kde(&self, sender: &str, credential: Credentials) -> bool {
+        self.kde
+            .as_ref()
+            .is_some_and(|(peer, child)| peer.matches(sender, *child, credential))
+    }
 }
 
 fn state() -> Snapshot {
@@ -68,6 +78,158 @@ fn state() -> Snapshot {
         caption: Some("Synthetic caption".into()),
         ..Snapshot::default()
     }
+}
+
+#[test]
+fn kde_opens_only_for_the_challenged_live_child_on_the_publisher_bus() {
+    let now = Instant::now();
+    let mut endpoint = Endpoint::for_renderer("instance".into(), Renderer::Kde);
+    endpoint.update(state());
+    let mut bus = FakeBus::default();
+    let challenge = "ab".repeat(32);
+    bus.kde = KdePeer::from_echo(&challenge, format!(":1.42 {challenge}").as_bytes())
+        .map(|peer| (peer, Credentials { uid: 1000, pid: 87 }));
+    let open = |endpoint: &mut Endpoint, bus: &FakeBus, sender, caps, token: &str| {
+        endpoint.open(
+            Open {
+                publisher: ":1.9",
+                sender,
+                version: (1, 0),
+                capabilities: caps,
+            },
+            bus,
+            token.into(),
+            now,
+        )
+    };
+    let caps = &[
+        "render-ready-frames",
+        "typed-commands",
+        "kde-plasma-layer-shell",
+    ];
+    assert!(!open(&mut endpoint, &bus, ":1.42", &[CAPABILITY], "shell"));
+    assert!(!open(&mut endpoint, &bus, ":1.43", caps, "look-alike"));
+    bus.replaced.set(true);
+    assert!(!open(&mut endpoint, &bus, ":1.42", caps, "old-child"));
+    bus.replaced.set(false);
+    bus.publisher.set(false);
+    assert!(!open(&mut endpoint, &bus, ":1.42", caps, "old-publisher"));
+    bus.publisher.set(true);
+    assert!(open(&mut endpoint, &bus, ":1.42", caps, "first"));
+    assert_eq!(
+        endpoint.owner_lost(":1.42", ":1.42", ":1.9"),
+        Some(OwnerLoss::Renderer)
+    );
+    let guard = endpoint.command_guard().unwrap();
+    endpoint.revoke_peer().unwrap();
+    assert!(!guard.load(Ordering::Acquire));
+    assert!(endpoint.read(":1.42", "first", 0, 0, now).is_none());
+    assert!(endpoint.state.caption.is_none());
+
+    bus.replaced.set(true);
+    bus.kde = KdePeer::from_echo(&challenge, format!(":1.43 {challenge}").as_bytes())
+        .map(|peer| (peer, Credentials { uid: 1000, pid: 88 }));
+    endpoint.update(state());
+    assert!(open(&mut endpoint, &bus, ":1.43", caps, "second"));
+    assert!(endpoint.read(":1.43", "first", 0, 0, now).is_none());
+    assert!(
+        !endpoint.attached(),
+        "a replacement must report its own mapped view"
+    );
+    let (initial, _) = endpoint.read(":1.43", "second", 0, 0, now).unwrap();
+    assert_eq!(
+        initial.unwrap().caption.as_deref(),
+        Some("Synthetic caption")
+    );
+}
+
+#[test]
+fn kde_bootstrap_rejects_wrong_challenge_and_malformed_bus_names() {
+    let challenge = "01".repeat(32);
+    for echo in [
+        format!(":1.4 {}", "02".repeat(32)),
+        format!("io.github.lrq3000.Hud {challenge}"),
+        format!(":1.4 {challenge}\n"),
+        format!(":1.4.2 {challenge}"),
+    ] {
+        assert!(KdePeer::from_echo(&challenge, echo.as_bytes()).is_none());
+    }
+    let echo = format!(":1.4 {challenge}");
+    let peer = KdePeer::from_echo(&challenge, echo.as_bytes()).unwrap();
+    let child = Credentials { uid: 1000, pid: 87 };
+    assert!(!peer.matches(":1.5", child, child));
+    assert!(!peer.matches(":1.4", child, Credentials { uid: 1000, pid: 88 }));
+    assert!(peer.matches(":1.4", child, child));
+}
+
+#[test]
+fn kde_requires_a_mapped_view_for_keyboard_and_commands() {
+    let now = Instant::now();
+    let mut endpoint = Endpoint::for_renderer("instance".into(), Renderer::Kde);
+    endpoint.update(state());
+    let challenge = "ab".repeat(32);
+    let bus = FakeBus {
+        kde: Some((
+            KdePeer::from_echo(&challenge, format!(":1.42 {challenge}").as_bytes()).unwrap(),
+            Credentials { uid: 1000, pid: 87 },
+        )),
+        ..FakeBus::default()
+    };
+    assert!(endpoint.open(
+        Open {
+            publisher: ":1.9",
+            sender: ":1.42",
+            version: (1, 0),
+            capabilities: &["kde-plasma-layer-shell"]
+        },
+        &bus,
+        "token".into(),
+        now
+    ));
+    assert!(endpoint.read(":1.42", "token", 0, 0, now).is_some());
+    assert!(!endpoint.attached());
+    assert_eq!(
+        endpoint.command(":1.42", "token", 1, 0, Command::KeyboardEnter, now),
+        Some(Receipt::Unavailable)
+    );
+    endpoint
+        .report(
+            ":1.42",
+            "token",
+            View {
+                mapped: true,
+                ..View::default()
+            },
+            now,
+        )
+        .unwrap();
+    assert!(endpoint.attached());
+    assert_eq!(
+        endpoint.command(":1.42", "token", 2, 0, Command::KeyboardEnter, now),
+        Some(Receipt::Dispatch)
+    );
+    endpoint
+        .report(":1.42", "token", View::default(), now)
+        .unwrap();
+    assert!(!endpoint.attached());
+}
+
+#[test]
+fn kde_route_only_applies_to_a_plasma_wayland_session() {
+    assert_eq!(
+        Renderer::from_session("wayland", "KDE"),
+        Some(Renderer::Kde)
+    );
+    assert_eq!(
+        Renderer::from_session("Wayland", "vendor:PLASMA"),
+        Some(Renderer::Kde)
+    );
+    assert_eq!(Renderer::from_session("x11", "KDE"), None);
+    assert_eq!(Renderer::from_session("wayland", "KDE-compatible"), None);
+    assert_eq!(
+        Renderer::from_session("wayland", "ubuntu:GNOME"),
+        Some(Renderer::Gnome)
+    );
 }
 
 fn open(
@@ -96,8 +258,11 @@ fn open(
 #[test]
 fn identity_requires_the_current_shell_in_this_wayland_session_and_the_paired_package() {
     let good = FakeBus::default();
-    assert!(attest(&good, ":1.9", ":1.42"));
-    assert!(!attest(&good, ":1.9", ":1.43"), "same UID is insufficient");
+    assert!(attest(&good, Renderer::Gnome, ":1.9", ":1.42"));
+    assert!(
+        !attest(&good, Renderer::Gnome, ":1.9", ":1.43"),
+        "same UID is insufficient"
+    );
     for bad in [
         FakeBus {
             compositor: Credentials { uid: 1000, pid: 88 },
@@ -120,7 +285,7 @@ fn identity_requires_the_current_shell_in_this_wayland_session_and_the_paired_pa
             ..FakeBus::default()
         },
     ] {
-        assert!(!attest(&bad, ":1.9", ":1.42"));
+        assert!(!attest(&bad, Renderer::Gnome, ":1.9", ":1.42"));
     }
 }
 

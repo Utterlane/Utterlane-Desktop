@@ -28,7 +28,7 @@ fn counter(value: &Variant<'_>) -> io::Result<u64> {
     Ok(value)
 }
 
-fn boolean(value: &Variant<'_>) -> io::Result<bool> {
+pub(super) fn boolean(value: &Variant<'_>) -> io::Result<bool> {
     if value.kind() != "b" {
         return Err(bad());
     }
