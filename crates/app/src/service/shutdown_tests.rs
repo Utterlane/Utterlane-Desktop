@@ -2,14 +2,15 @@ use super::*;
 use std::{process::Command, time::Instant};
 use utterlane_desktop::recording::{InputFormat, PcmSink};
 
-fn synthetic_selection(root: &Path) -> EngineSelection {
+// A watchdog for a stuck test, independent of the application's 15-second engine compatibility probe.
+const FIXTURE_WATCHDOG: Duration = Duration::from_secs(30);
+
+fn synthetic_selection(root: &Path) -> (EngineSelection, fs::File) {
+    let owner = fs::File::create(root.join("fixture-owner.lock")).unwrap();
+    owner.lock().unwrap();
     let executable = root.join(format!("engine{}", std::env::consts::EXE_SUFFIX));
     let fixture = root.join("delayed_engine.rs");
-    fs::write(
-        &fixture,
-        include_str!("../../../local-asr/src/test_delayed_engine.rs"),
-    )
-    .unwrap();
+    fs::write(&fixture, include_str!("shutdown_engine_fixture.rs")).unwrap();
     assert!(
         Command::new("rustc")
             .args(["--edition=2024", "-o"])
@@ -21,30 +22,86 @@ fn synthetic_selection(root: &Path) -> EngineSelection {
     );
     let model = root.join("synthetic.gguf");
     fs::write(&model, b"GGUF").unwrap();
-    EngineSelection {
-        executable,
-        model,
-        language: None,
-        resources: Default::default(),
+    (
+        EngineSelection {
+            executable,
+            model,
+            language: None,
+            resources: Default::default(),
+        },
+        owner,
+    )
+}
+
+fn started_child(model: &Path, events: Option<&Receiver<Update>>) -> Result<fs::File, String> {
+    let deadline = Instant::now() + FIXTURE_WATCHDOG;
+    let ready = model.with_extension("ready");
+    let mut last_notice = None;
+    while !ready.try_exists().map_err(|error| error.to_string())? {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "engine did not signal readiness; last workspace notice: {last_notice:?}"
+            ));
+        }
+        let interval = Duration::from_millis(10);
+        if let Some(events) = events {
+            match events.recv_timeout(interval) {
+                Ok(Update::Notice(notice)) => last_notice = Some(notice),
+                Ok(Update::HudFinished(id)) => {
+                    return Err(format!(
+                        "{id} finished before the engine signalled readiness: {last_notice:?}"
+                    ));
+                }
+                Ok(Update::Quit) | Err(RecvTimeoutError::Disconnected) => {
+                    return Err("workspace closed before the engine signalled readiness".into());
+                }
+                Ok(_) | Err(RecvTimeoutError::Timeout) => (),
+            }
+        } else {
+            thread::sleep(interval);
+        }
+    }
+    let witness =
+        fs::File::open(model.with_extension("lock")).map_err(|error| error.to_string())?;
+    match witness.try_lock() {
+        Err(fs::TryLockError::WouldBlock) => Ok(witness),
+        Err(error) => Err(format!("could not check the engine lock: {error}")),
+        Ok(()) => Err("engine signalled readiness but no longer owns its lock".into()),
     }
 }
 
-fn started_child(model: &Path) -> fs::File {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !model.with_extension("ready").exists() {
-        assert!(Instant::now() < deadline, "engine did not start");
-        thread::sleep(Duration::from_millis(5));
+fn wait_for_workspace(
+    events: &Receiver<Update>,
+    stage: &str,
+    mut reached: impl FnMut(&Update) -> bool,
+) -> Result<(), String> {
+    let deadline = Instant::now() + FIXTURE_WATCHDOG;
+    let mut last_notice = None;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "{stage}: timed out; last workspace notice: {last_notice:?}"
+            ));
+        }
+        let event = events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|error| format!("{stage}: {error}; last workspace notice: {last_notice:?}"))?;
+        if reached(&event) {
+            return Ok(());
+        }
+        match event {
+            Update::Notice(notice) => last_notice = Some(notice),
+            Update::Quit => return Err(format!("workspace closed before {stage}")),
+            _ => (),
+        }
     }
-    let witness = fs::File::open(model.with_extension("lock")).unwrap();
-    assert!(witness.try_lock().is_err(), "child must still own the lock");
-    witness
 }
 
 fn assert_child_terminated(witness: &fs::File, model: &Path) {
     witness.try_lock().expect("child handle remained open");
     assert!(
         !model.with_extension("finished").exists(),
-        "child exited naturally instead of being cancelled"
+        "child exited on parent-lock release instead of being cancelled"
     );
 }
 
@@ -150,7 +207,7 @@ fn manual_labels_cancel_on_quit_preserve_plain_and_can_retry() {
 fn quit_reaps_delayed_engine_and_leaves_current_and_queued_journals_pending() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let selection = synthetic_selection(root);
+    let (selection, owner) = synthetic_selection(root);
     Settings {
         engine: Some(selection.executable.clone()),
         model: Some(selection.model.clone()),
@@ -188,21 +245,34 @@ fn quit_reaps_delayed_engine_and_leaves_current_and_queued_journals_pending() {
             |_| panic!("clipboard"),
         )
     });
-    tx.send(Request::RetryJob("take-first".into())).unwrap();
-    tx.send(Request::RetryJob("take-second".into())).unwrap();
-    let witness = started_child(&selection.model);
+    let setup = (|| {
+        wait_for_workspace(&events, "startup ready", |event| {
+            matches!(event, Update::Ready)
+        })?;
+        tx.send(Request::RetryJob("take-first".into()))
+            .map_err(|error| error.to_string())?;
+        let witness = started_child(&selection.model, Some(&events))?;
+        tx.send(Request::RetryJob("take-second".into()))
+            .map_err(|error| error.to_string())?;
+        wait_for_workspace(&events, "first job active and second job queued", |event| {
+            matches!(event, Update::Catalog { queue, .. } if
+                queue.iter().any(|(id, _, status)| id == "take-first" && status == "Transcribing locally")
+                && queue.iter().any(|(id, _, status)| id == "take-second" && status == "Queued"))
+        })?;
+        Ok::<_, String>(witness)
+    })();
     let start = Instant::now();
-    tx.send(Request::Quit).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let quit = loop {
-        match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Update::Quit) => break true,
-            Ok(_) => (),
-            Err(_) => break false,
-        }
-    };
+    // Even an unsuccessful setup must shut down its controller before the temporary workspace is removed.
+    let _ = tx.send(Request::Quit);
+    let quit = wait_for_workspace(&events, "Quit acknowledgment", |event| {
+        matches!(event, Update::Quit)
+    });
+    if quit.is_err() {
+        drop(owner);
+    }
     controller.join().unwrap();
-    assert!(quit, "Quit must not wait for natural engine exit");
+    let witness = setup.expect("delayed engine and queued job must reach their setup barriers");
+    quit.expect("Quit must reap the engine while the test still holds the owner lock");
     assert_child_terminated(&witness, &selection.model);
     eprintln!(
         "Delayed final child reaped and controller joined in {:?}",
@@ -245,7 +315,7 @@ fn quit_reaps_delayed_engine_and_leaves_current_and_queued_journals_pending() {
 fn stopping_live_reaps_blocked_pcm_writer_without_cancelling_independent_speaker_child() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let selection = synthetic_selection(root);
+    let (selection, _owner) = synthetic_selection(root);
     let speaker_input = root.join("independent.gguf");
     fs::write(&speaker_input, b"GGUF").unwrap();
     let labels = local_asr::Cancellation::default();
@@ -266,13 +336,13 @@ fn stopping_live_reaps_blocked_pcm_writer_without_cancelling_independent_speaker
     recording::export_wav(root, "source", &wav).unwrap();
     let model = selection.model.clone();
     let label_worker = thread::spawn(move || engine.label_wav(&wav, model, "retained text"));
-    let label_witness = started_child(&speaker_input);
+    let label_witness = started_child(&speaker_input, None).unwrap();
 
     let mut sink = PcmSink::new_with_live(root, "live", selection.clone()).unwrap();
     let monitor = sink.live_monitor().unwrap();
     // One full hard-cap window, much larger than the unread child's stdin pipe.
     sink.accept(format, &vec![1000; 192000]).unwrap();
-    let witness = started_child(&selection.model);
+    let witness = started_child(&selection.model, None).unwrap();
     let start = Instant::now();
     let summary = sink.finish().unwrap().summary.unwrap();
     assert!(start.elapsed() < Duration::from_secs(3));
@@ -301,7 +371,7 @@ fn stopping_live_reaps_blocked_pcm_writer_without_cancelling_independent_speaker
 fn ending_capture_during_probe_reaps_child_before_sink_returns() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let mut selection = synthetic_selection(root);
+    let (mut selection, _owner) = synthetic_selection(root);
     let model = root.join("probe.gguf");
     fs::rename(&selection.model, &model).unwrap();
     selection.model = model.clone();
@@ -314,7 +384,7 @@ fn ending_capture_during_probe_reaps_child_before_sink_returns() {
         &[1, 2, 3],
     )
     .unwrap();
-    let witness = started_child(&model);
+    let witness = started_child(&model, None).unwrap();
     let start = Instant::now();
     drop(sink);
     assert_child_terminated(&witness, &model);
