@@ -333,7 +333,7 @@ def check_quit(d, home, theme):
     title = "Quit Utterlane"
     dialog = d.window(title)
     # The window title is verified independently. The prompt title and the destructive button repeat the same words, so they are not a unique OCR target.
-    d.observe(dialog, title, "quit-confirmation", theme, ["Cancel", "active recording"])
+    d.observe(dialog, title, "quit-confirmation", theme, ["active recording", "Recoverable audio"])
     image = d.observation[2]
     scale = image.width / 460
     pixel = lambda x, y: image.getpixel((round(x * scale), round(y * scale)))
@@ -346,15 +346,21 @@ def check_quit(d, home, theme):
     if theme == "light":
         d.dismiss_on_escape(dialog, title)
         d.observe(home, HOME, "quit-cancelled", theme, ["Local workspace"])
-        d.click(home, HOME, quit_button)
+        d.keyboard_activate(home, HOME, quit_button, theme, "sidebar-logoff-after-escape", half_width=4)
         dialog = d.window(title)
-        seen = d.observe(dialog, title, "quit-click-cancel", theme, ["Cancel", "active recording"])
-        d.click(dialog, title, seen["Cancel"])
+        d.observe(dialog, title, "quit-keyboard-cancel", theme, ["active recording", "Recoverable audio"])
+        image = d.observation[2]
+        scale = image.width / 460
+        if not any(pixel(55, y) == primary for y in range(116, 128)):
+            raise RuntimeError("Cancel lost initial focus on the second Quit prompt")
+        # A non-input desktop cannot always deliver pointer capture. Activate the independently observed safe default, whose key-down closes the window.
+        scan = win32api.MapVirtualKey(wc.VK_RETURN, 0) << 16
+        d.post(dialog, title, wc.WM_KEYDOWN, wc.VK_RETURN, scan | 1)
         until("Cancel did not close the Quit prompt", lambda: not win32gui.IsWindow(dialog))
         d.observe(home, HOME, "quit-cancel-button-returned", theme, ["Local workspace"])
-        d.click(home, HOME, quit_button)
+        d.keyboard_activate(home, HOME, quit_button, theme, "sidebar-logoff-after-cancel", half_width=4)
         dialog = d.window(title)
-        d.observe(dialog, title, "quit-window-close", theme, ["Cancel", "active recording"])
+        d.observe(dialog, title, "quit-window-close", theme, ["active recording", "Recoverable audio"])
         d.post(dialog, title, wc.WM_CLOSE)
         until("Closing the Quit prompt did not cancel", lambda: not win32gui.IsWindow(dialog))
         d.observe(home, HOME, "quit-window-close-returned", theme, ["Local workspace"])
