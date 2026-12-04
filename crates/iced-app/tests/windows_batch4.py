@@ -17,6 +17,8 @@ def snapshot_uia(driver, hwnd, title, output):
     driver.verify(hwnd, title)
     script = f"""
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{hwnd})
 if ($root.Current.ProcessId -ne {driver.pid}) {{ throw 'UIA root PID mismatch' }}
@@ -39,7 +41,7 @@ $script:count = 0
 $raw = @(Walk ([System.Windows.Automation.TreeWalker]::RawViewWalker) $root 0)
 $script:count = 0
 $control = @(Walk ([System.Windows.Automation.TreeWalker]::ControlViewWalker) $root 0)
-ConvertTo-Json -Depth 6 -InputObject @{{ raw = $raw; control = $control }}
+ConvertTo-Json -Depth 6 -InputObject @{{ processId = {driver.pid}; hwnd = {hwnd}; raw = $raw; control = $control }}
 """
     encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
     shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -48,10 +50,16 @@ ConvertTo-Json -Depth 6 -InputObject @{{ raw = $raw; control = $control }}
             [shell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
             timeout=15, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW,
         )
-        output.write_bytes(result.stdout + result.stderr)
+        if result.returncode == 0:
+            output.write_bytes(result.stdout)
+        if result.stderr:
+            output.with_suffix(".stderr.log").write_bytes(result.stderr)
         print(f"UIA observation exit={result.returncode} file={output.name}", flush=True)
     except subprocess.TimeoutExpired as error:
-        output.write_bytes((error.stdout or b"") + (error.stderr or b"") + b"\nUIA observation timed out.\n")
+        output.with_suffix(".stderr.log").write_bytes(
+            (error.stdout or b"") + (error.stderr or b"") + b"\nUIA observation timed out.\n"
+        )
+        print("UIA observation timed out", flush=True)
 
 
 def capture_breakpoints(driver, hwnd, title, directory, theme):
