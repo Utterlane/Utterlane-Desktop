@@ -37,6 +37,7 @@ HOME = "Utterlane · Home"
 SETTINGS = "Utterlane · Settings"
 HUD = "Utterlane · Floating controls"
 RECORDING_SETUP = "Utterlane · Recording setup required"
+RECOVERY_SAVE = "Save recovered audio"
 TAKE = "gui-recovery"
 WORDS = "Amber river meets silver lake"
 PROBE_TITLE = "Utterlane Iced harness probe"
@@ -129,6 +130,10 @@ def drive(name, pid, phase, directory, ocr):
 
         if phase.endswith("-setup"):
             return check_recording_setup(d, hwnd, phase.removesuffix("-setup"))
+        if "-recovery-" in phase:
+            theme, _, action = phase.split("-")
+            workspace = directory.with_name(phase.replace("-reopen", "-defer")) / "workspace"
+            return check_relaunch_recovery(d, hwnd, theme, action, workspace)
         if phase.endswith("-storage"):
             return check_storage(d, hwnd, phase.removesuffix("-storage"))
         if phase.endswith("-quit"):
@@ -158,8 +163,8 @@ def drive(name, pid, phase, directory, ocr):
 
         # Only the displayed committed sentence and frame count witness recognition of this particular journal.
         evidence = ["Home", "Interrupted take", "20000 frames", "16000 Hz", "Engine and Models", WORDS, "Keep for later"]
-        seen = d.observe(hwnd, HOME, "home-recovery", phase, evidence, stable=True)
-        d.keyboard_activate(hwnd, HOME, seen["Keep for later"], phase, "keep-for-later")
+        seen = d.observe(hwnd, HOME, "home-recovery", phase, [*evidence, "Save audio as"], stable=True)
+        d.keyboard_activate(hwnd, HOME, keep_later_action(seen), phase, "keep-for-later")
         seen = d.observe(hwnd, HOME, "home-deferred", phase, ["Review saved recordings"])
         deferred = (directory / "workspace/deferred-takes.json").read_bytes()
         if json.loads(deferred) != [TAKE]:
@@ -207,17 +212,57 @@ def drive(name, pid, phase, directory, ocr):
 
 
 def check_recording_setup(d, home, theme):
-    action = "Open Models" if theme == "light" else "Open Engine"
-    expected = "Speech models" if theme == "light" else "CrispASR"
-    # The route name comes from the controller, so use it to gate the first tab traversal.
-    seen = d.observe(home, HOME, "home-initial", theme, ["Start recording", "QA unavailable"])
-    d.keyboard_activate(home, HOME, seen["Start recording"], theme, "start-unconfigured")
+    action = "Open Audio routes" if theme == "light" else "Open Storage"
+    expected = "Audio routes" if theme == "light" else "History retention"
+    evidence = ["Start recording", "QA unavailable"] if theme == "light" else ["Start recording", "requires explicit local storage"]
+    seen = d.observe(home, HOME, "home-initial", theme, evidence)
+    d.keyboard_activate(home, HOME, seen["Start recording"], theme, "start-with-blocking-prerequisite")
     setup = d.window(RECORDING_SETUP)
     seen = d.observe(setup, RECORDING_SETUP, "setup-initial", theme, ["Recording setup required", action])
     d.keyboard_activate(setup, RECORDING_SETUP, seen[action], theme, "open-setup-settings")
     settings = d.window(SETTINGS)
     d.observe(settings, SETTINGS, "setup-settings", theme, [expected])
     d.dismiss_on_escape(settings, SETTINGS)
+
+
+def keep_later_action(seen):
+    # The retention explanation also uses these words. Only the matching control beside Save is in the action row.
+    saves = seen["Save audio as"]
+    if len(saves) != 1:
+        raise RuntimeError("The recovery Save control is not uniquely identified")
+    save_x, save_y = saves[0]
+    return [(x, y) for x, y in seen["Keep for later"] if x > save_x and abs(y - save_y) <= 8]
+
+
+def check_relaunch_recovery(d, home, theme, action, data):
+    evidence = ["Interrupted take", "20000 frames", "16000 Hz", WORDS, "Keep for later"]
+    journal = data / f"capture-{TAKE}.ulc"
+    if journal.read_bytes() != fixture():
+        raise RuntimeError("The owned recovery workspace does not contain the exact synthetic take")
+    if action == "defer":
+        seen = d.observe(home, HOME, "defer-launch", theme, [*evidence, "Save audio as"], stable=True)
+        d.keyboard_activate(home, HOME, keep_later_action(seen), theme, "defer-recovery")
+        d.observe(home, HOME, "defer-committed", theme, ["Review saved recordings"])
+        if json.loads((data / "deferred-takes.json").read_bytes()) != [TAKE]:
+            raise RuntimeError("The recovery deferral was not persisted")
+    elif action == "reopen":
+        seen = d.observe(home, HOME, "relaunch", theme, ["Review saved recordings"], stable=True)
+        d.keyboard_activate(home, HOME, seen["Review saved recordings"], theme, "review-after-relaunch")
+        seen = d.observe(home, HOME, "relaunch-review", theme, [*evidence, "Save audio as"])
+        d.keyboard_activate(home, HOME, seen["Save audio as"], theme, "open-recovery-save")
+        dialog = d.window(RECOVERY_SAVE)
+        d.post(dialog, RECOVERY_SAVE, wc.WM_CLOSE)
+        until("Owned Save dialog did not close", lambda: not win32gui.IsWindow(dialog))
+        d.observe(home, HOME, "save-canceled", theme, evidence)
+        if list(data.glob("*.wav")) or journal.read_bytes() != fixture():
+            raise RuntimeError("Canceling Save changed the recovery source or created output")
+    elif action == "discard":
+        seen = d.observe(home, HOME, "discard-launch", theme, [*evidence, "Discard"], stable=True)
+        d.keyboard_activate(home, HOME, seen["Discard"], theme, "open-discard")
+        seen = d.observe(home, HOME, "discard-confirm", theme, ["Keep take", "Discard this take", WORDS])
+        d.keyboard_activate(home, HOME, seen["Discard this take"], theme, "confirm-fixture-discard")
+        until("Explicit discard did not retire the synthetic journal", lambda: not journal.exists())
+        d.observe(home, HOME, "discard-complete", theme, ["Start recording"])
 
 
 def check_storage(d, home, theme):
@@ -448,7 +493,7 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         data.mkdir()
         theme = phase.split("-")[0]
         settings = {
-            "onboarding_complete": True, "keep_history": True, "keep_audio": False,
+            "onboarding_complete": True, "keep_history": theme == "light" or phase.endswith("-hud-motion"), "keep_audio": False,
             "auto_hud": False, "start_cue": False,
             # Defense in depth: no capture route can resolve to a real input, even if the preflight regresses.
             "microphone": "QA unavailable " + uuid.uuid4().hex[:8],
@@ -464,17 +509,23 @@ def run_phase(exe, ocr, desktop, scratch, phase):
             preferences["animate_hud"] = theme == "light"
         (data / "ui-preferences.json").write_text(json.dumps(preferences), encoding="utf-8")
         command = [exe, "--data-dir", data, "--no-shortcuts", "--no-tray"]
+    elif phase.endswith("-recovery-reopen"):
+        # A separate ordinary process reads exactly the directory left by the earlier UI deferral.
+        data = scratch / phase.replace("-reopen", "-defer") / "workspace"
+        if not (data / "deferred-takes.json").is_file():
+            raise RuntimeError("The previous smoke phase did not complete deferral")
+        command = [exe, "--data-dir", data, "--no-shortcuts", "--no-tray"]
     else:
         data = directory / "workspace"
         data.mkdir()
         journal = data / f"capture-{TAKE}.ulc"
         original = fixture()
         journal.write_bytes(original)
-        # No engine or model; keep_history=false also disables the controller's device scan and capture path.
+        # With both retention switches off, this workspace can recover the fixture without scanning for input devices.
         (data / "settings.json").write_text(json.dumps({
             "onboarding_complete": True, "keep_history": False, "keep_audio": False, "auto_hud": False, "start_cue": False,
         }), encoding="utf-8")
-        (data / "ui-preferences.json").write_text(json.dumps({"appearance": phase}), encoding="utf-8")
+        (data / "ui-preferences.json").write_text(json.dumps({"appearance": phase.split("-", 1)[0]}), encoding="utf-8")
         command = [exe, "--data-dir", data, "--no-shortcuts", "--no-tray"]
     with child(command, desktop, directory, "application.log") as (app, pid):
         actual = win32process.GetModuleFileNameEx(app, 0)
@@ -496,6 +547,15 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         if list(data.glob("capture-*")) or any((data / "transcription-jobs").glob("*/job.json")):
             raise RuntimeError("Blocked recording produced a capture journal or speech job")
         print("No capture journal or speech job was created", flush=True)
+    elif "-recovery-" in phase:
+        journal = data / f"capture-{TAKE}.ulc"
+        if phase.endswith("-discard"):
+            if journal.exists():
+                raise RuntimeError("Discard left behind the disposable recovery take")
+        elif journal.read_bytes() != fixture():
+            raise RuntimeError("Deferral or ordinary relaunch changed the committed prefix")
+        if any((data / "transcription-jobs").glob("*/job.json")):
+            raise RuntimeError("Recovery without a model created a speech job")
     elif (
         phase != "probe"
         and not phase.startswith("launch-")
@@ -519,7 +579,8 @@ def main():
     mode.add_argument("--self-test", action="store_true", help="exercise isolation, pixel capture, OCR, targeted click and close on an owned WinForms probe")
     mode.add_argument("exe", nargs="?", type=Path)
     journey = parser.add_mutually_exclusive_group()
-    journey.add_argument("--recording-setup", action="store_true", help="exercise missing model and engine dialogs with an unavailable input")
+    journey.add_argument("--recording-setup", action="store_true", help="exercise the Audio routes and Storage setup dialogs without opening an input")
+    journey.add_argument("--relaunch-recovery", action="store_true", help="start from a committed synthetic journal; verify defer, ordinary relaunch, canceled Save and separate discard")
     journey.add_argument("--launch", action="store_true", help="verify normal and login launch with the default/disabled HUD and the no-tray workspace fallback")
     journey.add_argument("--storage-retention", action="store_true", help="verify the qualified M4A option and default WAV policy in both themes")
     journey.add_argument("--quit", action="store_true", help="verify the sidebar quit prompt, cancellation and confirmed exit in both themes")
@@ -527,7 +588,7 @@ def main():
     journey.add_argument("--stream-typing", action="store_true", help="verify that the live-typing option starts off and can be toggled in both themes")
     journey.add_argument("--advanced-normalization", action="store_true", help="verify the Advanced normalization control in both themes")
     args = parser.parse_args()
-    if args.self_test and any((args.recording_setup, args.launch, args.storage_retention, args.quit, args.hud_motion, args.stream_typing, args.advanced_normalization)):
+    if args.self_test and any((args.recording_setup, args.relaunch_recovery, args.launch, args.storage_retention, args.quit, args.hud_motion, args.stream_typing, args.advanced_normalization)):
         parser.error("this journey needs an app executable")
     exe = args.exe.resolve() if args.exe else None
     if exe and not exe.is_file():
@@ -555,6 +616,8 @@ def main():
         phases = ["probe"] if args.self_test else ["light", "dark"]
         if args.recording_setup:
             phases = ["light-setup", "dark-setup"]
+        if args.relaunch_recovery:
+            phases = ["light-recovery-defer", "light-recovery-reopen", "dark-recovery-discard"]
         if args.launch:
             phases = [f"launch-{kind}-{hud}" for kind in ("normal", "login") for hud in ("on", "off")]
         if args.storage_retention:
