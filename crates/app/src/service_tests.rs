@@ -1560,7 +1560,8 @@ fn import_cancel_is_job_bound_and_retry_is_explicit_across_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let (selection, _owner) = service::shutdown_tests::synthetic_selection(root);
-    Settings { engine: Some(selection.executable.clone()), model: Some(selection.model.clone()), ..Default::default() }.save(root).unwrap();
+    let settings = Settings { engine: Some(selection.executable.clone()), model: Some(selection.model.clone()), keep_history: true, ..Default::default() };
+    settings.save(root).unwrap();
     let mut sink = PcmSink::new(root, "import-fixture").unwrap();
     sink.accept(InputFormat { channels: 1, sample_rate: 16000 }, &[123; 32]).unwrap();
     sink.finish().unwrap();
@@ -1570,7 +1571,7 @@ fn import_cancel_is_job_bound_and_retry_is_explicit_across_reopen() {
     }
     let original = fs::read(&files[0]).unwrap();
     let store = JobStore::open(root).unwrap();
-    let jobs = files.each_ref().map(|path| store.enqueue_file(path, &selection).unwrap());
+    let jobs = files.each_ref().map(|path| store.enqueue_file_with_retention(path, &selection, settings.retention_policy()).unwrap());
     let [running, queued, sibling] = jobs.each_ref().map(|job| job.id.as_str());
 
     let session = Session::open(root);

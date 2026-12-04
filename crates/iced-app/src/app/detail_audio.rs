@@ -1,6 +1,6 @@
 use super::{App, Request, playback::{Playback, PlaybackFormat, PlaybackSelection, PlaybackSnapshot, PlaybackSource, PlaybackStatus}};
 use std::time::Duration;
-use utterlane_controller::service::PlaybackFile;
+use utterlane_controller::service::{PlaybackFile, PlaybackLoadError};
 use utterlane_desktop::{retention::AudioFormat, transcription::PlaybackTrack};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -131,12 +131,19 @@ impl App {
         }
     }
 
-    pub(super) fn detail_audio_ready(&mut self, id: &str, request: u64, result: Result<Vec<PlaybackFile>, String>) {
-        let Some(detail) = self.detail.as_ref().filter(|detail| detail.id == id) else { return };
+    pub(super) fn detail_audio_ready(&mut self, id: &str, request: u64, result: Result<Vec<PlaybackFile>, PlaybackLoadError>) {
+        let Some(detail) = self.detail.as_mut().filter(|detail| detail.id == id) else { return };
         let Some(preparation) = self.detail_audio.pending.take_if(|pending| pending.request == request) else { return };
         let files = match result {
             Ok(files) => files,
-            Err(error) => {
+            Err(PlaybackLoadError::OriginalUnavailable(error)) => {
+                if let Some(original) = detail.original.as_mut() {
+                    original.available = false;
+                }
+                self.detail_audio.notice = format!("Could not play the original: {error}");
+                return;
+            }
+            Err(PlaybackLoadError::Other(error)) => {
                 self.detail_audio.notice = format!("Audio unavailable: {error}");
                 return;
             }

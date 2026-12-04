@@ -67,6 +67,20 @@ pub struct PlaybackFile {
     pub duration: Option<Duration>,
 }
 
+#[cfg(any(test, feature = "workspace-ui"))]
+#[derive(Debug)]
+pub enum PlaybackLoadError {
+    OriginalUnavailable(String),
+    Other(String),
+}
+
+#[cfg(any(test, feature = "workspace-ui"))]
+impl From<io::Error> for PlaybackLoadError {
+    fn from(error: io::Error) -> Self {
+        Self::Other(error.to_string())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureOrigin {
     Home,
@@ -147,6 +161,8 @@ pub enum Request {
     CancelImport(String),
     Open(String),
     OpenQueued(String),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    OpenWorkspaceResult { id: String, queued: bool, request_id: u64 },
     CopyQueued(String),
     ExportQueued(String, PathBuf),
     /// Read the transcript from an explicit picker selection. The picker pastes only after it has closed.
@@ -293,12 +309,14 @@ pub enum Update {
         playback_tracks: Vec<transcription::PlaybackTrack>,
     },
     #[cfg(any(test, feature = "workspace-ui"))]
-    PlaybackReady { id: String, request: u64, result: Result<Vec<PlaybackFile>, String> },
+    PlaybackReady { id: String, request: u64, result: Result<Vec<PlaybackFile>, PlaybackLoadError> },
     #[cfg(any(test, feature = "workspace-ui"))]
     TranscriptDeleted { id: String, result: Result<(), String> },
     #[cfg(any(test, feature = "workspace-ui"))]
     ArchiveCapability(bool),
     QueuedDetail {
+        #[cfg(any(test, feature = "workspace-ui"))]
+        request_id: Option<u64>,
         #[cfg(any(test, feature = "workspace-ui"))]
         original: Option<OriginalFile>,
         #[cfg(any(test, feature = "workspace-ui"))]
@@ -361,6 +379,8 @@ pub enum Update {
         queue: Vec<Row>,
     },
     Detail {
+        #[cfg(any(test, feature = "workspace-ui"))]
+        request_id: Option<u64>,
         #[cfg(any(test, feature = "workspace-ui"))]
         original: Option<OriginalFile>,
         id: String,
@@ -766,7 +786,7 @@ pub(crate) fn run_with_platform(
     // No more ticks may dispatch queued ASR. Cancel probes, final recognition and speaker inference before joining; pending manifests and capture journals remain recoverable.
     service.recognition.cancel();
     for run in service.import_runs.values() {
-        run.cancel.cancel();
+        run.shutdown();
     }
     for request in std::mem::take(&mut service.job_speakers).into_values()
         .chain(service.label_queue.drain(..).map(|(_, request)| request))
@@ -792,7 +812,7 @@ pub(crate) fn run_with_platform(
     }
     service.worker_completions();
     for (id, worker) in std::mem::take(&mut service.running) {
-        let cancelled = service.import_runs.remove(&id).is_some_and(|run| run.user_cancelled);
+        let cancelled = service.import_runs.remove(&id).is_some_and(|run| run.cancelled());
         match worker.join() {
             Ok(Ok(result)) if !service.session_retries.contains_key(&id) => {
                 service.finish_transcription(id, result, false);
@@ -917,18 +937,19 @@ struct Service {
     searches: BTreeMap<u64, Weak<AtomicBool>>,
     waiting: VecDeque<String>,
     running: BTreeMap<String, JoinHandle<io::Result<transcription::JobResult>>>,
-    import_runs: BTreeMap<String, ImportRun>,
+    import_runs: BTreeMap<String, transcription::ImportAttempt>,
     live_jobs: BTreeSet<String>,
     background_paused: Arc<AtomicBool>,
     failures: BTreeMap<String, String>,
     helpers: Vec<JoinHandle<()>>,
     configuring: bool,
-    importing: Option<(RetentionPolicy, EngineSelection)>,
+    importing: Option<ImportSelection>,
 }
 
-struct ImportRun {
-    cancel: local_asr::Cancellation,
-    user_cancelled: bool,
+struct ImportSelection {
+    policy: RetentionPolicy,
+    engine: EngineSelection,
+    retried_after_start: BTreeSet<String>,
 }
 
 enum Capture {
@@ -1998,6 +2019,29 @@ impl Service {
             .map_err(|_| problem("History reader unavailable."))
     }
 
+    fn open_result(&mut self, id: String, queued: bool, request: Option<u64>) -> io::Result<()> {
+        if queued && self.delivery.joined_groups.contains_key(&id) {
+            let text = self.text_for_action(&id, true)?;
+            self.send(Update::QueuedDetail {
+                #[cfg(any(test, feature = "workspace-ui"))]
+                request_id: request,
+                #[cfg(any(test, feature = "workspace-ui"))]
+                original: None,
+                #[cfg(any(test, feature = "workspace-ui"))]
+                session_only: true,
+                id, title: "Joined takes".into(), info: "Joined delivery · available only in this session".into(), text,
+            });
+            return Ok(());
+        }
+        let title = if !queued && self.managed.get(&id).is_some_and(|s| !s.completed && !s.audio_tracks.is_empty()) {
+            format!("Live recording · {id}")
+        } else {
+            source_title(self.completed_job(&id)?)
+        };
+        let session_text = if queued { self.immediate.get(&id).cloned() } else { None };
+        self.read(ReadRequest::Open { id, title, queued, session_text, request })
+    }
+
     fn text_for_action(&self, id: &str, allow_immediate: bool) -> io::Result<String> {
         if allow_immediate && let Some(jobs) = self.delivery.joined_groups.get(id) {
             let mut joined = String::new();
@@ -2088,8 +2132,10 @@ impl Service {
                         (false, false) => "Completed · no retained result".into(),
                     },
                 }
-            } else if self.import_runs.get(id).is_some_and(|run| run.user_cancelled) {
+            } else if self.import_runs.get(id).is_some_and(|run| run.cancelled()) {
                 "Cancelling…".into()
+            } else if self.import_runs.get(id).is_some_and(|run| run.publishing()) {
+                "Saving result…".into()
             } else if job.import_cancelled {
                 "Cancelled · Retry to resume".into()
             } else if job.status == JobStatus::DamagedResult
@@ -2516,10 +2562,12 @@ impl Service {
         if !self.catalog.get(id).is_some_and(|job| matches!(job.source, JobSource::File(_))) {
             return;
         }
-        if let Some(run) = self.import_runs.get_mut(id) {
-            if !run.user_cancelled {
-                run.user_cancelled = true;
-                run.cancel.cancel();
+        if let Some(run) = self.import_runs.get(id) {
+            if !run.cancelled() {
+                run.cancel();
+                if run.publishing() {
+                    self.notice("This import is already saving its result.");
+                }
                 self.publish_catalog();
             }
         } else if let Some(index) = self.waiting.iter().position(|waiting| waiting == id) {
@@ -2945,7 +2993,7 @@ impl Service {
         }
         while let Some(id) = self.running.iter().find_map(|(id, worker)| worker.is_finished().then(|| id.clone())) {
             let w = self.running.remove(&id).expect("finished worker");
-            let cancelled_import = self.import_runs.remove(&id).is_some_and(|run| run.user_cancelled);
+            let cancelled_import = self.import_runs.remove(&id).is_some_and(|run| run.cancelled());
             let live = self.live_jobs.remove(&id);
             if live {
                 self.history_entries = None;
@@ -3011,13 +3059,13 @@ impl Service {
         ) {
             let retry_policy = self.retry_policies.remove(&id);
             let import = self.catalog.get(&id).filter(|job| matches!(job.source, JobSource::File(_)))
-                .map(|_| ImportRun { cancel: local_asr::Cancellation::default(), user_cancelled: false });
+                .map(|_| transcription::ImportAttempt::default());
             let started = Vocabulary::new(&self.settings.vocabulary)
                 .map_err(io::Error::other)
                 .and_then(|v| {
                     let mut store = self.store()?.clone();
                     if let Some(import) = &import {
-                        store = store.with_cancellation(import.cancel.clone());
+                        store = store.with_import_attempt(import.clone());
                     }
                     if let Some(SpeakerRequest::Automatic { live: Some(speaker), .. }) = self.job_speakers.get(&id) {
                         store = store.with_live_speaker_proof(speaker.proof());
@@ -3044,7 +3092,7 @@ impl Service {
                                 transcription::JobProgress::Caption(caption) => Update::HudCaption {
                                     id: take.clone(), caption,
                                 },
-                                transcription::JobProgress::MediaProcessed(_) => return,
+                                transcription::JobProgress::MediaProcessed(_) | transcription::JobProgress::Publishing => return,
                             };
                             let _ = ui.send(update);
                         });
@@ -3872,7 +3920,7 @@ impl Service {
                 let store = self.store()?.clone();
                 let policy = self.settings.retention_policy();
                 let tx = self.tx.clone();
-                self.importing = Some((policy, cfg.clone()));
+                self.importing = Some(ImportSelection { policy, engine: cfg.clone(), retried_after_start: BTreeSet::new() });
                 self.notice("Inspecting local audio files…");
                 self.helpers.push(thread::spawn(move || {
                     let mut queued = vec![];
@@ -3917,20 +3965,25 @@ impl Service {
                 }));
             }
             Request::Imported(result) => {
-                let Some((policy, cfg)) = self.importing.take() else { return Ok(()) };
+                let selection = self.importing.take();
                 let (jobs, mut skipped) = result?;
                 let mut count = 0;
                 for job in jobs {
                     let id = job.id.clone();
                     // Discovery can finish after a cancellation, retry or publication for the same job. The controller's newer state takes precedence.
                     let job = self.catalog.get(&id).cloned().unwrap_or(job);
-                    if self.busy(&id) || job.status == JobStatus::Completed {
+                    if self.busy(&id) || job.status == JobStatus::Completed
+                        || selection.as_ref().is_some_and(|s| s.retried_after_start.contains(&id))
+                    {
                         continue;
                     }
                     let title = source_title(&job);
+                    let cfg = selection.as_ref().map_or_else(|| job.selection.clone(), |s| s.engine.clone());
                     match self.queue(job, &cfg) {
                         Ok(()) => {
-                            self.retry_policies.insert(id, policy);
+                            if let Some(selection) = &selection {
+                                self.retry_policies.insert(id, selection.policy);
+                            }
                             count += 1;
                         }
                         Err(error) => skipped.push(format!("{title}: {error}")),
@@ -3945,24 +3998,9 @@ impl Service {
                 self.notice(notice);
             }
             Request::CancelImport(id) => self.cancel_import(&id),
-            Request::Open(id) | Request::OpenQueued(id) => {
-                if queued_result && self.delivery.joined_groups.contains_key(&id) {
-                    let text = self.text_for_action(&id, true)?;
-                    self.send(Update::QueuedDetail {
-                        #[cfg(any(test, feature = "workspace-ui"))]
-                        original: None,
-                        #[cfg(any(test, feature = "workspace-ui"))]
-                        session_only: true,
-                        id, title: "Joined takes".into(), info: "Joined delivery · available only in this session".into(), text
-                    });
-                    return Ok(());
-                }
-                let title = if !queued_result && self.managed.get(&id).is_some_and(|s| !s.completed && !s.audio_tracks.is_empty()) {
-                    format!("Live recording · {id}")
-                } else { source_title(self.completed_job(&id)?) };
-                let session_text = if queued_result { self.immediate.get(&id).cloned() } else { None };
-                self.read(ReadRequest::Open { id, title, queued: queued_result, session_text })?;
-            }
+            Request::Open(id) | Request::OpenQueued(id) => self.open_result(id, queued_result, None)?,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            Request::OpenWorkspaceResult { id, queued, request_id } => self.open_result(id, queued, Some(request_id))?,
             Request::PickTranscript { request_id, id } => {
                 // Even a missing result must release this particular pending picker action, not a later one for the same job.
                 if let Err(e) = self.completed_job(&id).and_then(|_| {
@@ -4040,7 +4078,7 @@ impl Service {
                 let store = match self.store() {
                     Ok(store) => store.clone(),
                     Err(error) => {
-                        self.send(Update::PlaybackReady { id, request, result: Err(error.to_string()) });
+                        self.send(Update::PlaybackReady { id, request, result: Err(error.into()) });
                         return Ok(());
                     }
                 };
@@ -4048,14 +4086,13 @@ impl Service {
                 let ui = self.ui.clone();
                 let selected = id.clone();
                 match thread::Builder::new().name("utterlane-playback-files".into()).spawn(move || {
-                    let result = history::playback_files(&root, &store, &selected, track, &cancel)
-                        .map_err(|error| error.to_string());
+                    let result = history::playback_files(&root, &store, &selected, track, &cancel);
                     if cancel.check().is_ok() {
                         let _ = ui.send(Update::PlaybackReady { id: selected, request, result });
                     }
                 }) {
                     Ok(worker) => self.helpers.push(worker),
-                    Err(error) => self.send(Update::PlaybackReady { id, request, result: Err(error.to_string()) }),
+                    Err(error) => self.send(Update::PlaybackReady { id, request, result: Err(error.into()) }),
                 }
             }
             #[cfg(any(test, feature = "workspace-ui"))]
@@ -4121,6 +4158,9 @@ impl Service {
                     .ok_or_else(|| problem("Choose a compatible local model to retry."))?;
                 self.queue_job(job, &cfg, true)?;
                 if self.waiting.contains(&id) {
+                    if let Some(selection) = &mut self.importing {
+                        selection.retried_after_start.insert(id.clone());
+                    }
                     self.retry_policies.insert(id, self.settings.retention_policy());
                 }
                 self.publish_catalog();

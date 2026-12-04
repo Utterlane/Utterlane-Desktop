@@ -67,6 +67,8 @@ pub enum JobSource {
 }
 
 mod import_path;
+mod import_attempt;
+pub use import_attempt::ImportAttempt;
 
 /// File decoding may have an exact decoder total or only a count of audio already processed.
 #[derive(Clone, Eq, PartialEq)]
@@ -74,6 +76,7 @@ pub enum JobProgress {
     Decoder(DecodeProgress),
     MediaProcessed(Duration),
     Caption(String),
+    Publishing,
 }
 
 impl std::fmt::Debug for JobProgress {
@@ -82,6 +85,7 @@ impl std::fmt::Debug for JobProgress {
             Self::Decoder(progress) => formatter.debug_tuple("Decoder").field(progress).finish(),
             Self::MediaProcessed(time) => formatter.debug_tuple("MediaProcessed").field(time).finish(),
             Self::Caption(_) => formatter.write_str("Caption(<redacted>)"),
+            Self::Publishing => formatter.write_str("Publishing"),
         }
     }
 }
@@ -643,6 +647,7 @@ pub struct JobStore {
     root: PathBuf,
     jobs: PathBuf,
     cancellation: Cancellation,
+    import_attempt: Option<ImportAttempt>,
     background_gate: Option<(Arc<AtomicBool>, bool)>,
     speaker_proof: Option<crate::live_speakers::LiveSpeakerProof>,
 }
@@ -667,6 +672,7 @@ impl JobStore {
             root,
             jobs,
             cancellation: Cancellation::default(),
+            import_attempt: None,
             background_gate: None,
             speaker_proof: None,
         })
@@ -675,6 +681,12 @@ impl JobStore {
     /// Bind recognition started through this store and its clones to the owning controller's lifetime. Independent store handles remain independent.
     pub fn with_cancellation(mut self, cancellation: Cancellation) -> Self {
         self.cancellation = cancellation;
+        self
+    }
+
+    pub fn with_import_attempt(mut self, attempt: ImportAttempt) -> Self {
+        self.cancellation = attempt.recognition.clone();
+        self.import_attempt = Some(attempt);
         self
     }
 
@@ -1405,6 +1417,12 @@ impl JobStore {
             recovery_warning,
         };
         if session_model.is_some() { return Ok(result); }
+        if let Some(attempt) = &self.import_attempt {
+            attempt.begin_publication()?;
+            if let Some(observe) = progress {
+                observe(JobProgress::Publishing);
+            }
+        }
         if let Some(version) = damaged {
             replace_damaged_result(&dir, version, &result)?;
         } else if let Some(policy) = manifest.retention {
@@ -2275,6 +2293,7 @@ pub fn run_command(
             let mut existing = jobs.pending_imports()?;
             for file in discovered.files {
                 let queued = match existing.remove(&file) {
+                    Some(job) if job.import_cancelled => Err(invalid("This import was cancelled. Use Retry on the job in the workspace.")),
                     Some(job) => current_selection_for_retry(&jobs, job, settings),
                     None => selection().and_then(|config| {
                         jobs.enqueue_discovered_with_retention(
@@ -2332,7 +2351,7 @@ fn current_selection_for_retry(jobs: &JobStore, job: Job, settings: &Settings) -
         && let (Some(executable), Some(model)) = (settings.speech_engine(), &settings.model)
         && (executable != job.selection.executable || model != &job.selection.model)
     {
-        let selected = jobs.reselect(
+        return jobs.reselect(
             &job.id,
             &EngineSelection {
                 executable,
@@ -2340,8 +2359,7 @@ fn current_selection_for_retry(jobs: &JobStore, job: Job, settings: &Settings) -
                 language: job.selection.language.clone(),
                 resources: Default::default(),
             },
-        )?;
-        return if selected.import_cancelled { jobs.set_import_cancelled(&selected.id, false) } else { Ok(selected) };
+        );
     }
-    if job.import_cancelled { jobs.set_import_cancelled(&job.id, false) } else { Ok(job) }
+    Ok(job)
 }

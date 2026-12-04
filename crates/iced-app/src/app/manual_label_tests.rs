@@ -66,11 +66,22 @@ fn check_import_detail_path(filename: std::ffi::OsString) {
             assert!(
                 iced::futures::executor::block_on(original::open(stale.reference.clone())).is_err()
             );
+            app.detail_audio_action(detail_audio::Action::Play(detail_audio::Source::Imported));
+            loop {
+                let event = app.runtime.as_ref().unwrap().updates.recv_timeout(Duration::from_secs(5)).unwrap();
+                let playback = matches!(&event, Update::PlaybackReady { id, .. } if id == &job.id);
+                let _ = app.service_event(event);
+                if playback {
+                    break;
+                }
+            }
+            assert!(!app.detail.as_ref().unwrap().original.as_ref().unwrap().available);
+            assert_eq!(app.detail.as_ref().unwrap().text, "Synthetic words.");
         }
         if phase == 2 {
             std::fs::copy(external.path().join("moved.wav"), &source).unwrap();
         }
-        app.send(Request::Open(job.id.clone()));
+        app.open_result(job.id.clone(), false);
         loop {
             let event = app
                 .runtime
@@ -108,7 +119,9 @@ fn result_detail_keeps_the_playback_sources_after_deleting_text() {
         root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
     });
     let id = "take-meeting-4";
+    app.open_result(id.into(), false);
     let _ = app.service_event(Update::Detail {
+        request_id: Some(app.sequence),
         original: None, id: id.into(), title: "Meeting".into(), info: String::new(), text: "Saved words.".into(),
     });
     let _ = app.service_event(Update::HistoryAudio {
@@ -153,7 +166,10 @@ fn manual_label_button_uses_controller_retries_and_ignores_clicks_during_quit() 
     });
     let id = "take-meeting-test".to_string();
     app.speaker_model = Some(file.path().to_owned());
+    app.open_result(id.clone(), false);
+    assert!(matches!(requests.try_recv(), Ok(Request::OpenWorkspaceResult { id: job, .. }) if job == id));
     let _ = app.service_event(Update::Detail {
+        request_id: Some(app.sequence),
         original: None,
         id: id.clone(),
         title: "Meeting".into(),

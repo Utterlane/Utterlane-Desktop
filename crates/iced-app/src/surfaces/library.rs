@@ -587,6 +587,7 @@ pub fn imports(app: &App) -> Element<'_, Message> {
         }
         count += 1;
         cancelling |= stage == "Cancelling…";
+        let publishing = stage == "Saving result…" || matches!(app.import_progress.get(id), Some(JobProgress::Publishing));
         let action = if stage.starts_with("Completed") {
             command(
                 "Open result",
@@ -594,7 +595,7 @@ pub fn imports(app: &App) -> Element<'_, Message> {
                 (stage != "Completed · no retained result")
                     .then(|| Message::OpenQueued(id.clone())),
             )
-        } else if matches!(stage.as_str(), "Queued" | "Transcribing locally" | "Yielding to live transcription") {
+        } else if !publishing && matches!(stage.as_str(), "Queued" | "Transcribing locally" | "Yielding to live transcription") {
             command("Cancel", WorkspaceLook::Command, Some(Message::CancelImport(id.clone())))
         } else if stage.starts_with("Pending") || stage.starts_with("Cancelled") {
             command(
@@ -607,11 +608,11 @@ pub fn imports(app: &App) -> Element<'_, Message> {
         };
         let mut description = column![
             strong(name.as_str(), 15.).wrapping(text::Wrapping::WordOrGlyph),
-            muted(queue_stage(stage)).size(13)
+            muted(if publishing { "Saving result…" } else { queue_stage(stage) }).size(13)
         ]
         .width(Fill)
         .spacing(4);
-        if matches!(stage.as_str(), "Transcribing locally" | "Yielding to live transcription") {
+        if !publishing && matches!(stage.as_str(), "Transcribing locally" | "Yielding to live transcription") {
             description = match app.import_progress.get(id) {
                 Some(JobProgress::Decoder(sample)) => {
                     let fraction = sample.completed as f64 / sample.total as f64;
@@ -632,7 +633,7 @@ pub fn imports(app: &App) -> Element<'_, Message> {
                         seconds % 60
                     )).size(12))
                 }
-                None | Some(JobProgress::Caption(_)) => description.push(muted("Progress unavailable").size(12)),
+                None | Some(JobProgress::Caption(_) | JobProgress::Publishing) => description.push(muted("Progress unavailable").size(12)),
             };
         }
         jobs = jobs.push(divider()).push(
