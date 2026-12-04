@@ -1,4 +1,4 @@
-//! App-owned v1 session state. The transport supplies the broker identity, and the UI supplies bounded presentation data and fixed intents.
+//! Shared Wayland HUD v1 state. The transport supplies the broker identity, and the UI supplies bounded presentation data and fixed intents.
 use std::{
     collections::VecDeque,
     sync::{
@@ -10,6 +10,7 @@ use std::{
 
 #[cfg(target_os = "linux")]
 pub use crate::linux_portal::gnome::{DisplayIdentity, Publisher};
+pub mod layer_host;
 #[cfg(test)]
 mod tests;
 pub(crate) mod wire;
@@ -19,6 +20,8 @@ pub(crate) const SHELL: &str = "org.gnome.Shell";
 pub(crate) const CAPABILITY: &str = "gnome-shell-hud";
 const KDE_CAPABILITY: &str = "kde-plasma-layer-shell";
 const KDE_DISPLAY_CAPABILITY: &str = "kde-verified-wayland-peer";
+const WLROOTS_CAPABILITY: &str = "wlroots-layer-shell";
+const WLROOTS_DISPLAY_CAPABILITY: &str = "wlroots-verified-wayland-peer";
 const MAX_COUNTER: u64 = (1 << 53) - 1;
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -26,6 +29,7 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
 pub enum Renderer {
     Gnome,
     Kde,
+    Wlroots,
 }
 
 impl Renderer {
@@ -59,13 +63,22 @@ impl Renderer {
         match self {
             Self::Gnome => CAPABILITY,
             Self::Kde => KDE_CAPABILITY,
+            Self::Wlroots => WLROOTS_CAPABILITY,
+        }
+    }
+
+    fn display_capability(self) -> Option<&'static str> {
+        match self {
+            Self::Gnome => None,
+            Self::Kde => Some(KDE_DISPLAY_CAPABILITY),
+            Self::Wlroots => Some(WLROOTS_DISPLAY_CAPABILITY),
         }
     }
 
     pub(crate) fn renderer_name(self, unique: &str) -> &str {
         match self {
             Self::Gnome => SHELL,
-            Self::Kde => unique,
+            Self::Kde | Self::Wlroots => unique,
         }
     }
 }
@@ -82,7 +95,7 @@ pub(crate) trait Identity {
     fn compositor(&self) -> Option<Credentials>;
     fn approved_shell(&self, pid: u32) -> bool;
     fn paired_extension(&self, owner: &str) -> bool;
-    fn launched_kde(&self, sender: &str, credential: Credentials) -> bool;
+    fn launched_helper(&self, renderer: Renderer, sender: &str, credential: Credentials) -> bool;
 }
 
 pub(crate) struct KdePeer(String);
@@ -133,7 +146,7 @@ pub(crate) fn attest(
                 && identity.approved_shell(peer.pid)
                 && identity.paired_extension(sender)
         }
-        Renderer::Kde => identity.launched_kde(sender, peer),
+        Renderer::Kde | Renderer::Wlroots => identity.launched_helper(renderer, sender, peer),
     };
     // Reconfirm after consulting the external process and installed files.
     verified
@@ -141,7 +154,7 @@ pub(crate) fn attest(
         && owns_names()
         && match renderer {
             Renderer::Gnome => identity.approved_shell(peer.pid),
-            Renderer::Kde => identity.launched_kde(sender, peer),
+            Renderer::Kde | Renderer::Wlroots => identity.launched_helper(renderer, sender, peer),
         }
 }
 
@@ -345,8 +358,10 @@ impl Endpoint {
     ) -> bool {
         if request.version != (1, 0)
             || !request.capabilities.contains(&self.renderer.capability())
-            || (self.renderer == Renderer::Kde
-                && !request.capabilities.contains(&KDE_DISPLAY_CAPABILITY))
+            || self
+                .renderer
+                .display_capability()
+                .is_some_and(|capability| !request.capabilities.contains(&capability))
             || !attest(identity, self.renderer, request.publisher, request.sender)
         {
             return false;
@@ -517,7 +532,7 @@ impl Endpoint {
     }
 
     pub fn notification_deadline(&self) -> Option<Instant> {
-        (self.renderer == Renderer::Kde).then_some(())?;
+        self.renderer.display_capability()?;
         Some(self.session.as_ref()?.notified? + CONFIRM_TIMEOUT)
     }
 

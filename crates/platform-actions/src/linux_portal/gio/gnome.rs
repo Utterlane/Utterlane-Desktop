@@ -111,6 +111,12 @@ impl Publisher {
         + 'static,
         events: impl Fn(Event) -> bool + Send + 'static,
     ) -> io::Result<Self> {
+        if renderer == Renderer::Wlroots {
+            // The common endpoint understands the W5 lane, but only a verified native launcher can admit a W5 peer.
+            return Err(unsupported(
+                "The wlroots floating component is unavailable in this build",
+            ));
+        }
         let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")
             .map_err(|_| unsupported("No local HUD session bus"))?;
         if !local_session(&address) {
@@ -323,11 +329,12 @@ impl Identity for Broker<'_> {
         .is_some()
     }
 
-    fn launched_kde(&self, sender: &str, credential: Credentials) -> bool {
-        self.kde
-            .borrow_mut()
-            .as_mut()
-            .is_some_and(|launcher| launcher.authorizes(sender, credential))
+    fn launched_helper(&self, renderer: Renderer, sender: &str, credential: Credentials) -> bool {
+        renderer == Renderer::Kde
+            && self.kde
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|launcher| launcher.authorizes(sender, credential))
     }
 }
 
