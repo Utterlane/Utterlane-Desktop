@@ -18,6 +18,7 @@ pub(crate) const NAME: &str = "io.github.lrq3000.Utterlane.Hud1";
 pub(crate) const SHELL: &str = "org.gnome.Shell";
 pub(crate) const CAPABILITY: &str = "gnome-shell-hud";
 const KDE_CAPABILITY: &str = "kde-plasma-layer-shell";
+const KDE_DISPLAY_CAPABILITY: &str = "kde-verified-wayland-peer";
 const MAX_COUNTER: u64 = (1 << 53) - 1;
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -344,6 +345,8 @@ impl Endpoint {
     ) -> bool {
         if request.version != (1, 0)
             || !request.capabilities.contains(&self.renderer.capability())
+            || (self.renderer == Renderer::Kde
+                && !request.capabilities.contains(&KDE_DISPLAY_CAPABILITY))
             || !attest(identity, self.renderer, request.publisher, request.sender)
         {
             return false;

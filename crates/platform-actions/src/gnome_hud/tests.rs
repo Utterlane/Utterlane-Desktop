@@ -106,8 +106,10 @@ fn kde_opens_only_for_the_challenged_live_child_on_the_publisher_bus() {
         "render-ready-frames",
         "typed-commands",
         "kde-plasma-layer-shell",
+        "kde-verified-wayland-peer",
     ];
     assert!(!open(&mut endpoint, &bus, ":1.42", &[CAPABILITY], "shell"));
+    assert!(!open(&mut endpoint, &bus, ":1.42", &caps[..3], "old-host"));
     assert!(!open(&mut endpoint, &bus, ":1.43", caps, "look-alike"));
     bus.replaced.set(true);
     assert!(!open(&mut endpoint, &bus, ":1.42", caps, "old-child"));
@@ -180,7 +182,7 @@ fn kde_requires_a_mapped_view_for_keyboard_and_commands() {
             publisher: ":1.9",
             sender: ":1.42",
             version: (1, 0),
-            capabilities: &["kde-plasma-layer-shell"]
+            capabilities: &["kde-plasma-layer-shell", "kde-verified-wayland-peer"]
         },
         &bus,
         "token".into(),

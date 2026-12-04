@@ -17,7 +17,7 @@ The host uses the W6 `Hud1` signatures (W6 `0a6e227`) for the accepted W5 semant
 
 | App-owned method / signal | Proposed D-Bus signature and meaning |
 | --- | --- |
-| `Open` | `(uuas) → (sa{sv})`: major/minor, capabilities → opaque session token and initial Snapshot. W7 sends `1, 0, ["render-ready-frames", "typed-commands", "kde-plasma-layer-shell"]`. |
+| `Open` | `(uuas) → (sa{sv})`: major/minor, capabilities → opaque session token and initial Snapshot. W7 sends `1, 0, ["render-ready-frames", "typed-commands", "kde-plasma-layer-shell"]`. In the Desktop pairing it also sends the required `kde-verified-wayland-peer` after matching the two compositor connections. |
 | `Changed` | `(s)`: directed to the bound unique peer with its session token only, at most one outstanding notification. |
 | `Read` | `(stt) → (a{sv}a{sv})`: token, last state revision and frame sequence → changed Snapshot and Frame (empty map means unchanged). Acknowledge and re-arm atomically with reading the latest values; client has one read in flight and remembers a notification arriving during that read. |
 | `ReportView` | `(sbubbst) → ()`: token, actual mapped/exposed, logical meter width, hover, gesture/menu hold, keyboard status and request serial. Report changes only. |

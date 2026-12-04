@@ -108,19 +108,18 @@ bool matchesParent(const QDBusConnection &bus, const Bootstrap &parent) {
     return pid.isValid() && uid.isValid() && pid.value() == parent.pid && uid.value() == getuid();
 }
 
-uint32_t layerShellVersion(QGuiApplication &app) {
+uint32_t layerShellVersion(QGuiApplication &app, const QByteArray &expectedCompositor) {
 #if QT_CONFIG(wayland)
     const auto *native = app.nativeInterface<QNativeInterface::QWaylandApplication>();
     auto *display = native ? native->display() : nullptr;
     if (!display)
         return 0;
     // The real launcher supplies the credentials from Iced's live Wayland socket. The synthetic fixture deliberately has no app display to match.
-    const auto expected = qgetenv("UTTERLANE_HUD_COMPOSITOR");
-    if (!expected.isEmpty()) {
+    if (!expectedCompositor.isEmpty()) {
         struct ucred peer {};
         socklen_t size = sizeof(peer);
         if (getsockopt(wl_display_get_fd(display), SOL_SOCKET, SO_PEERCRED, &peer, &size) != 0 ||
-            expected != QByteArray::number(peer.pid) + ':' + QByteArray::number(peer.uid))
+            expectedCompositor != QByteArray::number(peer.pid) + ':' + QByteArray::number(peer.uid))
             return 0;
     }
     uint32_t version = 0;
@@ -144,6 +143,7 @@ uint32_t layerShellVersion(QGuiApplication &app) {
     return version;
 #else
     Q_UNUSED(app);
+    Q_UNUSED(expectedCompositor);
     return 0;
 #endif
 }
@@ -191,7 +191,7 @@ public:
         });
     }
 
-    bool start() {
+    bool start(const QStringList &capabilities) {
         if (!files_.addPath(marker_) || !files_.addPath(directory_) ||
             !files_.addPath(QFileInfo(directory_).absolutePath()) || admission(marker_) != admission_)
             return false;
@@ -219,7 +219,7 @@ public:
             return false;
 
         auto *watch = new QDBusPendingCallWatcher(bus_.asyncCall(
-            request("Open", {uint(1), uint(0), wire::capabilities}), busTimeoutMs), this);
+            request("Open", {uint(1), uint(0), capabilities}), busTimeoutMs), this);
         connect(watch, &QDBusPendingCallWatcher::finished, this, [this, watch] {
             const QDBusPendingReply<QString, QVariantMap> reply = *watch;
             watch->deleteLater();
@@ -607,7 +607,8 @@ int main(int argc, char **argv) {
     app.setQuitOnLastWindowClosed(false);
     const QString directory = QCoreApplication::applicationDirPath();
     const QByteArray generation = admission(directory + "/enabled");
-    const uint32_t protocol = app.platformName() == "wayland" ? layerShellVersion(app) : 0;
+    const auto expectedCompositor = qgetenv("UTTERLANE_HUD_COMPOSITOR");
+    const uint32_t protocol = app.platformName() == "wayland" ? layerShellVersion(app, expectedCompositor) : 0;
     const auto bus = QDBusConnection::sessionBus();
     if (generation.isEmpty() || !protocol || !bus.isConnected() || !matchesParent(bus, *parent)) {
         qCritical("W7: component disabled or native surface / app identity unavailable");
@@ -619,7 +620,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     Host host(bus, *parent, directory, generation, protocol >= 4);
-    if (!host.start()) {
+    auto capabilities = wire::capabilities;
+    if (!expectedCompositor.isEmpty())
+        capabilities.append("kde-verified-wayland-peer");
+    if (!host.start(capabilities)) {
         qCritical("W7: QML, screen-lock capability or session setup unavailable");
         return 1;
     }
