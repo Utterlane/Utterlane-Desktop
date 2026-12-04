@@ -25,10 +25,12 @@ fn diagnostics_report_excludes_private_event_payloads_and_keeps_the_reviewed_sna
         panic!("expected a reviewed report")
     };
     assert!(first.contains("Import #1") && first.contains("ERROR") && !first.contains("Private"));
-    prefs.record_transfer(TransferStage::Transferring);
-    prefs.record_transfer(TransferStage::Transferring);
-    prefs.record_transfer(TransferStage::Verifying);
-    prefs.record_transfer(TransferStage::Completed);
+    prefs.record_transfer(TransferStage::Preparing);
+    prefs.record_model_progress(crate::models::Progress::Transferring { bytes: 1, total: 3 });
+    prefs.record_model_progress(crate::models::Progress::Transferring { bytes: 3, total: 3 });
+    prefs.record_model_progress(crate::models::Progress::Verifying);
+    prefs.record_transfer(TransferStage::CheckingCompatibility);
+    prefs.record_transfer(TransferStage::Selected);
     prefs
         .update(
             Message::ReadDiagnostics(text_editor::Action::Edit(text_editor::Edit::Paste(
@@ -64,7 +66,8 @@ fn diagnostics_report_excludes_private_event_payloads_and_keeps_the_reviewed_sna
         panic!("expected refreshed report")
     };
     assert_eq!(latest.matches("Transferring model").count(), 1);
-    assert!(latest.contains("Verifying model") && latest.contains("Model setup completed"));
+    assert!(latest.contains("Verifying model") && latest.contains("Selection saved"));
+    assert!(latest.contains("Checking speech compatibility"));
     prefs.show(Section::General);
     assert!(
         prefs
@@ -631,12 +634,14 @@ fn model_setup_blocks_new_choices_until_the_controller_replies() {
     let root = Path::new(".");
     let mut prefs = Preferences::default();
     prefs.observe(&options(true, &[]));
-    prefs.record_transfer(TransferStage::Started);
+    prefs.record_transfer(TransferStage::Preparing);
     for action in [Message::PickModel, Message::PickEngine, Message::UseBundledEngine] {
         assert!(matches!(prefs.update(action, root).unwrap(), Effect::None));
     }
+    prefs.record_transfer(TransferStage::CheckingCompatibility);
     prefs.observe(&Update::SpeechModelSelectionFinished { applied: false });
-    prefs.record_transfer(TransferStage::Verifying); // A queued local status must not relock the controls.
+    prefs.record_model_progress(crate::models::Progress::Verifying); // A queued local status must not relock the controls or hide the result.
+    assert_eq!(prefs.model_stage, Some(TransferStage::Failed));
     assert!(matches!(prefs.update(Message::PickModel, root).unwrap(), Effect::PickModel));
     assert!(matches!(prefs.update(Message::PickEngine, root).unwrap(), Effect::PickEngine));
 }

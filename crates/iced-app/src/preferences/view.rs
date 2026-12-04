@@ -583,6 +583,7 @@ impl Preferences {
             "Choose local speaker model…", Message::PickSpeakerModel, self.model_controls_enabled(),
         ));
         column![
+            self.model_setup_status(),
             card("Speech models", speech),
             card("Multi-speaker diarization", speaker),
             card(
@@ -653,7 +654,27 @@ impl Preferences {
     }
 
     fn model_controls_enabled(&self) -> bool {
-        self.writable == Some(true) && !self.model_busy
+        self.writable == Some(true) && !self.model_selection_busy()
+    }
+
+    fn model_setup_status(&self) -> Pane<'_> {
+        let label = match self.model_stage {
+            None => return space().height(0).into(),
+            Some(TransferStage::Preparing) => "Preparing local model setup…",
+            Some(TransferStage::Transferring) => {
+                if let Some((bytes, total)) = self.model_bytes {
+                    return hint(format!("Transferring model · {} of {}", model_size(bytes), model_size(total)));
+                }
+                "Transferring model…"
+            }
+            Some(TransferStage::Verifying) => "Verifying the model file…",
+            Some(TransferStage::CheckingCompatibility) => "Checking the selection with the local CrispASR configuration…",
+            Some(TransferStage::AwaitingDownload) => "No verified local copy. Download confirmation is required.",
+            Some(TransferStage::Selected) => "Selection saved for future work.",
+            Some(TransferStage::Canceled) => "Model setup canceled before transfer.",
+            Some(TransferStage::Failed) => "Setup failed. The previous selection is unchanged.",
+        };
+        hint(label)
     }
 
     fn engine(&self) -> Pane<'_> {
@@ -686,6 +707,9 @@ impl Preferences {
                 "This build has no bundled CrispASR. Choose a trusted external executable to enable recognition."
             }
             Some(true) if self.model.is_none() => "Choose a speech model in Models.",
+            Some(true) if self.speech_pair_checked => {
+                "Compatibility checked for the saved engine and model. The decoder loads when needed."
+            }
             Some(true) => "An engine and speech model are selected. The decoder loads when needed.",
         };
         let path = self
@@ -699,6 +723,7 @@ impl Preferences {
             "Local CrispASR engine",
             column![
                 hint(selection),
+                self.model_setup_status(),
                 hint("The bundled resident decoder can reuse one loaded model for live speech. Parallel imports use separate workers."),
                 heading("Executable", 14),
                 text(path).size(14),
@@ -714,7 +739,7 @@ impl Preferences {
                 heading("CrispASR processors per decode", 14),
                 self.speech_resource_control(false),
                 hint("Auto uses CrispASR’s defaults. More than one processor uses CrispASR’s CLI and may load additional model copies; this is separate from parallel file jobs."),
-                heading("Live recognition", 14),
+                heading("Active take decoder", 14),
                 hint(if self.live_status.is_empty() {
                     "No live decoder status reported."
                 } else {

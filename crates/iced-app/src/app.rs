@@ -581,11 +581,10 @@ pub enum Message {
     Error(String),
     LabelSpeakers(String),
     LabelsReady(String, Result<Vec<local_asr::SpeakerSegment>, String>),
-    ModelProgress(models::Progress),
-    ModelDone(ModelTarget, Result<Option<PathBuf>, String>),
-    ModelDownloadOffered(String, window::Id),
+    ModelWorkFinished,
     LocalModelPicked(window::Id, Option<models::LocalModel>),
     SettingsPickFinished(window::Id, Option<String>),
+    EnginePicked(window::Id, Option<PathBuf>),
 }
 
 #[derive(Default)]
@@ -809,11 +808,10 @@ enum ModelAction {
     Import(models::LocalModel, models::Storage),
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum ModelTarget {
-    Speech,
-    CheckingCopiedSpeech,
-    Speaker,
+enum ModelTransfer {
+    Progress(models::Progress),
+    Finished(io::Result<models::AcquiredModel>),
+    OfferDownload(String, window::Id),
 }
 
 #[derive(Clone, Debug)]
@@ -901,7 +899,7 @@ pub struct App {
     reminder_client: Option<platform_actions::reminders::Client>,
     pub platform_notice: String,
     pub shortcut_notice: String,
-    transfer: Option<Receiver<models::Progress>>,
+    transfer: Option<Receiver<ModelTransfer>>,
     model_picker: Option<(window::Id, &'static str)>,
     settings_picker: Option<(window::Id, &'static str)>,
     model_invoker: Option<iced::widget::Id>,
@@ -2391,15 +2389,12 @@ impl App {
                 self.prefs.reminder_result(sequence, outcome);
             }
         }
-        let progress = self.transfer.as_ref().and_then(|rx| rx.try_iter().last());
-        if let Some(p) = progress {
-            let _ = self.update(Message::ModelProgress(p));
-        }
+        let transfer = self.poll_model_transfer();
         let Some(runtime) = &self.runtime else {
             #[cfg(target_os = "macos")]
-            return Task::batch(self.mac_panel_updates());
+            return Task::batch(self.mac_panel_updates()).chain(transfer);
             #[cfg(not(target_os = "macos"))]
-            return self.sync_hud();
+            return self.sync_hud().chain(transfer);
         };
         let mut updates = Vec::new();
         let mut finished = false;
@@ -2435,14 +2430,16 @@ impl App {
             self.import_progress.clear();
             self.workspace.notice =
                 "Workspace service stopped. Reopen to inspect saved audio.".into();
+            self.prefs.service_stopped();
             #[cfg(target_os = "linux")]
             self.gnome_hud.workspace_closed();
             #[cfg(target_os = "macos")]
-            return Task::batch(self.mac_panel_updates());
+            return Task::batch(self.mac_panel_updates()).chain(transfer);
             #[cfg(not(target_os = "macos"))]
-            return self.sync_hud();
+            return self.sync_hud().chain(transfer);
         }
         let mut tasks: Vec<_> = updates.into_iter().map(|u| self.service_event(u)).collect();
+        tasks.push(transfer);
         tasks.extend(intents.into_iter().map(|i| self.platform_event(i)));
         #[cfg(target_os = "macos")]
         tasks.extend(self.mac_panel_updates());
@@ -2503,6 +2500,16 @@ impl App {
         settings: Option<window::Id>,
         dialog: rfd::AsyncFileDialog,
     ) -> Task<Message> {
+        if matches!(kind, Pick::Engine) {
+            let Some(settings) = settings else { return Task::none() };
+            let dialog = dialog.set_title("Choose trusted local CrispASR executable");
+            #[cfg(windows)]
+            let dialog = dialog.add_filter("Executable", &["exe"]);
+            return Task::perform(
+                async move { dialog.pick_file().await.map(|file| file.path().to_owned()) },
+                move |path| Message::EnginePicked(settings, path),
+            );
+        }
         Task::perform(
             async move {
                 let request = match kind {
@@ -2582,12 +2589,7 @@ impl App {
                             .to_owned();
                         Request::CapturePreference(service::capture_preferences::CapturePreference::CueFile(kind, Some(path)))
                     }
-                    Pick::Engine => {
-                        let dialog = dialog.set_title("Choose trusted local CrispASR executable");
-                        #[cfg(windows)]
-                        let dialog = dialog.add_filter("Executable", &["exe"]);
-                        Request::SelectEngine(Some(dialog.pick_file().await?.path().into()))
-                    }
+                    Pick::Engine => unreachable!("engine selection uses a controller acknowledgment"),
                 };
                 tx.send(request).err().map(|_| {
                     "Workspace service stopped before the selection could be used.".to_owned()
@@ -2659,48 +2661,92 @@ impl App {
 
     fn model_task(&mut self, action: ModelAction) -> Task<Message> {
         if self.transfer.is_some() || self.model_picker.is_some() || self.prefs.choosing_model_storage()
-            || self.prefs.model_selection_busy()
+            || self.prefs.model_selection_busy() || self.settings_picker.is_some()
+            || self.runtime.is_none() || self.quitting
         {
             return Task::none();
         }
-        let Some(runtime) = &self.runtime else { return Task::none(); };
-        let service = runtime.tx.clone();
-        let (tx, rx) = mpsc::sync_channel(1);
+        // Transfer reports are rate-limited by the copy and are consumed in order, including phase transitions just before completion.
+        let (tx, rx) = mpsc::channel();
         self.transfer = Some(rx);
-        self.prefs
-            .record_transfer(preferences::TransferStage::Started);
+        self.prefs.record_transfer(preferences::TransferStage::Preparing);
         let dir = self.root.clone();
-        self.prefs
-            .observe(&Update::Notice("Waiting for local model setup…".into()));
         Task::perform(
             async move {
                 let progress = |p| {
-                    let _ = tx.try_send(p);
+                    let _ = tx.send(ModelTransfer::Progress(p));
                 };
-                let acquired = match action {
+                let result = match action {
                     ModelAction::Activate(id, settings) => match models::activate_installed(&dir, &id, progress) {
-                        Ok(Some(model)) => Ok(model),
-                        Ok(None) => return Message::ModelDownloadOffered(id, settings),
-                        Err(error) => Err(error),
+                        Ok(None) => ModelTransfer::OfferDownload(id, settings),
+                        Ok(Some(model)) => ModelTransfer::Finished(Ok(model)),
+                        Err(error) => ModelTransfer::Finished(Err(error)),
                     },
-                    ModelAction::Download(id) => models::download_model(&dir, &id, progress),
-                    ModelAction::Import(model, storage) => models::import_local(&dir, &model, storage, progress),
+                    ModelAction::Download(id) => ModelTransfer::Finished(models::download_model(&dir, &id, progress)),
+                    ModelAction::Import(model, storage) => ModelTransfer::Finished(models::import_local(&dir, &model, storage, progress)),
                 };
-                let (target, result) = match acquired {
-                    Ok(models::AcquiredModel::Speech(path)) => (ModelTarget::Speech, Ok(Some(path))),
-                    Ok(models::AcquiredModel::Speaker(path)) => (ModelTarget::Speaker, Ok(Some(path))),
-                    Ok(models::AcquiredModel::CopiedSpeech(staged, destination)) => {
-                        let result = service.send(Request::SelectCopiedSpeechModel(staged, destination.clone()))
-                            .map(|()| Some(destination))
-                            .map_err(|_| io::Error::other("Speech settings are unavailable."));
-                        (ModelTarget::CheckingCopiedSpeech, result)
-                    }
-                    Err(error) => (ModelTarget::Speech, Err(error)),
-                };
-                Message::ModelDone(target, result.map_err(|e| e.to_string()))
+                let _ = tx.send(result);
             },
-            std::convert::identity,
+            |()| Message::ModelWorkFinished,
         )
+    }
+
+    fn check_speech_selection(&mut self, request: Request) {
+        use preferences::TransferStage;
+        self.prefs.record_transfer(TransferStage::CheckingCompatibility);
+        if !self.try_send(request) {
+            self.prefs.record_transfer(TransferStage::Failed);
+        }
+    }
+
+    fn poll_model_transfer(&mut self) -> Task<Message> {
+        use preferences::TransferStage;
+        while let Some(event) = self.transfer.as_ref().map(Receiver::try_recv) {
+            match event {
+                Ok(ModelTransfer::Progress(progress)) => self.prefs.record_model_progress(progress),
+                Ok(ModelTransfer::Finished(result)) => {
+                    self.transfer = None;
+                    match result {
+                        Ok(models::AcquiredModel::Speech(path)) => {
+                            self.check_speech_selection(Request::SelectSpeechModel(path));
+                        }
+                        Ok(models::AcquiredModel::CopiedSpeech(staged, destination)) => {
+                            self.check_speech_selection(Request::SelectCopiedSpeechModel(staged, destination));
+                        }
+                        Ok(models::AcquiredModel::Speaker(path)) => {
+                            // The verified speaker reference has already been published by its own independent store.
+                            self.prefs.set_speaker_model(Some(path.clone()));
+                            self.send(Request::SpeakerModel(Some(path.clone())));
+                            self.speaker_model = Some(path);
+                            self.prefs.record_transfer(TransferStage::Selected);
+                        }
+                        Err(error) => {
+                            self.prefs.record_transfer(TransferStage::Failed);
+                            self.prefs.observe(&Update::Notice(error.to_string()));
+                        }
+                    }
+                }
+                Ok(ModelTransfer::OfferDownload(id, settings)) => {
+                    self.transfer = None;
+                    if self.settings == Some(settings) && !self.quitting {
+                        let control = preferences::catalog_control_id(&id);
+                        self.prefs.offer_model_download(id);
+                        if self.prefs.choosing_model_storage() {
+                            self.prefs.record_transfer(TransferStage::AwaitingDownload);
+                            self.model_invoker = Some(control);
+                            return workspace::focus_in(preferences::MODEL_CONFIRM_SCOPE, preferences::MODEL_CANCEL_ID);
+                        }
+                    }
+                    self.prefs.record_transfer(TransferStage::Canceled);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.transfer = None;
+                    self.prefs.record_transfer(TransferStage::Failed);
+                }
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        Task::none()
     }
 
     fn workspace_action(&mut self, action: Action) -> Task<Message> {
@@ -3066,6 +3112,14 @@ impl App {
                     if let Some(client) = &self.reminder_client { client.clear(); }
                 }
                 Ok(preferences::Effect::Request(req)) => {
+                    if matches!(&req, Request::SelectEngine(_)) {
+                        if self.settings_picker.is_none() && self.model_picker.is_none()
+                            && !self.prefs.choosing_model_storage() && !self.prefs.model_selection_busy()
+                        {
+                            self.check_speech_selection(req);
+                        }
+                        return Task::none();
+                    }
                     if let Request::SaveCorrection { submission, .. } = &req {
                         let submission = *submission;
                         if !self.try_send(req) {
@@ -3587,21 +3641,7 @@ impl App {
                     }
                 }
             }
-            Message::ModelProgress(p) => {
-                self.prefs.record_transfer(match p {
-                    models::Progress::Transferring { .. } => {
-                        preferences::TransferStage::Transferring
-                    }
-                    models::Progress::Verifying => preferences::TransferStage::Verifying,
-                });
-                let notice = match p {
-                    models::Progress::Transferring { bytes, total } => {
-                        format!("Model setup · {bytes} of {total} bytes")
-                    }
-                    models::Progress::Verifying => "Checking model integrity…".into(),
-                };
-                self.prefs.observe(&Update::Notice(notice));
-            }
+            Message::ModelWorkFinished => return self.poll_model_transfer(),
             Message::LocalModelPicked(settings, model) => {
                 let Some((owner, control)) = self.model_picker else { return Task::none() };
                 if owner != settings {
@@ -3630,48 +3670,14 @@ impl App {
                     }
                 }
             }
-            Message::ModelDone(target, result) => {
-                self.transfer = None;
-                match (target, result) {
-                    (ModelTarget::Speaker, Ok(Some(path))) => {
-                        self.prefs.record_transfer(preferences::TransferStage::Completed);
-                        self.prefs.set_speaker_model(Some(path.clone()));
-                        self.send(Request::SpeakerModel(Some(path.clone())));
-                        self.speaker_model = Some(path);
-                        self.prefs
-                            .observe(&Update::Notice("Verified speaker model selected.".into()));
-                    }
-                    (ModelTarget::Speech, Ok(Some(path))) => {
-                        if !self.quitting && !self.runtime.as_ref().is_some_and(|runtime| {
-                            runtime.tx.send(Request::SelectSpeechModel(path)).is_ok()
-                        }) {
-                            self.prefs.record_transfer(preferences::TransferStage::Failed);
-                            self.workspace.notice = "Speech settings are unavailable.".into();
+            Message::EnginePicked(settings, path) => {
+                if let Some((owner, control)) = self.settings_picker && owner == settings {
+                    self.settings_picker = None;
+                    if self.settings == Some(settings) && !self.quitting {
+                        if let Some(path) = path {
+                            self.check_speech_selection(Request::SelectEngine(Some(path)));
                         }
-                    }
-                    // Copy submitted the request from its worker. Only the controller reply ends setup.
-                    (ModelTarget::CheckingCopiedSpeech, Ok(Some(_))) => {}
-                    (_, Ok(None)) => {
-                        self.prefs.record_transfer(preferences::TransferStage::Canceled);
-                        self.prefs.observe(&Update::Notice("Model selection canceled.".into()));
-                    }
-                    (_, Err(reason)) => {
-                        self.prefs.record_transfer(preferences::TransferStage::Failed);
-                        self.workspace.notice = reason.clone();
-                        self.prefs.observe(&Update::Notice(reason));
-                    }
-                }
-            }
-            Message::ModelDownloadOffered(id, settings) => {
-                self.transfer = None;
-                self.prefs.record_transfer(preferences::TransferStage::AwaitingDownload);
-                self.prefs.observe(&Update::Notice(String::new()));
-                if self.settings == Some(settings) && !self.quitting {
-                    let control = preferences::catalog_control_id(&id);
-                    self.prefs.offer_model_download(id);
-                    if self.prefs.choosing_model_storage() {
-                        self.model_invoker = Some(control);
-                        return workspace::focus_in(preferences::MODEL_CONFIRM_SCOPE, preferences::MODEL_CANCEL_ID);
+                        return workspace::focus_in(preferences::SETTINGS_FOCUS_SCOPE, control);
                     }
                 }
             }

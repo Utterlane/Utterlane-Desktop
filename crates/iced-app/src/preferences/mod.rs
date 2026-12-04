@@ -198,6 +198,7 @@ pub struct Preferences {
     bundled_engine: bool,
     bundled_resident: bool,
     model: Option<PathBuf>,
+    speech_pair_checked: bool,
     microphone: Option<String>,
     job_store: bool,
     inputs: Option<BTreeMap<String, usize>>,
@@ -227,7 +228,8 @@ pub struct Preferences {
     catalog_directory: Option<PathBuf>,
     pending_model: Option<crate::models::LocalModel>,
     pending_download: Option<String>,
-    model_busy: bool,
+    model_stage: Option<TransferStage>,
+    model_bytes: Option<(u64, u64)>,
     speaker: Option<PathBuf>,
     notice: String,
     error: Option<String>,
@@ -332,6 +334,9 @@ impl Preferences {
 
     pub(crate) fn cancel_model_import(&mut self) -> bool {
         let had_download = self.pending_download.take().is_some();
+        if had_download {
+            self.record_transfer(TransferStage::Canceled);
+        }
         self.pending_model.take().is_some() || had_download
     }
 
@@ -381,16 +386,36 @@ impl Preferences {
     }
 
     pub fn record_transfer(&mut self, stage: TransferStage) {
-        match stage {
-            TransferStage::Started => self.model_busy = true,
-            TransferStage::Transferring | TransferStage::Verifying => {}
-            _ => self.model_busy = false,
-        }
+        self.model_stage = Some(stage);
+        self.model_bytes = None;
         self.diagnostics.transfer(stage);
     }
 
+    pub(crate) fn record_model_progress(&mut self, progress: crate::models::Progress) {
+        use crate::models::Progress;
+        if !matches!(self.model_stage, Some(TransferStage::Preparing | TransferStage::Transferring | TransferStage::Verifying)) {
+            return;
+        }
+        match progress {
+            Progress::Transferring { bytes, total } => {
+                self.record_transfer(TransferStage::Transferring);
+                self.model_bytes = Some((bytes, total));
+            }
+            Progress::Verifying => self.record_transfer(TransferStage::Verifying),
+        }
+    }
+
     pub(crate) fn model_selection_busy(&self) -> bool {
-        self.model_busy
+        self.model_stage.is_some_and(TransferStage::busy)
+    }
+
+    pub(crate) fn service_stopped(&mut self) {
+        if self.model_stage == Some(TransferStage::CheckingCompatibility) {
+            self.record_transfer(TransferStage::Failed);
+        }
+        if let Some(submission) = self.correction_pending.as_ref().map(|pending| pending.id) {
+            self.observe(&Update::CorrectionSaved { submission, applied: false });
+        }
     }
 
     pub fn record_failure(&mut self, failure: DiagnosticFailure) {
@@ -405,12 +430,13 @@ impl Preferences {
     pub fn observe(&mut self, update: &Update) {
         self.diagnostics.observe(update);
         match update {
-            Update::SpeechModelSelectionFinished { applied } => self.record_transfer(if *applied {
-                TransferStage::Completed
-            } else {
-                TransferStage::Failed
-            }),
+            Update::SpeechModelSelectionFinished { applied } | Update::SpeechEngineSelectionFinished { applied }
+                if self.model_stage == Some(TransferStage::CheckingCompatibility) =>
+            {
+                self.record_transfer(if *applied { TransferStage::Selected } else { TransferStage::Failed });
+            }
             Update::ArchiveCapability(ready) => self.retention.can_compress = *ready,
+            Update::SpeechPairChecked(checked) => self.speech_pair_checked = *checked,
             // An unreadable settings file makes the service publish fallback defaults. They do not establish the user's saved consent.
             Update::RetentionPolicy(policy) if self.writable == Some(true) => {
                 self.retention.observe(*policy)
@@ -426,6 +452,9 @@ impl Preferences {
                 ..
             } => {
                 self.writable = Some(*writable);
+                if (&self.engine, &self.model) != (engine, model) {
+                    self.speech_pair_checked = false;
+                }
                 self.engine.clone_from(engine);
                 self.model.clone_from(model);
                 self.microphone.clone_from(mic);
@@ -669,11 +698,13 @@ impl Preferences {
             }
             Message::PickSpeakerModel => {
                 self.require_write()?;
-                return Ok(Effect::PickSpeakerModel);
+                if !self.model_selection_busy() {
+                    return Ok(Effect::PickSpeakerModel);
+                }
             }
             Message::ActivateCatalogModel(id) => {
                 self.require_catalog_entry(&id)?;
-                if !self.model_busy && !self.choosing_model_storage() {
+                if !self.model_selection_busy() && !self.choosing_model_storage() {
                     return Ok(Effect::ActivateCatalogModel(id));
                 }
             }

@@ -12,13 +12,20 @@ const MAX_JOBS: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransferStage {
-    Started,
+    Preparing,
     Transferring,
     Verifying,
+    CheckingCompatibility,
     AwaitingDownload,
-    Completed,
+    Selected,
     Canceled,
     Failed,
+}
+
+impl TransferStage {
+    pub(super) fn busy(self) -> bool {
+        matches!(self, Self::Preparing | Self::Transferring | Self::Verifying | Self::CheckingCompatibility)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -29,7 +36,7 @@ pub enum DiagnosticFailure {
 }
 
 #[derive(Clone, Copy)]
-struct Correlation(&'static str, u64);
+struct Correlation(&'static str, u64, Option<u64>);
 
 struct Event {
     at: SystemTime,
@@ -47,6 +54,8 @@ enum Stage {
     Complete,
     Failed,
     Damaged,
+    Cancelling,
+    Cancelled,
 }
 
 impl Stage {
@@ -59,6 +68,8 @@ impl Stage {
             "Completed" => Some(Self::Complete),
             "Pending retry" => Some(Self::Failed),
             "Damaged result" => Some(Self::Damaged),
+            "Cancelling…" => Some(Self::Cancelling),
+            "Cancelled" => Some(Self::Cancelled),
             _ => None,
         }
     }
@@ -71,6 +82,8 @@ impl Stage {
             Self::Complete => ("INFO", "Completed result reported"),
             Self::Failed => ("ERROR", "Transcription requires retry"),
             Self::Damaged => ("ERROR", "Damaged result reported"),
+            Self::Cancelling => ("INFO", "Cancellation requested"),
+            Self::Cancelled => ("INFO", "Import cancelled"),
         }
     }
 }
@@ -85,8 +98,10 @@ pub(super) struct SessionLog {
     take_count: u64,
     import_count: u64,
     capture_count: u64,
+    capture_subject: Option<Correlation>,
     recording: bool,
     first_caption: bool,
+    decoder_ready: bool,
     decoder_failed: bool,
     audio_warning: bool,
     writable: Option<bool>,
@@ -115,9 +130,27 @@ impl SessionLog {
     }
 
     fn recording_id(&self) -> Option<Correlation> {
-        // Capture carries no job ID. Never join a live recording to a job by timing or by matching private text.
-        self.recording
-            .then_some(Correlation("Recording", self.capture_count))
+        self.capture_subject
+    }
+
+    fn job_subject(&mut self, id: &str) -> Option<Correlation> {
+        let key = self.hashes.hash_one(id);
+        let known = self.jobs.get(&key).and_then(|(subject, _)| *subject)
+            .or_else(|| {
+                self.entries.iter().rev().filter_map(|event| event.subject)
+                    .find(|subject| subject.2 == Some(key))
+            });
+        known.or_else(|| {
+            let (kind, counter) = if id.starts_with("take-") {
+                ("Take", &mut self.take_count)
+            } else if id.starts_with("file-") {
+                ("Import", &mut self.import_count)
+            } else {
+                return None;
+            };
+            *counter += 1;
+            Some(Correlation(kind, *counter, Some(key)))
+        })
     }
 
     pub(super) fn observe(&mut self, update: &Update) {
@@ -132,11 +165,16 @@ impl SessionLog {
                     self.push("WARN", "Settings", None, "Saved preferences unavailable");
                 }
             }
+            Update::DiagnosticTake(id) => self.capture_subject = self.job_subject(id),
             Update::Capture { active, .. } if *active != self.recording => {
                 if *active {
-                    self.capture_count += 1;
+                    if self.capture_subject.is_none() {
+                        self.capture_count += 1;
+                        self.capture_subject = Some(Correlation("Recording", self.capture_count, None));
+                    }
                     self.recording = true;
                     self.first_caption = false;
+                    self.decoder_ready = false;
                     self.decoder_failed = false;
                     self.audio_warning = false;
                     self.push("INFO", "Capture", self.recording_id(), "Recording active");
@@ -148,9 +186,15 @@ impl SessionLog {
                         "Recording no longer active",
                     );
                     self.recording = false;
+                    self.capture_subject = None;
                 }
             }
             Update::HudLive(caption, status) if self.recording => {
+                let stage = status.strip_prefix("Draft caption · ").unwrap_or(status);
+                if !self.decoder_ready && (stage.starts_with("Listening for a caption") || stage.starts_with("Recognizing a local segment")) {
+                    self.decoder_ready = true;
+                    self.push("INFO", "Decoder", self.recording_id(), "Live decoder ready");
+                }
                 if !self.first_caption && !caption.is_empty() {
                     self.first_caption = true;
                     self.push(
@@ -160,7 +204,7 @@ impl SessionLog {
                         "First live caption received",
                     );
                 }
-                if !self.decoder_failed && status.starts_with("Live recognition failed:") {
+                if !self.decoder_failed && stage.starts_with("Live recognition failed:") {
                     self.decoder_failed = true;
                     self.push(
                         "ERROR",
@@ -182,11 +226,12 @@ impl SessionLog {
                 );
             }
             Update::Catalog { queue, .. } => self.catalog(queue),
+            Update::HudFinishing { id, .. } => {
+                let subject = self.job_subject(id);
+                self.push("INFO", "Decoder", subject, "Final transcription started");
+            }
             Update::HomeFinal { id, copied, .. } => {
-                let subject = self
-                    .jobs
-                    .get(&self.hashes.hash_one(id))
-                    .and_then(|(subject, _)| *subject);
+                let subject = self.job_subject(id);
                 if *copied {
                     self.push("INFO", "Delivery", subject, "Home result copied");
                 } else {
@@ -213,15 +258,7 @@ impl SessionLog {
             let mut subject = previous.and_then(|(subject, _)| subject);
             if self.ready && previous.is_none_or(|(_, prior)| prior != stage) {
                 if subject.is_none() {
-                    subject = if id.starts_with("file-") {
-                        self.import_count += 1;
-                        Some(Correlation("Import", self.import_count))
-                    } else if id.starts_with("take-") {
-                        self.take_count += 1;
-                        Some(Correlation("Take", self.take_count))
-                    } else {
-                        None
-                    };
+                    subject = self.job_subject(id);
                 }
                 let (severity, label) = stage.description();
                 self.push(severity, "Transcription", subject, label);
@@ -237,11 +274,12 @@ impl SessionLog {
         }
         self.transfer = Some(stage);
         let (severity, label) = match stage {
-            TransferStage::Started => ("INFO", "Model setup started"),
+            TransferStage::Preparing => ("INFO", "Preparing model setup"),
             TransferStage::Transferring => ("INFO", "Transferring model"),
             TransferStage::Verifying => ("INFO", "Verifying model"),
+            TransferStage::CheckingCompatibility => ("INFO", "Checking speech compatibility"),
             TransferStage::AwaitingDownload => ("INFO", "Waiting for explicit model download confirmation"),
-            TransferStage::Completed => ("INFO", "Model setup completed"),
+            TransferStage::Selected => ("INFO", "Selection saved"),
             TransferStage::Canceled => ("INFO", "Model setup canceled"),
             TransferStage::Failed => ("ERROR", "Model setup failed"),
         };
@@ -273,7 +311,7 @@ impl SessionLog {
                 event.severity,
                 event.subsystem
             );
-            if let Some(Correlation(kind, n)) = event.subject {
+            if let Some(Correlation(kind, n, _)) = event.subject {
                 let _ = write!(out, " · {kind} #{n}");
             }
             let _ = writeln!(out, " · {}", event.summary);
@@ -396,6 +434,7 @@ mod tests {
             can_edit_notes: false,
             status: "private path".into(),
         };
+        log.observe(&Update::DiagnosticTake("take-private".into()));
         log.observe(&active(true));
         for _ in 0..300 {
             log.observe(&active(true));
@@ -415,8 +454,14 @@ mod tests {
             ));
         }
         log.observe(&active(false));
+        log.catalog(&[("take-private".into(), "private filename".into(), "Queued".into())]);
+        log.catalog(&[]);
+        log.observe(&Update::HomeFinal {
+            id: "take-private".into(), text: "private clipboard".into(), copied: true,
+        });
         let report = log.report();
-        assert_eq!(report.matches("Recording #1").count(), 5);
+        assert_eq!(report.matches("Take #1").count(), 7);
+        assert!(!report.contains("Take #2") && !report.contains("Recording #"));
         assert!(report.contains("[ERROR] Decoder"));
         assert!(!report.contains("private") && !report.contains("omitted"));
     }

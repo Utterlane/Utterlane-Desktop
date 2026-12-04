@@ -2768,6 +2768,10 @@ fn speech_choices_update_only_the_selected_path_and_reject_invalid_replacement()
     session.until(|update| matches!(update, Update::Options {
         engine: Some(engine), model: Some(selected), ..
     } if engine == executable && selected == model));
+    session.until(|update| matches!(update, Update::SpeechEngineSelectionFinished { applied: true }));
+    session.tx.send(Request::SelectEngine(Some(root.join("missing-engine")))).unwrap();
+    session.until(|update| matches!(update, Update::SpeechEngineSelectionFinished { applied: false }));
+    assert_eq!(Settings::load(root).unwrap().engine, Some(executable.clone()));
     session.tx.send(Request::SelectSpeechModel(invalid)).unwrap();
     session.until(|update| matches!(update, Update::SpeechModelSelectionFinished { applied: false }));
     session.until(|update| matches!(update, Update::Notice(message) if message.contains("GGUF")));

@@ -139,6 +139,7 @@ pub enum Request {
     SpeechConfigured {
         result: io::Result<SpeechPaths>,
         model_selection: bool,
+        pair_checked: bool,
     },
     Vocabulary(String, String),
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -233,6 +234,12 @@ pub enum Update {
     FixtureCaptureOpened(String),
     #[cfg(any(test, feature = "workspace-ui"))]
     SpeechModelSelectionFinished { applied: bool },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    SpeechEngineSelectionFinished { applied: bool },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    SpeechPairChecked(bool),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    DiagnosticTake(String),
     #[cfg(any(test, feature = "workspace-ui"))]
     CaptureGeneration(Option<u32>),
     #[cfg(all(target_os = "linux", feature = "workspace-ui"))]
@@ -1461,9 +1468,7 @@ impl Service {
         let model_selection = matches!(change, SpeechChange::Model);
         if self.configuring || !self.writable {
             #[cfg(any(test, feature = "workspace-ui"))]
-            if model_selection {
-                self.send(Update::SpeechModelSelectionFinished { applied: false });
-            }
+            self.speech_selection_finished(model_selection, false);
             return Err(problem("Speech selection unavailable or already in progress."));
         }
         self.notice("Checking the local CrispASR selection…");
@@ -1476,6 +1481,7 @@ impl Service {
                 .filter(|path| !matches!(change, SpeechChange::Model) || path.is_file());
             let model = paths.staged_model.as_deref().or(paths.model.as_deref())
                 .filter(|path| !matches!(change, SpeechChange::Engine) || path.is_file());
+            let pair_checked = engine.is_some() && model.is_some();
             let result = match (engine, model) {
                 (Some(executable), Some(model)) => {
                     local_asr::CrispAsr::new_with_cancellation(executable, model, cancellation).map(drop)
@@ -1487,6 +1493,7 @@ impl Service {
             let _ = tx.send(Request::SpeechConfigured {
                 result: result.map(|_| paths).map_err(io::Error::other),
                 model_selection,
+                pair_checked,
             });
         }));
         Ok(())
@@ -1518,6 +1525,15 @@ impl Service {
             Some(problem) => problem.message(),
         });
         Ok(())
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    fn speech_selection_finished(&self, model_selection: bool, applied: bool) {
+        self.send(if model_selection {
+            Update::SpeechModelSelectionFinished { applied }
+        } else {
+            Update::SpeechEngineSelectionFinished { applied }
+        });
     }
 
     fn store(&self) -> io::Result<&JobStore> {
@@ -2943,10 +2959,14 @@ impl Service {
             let _ = id;
             self.delivery.caption(view, &self.ui);
         }
-        if let Some((_, take)) = &self.capture {
+        if let Some((_id, take)) = &self.capture {
             match take.status() {
                 InputStatus::Ready if !self.capture_ready => {
                     self.capture_ready = true;
+                    #[cfg(any(test, feature = "workspace-ui"))]
+                    if !_id.is_empty() {
+                        self.send(Update::DiagnosticTake(format!("take-{_id}")));
+                    }
                     #[cfg(all(feature = "workspace-ui", not(test)))]
                     {
                         // Ready follows the storage consumer's first successful PCM write. A prior take's completion sound must not silently swallow this cue.
@@ -3865,15 +3885,18 @@ impl Service {
                 model: Some(destination),
                 staged_model: Some(staged),
             }, SpeechChange::Model)?,
-            Request::SpeechConfigured { result, model_selection } => {
+            Request::SpeechConfigured { result, model_selection, pair_checked } => {
                 self.configuring = false;
                 let result = result.and_then(|paths| self.save_speech(paths));
                 #[cfg(any(test, feature = "workspace-ui"))]
-                if model_selection {
-                    self.send(Update::SpeechModelSelectionFinished { applied: result.is_ok() });
+                {
+                    if result.is_ok() {
+                        self.send(Update::SpeechPairChecked(pair_checked));
+                    }
+                    self.speech_selection_finished(model_selection, result.is_ok());
                 }
                 #[cfg(not(any(test, feature = "workspace-ui")))]
-                let _ = model_selection;
+                let _ = (model_selection, pair_checked);
                 result?;
             }
             Request::Vocabulary(heard, written) => {
