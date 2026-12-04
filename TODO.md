@@ -38,6 +38,14 @@ Use this ledger to decide what may ship. [PRD](PRD.md) defines why each journey 
 - **Verification:** 13 Windows fixtures pass on the merged tree. A dry run with an 8 GiB seed and 5 GiB reserve passes; a 1,000 GiB reserve is refused. The 8 GiB value is a seed, not a measured Desktop peak. Native Linux/macOS execution and production peak calibration remain open; no existing cache was migrated.
 - **No version bump:** developer tooling only; Desktop remains 0.29.5.
 
+### Whole-GUI completion (2026-12-04)
+
+The approved mockup and design kit are the visual and interaction reference. Preserve the existing Rust/Iced workspace, controller, Settings, History, Imports, playback and HUD; close the remaining journeys rather than rebuilding working views.
+
+- **Decision — durable Start:** For an eligible take with a valid input route and authorized durable storage, Start records even when the speech model or engine is unavailable. Show a nonmodal transcription-unavailable status, keep Stop reachable, and offer Models or Engine setup after Stop. Invalid input or storage and the no-retention Lecture boundary still block Start. This follows the PRD's first recovery journey and CORE_VALUES; the design kit's pre-capture setup remains for explicit setup actions and invalid prerequisites.
+- **Batches:** (1) durable Start, ordinary relaunch and actionable recovery; per-route source/storage loss. (2) Notes delivery retry, shared Quit confirmation, external paste and Recents keyboard. (3) typed History filters, import cancellation, finishing summary, result metadata and original-path fallback. (4) contextual Settings and vocabulary editing, honest model and diagnostic states, accessibility and visual fidelity. (5) native qualification on the named hosts.
+- **Status:** batch 1 in progress on `openchamber/gui-durable-start`; no version bump yet.
+
 ## Cross-platform HUD parity program
 
 **Pause, 2026-12-04.** All platform implementations are source-complete at 0.29.5. The program is paused for native validation; resume from the [Short-term roadmap](#short-term-roadmap). No native target is qualified.
