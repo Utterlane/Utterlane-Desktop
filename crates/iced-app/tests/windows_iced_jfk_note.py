@@ -1,4 +1,4 @@
-"""Recover JFK audio through the ordinary GUI and verify a single notebook append. Usage: python -B windows_iced_jfk_note.py ICED_EXE NOTES_CLI ICED_SHA256. Set UTTERLANE_TEST_CRISPASR, UTTERLANE_TEST_GGUF and UTTERLANE_TEST_JFK_WAV to the approved local fixtures."""
+"""Exercise denied and interrupted JFK Notes delivery through the ordinary GUI. Usage: python -B windows_iced_jfk_note.py ICED_EXE NOTES_CLI ICED_SHA256. Set UTTERLANE_TEST_CRISPASR, UTTERLANE_TEST_GGUF and UTTERLANE_TEST_JFK_WAV to the approved local fixtures."""
 
 import hashlib
 import json
@@ -16,6 +16,7 @@ import zlib
 
 import win32con as wc
 import win32event
+import win32file
 import win32gui
 import win32process
 import win32service
@@ -23,9 +24,11 @@ import win32service
 from windows_iced_smoke import HOME, Driver, assert_private, child, until
 
 
-BASE = b"# Acceptance notebook\n"
+BASE = b"# Acceptance notebook\n\nUnrelated entry.\n"
+EDITED = BASE.replace(b"Unrelated", b"External ")
 PREFIX = "## Recovered speech\n"
 SEPARATOR = "\n---\n"
+HISTORY = "Utterlane · History"
 
 
 def write_json(path, value):
@@ -53,7 +56,7 @@ def prepare(root):
     write_json(trackset / "routes.json", {
         "version": 2, "take_id": take, "started_unix_ms": start // 1000000, "language": "en",
         "tracks": [{"journal_id": take, "source": {"Input": None}}],
-        "retention": {"text": "OneHour", "audio": None, "import_max_seconds": None, "import_max_mb": None},
+        "retention": {"text": None, "audio": None, "import_max_seconds": None, "import_max_mb": None},
     })
     write_json(data / "settings.json", {
         "onboarding_complete": True, "engine": str(engine), "model": str(model),
@@ -73,35 +76,49 @@ def prepare(root):
     return data, take, notebook, journal, original
 
 
-def verify_note(data, take, notebook):
-    note_dir = data / "notes" / f"note-{take}"
+def verify_no_history(data, take):
     jobs = list((data / "transcription-jobs").glob("take-*"))
     if [p.name for p in jobs] != [f"take-{take}"]:
         raise AssertionError(f"Expected one job for this take: {jobs}")
     texts = list(jobs[0].rglob("text.json"))
-    if len(texts) != 1:
-        raise AssertionError(f"Expected one retained text payload: {texts}")
-    result = json.loads(texts[0].read_bytes())
-    transcript = result["corrected"].strip()
+    if texts or (jobs[0] / "result.json").exists():
+        raise AssertionError("Text retention off created a History transcript")
+
+
+def expected_append(note_dir):
+    entry = json.loads((note_dir / "body.json").read_bytes())
+    if not entry.startswith(PREFIX):
+        raise AssertionError("Prepared entry lost the capture-start prefix")
+    transcript = entry[len(PREFIX):]
     normalized = " ".join(re.findall(r"[a-z]+", transcript.lower()))
     for phrase in ("fellow americans", "what your country can do for you", "what you can do for your country"):
         if phrase not in normalized:
             raise AssertionError(f"Missing JFK phrase {phrase!r}: {transcript}")
-    expected = BASE + (SEPARATOR + PREFIX + transcript).encode()
-    if notebook.read_bytes() != expected:
-        raise AssertionError("Notebook is not the original bytes plus a single fully matching transcript")
-    if not (note_dir / "done.json").is_file():
-        raise AssertionError("No confirmed Notes delivery receipt")
-    if any((note_dir / name).exists() for name in ("body.json", "markdown-delivery.json")):
-        raise AssertionError("Verified Notes delivery kept private retry text")
-    return expected
+    return (SEPARATOR + entry).encode()
+
+
+def open_note(driver, hwnd, phase, theme):
+    label = "Session results (1)"
+    labels = [label, "was not confirmed"] if phase == "recover" else [label]
+    seen = driver.observe(hwnd, HOME, phase + "-entry", theme, labels, stable=True)
+    driver.keyboard_activate(hwnd, HOME, seen[label], theme, phase + "-session-results")
+    seen = driver.observe(hwnd, HOME, phase + "-list", theme, ["Notes results", "Open Notes result"])
+    driver.keyboard_activate(hwnd, HOME, seen["Open Notes result"], theme, phase + "-open-note")
+    return driver.observe(hwnd, HOME, phase + "-detail", theme, [
+        "Delivery uncertain", "Destination", "Prepared entry", "Recovered speech",
+        "Copy prepared entry", "Save as", "Retry delivery",
+    ])
 
 
 def drive(desktop, pid, phase, root, take, ocr):
     directory = root / phase
     driver = Driver(desktop, pid, directory, ocr)
     hwnd = driver.window(HOME)
+    title = HOME
     data = root / "workspace"
+    note_dir = data / "notes" / f"note-{take}"
+    book = root / "acceptance.md"
+    theme = "light" if phase in ("recover", "relaunch") else "dark"
     try:
         if phase == "recover":
             labels = ["Interrupted take", "16000 Hz", "Transcribe saved audio", "Keep for later"]
@@ -109,23 +126,54 @@ def drive(desktop, pid, phase, root, take, ocr):
             if (root / "acceptance.md").read_bytes() != BASE or list((data / "transcription-jobs").glob("take-*")):
                 raise AssertionError("An output existed before GUI activation")
             driver.keyboard_activate(hwnd, HOME, seen["Transcribe saved audio"], "light", "transcribe")
-            note_dir = data / "notes" / f"note-{take}"
-            until("Notes delivery or private retry cleanup did not finish after GUI activation",
-                  lambda: (note_dir / "done.json").is_file() and not any(
-                      (note_dir / name).exists() for name in ("body.json", "markdown-delivery.json")
-                  ), timeout=75)
+            until("The denied delivery did not leave a private prepared entry",
+                  lambda: (note_dir / "body.json").is_file(), timeout=75)
+            open_note(driver, hwnd, phase, theme)
+            if book.read_bytes() != BASE or (note_dir / "done.json").exists():
+                raise AssertionError("Denied destination was modified or reported as confirmed")
+        elif phase == "external-edit":
+            seen = open_note(driver, hwnd, phase, theme)
+            if book.read_bytes() != EDITED:
+                raise AssertionError("Opening the result modified the externally edited notebook")
+            driver.keyboard_activate(hwnd, HOME, seen["Retry delivery"], theme, phase + "-retry")
+            driver.observe(hwnd, HOME, phase + "-refused", theme, [
+                "Delivery uncertain", "conflicting Markdown", "Copy prepared entry",
+            ])
+            if book.read_bytes() != EDITED or (note_dir / "done.json").exists():
+                raise AssertionError("Retry damaged or falsely confirmed an externally edited notebook")
+        elif phase == "interrupted":
+            seen = open_note(driver, hwnd, phase, theme)
+            addition = expected_append(note_dir)
+            if book.read_bytes() != BASE + addition[:17]:
+                raise AssertionError("Opening the interrupted result silently attempted delivery")
+            driver.keyboard_activate(hwnd, HOME, seen["Retry delivery"], theme, phase + "-retry")
+            driver.observe(hwnd, HOME, phase + "-confirmed", theme, [
+                "Delivery confirmed", "Prepared entry", "Copy prepared entry",
+            ])
+            if book.read_bytes() != BASE + addition:
+                raise AssertionError("Retry did not finish exactly one entry")
+            if not (note_dir / "done.json").is_file() or any(
+                (note_dir / name).exists() for name in ("body.json", "markdown-delivery.json")
+            ):
+                raise AssertionError("Confirmed retry did not clear the private retry text")
         else:
-            driver.observe(hwnd, HOME, "relaunched", "light", ["Home", "Your recording workspace"])
-        saved = verify_note(data, take, root / "acceptance.md")
+            seen = driver.observe(hwnd, HOME, "relaunched", theme, ["Home", "Your recording workspace", "History"])
+            sidebar = [hit for hit in seen["History"] if hit[0] < driver.observation[2].width * 0.20]
+            driver.keyboard_activate(hwnd, HOME, sidebar, theme, "history")
+            hwnd = driver.window(HISTORY)
+            title = HISTORY
+            driver.observe(hwnd, title, "no-history", theme, ["No retained recordings to show"])
+        verify_no_history(data, take)
+        saved = book.read_bytes()
         digest = hashlib.sha256(saved).hexdigest()
         write_json(directory / "verified.json", {"take": take, "notebook_bytes": len(saved), "sha256": digest})
         print(f"{phase}: notebook bytes={len(saved)} sha256={digest}", flush=True)
     finally:
-        driver.post(hwnd, HOME, wc.WM_CLOSE)
+        driver.post(hwnd, title, wc.WM_CLOSE)
         try:
             until("Owned Home did not close", lambda: not win32gui.IsWindow(hwnd), timeout=10)
         except TimeoutError:
-            driver.capture(hwnd, HOME).save(directory / "close-pending.png")
+            driver.capture(hwnd, title).save(directory / "close-pending.png")
             raise
 
 
@@ -151,7 +199,7 @@ def gui_phase(exe, name, root, take, phase, ocr):
         args = [sys.executable, "-B", Path(__file__).resolve(), "--drive", name, str(pid), phase, root, take, ocr]
         with child(args, name, directory, "driver.log") as (proc, _):
             try:
-                exited(proc, 130 if phase == "recover" else 35, phase + " GUI driver")
+                exited(proc, 130 if phase == "recover" else 60, phase + " GUI driver")
             except (RuntimeError, TimeoutError) as error:
                 if not (directory / "verified.json").is_file():
                     raise
@@ -193,7 +241,24 @@ def main():
             exited(proc, 10, "notes prepare")
         close_errors = []
         first_note = None
-        for phase in ("recover", "relaunch"):
+        note_dir = data / "notes" / f"note-{take}"
+        denied = win32file.CreateFile(str(book), wc.GENERIC_READ, wc.FILE_SHARE_READ, None, wc.OPEN_EXISTING, 0, None)
+        for phase in ("recover", "external-edit", "interrupted", "relaunch"):
+            if phase == "external-edit":
+                book.write_bytes(EDITED)
+                write_json(data / "ui-preferences.json", {"appearance": "dark"})
+            elif phase == "interrupted":
+                addition = expected_append(note_dir)
+                first_note = BASE + addition
+                plan = json.loads((note_dir / "plan.json").read_bytes())
+                # Durable boundary of a crash after publishing the intent and writing only a prefix of the entry.
+                write_json(note_dir / "markdown-delivery.json", {
+                    "destination": plan["path"], "offset": len(BASE), "preceding": [],
+                    "addition": addition.decode(), "original": plan["baseline"],
+                })
+                book.write_bytes(BASE + addition[:17])
+            elif phase == "relaunch":
+                write_json(data / "ui-preferences.json", {"appearance": "light"})
             try:
                 gui_phase(exe, name, root, take, phase, ocr)
             except CloseFailure as error:
@@ -202,13 +267,14 @@ def main():
                 if not witness.is_file() or json.loads(witness.read_bytes())["sha256"] != hashlib.sha256(book.read_bytes()).hexdigest():
                     raise
                 close_errors.append(f"{phase}: {error}")
-            saved = verify_note(data, take, book)
+            finally:
+                if phase == "recover":
+                    denied.Close()
             if journal.read_bytes() != original:
                 raise AssertionError("Original journal changed")
-            if first_note is not None and first_note != saved:
-                raise AssertionError("Notebook bytes changed on relaunch")
-            first_note = saved
-            print(f"VERIFIED {phase}: single note; journal unchanged {hashlib.sha256(original).hexdigest()}", flush=True)
+            if phase in ("interrupted", "relaunch") and first_note != book.read_bytes():
+                raise AssertionError("The notebook is not the original bytes plus exactly one prepared entry")
+            print(f"VERIFIED {phase}: notebook state verified; journal unchanged {hashlib.sha256(original).hexdigest()}", flush=True)
         if close_errors:
             raise RuntimeError("; ".join(close_errors))
     finally:

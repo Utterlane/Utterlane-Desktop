@@ -152,12 +152,13 @@ class Driver:
             matches = {}
             missing = list(labels)
             # Sparse-layout OCR can omit entire solid buttons; block-layout OCR on exactly the same pixels recovers the label and its rectangle.
-            modes = ("11", "6", "button-ink")
+            modes = ("11", "6", "button-ink", "unscaled")
             if theme == "dark":
                 # Preserve both polarities of mixed-contrast dark windows: a primary button has dark ink, while outlined commands have light ink.
                 modes += ("native-polarity", "light-ink")
             for mode in modes:
-                segmentation = {"button-ink": "11", "native-polarity": "3", "light-ink": "11"}.get(mode, mode)
+                segmentation = {"button-ink": "11", "native-polarity": "3", "light-ink": "11", "unscaled": "12"}.get(mode, mode)
+                scale = 2
                 if mode == "button-ink":
                     # A colored button's text can disappear into the panel in grayscale. Keep the actual theme's button ink and OCR the same pixels at the same scale.
                     ink = (255, 255, 255) if theme == "light" else (8, 41, 87)
@@ -170,13 +171,19 @@ class Driver:
                     gray = original_gray if mode == "native-polarity" else original_gray.point(lambda n: 0 if n >= 212 else 255)
                     stream = io.BytesIO()
                     gray.resize((image.width * 2, image.height * 2), Image.Resampling.BICUBIC).save(stream, format="PNG")
+                elif mode == "unscaled":
+                    # Scaling can hide the lettering inside outlined buttons on an already high-DPI client.
+                    scale = 1
+                    stream = io.BytesIO()
+                    native = ImageOps.invert(original_gray) if theme == "dark" else image
+                    native.save(stream, format="PNG")
                 run = subprocess.run([self.ocr, "stdin", "stdout", "-l", "eng", "--psm", segmentation, "tsv"],
                                      input=stream.getvalue(), capture_output=True, timeout=10, check=True,
                                      creationflags=subprocess.CREATE_NO_WINDOW)
                 tsv = run.stdout.decode("utf-8")
                 path.with_suffix(f".psm{mode}.tsv").write_text(tsv, encoding="utf-8", newline="")
                 rows = [r for r in csv.DictReader(io.StringIO(tsv), delimiter="\t", quoting=csv.QUOTE_NONE) if r["level"] == "5" and r["text"].strip()]
-                matches.update((label, locate(rows, label, image.width)) for label in missing)
+                matches.update((label, locate(rows, label, image.width, scale)) for label in missing)
                 missing = [label for label in missing if not matches[label]]
                 if not missing:
                     break
@@ -304,9 +311,9 @@ class Driver:
         before.save(self.artifacts / f"{stage}-last-tab.png")
         raise RuntimeError(f"No keyboard focus ring on {stage}; Enter not sent")
 
-def locate(rows, phrase, width):
+def locate(rows, phrase, width, scale=2):
     """Use adjacent OCR words on one visual line. Click the middle word, never whitespace between separate controls."""
-    words = phrase.lower().split()
+    words = [word.lower().strip(".…,:;|•·()") for word in phrase.split()]
     normalized = [r["text"].lower().strip(".…,:;|•·()") for r in rows]
     hits = []
     for index in range(len(rows) - len(words) + 1):
@@ -316,8 +323,8 @@ def locate(rows, phrase, width):
         if any(tuple(r[k] for k in ("block_num", "par_num", "line_num")) != tuple(group[0][k] for k in ("block_num", "par_num", "line_num")) for r in group):
             continue
         word = group[len(group) // 2]
-        x = (2 * int(word["left"]) + int(word["width"])) // 4
-        y = (2 * int(word["top"]) + int(word["height"])) // 4
+        x = (2 * int(word["left"]) + int(word["width"])) // (2 * scale)
+        y = (2 * int(word["top"]) + int(word["height"])) // (2 * scale)
         # Exclude Home's distinct "Recording settings" button in the content area.
         if phrase != "Settings" or x < width * 0.20:
             hits.append((x, y))

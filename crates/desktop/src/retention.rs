@@ -547,6 +547,12 @@ pub(crate) fn publish_result_with_status(
     } else {
         false
     };
+    if receipt.policy.text.is_none()
+        && let Some(take) = id.strip_prefix("take-").filter(|take| take.starts_with("notes-"))
+    {
+        // The authorized Notes copy is independent of History. Preserve the immediate result even if the private Notes directory itself is inaccessible.
+        let _ = crate::notes::stage_for_delivery(root, take, &result.corrected);
+    }
     mark(&dir, "completed")?;
     Ok(publish)
 }

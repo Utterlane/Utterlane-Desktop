@@ -1270,6 +1270,71 @@ fn retry_note_uses_start_snapshot_once_and_only_the_final_text() {
 }
 
 #[test]
+fn unavailable_note_reopens_under_the_same_id_and_retries_without_history() {
+    use utterlane_desktop::{notes::{self, Destination, NotesPreferences}, retention, transcription::JobResult};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let id = "notes-retry";
+    let job = format!("take-{id}");
+    let notebook = root.join("chosen.md");
+    let moved = root.join("unavailable.md");
+    fs::write(&notebook, b"Earlier\nUnrelated entry").unwrap();
+    let prefs = NotesPreferences::selected(
+        Destination::Notebook(notebook.clone()),
+        "## Entry\n".into(),
+        "\n---\n".into(),
+    )
+    .unwrap();
+    notes::prepare(root, id, std::time::SystemTime::now(), &prefs).unwrap();
+    let mut source = PcmSink::new(root, id).unwrap();
+    source.accept(InputFormat { channels: 1, sample_rate: 16000 }, &[1, 2, 3]).unwrap();
+    source.finish().unwrap();
+    let journal = root.join(format!("capture-{id}.ulc"));
+    let original = fs::read(&journal).unwrap();
+    let policy = Settings { keep_history: false, keep_audio: false, ..Default::default() }.retention_policy();
+    let store = JobStore::open(root).unwrap();
+    store.enqueue_take_with_retention(id, &EngineSelection {
+        executable: root.join("unused"), model: root.join("unused.gguf"), language: None, resources: Default::default(),
+    }, policy).unwrap();
+    retention::publish_result(root, &job, policy, crate::history::now(), &JobResult {
+        raw: "Exact text".into(), corrected: "Exact text".into(), recovery_warning: None,
+    }).unwrap();
+    assert!(notes::delivery_state(root, id).unwrap().has_staged_entry);
+    assert_eq!(fs::read(&notebook).unwrap(), b"Earlier\nUnrelated entry");
+    fs::rename(&notebook, &moved).unwrap();
+    assert!(notes::deliver_take(root, id, Some("Exact text")).is_err());
+    let prepared = "## Entry\nExact text";
+    let s = Session::with_clipboard(root, |text| {
+        assert_eq!(text, "## Entry\nExact text");
+        Ok(())
+    });
+    s.until(|u| matches!(u, Update::NotesResults(rows) if rows.iter().any(|row|
+        row.id == job && row.state == notes::DeliveryState::Uncertain && row.can_retry)));
+    s.until(|u| matches!(u, Update::Catalog { completed, queue } if completed.is_empty() && queue.iter().any(|row| row.0 == job)));
+    s.tx.send(Request::OpenNote { id: job.clone(), request_id: 17 }).unwrap();
+    s.until(|u| matches!(u, Update::NoteDetail { id, request_id: 17, entry: Ok(entry) }
+        if id == job && entry == prepared));
+    let export = root.join("prepared.md");
+    s.tx.send(Request::ExportNote(job.clone(), export.clone())).unwrap();
+    s.until(|u| matches!(u, Update::Notice(message) if message.starts_with("Prepared entry saved to ")));
+    assert_eq!(fs::read_to_string(&export).unwrap(), prepared);
+    fs::rename(&moved, &notebook).unwrap();
+    s.tx.send(Request::DeliverNote(job.clone())).unwrap();
+    s.until(|u| matches!(u, Update::NotesResults(rows) if rows.iter().any(|row|
+        row.id == job && row.state == notes::DeliveryState::Pending && row.busy)));
+    s.until(|u| matches!(u, Update::NotesResults(rows) if rows.iter().any(|row|
+        row.id == job && row.state == notes::DeliveryState::Confirmed)));
+    s.tx.send(Request::OpenNote { id: job.clone(), request_id: 18 }).unwrap();
+    s.until(|u| matches!(u, Update::NoteDetail { id, request_id: 18, entry: Ok(entry) }
+        if id == job && entry == prepared));
+    s.tx.send(Request::CopyNote(job.clone())).unwrap();
+    s.until(|u| matches!(u, Update::Notice(message) if message == "Prepared entry copied."));
+    assert!(store.result(&job).unwrap().is_none());
+    assert_eq!(fs::read(journal).unwrap(), original);
+    assert_eq!(fs::read(&notebook).unwrap(), b"Earlier\nUnrelated entry\n---\n## Entry\nExact text");
+}
+
+#[test]
 #[ignore = "requires local CrispASR, a compatible GGUF and the public 16 kHz mono JFK fixture"]
 fn deferred_speech_becomes_one_corrected_note_after_relaunch() {
     use std::{env, path::PathBuf, time::Instant};

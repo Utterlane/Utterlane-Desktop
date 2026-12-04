@@ -663,9 +663,14 @@ pub fn imports(app: &App) -> Element<'_, Message> {
 }
 
 /// Reveal no transcript or preview before the user explicitly opens a result.
-pub fn session_results(results: &[(String, String)]) -> Element<'_, Message> {
+pub fn session_results<'a>(
+    results: &'a [(String, String)],
+    notes: &'a [utterlane_controller::service::NoteResult],
+) -> Element<'a, Message> {
     let mut list = column![eyebrow("THIS SESSION"), strong("Completed takes", 19.)].spacing(8);
-    for (id, title) in results {
+    let mut has_session_rows = false;
+    for (id, title) in results.iter().filter(|(id, _)| !id.starts_with("take-notes-")) {
+        has_session_rows = true;
         list = list.push(divider()).push(
             row![
                 strong(title.as_str(), 15.)
@@ -681,24 +686,104 @@ pub fn session_results(results: &[(String, String)]) -> Element<'_, Message> {
             .align_y(Center),
         );
     }
-    if results.is_empty() {
+    if !has_session_rows && notes.is_empty() {
         list = list.push(muted("No session results are available."));
+    }
+    let mut content = column![page(
+        "Session results",
+        "Session-only transcripts remain available until you quit. Opening a result does not add it to History."
+    )];
+    if !notes.is_empty() {
+        let mut deliveries = column![strong("Notes results", 19.)].spacing(8);
+        for note in notes {
+            deliveries = deliveries.push(divider()).push(row![
+                column![
+                    strong(note.title.as_str(), 15.).wrapping(text::Wrapping::WordOrGlyph),
+                    muted(note_status(note)).size(13),
+                ].width(Fill).spacing(4),
+                command("Open Notes result", WorkspaceLook::Command, Some(Message::OpenNote(note.id.clone()))),
+            ].spacing(8).align_y(Center).wrap());
+        }
+        content = content.push(card(deliveries));
+    }
+    if has_session_rows || notes.is_empty() {
+        content = content.push(card(list));
     }
     document(
         "session-results",
-        column![
-            page(
-                "Session results",
-                "These results are available until you quit. Opening one does not copy it or add it to History."
-            ),
-            card(list),
-            command(
-                "Back to workspace",
-                WorkspaceLook::Command,
-                Some(Message::SessionResults(false))
-            )
-        ],
+        content.push(command("Back to workspace", WorkspaceLook::Command, Some(Message::SessionResults(false)))),
     )
+}
+
+fn note_status(note: &utterlane_controller::service::NoteResult) -> &'static str {
+    use utterlane_desktop::notes::DeliveryState;
+    if note.busy {
+        return "Delivery pending · checking destination";
+    }
+    match note.state {
+        DeliveryState::Pending => "Delivery pending",
+        DeliveryState::Confirmed => "Delivery confirmed",
+        DeliveryState::Uncertain => "Delivery uncertain",
+    }
+}
+
+pub fn note_detail<'a>(note: &'a utterlane_controller::service::NoteResult, entry: &'a str, confirming_discard: bool) -> Element<'a, Message> {
+    let header = row![
+        column![eyebrow("NOTES RESULT"), strong(note.title.as_str(), 24.).wrapping(text::Wrapping::WordOrGlyph)]
+            .width(Fill),
+        command("Close", WorkspaceLook::Command, Some(Message::CloseDetail)),
+    ].spacing(8).align_y(Center);
+    let destination = note.destination.as_ref().map_or_else(
+        || "No verified destination".into(),
+        |path| path.display().to_string(),
+    );
+    let mut delivery = column![
+        strong(note_status(note), 18.),
+        muted(format!("Destination: {destination}")).wrapping(text::Wrapping::WordOrGlyph),
+    ].spacing(8);
+    if let Some(issue) = &note.issue {
+        delivery = delivery.push(muted(issue.as_str()).wrapping(text::Wrapping::WordOrGlyph));
+    }
+    if note.has_staged_entry {
+        delivery = delivery.push(muted("The private retry copy remains available across relaunch until delivery is confirmed or the retry copy is explicitly discarded."));
+    }
+    if note.state == utterlane_desktop::notes::DeliveryState::Confirmed {
+        delivery = delivery.push(muted("Confirmation describes the recorded delivery. The entry below comes from the available take text; the notebook is not opened."));
+    }
+    let can_retry = note.can_retry && !note.busy && !confirming_discard;
+    let prepared = column![
+        strong("Prepared entry", 18.),
+        row![
+            command("Copy prepared entry", WorkspaceLook::Primary, Some(Message::CopyNote(note.id.clone()))),
+            command("Save as…", WorkspaceLook::Command, Some(Message::SaveNote(note.id.clone()))),
+            command(
+                "Retry delivery",
+                WorkspaceLook::Command,
+                can_retry.then(|| Message::RetryNote(note.id.clone())),
+            ),
+            command(
+                "Discard retry…",
+                WorkspaceLook::Command,
+                can_retry.then(|| Message::ConfirmDiscardNoteRetry(note.id.clone())),
+            ),
+        ].spacing(8).wrap(),
+        crate::workspace::result_transcript(entry).map(Message::Workspace),
+    ].spacing(10);
+    if confirming_discard {
+        delivery = delivery.push(column![
+            strong("Discard this Notes retry?", 16.),
+            muted("This removes any private retry copy and releases this take’s place in the notebook. The source recording, any separately retained transcript, and the destination stay unchanged. Save the prepared entry first if you need a copy."),
+            row![
+                named_action_button(
+                    "keep-note-retry",
+                    button(text("Keep retry")).padding(BUTTON_PADDING).style(WorkspaceLook::Primary.style()),
+                    Some(Message::KeepNoteRetry),
+                ),
+                command("Discard retry", WorkspaceLook::Danger, Some(Message::DiscardNoteRetry(note.id.clone()))),
+            ].spacing(8).wrap(),
+        ].spacing(8));
+    }
+    document("note-result", column![header, card(delivery), card(prepared)])
 }
 
 pub fn detail(app: &App) -> Element<'_, Message> {

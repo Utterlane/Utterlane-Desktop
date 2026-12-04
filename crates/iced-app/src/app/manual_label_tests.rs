@@ -63,7 +63,7 @@ fn restored_import_detail_displays_its_absolute_source_even_after_it_moves() {
             app.system_dark = dark;
             let words = surfaces::surface_words(surfaces::detail(&app));
             assert_eq!(words.iter().any(|s| s == "Open original"), !moved);
-            surfaces::check_selectable_path(surfaces::detail(&app), source.to_str().unwrap(), dark);
+            surfaces::check_selectable_text(surfaces::detail(&app), source.to_str().unwrap(), dark);
         }
         assert_eq!(app.detail.as_ref().unwrap().text, "Synthetic words.");
     }

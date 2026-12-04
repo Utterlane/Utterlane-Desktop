@@ -89,6 +89,44 @@ impl<'a> Surface<'a> {
 }
 
 #[test]
+fn notes_retry_uses_the_open_result_id_and_is_disabled_while_pending() {
+    use utterlane_controller::service::NoteResult;
+    use utterlane_desktop::notes::DeliveryState;
+    let mut result = NoteResult {
+        id: "take-notes-selected".into(),
+        title: "Notes take".into(),
+        destination: Some("selected.md".into()),
+        state: DeliveryState::Uncertain,
+        can_retry: true,
+        has_staged_entry: true,
+        busy: false,
+        issue: None,
+    };
+    for busy in [false, true] {
+        result.busy = busy;
+        let mut surface = Surface::at_size(
+            library::note_detail(&result, "## Prepared\nPrivate text", false),
+            Size::new(440., 560.),
+        );
+        let mut retry = false;
+        for _ in 0..10 {
+            surface.focus(operation::focusable::focus_next());
+            for message in surface.press(Named::Enter, false) {
+                if let Message::RetryNote(id) = message {
+                    assert_eq!(id, "take-notes-selected");
+                    retry = true;
+                }
+            }
+        }
+        assert_eq!(retry, !busy);
+    }
+    let prepared = "## Prepared\nPrivate text";
+    for dark in [false, true] {
+        check_selectable_text(library::note_detail(&result, prepared, false), prepared, dark);
+    }
+}
+
+#[test]
 fn narrow_settings_catalog_radio_activates_from_the_keyboard() {
     use crate::preferences::{self, Section};
     let mut preferences = preferences::Preferences::default();
@@ -171,8 +209,8 @@ fn settings_storage_is_reachable_by_keyboard() {
     panic!("Tab could not reach Settings → Storage & privacy");
 }
 
-/// Tab through the real detail controls and select/copy into an in-process clipboard. The keyboard shortcut must copy the complete path independently of the words in the transcript editor.
-pub(crate) fn check_selectable_path(view: Element<'_, Message>, path: &str, dark: bool) {
+/// Tab through the actual detail controls and copy the complete expected value into an in-process clipboard.
+pub(crate) fn check_selectable_text(view: Element<'_, Message>, expected: &str, dark: bool) {
     use iced::advanced::renderer::{Headless, Style};
     #[derive(Default)]
     struct LocalClipboard(String);
@@ -222,11 +260,11 @@ pub(crate) fn check_selectable_path(view: Element<'_, Message>, path: &str, dark
                 &mut board,
             );
         }
-        if board.0 == path {
+        if board.0 == expected {
             return;
         }
     }
-    panic!("The full source path could not be selected and copied");
+    panic!("The full expected text could not be selected and copied");
 }
 
 // Native widget operations expose the text that actually made it into the laid-out result.
@@ -273,7 +311,7 @@ fn session_result_opens_its_exact_queue_id_only_on_activation() {
         ("take-private".to_owned(), "Same title".to_owned()),
         ("joined-take-next".to_owned(), "Same title".to_owned()),
     ];
-    let mut surface = Surface::new(session_results(&rows));
+    let mut surface = Surface::new(session_results(&rows, &[]));
     for (expected, _) in &rows {
         surface.focus(operation::focusable::focus_next());
         assert!(surface.press(Named::Enter, true).is_empty());
@@ -455,7 +493,7 @@ fn recovery_words_are_selectable_without_an_audio_save_action() {
         ..Default::default()
     };
     for dark in [false, true] {
-        check_selectable_path(recovery_panel(&take), &take.text, dark);
+        check_selectable_text(recovery_panel(&take), &take.text, dark);
     }
     let mut surface = Surface::new(recovery_panel(&take));
     let mut copied = false;

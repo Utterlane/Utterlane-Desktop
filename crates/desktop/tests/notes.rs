@@ -4,6 +4,106 @@ use utterlane_desktop::notes::deliver;
 use utterlane_desktop::notes::{self, Destination, NotesPreferences};
 
 #[test]
+fn result_projection_uses_private_receipts_even_when_the_notebook_is_unavailable() {
+    let root = tempdir().unwrap();
+    let book = root.path().join("chosen.md");
+    fs::write(&book, "Unrelated entry").unwrap();
+    let selected = book.canonicalize().unwrap();
+    let prefs = NotesPreferences::selected(
+        Destination::Notebook(book.clone()),
+        "## Entry\n".into(),
+        "\n---\n".into(),
+    )
+    .unwrap();
+    notes::prepare(root.path(), "notes-a", std::time::SystemTime::now(), &prefs).unwrap();
+    fs::rename(&book, root.path().join("moved.md")).unwrap();
+    assert!(notes::deliver_take(root.path(), "notes-a", Some("Final text")).is_err());
+    let projected = notes::delivery_state(root.path(), "notes-a").unwrap();
+    assert_eq!(projected.destination, selected);
+    assert_eq!(projected.state, notes::DeliveryState::Uncertain);
+    assert!(projected.has_staged_entry);
+    assert_eq!(
+        notes::prepared_entry(root.path(), "notes-a", || panic!("Use the frozen entry")).unwrap(),
+        "## Entry\nFinal text"
+    );
+    assert_eq!(fs::read(root.path().join("moved.md")).unwrap(), b"Unrelated entry");
+    assert!(!book.exists());
+}
+
+#[test]
+fn notebook_unavailable_at_start_preserves_destination_and_entry_without_appending() {
+    let root = tempdir().unwrap();
+    let book = root.path().join("chosen.md");
+    fs::write(&book, "Unrelated entry").unwrap();
+    let prefs = NotesPreferences::selected(
+        Destination::Notebook(book.clone()), "## Entry\n".into(), "\n\n".into(),
+    ).unwrap();
+    let moved = root.path().join("moved.md");
+    fs::rename(&book, &moved).unwrap();
+    assert!(notes::prepare(root.path(), "notes-a", std::time::SystemTime::now(), &prefs).is_err());
+    let destination = notes::prepare_for_capture(root.path(), "notes-a", std::time::SystemTime::now(), &prefs).unwrap();
+    fs::rename(moved, &book).unwrap();
+    let projected = notes::delivery_state(root.path(), "notes-a").unwrap();
+    assert_eq!(projected.destination, destination);
+    assert_eq!(projected.state, notes::DeliveryState::Uncertain);
+    assert!(!projected.can_retry && !projected.has_staged_entry);
+    assert_eq!(
+        notes::prepared_entry(root.path(), "notes-a", || Ok("Final text".into())).unwrap(),
+        "## Entry\nFinal text"
+    );
+    assert!(notes::deliver_take(root.path(), "notes-a", Some("Final text")).is_err());
+    assert_eq!(fs::read(&book).unwrap(), b"Unrelated entry");
+}
+
+#[test]
+fn retry_recognizes_a_complete_unconfirmed_append_and_preserves_a_later_entry() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("notebook.md");
+    fs::write(&path, "Earlier entry").unwrap();
+    let prefs = NotesPreferences::selected(
+        Destination::Notebook(path.clone()), "## Entry\n".into(), "\n---\n".into(),
+    ).unwrap();
+    notes::prepare(root.path(), "notes-a", std::time::SystemTime::now(), &prefs).unwrap();
+    let dir = root.path().join("notes/note-notes-a");
+    let plan: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("plan.json")).unwrap()).unwrap();
+    fs::write(dir.join("body.json"), serde_json::to_vec("## Entry\nExact words").unwrap()).unwrap();
+    fs::write(dir.join("markdown-delivery.json"), serde_json::json!({
+        "destination": plan["path"], "offset": 13, "preceding": [],
+        "addition": "\n---\n## Entry\nExact words", "original": plan["baseline"],
+    }).to_string()).unwrap();
+    let original = b"Earlier entry\n---\n## Entry\nExact words\nAnother person's entry";
+    fs::write(&path, original).unwrap();
+    for _ in 0..2 {
+        notes::deliver_take(root.path(), "notes-a", None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+    let projected = notes::delivery_state(root.path(), "notes-a").unwrap();
+    assert_eq!(projected.state, notes::DeliveryState::Confirmed);
+    assert!(!projected.has_staged_entry && !projected.can_retry);
+}
+
+#[test]
+fn legacy_managed_retry_checks_for_an_edit_before_the_saved_boundary() {
+    let root = tempdir().unwrap();
+    let book = root.path().join("notebook.md");
+    let original = "a".repeat(5000);
+    fs::write(&book, &original).unwrap();
+    let prefs = NotesPreferences::selected(Destination::Notebook(book.clone()), "".into(), "\n".into()).unwrap();
+    notes::prepare(root.path(), "notes-a", std::time::SystemTime::now(), &prefs).unwrap();
+    let dir = root.path().join("notes/note-notes-a");
+    fs::write(dir.join("body.json"), r#""New entry""#).unwrap();
+    fs::write(dir.join("markdown-delivery.json"), serde_json::json!({
+        "destination": book.canonicalize().unwrap(), "offset": original.len(),
+        "preceding": original.as_bytes()[904..], "addition": "\nNew entry",
+    }).to_string()).unwrap();
+    let edited = format!("b{}", &original[1..]);
+    fs::write(&book, &edited).unwrap();
+    assert!(notes::deliver_take(root.path(), "notes-a", None).is_err());
+    assert_eq!(fs::read_to_string(&book).unwrap(), edited);
+    assert!(notes::delivery_state(root.path(), "notes-a").unwrap().has_staged_entry);
+}
+
+#[test]
 fn startup_scrubs_only_matching_direct_retry_without_needing_the_notebook() {
     let root = tempdir().unwrap();
     let external = tempdir().unwrap();
