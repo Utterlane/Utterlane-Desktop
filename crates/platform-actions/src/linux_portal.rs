@@ -138,6 +138,8 @@ fn tray_registered<'a>(host: bool, ours: &str, mut items: impl Iterator<Item = &
 #[cfg(target_os = "linux")]
 mod gio;
 #[cfg(target_os = "linux")]
+pub(crate) use gio::gnome;
+#[cfg(target_os = "linux")]
 pub(crate) use gio::Worker;
 
 #[cfg(test)]

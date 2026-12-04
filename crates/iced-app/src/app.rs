@@ -30,6 +30,8 @@ struct RecordingSetupDialog {
 }
 
 pub(crate) mod hud;
+#[cfg(target_os = "linux")]
+mod gnome_hud;
 #[cfg(target_os = "macos")]
 mod mac_hud;
 mod reminders;
@@ -406,6 +408,8 @@ pub enum Message {
     HudEvent(window::Id, hud::Event),
     HideHud,
     HudShown(window::Id, Result<(), String>),
+    #[cfg(target_os = "linux")]
+    GnomeHudDisplay(Result<platform_actions::gnome_hud::DisplayIdentity, String>),
     HudKeyboardControl(window::Id),
     HudKeyboardStarted(window::Id, hud::KeyboardVisit, Result<(), String>),
     HudKeyboardFinished(window::Id, hud::KeyboardVisit, Result<(), String>),
@@ -554,6 +558,8 @@ pub struct App {
     discard_confirmation: discard::Confirmation,
     #[cfg(target_os = "macos")]
     mac_hud: Option<mac_hud::FloatingPanel>,
+    #[cfg(target_os = "linux")]
+    gnome_hud: gnome_hud::Controller,
     settings: Option<window::Id>,
     recording_setup: Option<RecordingSetupDialog>,
     picker: Option<window::Id>,
@@ -796,6 +802,8 @@ impl App {
                 discard_confirmation: discard::Confirmation::default(),
                 #[cfg(target_os = "macos")]
                 mac_hud: None,
+                #[cfg(target_os = "linux")]
+                gnome_hud: gnome_hud::Controller::default(),
                 settings: None,
                 recording_setup: None,
                 picker: None,
@@ -1100,6 +1108,10 @@ impl App {
     }
     #[cfg(not(target_os = "macos"))]
     fn open_hud(&mut self, reveal: bool) -> Task<Message> {
+        #[cfg(target_os = "linux")]
+        if platform_actions::gnome_hud::Publisher::applies() {
+            return self.open_gnome_hud();
+        }
         if let Some(id) = self.hud {
             return self.hud_event(
                 id,
@@ -1246,6 +1258,8 @@ impl App {
             return Task::none();
         }
         self.detail_audio = Default::default();
+        #[cfg(target_os = "linux")]
+        self.gnome_hud.stop();
         if self
             .runtime
             .as_ref()
@@ -1475,6 +1489,10 @@ impl App {
                     self.capture_generation = generation;
                     self.clear_discard_prompt();
                 }
+            }
+            #[cfg(target_os = "linux")]
+            Update::GnomeHudCapture { generation, active, has_take, can_start, stop_tail } => {
+                self.gnome_hud.capture(generation, active, has_take, can_start, stop_tail);
             }
             Update::Catalog { completed, queue } => {
                 self.hud_state.catalog(&queue);
@@ -1751,7 +1769,13 @@ impl App {
         match event {
             Intent::Restore => return self.restore(),
             Intent::ShowHud => return self.open_hud(false),
-            Intent::KeyboardControl => return self.enter_hud_keyboard_control(),
+            Intent::KeyboardControl => {
+                #[cfg(target_os = "linux")]
+                if self.gnome_hud.keyboard_enter() {
+                    return Task::none();
+                }
+                return self.enter_hud_keyboard_control();
+            }
             Intent::ToggleRecording => self.send(Request::Toggle),
             Intent::Notes => self.send(Request::Notes),
             Intent::Recents => return self.open_picker(true, None),
@@ -1821,6 +1845,8 @@ impl App {
             self.import_progress.clear();
             self.workspace.notice =
                 "Workspace service stopped. Reopen to inspect saved audio.".into();
+            #[cfg(target_os = "linux")]
+            self.gnome_hud.workspace_closed();
             #[cfg(target_os = "macos")]
             self.sync_mac_hud_presentation(false);
             return self.sync_hud();
@@ -1829,6 +1855,8 @@ impl App {
         tasks.extend(intents.into_iter().map(|i| self.platform_event(i)));
         #[cfg(target_os = "macos")]
         tasks.extend(self.mac_panel_updates());
+        #[cfg(target_os = "linux")]
+        tasks.extend(self.gnome_hud_updates());
         tasks.push(self.sync_hud());
         if more {
             tasks.push(Task::done(Message::Tick));
@@ -2149,6 +2177,13 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.update_message(message);
+        #[cfg(target_os = "linux")]
+        self.sync_gnome_hud();
+        task
+    }
+
+    fn update_message(&mut self, message: Message) -> Task<Message> {
         let prior_hud_scale = matches!(&message, Message::Preferences(_)).then(|| self.prefs.hud_scale());
         #[cfg(target_os = "macos")]
         let prior_dark = self.dark();
@@ -2612,6 +2647,8 @@ impl App {
             }
             Message::HudShown(id,Ok(())) if self.hud==Some(id) => return self.hud_event(id,hud::Event::Ready),
             Message::HudShown(..) => {}
+            #[cfg(target_os = "linux")]
+            Message::GnomeHudDisplay(result) => return self.start_gnome_hud(result),
             Message::HudKeyboardControl(id) if self.hud == Some(id) => return self.enter_hud_keyboard_control(),
             Message::HudKeyboardControl(_) => {}
             Message::HudKeyboardStarted(id, visit, result) => return self.hud_keyboard_started(id, visit, result),

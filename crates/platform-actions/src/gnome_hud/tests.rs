@@ -1,0 +1,410 @@
+use super::*;
+use std::cell::Cell;
+
+struct FakeBus {
+    shell: Cell<bool>,
+    publisher: Cell<bool>,
+    replaced: Cell<bool>,
+    compositor: Credentials,
+    approved_shell: bool,
+    paired: bool,
+}
+
+impl Default for FakeBus {
+    fn default() -> Self {
+        Self {
+            shell: Cell::new(true),
+            publisher: Cell::new(true),
+            replaced: Cell::new(false),
+            compositor: Credentials { uid: 1000, pid: 87 },
+            approved_shell: true,
+            paired: true,
+        }
+    }
+}
+
+impl Identity for FakeBus {
+    fn owner(&self, name: &str) -> Option<String> {
+        match name {
+            SHELL if self.shell.get() => Some(
+                if self.replaced.get() {
+                    ":1.43"
+                } else {
+                    ":1.42"
+                }
+                .into(),
+            ),
+            NAME if self.publisher.get() => Some(":1.9".into()),
+            _ => None,
+        }
+    }
+
+    fn credentials(&self, sender: &str) -> Option<Credentials> {
+        match sender {
+            ":1.9" => Some(Credentials {
+                uid: 1000,
+                pid: 350,
+            }),
+            ":1.42" => Some(Credentials { uid: 1000, pid: 87 }),
+            ":1.43" => Some(Credentials { uid: 1000, pid: 88 }),
+            _ => None,
+        }
+    }
+
+    fn compositor(&self) -> Option<Credentials> {
+        Some(self.compositor)
+    }
+    fn approved_shell(&self, _: u32) -> bool {
+        self.approved_shell
+    }
+    fn paired_extension(&self, _: &str) -> bool {
+        self.paired
+    }
+}
+
+fn state() -> Snapshot {
+    Snapshot {
+        visible: true,
+        caption: Some("Synthetic caption".into()),
+        ..Snapshot::default()
+    }
+}
+
+fn open(
+    model: &mut Endpoint,
+    bus: &FakeBus,
+    sender: &str,
+    token: &str,
+    major: u32,
+    now: Instant,
+) -> Option<Snapshot> {
+    model
+        .open(
+            Open {
+                publisher: ":1.9",
+                sender,
+                version: (major, 0),
+                capabilities: &[CAPABILITY],
+            },
+            bus,
+            token.into(),
+            now,
+        )
+        .then(|| model.state.clone())
+}
+
+#[test]
+fn identity_requires_the_current_shell_in_this_wayland_session_and_the_paired_package() {
+    let good = FakeBus::default();
+    assert!(attest(&good, ":1.9", ":1.42"));
+    assert!(!attest(&good, ":1.9", ":1.43"), "same UID is insufficient");
+    for bad in [
+        FakeBus {
+            compositor: Credentials { uid: 1000, pid: 88 },
+            ..FakeBus::default()
+        },
+        FakeBus {
+            approved_shell: false,
+            ..FakeBus::default()
+        },
+        FakeBus {
+            paired: false,
+            ..FakeBus::default()
+        },
+        FakeBus {
+            shell: Cell::new(false),
+            ..FakeBus::default()
+        },
+        FakeBus {
+            publisher: Cell::new(false),
+            ..FakeBus::default()
+        },
+    ] {
+        assert!(!attest(&bad, ":1.9", ":1.42"));
+    }
+}
+
+#[test]
+fn only_the_current_confirmed_session_can_read_and_command() {
+    let now = Instant::now();
+    let mut model = Endpoint::new("instance".into());
+    let bus = FakeBus::default();
+    model.update(state());
+    assert!(open(&mut model, &bus, ":1.42", "token", 2, now).is_none());
+    assert!(open(&mut model, &bus, ":1.43", "token", 1, now).is_none());
+    let initial = open(&mut model, &bus, ":1.42", "token", 1, now).unwrap();
+    assert_eq!(initial.caption.as_deref(), Some("Synthetic caption"));
+    assert!(model.read(":1.43", "token", 0, 0, now).is_none());
+    assert!(model.read(":1.42", "other", 0, 0, now).is_none());
+    assert!(
+        model
+            .command(":1.42", "token", 1, 0, Command::Restore, now)
+            .is_none()
+    );
+    assert!(
+        model
+            .read(":1.42", "token", initial.revision, 0, now)
+            .is_some()
+    );
+    assert_eq!(
+        model.command(":1.42", "token", 1, 0, Command::Restore, now),
+        Some(Receipt::Dispatch)
+    );
+    model.receipt(1, Receipt::Accepted);
+    assert_eq!(
+        model.command(":1.42", "token", 1, 0, Command::Restore, now),
+        Some(Receipt::Accepted)
+    );
+    assert_eq!(
+        model.command(":1.42", "token", 2, 1, Command::Restore, now),
+        Some(Receipt::Stale)
+    );
+    assert!(!model.close(":1.43", "token"));
+    assert!(model.close(":1.42", "token"));
+    assert!(model.read(":1.42", "token", 0, 0, now).is_none());
+}
+
+#[test]
+fn provisional_open_expires_and_new_open_rotates_the_token() {
+    let now = Instant::now();
+    let mut model = Endpoint::new("instance".into());
+    let bus = FakeBus::default();
+    open(&mut model, &bus, ":1.42", "old", 1, now).unwrap();
+    assert!(model.expire(now + Duration::from_secs(3)));
+    assert!(model.read(":1.42", "old", 0, 0, now).is_none());
+    open(&mut model, &bus, ":1.42", "new", 1, now).unwrap();
+    open(&mut model, &bus, ":1.42", "latest", 1, now).unwrap();
+    assert!(model.read(":1.42", "new", 0, 0, now).is_none());
+    assert!(model.read(":1.42", "latest", 0, 0, now).is_some());
+    assert_eq!(model.owner_lost(SHELL, ":1.43", ":1.9"), None);
+    bus.replaced.set(true);
+    assert_eq!(
+        model.owner_lost(SHELL, ":1.42", ":1.9"),
+        Some(OwnerLoss::Renderer)
+    );
+    model.revoke_peer().unwrap();
+    assert!(model.read(":1.42", "latest", 0, 0, now).is_none());
+    assert!(open(&mut model, &bus, ":1.42", "stale", 1, now).is_none());
+    assert_eq!(
+        model.owner_lost(NAME, ":1.9", ":1.9"),
+        Some(OwnerLoss::Publisher)
+    );
+}
+
+#[test]
+fn notifications_coalesce_and_read_drops_frames_from_an_old_presentation() {
+    let now = Instant::now();
+    let mut model = Endpoint::new("instance".into());
+    model.update(state());
+    let initial = open(&mut model, &FakeBus::default(), ":1.42", "token", 1, now).unwrap();
+    model
+        .read(":1.42", "token", initial.revision, 0, now)
+        .unwrap();
+    model.frame(Frame {
+        reveal: 0.5,
+        ..Frame::default()
+    });
+    assert_eq!(model.notify(), Some((":1.42", "token")));
+    model.frame(Frame {
+        reveal: 0.7,
+        ..Frame::default()
+    });
+    assert_eq!(model.notify(), None);
+    let (_, frame) = model
+        .read(":1.42", "token", initial.revision, 0, now)
+        .unwrap();
+    assert_eq!(frame.unwrap().reveal, 0.7);
+    assert_eq!(
+        model.notify(),
+        None,
+        "a Read acknowledgment must not create another update"
+    );
+    model.frame(Frame {
+        reveal: 0.8,
+        ..Frame::default()
+    });
+    model.update(Snapshot {
+        take: Some(1),
+        ..state()
+    });
+    let (snapshot, frame) = model
+        .read(":1.42", "token", initial.revision, 0, now)
+        .unwrap();
+    assert!(snapshot.unwrap().generation > initial.generation);
+    assert!(frame.is_none());
+}
+
+#[test]
+fn disabled_unpaired_and_modified_installations_do_not_get_captions() {
+    let now = Instant::now();
+    let mut model = Endpoint::new("instance".into());
+    model.update(state());
+    let pin = "f9".repeat(32);
+    let profile = format!("{{\"publisherSha256\": \"{pin}\"}}\n");
+    let read = |profile: &str, modified| {
+        matches_package(
+            |name| match name {
+                "profile.json" => Some(profile.as_bytes().to_vec()),
+                "peer.js" if modified => Some(b"same UUID, different code".to_vec()),
+                name => PACKAGE
+                    .iter()
+                    .find(|(file, _)| *file == name)
+                    .map(|(_, bytes)| bytes.to_vec()),
+            },
+            &pin,
+        )
+    };
+    for (profile, modified, opens) in [
+        ("{\"fixture\": true}\n", false, false),
+        ("{}\n", false, false),
+        (&profile, true, false),
+        (&profile, false, true),
+    ] {
+        let bus = FakeBus {
+            paired: read(profile, modified),
+            ..FakeBus::default()
+        };
+        assert_eq!(
+            open(&mut model, &bus, ":1.42", "token", 1, now).is_some(),
+            opens
+        );
+    }
+}
+
+#[test]
+fn a_view_confirm_is_bounded_and_only_the_current_keyboard_serial_can_clear_focus() {
+    let now = Instant::now();
+    let mut model = Endpoint::new("instance".into());
+    model.update(Snapshot {
+        keyboard_serial: 2,
+        keyboard_wanted: true,
+        epoch: 5,
+        ..state()
+    });
+    open(&mut model, &FakeBus::default(), ":1.42", "secret", 1, now).unwrap();
+    assert!(model.view().is_none());
+    let view = View {
+        mapped: true,
+        width: u32::MAX,
+        keyboard: Keyboard::Focused,
+        serial: 2,
+        ..View::default()
+    };
+    assert_eq!(model.report(":1.43", "secret", view, now), None);
+    assert_eq!(model.report(":1.42", "secret", view, now), Some(true));
+    assert_eq!(model.view().unwrap().width, 8192);
+    assert_eq!(
+        model.report(":1.42", "secret", View { serial: 1, ..view }, now),
+        Some(false)
+    );
+    assert_eq!(model.view().unwrap().keyboard, Keyboard::Focused);
+    assert_eq!(
+        model.command(":1.42", "secret", 1, 4, Command::KeyboardLeave(1), now),
+        Some(Receipt::Stale)
+    );
+    assert_eq!(
+        model.command(":1.42", "secret", 2, 4, Command::KeyboardLeave(2), now),
+        Some(Receipt::Dispatch)
+    );
+    let guard = model.command_guard().unwrap();
+    model.revoke_peer().unwrap();
+    assert!(
+        !guard.load(Ordering::Acquire),
+        "queued callbacks must not survive revocation"
+    );
+}
+
+#[test]
+fn wire_payload_is_bounded_and_quotes_user_text_as_data() {
+    let mut model = Endpoint::new("instance".into());
+    model.update(Snapshot {
+        caption: Some(format!("'\0\\\n{}", "😀".repeat(257))),
+        ..state()
+    });
+    let caption = model.state.caption.as_deref().unwrap();
+    assert!(!caption.contains('\0'));
+    assert!(caption.encode_utf16().count() <= 512);
+    let payload = wire::snapshot(&model.state);
+    assert!(payload.contains(r"'caption': <'\'\\\u000a"));
+    assert!(payload.contains("'revision': <uint64 1>"));
+    assert!(wire::frame(&Frame::default()).contains("'levels': <@ad []>"));
+    assert_eq!(wire::empty(), "@a{sv} {}");
+    assert!(
+        wire::XML
+            .to_str()
+            .unwrap()
+            .contains("<signal name='Changed'><arg type='s'/></signal>")
+    );
+}
+
+#[test]
+fn replacement_session_does_not_inherit_the_previous_keyboard_request() {
+    let now = Instant::now();
+    let mut model = Endpoint::new("instance".into());
+    let bus = FakeBus::default();
+    let previous = Snapshot {
+        keyboard_wanted: true,
+        keyboard_serial: 9,
+        ..state()
+    };
+    model.update(previous.clone());
+    open(&mut model, &bus, ":1.42", "replacement", 1, now).unwrap();
+    assert_eq!(model.disarm_keyboard(), Some(9));
+    model.update(previous.clone());
+    assert!(!model.state.keyboard_wanted);
+    model.update(Snapshot {
+        keyboard_serial: 10,
+        ..previous
+    });
+    assert!(model.state.keyboard_wanted);
+}
+
+#[test]
+fn a_hidden_presentation_does_not_send_caption_text_or_frames() {
+    let now = Instant::now();
+    let mut model = Endpoint::new("instance".into());
+    model.update(state());
+    let initial = open(&mut model, &FakeBus::default(), ":1.42", "token", 1, now).unwrap();
+    model.update(Snapshot {
+        visible: false,
+        ..state()
+    });
+    model.frame(Frame {
+        reveal: 1.0,
+        ..Frame::default()
+    });
+    let (hidden, frame) = model
+        .read(":1.42", "token", initial.revision, 0, now)
+        .unwrap();
+    assert!(hidden.unwrap().caption.is_none());
+    assert!(frame.is_none());
+    model.update(state());
+    let (shown, _) = model
+        .read(":1.42", "token", initial.revision, 0, now)
+        .unwrap();
+    assert_eq!(shown.unwrap().caption.as_deref(), Some("Synthetic caption"));
+}
+
+#[test]
+fn finishing_status_distinguishes_unmeasured_estimation_from_a_measured_fill() {
+    let waiting = Snapshot {
+        finishing: true,
+        ..state()
+    };
+    assert!(wire::snapshot(&waiting).contains("'progressKind': <'measured'>"));
+    let estimating = Snapshot {
+        fraction: Some(0.25),
+        ..waiting.clone()
+    };
+    assert!(wire::snapshot(&estimating).contains("'progressKind': <'estimating'>"));
+    let measured = Snapshot {
+        eta: Some(4),
+        ..estimating
+    };
+    assert!(wire::snapshot(&measured).contains("'progressKind': <'measured'>"));
+    let complete = Snapshot {
+        fraction: Some(1.0),
+        ..waiting
+    };
+    assert!(wire::snapshot(&complete).contains("'progressKind': <'finishing'>"));
+}

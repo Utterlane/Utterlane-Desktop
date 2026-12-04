@@ -1,13 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import * as fixture from './fixture-state.js';
-import {Presentation, scaleStep, dotRelease, localUnixBus, normalizeProfile, publisherTrusted}
+import {Presentation, scaleStep, dotRelease, localUnixBus, normalizeProfile, publisherTrusted, XML}
     from './utterlane-hud@utterlane.github.io/protocol.js';
 
 const {FixtureState} = fixture;
 const view = {mapped: true, width: 120, hover: false, hold: false, keyboard: 'inactive', serial: 0};
 const frame = {generation: 1, sequence: 1, meterSequence: 4, levels: [0.1, 0.6], reveal: 0.5, stripePhase: 0};
+
+test('the paired renderer and Rust publisher use identical D-Bus introspection', () => {
+    const source = readFileSync(new URL('../../crates/platform-actions/src/gnome_hud/wire.rs', import.meta.url), 'utf8');
+    const publisherXml = source.match(/const XML: &CStr = c"(<node>.*?<\/node>)";/s)?.[1];
+    assert.ok(publisherXml);
+    const normalized = value => value.replaceAll("'", '"').replace(/\s+/g, ' ').trim();
+    assert.equal(normalized(publisherXml), normalized(XML));
+});
 
 test('a late Stop cannot stop the next take and a replay does not extend the tail', () => {
     const app = new FixtureState();

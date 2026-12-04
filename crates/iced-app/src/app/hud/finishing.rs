@@ -97,6 +97,11 @@ impl Finishing {
 }
 
 impl Take {
+    #[cfg(target_os = "linux")]
+    pub(in crate::app) fn eta_seconds(&self) -> Option<u32> {
+        self.remaining.map(|duration| duration.as_secs_f64().ceil().max(1.0) as u32)
+    }
+
     pub(in crate::app) fn fraction(&self) -> Option<f64> {
         self.progress.or(self.live_progress)
             .map(|work| work.completed as f64 / work.total as f64)

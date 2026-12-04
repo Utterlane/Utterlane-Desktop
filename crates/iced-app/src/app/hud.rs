@@ -288,6 +288,10 @@ impl App {
     pub(super) fn recording_clock_visible(&self) -> bool {
         #[cfg(target_os = "macos")]
         return self.mac_hud_visible();
+        #[cfg(target_os = "linux")]
+        if self.gnome_hud.visible() {
+            return true;
+        }
         #[cfg(not(target_os = "macos"))]
         self.hud.is_some()
     }
