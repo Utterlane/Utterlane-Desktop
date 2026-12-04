@@ -292,6 +292,7 @@ pub(crate) enum ReadRequest {
         title: String,
         queued: bool,
         session_text: Option<String>,
+        request: Option<u64>,
     },
     Copy(String),
     ExportTrack {
@@ -480,7 +481,9 @@ impl ReadRequest {
                 let _ = session;
                 Ok(Update::Statistics(totals))
             }
-            Self::Open { id, title, queued, session_text } => {
+            Self::Open { id, title, queued, session_text, request } => {
+                #[cfg(not(any(test, feature = "workspace-ui")))]
+                let _ = request;
                 #[cfg(any(test, feature = "workspace-ui"))]
                 let session_only = session_text.is_some();
                 let (info, text) = if let Some(text) = session_text {
@@ -508,6 +511,8 @@ impl ReadRequest {
                 if queued {
                     Ok(Update::QueuedDetail {
                         #[cfg(any(test, feature = "workspace-ui"))]
+                        request_id: request,
+                        #[cfg(any(test, feature = "workspace-ui"))]
                         session_only,
                         #[cfg(any(test, feature = "workspace-ui"))]
                         original,
@@ -518,6 +523,8 @@ impl ReadRequest {
                     })
                 } else {
                     Ok(Update::Detail {
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        request_id: request,
                         #[cfg(any(test, feature = "workspace-ui"))]
                         original,
                         id,
@@ -556,14 +563,14 @@ impl ReadRequest {
 #[cfg(any(test, feature = "workspace-ui"))]
 pub(crate) fn playback_files(
     root: &Path, store: &JobStore, id: &str, track: Option<u16>, cancel: &local_asr::Cancellation,
-) -> io::Result<Vec<crate::service::PlaybackFile>> {
-    use crate::service::PlaybackFile;
+) -> Result<Vec<crate::service::PlaybackFile>, crate::service::PlaybackLoadError> {
+    use crate::service::{PlaybackFile, PlaybackLoadError};
     cancel.check()?;
     if track.is_none() && let Some(reference) = store.import_reference(id)? {
         return Ok(vec![PlaybackFile {
             track: None,
             format: retention::AudioFormat::Wav, // Imports always use the general media decoder.
-            file: reference.open_verified()?,
+            file: reference.open_verified().map_err(|error| PlaybackLoadError::OriginalUnavailable(error.to_string()))?,
             duration: None,
         }]);
     }
@@ -583,7 +590,7 @@ pub(crate) fn playback_files(
         }
     }
     if files.is_empty() {
-        return Err(first_error.unwrap_or_else(|| io::Error::other("Audio was not retained or has expired.")));
+        return Err(first_error.unwrap_or_else(|| io::Error::other("Audio was not retained or has expired.")).into());
     }
     Ok(files)
 }

@@ -740,8 +740,16 @@ mod search_tests {
         let _ = app.update(Message::Search(None, "hidden query".into()));
         let stale = app.history.pending.unwrap();
         let _ = app.workspace_action(Action::Navigate(Page::Imports));
+        let _ = app.update(Message::OpenQueued("old-selection".into()));
+        let opened = app.opening_detail.as_ref().unwrap().0;
         let _ = app.update(Message::ShowHistory(HistoryFilter::Imports));
+        let _ = app.service_event(Update::QueuedDetail {
+            request_id: Some(opened),
+            id: "old-selection".into(), title: "Old selection".into(), info: String::new(),
+            text: "Old selection text".into(), original: None, session_only: false,
+        });
         assert_eq!(app.workspace.page, Page::History);
+        assert!(app.detail.is_none(), "late detail must not cover the History list");
         assert_eq!(app.history.filter, HistoryFilter::Imports);
         assert!(app.history.query.is_empty());
         let current = app.history.pending.unwrap();
@@ -881,6 +889,7 @@ pub struct App {
     pub session_results: Vec<(String, String)>,
     pub notes_results: Vec<NoteResult>,
     note_detail: Option<(String, String)>,
+    opening_detail: Option<(u64, String)>,
     opening_note: Option<(u64, String)>,
     discard_note_confirmation: Option<String>,
     pub viewing_session: bool,
@@ -1116,7 +1125,7 @@ mod home_preview_tests {
 
 fn import_is_pending(id: &str, stage: &str) -> bool {
     !id.starts_with("take-")
-        && matches!(stage, "Queued" | "Transcribing locally" | "Yielding to live transcription")
+        && matches!(stage, "Queued" | "Transcribing locally" | "Yielding to live transcription" | "Saving result…")
 }
 
 impl App {
@@ -1214,6 +1223,7 @@ impl App {
                 session_results: vec![],
                 notes_results: vec![],
                 note_detail: None,
+                opening_detail: None,
                 opening_note: None,
                 discard_note_confirmation: None,
                 viewing_session: false,
@@ -2141,12 +2151,16 @@ impl App {
                 }
             }
             Update::Detail {
+                request_id,
                 original,
                 id,
                 title,
                 info,
                 text,
             } => {
+                if !self.accept_detail(request_id, &id) {
+                    return Task::none();
+                }
                 self.speaker_labels.clear();
                 self.audio_tracks.clear();
                 self.detail_audio = Default::default();
@@ -2168,6 +2182,7 @@ impl App {
                 }
             }
             Update::QueuedDetail {
+                request_id,
                 original,
                 session_only,
                 id,
@@ -2175,6 +2190,9 @@ impl App {
                 info,
                 text,
             } => {
+                if !self.accept_detail(request_id, &id) {
+                    return Task::none();
+                }
                 self.speaker_labels.clear();
                 self.audio_tracks.clear();
                 self.detail_audio = Default::default();
@@ -2247,6 +2265,9 @@ impl App {
                 }
             }
             Update::HistoryChanged { id } => {
+                if self.opening_detail.as_ref().is_some_and(|(_, job)| job == &id) {
+                    self.opening_detail = None;
+                }
                 if self.detail.as_ref().is_some_and(|d| d.id == id) {
                     self.detail = None;
                     self.speaker_labels.clear();
@@ -2749,11 +2770,24 @@ impl App {
         Task::none()
     }
 
+    fn open_result(&mut self, id: String, queued: bool) {
+        self.detail_audio = Default::default();
+        self.delete_confirmation = None;
+        self.sequence += 1;
+        self.opening_detail = Some((self.sequence, id.clone()));
+        self.send(Request::OpenWorkspaceResult { id, queued, request_id: self.sequence });
+    }
+
+    fn accept_detail(&mut self, request_id: Option<u64>, id: &str) -> bool {
+        self.opening_detail.take_if(|(serial, job)| Some(*serial) == request_id && job.as_str() == id).is_some()
+    }
+
     fn workspace_action(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Navigate(page) => {
                 self.invalidate_workspace_invokers();
                 self.detail = None;
+                self.opening_detail = None;
                 self.note_detail = None;
                 self.opening_note = None;
                 self.discard_note_confirmation = None;
@@ -2802,11 +2836,7 @@ impl App {
             Action::Start => self.send(Request::StartFrom(CaptureOrigin::Home)),
             Action::Stop => self.send(Request::Stop),
             Action::Mode(mode) => self.send(Request::Mode(mode)),
-            Action::Open(id) => {
-                self.detail_audio = Default::default();
-                self.delete_confirmation = None;
-                self.send(Request::Open(id));
-            }
+            Action::Open(id) => self.open_result(id, false),
             Action::ImportFiles => return self.pick(Pick::Files),
             Action::GuideComplete => {
                 self.send(Request::Onboard);
@@ -3309,7 +3339,7 @@ impl App {
                 if let Some(picker) = picker {
                     return self.accept_recent(picker, id);
                 }
-                self.send(Request::Open(id));
+                self.open_result(id, false);
             }
             Message::Closed(id) => {
                 if self.hud == Some(id) {
@@ -3431,6 +3461,7 @@ impl App {
             Message::CloseDetail => {
                 self.invalidate_workspace_invokers();
                 self.detail = None;
+                self.opening_detail = None;
                 self.note_detail = None;
                 self.opening_note = None;
                 self.discard_note_confirmation = None;
@@ -3522,12 +3553,11 @@ impl App {
             }
             Message::OpenQueued(id) => {
                 self.opening_note = None;
-                self.detail_audio = Default::default();
-                self.delete_confirmation = None;
-                self.send(Request::OpenQueued(id));
+                self.open_result(id, true);
             }
             Message::OpenNote(id) => {
                 if self.viewing_session && self.notes_results.iter().any(|note| note.id == id) {
+                    self.opening_detail = None;
                     self.discard_note_confirmation = None;
                     self.sequence += 1;
                     self.opening_note = Some((self.sequence, id.clone()));
@@ -3602,6 +3632,7 @@ impl App {
             }
             Message::SessionResults(open) => {
                 self.viewing_session = open;
+                self.opening_detail = None;
                 self.note_detail = None;
                 self.opening_note = None;
                 self.discard_note_confirmation = None;
