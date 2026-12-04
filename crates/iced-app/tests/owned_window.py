@@ -143,7 +143,8 @@ class Driver:
             if background < 192:
                 missing = [f"{theme} client background ({background}/19200 sample pixels)"]
                 return None
-            gray = ImageOps.grayscale(image)
+            original_gray = ImageOps.grayscale(image)
+            gray = original_gray
             if theme == "dark":
                 gray = ImageOps.invert(gray)
             stream = io.BytesIO()
@@ -151,8 +152,12 @@ class Driver:
             matches = {}
             missing = list(labels)
             # Sparse-layout OCR can omit entire solid buttons; block-layout OCR on exactly the same pixels recovers the label and its rectangle.
-            for mode in ("11", "6", "button-ink"):
-                segmentation = "11" if mode == "button-ink" else mode
+            modes = ("11", "6", "button-ink")
+            if theme == "dark":
+                # Preserve both polarities of mixed-contrast dark windows: a primary button has dark ink, while outlined commands have light ink.
+                modes += ("native-polarity", "light-ink")
+            for mode in modes:
+                segmentation = {"button-ink": "11", "native-polarity": "3", "light-ink": "11"}.get(mode, mode)
                 if mode == "button-ink":
                     # A colored button's text can disappear into the panel in grayscale. Keep the actual theme's button ink and OCR the same pixels at the same scale.
                     ink = (255, 255, 255) if theme == "light" else (8, 41, 87)
@@ -161,6 +166,10 @@ class Driver:
                     mask = ImageOps.invert(ImageChops.darker(red, ImageChops.darker(green, blue)))
                     stream = io.BytesIO()
                     mask.resize((image.width * 2, image.height * 2), Image.Resampling.BICUBIC).save(stream, format="PNG")
+                elif mode in ("native-polarity", "light-ink"):
+                    gray = original_gray if mode == "native-polarity" else original_gray.point(lambda n: 0 if n >= 212 else 255)
+                    stream = io.BytesIO()
+                    gray.resize((image.width * 2, image.height * 2), Image.Resampling.BICUBIC).save(stream, format="PNG")
                 run = subprocess.run([self.ocr, "stdin", "stdout", "-l", "eng", "--psm", segmentation, "tsv"],
                                      input=stream.getvalue(), capture_output=True, timeout=10, check=True,
                                      creationflags=subprocess.CREATE_NO_WINDOW)

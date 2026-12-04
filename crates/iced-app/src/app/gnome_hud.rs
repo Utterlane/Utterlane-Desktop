@@ -198,6 +198,7 @@ impl App {
                 Some("Live recognition failed")
             }
             "Live captions unavailable" => Some("Live captions unavailable"),
+            "Transcription unavailable" => Some("Transcription unavailable"),
             status if status.starts_with("Preparing live recognition") => {
                 Some("Preparing live recognition")
             }
@@ -212,9 +213,11 @@ impl App {
         .filter(|_| live);
         let status = match capture {
             Capture::Unavailable => "Recording unavailable",
+            Capture::Idle if !self.workspace.ready_to_capture => "Recording setup required",
             Capture::Idle => "Ready",
             Capture::Starting => "Opening audio input…",
             Capture::Recording => live_recognition.unwrap_or("Recording"),
+            Capture::StopTail if recognition == "Transcription unavailable" => "Finishing capture · transcription unavailable",
             Capture::StopTail => "Recording · finishing capture…",
         };
         let caption = finishing
@@ -611,5 +614,15 @@ mod tests {
         let (idle, _) = app.gnome_snapshot();
         assert!(idle.epoch > tail.epoch);
         assert!(idle.caption.is_none() && idle.take.is_none());
+    }
+
+    #[test]
+    fn degraded_gnome_capture_keeps_its_status_through_the_stop_tail() {
+        let mut app = app();
+        app.caption_status = "Transcription unavailable".into();
+        app.gnome_hud.capture(7, true, true, false, false);
+        assert_eq!(app.gnome_snapshot().0.status, "Transcription unavailable");
+        app.gnome_hud.capture(7, true, true, false, true);
+        assert_eq!(app.gnome_snapshot().0.status, "Finishing capture · transcription unavailable");
     }
 }

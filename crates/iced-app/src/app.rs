@@ -62,7 +62,7 @@ mod shutdown_tests {
         });
         app.hud = Some(iced::window::Id::unique());
         let capture = |active| Update::Capture {
-            mode: "Meeting".into(), active, can_stop: active, can_start: !active,
+            mode: "Meeting".into(), active, can_stop: active, can_start: !active, ready_to_capture: !active,
             can_edit_notes: !active, status: String::new(),
         };
         let _ = app.service_event(capture(true));
@@ -86,7 +86,7 @@ mod shutdown_tests {
             root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
         });
         let capture = |active, can_stop| Update::Capture {
-            mode: "Dictation".into(), active, can_stop, can_start: !can_stop,
+            mode: "Dictation".into(), active, can_stop, can_start: !can_stop, ready_to_capture: !can_stop,
             can_edit_notes: !can_stop, status: String::new(),
         };
         let _ = app.service_event(capture(false, true));
@@ -99,6 +99,50 @@ mod shutdown_tests {
         assert!(app.recording_started.is_none(), "finalization does not count");
         let _ = app.service_event(capture(true, true));
         assert!(app.recording_started.unwrap() >= start);
+    }
+
+    #[test]
+    fn degraded_capture_keeps_stop_and_shows_nonmodal_status_in_both_themes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        for dark in [false, true] {
+            app.system_dark = dark;
+            let _ = app.service_event(Update::HudLive(String::new(), "Transcription unavailable".into()));
+            let _ = app.service_event(Update::Capture {
+                mode: "Dictation".into(), active: false, can_stop: true, can_start: false, ready_to_capture: false,
+                can_edit_notes: false, status: "Opening sources".into(),
+            });
+            assert!(app.recording_started.is_none());
+            assert!(app.workspace.can_stop);
+            assert!(app.recording_setup.is_none());
+            let _ = app.service_event(Update::Capture {
+                mode: "Dictation".into(), active: true, can_stop: true, can_start: false, ready_to_capture: false,
+                can_edit_notes: false, status: "Recording · selected sources: Fixture mic".into(),
+            });
+            let body = surfaces::main_body(&app, iced::widget::space().into());
+            assert!(surfaces::surface_words(body).iter().any(|text| text == "Transcription unavailable"));
+            assert!(app.workspace.can_stop);
+            assert!(app.recording_setup.is_none());
+        }
+    }
+
+    #[test]
+    fn start_can_offer_setup_without_claiming_recording_is_ready() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let _ = app.service_event(Update::Capture {
+            mode: "Dictation".into(), active: false, can_stop: false, can_start: true, ready_to_capture: false,
+            can_edit_notes: false, status: "Capture unavailable: this recorder requires explicit local storage".into(),
+        });
+        assert!(app.workspace.can_start);
+        let body = workspace::page(&app.workspace, true).map(Message::Workspace);
+        let words = surfaces::surface_words(body);
+        assert!(words.iter().any(|text| text == "Start recording"));
+        assert!(!words.iter().any(|text| text == "Ready to dictate."));
     }
 
     #[test]
@@ -446,6 +490,7 @@ pub struct Recovery {
     pub loss: String,
     pub can_transcribe: bool,
     pub session_retry: bool,
+    pub speech_setup: Option<RecordingSetup>,
     pub busy: bool,
     pub deferred: usize,
     pub confirming: Option<String>,
@@ -1008,10 +1053,7 @@ impl App {
             && id == dialog.id
         {
             use iced::widget::{column, container, row, text};
-            let action = match dialog.issue {
-                RecordingSetup::EngineUnavailable => "Open Engine",
-                _ => "Open Models",
-            };
+            let (action, _) = surfaces::recording_setup_action(dialog.issue);
             let close = workspace::named_action_button(
                 RECORDING_SETUP_CANCEL,
                 workspace::standard_button_widget("Cancel", workspace::Look::Command, false),
@@ -1465,6 +1507,7 @@ impl App {
                 active,
                 can_stop,
                 can_start,
+                ready_to_capture,
                 status,
                 ..
             } => {
@@ -1484,7 +1527,12 @@ impl App {
                 self.workspace.active = active;
                 self.workspace.can_stop = can_stop;
                 self.workspace.can_start = can_start;
+                self.workspace.ready_to_capture = ready_to_capture;
                 self.workspace.capture_status = status;
+                if can_stop && let Some(dialog) = self.recording_setup.take() {
+                    // A distinct Start may succeed through another surface while setup is open.
+                    return window::close(dialog.id);
+                }
             }
             Update::CaptureGeneration(generation) => {
                 if self.capture_generation != generation {
@@ -1703,6 +1751,7 @@ impl App {
                 loss,
                 can_transcribe,
                 session_retry,
+                speech_setup,
                 busy,
                 deferred,
             } => {
@@ -1719,6 +1768,7 @@ impl App {
                     loss,
                     can_transcribe,
                     session_retry,
+                    speech_setup,
                     busy,
                     deferred,
                     confirming,
@@ -1849,6 +1899,7 @@ impl App {
                 self.prefs.reminder_capture(false);
             }
             self.workspace.can_start = false;
+            self.workspace.ready_to_capture = false;
             self.workspace.can_stop = false;
             self.workspace.active = false;
             self.recording_started = None;
@@ -1951,6 +2002,7 @@ impl App {
                     Pick::Audio(id) => Request::ExportAudio(
                         id,
                         dialog
+                            .set_title("Save recovered audio")
                             .set_file_name("recovered.wav")
                             .add_filter("WAV", &["wav"])
                             .add_filter("M4A (AAC)", &["m4a"])
@@ -2372,10 +2424,8 @@ impl App {
             Message::Workspace(action) => return self.workspace_action(action),
             Message::OpenRecordingSetup => {
                 if let Some(dialog) = self.recording_setup.take() {
-                    self.prefs.show(match dialog.issue {
-                        RecordingSetup::EngineUnavailable => preferences::Section::Engine,
-                        _ => preferences::Section::Models,
-                    });
+                    let (_, section) = surfaces::recording_setup_action(dialog.issue);
+                    self.prefs.show(section);
                     return window::close(dialog.id).chain(self.open_settings());
                 }
             }

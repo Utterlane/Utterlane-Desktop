@@ -492,6 +492,26 @@ fn recovery_skips_disabled_actions_and_requires_a_separate_discard_confirmation(
 }
 
 #[test]
+fn recovery_routes_engine_failure_to_engine_setup_without_requesting_transcription() {
+    let take = Recovery {
+        id: "take-8".into(),
+        speech_setup: Some(utterlane_controller::service::RecordingSetup::EngineUnavailable),
+        ..Default::default()
+    };
+    let mut surface = Surface::new(recovery_panel(&take));
+    surface.focus(operation::focusable::focus_next());
+    assert!(matches!(
+        surface.press(Named::Enter, false).as_slice(),
+        [Message::Workspace(Action::SettingsSection("Engine"))]
+    ));
+    surface.focus(operation::focusable::focus_next());
+    assert!(matches!(
+        surface.press(Named::Enter, false).as_slice(),
+        [Message::ExportAudio(id)] if id == "take-8"
+    ));
+}
+
+#[test]
 fn overlap_keyboard_choices_keep_the_original_pair_and_intent() {
     let mut surface = Surface::new(overlap_choice("take-1", "take-2"));
     for append in [true, false] {

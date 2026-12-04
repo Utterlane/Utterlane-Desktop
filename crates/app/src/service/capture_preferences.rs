@@ -294,6 +294,14 @@ impl std::ops::Deref for TakeSnapshot {
 }
 
 impl TakeSnapshot {
+    pub(super) fn captions_only(&self) -> bool {
+        self.mode == "Lecture" && !self.keep_transcript && !self.keep_audio_tracks
+    }
+
+    pub(super) fn disable_transcription(&mut self) {
+        self.preferences.selection = None;
+    }
+
     fn from_settings(settings: &Settings, mode: &str, devices: &RouteDevices) -> io::Result<Self> {
         let wanted = selected(settings, mode);
         if wanted.is_empty() {
@@ -555,9 +563,9 @@ impl Service {
         TakeSnapshot::from_settings(&self.settings, &self.mode, &self.route_devices())
     }
 
-    pub(super) fn route_status(&self) -> String {
+    pub(super) fn route_status(&self) -> (String, bool) {
         if self.capture.is_some() && !self.capture_ready {
-            return "Opening sources; awaiting first saved audio block".into();
+            return ("Opening sources; awaiting first saved audio block".into(), false);
         }
         let idle;
         let snapshot = if let Some(snapshot) = &self.active_preferences {
@@ -565,8 +573,13 @@ impl Service {
         } else {
             idle = match self.take_preferences() {
                 Ok(snapshot) => snapshot,
-                Err(error) => return error.to_string(),
+                Err(error) => return (error.to_string(), false),
             };
+            if idle.captions_only()
+                && let Some(setup) = self.recording_setup(idle.selection.as_ref().map(|s| s.executable.as_path()))
+            {
+                return (setup.message().into(), false);
+            }
             &idle
         };
         let labels = snapshot
@@ -576,9 +589,9 @@ impl Service {
             .collect::<Vec<_>>()
             .join(", ");
         if self.capture_ready {
-            format!("Recording · selected sources: {labels}")
+            (format!("Recording · selected sources: {labels}"), false)
         } else {
-            format!("Ready to start · {labels}")
+            (format!("Ready to start · {labels}"), true)
         }
     }
 }
@@ -814,8 +827,13 @@ mod tests {
         assert_eq!(selected(&saved, "Lecture"), [output]);
         assert_eq!(selected(&saved, "Meeting"), [AudioRoute::Input(None)]);
         assert_eq!(saved.recognition_language.as_deref(), Some("fr"));
-        assert!(saved.keep_history && saved.keep_audio && saved.meeting_speaker_labels);
         let updates: Vec<_> = events.try_iter().collect();
+        assert!(
+            saved.keep_history && saved.keep_audio && saved.meeting_speaker_labels,
+            "saved history/audio/labels = {:?}; notices: {:?}",
+            (saved.keep_history, saved.keep_audio, saved.meeting_speaker_labels),
+            updates.iter().filter_map(|event| match event { Update::Notice(notice) => Some(notice), _ => None }).collect::<Vec<_>>(),
+        );
         assert!(updates.iter().any(|update| matches!(update, Update::Capture { mode, can_start: true, .. } if mode == "Lecture")));
         assert!(updates.iter().any(|update| matches!(update, Update::Notice(text) if text.contains("shared retention settings"))));
     }

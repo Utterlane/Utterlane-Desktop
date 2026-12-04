@@ -397,6 +397,7 @@ fn real_hud_grip_and_stop_are_separate_tab_stops_and_caption_layout_measures_wra
             active: !words.is_empty(),
             can_stop: true,
             can_start: false,
+            ready_to_capture: false,
             can_edit_notes: false,
             status: "Opening Lecture sources".into(),
         });
