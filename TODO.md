@@ -14,7 +14,25 @@ Use this ledger to decide what may ship. [PRD](PRD.md) defines why each journey 
 | M6 · Meeting, Lecture and awareness — Planned, consumes M2–M4 | Audio routing + optional diarization owners → controller and retention. Hand off source-specific tracks, real level and word events, optional labels and independent stage failures. | Feed distinguishable signals to multiple routes, remove one, compare retained tracks and caption timing. Verify plain Meeting output with labels off or failed, Lecture captions with no archive, low-volume vs stalled-word warnings, hourly reminder while hidden and persistent fallback when denied. Recheck storage choices with M5. |
 | M7 · Three-platform release — Planned, consumes M2–M6 | Platform maintainers + release QA → release integrator. Hand off per-target capability results, packages and reproducible verification. | Run the [platform qualification matrix](SPECIFICATIONS.md#m7--platform-qualification) from installed builds. Check install/upgrade/uninstall, offline use, keyboard and screen reader, high DPI, narrow layouts, privacy, sustained performance and interruption recovery. List actual combinations and unresolved limits; no blanket parity claim. |
 
+## Short-term roadmap
+
+**Current focus (2026-12-04):** return to the other product milestones. The cross-platform HUD parity program is paused at source-complete; resume it at native validation when the required hosts and disk headroom exist.
+
+### Paused - cross-platform HUD parity
+
+- **State:** All platform implementations are source-complete and published through Desktop 0.29.5 (`d4191d8`): Windows Iced HUD, X11 adapter, Keyboard control, GNOME extension and publisher, KDE component and publisher/launcher, macOS AppKit panel and the wlroots layer-shell helper. This is not native parity; no target is natively qualified.
+- **Why paused:** Native validation needs hosts this Windows machine does not have: a Linux guest for X11, GNOME, KDE and sway, a Mac for AppKit, and a foreground-capable Windows input desktop for C9. The user deferred those checks and is returning to other tasks.
+- **Resume base:** `main` at `d4191d8`. The authoritative queue, per-workstream gates and evidence are in [Cross-platform HUD parity program](#cross-platform-hud-parity-program). Do not resume from the `feat/hud-parity` lead worktree: it is far behind main and its six local commits are historical W1/W4/W8 candidates already represented by the published line.
+- **First resume steps:**
+  1. Confirm disk headroom and provision the Linux guest.
+  2. W5: resolve `iced_exwlshell = "=0.21.4"`, generate the lockfile, confirm the API and compile both binaries; then run the sway gate (mapping, pointer/resize, keyboard and editor caret return, shortcuts, renderer-loss fallback, relocated packaging).
+  3. Run the target matrices: X11 with Xvfb/Openbox and a native session; GNOME 46/48/50; Plasma 6.4.5/6.5; macOS SDK/Xcode/AppKit/WindowServer; C9 on an approved foreground-capable Windows input desktop.
+- **Open gaps carried forward:** W2 cross-process focus witness and native accessibility name; C9; W3 native AppKit; W4 native X11; W5 crate/lockfile/compile/sway; W6 and W7 native validation; HUD-relative Recents; HUD geometry persistence across relaunch; relocated packaging. No native X11, macOS, Wayland, GNOME or KDE acceptance is claimed.
+- **Evidence:** W8 manifest `4a259af4`; the local `openchamber/hud-parity-qa` branch; per-target runbooks under [docs/qa/hud-parity/targets](docs/qa/hud-parity/targets).
+
 ## Cross-platform HUD parity program
+
+**Pause, 2026-12-04.** All platform implementations are source-complete at 0.29.5. The program is paused for native validation; resume from the [Short-term roadmap](#short-term-roadmap). No native target is qualified.
 
 The approved direction is in [PRD.md](PRD.md#cross-platform-hud-parity). This section is the authoritative queue for the parity program. It is planned before any child session starts so each worker can claim one outcome without inventing the architecture.
 
