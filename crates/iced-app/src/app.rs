@@ -10,7 +10,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use utterlane_controller::service::{self, CaptureOrigin, RecordingSetup, Request, Row, Update};
+use utterlane_controller::service::{self, CaptureOrigin, NoteResult, RecordingSetup, Request, Row, Update};
 use utterlane_desktop::{app_data::AppData, notes::Destination, transcription::JobProgress};
 use workspace::{Action, Page};
 mod discard;
@@ -40,6 +40,44 @@ pub(crate) mod playback;
 pub(crate) mod detail_audio;
 #[cfg(test)]
 mod manual_label_tests;
+
+#[cfg(test)]
+mod notes_tests {
+    use super::*;
+    use utterlane_desktop::notes::DeliveryState;
+
+    #[test]
+    fn late_note_updates_leave_the_selected_result_and_its_entry_intact() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let row = |id: &str, state| NoteResult {
+            id: id.into(), title: "Notes".into(), destination: Some(format!("{id}.md").into()),
+            state, can_retry: true, has_staged_entry: true, busy: false, issue: None,
+        };
+        let old = "take-notes-old";
+        let selected = "take-notes-selected";
+        let _ = app.update(Message::SessionResults(true));
+        let _ = app.service_event(Update::NotesResults(vec![
+            row(old, DeliveryState::Pending), row(selected, DeliveryState::Uncertain),
+        ]));
+        let _ = app.update(Message::OpenNote(old.into()));
+        let old_request = app.sequence;
+        let _ = app.update(Message::OpenNote(selected.into()));
+        let _ = app.service_event(Update::NoteDetail {
+            id: selected.into(), request_id: app.sequence, entry: Ok("Selected entry".into()),
+        });
+        let _ = app.service_event(Update::NotesResults(vec![
+            row(old, DeliveryState::Confirmed), row(selected, DeliveryState::Uncertain),
+        ]));
+        let _ = app.service_event(Update::NoteDetail {
+            id: old.into(), request_id: old_request, entry: Ok("Old entry".into()),
+        });
+        assert_eq!(app.note_detail, Some((selected.into(), "Selected entry".into())));
+        assert!(app.notes_results.iter().any(|note| note.id == selected && note.state == DeliveryState::Uncertain));
+    }
+}
 
 #[cfg(test)]
 mod shutdown_tests {
@@ -460,6 +498,10 @@ pub enum Message {
     HudKeyboardFinished(window::Id, hud::KeyboardVisit, Result<(), String>),
     SaveTrack(String, u16),
     OpenQueued(String),
+    OpenNote(String),
+    RetryNote(String),
+    CopyNote(String),
+    SaveNote(String),
     OpenOriginal(String),
     OriginalOpened(String, Result<(), String>),
     AboutLinkOpened(Result<(), String>),
@@ -661,6 +703,7 @@ enum Pick {
     Files,
     ImportFolder,
     Text { id: String, queued: bool },
+    Note(String),
     Track(String, u16, utterlane_desktop::retention::AudioFormat),
 }
 
@@ -695,6 +738,9 @@ pub struct App {
     pub skipped_imports: Vec<String>,
     pub skipped_import_page: usize,
     pub session_results: Vec<(String, String)>,
+    pub notes_results: Vec<NoteResult>,
+    note_detail: Option<(String, String)>,
+    opening_note: Option<(u64, String)>,
     pub viewing_session: bool,
     pub history: Search,
     pub recents: Search,
@@ -939,6 +985,9 @@ impl App {
                 skipped_imports: vec![],
                 skipped_import_page: 0,
                 session_results: vec![],
+                notes_results: vec![],
+                note_detail: None,
+                opening_note: None,
                 viewing_session: false,
                 history: Search::default(),
                 recents: Search::default(),
@@ -1156,10 +1205,15 @@ impl App {
         if Some(id) == self.hud {
             return surfaces::hud(self);
         }
-        let body = if self.detail.is_some() {
+        let opened_note = self.note_detail.as_ref().and_then(|(id, entry)| {
+            self.notes_results.iter().find(|row| row.id == *id).map(|row| (row, entry.as_str()))
+        });
+        let body = if let Some((note, entry)) = opened_note {
+            surfaces::note_detail(note, entry)
+        } else if self.detail.is_some() {
             surfaces::detail(self)
         } else if self.viewing_session {
-            surfaces::session_results(&self.session_results)
+            surfaces::session_results(&self.session_results, &self.notes_results)
         } else {
             match self.workspace.page {
                 Page::History => surfaces::search(&self.history, None),
@@ -1574,6 +1628,26 @@ impl App {
                 }
                 self.session_results = rows;
             }
+            Update::NotesResults(rows) => {
+                if self.note_detail.as_ref().is_some_and(|(id, _)| !rows.iter().any(|note| &note.id == id)) {
+                    self.note_detail = None;
+                }
+                self.notes_results = rows;
+            }
+            Update::NoteDetail { id, request_id, entry } => {
+                if self.viewing_session
+                    && self.opening_note.as_ref().is_some_and(|(serial, job)| *serial == request_id && job == &id)
+                {
+                    self.opening_note = None;
+                    match entry {
+                        Ok(entry) if self.notes_results.iter().any(|note| note.id == id) => {
+                            self.note_detail = Some((id, entry));
+                        }
+                        Ok(_) => {}
+                        Err(error) => self.workspace.notice = error,
+                    }
+                }
+            }
             Update::Capture {
                 mode,
                 active,
@@ -1797,6 +1871,9 @@ impl App {
                 }
             }
             Update::HistoryChanged { id } => {
+                if self.note_detail.as_ref().is_some_and(|(note, _)| note == &id) {
+                    self.note_detail = None;
+                }
                 if self.detail.as_ref().is_some_and(|d| d.id == id) {
                     self.detail = None;
                     self.speaker_labels.clear();
@@ -2101,6 +2178,13 @@ impl App {
                             Request::Export(id, path)
                         }
                     }
+                    Pick::Note(id) => Request::ExportNote(id, dialog
+                        .set_title("Save a copy of the prepared entry")
+                        .set_file_name("prepared-entry.md")
+                        .save_file()
+                        .await?
+                        .path()
+                        .into()),
                     Pick::Cue(kind) => {
                         let path = dialog
                             .set_title("Choose a short PCM WAV cue")
@@ -2229,6 +2313,8 @@ impl App {
         match action {
             Action::Navigate(page) => {
                 self.detail = None;
+                self.note_detail = None;
+                self.opening_note = None;
                 self.detail_audio = Default::default();
                 self.delete_confirmation = None;
                 self.viewing_session = false;
@@ -2473,6 +2559,7 @@ impl App {
                     && self.prefs.discard_key() == utterlane_desktop::settings::DiscardKey::Escape
                     && self.recovery.confirming.is_none()
                     && self.detail.is_none()
+                    && self.note_detail.is_none()
                     && let Some(generation) = self.capture_generation
                 {
                     return self.discard_pressed(generation, at);
@@ -2482,7 +2569,9 @@ impl App {
                     return self.close(id);
                 } else {
                     if self.recovery.confirming.take().is_none() && !self.workspace.close_drawer() {
-                        if self.detail.take().is_none() { self.viewing_session = false; }
+                        let note_closed = self.note_detail.take().is_some() || self.opening_note.is_some();
+                        self.opening_note = None;
+                        if self.detail.take().is_none() && !note_closed { self.viewing_session = false; }
                         self.detail_audio = Default::default();
                     }
                 }
@@ -2766,6 +2855,8 @@ impl App {
             },
             Message::CloseDetail => {
                 self.detail = None;
+                self.note_detail = None;
+                self.opening_note = None;
                 self.detail_audio = Default::default();
                 self.delete_confirmation = None;
             }
@@ -2826,9 +2917,35 @@ impl App {
                 }
             }
             Message::OpenQueued(id) => {
+                self.opening_note = None;
                 self.detail_audio = Default::default();
                 self.delete_confirmation = None;
                 self.send(Request::OpenQueued(id));
+            }
+            Message::OpenNote(id) => {
+                if self.viewing_session && self.notes_results.iter().any(|note| note.id == id) {
+                    self.sequence += 1;
+                    self.opening_note = Some((self.sequence, id.clone()));
+                    self.send(Request::OpenNote { id, request_id: self.sequence });
+                }
+            }
+            Message::RetryNote(id) => {
+                if self.note_detail.as_ref().is_some_and(|(shown, _)| *shown == id)
+                    && let Some(note) = self.notes_results.iter_mut().find(|note| note.id == id && note.can_retry && !note.busy)
+                {
+                    note.busy = true;
+                    self.send(Request::DeliverNote(id));
+                }
+            }
+            Message::CopyNote(id) => {
+                if self.note_detail.as_ref().is_some_and(|(shown, _)| *shown == id) {
+                    self.send(Request::CopyNote(id));
+                }
+            }
+            Message::SaveNote(id) => {
+                if self.note_detail.as_ref().is_some_and(|(shown, _)| *shown == id) {
+                    return self.pick(Pick::Note(id));
+                }
             }
             Message::OpenOriginal(id) => {
                 if !self.quitting
@@ -2849,7 +2966,11 @@ impl App {
                     self.prefs.observe(&Update::Notice(reason));
                 }
             }
-            Message::SessionResults(open) => self.viewing_session = open,
+            Message::SessionResults(open) => {
+                self.viewing_session = open;
+                self.note_detail = None;
+                self.opening_note = None;
+            }
             Message::CopyDetail => {
                 if let Some(d) = &self.detail {
                     self.send(if d.queued {

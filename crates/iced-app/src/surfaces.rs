@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use utterlane_controller::service::RecordingSetup;
 
 mod library;
-pub use library::{advance_recents, detail, focus_recents, imports, search, session_results};
+pub use library::{advance_recents, detail, focus_recents, imports, note_detail, search, session_results};
 
 #[cfg(test)]
 mod keyboard_tests;
@@ -60,8 +60,9 @@ pub fn main_body<'a>(app: &'a App, body: Element<'a,Message>) -> Element<'a,Mess
     if r.deferred > 0 {
         top = top.push(command(format!("Review saved recordings ({})",r.deferred), Message::RecoveryReview));
     }
-    if !app.session_results.is_empty() && !app.viewing_session && app.detail.is_none() {
-        top = top.push(command(format!("Session results ({})", app.session_results.len()), Message::SessionResults(true)));
+    if (!app.session_results.is_empty() || !app.notes_results.is_empty()) && !app.viewing_session && app.detail.is_none() {
+        let other = app.session_results.iter().filter(|(id, _)| !id.starts_with("take-notes-")).count();
+        top = top.push(command(format!("Session results ({})", other + app.notes_results.len()), Message::SessionResults(true)));
     }
     top.push(body).into()
 }

@@ -89,6 +89,40 @@ impl<'a> Surface<'a> {
 }
 
 #[test]
+fn notes_retry_uses_the_open_result_id_and_is_disabled_while_pending() {
+    use utterlane_controller::service::NoteResult;
+    use utterlane_desktop::notes::DeliveryState;
+    let mut result = NoteResult {
+        id: "take-notes-selected".into(),
+        title: "Notes take".into(),
+        destination: Some("selected.md".into()),
+        state: DeliveryState::Uncertain,
+        can_retry: true,
+        has_staged_entry: true,
+        busy: false,
+        issue: None,
+    };
+    for busy in [false, true] {
+        result.busy = busy;
+        let mut surface = Surface::at_size(
+            library::note_detail(&result, "## Prepared\nPrivate text"),
+            Size::new(440., 560.),
+        );
+        let mut retry = false;
+        for _ in 0..10 {
+            surface.focus(operation::focusable::focus_next());
+            for message in surface.press(Named::Enter, false) {
+                if let Message::RetryNote(id) = message {
+                    assert_eq!(id, "take-notes-selected");
+                    retry = true;
+                }
+            }
+        }
+        assert_eq!(retry, !busy);
+    }
+}
+
+#[test]
 fn narrow_settings_catalog_radio_activates_from_the_keyboard() {
     use crate::preferences::{self, Section};
     let mut preferences = preferences::Preferences::default();
@@ -273,7 +307,7 @@ fn session_result_opens_its_exact_queue_id_only_on_activation() {
         ("take-private".to_owned(), "Same title".to_owned()),
         ("joined-take-next".to_owned(), "Same title".to_owned()),
     ];
-    let mut surface = Surface::new(session_results(&rows));
+    let mut surface = Surface::new(session_results(&rows, &[]));
     for (expected, _) in &rows {
         surface.focus(operation::focusable::focus_next());
         assert!(surface.press(Named::Enter, true).is_empty());
