@@ -858,7 +858,8 @@ impl Preferences {
             correction_field("When a transcript says", CORRECTION_HEARD, &self.heard, Message::Heard, "Example: utter lane"),
             correction_field("Write it as", CORRECTION_WRITTEN, &self.written, Message::Written, "Example: Utterlane"),
             row![
-                action(if pending { "Saving…" } else { "Save correction" }, Message::SaveCorrection, writable && !pending),
+                // Keep the focused Save control mounted and operable for traversal. The state machine ignores duplicate submits while a save is pending.
+                action(if pending { "Saving…" } else { "Save correction" }, Message::SaveCorrection, writable),
                 action("Clear draft", Message::CancelCorrection, has_draft && !pending),
             ].spacing(8).wrap(),
         ];

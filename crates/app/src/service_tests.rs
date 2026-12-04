@@ -1490,6 +1490,44 @@ fn completed_job_content_and_saved_preferences_survive_a_new_controller() {
 }
 
 #[test]
+fn correction_replacement_can_retry_after_a_failed_settings_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let initial = Settings {
+        vocabulary: vec![("old words".into(), "Original".into()), ("another".into(), "Kept".into())],
+        ..Default::default()
+    };
+    initial.save(root).unwrap();
+    let session = Session::open(root);
+    session.until(|event| matches!(event, Update::Ready));
+
+    // Let the real atomic write fail at publication, without relying on process permissions.
+    let settings = root.join("settings.json");
+    let backup = root.join("original-settings-fixture.json");
+    let original = fs::read(&settings).unwrap();
+    fs::rename(&settings, &backup).unwrap();
+    fs::create_dir(&settings).unwrap();
+    let replace = |submission| Request::SaveCorrection {
+        submission,
+        original: Some(("old words".into(), "Original".into())),
+        heard: "new words".into(),
+        written: "Replacement".into(),
+    };
+    session.tx.send(replace(1)).unwrap();
+    session.until(|event| matches!(event, Update::CorrectionSaved { submission: 1, applied: false }));
+    assert_eq!(fs::read(&backup).unwrap(), original);
+
+    fs::remove_dir(&settings).unwrap();
+    fs::rename(backup, &settings).unwrap();
+    session.tx.send(replace(2)).unwrap();
+    session.until(|event| matches!(event, Update::CorrectionSaved { submission: 2, applied: true }));
+    assert_eq!(
+        Settings::load(root).unwrap().vocabulary,
+        vec![("new words".into(), "Replacement".into()), ("another".into(), "Kept".into())],
+    );
+}
+
+#[test]
 fn idle_controller_expires_pending_import_text_without_another_request() {
     use crate::history;
     use std::time::Instant;

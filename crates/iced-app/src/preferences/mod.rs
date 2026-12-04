@@ -846,7 +846,7 @@ impl Preferences {
                         "This phrase already has a correction.",
                     ));
                 }
-                self.correction_focus = Some(view::CORRECTION_WRITTEN);
+                self.correction_focus = None;
                 self.correction_serial += 1;
                 self.correction_pending = Some(CorrectionSubmission {
                     id: self.correction_serial,

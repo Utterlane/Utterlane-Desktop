@@ -286,6 +286,7 @@ fn rejected_replace_keeps_the_original_identity_and_draft() {
         Effect::Request(Request::SaveCorrection { original: Some(rule), heard, submission: 1, .. })
             if rule == original && heard == "new name"
     ));
+    assert_eq!(prefs.correction_focus, None, "submission must leave the current focus alone");
     prefs.observe(&Update::CorrectionSaved { submission: 1, applied: false });
     assert_eq!(prefs.correction_original, Some(original));
     assert_eq!(prefs.heard, "new name");
