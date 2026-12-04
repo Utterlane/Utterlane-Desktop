@@ -28,6 +28,10 @@ Before designing, implementing, or reviewing any interface change, read the [Des
 
 Keep `crates/platform-actions` under its existing GPL-3.0-only grant. Other original production source retains its Apache-2.0 grant. Distribute the executable that links the adapter under GPL-3.0-only, with the corresponding source and applicable notices; do not describe that executable as Apache-only. Check third-party components and model terms separately.
 
+## Local build and QA batches
+
+Use the [build-scratch workflow](docs/build-scratch.md) for material Cargo build or test batches. Keep the target outside disposable checkouts and isolated by lane. Admit the batch against the target volume's measured peak plus reserve, and keep Cargo locked and offline. Preserve required receipts, evidence, and exact accepted binaries before closing the batch. Verify the registered target and pins, exclude consumers, and record `clean`, `retained intentionally`, or `unresolved`; only remove the exact target with authorization.
+
 ## Source releases
 
 Commit coherent milestones regularly. Bump the affected packages according to SemVer for functional releases and update consuming lockfiles; initialize an unversioned package at `0.1.0`. Publish verified source on `main` only, following the [milestone review and integration procedure](TODO.md#publishing-each-milestone). Desktop testing covers Windows, Linux and macOS.
