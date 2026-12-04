@@ -81,7 +81,7 @@ After a local model is picked, show its path in Models and ask **Use in place**,
 
 **Meeting labels:** The native Meeting settings offer **Speaker labels off**, **Identify speakers automatically**, and **One speaker (no speaker model)** for new takes. Plain captions remain visible. Show the latest settled speaker evidence with its own short text excerpt, separate from the current caption; use **Speaker unclear** when the evidence does not justify a single speaker. A new take clears that line and does not inherit the previous take's labels. The approved browser mockup shows the earlier two-state control.
 
-**Statistics:** Offer session totals separately from labeled examples. Use local start dates for activity. Following [VoiceTypr’s overview](https://github.com/ideaplexa/voicetypr/blob/70c904a17b82c118701ad715411222107ed14790/src/components/insights/stats.ts#L46-L64), compare words dictated with recorded minutes and a 40 words/minute typing baseline. An hour-long lecture is not an hour of typing saved: exclude meetings, lectures and imported files from personal writing pace and savings. Keep aggregate counts separate from transcripts, file names and audio.
+**Statistics:** Offer session totals separately from labeled examples. Use local start dates for activity. Following the prior implementation’s overview, compare words dictated with recorded minutes and a 40 words/minute typing baseline. An hour-long lecture is not an hour of typing saved: exclude meetings, lectures and imported files from personal writing pace and savings. Keep aggregate counts separate from transcripts, file names and audio.
 
 ### Recording, HUD and tray
 
