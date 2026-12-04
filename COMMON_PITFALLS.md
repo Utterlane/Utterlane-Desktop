@@ -87,3 +87,13 @@ The maintainer's Windows A/B isolated another cause: the same preview stuttered 
 ## A shared Cargo target can return the previous worktree's tests
 
 The [Windows W4 check](TODO.md#w4--linux-x11-hud-adapter) initially returned the pre-W4 tests from a shared target; scoped profile changes avoided that collision. Keep writable targets outside disposable checkouts and isolate each worktree and build configuration with the [batch wrapper](docs/build-scratch.md). For acceptance, match the checkout and receipt to the exact executable hash and the expected new tests; a successful Cargo exit alone does not establish that the candidate ran.
+
+## Antivirus can quarantine a locally built build script
+
+**Symptom.** A build script or artifact named `build.exe`, or Cargo's `build-script-build.exe`, is flagged, quarantined, or becomes inaccessible; a build reports access denied, or a file that existed disappears.
+
+**Cause.** Unsigned locally compiled build scripts and executables can trigger heuristic antivirus detection. Real-time scanning can lock, quarantine, or remove the file. This is an environment event, not proof of a product defect.
+
+**Prevent recurrence.** Never execute or redistribute a flagged binary. Identify it by exact path and SHA-256. Rebuild from source in a fresh target directory. Do not disable the antivirus. If a trusted build output is quarantined, ask the maintainer to add a narrow exclusion or restore it, and record the decision. Check quarantine and file locks before deleting a target or treating a missing artifact as a source failure. Keep build targets outside source and use the [batch wrapper](docs/build-scratch.md).
+
+**Verify.** Hash the artifact, confirm the same source build produces it, and confirm a fresh target build succeeds with the antivirus enabled.
