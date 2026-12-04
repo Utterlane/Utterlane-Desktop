@@ -228,7 +228,7 @@ impl SessionLog {
             Update::Catalog { queue, .. } => self.catalog(queue),
             Update::HudFinishing { id, .. } => {
                 let subject = self.job_subject(id);
-                self.push("INFO", "Decoder", subject, "Final transcription started");
+                self.push("INFO", "Decoder", subject, "Preparing final transcription");
             }
             Update::HomeFinal { id, copied, .. } => {
                 let subject = self.job_subject(id);
