@@ -601,7 +601,7 @@ fn only_explicit_catalog_actions_request_a_transfer_and_speaker_selection_is_sep
         prefs
             .update(Message::Navigate(Section::Models), root)
             .unwrap(),
-        Effect::None
+        Effect::FocusSection
     ));
     assert!(matches!(
         prefs.update(Message::PickSpeakerModel, root).unwrap(),

@@ -3,7 +3,7 @@ use super::controls::{activate, body, command, covered, heading, hinted_button, 
 use super::style::{Colors, Look, semibold, surface};
 use super::{Action, CONTENT_SCOPE, DRAWER_SCOPE, Layout, Page, RAIL_BUTTON_ID, SKIP_BUTTON_ID, ViewState};
 use iced::widget::{
-    button, column, container, keyed_column, mouse_area, opaque, responsive, row,
+    Column, button, column, container, mouse_area, opaque, responsive, row,
     scrollable, space, stack, text, themer, tooltip,
 };
 use iced::{Center, Color, Element, Fill, Padding};
@@ -301,24 +301,31 @@ pub fn shell<'a, M: Clone + 'a>(
         (s.width * 0.025).clamp(22., 38.)
     };
     let fills_viewport = body.as_widget().size_hint().height.is_fill();
-    let title = (!fills_viewport).then(|| (0, page_head(s, c).map(map)));
-    let notice = (!s.notice.is_empty()).then(|| {
+    let gap = if l.narrow { 17. } else { 23. };
+    let title: Element<M> = if fills_viewport {
+        space().height(0).into()
+    } else {
+        container(page_head(s, c).map(map)).padding(Padding::ZERO.bottom(gap)).into()
+    };
+    let notice_after_body = s.page == Page::Statistics && !fills_viewport;
+    let notice: Element<M> = if s.notice.is_empty() {
+        space().height(0).into()
+    } else {
         let panel = container(text(&s.notice).size(14))
             .width(Fill)
             .padding([9, 13])
             .style(surface(c.tint, c.on_tint, c.outline, 8., 1.));
-        (1, panel.into())
-    });
-    let body = Some((2, body));
-    let sections = if s.page == Page::Statistics && !fills_viewport {
-        // A background notice must not move the chart down while it is being read.
-        [title, body, notice]
-    } else {
-        [title, notice, body]
+        let padding = if notice_after_body { Padding::ZERO.top(gap) } else { Padding::ZERO.bottom(gap) };
+        container(panel).padding(padding).width(Fill).into()
     };
-    let content = keyed_column(sections.into_iter().flatten())
-        .spacing(if l.narrow { 17. } else { 23. }).width(Fill);
-    // Keep scroll position across live updates, but never open the next destination halfway down the previous page.
+    // Keep an explicit zero-height slot for absent notices. Reconciliation must never give a notice the page's widget state or vice versa.
+    let sections = if notice_after_body {
+        vec![title, body, notice]
+    } else {
+        vec![title, notice, body]
+    };
+    let content = Column::from_vec(sections).width(Fill);
+    // Keep the viewport, and therefore its scroll position, across live updates.
     let viewport: Element<M> = if fills_viewport {
         content.height(Fill).into()
     } else {
@@ -331,8 +338,7 @@ pub fn shell<'a, M: Clone + 'a>(
             .height(Fill)
             .into()
     };
-    let viewport = container(keyed_column([(s.page, viewport)]).width(Fill).height(Fill))
-        .id(CONTENT_SCOPE).width(Fill).height(Fill);
+    let viewport = container(viewport).id(CONTENT_SCOPE).width(Fill).height(Fill);
     let page: Element<M> = if l.drawer {
         let backdrop = mouse_area(container(space()).width(Fill).height(Fill).style(surface(
             Color::from_rgba8(16, 36, 63, 0.2),
@@ -356,11 +362,11 @@ pub fn shell<'a, M: Clone + 'a>(
     } else {
         viewport.into()
     };
-    let warning = s.discard_warning.as_ref().map(|warning| {
-        let panel = container(text(warning).size(14).color(c.warning)).width(Fill).padding([9, 13]);
-        (1, panel.into())
-    });
-    let pane = keyed_column([Some((0, toolbar(s, l, c).map(map))), warning, Some((2, page))].into_iter().flatten())
+    let warning = s.discard_warning.as_ref().map_or_else(
+        || space().height(0).into(),
+        |warning| container(text(warning).size(14).color(c.warning)).width(Fill).padding([9, 13]).into(),
+    );
+    let pane = Column::from_vec(vec![toolbar(s, l, c).map(map), warning, page])
         .width(Fill).height(Fill);
     let root: Element<M> = if l.sidebar > 0. && !l.drawer {
         row![sidebar(s, l, c).map(map), pane]

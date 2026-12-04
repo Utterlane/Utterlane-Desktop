@@ -2804,7 +2804,8 @@ impl App {
                 if page == Page::Guide {
                     return self.focus_guide_step();
                 }
-                return workspace::focus_first_in(workspace::FOCUS_SCOPE, workspace::CONTENT_SCOPE);
+                return iced::widget::operation::snap_to(workspace::DOCUMENT_SCROLL_ID, iced::widget::scrollable::RelativeOffset::START)
+                    .chain(workspace::focus_first_in(workspace::FOCUS_SCOPE, workspace::CONTENT_SCOPE));
             }
             Action::SkipWorkspace => {
                 self.workspace.close_drawer();
