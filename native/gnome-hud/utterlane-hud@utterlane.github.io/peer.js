@@ -1,25 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import {ARG_TYPES, CAPABILITY, FRAME_TYPES, IFACE, MAJOR, MINOR, NAME, PATH, Presentation, STATE_TYPES} from './protocol.js';
+import {ARG_TYPES, CAPABILITY, FIXTURE_CAPABILITY, FIXTURE_NAME, FRAME_TYPES, IFACE, MAJOR, MINOR, NAME, PATH,
+    Presentation, STATE_TYPES} from './protocol.js';
+import {verifyPublisher} from './endpoint.js';
 import {call, pack, sessionBus, unpack} from './wire.js';
 
 export class Peer {
-    constructor(render) {
+    constructor(render, profile) {
         this.render = render;
+        this.profile = profile;
         this.bus = sessionBus();
         this.model = new Presentation();
-        this.watch = Gio.bus_watch_name_on_connection(this.bus, NAME, Gio.BusNameWatcherFlags.NONE,
+        this.watch = Gio.bus_watch_name_on_connection(this.bus, profile.fixture ? FIXTURE_NAME : NAME,
+            Gio.BusNameWatcherFlags.NONE,
             (_bus, _name, owner) => this.attach(owner), () => this.detach());
     }
 
-    detach(close = false) {
+    detach() {
         const peer = this.peer;
         this.peer = null;
         if (peer) {
             peer.cancel.cancel();
-            this.bus.signal_unsubscribe(peer.signal);
-            if (close && peer.session)
+            if (peer.signal)
+                this.bus.signal_unsubscribe(peer.signal);
+            // The former well-known owner can still be connected under its unique name.
+            if (peer.session)
                 this.send(peer, 'Close', '(s)', [peer.session], '()', null).catch(() => {});
         }
         this.model.clear();
@@ -28,7 +34,8 @@ export class Peer {
 
     destroy() {
         Gio.bus_unwatch_name(this.watch);
-        this.detach(true);
+        this.watch = 0;
+        this.detach();
     }
 
     send(peer, method, signature, args, reply, cancellable = peer.cancel) {
@@ -36,19 +43,26 @@ export class Peer {
     }
 
     async attach(owner) {
+        if (!this.watch)
+            return;
         this.detach();
         const peer = {owner, cancel: new Gio.Cancellable(), dirty: true, request: 0};
         this.peer = peer;
-        peer.signal = this.bus.signal_subscribe(owner, IFACE, 'Changed', PATH, null, Gio.DBusSignalFlags.NONE,
-            (_bus, _sender, _path, _iface, _signal, args) => {
-                if (peer.session && args.deepUnpack()[0] !== peer.session)
-                    return;
-                peer.dirty = true;
-                this.read(peer);
-            });
         try {
+            if (!this.profile.fixture && !await verifyPublisher(this.bus, owner, this.profile, peer.cancel))
+                throw new Error('Unverified Utterlane publisher.');
+            if (this.peer !== peer)
+                return;
+            peer.signal = this.bus.signal_subscribe(owner, IFACE, 'Changed', PATH, null, Gio.DBusSignalFlags.NONE,
+                (_bus, _sender, _path, _iface, _signal, args) => {
+                    if (peer.session && args.deepUnpack()[0] !== peer.session)
+                        return;
+                    peer.dirty = true;
+                    this.read(peer);
+                });
             // Opening is bounded but not cancelled: a reply arriving after disable must still detach its token.
-            const [session, initial] = await this.send(peer, 'Open', '(uuas)', [MAJOR, MINOR, [CAPABILITY]], '(sa{sv})', null);
+            const capability = this.profile.fixture ? FIXTURE_CAPABILITY : CAPABILITY;
+            const [session, initial] = await this.send(peer, 'Open', '(uuas)', [MAJOR, MINOR, [capability]], '(sa{sv})', null);
             if (this.peer !== peer) {
                 await this.send(peer, 'Close', '(s)', [session], '()', null);
                 return;
@@ -60,7 +74,7 @@ export class Peer {
             this.read(peer);
         } catch {
             if (this.peer === peer)
-                this.detach(true);
+                this.detach();
         }
     }
 
@@ -83,7 +97,7 @@ export class Peer {
             }
         } catch {
             if (this.peer === peer)
-                this.detach(true);
+                this.detach();
         } finally {
             peer.reading = false;
         }
@@ -125,7 +139,7 @@ export class Peer {
             }
         } catch {
             if (this.peer === peer)
-                this.detach(true);
+                this.detach();
         } finally {
             peer.reporting = false;
         }

@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-export const NAME = 'io.github.lrq3000.Utterlane.HudPrototype';
 export const IFACE = 'io.github.lrq3000.Utterlane.Hud1';
+export const NAME = IFACE;
+export const FIXTURE_NAME = 'io.github.lrq3000.Utterlane.HudPrototype';
 export const PATH = '/io/github/lrq3000/Utterlane/Hud';
 export const MAJOR = 1;
 export const MINOR = 0;
 export const MAX_COLUMNS = 192;
-export const CAPABILITY = 'gnome-synthetic-fixture';
+export const CAPABILITY = 'gnome-shell-hud';
+export const FIXTURE_CAPABILITY = 'gnome-synthetic-fixture';
+export const HOVER_DELAY_MS = 115;
+export const HOLD_DELAY_MS = 1000;
 export const SCALES = [50, 55, 60, 70, 80, 90, 100, 120, 150, 175, 200, 250, 300];
 
 export const XML = `<node><interface name="${IFACE}">
@@ -20,7 +24,7 @@ export const XML = `<node><interface name="${IFACE}">
 export const STATE_TYPES = {
     instance: 's', revision: 't', epoch: 't', take: 't', generation: 't', mode: 's',
     visible: 'b', collapse: 'b', theme: 's', scale: 'u', capture: 's', status: 's',
-    elapsed: 'u', caption: 's', speaker: 's', warning: 's', progressKind: 's',
+    elapsed: 'u', caption: 's', speaker: 's', warning: 's', recognition: 's', progressKind: 's',
     fraction: 'd', eta: 'u', keyboardWanted: 'b', keyboardSerial: 't',
 };
 export const FRAME_TYPES = {
@@ -51,6 +55,7 @@ export class Presentation {
             !['light', 'dark'].includes(next.theme) || !SCALES.includes(next.scale) ||
             ![next.visible, next.collapse, next.keyboardWanted].every(value => typeof value === 'boolean') ||
             !text(next.mode, 32) || !text(next.status, 160) ||
+            (next.recognition !== undefined && !text(next.recognition, 32)) ||
             !['caption', 'speaker', 'warning'].every(key => next[key] === undefined || text(next[key], 512)) ||
             (next.fraction !== undefined && !unit(next.fraction)) ||
             (next.eta !== undefined && !isCounter(next.eta)))
@@ -84,7 +89,30 @@ export function scaleStep(scale, step) {
 }
 
 export function dotRelease(elapsedMs, inside, moved) {
-    return elapsedMs < 1000 && inside && !moved;
+    return elapsedMs < HOLD_DELAY_MS && inside && !moved;
+}
+
+export function normalizeProfile(value) {
+    if (value?.fixture === true && value.publisherSha256 === undefined)
+        return {fixture: true};
+    if (value?.fixture === undefined && typeof value?.publisherSha256 === 'string' &&
+        /^[a-f0-9]{64}$/.test(value.publisherSha256))
+        return {publisherSha256: value.publisherSha256};
+    return null;
+}
+
+// All credential and digest inputs come from the local broker and /proc, never from Open.
+export async function publisherTrusted(profile, owner, credentials, executableDigest, nameOwner) {
+    if (!profile.publisherSha256 || !owner.startsWith(':'))
+        return false;
+    const app = await credentials(owner);
+    const client = await credentials(null);
+    if (!Number.isInteger(app.uid) || app.uid < 0 || app.uid !== client.uid ||
+        !Number.isInteger(app.pid) || app.pid <= 0 ||
+        await executableDigest(app.pid) !== profile.publisherSha256)
+        return false;
+    const current = await credentials(owner);
+    return current.pid === app.pid && current.uid === app.uid && await nameOwner() === owner;
 }
 
 export function localUnixBus(address) {

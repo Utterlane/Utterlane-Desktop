@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: Apache-2.0
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {registerHooks} from 'node:module';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+
+const installed = process.argv[2];
+const entry = pathToFileURL(join(installed, 'extension.js')).href;
+const hudEntry = pathToFileURL(join(installed, 'hud.js')).href;
+const peerEntry = pathToFileURL(join(installed, 'peer.js')).href;
+const trace = [];
+let currentPeer;
+let failPeer = false;
+let failHud = false;
+const profile = JSON.parse(readFileSync(join(installed, 'profile.json'), 'utf8'));
+const timers = new Map();
+let elapsed = 0;
+let nextTimer = 0;
+const busCalls = [];
+let watcher;
+
+// Substitute only native boundaries. Import and run enable()/disable() from the installed ZIP.
+globalThis.gnomeHudTest = {
+    Extension: class {},
+    Hud: class {
+        constructor() {
+            if (failHud)
+                throw Error('Shell actor unavailable');
+            trace.push('hud created');
+        }
+        present(state) { trace.push(`present ${state}`); }
+        destroy() { trace.push('hud destroyed'); }
+    },
+    Peer: class {
+        constructor(render, options) {
+            if (failPeer)
+                throw Error('Session bus unavailable');
+            assert.deepEqual(options, {fixture: true});
+            trace.push('peer created');
+            this.render = render;
+            currentPeer = this;
+        }
+        destroy() {
+            trace.push('peer destroyed');
+            this.render('cleanup callback');
+        }
+    },
+    extensionProfile() { return profile; },
+    Clutter: {EVENT_PROPAGATE: false, KEY_Left: 1, KEY_Right: 2, KEY_Up: 3, KEY_Down: 4},
+    GLib: {
+        PRIORITY_DEFAULT: 0,
+        SOURCE_REMOVE: false,
+        get_monotonic_time: () => elapsed * 1000,
+        Variant: class { constructor(_signature, value) { this.value = value; } },
+        timeout_add(_priority, delay, callback) {
+            timers.set(++nextTimer, {at: elapsed + delay, callback});
+            return nextTimer;
+        },
+        Source: {remove: id => timers.delete(id)},
+    },
+    Gio: {
+        Cancellable: class { cancel() {} },
+        BusNameWatcherFlags: {NONE: 0},
+        DBusSignalFlags: {NONE: 0},
+        bus_watch_name_on_connection(_bus, _name, _flags, appeared, vanished) {
+            watcher = {appeared, vanished};
+            return 1;
+        },
+        bus_unwatch_name() {},
+    },
+    Transport: {
+        sessionBus: () => ({signal_subscribe: () => 1, signal_unsubscribe() {}}),
+        unpack: value => value,
+        pack: value => value,
+        async call(_bus, owner, _path, _iface, method, input) {
+            busCalls.push([method, owner, input.value]);
+            if (method === 'Open')
+                return ['fixture-token', {
+                    instance: 'fixture', revision: 1, epoch: 1, generation: 1, mode: 'Dictation', theme: 'light', scale: 100,
+                    visible: true, collapse: true, capture: 'idle', status: 'Ready',
+                    elapsed: 0, progressKind: 'unavailable', keyboardWanted: false, keyboardSerial: 0,
+                }];
+            return method === 'Read' ? [{}, {}] : [];
+        },
+    },
+    Main: {
+        layoutManager: {
+            monitors: [{x: -400, y: 0, width: 400, height: 190}],
+            getWorkAreaForMonitor() { return this.monitors[0]; },
+        },
+        sessionMode: {isLocked: false},
+        overview: {visible: false},
+    },
+    Stub: {},
+};
+
+const substitutes = new Map([
+    ['resource:///org/gnome/shell/extensions/extension.js', 'Extension'],
+    ['./hud.js', 'Hud'],
+    ['./peer.js', 'Peer'],
+    ['./endpoint.js', 'extensionProfile'],
+]);
+const hooks = registerHooks({
+    resolve(specifier, context, next) {
+        if (context.parentURL === entry && substitutes.has(specifier)) {
+            const name = substitutes.get(specifier);
+            return {url: `data:text/javascript,export const ${name} = globalThis.gnomeHudTest.${name}`, shortCircuit: true};
+        }
+        if (context.parentURL === hudEntry) {
+            if (specifier === 'resource:///org/gnome/shell/ui/main.js')
+                return {url: 'data:text/javascript,export const {layoutManager, sessionMode, overview} = globalThis.gnomeHudTest.Main', shortCircuit: true};
+            const name = new Map([['gi://Clutter', 'Clutter'], ['gi://GLib', 'GLib'], ['gi://Pango', 'Stub'],
+                ['gi://St', 'Stub']]).get(specifier);
+            if (name)
+                return {url: `data:text/javascript,export default globalThis.gnomeHudTest.${name}`, shortCircuit: true};
+        }
+        if (context.parentURL === peerEntry) {
+            if (specifier === './wire.js')
+                return {url: 'data:text/javascript,export const {sessionBus, unpack, pack, call} = globalThis.gnomeHudTest.Transport', shortCircuit: true};
+            if (specifier === './endpoint.js')
+                return {url: 'data:text/javascript,export const verifyPublisher = () => { throw Error() }', shortCircuit: true};
+            if (specifier === 'gi://Gio' || specifier === 'gi://GLib')
+                return {url: `data:text/javascript,export default globalThis.gnomeHudTest.${specifier.slice(5)}`, shortCircuit: true};
+        }
+        return next(specifier, context);
+    },
+});
+const {default: UtterlaneHud} = await import(entry);
+const extension = new UtterlaneHud();
+assert.deepEqual(trace, [], 'installing or importing must not enable the extension');
+
+extension.enable();
+extension.enable();
+const old = currentPeer;
+old.render('synthetic caption');
+extension.disable();
+extension.disable();
+old.render('late callback');
+assert.deepEqual(trace.splice(0), ['hud created', 'peer created', 'present synthetic caption', 'peer destroyed', 'hud destroyed']);
+
+extension.enable();
+old.render('old callback after reload');
+currentPeer.render('new synthetic caption');
+extension.disable();
+assert.deepEqual(trace.splice(0), ['hud created', 'peer created', 'present new synthetic caption', 'peer destroyed', 'hud destroyed']);
+
+failPeer = true;
+extension.enable();
+extension.disable();
+assert.deepEqual(trace.splice(0), ['hud created', 'hud destroyed']);
+
+failPeer = false;
+failHud = true;
+assert.doesNotThrow(() => extension.enable());
+extension.disable();
+assert.deepEqual(trace.splice(0), []);
+
+const {Hud} = await import(hudEntry);
+const target = Object.assign(Object.create(Hud.prototype),
+    {panel: {visible: false}, root: {visible: true}, scaleMenu: {hide() {}}, report() {}});
+const hover = Hud.prototype.hover.bind(target);
+function advance(time) {
+    elapsed = time;
+    for (const [id, timer] of timers) {
+        if (timer.at <= elapsed) {
+            timers.delete(id);
+            timer.callback();
+        }
+    }
+}
+hover(true);
+advance(114);
+assert.equal(target.hovered, false);
+advance(115);
+assert.equal(target.hovered, true);
+hover(false);
+hover(true);
+advance(229);
+hover(false);
+advance(230);
+assert.equal(target.hovered, false, 'leaving before 115 ms cancels the pending reveal');
+assert.equal(timers.size, 0);
+
+const dot = {get_transformed_position: () => [0, 0], get_transformed_size: () => [44, 44]};
+const pressTarget = Object.assign(Object.create(Hud.prototype), target, {
+    dot, box: {x: 0, y: 0, w: 44, h: 44}, state: {capture: 'idle', epoch: 1},
+});
+globalThis.stage = {connect: () => 1, disconnect() {}};
+pressTarget.hover(true);
+advance(300);
+pressTarget.beginPress('dot', {get_coords: () => [22, 22], get_device: () => 'mouse'}, false);
+advance(345);
+assert.equal(pressTarget.hovered, false, 'an active press must cancel the pending hover reveal');
+pressTarget.hover(true);
+advance(460);
+assert.equal(pressTarget.hovered, false, 'pointer re-entry cannot trigger hover during the hold');
+advance(1299);
+assert.equal(pressTarget.press.held, false);
+advance(1300);
+assert.equal(pressTarget.press.held, true);
+pressTarget.cancelPress();
+delete globalThis.stage;
+
+const {Peer} = await import(peerEntry);
+const views = [];
+const peer = new Peer(state => views.push(state?.instance ?? null), {fixture: true});
+await watcher.appeared(null, null, ':1.30');
+assert.equal(views.at(-1), 'fixture');
+watcher.vanished();
+assert.equal(views.at(-1), null);
+assert.deepEqual(busCalls.at(-1), ['Close', ':1.30', ['fixture-token']],
+    'name loss must retire the old token even if its unique connection is still alive');
+peer.destroy();
+assert.equal(busCalls.filter(([method]) => method === 'Close').length, 1);
+
+const actor = () => ({hide() {}, show() {}, set_scale() {}, set_position() {}, set_size() {}});
+const layout = Object.assign(Object.create(Hud.prototype), {
+    state: {visible: true, mode: 'Dictation', scale: 300, theme: 'dark', caption: 'caption', speaker: 'speaker', warning: 'warning'},
+    reveal: 1, monitor: 0,
+    sizes: {compact: {w: 400, h: 40}, lecture: {w: 540, h: 40}},
+    root: actor(), panel: actor(), dot: actor(), dotGlyph: actor(), grip: actor(), record: actor(),
+    keyboardButton: actor(), meter: actor(), status: actor(), actions: Array.from({length: 4}, actor),
+    detail: actor(), caption: actor(), speaker: actor(), warning: actor(), scaleMenu: actor(), edges: new Map(),
+    enterKeyboard() {}, report() {},
+});
+globalThis.display = {get_monitor_in_fullscreen: () => false};
+layout.layout();
+assert.ok(layout.box.x >= -400 && layout.box.x + layout.box.w <= 0);
+assert.ok(layout.box.y >= 0 && layout.box.y + layout.box.h <= 190.0001);
+assert.deepEqual(layout.sizes.compact, {w: 400, h: 40}, 'fitting the work area must not overwrite preferred dimensions');
+delete globalThis.display;
+hooks.deregister();
+console.log('Packaged lifecycle, 115 ms hover versus one-second hold, constrained layout, and publisher name-loss cleanup passed.');
