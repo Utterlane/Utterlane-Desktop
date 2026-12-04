@@ -1466,7 +1466,7 @@ fn completed_job_content_and_saved_preferences_survive_a_new_controller() {
                 written: replacement.into(),
             }).unwrap();
             s.until(|event| matches!(event, Update::CorrectionSaved { submission: id, applied }
-                if *id == submission && *applied == (submission == 2)));
+                if id == submission && applied == (submission == 2)));
             let saved = if submission == 1 { "Correct" } else { "Future" };
             assert_eq!(Settings::load(root).unwrap().vocabulary, vec![("raw".into(), saved.into())]);
         }
