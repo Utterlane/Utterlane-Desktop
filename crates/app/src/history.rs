@@ -501,7 +501,8 @@ impl ReadRequest {
                 let original = if id.starts_with("file-") {
                     store.import_reference(&id).ok().flatten().map(|reference| {
                         let available = reference.open_verified().is_ok();
-                        crate::service::OriginalFile { reference, available }
+                        let display_path = reference.path().to_string_lossy().into_owned();
+                        crate::service::OriginalFile { reference, display_path, available }
                     })
                 } else { None };
                 if queued {

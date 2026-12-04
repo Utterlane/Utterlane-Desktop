@@ -21,11 +21,13 @@ pub(crate) enum Action {
 #[derive(Default)]
 pub(crate) struct DetailAudio {
     pub(crate) metadata: Vec<PlaybackTrack>,
+    pub(crate) inventory_loaded: bool,
     player: Option<Playback>,
     sources: Vec<Source>,
     loaded_all: bool,
     pending: Option<Preparation>,
     pub(crate) notice: String,
+    pub(crate) original_notice: String,
 }
 
 struct Preparation {
@@ -61,6 +63,10 @@ impl DetailAudio {
         self.pending.is_some() || self.snapshot().is_some_and(|(_, snapshot)| {
             matches!(snapshot.status, PlaybackStatus::Loading | PlaybackStatus::Buffering | PlaybackStatus::Playing)
         })
+    }
+
+    pub(crate) fn opening(&self, source: Source) -> bool {
+        self.pending.as_ref().is_some_and(|pending| pending.source == source)
     }
 
     fn select(&self, source: Source) -> Option<PlaybackSelection> {

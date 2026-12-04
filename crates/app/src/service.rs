@@ -54,6 +54,7 @@ pub type Row = (String, String, String);
 #[derive(Clone, Debug)]
 pub struct OriginalFile {
     pub reference: transcription::ImportReference,
+    pub display_path: String,
     /// A display hint only. The native Open action checks the reference again at use.
     pub available: bool,
 }

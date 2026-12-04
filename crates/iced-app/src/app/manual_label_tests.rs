@@ -2,10 +2,33 @@ use super::*;
 
 #[test]
 fn restored_import_detail_displays_its_absolute_source_even_after_it_moves() {
+    check_import_detail_path("meeting.wav".into());
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn non_unicode_import_path_survives_reopen_and_uses_a_labeled_display_fallback() {
+    #[cfg(unix)]
+    let filename = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(b"meeting-\xff.wav".to_vec())
+    };
+    #[cfg(windows)]
+    let filename = {
+        use std::os::windows::ffi::OsStringExt;
+        let mut units: Vec<_> = "meeting-".encode_utf16().collect();
+        units.push(0xd800);
+        units.extend(".wav".encode_utf16());
+        std::ffi::OsString::from_wide(&units)
+    };
+    check_import_detail_path(filename);
+}
+
+fn check_import_detail_path(filename: std::ffi::OsString) {
     use utterlane_desktop::transcription::{EngineSelection, JobStore};
     let app_dir = tempfile::tempdir().unwrap();
     let external = tempfile::tempdir().unwrap();
-    let source = external.path().join("meeting.wav");
+    let source = external.path().join(filename);
     let mut wav = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
     wav.extend_from_slice(&[0x80, 0x3e, 0, 0, 0, 0x7d, 0, 0, 2, 0, 16, 0]);
     wav.extend_from_slice(b"data\x02\0\0\0\0\0");
@@ -34,8 +57,8 @@ fn restored_import_detail_displays_its_absolute_source_even_after_it_moves() {
         startup: false,
         help: false,
     });
-    for moved in [false, true] {
-        if moved {
+    for phase in 0..3 {
+        if phase == 1 {
             // Exercise the actual activation path while the old detail still offers Open. A substitute or missing original must be rejected before any desktop application is launched.
             std::fs::rename(&source, external.path().join("moved.wav")).unwrap();
             let stale = app.detail.as_ref().unwrap().original.as_ref().unwrap();
@@ -43,6 +66,9 @@ fn restored_import_detail_displays_its_absolute_source_even_after_it_moves() {
             assert!(
                 iced::futures::executor::block_on(original::open(stale.reference.clone())).is_err()
             );
+        }
+        if phase == 2 {
+            std::fs::copy(external.path().join("moved.wav"), &source).unwrap();
         }
         app.send(Request::Open(job.id.clone()));
         loop {
@@ -59,14 +85,49 @@ fn restored_import_detail_displays_its_absolute_source_even_after_it_moves() {
                 break;
             }
         }
+        let detail = app.detail.as_ref().unwrap();
+        let original = detail.original.as_ref().unwrap();
+        assert_eq!(original.reference.path(), source);
+        assert_eq!(original.reference.open_verified().is_ok(), phase == 0);
         for dark in [false, true] {
             app.system_dark = dark;
             let words = surfaces::surface_words(surfaces::detail(&app));
-            assert_eq!(words.iter().any(|s| s == "Open original"), !moved);
-            surfaces::check_selectable_text(surfaces::detail(&app), source.to_str().unwrap(), dark);
+            assert_eq!(words.iter().any(|s| s == "Open original"), phase == 0);
+            assert_eq!(words.iter().any(|s| s.contains("Some filename characters could not be displayed exactly")), source.to_str().is_none());
+            surfaces::check_selectable_text(surfaces::detail(&app), &source.to_string_lossy(), dark);
         }
         assert_eq!(app.detail.as_ref().unwrap().text, "Synthetic words.");
     }
+}
+
+#[test]
+fn result_detail_keeps_the_playback_sources_after_deleting_text() {
+    use utterlane_desktop::transcription::PlaybackTrack;
+    let blocked = tempfile::NamedTempFile::new().unwrap();
+    let (mut app, _) = App::boot(&launch::Options {
+        root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+    });
+    let id = "take-meeting-4";
+    let _ = app.service_event(Update::Detail {
+        original: None, id: id.into(), title: "Meeting".into(), info: String::new(), text: "Saved words.".into(),
+    });
+    let _ = app.service_event(Update::HistoryAudio {
+        id: id.into(), tracks: vec![], compressed_tracks: vec![], session_retry: false, playback_tracks: vec![],
+    });
+    assert!(surfaces::surface_words(surfaces::detail(&app)).iter().any(|s| s.contains("Transcript only")));
+    let _ = app.service_event(Update::HistoryAudio {
+        id: id.into(), tracks: vec![0, 1], compressed_tracks: vec![], session_retry: false,
+        playback_tracks: vec![
+            PlaybackTrack { ordinal: 0, label: "Desk microphone".into(), offset: Duration::ZERO, duration: Some(Duration::from_secs(8)) },
+            PlaybackTrack { ordinal: 1, label: "Room microphone".into(), offset: Duration::from_secs(3), duration: Some(Duration::from_secs(12)) },
+        ],
+    });
+    let _ = app.service_event(Update::TranscriptDeleted { id: id.into(), result: Ok(()) });
+    let words = surfaces::surface_words(surfaces::detail(&app));
+    for expected in ["Audio only", "Desk microphone", "Primary recognition source", "Room microphone", "Playback source", "All sources", "0:08", "0:12", "0:15"] {
+        assert!(words.iter().any(|s| s.contains(expected)), "missing {expected}: {words:?}");
+    }
+    assert!(app.detail.as_ref().unwrap().text.is_empty());
 }
 
 #[test]

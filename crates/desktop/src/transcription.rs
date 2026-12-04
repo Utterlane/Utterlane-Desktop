@@ -62,9 +62,11 @@ impl EngineSelection {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobSource {
-    File(PathBuf),
+    File(#[serde(with = "import_path")] PathBuf),
     Take(String),
 }
+
+mod import_path;
 
 /// File decoding may have an exact decoder total or only a count of audio already processed.
 #[derive(Clone, Eq, PartialEq)]

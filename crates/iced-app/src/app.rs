@@ -564,7 +564,7 @@ pub enum Message {
     KeepNoteRetry,
     DiscardNoteRetry(String),
     OpenOriginal(String),
-    OriginalOpened(String, Result<(), String>),
+    OriginalOpened(String, Result<(), original::OpenError>),
     AboutLinkOpened(Result<(), String>),
     SessionResults(bool),
     CopyDetail,
@@ -2214,6 +2214,7 @@ impl App {
                     self.audio_tracks = tracks.into_iter().map(|track| (track,if compressed_tracks.contains(&track) { AudioFormat::M4aAacLc } else { AudioFormat::Wav })).collect();
                     detail.can_retry_archive = session_retry;
                     self.detail_audio.metadata = playback_tracks;
+                    self.detail_audio.inventory_loaded = true;
                 }
             }
             Update::PlaybackReady { id, request, result } => self.detail_audio_ready(&id, request, result),
@@ -3443,12 +3444,21 @@ impl App {
                     return Task::perform(original::open(source.reference.clone()), move |result| Message::OriginalOpened(id.clone(), result));
                 }
             }
-            Message::OriginalOpened(id, Err(reason)) => {
-                if self.detail.as_ref().is_some_and(|detail| detail.id == id) {
-                    self.workspace.notice = reason;
+            Message::OriginalOpened(id, result) => {
+                if let Some(source) = self.detail.as_mut().filter(|detail| detail.id == id).and_then(|detail| detail.original.as_mut()) {
+                    use original::OpenError;
+                    let notice = match result {
+                        Ok(()) => String::new(),
+                        Err(OpenError::Unverified) => {
+                            source.available = false;
+                            self.detail_audio_action(detail_audio::Action::Stop);
+                            String::new() // The detail shows the last known path and the unavailable state.
+                        }
+                        Err(OpenError::Launch(reason)) => reason,
+                    };
+                    self.detail_audio.original_notice = notice;
                 }
             }
-            Message::OriginalOpened(_, Ok(())) => {}
             Message::AboutLinkOpened(result) => {
                 if let Err(reason) = result {
                     self.prefs.observe(&Update::Notice(reason));
