@@ -48,7 +48,7 @@ const MODES: [Mode; 5] = [
 fn hero(s: &ViewState, c: Colors) -> Element<'_, Action> {
     let l = s.layout();
     let mode = MODES.iter().find(|m| m.name == s.mode);
-    let status = match (s.capture_status.is_empty(), s.active, s.can_start) {
+    let status = match (s.capture_status.is_empty(), s.active, s.ready_to_capture) {
         (false, _, _) => &s.capture_status,
         (_, true, _) => "Recording",
         (_, false, true) => "Ready on this device",
@@ -56,14 +56,14 @@ fn hero(s: &ViewState, c: Colors) -> Element<'_, Action> {
     };
     let title = if s.active {
         "Listening…"
-    } else if s.can_start {
+    } else if s.ready_to_capture {
         mode.map_or(s.mode.as_str(), |m| m.ready)
     } else {
         &s.mode
     };
     let dot_color = if s.active {
         color!(0xFFAC97)
-    } else if s.can_start {
+    } else if s.ready_to_capture {
         color!(0x78E2BD)
     } else {
         color!(0xABC4D8)

@@ -16,6 +16,9 @@ struct Session {
     worker: Option<thread::JoinHandle<()>>,
 }
 
+// Never let a failing test fall through to the host's default input or playback device.
+const SYNTHETIC_ROUTE: &str = "Utterlane controller QA input 84ad8f9b";
+
 #[test]
 fn failed_stream_drops_queued_words_before_typing() {
     let root = tempfile::tempdir().unwrap();
@@ -52,7 +55,7 @@ fn missing_speech_does_not_block_durable_start_from_any_origin() {
         RecordingSetup::EngineUnavailable,
     ] {
         let root = tempfile::tempdir().unwrap();
-        let mut settings = Settings::default();
+        let mut settings = Settings { microphone: Some(SYNTHETIC_ROUTE.into()), ..Default::default() };
         let model = root.path().join("speech.gguf");
         settings.engine = Some(root.path().join("missing-crispasr.exe"));
         if reason != RecordingSetup::ChooseModel {
@@ -62,7 +65,7 @@ fn missing_speech_does_not_block_durable_start_from_any_origin() {
             fs::write(model, b"fixture; the engine must not be started").unwrap();
         }
         settings.save(root.path()).unwrap();
-        let session = Session::with_inputs(root.path(), || Ok(vec!["Fixture mic".into()]), |_| {
+        let session = Session::with_inputs(root.path(), || Ok(vec![SYNTHETIC_ROUTE.into()]), |_| {
             panic!("unexpected clipboard write")
         });
         session.until(|event| matches!(event, Update::Ready));
@@ -128,8 +131,8 @@ fn invalid_input_or_storage_opens_setup_without_opening_a_route() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        Settings { keep_history: retain, keep_audio: false, ..Default::default() }.save(root).unwrap();
-        let inputs: fn() -> _ = if has_source { || Ok(vec!["Fixture mic".into()]) } else { || Ok(vec![]) };
+        Settings { microphone: Some(SYNTHETIC_ROUTE.into()), keep_history: retain, keep_audio: false, ..Default::default() }.save(root).unwrap();
+        let inputs: fn() -> _ = if has_source { || Ok(vec![SYNTHETIC_ROUTE.into()]) } else { || Ok(vec![]) };
         let session = Session::with_inputs(root, inputs, |_| panic!("unexpected clipboard write"));
         session.until(|e| matches!(e, Update::Ready));
         let (released, release) = mpsc::channel();
@@ -150,8 +153,9 @@ fn invalid_input_or_storage_opens_setup_without_opening_a_route() {
 fn unavailable_durable_destination_fails_before_native_input_opens() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+    Settings { microphone: Some(SYNTHETIC_ROUTE.into()), ..Default::default() }.save(root).unwrap();
     fs::create_dir(root.join(".track-names.lock")).unwrap();
-    let session = Session::with_inputs(root, || Ok(vec!["Fixture mic".into()]), |_| panic!("unexpected clipboard"));
+    let session = Session::with_inputs(root, || Ok(vec![SYNTHETIC_ROUTE.into()]), |_| panic!("unexpected clipboard"));
     session.until(|e| matches!(e, Update::Ready));
     session.tx.send(Request::Start).unwrap();
     session.until(|e| match e {
@@ -164,16 +168,20 @@ fn unavailable_durable_destination_fails_before_native_input_opens() {
 
 #[test]
 fn captions_only_lecture_cannot_fall_back_to_durable_capture() {
+    use service::capture_preferences::AudioRoute;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    Settings { keep_history: false, keep_audio: false, ..Default::default() }.save(root).unwrap();
+    Settings {
+        capture_routes: [("Lecture".into(), vec![AudioRoute::Playback(Some(SYNTHETIC_ROUTE.into()))])].into(),
+        keep_history: false, keep_audio: false, ..Default::default()
+    }.save(root).unwrap();
     let workspace = utterlane_desktop::app_data::AppData::open(root).unwrap();
     let (tx, rx) = mpsc::channel();
     let (ui, events) = mpsc::channel();
     tx.send(Request::Mode("Lecture".into())).unwrap();
     tx.send(Request::Start).unwrap();
     tx.send(Request::Quit).unwrap();
-    service::run_with_platform(workspace, rx, tx, ui, || Ok(vec![]), || Ok(vec!["Fixture playback".into()]), |_| {
+    service::run_with_platform(workspace, rx, tx, ui, || Ok(vec![]), || Ok(vec![SYNTHETIC_ROUTE.into()]), |_| {
         panic!("unexpected clipboard")
     });
     let events: Vec<_> = events.try_iter().collect();
@@ -185,7 +193,8 @@ fn captions_only_lecture_cannot_fall_back_to_durable_capture() {
 #[test]
 fn cancel_before_first_write_ignores_late_readiness_and_start() {
     let dir = tempfile::tempdir().unwrap();
-    let session = Session::with_inputs(dir.path(), || Ok(vec!["Fixture mic".into()]), |_| panic!("unexpected clipboard"));
+    Settings { microphone: Some(SYNTHETIC_ROUTE.into()), ..Default::default() }.save(dir.path()).unwrap();
+    let session = Session::with_inputs(dir.path(), || Ok(vec![SYNTHETIC_ROUTE.into()]), |_| panic!("unexpected clipboard"));
     session.until(|e| matches!(e, Update::Ready));
     let (released, release) = mpsc::channel();
     let (unblock, drain) = mpsc::channel();
@@ -214,6 +223,48 @@ fn cancel_before_first_write_ignores_late_readiness_and_start() {
     assert!(recording::discover(dir.path()).unwrap().is_empty());
 }
 
+#[test]
+fn an_audio_only_home_take_does_not_hold_an_earlier_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let engine = root.join("fixture-engine.exe");
+    let model = root.join("fixture-model.gguf");
+    fs::write(&engine, b"fixture never executes").unwrap();
+    fs::write(&model, b"fixture never loads").unwrap();
+    Settings {
+        engine: Some(engine), model: Some(model.clone()), microphone: Some(SYNTHETIC_ROUTE.into()),
+        auto_copy: false, ..Default::default()
+    }.save(root).unwrap();
+    let session = Session::with_inputs(root, || Ok(vec![SYNTHETIC_ROUTE.into()]), |_| panic!("unexpected clipboard"));
+    session.until(|e| matches!(e, Update::Ready));
+    let (release_old, old_released) = mpsc::channel();
+    let (unblock_old, old_drain) = mpsc::channel();
+    let (release_new, _new_released) = mpsc::channel();
+    let (_unblock_new, new_drain) = mpsc::channel();
+    session.tx.send(Request::FixtureRoute(release_old, old_drain, None)).unwrap();
+    session.tx.send(Request::FixtureRoute(release_new, new_drain, None)).unwrap();
+    let start = || Request::StartFrom(service::CaptureOrigin::Home);
+    session.tx.send(start()).unwrap();
+    let mut earlier = String::new();
+    session.until(|e| match e {
+        Update::HomeStarted(id) => { earlier = id; true }
+        _ => false,
+    });
+    session.until(|e| matches!(e, Update::Capture { active: true, .. }));
+    session.tx.send(Request::Stop).unwrap();
+    old_released.recv_timeout(Duration::from_secs(2)).unwrap();
+    session.until(|e| matches!(e, Update::Capture { can_start: true, .. }));
+    fs::remove_file(model).unwrap();
+    session.tx.send(start()).unwrap();
+    session.until(|e| matches!(e, Update::HudLive(words, status) if words.is_empty() && status == "Transcription unavailable"));
+    session.until(|e| matches!(e, Update::Capture { active: true, can_stop: true, .. }));
+    session.tx.send(Request::FixtureCompleted(earlier.clone(), utterlane_desktop::transcription::JobResult {
+        raw: "Earlier words".into(), corrected: "Earlier words".into(), recovery_warning: None,
+    })).unwrap();
+    session.until(|e| matches!(e, Update::HomeFinal { id, text, .. } if id == earlier && text == "Earlier words"));
+    unblock_old.send(()).unwrap();
+}
+
 // Two complete, distinguishable PCM writes. The finalizer never runs in the child.
 const CRASH_PREFIX: [[i16; 4]; 2] = [[7, -2, 321, -2345], [0, i16::MIN, i16::MAX, 81]];
 
@@ -221,7 +272,7 @@ const CRASH_PREFIX: [[i16; 4]; 2] = [[7, -2, 321, -2345], [0, i16::MIN, i16::MAX
 #[ignore = "child of degraded_start_recovers_committed_pcm_after_process_kill"]
 fn degraded_recording_writer() {
     let root = std::path::PathBuf::from(std::env::var_os("UTTERLANE_DEGRADED_TEST_ROOT").unwrap());
-    let session = Session::with_inputs(&root, || Ok(vec!["Fixture mic".into()]), |_| panic!("unexpected clipboard"));
+    let session = Session::with_inputs(&root, || Ok(vec![SYNTHETIC_ROUTE.into()]), |_| panic!("unexpected clipboard"));
     session.until(|e| matches!(e, Update::Ready));
     let (released, _release) = mpsc::channel();
     let (_unblock, drain) = mpsc::channel();
@@ -230,7 +281,7 @@ fn degraded_recording_writer() {
     session.tx.send(Request::StartFrom(service::CaptureOrigin::Home)).unwrap();
     let mut take = String::new();
     session.until(|e| match e {
-        Update::HomeStarted(job) => { take = job.strip_prefix("take-").unwrap().into(); true }
+        Update::FixtureCaptureOpened(id) => { take = id; true }
         Update::RecordingSetupRequired { setup, .. } => panic!("fixture Start blocked: {setup:?}"),
         _ => false,
     });
@@ -262,7 +313,7 @@ fn degraded_start_recovers_committed_pcm_after_process_kill() {
     for discard in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        Settings { engine: Some(root.join("missing-crispasr.exe")), ..Default::default() }.save(root).unwrap();
+        Settings { microphone: Some(SYNTHETIC_ROUTE.into()), engine: Some(root.join("missing-crispasr.exe")), ..Default::default() }.save(root).unwrap();
         let mut writer = Writer(Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "service_tests::degraded_recording_writer", "--ignored", "--nocapture"])
             .env("UTTERLANE_DEGRADED_TEST_ROOT", root)
@@ -538,6 +589,8 @@ fn check_stop_does_not_reopen_input(quit_during_release: bool) {
     release_started.recv_timeout(Duration::from_secs(2)).unwrap();
     if quit_during_release {
         session.tx.send(Request::Quit).unwrap();
+    } else {
+        session.tx.send(Request::Toggle).unwrap();
     }
     release.send(()).unwrap();
     finish.send(()).unwrap();

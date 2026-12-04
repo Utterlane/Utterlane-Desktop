@@ -59,6 +59,7 @@ mod tests {
             can_edit_notes: false,
             active,
             can_start: !active,
+            ready_to_capture: !active,
             can_stop: active,
             status: String::new(),
         };

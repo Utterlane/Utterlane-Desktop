@@ -391,6 +391,7 @@ mod tests {
             mode: "private mode".into(),
             active,
             can_start: false,
+            ready_to_capture: false,
             can_stop: active,
             can_edit_notes: false,
             status: "private path".into(),

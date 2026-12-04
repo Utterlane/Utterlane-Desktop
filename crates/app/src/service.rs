@@ -101,6 +101,8 @@ pub enum Request {
     StartFrom(CaptureOrigin),
     #[doc(hidden)]
     StartAfterRelease { generation: u32, origin: CaptureOrigin },
+    #[doc(hidden)]
+    InputReleased,
     HourlyReminders(bool),
     RecheckJob(String),
     CapturePreference(capture_preferences::CapturePreference),
@@ -195,6 +197,8 @@ enum SpeechChange {
 }
 
 pub enum Update {
+    #[cfg(test)]
+    FixtureCaptureOpened(String),
     #[cfg(any(test, feature = "workspace-ui"))]
     SpeechModelSelectionFinished { applied: bool },
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -318,6 +322,9 @@ pub enum Update {
         #[cfg(any(test, feature = "workspace-ui"))]
         can_stop: bool,
         can_start: bool,
+        /// Start may be actionable for setup even when capture prerequisites are not ready.
+        #[cfg(any(test, feature = "workspace-ui"))]
+        ready_to_capture: bool,
         status: String,
     },
     ShowHud,
@@ -598,6 +605,7 @@ pub(crate) fn run_with_platform(
         capture: None,
         stop_tail: None,
         capture_generation: 0,
+        releasing_input: false,
         cue_playback_block: None,
         #[cfg(all(feature = "workspace-ui", not(test)))]
         start_cue_requested: None,
@@ -741,6 +749,7 @@ enum SpeakerRequest {
 
 struct Service {
     capture_generation: u32,
+    releasing_input: bool,
     cue_playback_block: Option<utterlane_audio_input::cue::PlaybackBlock>,
     #[cfg(all(feature = "workspace-ui", not(test)))]
     start_cue_requested: Option<Instant>,
@@ -1454,6 +1463,7 @@ impl Service {
         self.finalizing < 4
             && !self.device_release_failed
             && self.capture.is_none()
+            && !self.releasing_input
     }
     fn capture_storage_authorized(&self) -> bool {
         self.writable && (self.settings.keep_history || self.settings.keep_audio || self.mode == "Lecture")
@@ -1476,21 +1486,23 @@ impl Service {
         }
     }
     fn publish_capture(&self) {
-        let status = if self.device_release_failed {
-            "Native input release is unconfirmed. Restart before recording again.".into()
+        let (status, _ready_to_capture) = if self.device_release_failed {
+            ("Native input release is unconfirmed. Restart before recording again.".into(), false)
+        } else if self.releasing_input {
+            ("Releasing audio input…".into(), false)
         } else if self.stop_tail.is_some() {
-            "Recording · finishing capture…".into()
+            ("Recording · finishing capture…".into(), false)
         } else if self.finalizing >= 4 {
-            "Finishing four previous takes. Start will be available when one finishes.".into()
+            ("Finishing four previous takes. Start will be available when one finishes.".into(), false)
         } else if matches!(&self.capture, Some((_, Capture::Lecture(_)))) {
-            if self.capture_ready {
+            let status = if self.capture_ready {
                 "Live Lecture · no audio or captions retained"
             } else {
                 "Opening Lecture sources · no audio or captions retained"
-            }
-            .into()
+            };
+            (status.into(), false)
         } else if self.capture.is_none() && !self.capture_storage_authorized() {
-            "Capture unavailable: this recorder requires explicit local storage".into()
+            ("Capture unavailable: this recorder requires explicit local storage".into(), false)
         } else {
             self.route_status()
         };
@@ -1502,6 +1514,8 @@ impl Service {
             #[cfg(any(test, feature = "workspace-ui"))]
             can_stop: self.capture.is_some(),
             can_start,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            ready_to_capture: _ready_to_capture,
             status,
         });
         #[cfg(any(test, feature = "workspace-ui"))]
@@ -2123,6 +2137,7 @@ impl Service {
                     info.push_str(" · Transcription completed. This recovery journal is still available for export or explicit discard.");
                 } else if !can_transcribe {
                     info.push_str(" · Check Engine and Models settings to transcribe. Keeping or discarding does not require a model.");
+                    info.push_str(" This private recovery copy is separate from History. Keep for later leaves it on disk.");
                 }
             }
         }
@@ -2240,6 +2255,7 @@ impl Service {
         };
         // Retire Start/Stop commands observed against the old input before closing it.
         self.capture_generation = self.capture_generation.wrapping_add(1);
+        self.releasing_input = true;
         #[cfg(all(feature = "workspace-ui", not(test)))]
         if let Some(cancel) = self.start_cue_cancel.take() {
             cancel.cancel();
@@ -2275,6 +2291,8 @@ impl Service {
             #[cfg(any(test, feature = "workspace-ui"))]
             can_stop: false,
             can_start: false,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            ready_to_capture: false,
             status: "Releasing audio input…".into(),
         });
         #[cfg(any(test, feature = "workspace-ui"))]
@@ -2292,6 +2310,8 @@ impl Service {
         } else {
             self.cue_playback_block.take();
         }
+        // Commands queued during native release still belong to the previous input. Publish idle only when their inbox boundary has passed.
+        let _ = self.tx.send(Request::InputReleased);
         let key = if preferences.is_some() || discard {
             self.release_keys.get(&format!("take-{id}")).cloned()
         } else {
@@ -2979,15 +2999,17 @@ impl Service {
         let id = format!("{mode}-v2-{now}");
         #[cfg(test)]
         if let Some(capture) = self.fixture_routes.pop_front() {
-            self.delivery
-                .started(&id, &self.mode, origin, transcribing && self.settings.auto_copy, transcribing && self.settings.auto_paste, &self.ui);
+            if transcribing {
+                self.delivery.started(&id, &self.mode, origin, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
+            }
             self.active_preferences = Some(preferences);
             self.cue_playback_block = cue_playback_block;
             self.capture_generation = self.capture_generation.wrapping_add(1);
+            self.send(Update::FixtureCaptureOpened(id.clone()));
             self.capture = Some((id, capture));
             self.publish_capture();
             if !transcribing {
-                self.delivery.caption((String::new(), "Transcription unavailable".into()), &self.ui);
+                self.delivery.started_audio_only(&self.ui);
             }
             return Ok(());
         }
@@ -3068,9 +3090,9 @@ impl Service {
             Ok(key) => { self.release_keys.insert(format!("take-{id}"),key); }
             Err(e) => self.notice(format!("Automatic journal release unavailable: {e}. Recording continues; use recovery to review the source.")),
         }
-        let delivery = self
-            .delivery
-            .started(&id, &self.mode, origin, transcribing && self.settings.auto_copy, transcribing && self.settings.auto_paste && !stream_requested, &self.ui);
+        let delivery = transcribing.then(|| self.delivery.started(
+            &id, &self.mode, origin, self.settings.auto_copy, self.settings.auto_paste && !stream_requested, &self.ui,
+        ));
         #[cfg(any(test, feature = "workspace-ui"))]
         if stream_requested && !stream_typing {
             self.notice("Direct text input is unavailable in this desktop session. Turn off Type while recording to restore the usual delivery settings.");
@@ -3085,7 +3107,7 @@ impl Service {
             }
         }
         let job = format!("take-{id}");
-        if transcribing && self.release_keys.contains_key(&job) {
+        if let Some(delivery) = delivery && self.release_keys.contains_key(&job) {
             match delivery {
                 StartedDelivery::Clipboard(bound)
                 | StartedDelivery::CurrentFocus(bound)
@@ -3125,7 +3147,7 @@ impl Service {
         self.capture = Some((id, Capture::Durable(handle)));
         self.publish_capture();
         if !transcribing {
-            self.delivery.caption((String::new(), "Transcription unavailable".into()), &self.ui);
+            self.delivery.started_audio_only(&self.ui);
         }
         Ok(())
     }
@@ -3232,6 +3254,10 @@ impl Service {
                     self.start(origin)?;
                 }
             }
+            Request::InputReleased => {
+                self.releasing_input = false;
+                self.publish_capture();
+            }
             Request::HourlyReminders(enabled) => self.hourly_reminders = enabled,
             Request::RecheckJob(id) => {
                 if let Ok(current) = self.store()?.get(&id)
@@ -3311,11 +3337,14 @@ impl Service {
             Request::Toggle => {
                 if self.capture.is_some() {
                     self.request_stop()?;
-                } else {
+                } else if !self.releasing_input {
                     self.start(CaptureOrigin::Shortcut)?;
                 }
             }
             Request::Notes => {
+                if self.releasing_input {
+                    return Ok(());
+                }
                 if self.capture.is_none() {
                     self.mode = "Notes".into();
                     self.publish_capture();

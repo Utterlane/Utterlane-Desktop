@@ -144,6 +144,15 @@ impl TakeDelivery {
         requirement
     }
 
+    pub(super) fn started_audio_only(&mut self, ui: &Sender<Update>) {
+        // There is no transcript to append. Keep earlier Home finals independent of this take while it owns the live HUD.
+        self.capturing_for_home = false;
+        self.last_live = Default::default();
+        #[cfg(any(test, feature = "workspace-ui"))]
+        self.speaker_caption(None, ui);
+        self.caption((String::new(), "Transcription unavailable".into()), ui);
+    }
+
     /// Transfers receipts once, in delivery order and then spoken order within each joined group.
     pub(super) fn drain_confirmed_jobs(&mut self) -> Vec<String> {
         std::mem::take(&mut self.confirmed_jobs)

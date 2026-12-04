@@ -114,6 +114,7 @@ pub struct ViewState {
     pub active: bool,
     pub can_stop: bool,
     pub can_start: bool,
+    pub ready_to_capture: bool,
     pub capture_status: String,
     pub discard_warning: Option<String>,
     /// Only a Home-originating take belongs in this field.
@@ -151,6 +152,7 @@ impl Default for ViewState {
             active: false,
             can_stop: false,
             can_start: false,
+            ready_to_capture: false,
             capture_status: String::new(),
             discard_warning: None,
             home_text: String::new(),
