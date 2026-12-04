@@ -147,6 +147,21 @@ class BatchTests(unittest.TestCase):
         promotion.write_bytes(original_promotion)
         self.assertEqual(self.close(batch, "--confirm-safe")["status"], "clean")
 
+    def test_external_promotion_requires_original_receipt_digest(self):
+        batch = self.start()
+        binary, evidence = self.root / "candidate.exe", self.root / "acceptance.txt"
+        binary.write_bytes(b"accepted external executable")
+        evidence.write_bytes(b"external QA")
+        release = self.call("promote", "1.2.3", "windows-x64", str(binary), str(evidence),
+                            "--sha256", digest(binary))
+        receipt = Path(release["receipt"])
+        self.assertEqual(release["receipt_sha256"], digest(receipt))
+        result = self.close(batch, "--release", str(receipt), "0" * 64, "--confirm-safe", expect=1)
+        self.assertEqual(result["status"], "unresolved")
+        self.assertTrue(Path(batch["target"]).exists())
+        self.assertEqual(self.close(batch, "--release", str(receipt), digest(receipt),
+                                    "--confirm-safe")["status"], "clean")
+
     def test_close_preserves_path_pins_and_requires_consumer_clearance(self):
         batch = self.start()
         target = Path(batch["target"])
@@ -198,6 +213,73 @@ class BatchTests(unittest.TestCase):
         self.call("run", "--peak-bytes", "1", "--reserve-bytes", "1", "--", "build",
                   "--target-dir", str(self.checkout / "target"), expect=1)
         self.assertFalse((self.checkout / "target").exists())
+
+    def test_close_never_deletes_a_replacement_after_writing_removal_intent(self):
+        batch = self.start()
+        target = Path(batch["target"])
+        rename = type(target).rename
+
+        def substitute_at_rename(path, destination):
+            if path == target:
+                rename(target, target.with_name("original-fixture-target"))
+                target.mkdir()
+                (target / "replacement-sentinel").touch()
+            return rename(path, destination)
+
+        with patch.object(type(target), "rename", substitute_at_rename):
+            result = self.close(batch, "--confirm-safe", expect=1)
+        self.assertEqual(result["status"], "unresolved")
+        self.assertTrue((Path(result["quarantine"]) / "target" / "replacement-sentinel").exists())
+        self.assertTrue((target.with_name("original-fixture-target") / "fixture.exe").exists())
+
+    def test_interrupted_target_creation_has_an_unresolved_registration(self):
+        mkdir = type(self.scratch).mkdir
+
+        def interrupt_after_allocation(path, *args, **kwargs):
+            result = mkdir(path, *args, **kwargs)
+            if path.parent.parent == self.scratch / "lanes":
+                raise OSError("fixture stopped immediately after target allocation")
+            return result
+
+        with patch.object(type(self.scratch), "mkdir", interrupt_after_allocation):
+            self.call("run", "--peak-bytes", "4096", "--reserve-bytes", "4096", "--", "build", expect=1)
+        receipts = list(self.scratch.glob("lanes/*/*.json"))
+        self.assertEqual(len(receipts), 1)
+        batch = json.loads(receipts[0].read_text(encoding="utf-8"))
+        self.assertEqual(batch["status"], "unresolved")
+        self.assertTrue(Path(batch["target"]).exists())
+        self.assertEqual(self.close(batch, "--confirm-safe", expect=1)["status"], "unresolved")
+        self.assertTrue(Path(batch["target"]).exists())
+
+    def test_bare_repository_blocks_close_and_redirect_blocks_warm_resume(self):
+        batch = self.start()
+        target = Path(batch["target"])
+        subprocess.run(["git", "init", "--bare", "--quiet", str(target / "bare")],
+                       check=True, capture_output=True)
+        self.assertEqual(self.close(batch, "--confirm-safe", expect=1)["status"], "unresolved")
+        self.assertTrue((target / "bare" / "HEAD").exists())
+
+        batch = self.start()
+        target = Path(batch["target"])
+        self.close(batch, "--keep", "warm test target")
+        outside = self.root / "outside"
+        outside.mkdir()
+        if os.name == "nt":
+            subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(target / "release"), str(outside)],
+                           check=True, capture_output=True)
+        else:
+            (target / "release").symlink_to(outside, target_is_directory=True)
+        self.call("run", "--resume", batch["receipt"], "--confirm-safe", "--reserve-bytes", "4096",
+                  "--", "build", "--release", "--features", "qa-hud", expect=1)
+        self.assertFalse(list(outside.iterdir()))
+
+    def test_cargo_config_changes_select_a_new_lane(self):
+        flags = ("run", "--dry-run", "--peak-bytes", "4096", "--reserve-bytes", "4096", "--", "build")
+        first = self.call(*flags)
+        config = self.checkout / ".cargo" / "config.toml"
+        config.parent.mkdir()
+        config.write_text('[build]\ntarget = "x86_64-pc-windows-msvc"\n', encoding="utf-8")
+        self.assertNotEqual(first["lane"], self.call(*flags)["lane"])
 
 
 def fixture_cargo():

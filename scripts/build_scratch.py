@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 import uuid
 
 
@@ -47,8 +48,30 @@ def checked_path(path):
     return path
 
 
+def contains(parent, child):
+    if child.is_relative_to(parent):
+        return True
+    try:
+        parent_info = parent.stat()
+    except FileNotFoundError:
+        return False
+    for ancestor in (child, *child.parents):
+        try:
+            if os.path.samestat(parent_info, ancestor.stat()):
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
 def overlaps(first, second):
-    return first.is_relative_to(second) or second.is_relative_to(first)
+    if contains(first, second) or contains(second, first):
+        return True
+    # Proposed sibling roots may not exist yet; compare their spellings conservatively on case-folding hosts.
+    if os.name == "nt" or sys.platform == "darwin":
+        first, second = Path(str(first).casefold()), Path(str(second).casefold())
+        return first.is_relative_to(second) or second.is_relative_to(first)
+    return False
 
 
 def git(cwd, *args):
@@ -141,6 +164,8 @@ def existing_parent(path):
 
 
 def verify_disposable_tree(target, device):
+    if os.path.ismount(target) or no_redirect(target).st_dev != device:
+        raise Refused(f"Mounted or redirected build target: {target}")
     # Linux bind mounts may reuse the parent's device ID and evade ismount().
     if sys.platform == "linux":
         for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
@@ -152,6 +177,9 @@ def verify_disposable_tree(target, device):
         raise error
 
     for parent, directories, files in os.walk(target, followlinks=False, onerror=unreadable):
+        if ("head" in {name.casefold() for name in files}
+                and "objects" in {name.casefold() for name in directories}):
+            raise Refused(f"Possible bare Git repository: {parent}")
         for name in (*directories, *files):
             entry = Path(parent) / name
             info = no_redirect(entry)
@@ -170,6 +198,22 @@ def cargo_tools(cwd, toolchain):
         for command in (cargo, rustc)
     ]
     return cargo, "\n".join(versions)
+
+
+def cargo_configuration(checkout):
+    home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+    locations = [home if home.is_absolute() else checkout / home,
+                 *(parent / ".cargo" for parent in (*checkout.parents, checkout))]
+    fingerprints, custom_compiler = {}, bool(os.environ.get("CARGO_BUILD_RUSTC"))
+    for directory in locations:
+        for name in ("config", "config.toml"):
+            path = directory / name
+            if path.is_file():
+                raw = path.read_bytes()
+                config = tomllib.loads(raw.decode("utf-8"))
+                fingerprints[str(path)] = hashlib.sha256(raw).hexdigest()
+                custom_compiler |= bool(config.get("build", {}).get("rustc") or config.get("include"))
+    return fingerprints, custom_compiler
 
 
 def cargo_arguments(raw):
@@ -220,7 +264,7 @@ class BuildStorage:
         target = Path(data["target"])
         for path, digest in data["pins"]:
             path = checked_path(path)
-            if removing and path.is_relative_to(target):
+            if removing and contains(target, path):
                 raise Refused(f"Pinned path is inside the build target: {path}")
             verify_hash(path, digest)
         for receipt, digest in data["releases"].items():
@@ -236,19 +280,24 @@ class BuildStorage:
             if flag == "--manifest-path" or flag.startswith("--manifest-path="):
                 value = flag.partition("=")[2] if "=" in flag else manifest_flags[index + 1]
                 manifest = checked_path(self.checkout / value)
-                if not manifest.is_relative_to(self.checkout) or not manifest.is_file():
+                if not contains(self.checkout, manifest) or not manifest.is_file():
                     raise Refused(f"Cargo manifest must be a file inside this checkout: {manifest}")
         cargo, versions = cargo_tools(self.checkout, args.toolchain)
+        config, custom_compiler = cargo_configuration(self.checkout)
+        if custom_compiler and not args.peak_bytes:
+            raise Refused("Cargo configuration selects an unverified compiler or include; supply a fresh --peak-bytes.")
         environment = {key: value for key, value in os.environ.items()
                        if key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC", "RUSTDOC", "RUSTC_WRAPPER",
                                   "RUSTC_WORKSPACE_WRAPPER", "CARGO_HOME")
                        or key.startswith(("CARGO_PROFILE_", "CARGO_TARGET_", "CARGO_BUILD_"))
                        and key not in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR")}
-        key = [str(self.project), str(self.checkout), versions, args.toolchain, args.variant, argv, environment]
+        key = [str(self.project), str(self.checkout), versions, args.toolchain, args.variant, argv, environment, config]
         lane = hashlib.sha256(json_bytes(key)).hexdigest()
         directory = checked_path(self.scratch / "lanes" / lane)
         peak_file = directory / "peak.json"
         self.check_writer()
+        if args.dry_run and args.resume:
+            self.resumable_batch(args, lane)
         admission = self.admission(directory, peak_file, args)
         if args.dry_run or not admission["admitted"]:
             return admission | {"lane": lane, "toolchain": versions}, int(not admission["admitted"])
@@ -279,35 +328,33 @@ class BuildStorage:
             "volume_probe": str(parent), "volume_device": parent.stat().st_dev,
         }
 
+    def resumable_batch(self, args, lane):
+        data = self.load_batch(args.resume)
+        if data["lane"] != lane or data["status"] != "retained intentionally" or not args.confirm_safe:
+            raise Refused("Warm repeat requires a matching, intentionally retained, idle batch and --confirm-safe.")
+        if data["releases"]:
+            raise Refused("An accepted release is associated with this batch; use a new batch for its successor.")
+        self.verify_pins(data, removing=True)
+        target = checked_path(data["target"])
+        if data["target_id"] != identity(target):
+            raise Refused(f"Retained target identity changed: {target}")
+        verify_disposable_tree(target, data["target_id"][0])
+        return data, target
+
     def launch(self, args, cargo, argv, versions, lane, directory, admission, peak_file):
         if args.resume:
-            data = self.load_batch(args.resume)
-            if data["lane"] != lane or data["status"] != "retained intentionally" or not args.confirm_safe:
-                raise Refused("Warm repeat requires a matching, intentionally retained, idle batch and --confirm-safe.")
-            if data["releases"]:
-                raise Refused("An accepted release is associated with this batch; use a new batch for its successor.")
-            self.verify_pins(data, removing=True)
-            target = checked_path(data["target"])
-            if data["target_id"] != identity(target):
-                raise Refused(f"Retained target identity changed: {target}")
+            data, target = self.resumable_batch(args, lane)
         else:
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             batch = uuid.uuid4().hex
             target = directory / batch
-            target.mkdir(mode=0o700)
             data = {
                 "schema": 1, "project": str(self.project), "checkout": str(self.checkout), "lane": lane,
-                "batch": batch, "target": str(target), "target_id": identity(target),
+                "batch": batch, "target": str(target), "target_id": None,
                 "receipt": str(directory / f"{batch}.json"), "pins": [], "releases": {}, "runs": [],
             }
         receipt = Path(data["receipt"])
-        if target.stat().st_dev != admission["volume_device"]:
-            raise Refused(f"Target volume changed after admission: {target}")
-        temp = checked_path(target / ".batch-tmp")
-        temp.mkdir(exist_ok=True)
-        env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_BUILD_TARGET_DIR=str(target),
-                   CARGO_BUILD_BUILD_DIR=str(target),
-                   CARGO_NET_OFFLINE="true", RUSTUP_AUTO_INSTALL="0", TMP=str(temp), TEMP=str(temp), TMPDIR=str(temp))
+        temp = target / ".batch-tmp"
         run = admission | {
             "toolchain": versions, "variant": args.variant, "command": cargo + argv,
             "source_head": git(self.checkout, "rev-parse", "HEAD"), "started_at": now(),
@@ -316,8 +363,18 @@ class BuildStorage:
         data["runs"].append(run)
         data.update(status="unresolved", reason="Cargo completion has not been recorded.")
         write_json(receipt, data)
-        write_json(self.writer, {"receipt": str(receipt)})
         print(f"Cargo batch receipt: {receipt}", file=sys.stderr, flush=True)
+        if not args.resume:
+            target.mkdir(mode=0o700)
+            data["target_id"] = identity(checked_path(target))
+            write_json(receipt, data)
+        if data["target_id"][0] != admission["volume_device"]:
+            raise Refused(f"Target volume changed after admission: {target}")
+        checked_path(temp).mkdir(exist_ok=True)
+        env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_BUILD_TARGET_DIR=str(target),
+                   CARGO_BUILD_BUILD_DIR=str(target),
+                   CARGO_NET_OFFLINE="true", RUSTUP_AUTO_INSTALL="0", TMP=str(temp), TEMP=str(temp), TMPDIR=str(temp))
+        write_json(self.writer, {"receipt": str(receipt)})
         minimum = run["baseline_free_bytes"]
         # Keep stdout valid JSON for callers; Cargo's diagnostics and test output still reach the operator.
         with subprocess.Popen(cargo + argv, cwd=self.checkout, env=env, stdout=sys.__stderr__) as process:
@@ -342,9 +399,11 @@ class BuildStorage:
     def close(self, args):
         with coordinator(self.scratch):
             data = self.load_batch(args.receipt)
-            receipt, target = Path(data["receipt"]), checked_path(data["target"])
+            receipt, target = Path(data["receipt"]), Path(data["target"])
             if data["status"] == "clean":
-                if target.exists():
+                if args.pin or args.release:
+                    raise Refused("A clean batch cannot register new pins.")
+                if checked_path(target).exists():
                     raise Refused(f"A path now exists at the closed target: {target}")
                 self.verify_pins(data, removing=True)
                 return data, 0
@@ -358,13 +417,17 @@ class BuildStorage:
                 if pin not in data["pins"]:
                     data["pins"].append(pin)
             try:
-                for path in args.release:
+                for path, digest in args.release:
                     release = str(self.release_path(path))
-                    if data["releases"].setdefault(release, None) is None:
-                        self.verify_release(release)
-                        data["releases"][release] = file_hash(release)
+                    expected = digest.lower()
+                    previous = data["releases"].setdefault(release, None)
+                    if previous is not None and previous != expected:
+                        raise Refused(f"Release receipt is already pinned to another SHA-256: {release}")
+                    verify_hash(release, expected)
+                    self.verify_release(release)
+                    data["releases"][release] = expected
                 self.check_writer()
-                if data["runs"][-1]["exit_code"] is None or identity(target) != data["target_id"]:
+                if data["runs"][-1]["exit_code"] is None or identity(checked_path(target)) != data["target_id"]:
                     raise Refused(f"Target identity or writer exit is unverified: {target}")
                 self.verify_pins(data, removing=not args.keep)
                 if args.keep:
@@ -374,15 +437,27 @@ class BuildStorage:
                         raise Refused("Removal requires --confirm-safe: exact target authorized, pins complete, consumers excluded.")
                     verify_disposable_tree(target, data["target_id"][0])
                     self.verify_pins(data, removing=True)
-                    if identity(checked_path(target)) != data["target_id"]:
-                        raise Refused(f"Target identity changed before removal: {target}")
-                    data.update(status="removing", reason="Removal has started; do not retry an uncertain deletion.")
+                    quarantine = target.with_name(f".removing-{uuid.uuid4().hex}")
+                    data.update(status="removing", quarantine=str(quarantine),
+                                reason="Removal has started; do not retry an uncertain deletion.")
                     write_json(receipt, data)
-                    before = shutil.disk_usage(target).free
-                    shutil.rmtree(target)
-                    if target.exists():
-                        raise Refused(f"Target still exists after removal: {target}")
+                    before = shutil.disk_usage(target.parent).free
+                    if identity(checked_path(target)) != data["target_id"]:
+                        raise Refused(f"Target identity changed before quarantine: {target}")
+                    # Atomically detach the verified target from its reusable name. Recheck the object that was actually moved.
+                    quarantine.mkdir(mode=0o700)
+                    detached = quarantine / "target"
+                    target.rename(detached)
+                    if identity(checked_path(detached)) != data["target_id"]:
+                        raise Refused(f"Unexpected directory moved into quarantine: {detached}")
+                    verify_disposable_tree(detached, data["target_id"][0])
                     self.verify_pins(data, removing=True)
+                    shutil.rmtree(detached)
+                    quarantine.rmdir()
+                    if checked_path(target).exists():
+                        raise Refused(f"A path still exists at the original target: {target}")
+                    self.verify_pins(data, removing=True)
+                    del data["quarantine"]
                     data.update(status="clean", reason="Target absent and retained pins verified.",
                                 close_free_delta_bytes=shutil.disk_usage(target.parent).free - before)
             except (OSError, ValueError, KeyError, TypeError) as error:
@@ -414,7 +489,9 @@ class BuildStorage:
 
     def register_release(self, path, receipt, digest):
         lanes = self.scratch / "lanes"
-        if path.is_relative_to(lanes):
+        if contains(lanes, path):
+            if not path.is_relative_to(lanes):
+                raise Refused(f"Use the exact batch target spelling when promoting from scratch: {path}")
             lane, batch, *_ = path.relative_to(lanes).parts
             data = self.load_batch(lanes / lane / f"{batch}.json")
             if identity(checked_path(data["target"])) != data["target_id"]:
@@ -447,7 +524,7 @@ class BuildStorage:
                     receipt_digest = file_hash(receipt)
                     self.register_release(source, receipt, receipt_digest)
                     self.register_release(acceptance, receipt, receipt_digest)
-                    return existing, 0
+                    return existing | {"receipt_sha256": receipt_digest}, 0
                 data = {
                     "schema": 1, "version": args.version, "platform": args.platform, "sha256": digest,
                     "acceptance_sha256": evidence_digest, "executable": str(folder / source.name),
@@ -471,7 +548,7 @@ class BuildStorage:
                     verify_hash(evidence, evidence_digest)
                     write_json(staged / receipt.name, data)
                     staged.rename(folder)
-                return self.verify_release(receipt), 0
+                return self.verify_release(receipt) | {"receipt_sha256": receipt_digest}, 0
 
 
 def positive_bytes(value):
@@ -511,7 +588,7 @@ def main(argv=None, cwd=None):
     close = commands.add_parser("close", help="check the receipt and retain or remove its exact target")
     close.add_argument("receipt", type=Path)
     close.add_argument("--pin", nargs=2, action="append", default=[], metavar=("PATH", "SHA256"))
-    close.add_argument("--release", action="append", default=[], metavar="PROMOTION_RECEIPT")
+    close.add_argument("--release", nargs=2, action="append", default=[], metavar=("PROMOTION_RECEIPT", "SHA256"))
     intent = close.add_mutually_exclusive_group()
     intent.add_argument("--keep", metavar="REASON")
     intent.add_argument("--confirm-safe", action="store_true")
