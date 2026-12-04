@@ -753,7 +753,6 @@ pub fn note_detail<'a>(note: &'a utterlane_controller::service::NoteResult, entr
     let can_retry = note.can_retry && !note.busy && !confirming_discard;
     let prepared = column![
         strong("Prepared entry", 18.),
-        crate::workspace::result_transcript(entry).map(Message::Workspace),
         row![
             command("Copy prepared entry", WorkspaceLook::Primary, Some(Message::CopyNote(note.id.clone()))),
             command("Save as…", WorkspaceLook::Command, Some(Message::SaveNote(note.id.clone()))),
@@ -768,6 +767,7 @@ pub fn note_detail<'a>(note: &'a utterlane_controller::service::NoteResult, entr
                 can_retry.then(|| Message::ConfirmDiscardNoteRetry(note.id.clone())),
             ),
         ].spacing(8).wrap(),
+        crate::workspace::result_transcript(entry).map(Message::Workspace),
     ].spacing(10);
     if confirming_discard {
         delivery = delivery.push(column![
