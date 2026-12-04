@@ -28,7 +28,7 @@ FocusScope {
     readonly property var progress: snapshot?.progress ?? null
     readonly property bool finishing: !captureActive && progress !== null
     readonly property var intent: HudState.captureIntent(snapshot)
-    readonly property real reveal: frame?.reveal ?? (captureActive || finishing ? 1 : 0)
+    readonly property real reveal: frame?.reveal ?? (captureActive || finishing || snapshot?.collapseIdle === false ? 1 : 0)
     readonly property bool expanded: reveal > 0
     readonly property bool enabledControls: reveal === 1
     readonly property bool narrow: barWidth < 365 * unit
@@ -38,6 +38,14 @@ FocusScope {
     readonly property color outline: dark ? "#8393aa" : "#748198"
     readonly property color accent: dark ? "#a4c7ff" : "#155ecc"
     readonly property real paintedBarHeight: dotSize + (barHeight - dotSize) * reveal
+    readonly property real inputRadius: expanded ? 18 * unit : dotSize / 2
+    readonly property rect menuRect: {
+        if (!scaleMenu.opened || !scaleMenu.contentItem)
+            return Qt.rect(0, 0, 0, 0);
+        const content = scaleMenu.contentItem;
+        const origin = content.mapToItem(null, -scaleMenu.leftPadding, -scaleMenu.topPadding);
+        return Qt.rect(origin.x, origin.y, scaleMenu.width, scaleMenu.height);
+    }
     readonly property real fitX: HudState.clamp(centerX, barWidth / 2, workArea.width - barWidth / 2)
     readonly property real fitY: HudState.clamp(centerY, Math.max(dotSize, barHeight) / 2,
                                                workArea.height - Math.max(dotSize, barHeight) / 2)
@@ -117,6 +125,7 @@ FocusScope {
         report();
     }
     onUnitChanged: if (gesture) gesture.cancelGesture()
+    onExpandedChanged: report()
     onKeyboardFocusedChanged: {
         if (keyboardFocused && enabledControls)
             grip.forceActiveFocus(Qt.TabFocusReason);
@@ -434,12 +443,22 @@ FocusScope {
 
     Menu {
         id: scaleMenu
+        popupType: Popup.Item
+        focus: hud.keyboardFocused
         x: grip.mapToItem(hud, 0, 0).x
         y: grip.mapToItem(hud, 0, grip.height).y
         onOpened: hud.report()
         onClosed: hud.report()
-        MenuItem { text: qsTr("+ font size"); onTriggered: hud.send("StepScale", { delta: 1 }) }
-        MenuItem { text: qsTr("- font size"); onTriggered: hud.send("StepScale", { delta: -1 }) }
+        MenuItem {
+            text: qsTr("+ font size")
+            enabled: hud.scaleFactor < 3
+            onTriggered: hud.send("StepScale", { delta: 1 })
+        }
+        MenuItem {
+            text: qsTr("- font size")
+            enabled: hud.scaleFactor > 0.5
+            onTriggered: hud.send("StepScale", { delta: -1 })
+        }
     }
 
     Timer {
@@ -552,8 +571,8 @@ FocusScope {
         onReleased: mouse => {
             if (action === "dot") {
                 const here = mapToItem(hud.workArea, mouse.x, mouse.y);
-                const inside = here.x >= dotBounds.x && here.x < dotBounds.x + dotBounds.width
-                               && here.y >= dotBounds.y && here.y < dotBounds.y + dotBounds.height;
+                const inside = Math.hypot(here.x - dotBounds.x - dotBounds.width / 2,
+                                          here.y - dotBounds.y - dotBounds.height / 2) < dotBounds.width / 2;
                 const distance = Math.max(maxDistance, Math.hypot(here.x - origin.x, here.y - origin.y) / hud.gestureScale);
                 const intent = HudState.dotRelease(dotIntent, Date.now() - pressedAt, distance, inside, heldDot);
                 if (intent && hud.visible)

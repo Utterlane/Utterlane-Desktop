@@ -1,0 +1,7 @@
+{
+  "id": "io.github.lrq3000.Utterlane.KdeHud",
+  "version": "0.1.0",
+  "contract": "1.0",
+  "host": "utterlane-kde-hud",
+  "license": "Apache-2.0"
+}
