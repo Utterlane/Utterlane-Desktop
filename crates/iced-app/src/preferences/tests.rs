@@ -255,22 +255,39 @@ fn duplicate_correction_stays_in_editor_and_late_ack_never_clears_newer_typing()
         .unwrap();
     assert!(matches!(
         prefs.update(Message::SaveCorrection, root).unwrap(),
-        Effect::Request(Request::Vocabulary(_, _))
+        Effect::Request(Request::SaveCorrection { submission: 1, original: None, .. })
     ));
     prefs
         .update(Message::Written("Newer typing".into()), root)
         .unwrap();
-    prefs.observe(&Update::ClearDraft(
-        "new phrase".into(),
-        "Something else".into(),
-    ));
+    prefs.observe(&Update::CorrectionSaved { submission: 1, applied: true });
     assert_eq!(prefs.written, "Newer typing");
     prefs.update(Message::SaveCorrection, root).unwrap();
-    prefs.observe(&Update::ClearDraft(
-        "new phrase".into(),
-        "Newer typing".into(),
-    ));
+    prefs.observe(&Update::CorrectionSaved { submission: 2, applied: true });
     assert!(prefs.heard.is_empty() && prefs.written.is_empty());
+}
+
+#[test]
+fn rejected_replace_keeps_the_original_identity_and_draft() {
+    let root = Path::new(".");
+    let mut prefs = Preferences::default();
+    prefs.observe(&options(true, &[("old name", "Original"), ("other", "Other")]));
+    let original = ("old name".to_owned(), "Original".to_owned());
+    prefs.update(Message::EditCorrection(original.clone()), root).unwrap();
+    prefs.update(Message::Heard("OTHER".into()), root).unwrap();
+    assert!(prefs.update(Message::SaveCorrection, root).is_err());
+    assert_eq!(prefs.correction_focus, Some(view::CORRECTION_HEARD));
+    prefs.update(Message::Heard("new name".into()), root).unwrap();
+    assert!(matches!(
+        prefs.update(Message::SaveCorrection, root).unwrap(),
+        Effect::Request(Request::SaveCorrection { original: Some(rule), heard, submission: 1, .. })
+            if rule == original && heard == "new name"
+    ));
+    prefs.observe(&Update::CorrectionSaved { submission: 1, applied: false });
+    assert_eq!(prefs.correction_original, Some(original));
+    assert_eq!(prefs.heard, "new name");
+    assert_eq!(prefs.written, "Original");
+    assert!(prefs.correction_error.is_some());
 }
 
 #[test]

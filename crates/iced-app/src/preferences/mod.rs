@@ -70,6 +70,7 @@ impl AboutLink {
 pub enum Message {
     Navigate(Section),
     OpenAboutLink(AboutLink),
+    OpenGuide,
     Close,
     ReviewDiagnostics,
     LeaveDiagnostics,
@@ -114,6 +115,8 @@ pub enum Message {
     Heard(String),
     Written(String),
     Sample(String),
+    EditCorrection((String, String)),
+    CancelCorrection,
     SaveCorrection,
     RemoveCorrection(String),
 }
@@ -138,6 +141,8 @@ impl Message {
 pub enum Effect {
     None,
     OpenAboutLink(AboutLink),
+    OpenGuide,
+    FocusCorrection,
     Notify(u64, platform_actions::reminders::Command),
     ClearDesktopReminder,
     ClearTestReminder,
@@ -169,9 +174,16 @@ pub struct CatalogEntry {
     pub speaker: bool,
 }
 
+struct CorrectionSubmission {
+    id: u64,
+    saved_rule: (String, String),
+    changed: bool,
+}
+
 #[derive(Default)]
 pub struct Preferences {
     section: Section,
+    return_to_guide: bool,
     reminders: reminders::Reminders,
     diagnostics: diagnostics::SessionLog,
     reviewed_log: Option<text_editor::Content>,
@@ -201,7 +213,11 @@ pub struct Preferences {
     dictionary: Option<Vocabulary>,
     heard: String,
     written: String,
-    correction_submitted: bool,
+    correction_original: Option<(String, String)>,
+    correction_serial: u64,
+    correction_pending: Option<CorrectionSubmission>,
+    correction_error: Option<String>,
+    correction_focus: Option<&'static str>,
     sample: String,
     corrected: String,
     shortcut_status: String,
@@ -333,6 +349,7 @@ impl Preferences {
     }
 
     pub fn show(&mut self, section: Section) {
+        self.routes.clear_home_context();
         if self.section != section {
             self.cancel_model_import();
             self.cancel_hotkey();
@@ -340,6 +357,22 @@ impl Preferences {
         }
         self.section = section;
         self.error = None;
+    }
+
+    pub(crate) fn set_return_to_guide(&mut self, enabled: bool) {
+        self.return_to_guide = enabled;
+    }
+
+    pub(crate) fn end_visit(&mut self) {
+        self.return_to_guide = false;
+        if self.routes.clear_home_context() {
+            self.show(Section::General);
+        }
+        self.reviewed_log = None;
+    }
+
+    pub(crate) fn take_correction_focus(&mut self) -> Option<&'static str> {
+        self.correction_focus.take()
     }
 
     /// Optional status from the actual platform registration attempt; mere existence of a binding is never evidence of registration.
@@ -454,21 +487,32 @@ impl Preferences {
                     _ => {}
                 }
             }
-            Update::ClearDraft(h, w)
-                if self.correction_submitted && (&self.heard, &self.written) == (h, w) =>
+            Update::CorrectionSaved { submission, applied }
+                if self.correction_pending.as_ref().is_some_and(|pending| pending.id == *submission) =>
             {
-                self.heard.clear();
-                self.written.clear();
-                self.correction_submitted = false;
-                self.error = None;
+                let pending = self.correction_pending.take().unwrap();
+                if !applied {
+                    self.correction_error = Some("The correction could not be saved. Your draft is still here.".into());
+                } else if pending.changed {
+                    // Further edits still refer to the rule just saved, even if its key was renamed in that save.
+                    self.correction_original = Some(pending.saved_rule);
+                } else {
+                    self.clear_correction();
+                }
             }
             _ => {}
         }
     }
 
     pub fn update(&mut self, msg: Message, root: &Path) -> io::Result<Effect> {
+        let is_correction = matches!(&msg, Message::SaveCorrection | Message::EditCorrection(_));
         let result = self.apply(msg, root);
-        self.error = result.as_ref().err().map(ToString::to_string);
+        let error = result.as_ref().err().map(ToString::to_string);
+        if is_correction {
+            self.correction_error = error;
+        } else {
+            self.error = error;
+        }
         result
     }
 
@@ -529,6 +573,7 @@ impl Preferences {
             }
             Message::Navigate(section) => self.show(section),
             Message::OpenAboutLink(link) => return Ok(Effect::OpenAboutLink(link)),
+            Message::OpenGuide => return Ok(Effect::OpenGuide),
             Message::Close => {
                 self.cancel_hotkey();
                 self.reviewed_log = None;
@@ -697,35 +742,74 @@ impl Preferences {
             }
             Message::Heard(value) => {
                 self.heard = value;
-                self.correction_submitted = false;
+                self.correction_changed();
             }
             Message::Written(value) => {
                 self.written = value;
-                self.correction_submitted = false;
+                self.correction_changed();
             }
             Message::Sample(value) => {
                 self.sample = value;
                 self.preview();
             }
-            Message::SaveCorrection => {
+            Message::EditCorrection(original) => {
                 self.require_write()?;
-                let heard = self.heard.trim().to_lowercase();
-                if heard.is_empty() || self.written.trim().is_empty() {
+                if self.correction_pending.is_some() || self.has_correction_draft() {
+                    return Err(invalid("Save or clear the current draft before editing another correction."));
+                }
+                if !self.words.contains(&original) {
+                    return Err(invalid("This correction is no longer in the vocabulary."));
+                }
+                self.heard.clone_from(&original.0);
+                self.written.clone_from(&original.1);
+                self.correction_original = Some(original);
+                self.correction_focus = Some(view::CORRECTION_HEARD);
+                return Ok(Effect::FocusCorrection);
+            }
+            Message::CancelCorrection => {
+                if self.correction_pending.is_none() {
+                    self.clear_correction();
+                }
+            }
+            Message::SaveCorrection => {
+                if self.correction_pending.is_some() {
+                    return Ok(Effect::None);
+                }
+                self.correction_focus = Some(view::CORRECTION_HEARD);
+                self.require_write()?;
+                let (heard, written) = (self.heard.trim(), self.written.trim());
+                if heard.is_empty() || written.is_empty() {
+                    if !heard.is_empty() {
+                        self.correction_focus = Some(view::CORRECTION_WRITTEN);
+                    }
                     return Err(invalid(
                         "Enter both the recognized phrase and the spelling to use.",
                     ));
                 }
-                if self.words.iter().any(|(h, _)| h.to_lowercase() == heard) {
+                if self.correction_original.as_ref().is_some_and(|rule| !self.words.contains(rule)) {
+                    return Err(invalid("The original correction changed. Your draft has not been saved."));
+                }
+                let normalized = heard.to_lowercase();
+                if self.words.iter().any(|rule| {
+                    Some(rule) != self.correction_original.as_ref() && rule.0.to_lowercase() == normalized
+                }) {
                     return Err(invalid(
-                        "This phrase already has a correction. Remove its existing rule before replacing it.",
+                        "This phrase already has a correction.",
                     ));
                 }
-                // Send the original field values: ClearDraft echoes them after a successful durable save.
-                self.correction_submitted = true;
-                return Ok(Effect::Request(Request::Vocabulary(
-                    self.heard.clone(),
-                    self.written.clone(),
-                )));
+                self.correction_focus = Some(view::CORRECTION_WRITTEN);
+                self.correction_serial += 1;
+                self.correction_pending = Some(CorrectionSubmission {
+                    id: self.correction_serial,
+                    saved_rule: (heard.into(), written.into()),
+                    changed: false,
+                });
+                return Ok(Effect::Request(Request::SaveCorrection {
+                    submission: self.correction_serial,
+                    original: self.correction_original.clone(),
+                    heard: self.heard.clone(),
+                    written: self.written.clone(),
+                }));
             }
             Message::RemoveCorrection(heard) => {
                 self.require_write()?;
@@ -736,6 +820,24 @@ impl Preferences {
             }
         }
         Ok(Effect::None)
+    }
+
+    fn has_correction_draft(&self) -> bool {
+        self.correction_original.is_some() || !self.heard.is_empty() || !self.written.is_empty()
+    }
+
+    fn clear_correction(&mut self) {
+        self.correction_original = None;
+        self.correction_error = None;
+        self.heard.clear();
+        self.written.clear();
+    }
+
+    fn correction_changed(&mut self) {
+        self.correction_error = None;
+        if let Some(pending) = &mut self.correction_pending {
+            pending.changed = true;
+        }
     }
 
     fn ui_choice(&self) -> UiSettings {

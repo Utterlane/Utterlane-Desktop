@@ -149,6 +149,7 @@ pub(super) fn workspace_action_button<'a>(
     let id = action.as_ref().and_then(|action| match action {
         Action::Settings => Some(super::SETTINGS_BUTTON_ID),
         Action::SettingsSection(_, invoker) => Some(*invoker),
+        Action::HomeRoutes(_) => Some(super::HOME_ROUTES_ID),
         _ => None,
     });
     key_button(button, action, Some(ring), id.map(Into::into))

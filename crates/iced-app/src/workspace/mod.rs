@@ -10,6 +10,7 @@ mod multiline;
 pub(crate) const HOME_RECORD_ID: &str = "home-record";
 pub(crate) const QUIT_BUTTON_ID: &str = "workspace-quit";
 pub(crate) const SETTINGS_BUTTON_ID: &str = "workspace-settings";
+pub(crate) const HOME_ROUTES_ID: &str = "home-recording-routes";
 pub(crate) const FOCUS_SCOPE: &str = "workspace-focus";
 mod statistics;
 mod style;
@@ -102,6 +103,8 @@ pub enum Action {
     ImportFiles,
     GuideComplete,
     SettingsSection(&'static str, &'static str),
+    HomeRoutes(String),
+    RecordingPreference(crate::preferences::Message),
     CopyHome,
     HomeScroll(bool),
     ResizeHome(f32),
@@ -137,7 +140,6 @@ pub struct ViewState {
     pub can_tray: bool,
     pub model_name: String,
     pub route_name: String,
-    pub language: String,
     pub recognition_status: String,
     /// Set only for a registered shortcut; rebindings replace this hint immediately.
     pub shortcut: String,
@@ -171,7 +173,6 @@ impl Default for ViewState {
             can_tray: false,
             model_name: String::new(),
             route_name: String::new(),
-            language: String::new(),
             recognition_status: String::new(),
             shortcut: String::new(),
             home_status: String::new(),
@@ -267,7 +268,7 @@ impl Layout {
 pub fn page(s: &ViewState, dark: bool) -> Element<'_, Action> {
     let c = Colors::new(dark);
     match s.page {
-        Page::Home => home::home(s, c),
+        Page::Home => home::home(s, c, None),
         Page::Statistics => statistics::page(s, c),
         Page::Guide => guide::page(s, c),
         Page::History => home::recent(s, c, false),
@@ -278,6 +279,18 @@ pub fn page(s: &ViewState, dark: bool) -> Element<'_, Action> {
             c,
         ),
     }
+}
+
+pub(crate) fn home_page<'a>(
+    state: &'a ViewState,
+    preferences: &'a crate::preferences::Preferences,
+    dark: bool,
+) -> Element<'a, Action> {
+    home::home(
+        state,
+        Colors::new(dark),
+        Some(preferences.language_view().map(Action::RecordingPreference)),
+    )
 }
 
 pub fn view<'a>(

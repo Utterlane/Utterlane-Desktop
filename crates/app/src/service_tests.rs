@@ -1458,6 +1458,18 @@ fn completed_job_content_and_saved_preferences_survive_a_new_controller() {
         s.tx.send(Request::Vocabulary("raw".into(), "Correct".into()))
             .unwrap();
         s.until(|event| matches!(event, Update::ClearDraft(_, _)));
+        for (submission, expected, replacement) in [(1, "Stale", "Wrong"), (2, "Correct", "Future")] {
+            s.tx.send(Request::SaveCorrection {
+                submission,
+                original: Some(("raw".into(), expected.into())),
+                heard: "raw".into(),
+                written: replacement.into(),
+            }).unwrap();
+            s.until(|event| matches!(event, Update::CorrectionSaved { submission: id, applied }
+                if *id == submission && *applied == (submission == 2)));
+            let saved = if submission == 1 { "Correct" } else { "Future" };
+            assert_eq!(Settings::load(root).unwrap().vocabulary, vec![("raw".into(), saved.into())]);
+        }
     }
     assert!(Settings::load(root).unwrap().onboarding_complete);
     {
@@ -1473,7 +1485,7 @@ fn completed_job_content_and_saved_preferences_survive_a_new_controller() {
     }
     assert_eq!(
         Settings::load(root).unwrap().vocabulary,
-        vec![("raw".into(), "Correct".into())]
+        vec![("raw".into(), "Future".into())]
     );
 }
 

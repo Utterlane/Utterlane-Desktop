@@ -29,6 +29,8 @@ pub(crate) const SETTINGS_FOCUS_SCOPE: &str = "settings-focus-scope";
 pub(crate) const SETTINGS_CLOSE_ID: &str = "settings-close";
 pub(crate) const MODEL_CONFIRM_SCOPE: &str = "model-confirmation";
 pub(crate) const MODEL_CANCEL_ID: &str = "model-confirmation-cancel";
+pub(super) const CORRECTION_HEARD: &str = "correction-heard";
+pub(super) const CORRECTION_WRITTEN: &str = "correction-written";
 
 pub(super) fn heading(label: &str, size: u16) -> Text<'_> {
     text(label).size(f32::from(size)).font(Font {
@@ -192,11 +194,15 @@ impl Preferences {
     pub fn view(&self) -> Element<'_, Message> {
         let header = container(
             row![
-                heading("Settings", 21),
+                heading(if self.home_route_context() { "Recording settings" } else { "Settings" }, 21),
                 space().width(Fill),
                  crate::workspace::named_action_button(
                      SETTINGS_CLOSE_ID,
-                     crate::workspace::standard_button_widget("Close", crate::workspace::Look::Command, false),
+                      crate::workspace::standard_button_widget(
+                          if self.return_to_guide { "Back to guide" } else { "Close" },
+                          crate::workspace::Look::Command,
+                          false,
+                      ),
                      Some(Message::Close),
                 )
             ]
@@ -338,7 +344,11 @@ impl Preferences {
             .style(|theme| {
                 paper(theme).background(pair(theme, color!(0xF1F5FB), color!(0x0E1727)))
             });
-        row![nav, pane].height(Fill).into()
+        if self.home_route_context() {
+            pane.into()
+        } else {
+            row![nav, pane].height(Fill).into()
+        }
     }
 
     fn about(&self) -> Pane<'_> {
@@ -420,7 +430,11 @@ impl Preferences {
                     self.cue_control(utterlane_controller::service::capture_preferences::CueKind::Completed),
                     hint("Use short PCM WAV files under 0.2 seconds. Cues are skipped while recording computer playback.")
                 ].spacing(10)
-            )
+            ),
+            card("Getting started", column![
+                hint("Return to the setup guide for recording, model setup or file transcription."),
+                action("Open getting started guide", Message::OpenGuide, true),
+            ]),
         ]
         .spacing(12)
         .into()
@@ -776,43 +790,52 @@ impl Preferences {
 
     fn vocabulary(&self) -> Pane<'_> {
         let writable = self.writable == Some(true);
+        let pending = self.correction_pending.is_some();
+        let has_draft = self.has_correction_draft();
         let mut rules = column![hint(
             "Use corrections for names or phrases in future transcriptions. Existing History entries are unchanged."
         )];
         if self.words.is_empty() && writable {
             rules = rules.push(hint("No saved corrections."));
         }
-        for (heard, written) in &self.words {
+        for rule @ (heard, written) in &self.words {
             rules = rules.push(
-                row![
-                    text(format!("{heard} → {written}")).size(14).width(Fill),
-                    action("Remove", Message::RemoveCorrection(heard.clone()), writable)
-                ]
-                .align_y(Alignment::Center)
-                .spacing(8),
+                column![
+                    text(format!("{heard} → {written}")).size(14).width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    row![
+                        action("Edit", Message::EditCorrection(rule.clone()), writable && !pending && !has_draft),
+                        action("Remove", Message::RemoveCorrection(heard.clone()), writable && !pending
+                            && self.correction_original.as_ref() != Some(rule)),
+                    ].spacing(8).wrap(),
+                ].spacing(4),
             );
+        }
+        let correction_field = |label, id, value, message: fn(String) -> Message, placeholder| column![
+            heading(label, 14),
+            text_input(placeholder, value)
+                .id(id)
+                .size(14)
+                .padding([8, 10])
+                .on_input_maybe(writable.then_some(message))
+                .on_submit_maybe((writable && !pending).then_some(Message::SaveCorrection)),
+        ].spacing(5);
+        let mut editor = column![
+            correction_field("When a transcript says", CORRECTION_HEARD, &self.heard, Message::Heard, "Example: utter lane"),
+            correction_field("Write it as", CORRECTION_WRITTEN, &self.written, Message::Written, "Example: Utterlane"),
+            row![
+                action(if pending { "Saving…" } else { "Save correction" }, Message::SaveCorrection, writable && !pending),
+                action("Clear draft", Message::CancelCorrection, has_draft && !pending),
+            ].spacing(8).wrap(),
+        ];
+        if let Some(error) = &self.correction_error {
+            editor = editor.push(hint(error.as_str()));
         }
         column![
             card("Personal corrections", rules),
             card(
-                "Add correction",
-                column![
-                    field(
-                        "When a transcript says",
-                        &self.heard,
-                        Message::Heard,
-                        writable,
-                        "Example: utter lane"
-                    ),
-                    field(
-                        "Write it as",
-                        &self.written,
-                        Message::Written,
-                        writable,
-                        "Example: Utterlane"
-                    ),
-                    action("Save correction", Message::SaveCorrection, writable)
-                ]
+                if self.correction_original.is_some() { "Edit correction" } else { "Add correction" },
+                editor,
             ),
             card(
                 "Try a sample phrase",

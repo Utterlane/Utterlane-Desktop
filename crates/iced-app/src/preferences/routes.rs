@@ -23,11 +23,16 @@ pub enum RouteMessage {
 pub(super) struct RouteEditor {
     confirmed: Option<CapturePreferences>,
     mode: Option<String>,
+    home_mode: Option<String>,
 }
 
 impl RouteEditor {
     pub(super) fn observe(&mut self, value: &CapturePreferences) {
         self.confirmed = Some(value.clone());
+    }
+
+    pub(super) fn clear_home_context(&mut self) -> bool {
+        self.home_mode.take().is_some()
     }
 }
 
@@ -255,7 +260,7 @@ impl Preferences {
     }
 
     fn route_mode(&self) -> &str {
-        self.routes.mode.as_deref().unwrap_or_else(|| {
+        self.routes.home_mode.as_deref().or(self.routes.mode.as_deref()).unwrap_or_else(|| {
             if self.mode.is_empty() {
                 "Dictation"
             } else {
@@ -264,10 +269,21 @@ impl Preferences {
         })
     }
 
+    pub(crate) fn show_home_routes(&mut self, mode: String) {
+        self.show(Section::Audio);
+        if MODES.contains(&mode.as_str()) {
+            self.routes.home_mode = Some(mode);
+        }
+    }
+
+    pub(super) fn home_route_context(&self) -> bool {
+        self.routes.home_mode.is_some()
+    }
+
     pub(super) fn apply_routes(&mut self, msg: RouteMessage) -> io::Result<Effect> {
         match msg {
             RouteMessage::EditMode(mode) => {
-                if !MODES.contains(&mode.as_str()) {
+                if self.home_route_context() || !MODES.contains(&mode.as_str()) {
                     return Err(invalid("Choose a listed capture mode."));
                 }
                 self.routes.mode = Some(mode);
@@ -296,20 +312,23 @@ impl Preferences {
     pub(super) fn routes_view(&self) -> Element<'_, Message> {
         let mode = self.route_mode();
         let discovery_unavailable = self.device_discovery_unavailable();
-        let mut body = column![
-            hint("Choose sources for each mode. Changes apply to its next recording."),
-            heading("Configure routes for", 14),
-            pick_list(
-                MODES,
-                MODES.iter().copied().find(|name| *name == mode),
-                |name| Message::Routes(RouteMessage::EditMode(name.into()))
-            ),
-            action(
-                "Refresh audio devices",
-                Message::RefreshInputs,
-                discovery_unavailable.is_none()
-            ),
-        ];
+        let mut body = if self.home_route_context() {
+            column![
+                hint(format!("Audio routes for {mode}. Changes apply to new takes. A recording in progress keeps its original sources.")),
+                action("All settings", Message::Navigate(Section::Audio), true),
+            ]
+        } else {
+            column![
+                hint("Choose sources for each mode. Changes apply to its next recording."),
+                heading("Configure routes for", 14),
+                pick_list(
+                    MODES,
+                    MODES.iter().copied().find(|name| *name == mode),
+                    |name| Message::Routes(RouteMessage::EditMode(name.into()))
+                ),
+            ]
+        };
+        body = body.push(action("Refresh audio devices", Message::RefreshInputs, discovery_unavailable.is_none()));
         if let Some(reason) = discovery_unavailable {
             body = body.push(hint(reason));
         }
@@ -399,7 +418,7 @@ impl Preferences {
         card("Capture sources", body.push(hint("Keep at least one source selected. Select named devices to use multiple sources. A system default replaces named devices of the same kind.")))
     }
 
-    pub(super) fn language_view(&self) -> Element<'_, Message> {
+    pub(crate) fn language_view(&self) -> Element<'_, Message> {
         let mut body = column![heading("Recognition language", 14)].spacing(5);
         let Some(state) = &self.routes.confirmed else {
             return body.push(hint("Waiting for language settings…")).into();
@@ -413,7 +432,8 @@ impl Preferences {
                         (!language.0.is_empty()).then(|| language.0.to_owned()),
                     ))
                 })
-                .placeholder(code),
+                .placeholder(code)
+                .width(iced::Fill),
             );
         } else {
             body = body.push(hint(current.map_or(code, |language| language.1)));
@@ -536,6 +556,17 @@ impl Preferences {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn home_routes_are_pinned_to_the_opening_mode_without_overwriting_general_routes() {
+        let mut prefs = Preferences::default();
+        prefs.apply_routes(RouteMessage::EditMode("Lecture".into())).unwrap();
+        prefs.show_home_routes("Meeting".into());
+        prefs.mode = "Dictation".into();
+        assert_eq!(prefs.route_mode(), "Meeting");
+        prefs.show(Section::Audio);
+        assert_eq!(prefs.route_mode(), "Lecture");
+    }
 
     #[test]
     fn lecture_points_to_global_storage_without_separate_retention_controls() {

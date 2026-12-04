@@ -141,6 +141,13 @@ pub enum Request {
         model_selection: bool,
     },
     Vocabulary(String, String),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    SaveCorrection {
+        submission: u64,
+        original: Option<(String, String)>,
+        heard: String,
+        written: String,
+    },
     RemoveWord(String),
     Import(Vec<PathBuf>),
     Imported(io::Result<(Vec<Job>, Vec<String>)>),
@@ -220,6 +227,8 @@ pub struct NoteResult {
 }
 
 pub enum Update {
+    #[cfg(any(test, feature = "workspace-ui"))]
+    CorrectionSaved { submission: u64, applied: bool },
     #[cfg(test)]
     FixtureCaptureOpened(String),
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -1552,6 +1561,39 @@ impl Service {
         self.publish_recovery();
         Ok(())
     }
+
+    fn save_correction(
+        &mut self,
+        original: Option<&(String, String)>,
+        heard: &str,
+        written: &str,
+    ) -> io::Result<()> {
+        let (heard, written) = (heard.trim(), written.trim());
+        if heard.is_empty() || written.is_empty() {
+            return Err(problem("Enter both the heard phrase and its replacement."));
+        }
+        let mut next = self.settings.clone();
+        // The saved pair identifies the original rule independent of row position, and prevents replacing a rule whose value changed since editing began.
+        let position = original.map(|rule| {
+            next.vocabulary.iter().position(|saved| saved == rule)
+                .ok_or_else(|| problem("The original correction has changed."))
+        }).transpose()?;
+        let normalized = heard.to_lowercase();
+        if next.vocabulary.iter().enumerate().any(|(index, (old, _))| {
+            Some(index) != position && old.to_lowercase() == normalized
+        }) {
+            return Err(problem("This phrase already has a correction."));
+        }
+        let replacement = (heard.into(), written.into());
+        if let Some(position) = position {
+            next.vocabulary[position] = replacement;
+        } else {
+            next.vocabulary.push(replacement);
+        }
+        Vocabulary::new(&next.vocabulary).map_err(io::Error::other)?;
+        self.save(next)
+    }
+
     fn refresh_inputs(&mut self) -> io::Result<()> {
         let enabled = self.writable
             && (self.settings.keep_history || self.settings.keep_audio || self.mode == "Lecture");
@@ -3835,24 +3877,15 @@ impl Service {
                 result?;
             }
             Request::Vocabulary(heard, written) => {
-                let (h, w) = (heard.trim(), written.trim());
-                if h.is_empty() || w.is_empty() {
-                    return Err(problem("Enter both the heard phrase and its replacement."));
-                }
-                let mut next = self.settings.clone();
-                if next
-                    .vocabulary
-                    .iter()
-                    .any(|(old, _)| old.to_lowercase() == h.to_lowercase())
-                {
-                    return Err(problem(
-                        "This phrase already has a correction; remove the old correction before replacing it.",
-                    ));
-                }
-                next.vocabulary.push((h.into(), w.into()));
-                Vocabulary::new(&next.vocabulary).map_err(io::Error::other)?;
-                self.save(next)?;
+                self.save_correction(None, &heard, &written)?;
                 self.send(Update::ClearDraft(heard, written));
+                self.notice("Correction saved for future transcription.");
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            Request::SaveCorrection { submission, original, heard, written } => {
+                let result = self.save_correction(original.as_ref(), &heard, &written);
+                self.send(Update::CorrectionSaved { submission, applied: result.is_ok() });
+                result?;
                 self.notice("Correction saved for future transcription.");
             }
             Request::RemoveWord(heard) => {

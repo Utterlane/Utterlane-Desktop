@@ -1331,14 +1331,13 @@ impl App {
         if self.quitting {
             return;
         }
-        if !self
-            .runtime
-            .as_ref()
-            .is_some_and(|r| r.tx.send(request).is_ok())
-        {
+        if !self.try_send(request) {
             self.workspace.notice =
                 "Workspace service unavailable. Close and reopen Utterlane.".into();
         }
+    }
+    fn try_send(&self, request: Request) -> bool {
+        !self.quitting && self.runtime.as_ref().is_some_and(|runtime| runtime.tx.send(request).is_ok())
     }
     fn subscriptions(&self) -> Subscription<Message> {
         let periodic = (self.transfer.is_some() || self.prefs.reminder_pending() || self.detail_audio.polling())
@@ -1458,6 +1457,7 @@ impl App {
             surfaces::session_results(&self.session_results, &self.notes_results)
         } else {
             match self.workspace.page {
+                Page::Home => workspace::home_page(&self.workspace, &self.prefs, self.dark()).map(Message::Workspace),
                 Page::History => surfaces::search(&self.history, None),
                 Page::Imports => surfaces::imports(self),
                 _ => workspace::page(&self.workspace, self.dark()).map(Message::Workspace),
@@ -1641,6 +1641,9 @@ impl App {
             ..Default::default()
         });
         self.settings = Some(id);
+        self.prefs.set_return_to_guide(invoker.as_ref().is_some_and(|entry| {
+            entry.target.window == self.main && entry.page == Page::Guide
+        }));
         self.settings_invoker = invoker;
         open.then(|_| workspace::focus_in(preferences::SETTINGS_FOCUS_SCOPE, preferences::SETTINGS_CLOSE_ID))
     }
@@ -1737,6 +1740,12 @@ impl App {
             .chain(window::minimize(self.main, false))
             .chain(window::gain_focus(self.main))
     }
+
+    fn focus_correction(&mut self) -> Task<Message> {
+        self.prefs.take_correction_focus().map_or_else(Task::none, |control| {
+            workspace::focus_in(preferences::SETTINGS_FOCUS_SCOPE, control)
+        })
+    }
     fn request_quit(&mut self, invoker: Option<WorkspaceInvoker>) -> Task<Message> {
         if self.quitting {
             return Task::none();
@@ -1800,6 +1809,7 @@ impl App {
             }
             self.prefs.cancel_model_import();
             self.prefs.cancel_hotkey();
+            self.prefs.end_visit();
             self.model_invoker = None;
             self.settings = None;
             let invoker = self.settings_invoker.take();
@@ -1935,8 +1945,7 @@ impl App {
                 .into();
             }
             Update::Statistics(stats) => self.workspace.set_statistics(&stats),
-            Update::CapturePreferences(prefs) => {
-                self.workspace.language = prefs.language.unwrap_or_else(|| "Automatic".into());
+            Update::CapturePreferences(_) => {
                 if let Some(routes) = self.prefs.selected_route_label(&self.workspace.mode) {
                     self.workspace.route_name = routes;
                 }
@@ -2740,6 +2749,14 @@ impl App {
                 self.send(Request::Onboard);
                 self.workspace.navigate(Page::Home);
             }
+            Action::RecordingPreference(message) => return self.update(Message::Preferences(message)),
+            Action::HomeRoutes(mode) => {
+                if self.prefs.choosing_model_storage() || self.model_picker.is_some() || self.settings_picker.is_some() {
+                    return self.open_settings(None);
+                }
+                self.prefs.show_home_routes(mode);
+                return self.open_settings(Some(self.workspace_invoker(workspace::HOME_ROUTES_ID)));
+            }
             Action::SettingsSection(section, invoker) => {
                 if self.prefs.choosing_model_storage() || self.model_picker.is_some() || self.settings_picker.is_some() {
                     return self.open_settings(None);
@@ -3021,6 +3038,16 @@ impl App {
                 Ok(preferences::Effect::OpenAboutLink(link)) => {
                     return Task::perform(original::open_about_link(link), Message::AboutLinkOpened);
                 }
+                Ok(preferences::Effect::OpenGuide) => {
+                    if let Some(id) = self.settings
+                        && self.model_picker.is_none() && self.settings_picker.is_none()
+                    {
+                        let navigate = self.workspace_action(Action::Navigate(Page::Guide));
+                        let close = self.close(id);
+                        return close.chain(self.restore()).chain(navigate);
+                    }
+                }
+                Ok(preferences::Effect::FocusCorrection) => return self.focus_correction(),
                 Ok(preferences::Effect::SetSystemStartup(enabled)) => {
                     self.prefs.set_system_startup(launch::set_system_startup(enabled));
                 }
@@ -3039,6 +3066,13 @@ impl App {
                     if let Some(client) = &self.reminder_client { client.clear(); }
                 }
                 Ok(preferences::Effect::Request(req)) => {
+                    if let Request::SaveCorrection { submission, .. } = &req {
+                        let submission = *submission;
+                        if !self.try_send(req) {
+                            self.prefs.observe(&Update::CorrectionSaved { submission, applied: false });
+                        }
+                        return self.focus_correction();
+                    }
                     if matches!(req, Request::HourlyReminders(false)) {
                         self.clear_reminder();
                     }
@@ -3115,7 +3149,10 @@ impl App {
                         }
                     }
                 }
-                Err(e) => self.workspace.notice = e.to_string(),
+                Err(e) => {
+                    self.workspace.notice = e.to_string();
+                    return self.focus_correction();
+                }
             },
             Message::Search(picker, query) => {
                 if let Some(id) = picker {
