@@ -2,7 +2,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import {FixturePeer, FixtureState, OPEN_CONFIRM_MS} from './fixture-state.js';
-import {ARG_TYPES, CAPABILITY, FRAME_TYPES, IFACE, MAJOR, MINOR, NAME, PATH, STATE_TYPES, XML, isCounter}
+import {ARG_TYPES, FIXTURE_CAPABILITY, FIXTURE_NAME, FRAME_TYPES, IFACE, MAJOR, MINOR, PATH, STATE_TYPES, XML, isCounter}
     from './utterlane-hud@utterlane.github.io/protocol.js';
 import {pack, sessionBus, unpack} from './utterlane-hud@utterlane.github.io/wire.js';
 
@@ -98,7 +98,7 @@ function bound(invocation, token) {
 const object = Gio.DBusExportedObject.wrapJSObject(XML, {
     OpenAsync([major, minor, capabilities], invocation) {
         const sender = invocation.get_sender();
-        if (major !== MAJOR || minor !== MINOR || !capabilities.includes(CAPABILITY) || !isShell(sender)) {
+        if (major !== MAJOR || minor !== MINOR || !capabilities.includes(FIXTURE_CAPABILITY) || !isShell(sender)) {
             invocation.return_dbus_error(`${IFACE}.Unavailable`, 'No compatible Shell fixture peer.');
             return;
         }
@@ -158,7 +158,7 @@ const shellWatch = Gio.bus_watch_name_on_connection(bus, SHELL, Gio.BusNameWatch
         if (peer && peer.sender !== owner)
             revoke();
     }, () => revoke());
-const ownerId = Gio.bus_own_name_on_connection(bus, NAME, Gio.BusNameOwnerFlags.DO_NOT_QUEUE,
+const ownerId = Gio.bus_own_name_on_connection(bus, FIXTURE_NAME, Gio.BusNameOwnerFlags.DO_NOT_QUEUE,
     () => print(`Synthetic HUD fixture ready (PID ${new Gio.Credentials().get_unix_pid()}).`),
     () => {
         printerr('Could not retain the synthetic HUD fixture bus name.');

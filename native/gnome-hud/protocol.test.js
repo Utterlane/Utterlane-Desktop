@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as fixture from './fixture-state.js';
-import {Presentation, scaleStep, dotRelease, localUnixBus} from './utterlane-hud@utterlane.github.io/protocol.js';
+import {Presentation, scaleStep, dotRelease, localUnixBus, normalizeProfile, publisherTrusted}
+    from './utterlane-hud@utterlane.github.io/protocol.js';
 
 const {FixtureState} = fixture;
 const view = {mapped: true, width: 120, hover: false, hold: false, keyboard: 'inactive', serial: 0};
@@ -136,4 +137,29 @@ test('the fixture accepts only one local Unix transport', () => {
     assert.equal(localUnixBus('tcp:host=localhost'), false);
     assert.equal(localUnixBus('autolaunch:'), false);
     assert.equal(localUnixBus(undefined), false);
+});
+
+test('real and synthetic publishers are explicitly paired to separate profiles', () => {
+    const digest = 'ab'.repeat(32);
+    assert.deepEqual(normalizeProfile({fixture: true}), {fixture: true});
+    assert.deepEqual(normalizeProfile({publisherSha256: digest}), {publisherSha256: digest});
+    for (const profile of [null, {}, {fixture: false}, {publisherSha256: 'bad'}, {fixture: true, publisherSha256: digest}])
+        assert.equal(normalizeProfile(profile), null);
+});
+
+test('production admission rejects a same-UID lookalike or a replaced owner', async () => {
+    const digest = 'ab'.repeat(32);
+    const profile = {publisherSha256: digest};
+    const owner = ':1.30';
+    const credentials = async name => name === owner ? {uid: 1000, pid: 42} : {uid: 1000, pid: 43};
+    const executable = async pid => pid === 42 ? digest : null;
+    assert.equal(await publisherTrusted(profile, owner, credentials, executable, async () => owner), true);
+    assert.equal(await publisherTrusted(profile, owner, credentials, async () => 'ff'.repeat(32), async () => owner), false);
+    assert.equal(await publisherTrusted(profile, owner, credentials, executable, async () => ':1.31'), false);
+    let queries = 0;
+    const changedCredentials = async name => name === owner ?
+        {uid: 1000, pid: ++queries === 1 ? 42 : 99} : {uid: 1000, pid: 43};
+    assert.equal(await publisherTrusted(profile, owner, changedCredentials, executable, async () => owner), false);
+    const noCredentials = async () => ({});
+    assert.equal(await publisherTrusted(profile, owner, noCredentials, executable, async () => owner), false);
 });

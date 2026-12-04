@@ -4,7 +4,7 @@ import GLib from 'gi://GLib';
 import Pango from 'gi://Pango';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import {dotRelease} from './protocol.js';
+import {dotRelease, HOLD_DELAY_MS, HOVER_DELAY_MS} from './protocol.js';
 
 const dotSize = 44;
 const edgeWidth = 6;
@@ -24,7 +24,9 @@ export class Hud {
         this.sizes = {compact: {w: 400, h: 40}, lecture: {w: 540, h: 40}};
         this.keyboard = 'inactive';
         this.root = new St.Widget({visible: false, layout_manager: new Clutter.FixedLayout(), clip_to_allocation: true});
-        this.dot = new St.Widget({style_class: 'utterlane-dot', reactive: true, accessible_name: 'Start recording'});
+        this.dot = new St.Widget({layout_manager: new Clutter.FixedLayout(), reactive: true, accessible_name: 'Start recording'});
+        this.dotGlyph = new St.Widget({style_class: 'utterlane-dot'});
+        this.dot.add_child(this.dotGlyph);
         this.panel = new St.Widget({layout_manager: new Clutter.FixedLayout()});
         this.root.add_child(this.dot);
         this.root.add_child(this.panel);
@@ -193,26 +195,32 @@ export class Hud {
         const area = Main.layoutManager.getWorkAreaForMonitor(this.monitor);
         this.area = area;
         const size = this.sizes[this.state.mode === 'Lecture' ? 'lecture' : 'compact'];
-        const scale = Math.min(this.state.scale / 100, area.width / 260, area.height / 160);
+        const outputRows = [[this.caption, this.state.caption, 40],
+            [this.speaker, this.state.speaker, 22], [this.warning, this.state.warning, 35]];
+        this.outputHeight = outputRows.reduce((total, [, value, height]) => total + (value ? height : 0), 30);
+        const scale = Math.min(this.state.scale / 100, area.width / 260, area.height / (40 + this.outputHeight));
         this.scale = scale;
         const wide = Math.min(size.w, area.width / scale);
-        const row = Math.min(size.h, area.height / scale - 112);
-        const panelHeight = row + 30 + (this.state.caption ? 40 : 0) +
-            (this.state.speaker ? 22 : 0) + (this.state.warning ? 35 : 0);
+        const row = Math.min(size.h, area.height / scale - this.outputHeight);
+        const panelHeight = row + this.outputHeight;
         const width = dotSize + (wide - dotSize) * this.reveal;
         const height = dotSize + (panelHeight - dotSize) * this.reveal;
         const anchor = this.anchor ?? {x: area.x + area.width / 2, y: area.y + area.height - 96};
         const centerInset = dotSize / 2 + (row / 2 - dotSize / 2) * this.reveal;
-        const x = clamp(anchor.x - width * scale / 2, area.x, area.x + area.width - width * scale);
-        const y = clamp(anchor.y - centerInset * scale, area.y, area.y + area.height - height * scale);
-        this.box = {x, y, w: width * scale, h: height * scale, centerY: y + centerInset * scale};
+        const displayedWidth = Math.min(area.width, width * scale);
+        const displayedHeight = Math.min(area.height, height * scale);
+        const x = clamp(anchor.x - displayedWidth / 2, area.x, area.x + area.width - displayedWidth);
+        const y = clamp(anchor.y - centerInset * scale, area.y, area.y + area.height - displayedHeight);
+        this.box = {x, y, w: displayedWidth, h: displayedHeight, centerY: y + centerInset * scale};
         const collapsed = this.reveal === 0;
         this.root.style_class = `utterlane-hud utterlane-${this.state.theme}${collapsed ? ' utterlane-collapsed' : ''}`;
         this.root.set_scale(scale, scale);
         this.place(this.root, x, y, width, height);
         const expanded = this.reveal >= 1;
         this.dot.visible = !expanded;
-        this.place(this.dot, (width - 20) / 2, centerInset - 10, 20, 20);
+        const target = Math.min(dotSize, width, height);
+        this.place(this.dot, (width - target) / 2, centerInset - target / 2, target, target);
+        this.place(this.dotGlyph, (target - 16) / 2, (target - 16) / 2, 16, 16);
         this.panel.visible = expanded;
         this.place(this.panel, 0, 0, width, height);
         this.place(this.grip, 8, 7, 27, 26);
@@ -226,8 +234,7 @@ export class Hud {
         this.actions.forEach((action, index) => this.place(action, width - 8 - (4 - index) * 28, singleRow ? 8 : row + 1, 26, 24));
         this.place(this.detail, 12, row + 2, width - (singleRow ? 24 : 131), 22);
         let next = row + 30;
-        for (const [actor, value, h] of [[this.caption, this.state.caption, 40],
-            [this.speaker, this.state.speaker, 22], [this.warning, this.state.warning, 35]]) {
+        for (const [actor, value, h] of outputRows) {
             actor.visible = Boolean(value);
             this.place(actor, 12, next, width - 24, h);
             if (value)
@@ -318,7 +325,7 @@ export class Hud {
         this.hoverTimer = 0;
         this.hovered = inside && this.panel.visible;
         if (inside && !this.hovered && this.root.visible) {
-            this.hoverTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1000, () => {
+            this.hoverTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, HOVER_DELAY_MS, () => {
                 this.hoverTimer = 0;
                 this.hovered = true;
                 this.report();
@@ -348,11 +355,12 @@ export class Hud {
         this.press = {
             target, touch, device: event.get_device(), sequence: touch ? event.get_event_sequence() : null,
             x, y, since: clock(), epoch: this.state.epoch, opcode: live(this.state) ? 'Stop' : 'Record',
-            start: {...this.box}, hit: {x: left, y: top, w, h}, moved: false, held: target !== 'dot',
+            start: {...this.box}, content: this.outputHeight, hit: {x: left, y: top, w, h},
+            moved: false, held: target !== 'dot',
         };
         this.captureId = global.stage.connect('captured-event', (_, next) => this.gesture(next));
         if (target === 'dot') {
-            this.holdTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1000, () => {
+            this.holdTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, HOLD_DELAY_MS, () => {
                 this.holdTimer = 0;
                 this.press.held = true;
                 this.report();
@@ -410,7 +418,6 @@ export class Hud {
     adjust(start, edge, dx, dy, x, y) {
         const size = this.sizes[this.state.mode === 'Lecture' ? 'lecture' : 'compact'];
         const s = this.scale;
-        const row = Math.min(size.h, this.area.height / s - 112);
         if (edge === 'move' || edge === 'dot') {
             const monitor = Main.layoutManager.monitors.findIndex(m =>
                 within({x: m.x, y: m.y, w: m.width, h: m.height}, x, y));
@@ -422,9 +429,7 @@ export class Hud {
             const north = edge.includes('n');
             const maxW = west ? start.x + start.w - this.area.x : this.area.x + this.area.width - start.x;
             const maxH = north ? start.y + start.h - this.area.y : this.area.y + this.area.height - start.y;
-            const content = this.press?.content ?? start.h / s - row;
-            if (this.press && this.press.content === undefined)
-                this.press.content = content;
+            const content = this.press?.content ?? this.outputHeight;
             const w = clamp(start.w + (west ? -dx : edge.includes('e') ? dx : 0), 260 * s, maxW);
             const h = clamp(start.h + (north ? -dy : edge.includes('s') ? dy : 0), (40 + content) * s, maxH);
             if (west || edge.includes('e'))
