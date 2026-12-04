@@ -9,7 +9,7 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
-pub use crate::linux_portal::gnome::Publisher;
+pub use crate::linux_portal::gnome::{DisplayIdentity, Publisher};
 #[cfg(test)]
 mod tests;
 pub(crate) mod wire;

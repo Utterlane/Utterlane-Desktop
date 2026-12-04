@@ -7,8 +7,9 @@ use crate::gnome_hud::{
 use std::{
     fs::{self, File},
     io::Read,
+    os::fd::{AsRawFd, BorrowedFd, OwnedFd},
     os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Mutex,
 };
 
@@ -21,6 +22,67 @@ const UUID: &str = "utterlane-hud@utterlane.github.io";
 
 type Render = dyn FnMut(&Snapshot, &Meter, View, Instant) -> (Frame, Option<Instant>) + Send;
 type Events = dyn Fn(Event) -> bool + Send;
+
+#[derive(Clone, Debug)]
+pub struct DisplayIdentity(Arc<OwnedFd>);
+
+impl DisplayIdentity {
+    pub fn from_window(
+        window: &(impl raw_window_handle::HasDisplayHandle + ?Sized),
+    ) -> io::Result<Self> {
+        use raw_window_handle::RawDisplayHandle;
+        let display = window.display_handle().map_err(io::Error::other)?;
+        let RawDisplayHandle::Wayland(display) = display.as_raw() else {
+            return Err(unsupported("The workspace is not on a Wayland connection"));
+        };
+        // Winit supplies a live libwayland wl_display here. Use that socket, not a reconstruction from environment variables: an inherited WAYLAND_SOCKET can select a different compositor.
+        let library = Library(unsafe { dlopen(c"libwayland-client.so.0".as_ptr(), 2) });
+        if library.0.is_null() {
+            std::mem::forget(library);
+            return Err(unsupported(
+                "The workspace Wayland connection could not be verified",
+            ));
+        }
+        let function = unsafe { dlsym(library.0, c"wl_display_get_fd".as_ptr()) };
+        if function.is_null() {
+            return Err(unsupported(
+                "The workspace Wayland socket could not be verified",
+            ));
+        }
+        let get_fd =
+            unsafe { std::mem::transmute::<Ptr, unsafe extern "C" fn(Ptr) -> c_int>(function) };
+        let fd = unsafe { get_fd(display.display.as_ptr()) };
+        if fd < 0 {
+            return Err(bad());
+        }
+        let fd = rustix::io::fcntl_dupfd_cloexec(unsafe { BorrowedFd::borrow_raw(fd) }, 0)?;
+        let identity = Self(Arc::new(fd));
+        identity
+            .credentials()
+            .ok_or_else(|| unsupported("The workspace Wayland peer could not be verified"))?;
+        Ok(identity)
+    }
+
+    fn credentials(&self) -> Option<Credentials> {
+        self.connected().then_some(())?;
+        let peer = rustix::net::sockopt::socket_peercred(&*self.0).ok()?;
+        Some(Credentials {
+            uid: peer.uid.as_raw(),
+            pid: peer.pid.as_raw_nonzero().get().try_into().ok()?,
+        })
+    }
+
+    fn connected(&self) -> bool {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        poll(
+            &mut [PollFd::new(&*self.0, PollFlags::RDHUP)],
+            Some(&Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            }),
+        ) == Ok(0)
+    }
+}
 
 struct Mailbox {
     presentation: (Snapshot, Meter),
@@ -46,6 +108,7 @@ impl Publisher {
     }
 
     pub fn start(
+        display: DisplayIdentity,
         snapshot: Snapshot,
         meter: Meter,
         mut render: impl FnMut(&Snapshot, &Meter, View, Instant) -> (Frame, Option<Instant>)
@@ -60,8 +123,6 @@ impl Publisher {
                 "The GNOME HUD requires one local Unix session bus",
             ));
         }
-        let display =
-            wayland_socket().ok_or_else(|| unsupported("No local Wayland display socket"))?;
         let stop = Arc::new(Stop::default());
         let mailbox = Arc::new(Mutex::new(Mailbox {
             presentation: (snapshot, meter),
@@ -132,23 +193,11 @@ impl Drop for WakeRegistration<'_> {
     }
 }
 
-fn wayland_socket() -> Option<PathBuf> {
-    let display = PathBuf::from(std::env::var_os("WAYLAND_DISPLAY")?);
-    if display.is_absolute() {
-        return Some(display);
-    }
-    let name = display.file_name()?;
-    if name != display.as_os_str() {
-        return None;
-    }
-    let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
-    runtime.is_absolute().then(|| runtime.join(name))
-}
-
 struct Broker<'a> {
     bus: &'a Bus<'a>,
-    display: &'a Path,
+    display: &'a DisplayIdentity,
     digest: &'a str,
+    package_watch: RefCell<Option<OwnedFd>>,
 }
 
 impl Identity for Broker<'_> {
@@ -187,23 +236,7 @@ impl Identity for Broker<'_> {
     }
 
     fn compositor(&self) -> Option<Credentials> {
-        use rustix::net::{
-            AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with, sockopt,
-        };
-        let address = SocketAddrUnix::new(self.display).ok()?;
-        let stream = socket_with(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
-            None,
-        )
-        .ok()?;
-        connect(&stream, &address).ok()?;
-        let peer = sockopt::socket_peercred(&stream).ok()?;
-        Some(Credentials {
-            uid: peer.uid.as_raw(),
-            pid: peer.pid.as_raw_nonzero().get().try_into().ok()?,
-        })
+        self.display.credentials()
     }
 
     fn approved_shell(&self, pid: u32) -> bool {
@@ -237,23 +270,65 @@ impl Identity for Broker<'_> {
             let path = info.field(c"path").ok()?;
             let directory = Path::new(path.string().ok()?);
             (directory.is_absolute() && directory.file_name()?.to_str()? == UUID).then_some(())?;
-            use rustix::fs::{Mode, OFlags, open, openat};
+            use rustix::fs::{Mode, OFlags, inotify, open, openat};
             let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
             let directory = open(directory, flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
+            let watch =
+                inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)
+                    .ok()?;
+            use inotify::WatchFlags as Watch;
+            inotify::add_watch(
+                &watch,
+                format!("/proc/self/fd/{}", directory.as_raw_fd()),
+                Watch::MODIFY
+                    | Watch::ATTRIB
+                    | Watch::CLOSE_WRITE
+                    | Watch::MOVED_FROM
+                    | Watch::MOVED_TO
+                    | Watch::CREATE
+                    | Watch::DELETE
+                    | Watch::DELETE_SELF
+                    | Watch::MOVE_SELF,
+            )
+            .ok()?;
             let read = |name: &str| -> Option<Vec<u8>> {
                 // Refuse special files, links and unbounded reads even within the candidate extension directory.
                 let file = File::from(
                     openat(&directory, name, flags | OFlags::NONBLOCK, Mode::empty()).ok()?,
                 );
                 file.metadata().ok()?.is_file().then_some(())?;
+                inotify::add_watch(
+                    &watch,
+                    format!("/proc/self/fd/{}", file.as_raw_fd()),
+                    Watch::MODIFY
+                        | Watch::ATTRIB
+                        | Watch::CLOSE_WRITE
+                        | Watch::DELETE_SELF
+                        | Watch::MOVE_SELF,
+                )
+                .ok()?;
                 let mut bytes = Vec::new();
                 file.take(128 * 1024 + 1).read_to_end(&mut bytes).ok()?;
                 (bytes.len() <= 128 * 1024).then_some(bytes)
             };
-            hud::matches_package(read, self.digest).then_some(())
+            (hud::matches_package(read, self.digest) && unchanged_package(&watch)).then_some(())?;
+            self.package_watch.replace(Some(watch));
+            Some(())
         })()
         .is_some()
     }
+}
+
+fn unchanged_package(watch: &OwnedFd) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    // Nothing needs to consume events: any write, replacement, lost watch or overflow invalidates this exact verified installation.
+    poll(
+        &mut [PollFd::new(watch, PollFlags::IN)],
+        Some(&Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        }),
+    ) == Ok(0)
 }
 
 fn extension_enabled(info: &Variant<'_>) -> bool {
@@ -331,6 +406,9 @@ impl Service<'_> {
         if let Some(reason) = state.fatal {
             return Err(reason);
         }
+        if !self.broker.display.connected() {
+            return Err("The workspace Wayland connection closed");
+        }
         if bus.inbox.overflow.get()
             || unsafe { (bus.gio.g_dbus_connection_is_closed)(bus.conn) } != 0
         {
@@ -377,6 +455,16 @@ impl Service<'_> {
                 _ => {}
             }
         }
+        if state.endpoint.owner().is_some()
+            && !self
+                .broker
+                .package_watch
+                .borrow()
+                .as_ref()
+                .is_some_and(unchanged_package)
+        {
+            self.retire(state, "The installed GNOME HUD package changed");
+        }
         Ok(())
     }
 
@@ -395,6 +483,7 @@ impl Service<'_> {
 
     fn retire(&self, state: &mut State, reason: &'static str) {
         if let Some((destination, token, notify)) = state.endpoint.revoke_peer() {
+            self.broker.package_watch.replace(None);
             // Prompt a still-running peer to Read and unmap on the failed token; never include presentation data.
             if notify {
                 let _ = self.changed(&destination, &token);
@@ -461,6 +550,10 @@ impl Service<'_> {
                 }
                 return Err(unsupported("Unverified GNOME HUD"));
             }
+            self.check_transport(&mut state).map_err(unsupported)?;
+            if !state.endpoint.authorizes(sender, &token) {
+                return Err(unsupported("Unverified GNOME HUD"));
+            }
             self.update(&mut state);
             // A replacement session may Open before the app has processed the old session's loss. It must not inherit a focus request.
             if let Some(serial) = state.endpoint.disarm_keyboard() {
@@ -475,6 +568,16 @@ impl Service<'_> {
             ));
         }
         let confirmed = state.endpoint.view().is_some();
+        if let Request::Read(token, ..) | Request::Command(token, ..) = &call
+            && state.endpoint.authorizes(sender, token)
+            && (self.broker.owner(SHELL).as_deref() != Some(sender)
+                || self.broker.owner(NAME).as_deref() != Some(self.owner))
+        {
+            self.retire(&mut state, "The GNOME HUD bus ownership changed");
+            return Err(unsupported("The GNOME HUD bus ownership changed"));
+        }
+        self.check_transport(&mut state).map_err(unsupported)?;
+        let now = Instant::now();
         let reply = match call {
             Request::Read(token, revision, sequence) => {
                 let (snapshot, frame) = state
@@ -507,6 +610,7 @@ impl Service<'_> {
                 if !state.endpoint.close(sender, &token) {
                     return Err(bad());
                 }
+                self.broker.package_watch.replace(None);
                 state.mailbox_version = 0;
                 state.next_frame = None;
                 (self.events)(Event::Unavailable(
@@ -597,7 +701,7 @@ impl Drop for Registration<'_> {
 
 fn serve(
     address: &str,
-    display: &Path,
+    display: &DisplayIdentity,
     mailbox: &Mutex<Mailbox>,
     stop: &Stop,
     render: &mut Render,
@@ -627,6 +731,7 @@ fn serve(
             bus: &bus,
             display,
             digest: &digest,
+            package_watch: RefCell::new(None),
         },
         owner,
         mailbox,
@@ -724,6 +829,8 @@ fn serve(
         };
         wait(&bus, next);
     }
+    // Closing synchronously on the private worker lets a user-requested retry advertise a fresh owner.
+    unsafe { (gio.g_dbus_connection_close_sync)(bus.conn, null_mut(), null_mut()) };
     Ok(())
 }
 

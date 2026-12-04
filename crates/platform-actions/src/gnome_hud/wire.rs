@@ -42,11 +42,12 @@ pub(crate) fn snapshot(state: &Snapshot) -> String {
         Capture::Recording => "recording",
         Capture::StopTail => "stop_tail",
     };
-    let progress = match (state.finishing, state.fraction) {
-        (false, _) => "unavailable",
-        (true, Some(1.0)) => "finishing",
-        (true, Some(_)) => "measured",
-        (true, None) => "estimating",
+    let progress = match (state.finishing, state.fraction, state.eta) {
+        (false, _, _) => "unavailable",
+        (true, Some(1.0), _) => "finishing",
+        (true, Some(_), None) => "estimating",
+        // The W6 renderer's measured view displays “Time unavailable” when there is no ETA, including before the first measurement.
+        (true, _, _) => "measured",
     };
     let theme = if state.dark { "dark" } else { "light" };
     let mut rows = format!(

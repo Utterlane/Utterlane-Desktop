@@ -2,10 +2,11 @@
 use super::{App, CaptureOrigin, Message, Request, async_mpsc};
 use iced::Task;
 use platform_actions::gnome_hud::{
-    Capture, Command, Event, Frame, Meter, Publisher, Snapshot, View,
+    Capture, Command, DisplayIdentity, Event, Frame, Meter, Publisher, Snapshot, View,
 };
 use std::{
     sync::{
+        Arc, Mutex,
         atomic::Ordering,
         mpsc::{self, Receiver},
     },
@@ -13,9 +14,18 @@ use std::{
 };
 
 #[derive(Default)]
+struct Lifecycle {
+    attachment: Option<Event>,
+    keyboard: Option<Event>,
+}
+
+#[derive(Default)]
 pub(super) struct Controller {
     worker: Option<Publisher>,
     events: Option<Receiver<Event>>,
+    lifecycle: Option<Arc<Mutex<Lifecycle>>>,
+    resolving_display: bool,
+    workspace_closed: bool,
     desired: bool,
     attached: bool,
     keyboard_wanted: bool,
@@ -53,6 +63,14 @@ impl Controller {
         self.keyboard_wanted = false;
         self.worker = None;
         self.events = None;
+        self.lifecycle = None;
+        self.resolving_display = false;
+    }
+
+    pub(super) fn workspace_closed(&mut self) {
+        self.capture = Capture::Unavailable;
+        self.workspace_closed = true;
+        self.stop();
     }
 
     pub(super) fn keyboard_enter(&mut self) -> bool {
@@ -245,35 +263,69 @@ impl App {
     }
 
     pub(super) fn open_gnome_hud(&mut self) -> Task<Message> {
-        if self.runtime.is_none() || self.quitting {
+        if self.runtime.is_none() || self.quitting || self.gnome_hud.workspace_closed {
             return Task::none();
         }
         self.gnome_hud.desired = true;
-        if self
-            .gnome_hud
-            .worker
-            .as_ref()
-            .is_some_and(Publisher::running)
+        if self.gnome_hud.resolving_display
+            || (self.gnome_hud.attached
+                && self
+                    .gnome_hud
+                    .worker
+                    .as_ref()
+                    .is_some_and(Publisher::running))
         {
-            if !self.gnome_hud.attached {
-                self.gnome_fallback("Waiting for the enabled, paired GNOME Shell extension");
-            }
             return Task::none();
         }
+        // The W6 peer attaches on a new publisher name owner. Explicit Show after a failed handshake starts a fresh owner.
         self.gnome_hud.stop();
+        self.gnome_hud.resolving_display = true;
+        self.gnome_fallback("Waiting for the enabled, paired GNOME Shell extension");
+        iced::window::run(self.main, |window| {
+            DisplayIdentity::from_window(window).map_err(|error| error.to_string())
+        })
+        .map(Message::GnomeHudDisplay)
+    }
+
+    pub(super) fn start_gnome_hud(
+        &mut self,
+        display: Result<DisplayIdentity, String>,
+    ) -> Task<Message> {
+        self.gnome_hud.resolving_display = false;
+        if self.runtime.is_none() || self.quitting || self.gnome_hud.workspace_closed {
+            return Task::none();
+        }
+        let display = match display {
+            Ok(display) => display,
+            Err(error) => {
+                self.gnome_fallback(&error);
+                return Task::none();
+            }
+        };
         let (snapshot, meter) = self.gnome_snapshot();
         let (wake, signals) = async_mpsc::channel(0);
         let (send, events) = mpsc::sync_channel(32);
         let mut motion = Motion::default();
+        let lifecycle = Arc::new(Mutex::new(Lifecycle::default()));
+        let updates = lifecycle.clone();
         // A single Iced wake is enough for the bounded burst. Rendering and D-Bus round trips never wake the workspace.
         let wake = std::sync::Mutex::new(wake);
         match Publisher::start(
+            display,
             snapshot,
             meter,
             move |state, meter, view, now| motion.frame(state, meter, view, now),
             move |event| {
-                if send.try_send(event).is_err() {
-                    return false;
+                match event {
+                    Event::Command { .. } => {
+                        if send.try_send(event).is_err() {
+                            return false;
+                        }
+                    }
+                    Event::KeyboardLost(_) => updates.lock().unwrap().keyboard = Some(event),
+                    Event::Attached | Event::Unavailable(_) => {
+                        updates.lock().unwrap().attachment = Some(event)
+                    }
                 }
                 !wake
                     .lock()
@@ -285,7 +337,7 @@ impl App {
             Ok(worker) => {
                 self.gnome_hud.worker = Some(worker);
                 self.gnome_hud.events = Some(events);
-                self.gnome_fallback("Waiting for the enabled, paired GNOME Shell extension");
+                self.gnome_hud.lifecycle = Some(lifecycle);
                 Task::run(signals, |()| Message::Tick)
             }
             Err(error) => {
@@ -311,7 +363,13 @@ impl App {
     }
 
     pub(super) fn gnome_hud_updates(&mut self) -> Vec<Task<Message>> {
-        let events: Vec<_> = self
+        let lifecycle = self
+            .gnome_hud
+            .lifecycle
+            .as_ref()
+            .map(|updates| std::mem::take(&mut *updates.lock().unwrap()))
+            .unwrap_or_default();
+        let commands: Vec<_> = self
             .gnome_hud
             .events
             .as_ref()
@@ -319,10 +377,15 @@ impl App {
             .flat_map(|events| events.try_iter().take(32))
             .collect();
         let mut tasks = Vec::new();
-        if events.len() == 32 {
+        if commands.len() == 32 {
             tasks.push(Task::done(Message::Tick));
         }
-        for event in events {
+        for event in lifecycle
+            .attachment
+            .into_iter()
+            .chain(lifecycle.keyboard)
+            .chain(commands)
+        {
             if self.quitting {
                 break;
             }
@@ -413,23 +476,32 @@ mod tests {
     #[test]
     fn loss_disarms_presentation_and_preserves_a_running_take_and_workspace() {
         let mut app = app();
-        let (events, rx) = mpsc::channel();
+        let (events, rx) = mpsc::sync_channel(32);
         app.gnome_hud.events = Some(rx);
+        let lifecycle = Arc::new(Mutex::new(Lifecycle::default()));
+        app.gnome_hud.lifecycle = Some(lifecycle.clone());
         app.gnome_hud.desired = true;
         app.workspace.can_stop = true;
         app.workspace.active = true;
         app.capture_generation = Some(8);
         app.caption = "current take".into();
         let main = app.main;
-        events.send(Event::Attached).unwrap();
+        lifecycle.lock().unwrap().attachment = Some(Event::Attached);
         let _ = app.gnome_hud_updates();
         assert!(app.gnome_hud.keyboard_enter());
-        events
-            .send(Event::Unavailable(
-                "GNOME Shell changed its session bus owner",
-            ))
-            .unwrap();
-        assert!(app.gnome_hud_updates().is_empty());
+        for _ in 0..32 {
+            events
+                .try_send(Event::Command {
+                    command: Command::Stop,
+                    epoch: 0,
+                    current: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                })
+                .unwrap();
+        }
+        lifecycle.lock().unwrap().attachment = Some(Event::Unavailable(
+            "GNOME Shell changed its session bus owner",
+        ));
+        let _ = app.gnome_hud_updates();
         assert!(!app.gnome_hud.visible() && !app.gnome_hud.keyboard_wanted);
         assert!(
             app.workspace

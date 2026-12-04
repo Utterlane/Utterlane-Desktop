@@ -384,3 +384,27 @@ fn a_hidden_presentation_does_not_send_caption_text_or_frames() {
         .unwrap();
     assert_eq!(shown.unwrap().caption.as_deref(), Some("Synthetic caption"));
 }
+
+#[test]
+fn finishing_status_distinguishes_unmeasured_estimation_from_a_measured_fill() {
+    let waiting = Snapshot {
+        finishing: true,
+        ..state()
+    };
+    assert!(wire::snapshot(&waiting).contains("'progressKind': <'measured'>"));
+    let estimating = Snapshot {
+        fraction: Some(0.25),
+        ..waiting.clone()
+    };
+    assert!(wire::snapshot(&estimating).contains("'progressKind': <'estimating'>"));
+    let measured = Snapshot {
+        eta: Some(4),
+        ..estimating
+    };
+    assert!(wire::snapshot(&measured).contains("'progressKind': <'measured'>"));
+    let complete = Snapshot {
+        fraction: Some(1.0),
+        ..waiting
+    };
+    assert!(wire::snapshot(&complete).contains("'progressKind': <'finishing'>"));
+}

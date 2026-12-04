@@ -81,6 +81,7 @@ gio! {
     fn g_dbus_connection_signal_subscribe(Ptr,Str,Str,Str,Str,Str,c_uint,Signal,Ptr,Ptr)->c_uint;
     fn g_dbus_connection_signal_unsubscribe(Ptr,c_uint)->();
     fn g_dbus_connection_close(Ptr,Ptr,Ptr,Ptr)->();
+    fn g_dbus_connection_close_sync(Ptr,Ptr,*mut Ptr)->c_int;
     fn g_dbus_connection_emit_signal(Ptr,Str,Str,Str,Str,Ptr,*mut Ptr)->c_int;
     fn g_object_unref(Ptr)->();
     fn g_variant_parse(Ptr,Str,Str,*mut Str,*mut Ptr)->Ptr;

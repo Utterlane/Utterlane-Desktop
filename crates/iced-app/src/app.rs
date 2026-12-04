@@ -408,6 +408,8 @@ pub enum Message {
     HudEvent(window::Id, hud::Event),
     HideHud,
     HudShown(window::Id, Result<(), String>),
+    #[cfg(target_os = "linux")]
+    GnomeHudDisplay(Result<platform_actions::gnome_hud::DisplayIdentity, String>),
     HudKeyboardControl(window::Id),
     HudKeyboardStarted(window::Id, hud::KeyboardVisit, Result<(), String>),
     HudKeyboardFinished(window::Id, hud::KeyboardVisit, Result<(), String>),
@@ -1844,7 +1846,7 @@ impl App {
             self.workspace.notice =
                 "Workspace service stopped. Reopen to inspect saved audio.".into();
             #[cfg(target_os = "linux")]
-            self.gnome_hud.stop();
+            self.gnome_hud.workspace_closed();
             #[cfg(target_os = "macos")]
             self.sync_mac_hud_presentation(false);
             return self.sync_hud();
@@ -2645,6 +2647,8 @@ impl App {
             }
             Message::HudShown(id,Ok(())) if self.hud==Some(id) => return self.hud_event(id,hud::Event::Ready),
             Message::HudShown(..) => {}
+            #[cfg(target_os = "linux")]
+            Message::GnomeHudDisplay(result) => return self.start_gnome_hud(result),
             Message::HudKeyboardControl(id) if self.hud == Some(id) => return self.enter_hud_keyboard_control(),
             Message::HudKeyboardControl(_) => {}
             Message::HudKeyboardStarted(id, visit, result) => return self.hud_keyboard_started(id, visit, result),
