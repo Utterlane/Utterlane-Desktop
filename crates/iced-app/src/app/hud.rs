@@ -43,7 +43,8 @@ const SCALE_UP: &str = "floating-controls-scale-up";
 const SCALE_DOWN: &str = "floating-controls-scale-down";
 const SCALE_MENU_HEIGHT: f32 = 68.;
 const KEYBOARD_ROW_HEIGHT: f32 = 30.;
-const FOCUS_SCOPE: &str = "floating-controls-scope";
+pub(super) const FOCUS_SCOPE: &str = "floating-controls-scope";
+pub(super) const SETTINGS_ID: &str = "floating-controls-settings";
 pub(super) const RECORD_ID: &str = "floating-controls-record";
 const GRACE: Duration = Duration::from_millis(350);
 // A resting dot waits briefly so pointer travel across it does not flash the HUD.

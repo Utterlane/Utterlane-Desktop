@@ -10,6 +10,21 @@ pub struct PointerAnchor {
 }
 
 impl PointerAnchor {
+    /// Prefer the open space above or below the HUD. Pass coordinates and lengths in the same units as the work area.
+    pub(crate) fn adjacent_to(mut self, left: i32, top: i32, bottom: i32, gap: i32, height: i32) -> Self {
+        let below = bottom.saturating_add(gap);
+        let above = top.saturating_sub(gap);
+        let room_below = self.bottom.saturating_sub(below);
+        let room_above = above.saturating_sub(self.top);
+        self.x = left.max(self.left).min(self.right.saturating_sub(1));
+        self.y = if room_below >= height || room_below >= room_above {
+            below
+        } else {
+            above.saturating_sub(height)
+        }.max(self.top).min(self.bottom.saturating_sub(1));
+        self
+    }
+
     #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn appkit_frame(
         &self,

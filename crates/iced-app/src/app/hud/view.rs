@@ -1,7 +1,7 @@
 use super::*;
 use super::waveform::{VISIBLE, Waveform};
 use crate::workspace::{
-    Action, Look, action_button, named_action_button, standard_button, standard_button_widget,
+    Look, action_button, named_action_button, standard_button, standard_button_widget,
 };
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer, widget::{Tree, tree}};
 use iced::widget::{
@@ -178,17 +178,17 @@ fn tool<'a>(
     action: Option<Message>,
     width: f32,
 ) -> Element<'a, Message> {
-    hint(
-        action_button(
-            button(container(content).center_x(Fill).center_y(Fill))
-                .padding(0)
-                .width(width)
-                .height(28)
-                .style(button::text),
-            action,
-        ),
-        label,
-    )
+    let button = button(container(content).center_x(Fill).center_y(Fill))
+        .padding(0)
+        .width(width)
+        .height(28)
+        .style(button::text);
+    let control = if matches!(action, Some(Message::HudSettings)) {
+        crate::workspace::named_action_button(super::SETTINGS_ID, button, action)
+    } else {
+        action_button(button, action)
+    };
+    hint(control, label)
 }
 
 fn gradient_bar(theme: &Theme) -> container::Style {
@@ -518,7 +518,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         let restore=icon!(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="black" stroke-width="1.65"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M3 9h18"/></g></svg>"#.as_slice(),ink);
         let close=icon!(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="1.65" d="m6 6 12 12M6 18 18 6"/></svg>"#.as_slice(),ink);
         let bar=row![grip,record,wave,tool(recents,"Recent transcripts",Some(Message::PickRecents),width),
-            tool(settings,"Settings",Some(Message::Workspace(Action::Settings)),width),
+            tool(settings,"Settings",Some(Message::HudSettings),width),
             tool(restore,"Show main window",Some(Message::Restore),width),tool(close,"Hide floating controls",Some(Message::HideHud),width)]
             .padding([6,8]).width(Fill).height(state.current.map_or(40.,|f|f.bar)).align_y(Center);
         let keyboard_control = hint(

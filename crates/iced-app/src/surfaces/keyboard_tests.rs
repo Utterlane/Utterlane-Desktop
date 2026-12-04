@@ -209,6 +209,67 @@ fn settings_storage_is_reachable_by_keyboard() {
     panic!("Tab could not reach Settings → Storage & privacy");
 }
 
+#[test]
+fn narrow_settings_model_confirmation_contains_focus_and_starts_on_cancel() {
+    use crate::preferences::{self, Section};
+    use crate::workspace::cycle_operation;
+    let mut prefs = preferences::Preferences::default();
+    prefs.show(Section::Models);
+    prefs.offer_model_storage(crate::models::LocalModel {
+        kind: crate::models::LocalKind::CustomSpeech,
+        path: "test-model.gguf".into(),
+    });
+    let mut view = Surface::at_size(prefs.view().map(Message::Preferences), Size::new(360., 300.));
+    view.focus(operation::scope(
+        preferences::MODEL_CONFIRM_SCOPE.into(),
+        operation::focusable::focus(preferences::MODEL_CANCEL_ID.into()),
+    ));
+    assert!(matches!(view.press(Named::Enter, false).as_slice(),
+        [Message::Preferences(preferences::Message::CancelModelImport)]));
+    for _ in 0..2 {
+        view.focus(cycle_operation(preferences::MODEL_CONFIRM_SCOPE, false));
+        assert!(matches!(view.press(Named::Enter, false).as_slice(),
+            [Message::Preferences(preferences::Message::ModelStorage(_))]));
+    }
+    view.focus(cycle_operation(preferences::MODEL_CONFIRM_SCOPE, false));
+    assert!(matches!(view.press(Named::Enter, false).as_slice(),
+        [Message::Preferences(preferences::Message::CancelModelImport)]));
+}
+
+#[test]
+fn delete_confirmation_wraps_through_its_actions_only() {
+    let mut view = Surface::new(library::delete_confirmation("selected-take"));
+    view.focus(operation::scope(
+        DELETE_SCOPE.into(),
+        operation::focusable::focus(DELETE_KEEP.into()),
+    ));
+    assert!(matches!(view.press(Named::Enter, false).as_slice(), [Message::CancelDeleteTranscript]));
+    view.focus(crate::workspace::cycle_operation(DELETE_SCOPE, false));
+    assert!(matches!(view.press(Named::Enter, false).as_slice(), [Message::DeleteTranscript(id)] if id == "selected-take"));
+    view.focus(crate::workspace::cycle_operation(DELETE_SCOPE, false));
+    assert!(matches!(view.press(Named::Enter, false).as_slice(), [Message::CancelDeleteTranscript]));
+}
+
+#[test]
+fn earlier_dismissal_wins_over_activation_in_one_widget_batch() {
+    let id = iced::window::Id::unique();
+    let mut delete = Surface::new(ordered_dialog(library::delete_confirmation("selected"), id, true, false));
+    delete.focus(operation::focusable::focus(DELETE_KEEP.into()));
+    delete.focus(crate::workspace::cycle_operation(DELETE_SCOPE, false));
+    assert!(matches!(delete.press(Named::Escape, false).as_slice(), [Message::Escape(window, _)] if *window == id));
+    assert!(delete.press(Named::Enter, false).is_empty(), "queued Enter must not delete");
+
+    let mut state = Search::default();
+    state.rows.push(("selected".into(), "Title".into(), "Preview".into()));
+    let view = search(&state, Some((id, true)));
+    let mut picker = Surface::new(ordered_dialog(view, id, true, true));
+    picker.focus(operation::focusable::focus("recent-search".into()));
+    picker.focus(operation::focusable::focus_next());
+    assert!(matches!(picker.event(&Event::Window(iced::window::Event::Unfocused), &mut clipboard::Null).as_slice(),
+        [Message::Close(window)] if *window == id));
+    assert!(picker.press(Named::Enter, false).is_empty(), "a closed picker must not commit");
+}
+
 /// Tab through the actual detail controls and copy the complete expected value into an in-process clipboard.
 pub(crate) fn check_selectable_text(view: Element<'_, Message>, expected: &str, dark: bool) {
     use iced::advanced::renderer::{Headless, Style};
@@ -296,12 +357,13 @@ fn picker_tab_then_enter_delivers_only_the_explicitly_activated_result() {
     search_state
         .rows
         .push(("file-4".into(), "Title".into(), "Preview".into()));
-    let mut surface = Surface::new(search(&search_state, Some((iced::window::Id::unique(), false))));
+    let picker = iced::window::Id::unique();
+    let mut surface = Surface::new(search(&search_state, Some((picker, false))));
     surface.focus(operation::focusable::focus("recent-search".into()));
     surface.focus(operation::focusable::focus_next()); // Result.
     assert!(surface.press(Named::Enter, true).is_empty());
     assert!(
-        matches!(surface.press(Named::Enter, false).as_slice(), [Message::Recent(true, id)] if id == "file-4")
+        matches!(surface.press(Named::Enter, false).as_slice(), [Message::Recent(Some(window), id)] if *window == picker && id == "file-4")
     );
 }
 
@@ -391,11 +453,12 @@ fn history_and_picker_can_focus_the_first_new_match_by_id_without_delivering_it(
             })
             .collect();
         state.first_older = Some(2);
-        let mut surface = Surface::new(search(&state, picker.then(|| (iced::window::Id::unique(), false))));
+        let window = picker.then(iced::window::Id::unique);
+        let mut surface = Surface::new(search(&state, window.map(|id| (id, false))));
         surface.focus(operation::focusable::focus(target.into()));
         assert!(matches!(
             surface.press(Named::Enter, false).as_slice(),
-            [Message::Recent(surface, id)] if *surface == picker && id == "file-2"
+            [Message::Recent(surface, id)] if *surface == window && id == "file-2"
         ));
     }
 }
@@ -526,7 +589,7 @@ fn recovery_skips_disabled_actions_and_requires_a_separate_discard_confirmation(
     surface.focus(operation::focusable::focus_next());
     assert!(matches!(
         surface.press(Named::Enter, false).as_slice(),
-        [Message::Workspace(Action::SettingsSection("Models"))]
+        [Message::Workspace(Action::SettingsSection("Models", super::RECOVERY_SETTINGS_ID))]
     ));
     for _ in 0..3 {
         surface.focus(operation::focusable::focus_next());
@@ -567,7 +630,7 @@ fn recovery_routes_engine_failure_to_engine_setup_without_requesting_transcripti
     surface.focus(operation::focusable::focus_next());
     assert!(matches!(
         surface.press(Named::Enter, false).as_slice(),
-        [Message::Workspace(Action::SettingsSection("Engine"))]
+        [Message::Workspace(Action::SettingsSection("Engine", super::RECOVERY_SETTINGS_ID))]
     ));
     surface.focus(operation::focusable::focus_next());
     assert!(matches!(

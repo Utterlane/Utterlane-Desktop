@@ -24,6 +24,7 @@ import time
 import uuid
 import zlib
 
+import win32api
 import win32con as wc
 import win32event
 import win32gui
@@ -329,10 +330,26 @@ def check_quit(d, home, theme):
     quit_button = [(round(194 * dpi), y)]
     if not 0 < quit_button[0][0] - x < 125 * dpi:
         raise RuntimeError("Quit icon would not be immediately right of Local workspace")
-    d.keyboard_activate(home, HOME, quit_button, theme, "sidebar-logoff", half_width=4)
+    focused = d.keyboard_activate(home, HOME, quit_button, theme, "sidebar-logoff", half_width=4)
+    quit_x, quit_y = quit_button[0]
+    margin = round(26 * dpi)
+    icon_box = (quit_x - margin, quit_y - margin, quit_x + margin, quit_y + margin)
+    focused_icon = focused.crop(icon_box).tobytes()
+
+    def observe_return(stage):
+        d.observe(home, HOME, stage, theme, ["Local workspace"])
+
+        def restored_focus():
+            image = d.capture(home, HOME)
+            return image if image.size == focused.size and image.crop(icon_box).tobytes() == focused_icon else None
+
+        restored = until("Focus did not return to the sidebar Quit action", restored_focus)
+        restored.save(d.artifacts / f"{stage}-focused.png")
+
     title = "Quit Utterlane"
     dialog = d.window(title)
-    d.observe(dialog, title, "quit-confirmation", theme, ["Quit Utterlane", "active recording"])
+    # The window title is verified independently. The prompt title and the destructive button repeat the same words, so they are not a unique OCR target.
+    d.observe(dialog, title, "quit-confirmation", theme, ["active recording", "Recoverable audio"])
     image = d.observation[2]
     scale = image.width / 460
     pixel = lambda x, y: image.getpixel((round(x * scale), round(y * scale)))
@@ -344,7 +361,26 @@ def check_quit(d, home, theme):
         raise RuntimeError("Could not identify the destructive action below the prompt")
     if theme == "light":
         d.dismiss_on_escape(dialog, title)
-        d.observe(home, HOME, "quit-cancelled", theme, ["Local workspace"])
+        # A Tab would move away from the restored action. Activate only after observing the same focus ring.
+        observe_return("quit-cancelled")
+        d.key(home, HOME, wc.VK_RETURN)
+        dialog = d.window(title)
+        d.observe(dialog, title, "quit-keyboard-cancel", theme, ["active recording", "Recoverable audio"])
+        image = d.observation[2]
+        scale = image.width / 460
+        if not any(pixel(55, y) == primary for y in range(116, 128)):
+            raise RuntimeError("Cancel lost initial focus on the second Quit prompt")
+        # A non-input desktop cannot always deliver pointer capture. Activate the independently observed safe default, whose key-down closes the window.
+        scan = win32api.MapVirtualKey(wc.VK_RETURN, 0) << 16
+        d.post(dialog, title, wc.WM_KEYDOWN, wc.VK_RETURN, scan | 1)
+        until("Cancel did not close the Quit prompt", lambda: not win32gui.IsWindow(dialog))
+        observe_return("quit-cancel-button-returned")
+        d.key(home, HOME, wc.VK_RETURN)
+        dialog = d.window(title)
+        d.observe(dialog, title, "quit-window-close", theme, ["active recording", "Recoverable audio"])
+        d.post(dialog, title, wc.WM_CLOSE)
+        until("Closing the Quit prompt did not cancel", lambda: not win32gui.IsWindow(dialog))
+        observe_return("quit-window-close-returned")
     else:
         d.keyboard_activate(dialog, title, [(round(153 * scale), round(137 * scale))], theme, "confirm-quit")
         until("Confirmed Quit did not close the workspace", lambda: not win32gui.IsWindow(home), timeout=8)

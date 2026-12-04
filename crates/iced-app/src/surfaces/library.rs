@@ -144,19 +144,35 @@ fn document<'a>(id: &'static str, body: Column<'a, Message>) -> Element<'a, Mess
 
 type Para = <Renderer as shaping::Renderer>::Paragraph;
 
-const RECENTS_PANE: &str = "recents-pane";
+pub(crate) const RECENTS_PANE: &str = "recents-pane";
 const RECENTS_RESULTS: &str = "recents-results";
 const RECENT_ROW_HEIGHT: f32 = 37.;
 const RECENT_VISIBLE_ROWS: usize = 5;
+pub(crate) const DELETE_SCOPE: &str = "delete-transcript-confirmation";
+pub(crate) const DELETE_KEEP: &str = "keep-transcript";
+pub(crate) const DELETE_INVOKER: &str = "delete-transcript-invoker";
 
-pub fn focus_recents(backwards: bool) -> Task<Message> {
-    use operation::focusable::{focus_next, focus_previous};
-    let id = Id::from(RECENTS_PANE);
-    if backwards {
-        operate(operation::scope(id, focus_previous()))
-    } else {
-        operate(operation::scope(id, focus_next()))
+pub fn reveal_recent(index: usize) -> Task<Message> {
+    use operation::{Scrollable, scrollable::AbsoluteOffset};
+
+    struct RevealRecent(usize);
+    impl Operation<Message> for RevealRecent {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<Message>)) {
+            visit(self);
+        }
+
+        fn scrollable(&mut self, id: Option<&Id>, viewport: Rectangle, _: Rectangle, offset: Vector, state: &mut dyn Scrollable) {
+            if id == Some(&Id::from(RECENTS_RESULTS)) {
+                let top = self.0 as f32 * RECENT_ROW_HEIGHT;
+                let bottom = top + RECENT_ROW_HEIGHT;
+                let y = top.min(offset.y.max(bottom - viewport.height));
+                if y != offset.y {
+                    state.scroll_to(AbsoluteOffset { x: None, y: Some(y) });
+                }
+            }
+        }
     }
+    operate(RevealRecent(index))
 }
 
 /// The arrow advances past the visible rows before requesting anything from the search worker.
@@ -308,7 +324,7 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
     } else {
         "history-search"
     })
-    .on_input(move |s| Message::Search(picker, s))
+    .on_input(move |s| Message::Search(popup.map(|(id, _)| id), s))
     .size(14)
     .padding([8, 10])
     .style(|t: &Theme, status| {
@@ -355,13 +371,14 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
             .align_y(Center)
             .into()
         };
+        let selected = picker && search.selected.as_ref() == Some(id);
         let button = button(entry)
             .padding(if picker { [8, 8] } else { [10, 4] })
             .height(if picker { Length::Fixed(RECENT_ROW_HEIGHT - 1.) } else { Length::Shrink })
             .width(Fill)
             .clip(true)
-            .style(WorkspaceLook::List.style());
-        let action = Some(Message::Recent(picker, id.clone()));
+            .style(if selected { WorkspaceLook::Nav(true) } else { WorkspaceLook::List }.style());
+        let action = Some(Message::Recent(popup.map(|(window, _)| window), id.clone()));
         let result = if search.first_older == Some(index) {
             named_action_button(
                 if picker {
@@ -415,10 +432,12 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
             strong("Recent transcripts", 18.).width(Fill),
             tooltip(close, "Close recent transcripts", tooltip::Position::Bottom),
         ].align_y(Center);
+        let delivery = if global { "Paste into focused field" } else { "Copy transcript" };
+        let selected = search.selected.as_ref()
+            .filter(|selected| search.rows.iter().any(|row| row.0 == **selected))
+            .map(|selected| Message::Recent(Some(id), selected.clone()));
         let mut footer = row![
-            muted(if global { "Paste into focused field" } else { "Copy transcript" })
-                .size(12)
-                .width(Fill)
+            container(command(delivery, WorkspaceLook::Command, selected)).width(Fill),
         ].align_y(Center);
         if search.has_more || search.recents_hidden_rows.unwrap_or(search.rows.len() > RECENT_VISIBLE_ROWS) {
             let older = command("↓", WorkspaceLook::Command, (!search.loading()).then_some(Message::OlderRecents(id)));
@@ -829,30 +848,17 @@ pub fn detail(app: &App) -> Element<'_, Message> {
                 WorkspaceLook::Command,
                 has_text.then_some(Message::SaveDetail)
             ),
-            command(
-                "Delete transcript…",
-                WorkspaceLook::Command,
-                (has_text && app.deleting_transcript.is_none() && app.labeling.as_ref() != Some(&d.id))
+            named_action_button(
+                DELETE_INVOKER,
+                crate::workspace::standard_button_widget("Delete transcript…", WorkspaceLook::Command, false),
+                (has_text && !d.delivery_fallback && app.deleting_transcript.is_none() && app.labeling.as_ref() != Some(&d.id))
                     .then(|| Message::ConfirmDeleteTranscript(d.id.clone())),
             ),
         ]
         .spacing(8)
         .wrap(),
     );
-    if app.delete_confirmation.as_ref() == Some(&d.id) {
-        transcript = transcript.push(column![
-            strong("Delete this transcript?", 16.),
-            muted("This removes the saved transcript and its speaker labels. Audio, recovery journals, imported files and copies saved elsewhere are kept."),
-            row![
-                named_action_button(
-                    "keep-transcript",
-                    button(strong("Keep transcript", 13.)).padding(BUTTON_PADDING).style(WorkspaceLook::Primary.style()),
-                    Some(Message::CancelDeleteTranscript),
-                ),
-                command("Delete transcript", WorkspaceLook::Command, Some(Message::DeleteTranscript(d.id.clone()))),
-            ].spacing(8).wrap(),
-        ].spacing(8));
-    } else if app.deleting_transcript.as_ref() == Some(&d.id) {
+    if app.deleting_transcript.as_ref() == Some(&d.id) {
         transcript = transcript.push(muted("Deleting transcript…"));
     }
 
@@ -868,6 +874,10 @@ pub fn detail(app: &App) -> Element<'_, Message> {
             WorkspaceLook::Command,
             Some(action),
         ));
+    }
+
+    if d.delivery_fallback {
+        return document("transcript-detail", column![header, card(transcript)]);
     }
 
     let mut audio = column![strong(if d.original.is_some() { "Original audio file" } else { "Audio" }, 18.)].spacing(8);
@@ -942,10 +952,10 @@ pub fn detail(app: &App) -> Element<'_, Message> {
                 WorkspaceLook::Command,
                 can_label.then(|| Message::LabelSpeakers(d.id.clone()))
             ),
-            command(
-                "Speaker model…",
-                WorkspaceLook::Command,
-                Some(Message::Workspace(Action::SettingsSection("Models")))
+            named_action_button(
+                "detail-speaker-settings",
+                crate::workspace::standard_button_widget("Speaker model…", WorkspaceLook::Command, false),
+                Some(Message::Workspace(Action::SettingsSection("Models", "detail-speaker-settings")))
             )
         ]
         .spacing(8)
@@ -970,6 +980,30 @@ pub fn detail(app: &App) -> Element<'_, Message> {
         "transcript-detail",
         column![header, card(transcript), card(audio), card(speakers)],
     )
+}
+
+pub fn delete_confirmation(id: &str) -> Element<'_, Message> {
+    let panel = card(column![
+        row![
+            strong("Delete this transcript?", 19.).width(Fill),
+            command("Close", WorkspaceLook::Command, Some(Message::CancelDeleteTranscript)),
+        ].spacing(8).align_y(Center),
+        muted("This removes the saved transcript and its speaker labels. Audio, recovery journals, imported files and copies saved elsewhere are kept."),
+        row![
+            named_action_button(
+                DELETE_KEEP,
+                crate::workspace::standard_button_widget("Keep transcript", WorkspaceLook::Primary, false),
+                Some(Message::CancelDeleteTranscript),
+            ),
+            command("Delete transcript", WorkspaceLook::Danger, Some(Message::DeleteTranscript(id.to_owned()))),
+        ].spacing(8).wrap(),
+    ].spacing(12));
+    container(container(panel).max_width(580).width(Fill))
+        .padding(15)
+        .center(Fill)
+        .id(DELETE_SCOPE)
+        .style(|_| container::Style::default().background(Color::from_rgba(0., 0., 0., 0.38)))
+        .into()
 }
 
 fn player(app: &App, source: Source, label: String, hint: Option<std::time::Duration>) -> Element<'static, Message> {

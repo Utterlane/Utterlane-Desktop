@@ -66,7 +66,7 @@ fn illustrated<'a>(
 fn step_body(s: &ViewState, c: Colors) -> Column<'_, Action> {
     let detail = |label| body(label, c.muted);
     let settings =
-        |label, glyph, section| command(label, glyph, Some(Action::SettingsSection(section)), c);
+        |label, glyph, section| command(label, glyph, Some(Action::SettingsSection(section, label)), c);
     let content = match s.guide.step {
         0 => column![
             illustrated(

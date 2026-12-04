@@ -306,7 +306,7 @@ class Driver:
                 confirmed.save(self.artifacts / f"{stage}-focused.png")
                 print(f"FOCUS pid={self.pid} hwnd={hwnd} tabs={count} target=({x},{y})", flush=True)
                 self.key(hwnd, title, wc.VK_RETURN)
-                return
+                return confirmed
             before = after
         before.save(self.artifacts / f"{stage}-last-tab.png")
         raise RuntimeError(f"No keyboard focus ring on {stage}; Enter not sent")

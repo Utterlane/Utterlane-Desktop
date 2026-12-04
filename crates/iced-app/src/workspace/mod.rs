@@ -9,6 +9,8 @@ mod home;
 mod multiline;
 pub(crate) const HOME_RECORD_ID: &str = "home-record";
 pub(crate) const QUIT_BUTTON_ID: &str = "workspace-quit";
+pub(crate) const SETTINGS_BUTTON_ID: &str = "workspace-settings";
+pub(crate) const FOCUS_SCOPE: &str = "workspace-focus";
 mod statistics;
 mod style;
 mod switch;
@@ -17,12 +19,12 @@ pub(crate) use transcript::LIVE_SCROLL;
 
 pub use chrome::shell;
 pub(crate) use controls::{
-    action_button, focusable_tooltip, keyboard_choice, named_action_button, standard_button,
-    standard_button_widget,
+    action_button, covered, focusable_tooltip, keyboard_choice, named_action_button,
+    named_keyboard_choice, standard_button, standard_button_widget,
 };
-pub(crate) use focus::reveal_focus;
+pub(crate) use focus::{cycle_focus, focus_in, focus_target_exists, reveal_focus};
 #[cfg(test)]
-pub(crate) use focus::reveal_operation;
+pub(crate) use focus::{cycle_operation, reveal_operation};
 pub use guide::Guide;
 pub use style::theme;
 pub(crate) use style::{BUTTON_PADDING, Look};
@@ -99,7 +101,7 @@ pub enum Action {
     Open(String),
     ImportFiles,
     GuideComplete,
-    SettingsSection(&'static str),
+    SettingsSection(&'static str, &'static str),
     CopyHome,
     HomeScroll(bool),
     ResizeHome(f32),

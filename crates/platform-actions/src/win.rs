@@ -78,7 +78,7 @@ pub(super) fn copy_text(text: &str) -> io::Result<()> {
 
 /// Send Windows' ordinary paste chord to the foreground input queue. The receiving app decides what to do with it.
 pub(super) fn paste_clipboard() -> Insertion {
-    send_paste_chord(send_input)
+    send_paste_chord(|key| unsafe { GetAsyncKeyState(i32::from(key)) < 0 }, send_input)
 }
 
 fn send_input(inputs: &[INPUT]) -> u32 {
@@ -91,7 +91,14 @@ fn send_input(inputs: &[INPUT]) -> u32 {
     }
 }
 
-fn send_paste_chord(mut send: impl FnMut(&[INPUT]) -> u32) -> Insertion {
+fn send_paste_chord(
+    is_down: impl FnMut(u16) -> bool,
+    mut send: impl FnMut(&[INPUT]) -> u32,
+) -> Insertion {
+    // SendInput does not reset physical keys. Avoid turning Paste into a different shortcut or releasing a key the user still holds.
+    if [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(is_down) {
+        return Insertion::Fallback(Fallback::InputBlocked);
+    }
     let inputs = [(VK_CONTROL, false), (b'V' as u16, false), (b'V' as u16, true), (VK_CONTROL, true)]
         .map(|(key, release)| INPUT {
             r#type: INPUT_KEYBOARD,
@@ -164,6 +171,27 @@ pub fn pointer_anchor() -> io::Result<PointerAnchor> {
             return Err(io::Error::last_os_error());
         }
         Ok(anchor_at(point)?.0)
+    }
+}
+
+pub fn hud_picker_anchor(window: &(impl HasWindowHandle + ?Sized), height: u32, _: f32) -> io::Result<PointerAnchor> {
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    let hwnd = own_window(window)?;
+    let mut rect = RECT::default();
+    unsafe {
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let center = POINT {
+            x: rect.left + (rect.right - rect.left) / 2,
+            y: rect.top + (rect.bottom - rect.top) / 2,
+        };
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi == 0 {
+            return Err(io::Error::other("HUD DPI unavailable"));
+        }
+        let to_pixels = |logical| (f64::from(logical) * f64::from(dpi) / 96.).ceil() as i32;
+        Ok(anchor_at(center)?.0.adjacent_to(rect.left, rect.top, rect.bottom, to_pixels(8), to_pixels(height)))
     }
 }
 
@@ -475,7 +503,7 @@ mod tests {
             (3, Insertion::Unconfirmed, &[VK_CONTROL][..]),
         ] {
             let mut calls = Vec::new();
-            let result = send_paste_chord(|inputs| {
+            let result = send_paste_chord(|_| false, |inputs| {
                 calls.push(inputs.iter().map(|event| {
                     let key = unsafe { event.Anonymous.ki };
                     (key.wVk, key.dwFlags)
@@ -488,6 +516,16 @@ mod tests {
             if let Some(keys) = calls.get(1) {
                 assert_eq!(*keys, cleanup.iter().map(|&key| (key, KEYEVENTF_KEYUP)).collect::<Vec<_>>());
             }
+        }
+    }
+
+    #[test]
+    fn paste_does_not_inject_or_release_when_a_modifier_is_held() {
+        for held in [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN] {
+            assert_eq!(
+                send_paste_chord(|key| key == held, |_| panic!("a physical modifier must not be changed")),
+                Insertion::Fallback(Fallback::InputBlocked)
+            );
         }
     }
 

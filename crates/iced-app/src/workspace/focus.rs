@@ -4,6 +4,73 @@ use iced::advanced::widget::{
 };
 use iced::{Rectangle, Task, Vector};
 
+/// Iced runs widget operations across all windows, and its default traversal steps through an unfocused state at either end. A dialog wraps within its own controls.
+pub(crate) fn cycle_operation<M: Send + 'static>(
+    scope: &'static str,
+    backwards: bool,
+) -> impl Operation<M> {
+    use operation::focusable::{Count, count};
+
+    struct Select {
+        target: Option<usize>,
+        index: usize,
+    }
+
+    impl<M> Operation<M> for Select {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<M>)) {
+            visit(self);
+        }
+
+        fn focusable(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+            if self.target == Some(self.index) {
+                state.focus();
+            } else if state.is_focused() {
+                state.unfocus();
+            }
+            self.index += 1;
+        }
+    }
+
+    fn select(count: Count, backwards: bool) -> Select {
+        let target = match (count.total, count.focused, backwards) {
+            (0, _, _) => None,
+            (total, None | Some(0), true) => Some(total - 1),
+            (_, Some(index), true) => Some(index - 1),
+            (_, None, false) => Some(0),
+            (total, Some(index), false) => Some((index + 1) % total),
+        };
+        Select { target, index: 0 }
+    }
+
+    let traverse = if backwards {
+        operation::then(count(), |count| select(count, true))
+    } else {
+        operation::then(count(), |count| select(count, false))
+    };
+    operation::scope(Id::from(scope), traverse)
+}
+
+pub(crate) fn cycle_focus<M: Send + 'static>(scope: &'static str, backwards: bool) -> Task<M> {
+    operate(cycle_operation(scope, backwards)).chain(reveal_in(scope))
+}
+
+pub(crate) fn focus_in<M: Send + 'static>(
+    scope: &'static str,
+    target: impl Into<Id>,
+) -> Task<M> {
+    operate(operation::scope(Id::from(scope), operation::focusable::focus(target.into())))
+        .chain(reveal_in(scope))
+}
+
+pub(crate) fn focus_target_exists(scope: &'static str, target: &'static str) -> Task<bool> {
+    // The operation has no outcome when the control is absent or disabled, even if its window still exists.
+    operate(operation::scope(Id::from(scope), operation::focusable::is_focused(Id::from(target))))
+}
+
+fn reveal_in<M: Send + 'static>(scope: &'static str) -> Task<M> {
+    operate(operation::scope(Id::from(scope), reveal_operation()))
+}
+
 /// Chain after ordinary Tab traversal. Scroll only the focused control's enclosing named viewports; preserve the reading position everywhere else.
 pub(crate) fn reveal_focus<M: Send + 'static>() -> Task<M> {
     operate(reveal_operation())

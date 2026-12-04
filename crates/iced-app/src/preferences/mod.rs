@@ -9,7 +9,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 mod view;
-pub(crate) use view::SETTINGS_FOCUS_SCOPE;
+pub(crate) use view::{MODEL_CANCEL_ID, MODEL_CONFIRM_SCOPE, SETTINGS_CLOSE_ID, SETTINGS_FOCUS_SCOPE, catalog_control_id};
 
 pub use diagnostics::{DiagnosticFailure, TransferStage};
 pub use reminders::ReminderAction;
@@ -116,6 +116,23 @@ pub enum Message {
     Sample(String),
     SaveCorrection,
     RemoveCorrection(String),
+}
+
+impl Message {
+    pub(crate) fn picker_invoker(&self) -> Option<&'static str> {
+        use utterlane_controller::service::capture_preferences::CueKind;
+        Some(match self {
+            Self::PickModel => "settings-pick-model",
+            Self::PickSpeakerModel => "settings-pick-speaker-model",
+            Self::PickEngine => "settings-pick-engine",
+            Self::PickNotebook => "settings-pick-notebook",
+            Self::PickFolder => "settings-pick-folder",
+            Self::PickCue(CueKind::Started) => "settings-pick-start-cue",
+            Self::PickCue(CueKind::Completed) => "settings-pick-ready-cue",
+            Self::CancelModelImport => view::MODEL_CANCEL_ID,
+            _ => return None,
+        })
+    }
 }
 
 pub enum Effect {
