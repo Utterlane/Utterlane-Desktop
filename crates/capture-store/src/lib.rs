@@ -209,10 +209,9 @@ impl Store {
         Ok(ids)
     }
 
-    /// Inspect a stable snapshot on a background worker. A live recorder returns `WouldBlock`; initialization damage returns an error. The returned shared lock prevents explicit discard while reading.
-    pub fn recover(&self, id: &str) -> io::Result<Recovered> {
+    fn open_for_read(&self, id: &str) -> io::Result<(PathBuf, File)> {
         let path = self.path(id)?;
-        let mut file = {
+        let file = {
             let _namespace = self.namespace_lock()?;
             if let Err(error) = check_file(&path) {
                 let dir = path.with_extension("parts");
@@ -231,17 +230,40 @@ impl Store {
             file.try_lock_shared()?;
             file
         };
+        Ok((path, file))
+    }
+
+    /// Inspect a stable snapshot on a background worker. A live recorder returns `WouldBlock`; initialization damage returns an error. The returned shared lock prevents explicit discard while reading.
+    pub fn recover(&self, id: &str) -> io::Result<Recovered> {
+        let (path, mut file) = self.open_for_read(id)?;
         let (format, has_parts) = journal::read_header(&mut file)?;
         let parts_dir = has_parts.then(|| path.with_extension("parts"));
         let len = file.metadata()?.len();
-        let (summary, valid_end) =
-            journal::scan(&mut file, format, len, parts_dir.as_deref(), |_| Ok(()))?;
+        let audio = parts_dir.as_deref().map_or(journal::Audio::Inline, journal::Audio::WavParts);
+        let (summary, valid_end) = journal::scan(&mut file, format, len, audio, |_| Ok(()))?;
         Ok(Recovered {
             file,
             parts_dir,
             summary,
             valid_end,
         })
+    }
+
+    /// Replay checksummed text from the contiguous valid index prefix. A WAV payload may be unavailable even though its durable checkpoint and subsequent text survived. This API never attests to audio bytes, duration or Stop.
+    pub fn visit_committed_text(
+        &self,
+        id: &str,
+        mut visit: impl FnMut(u64, u64, &str) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let (_, mut file) = self.open_for_read(id)?;
+        let (format, has_parts) = journal::read_header(&mut file)?;
+        let len = file.metadata()?.len();
+        let audio = if has_parts { journal::Audio::CheckpointsOnly } else { journal::Audio::Inline };
+        journal::scan(&mut file, format, len, audio, |record| match record {
+            Record::Segment { start_frame, end_frame, text } => visit(start_frame, end_frame, text),
+            Record::Pcm(_) => Ok(()),
+        })?;
+        Ok(())
     }
 
     /// Permanently remove one explicitly selected session. Fails with `WouldBlock` while a recorder or recovery reader owns the journal.
@@ -498,7 +520,7 @@ impl Recovered {
             &mut self.file,
             self.summary.format,
             self.valid_end,
-            self.parts_dir.as_deref(),
+            self.parts_dir.as_deref().map_or(journal::Audio::Inline, journal::Audio::WavParts),
             visitor,
         )?;
         if end != self.valid_end {

@@ -77,6 +77,37 @@ fn wav_parts_keep_the_audio_out_of_the_index_and_recover_a_damaged_last_part() {
 }
 
 #[test]
+fn committed_text_survives_a_missing_pcm_payload_but_not_an_invalid_index_record() {
+    let root = Sandbox::new();
+    let store = Store::open(&root.0).unwrap();
+    drop(capture(&store));
+    let part = root.0.join("capture-meeting-1.parts/part-0.wav");
+    let index = root.0.join("capture-meeting-1.ulc");
+    OpenOptions::new().write(true).open(part).unwrap().set_len(44).unwrap();
+    let recovered = store.recover("meeting-1").unwrap();
+    assert_eq!((recovered.summary().frames, recovered.summary().segments), (0, 0));
+    assert!(matches!(recovered.summary().tail, Tail::Damaged(_)));
+    drop(recovered);
+    let read = || {
+        let mut words = Vec::new();
+        store.visit_committed_text("meeting-1", |start, end, value| {
+            words.push((start, end, value.to_owned()));
+            Ok(())
+        }).unwrap();
+        words
+    };
+    assert_eq!(read(), [(0, 2, "café\n一".to_owned()), (2, 3, "last".to_owned())]);
+
+    // Break the second PCM checkpoint's kind byte in the index, rather than its WAV payload.
+    let mut bytes = fs::read(&index).unwrap();
+    let second_checkpoint = 18 + (5 + 12 + 4) + (5 + 16 + "café\n一".len() + 4);
+    assert_eq!(bytes[second_checkpoint], 1);
+    bytes[second_checkpoint] = 0xff;
+    fs::write(&index, bytes).unwrap();
+    assert_eq!(read(), [(0, 2, "café\n一".to_owned())]);
+}
+
+#[test]
 fn original_v1_inline_pcm_and_explicit_stop_still_open_without_conversion() {
     let root = Sandbox::new();
     let path = root.0.join("capture-legacy.ulc");
@@ -274,6 +305,34 @@ fn child_fixture() {
             );
             assert_content(&mut recovered);
         }
+        "recover-mid-export" => {
+            struct PauseAfterFirstPcm<'a> {
+                file: fs::File,
+                root: &'a std::path::Path,
+            }
+            impl Write for PauseAfterFirstPcm<'_> {
+                fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                    self.file.write_all(data)?;
+                    if data.len() == 8 {
+                        assert_eq!(data, [1, 0, 254, 255, 0, 1, 0, 128]);
+                        self.file.sync_all()?;
+                        fs::write(self.root.join("export-ready"), b"header and first block")?;
+                        loop {
+                            std::thread::park();
+                        }
+                    }
+                    Ok(data.len())
+                }
+
+                fn flush(&mut self) -> io::Result<()> {
+                    self.file.flush()
+                }
+            }
+            let mut reader = store.recover("meeting-1").unwrap();
+            let mut staged = PauseAfterFirstPcm { file: fs::File::create(root.join("staged.wav")).unwrap(), root: &root };
+            reader.write_wav(&mut staged).unwrap();
+            panic!("export completed without hitting the kill boundary");
+        }
         _ => panic!("unknown fixture role"),
     }
 }
@@ -327,6 +386,21 @@ fn restart_after_kill_retains_exact_committed_input_and_text() {
     }
     child.0.kill().unwrap();
     assert!(!child.0.wait().unwrap().success());
+
+    let journal = root.0.join("capture-meeting-1.ulc");
+    let committed = fs::read(&journal).unwrap();
+    let mut exporting = OwnedChild::start(&root.0, "recover-mid-export");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !root.0.join("export-ready").exists() {
+        assert!(exporting.0.try_wait().unwrap().is_none(), "reader exited before writing the first block");
+        assert!(Instant::now() < deadline, "reader never wrote the first block");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    exporting.0.kill().unwrap();
+    assert!(!exporting.0.wait().unwrap().success());
+    assert_eq!(fs::read(journal).unwrap(), committed);
+    let staged = fs::read(root.0.join("staged.wav")).unwrap();
+    assert_eq!(&staged[44..], &[1, 0, 254, 255, 0, 1, 0, 128]);
 
     // Two independent app restarts: neither reader inherits the writer's or the previous reader's memory.
     for _ in 0..2 {
