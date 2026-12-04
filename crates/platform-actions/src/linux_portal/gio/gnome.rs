@@ -1,0 +1,756 @@
+//! Private GIO session-bus publisher. The Shell receives only the fixed v1 HUD presentation and cannot access the app's transcript store.
+use super::*;
+use crate::gnome_hud::{
+    self as hud, Credentials, Endpoint, Event, Frame, Identity, Keyboard, Meter, NAME, Open,
+    OwnerLoss, Receipt, SHELL, Snapshot, View,
+};
+use std::{
+    fs::{self, File},
+    io::Read,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+mod wire;
+
+const PATH: &CStr = c"/io/github/lrq3000/Utterlane/Hud";
+const EXTENSIONS: &str = "org.gnome.Shell.Extensions";
+const EXT_PATHS: [&str; 2] = ["/org/gnome/Shell", "/org/gnome/Shell/Extensions"];
+const UUID: &str = "utterlane-hud@utterlane.github.io";
+
+type Render = dyn FnMut(&Snapshot, &Meter, View, Instant) -> (Frame, Option<Instant>) + Send;
+type Events = dyn Fn(Event) -> bool + Send;
+
+struct Mailbox {
+    presentation: (Snapshot, Meter),
+    version: u64,
+    wake: Option<(usize, unsafe extern "C" fn(Ptr))>,
+}
+
+/// One private worker for this HUD. The Iced loop supplies the newest presentation without blocking on the compositor or animation.
+pub struct Publisher {
+    mailbox: Arc<Mutex<Mailbox>>,
+    stop: Arc<Stop>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Publisher {
+    pub fn applies() -> bool {
+        std::env::var("XDG_SESSION_TYPE").is_ok_and(|value| value.eq_ignore_ascii_case("wayland"))
+            && std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|value| {
+                value
+                    .split(':')
+                    .any(|part| part.eq_ignore_ascii_case("GNOME"))
+            })
+    }
+
+    pub fn start(
+        snapshot: Snapshot,
+        meter: Meter,
+        mut render: impl FnMut(&Snapshot, &Meter, View, Instant) -> (Frame, Option<Instant>)
+        + Send
+        + 'static,
+        events: impl Fn(Event) -> bool + Send + 'static,
+    ) -> io::Result<Self> {
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .map_err(|_| unsupported("No local GNOME session bus"))?;
+        if !local_session(&address) {
+            return Err(unsupported(
+                "The GNOME HUD requires one local Unix session bus",
+            ));
+        }
+        let display =
+            wayland_socket().ok_or_else(|| unsupported("No local Wayland display socket"))?;
+        let stop = Arc::new(Stop::default());
+        let mailbox = Arc::new(Mutex::new(Mailbox {
+            presentation: (snapshot, meter),
+            version: 1,
+            wake: None,
+        }));
+        let worker_mailbox = mailbox.clone();
+        let cancel = stop.clone();
+        let thread = thread::Builder::new()
+            .name("gnome-hud".into())
+            .spawn(move || {
+                if let Err(reason) = serve(
+                    &address,
+                    &display,
+                    &worker_mailbox,
+                    &cancel,
+                    &mut render,
+                    &events,
+                ) && !cancel.requested()
+                {
+                    events(Event::Unavailable(reason));
+                }
+            })?;
+        Ok(Self {
+            mailbox,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn present(&self, snapshot: Snapshot, meter: Meter) {
+        let mut mailbox = self.mailbox.lock().unwrap();
+        if mailbox.presentation.0 != snapshot || mailbox.presentation.1 != meter {
+            mailbox.presentation = (snapshot, meter);
+            mailbox.version += 1;
+            wake(&mailbox);
+        }
+    }
+
+    pub fn running(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        self.stop.stop();
+        wake(&self.mailbox.lock().unwrap());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn wake(mailbox: &Mailbox) {
+    if let Some((context, wakeup)) = mailbox.wake {
+        // The worker clears the pointer while holding this same lock, before destroying its context.
+        unsafe { wakeup(context as Ptr) };
+    }
+}
+
+struct WakeRegistration<'a>(&'a Mutex<Mailbox>);
+impl Drop for WakeRegistration<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().wake = None;
+    }
+}
+
+fn wayland_socket() -> Option<PathBuf> {
+    let display = PathBuf::from(std::env::var_os("WAYLAND_DISPLAY")?);
+    if display.is_absolute() {
+        return Some(display);
+    }
+    let name = display.file_name()?;
+    if name != display.as_os_str() {
+        return None;
+    }
+    let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+    runtime.is_absolute().then(|| runtime.join(name))
+}
+
+struct Broker<'a> {
+    bus: &'a Bus<'a>,
+    display: &'a Path,
+    digest: &'a str,
+}
+
+impl Identity for Broker<'_> {
+    fn owner(&self, name: &str) -> Option<String> {
+        let reply = self
+            .bus
+            .call(
+                DBUS,
+                DBUS_PATH,
+                DBUS,
+                "GetNameOwner",
+                &format!("({},)", wire::quote(name)),
+            )
+            .ok()?;
+        (reply.kind() == "(s)").then_some(())?;
+        Some(reply.child(0).ok()?.string().ok()?.into())
+    }
+
+    fn credentials(&self, sender: &str) -> Option<Credentials> {
+        let reply = self
+            .bus
+            .call(
+                DBUS,
+                DBUS_PATH,
+                DBUS,
+                "GetConnectionCredentials",
+                &format!("({},)", wire::quote(sender)),
+            )
+            .ok()?;
+        (reply.kind() == "(a{sv})").then_some(())?;
+        let fields = reply.child(0).ok()?;
+        Some(Credentials {
+            uid: wire::uint32(&fields.field(c"UnixUserID").ok()?).ok()?,
+            pid: wire::uint32(&fields.field(c"ProcessID").ok()?).ok()?,
+        })
+    }
+
+    fn compositor(&self) -> Option<Credentials> {
+        use rustix::net::{
+            AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with, sockopt,
+        };
+        let address = SocketAddrUnix::new(self.display).ok()?;
+        let stream = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )
+        .ok()?;
+        connect(&stream, &address).ok()?;
+        let peer = sockopt::socket_peercred(&stream).ok()?;
+        Some(Credentials {
+            uid: peer.uid.as_raw(),
+            pid: peer.pid.as_raw_nonzero().get().try_into().ok()?,
+        })
+    }
+
+    fn approved_shell(&self, pid: u32) -> bool {
+        // An argv, process name, same UID or claimed path is insufficient. Compare the running inode to the trusted system package inode.
+        let Ok(applied) = fs::metadata(format!("/proc/{pid}/exe")) else {
+            return false;
+        };
+        fs::metadata("/usr/bin/gnome-shell").is_ok_and(|installed| {
+            installed.is_file()
+                && installed.uid() == 0
+                && installed.mode() & 0o022 == 0
+                && installed.dev() == applied.dev()
+                && installed.ino() == applied.ino()
+        })
+    }
+
+    fn paired_extension(&self, owner: &str) -> bool {
+        // Query the attested Shell directly. Never activate or trust a separate process which claims the extension service name.
+        let args = format!("('{UUID}',)");
+        let Some(reply) = EXT_PATHS.iter().find_map(|path| {
+            self.bus
+                .call(owner, path, EXTENSIONS, "GetExtensionInfo", &args)
+                .ok()
+        }) else {
+            return false;
+        };
+        (|| -> Option<()> {
+            (reply.kind() == "(a{sv})").then_some(())?;
+            let info = reply.child(0).ok()?;
+            extension_enabled(&info).then_some(())?;
+            let path = info.field(c"path").ok()?;
+            let directory = Path::new(path.string().ok()?);
+            (directory.is_absolute() && directory.file_name()?.to_str()? == UUID).then_some(())?;
+            use rustix::fs::{Mode, OFlags, open, openat};
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let directory = open(directory, flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
+            let read = |name: &str| -> Option<Vec<u8>> {
+                // Refuse special files, links and unbounded reads even within the candidate extension directory.
+                let file = File::from(
+                    openat(&directory, name, flags | OFlags::NONBLOCK, Mode::empty()).ok()?,
+                );
+                file.metadata().ok()?.is_file().then_some(())?;
+                let mut bytes = Vec::new();
+                file.take(128 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+                (bytes.len() <= 128 * 1024).then_some(bytes)
+            };
+            hud::matches_package(read, self.digest).then_some(())
+        })()
+        .is_some()
+    }
+}
+
+fn extension_enabled(info: &Variant<'_>) -> bool {
+    let Ok(state) = info.field(c"state") else {
+        return false;
+    };
+    match state.kind() {
+        "d" => unsafe { (state.0.g_variant_get_double)(state.1) == 1.0 },
+        "i" => unsafe { (state.0.g_variant_get_int32)(state.1) == 1 },
+        "u" => unsafe { (state.0.g_variant_get_uint32)(state.1) == 1 },
+        _ => false,
+    }
+}
+
+struct Checksum<'a>(&'a Gio, Ptr);
+impl Drop for Checksum<'_> {
+    fn drop(&mut self) {
+        unsafe { (self.0.g_checksum_free)(self.1) };
+    }
+}
+
+fn publisher_digest(gio: &Gio, stop: &Stop) -> io::Result<String> {
+    let ptr = unsafe { (gio.g_checksum_new)(2) }; // G_CHECKSUM_SHA256
+    if ptr.is_null() {
+        return Err(bad());
+    }
+    let checksum = Checksum(gio, ptr);
+    let mut file = File::open("/proc/self/exe")?.take(256 * 1024 * 1024 + 1);
+    let mut buffer = vec![0; 128 * 1024];
+    let mut total = 0;
+    loop {
+        if stop.requested() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let length = file.read(&mut buffer)?;
+        if length == 0 {
+            break;
+        }
+        total += length;
+        unsafe { (gio.g_checksum_update)(checksum.1, buffer.as_ptr(), length as isize) };
+    }
+    if total == 0 || total > 256 * 1024 * 1024 {
+        return Err(bad());
+    }
+    Ok(unsafe { text((gio.g_checksum_get_string)(checksum.1)) }?.into())
+}
+
+fn random_token() -> io::Result<String> {
+    let mut bytes = [0; 24];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+struct State {
+    endpoint: Endpoint,
+    mailbox_version: u64,
+    meter: Meter,
+    next_frame: Option<Instant>,
+    dirty_frame: bool,
+    last_frame: Option<Instant>,
+    fatal: Option<&'static str>,
+}
+
+struct Service<'a> {
+    broker: Broker<'a>,
+    owner: &'a str,
+    mailbox: &'a Mutex<Mailbox>,
+    events: &'a Events,
+    state: RefCell<State>,
+}
+
+impl Service<'_> {
+    fn check_transport(&self, state: &mut State) -> Result<(), &'static str> {
+        let bus = self.broker.bus;
+        if let Some(reason) = state.fatal {
+            return Err(reason);
+        }
+        if bus.inbox.overflow.get()
+            || unsafe { (bus.gio.g_dbus_connection_is_closed)(bus.conn) } != 0
+        {
+            return Err("The GNOME HUD session bus disconnected");
+        }
+        while let Some(message) = bus.inbox.queue.borrow_mut().pop_front() {
+            let body = Variant(bus.gio, message.body);
+            match message.member.as_str() {
+                "NameOwnerChanged" if body.kind() == "(sss)" => {
+                    let name = body.child(0).ok();
+                    let old = body.child(1).ok();
+                    let lost = name.as_ref().zip(old.as_ref()).and_then(|(name, old)| {
+                        state.endpoint.owner_lost(
+                            name.string().ok()?,
+                            old.string().ok()?,
+                            self.owner,
+                        )
+                    });
+                    match lost {
+                        Some(OwnerLoss::Publisher) => {
+                            let reason = "The GNOME HUD publisher lost its bus name";
+                            state.fatal = Some(reason);
+                            return Err(reason);
+                        }
+                        Some(OwnerLoss::Renderer) => {
+                            self.retire(state, "GNOME Shell changed its session bus owner")
+                        }
+                        _ => {}
+                    }
+                }
+                "ExtensionStateChanged"
+                    if !body.child(1).is_ok_and(|info| extension_enabled(&info)) =>
+                {
+                    self.retire(state, "The GNOME HUD extension is no longer enabled");
+                }
+                "ExtensionStatusChanged"
+                    if !body.child(1).is_ok_and(|status| {
+                        status.kind() == "i"
+                            && unsafe { (status.0.g_variant_get_int32)(status.1) } == 1
+                    }) =>
+                {
+                    self.retire(state, "The GNOME HUD extension is no longer enabled");
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn update(&self, state: &mut State) {
+        if state.endpoint.owner().is_none() {
+            return;
+        }
+        let mailbox = self.mailbox.lock().unwrap();
+        if mailbox.version != state.mailbox_version {
+            state.dirty_frame = true;
+            state.mailbox_version = mailbox.version;
+            state.endpoint.update(mailbox.presentation.0.clone());
+            state.meter.clone_from(&mailbox.presentation.1);
+        }
+    }
+
+    fn retire(&self, state: &mut State, reason: &'static str) {
+        if let Some((destination, token, notify)) = state.endpoint.revoke_peer() {
+            // Prompt a still-running peer to Read and unmap on the failed token; never include presentation data.
+            if notify {
+                let _ = self.changed(&destination, &token);
+            }
+            state.next_frame = None;
+            state.mailbox_version = 0;
+            (self.events)(Event::Unavailable(reason));
+        }
+    }
+
+    fn changed(&self, destination: &str, token: &str) -> io::Result<()> {
+        let bus = self.broker.bus;
+        let body = Variant::parse(bus.gio, &format!("({},)", wire::quote(token)))?;
+        let sent = unsafe {
+            (bus.gio.g_dbus_connection_emit_signal)(
+                bus.conn,
+                c(destination)?.as_ptr(),
+                PATH.as_ptr(),
+                c(NAME)?.as_ptr(),
+                c"Changed".as_ptr(),
+                body.1,
+                null_mut(),
+            )
+        };
+        if sent == 0 { Err(bad()) } else { Ok(()) }
+    }
+
+    fn handle(&self, sender: &str, method: &str, args: Variant<'_>) -> io::Result<String> {
+        use wire::Request;
+        let mut state = self.state.borrow_mut();
+        if let Err(reason) = self.check_transport(&mut state) {
+            self.retire(&mut state, reason);
+            return Err(unsupported(reason));
+        }
+        let now = Instant::now();
+        if state
+            .endpoint
+            .deadline()
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.retire(&mut state, "The GNOME HUD did not confirm its session");
+        }
+        let call = wire::request(method, &args)?;
+        self.update(&mut state);
+        if let Request::Open(major, minor, capabilities) = call {
+            // A failed attempt from an unrelated process never disturbs the working presentation.
+            let caps: Vec<_> = capabilities.iter().map(String::as_str).collect();
+            let token = random_token()?;
+            let open = Open {
+                publisher: self.owner,
+                sender,
+                version: (major, minor),
+                capabilities: &caps,
+            };
+            if !state
+                .endpoint
+                .open(open, &self.broker, token.clone(), Instant::now())
+            {
+                if state.endpoint.owner() == Some(sender) {
+                    self.retire(
+                        &mut state,
+                        "The GNOME HUD integration could not be verified",
+                    );
+                }
+                return Err(unsupported("Unverified GNOME HUD"));
+            }
+            self.update(&mut state);
+            // A replacement session may Open before the app has processed the old session's loss. It must not inherit a focus request.
+            if let Some(serial) = state.endpoint.disarm_keyboard() {
+                (self.events)(Event::KeyboardLost(serial));
+            }
+            state.next_frame = None;
+            state.dirty_frame = true;
+            return Ok(format!(
+                "({}, {})",
+                wire::quote(&token),
+                wire::snapshot(&state.endpoint.state)
+            ));
+        }
+        let confirmed = state.endpoint.view().is_some();
+        let reply = match call {
+            Request::Read(token, revision, sequence) => {
+                let (snapshot, frame) = state
+                    .endpoint
+                    .read(sender, &token, revision, sequence, now)
+                    .ok_or_else(bad)?;
+                format!(
+                    "({}, {})",
+                    snapshot.map_or_else(wire::empty, wire::snapshot),
+                    frame.map_or_else(wire::empty, wire::frame)
+                )
+            }
+            Request::Report(token, view) => {
+                let previous = state.endpoint.view();
+                state
+                    .endpoint
+                    .report(sender, &token, view, now)
+                    .ok_or_else(bad)?;
+                state.dirty_frame |= previous != state.endpoint.view();
+                let snapshot = &state.endpoint.state;
+                if snapshot.keyboard_wanted
+                    && snapshot.keyboard_serial == view.serial
+                    && (!view.mapped || view.keyboard == Keyboard::Unavailable)
+                {
+                    (self.events)(Event::KeyboardLost(view.serial));
+                }
+                "()".into()
+            }
+            Request::Close(token) => {
+                if !state.endpoint.close(sender, &token) {
+                    return Err(bad());
+                }
+                state.mailbox_version = 0;
+                state.next_frame = None;
+                (self.events)(Event::Unavailable(
+                    "The GNOME HUD was disabled or disconnected",
+                ));
+                "()".into()
+            }
+            Request::Command(token, id, epoch, command) => {
+                let result = state
+                    .endpoint
+                    .command(sender, &token, id, epoch, command, now)
+                    .ok_or_else(bad)?;
+                let result = if result == Receipt::Dispatch {
+                    let current = state.endpoint.command_guard().ok_or_else(bad)?;
+                    let result = if (self.events)(Event::Command {
+                        command,
+                        epoch,
+                        current,
+                    }) {
+                        Receipt::Accepted
+                    } else {
+                        Receipt::Unavailable
+                    };
+                    state.endpoint.receipt(id, result);
+                    result
+                } else {
+                    result
+                };
+                match result {
+                    Receipt::Accepted => "('accepted',)",
+                    Receipt::Stale => "('stale',)",
+                    _ => "('unavailable',)",
+                }
+                .into()
+            }
+            Request::Open(..) => unreachable!(),
+        };
+        if !confirmed && state.endpoint.view().is_some() {
+            (self.events)(Event::Attached);
+        }
+        Ok(reply)
+    }
+}
+
+static TABLE: VTable = VTable {
+    method,
+    get: None,
+    set: None,
+    padding: [0; 8],
+};
+
+unsafe extern "C" fn method(
+    _: Ptr,
+    sender: Str,
+    _: Str,
+    _: Str,
+    member: Str,
+    args: Ptr,
+    invocation: Ptr,
+    user: Ptr,
+) {
+    let service = unsafe { &*user.cast::<Service<'_>>() };
+    let gio = service.broker.bus.gio;
+    let result = (|| {
+        let args = Variant(gio, unsafe { (gio.g_variant_ref)(args) });
+        let reply = service.handle(unsafe { text(sender) }?, unsafe { text(member) }?, args)?;
+        Variant::parse(gio, &reply)
+    })();
+    unsafe {
+        if let Ok(value) = result {
+            (gio.g_dbus_method_invocation_return_value)(invocation, value.1);
+        } else {
+            (gio.g_dbus_method_invocation_return_dbus_error)(
+                invocation,
+                c"io.github.lrq3000.Utterlane.Hud1.Unavailable".as_ptr(),
+                c"HUD session unavailable".as_ptr(),
+            );
+        }
+    }
+}
+
+struct Registration<'a>(&'a Bus<'a>, u32);
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        unsafe { (self.0.gio.g_dbus_connection_unregister_object)(self.0.conn, self.1) };
+    }
+}
+
+fn serve(
+    address: &str,
+    display: &Path,
+    mailbox: &Mutex<Mailbox>,
+    stop: &Stop,
+    render: &mut Render,
+    events: &Events,
+) -> Result<(), &'static str> {
+    let gio = Gio::load().map_err(|_| "GIO is unavailable")?;
+    // Hash the executable before advertising the name so Open stays inside the renderer's bounded timeout.
+    let digest = publisher_digest(&gio, stop)
+        .map_err(|_| "The installed Utterlane executable could not be verified")?;
+    let instance = random_token().map_err(|_| "Could not create a private HUD session")?;
+    let mut bus = Bus::connect(&gio, address, stop)
+        .map_err(|_| "Could not connect to the local GNOME session bus")?;
+    for name in [NAME, SHELL] {
+        bus.watch(DBUS, DBUS_PATH, DBUS, Some("NameOwnerChanged"), Some(name))
+            .map_err(|_| "Could not monitor GNOME HUD ownership")?;
+    }
+    for path in EXT_PATHS {
+        for member in ["ExtensionStateChanged", "ExtensionStatusChanged"] {
+            bus.watch(SHELL, path, EXTENSIONS, Some(member), Some(UUID))
+                .map_err(|_| "Could not monitor the GNOME HUD integration")?;
+        }
+    }
+    let owner = unsafe { text((gio.g_dbus_connection_get_unique_name)(bus.conn)) }
+        .map_err(|_| "The GNOME session bus did not assign a unique publisher name")?;
+    let service = Service {
+        broker: Broker {
+            bus: &bus,
+            display,
+            digest: &digest,
+        },
+        owner,
+        mailbox,
+        events,
+        state: RefCell::new(State {
+            endpoint: Endpoint::new(instance),
+            mailbox_version: 0,
+            meter: Meter::default(),
+            next_frame: None,
+            dirty_frame: true,
+            last_frame: None,
+            fatal: None,
+        }),
+    };
+    let node = unsafe { (gio.g_dbus_node_info_new_for_xml)(wire::XML.as_ptr(), null_mut()) };
+    if node.is_null() {
+        return Err("The GNOME HUD interface could not be initialized");
+    }
+    let interface =
+        unsafe { (gio.g_dbus_node_info_lookup_interface)(node, c(NAME).unwrap().as_ptr()) };
+    let id = unsafe {
+        (gio.g_dbus_connection_register_object)(
+            bus.conn,
+            PATH.as_ptr(),
+            interface,
+            &TABLE,
+            (&service as *const Service<'_>).cast_mut().cast(),
+            null_mut(),
+            null_mut(),
+        )
+    };
+    unsafe { (gio.g_dbus_node_info_unref)(node) };
+    if id == 0 {
+        return Err("The GNOME HUD interface could not be registered");
+    }
+    let _registration = Registration(&bus, id);
+    let reply = bus
+        .call(
+            DBUS,
+            DBUS_PATH,
+            DBUS,
+            "RequestName",
+            &format!("('{NAME}', uint32 4)"),
+        )
+        .map_err(|_| "The local bus refused the GNOME HUD publisher name")?;
+    if reply.child(0).and_then(|value| wire::uint32(&value)).ok() != Some(1) {
+        return Err("Another application owns the GNOME HUD publisher name");
+    }
+    mailbox.lock().unwrap().wake = Some((bus.context as usize, gio.g_main_context_wakeup));
+    let _wake = WakeRegistration(mailbox);
+    while !stop.requested() {
+        let now = Instant::now();
+        let next = {
+            let mut state = service.state.borrow_mut();
+            service.check_transport(&mut state)?;
+            if state
+                .endpoint
+                .deadline()
+                .is_some_and(|deadline| now >= deadline)
+            {
+                service.retire(&mut state, "The GNOME HUD did not confirm its session");
+            }
+            service.update(&mut state);
+            if let Some(view) = state
+                .endpoint
+                .view()
+                .filter(|view| view.mapped && state.endpoint.state.visible)
+            {
+                let frame_due = state.next_frame.is_some_and(|next| now >= next);
+                let first_allowed = state
+                    .last_frame
+                    .map_or(now, |last| last + Duration::from_micros(16_667));
+                if (state.dirty_frame || frame_due) && now >= first_allowed {
+                    let (frame, next) = render(&state.endpoint.state, &state.meter, view, now);
+                    state.endpoint.frame(frame);
+                    state.next_frame = next;
+                    state.last_frame = Some(now);
+                    state.dirty_frame = false;
+                } else if state.dirty_frame || frame_due {
+                    state.next_frame = Some(first_allowed);
+                }
+            } else {
+                state.next_frame = None;
+            }
+            if let Some((destination, token)) = state.endpoint.notify()
+                && service.changed(destination, token).is_err()
+            {
+                service.retire(&mut state, "Could not notify the GNOME HUD");
+            }
+            state
+                .next_frame
+                .into_iter()
+                .chain(state.endpoint.deadline())
+                .min()
+        };
+        wait(&bus, next);
+    }
+    Ok(())
+}
+
+unsafe extern "C" fn once(_: Ptr) -> c_int {
+    0
+}
+
+fn wait(bus: &Bus<'_>, deadline: Option<Instant>) {
+    let gio = bus.gio;
+    unsafe {
+        let timer = if let Some(deadline) = deadline {
+            let ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_micros()
+                .div_ceil(1000)
+                .max(1);
+            let source = (gio.g_timeout_source_new)(ms as u32);
+            (gio.g_source_set_callback)(source, once, null_mut(), null_mut());
+            (gio.g_source_attach)(source, bus.context);
+            source
+        } else {
+            null_mut()
+        };
+        (gio.g_main_context_iteration)(bus.context, 1);
+        if !timer.is_null() {
+            (gio.g_source_destroy)(timer);
+            (gio.g_source_unref)(timer);
+        }
+    }
+}

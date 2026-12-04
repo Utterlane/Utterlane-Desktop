@@ -300,3 +300,5 @@ fn unsupported() -> io::Error {
 }
 #[cfg(test)]
 mod tests;
+#[cfg(any(target_os = "linux", test))]
+pub mod gnome_hud;

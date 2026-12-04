@@ -16,6 +16,16 @@ use std::{
 type Ptr = *mut c_void;
 type Str = *const c_char;
 type Signal = unsafe extern "C" fn(Ptr, Str, Str, Str, Str, Ptr, Ptr);
+type Method = unsafe extern "C" fn(Ptr, Str, Str, Str, Str, Ptr, Ptr, Ptr);
+type GetProperty = unsafe extern "C" fn(Ptr, Str, Str, Str, Str, *mut Ptr, Ptr) -> Ptr;
+#[repr(C)]
+struct VTable {
+    method: Method,
+    get: Option<GetProperty>,
+    set: Option<unsafe extern "C" fn()>,
+    padding: [usize; 8],
+}
+pub(crate) mod gnome;
 mod tray;
 #[link(name = "dl")]
 unsafe extern "C" {
@@ -55,10 +65,12 @@ gio! {
     fn g_main_context_pop_thread_default(Ptr)->();
     fn g_main_context_unref(Ptr)->();
     fn g_main_context_iteration(Ptr,c_int)->c_int;
+    fn g_main_context_wakeup(Ptr)->();
     fn g_timeout_source_new(c_uint)->Ptr;
     fn g_source_set_callback(Ptr,unsafe extern "C" fn(Ptr)->c_int,Ptr,Ptr)->();
     fn g_source_attach(Ptr,Ptr)->c_uint;
     fn g_source_unref(Ptr)->();
+    fn g_source_destroy(Ptr)->();
     fn g_cancellable_new()->Ptr;
     fn g_cancellable_cancel(Ptr)->();
     fn g_dbus_connection_new_for_address_sync(Str,c_uint,Ptr,Ptr,*mut Ptr)->Ptr;
@@ -69,6 +81,7 @@ gio! {
     fn g_dbus_connection_signal_subscribe(Ptr,Str,Str,Str,Str,Str,c_uint,Signal,Ptr,Ptr)->c_uint;
     fn g_dbus_connection_signal_unsubscribe(Ptr,c_uint)->();
     fn g_dbus_connection_close(Ptr,Ptr,Ptr,Ptr)->();
+    fn g_dbus_connection_emit_signal(Ptr,Str,Str,Str,Str,Ptr,*mut Ptr)->c_int;
     fn g_object_unref(Ptr)->();
     fn g_variant_parse(Ptr,Str,Str,*mut Str,*mut Ptr)->Ptr;
     fn g_variant_unref(Ptr)->();
@@ -80,15 +93,21 @@ gio! {
     fn g_variant_lookup_value(Ptr,Str,Ptr)->Ptr;
     fn g_variant_get_string(Ptr,*mut usize)->Str;
     fn g_variant_get_uint32(Ptr)->u32;
+    fn g_variant_get_uint64(Ptr)->u64;
+    fn g_variant_get_double(Ptr)->f64;
     fn g_variant_get_int32(Ptr)->i32;
     fn g_variant_get_boolean(Ptr)->c_int;
     fn g_dbus_node_info_new_for_xml(Str,*mut Ptr)->Ptr;
     fn g_dbus_node_info_lookup_interface(Ptr,Str)->Ptr;
     fn g_dbus_node_info_unref(Ptr)->();
-    fn g_dbus_connection_register_object(Ptr,Str,Ptr,*const tray::VTable,Ptr,Ptr,*mut Ptr)->c_uint;
+    fn g_dbus_connection_register_object(Ptr,Str,Ptr,*const VTable,Ptr,Ptr,*mut Ptr)->c_uint;
     fn g_dbus_connection_unregister_object(Ptr,c_uint)->c_int;
     fn g_dbus_method_invocation_return_value(Ptr,Ptr)->();
     fn g_dbus_method_invocation_return_dbus_error(Ptr,Str,Str)->();
+    fn g_checksum_new(c_int)->Ptr;
+    fn g_checksum_update(Ptr,*const u8,isize)->();
+    fn g_checksum_get_string(Ptr)->Str;
+    fn g_checksum_free(Ptr)->();
 }
 
 fn unsupported(reason: &str) -> io::Error {
@@ -118,6 +137,15 @@ impl Drop for Variant<'_> {
     }
 }
 impl<'a> Variant<'a> {
+    fn parse(g: &'a Gio, value: &str) -> io::Result<Self> {
+        let value = c(value)?;
+        let parsed = Self::wrap(g, unsafe {
+            (g.g_variant_parse)(null_mut(), value.as_ptr(), null(), null_mut(), null_mut())
+        })?;
+        unsafe { (g.g_variant_take_ref)(parsed.1) };
+        Ok(parsed)
+    }
+
     fn wrap(g: &'a Gio, p: Ptr) -> io::Result<Self> {
         if p.is_null() {
             Err(bad())
@@ -320,14 +348,7 @@ impl<'a> Bus<'a> {
         method: &str,
         args: &str,
     ) -> io::Result<Variant<'a>> {
-        let args = c(args)?;
-        let parsed = unsafe {
-            (self.gio.g_variant_parse)(null_mut(), args.as_ptr(), null(), null_mut(), null_mut())
-        };
-        if parsed.is_null() {
-            return Err(bad());
-        }
-        let args = Variant(self.gio, unsafe { (self.gio.g_variant_take_ref)(parsed) });
+        let args = Variant::parse(self.gio, args)?;
         let response = unsafe {
             (self.gio.g_dbus_connection_call_sync)(
                 self.conn,

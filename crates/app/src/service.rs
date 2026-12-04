@@ -107,6 +107,8 @@ pub enum Request {
     #[cfg(any(test, feature = "workspace-ui"))]
     LabelSpeakers(String),
     Stop,
+    #[cfg(all(target_os = "linux", feature = "workspace-ui"))]
+    StopHudTake(u32),
     Toggle,
     Notes,
     NoteDestination(Destination),
@@ -195,6 +197,8 @@ pub enum Update {
     SpeechModelSelectionFinished { applied: bool },
     #[cfg(any(test, feature = "workspace-ui"))]
     CaptureGeneration(Option<u32>),
+    #[cfg(all(target_os = "linux", feature = "workspace-ui"))]
+    GnomeHudCapture { generation: u32, active: bool, has_take: bool, can_start: bool, stop_tail: bool },
     /// Explicit, current-process access only. Contains take identifiers/titles, never transcript previews.
     #[cfg(any(test, feature = "workspace-ui"))]
     SessionResults(Vec<(String, String)>),
@@ -1475,17 +1479,26 @@ impl Service {
         } else {
             self.route_status()
         };
+        let can_start = self.can_start();
         self.send(Update::Capture {
             can_edit_notes: self.writable && self.capture.is_none(),
             mode: self.mode.clone(),
             active: self.capture_ready,
             #[cfg(any(test, feature = "workspace-ui"))]
             can_stop: self.capture.is_some(),
-            can_start: self.can_start(),
+            can_start,
             status,
         });
         #[cfg(any(test, feature = "workspace-ui"))]
         self.send(Update::CaptureGeneration(self.capture.is_some().then_some(self.capture_generation)));
+        #[cfg(all(target_os = "linux", feature = "workspace-ui"))]
+        self.send(Update::GnomeHudCapture {
+            generation: self.capture_generation,
+            active: self.capture_ready,
+            has_take: self.capture.is_some(),
+            can_start,
+            stop_tail: self.stop_tail.is_some(),
+        });
     }
     fn busy(&self, job: &str) -> bool {
         self.running.contains_key(job)
@@ -2239,6 +2252,11 @@ impl Service {
         });
         #[cfg(any(test, feature = "workspace-ui"))]
         self.send(Update::CaptureGeneration(None));
+        #[cfg(all(target_os = "linux", feature = "workspace-ui"))]
+        self.send(Update::GnomeHudCapture {
+            generation: self.capture_generation, active: false, has_take: false,
+            can_start: false, stop_tail: false,
+        });
         if let Err(e) = handle.release_devices() {
             self.device_release_failed = true;
             self.notice(format!(
@@ -3234,6 +3252,12 @@ impl Service {
                 self.refresh_inputs()?;
             }
             Request::Stop => self.request_stop()?,
+            #[cfg(all(target_os = "linux", feature = "workspace-ui"))]
+            Request::StopHudTake(generation) => {
+                if self.capture.is_some() && self.capture_generation == generation {
+                    self.request_stop()?;
+                }
+            }
             #[cfg(any(test, feature = "workspace-ui"))]
             Request::DiscardActive { generation, key, at } => {
                 if self.capture_generation == generation

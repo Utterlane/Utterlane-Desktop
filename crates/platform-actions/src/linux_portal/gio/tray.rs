@@ -18,18 +18,9 @@ const MENU_XML: &str = r#"<node><interface name="com.canonical.dbusmenu">
 <method name="Event"><arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="in"/><arg type="u" direction="in"/></method>
 </interface></node>"#;
 
-type Method = unsafe extern "C" fn(Ptr, Str, Str, Str, Str, Ptr, Ptr, Ptr);
-type GetProperty = unsafe extern "C" fn(Ptr, Str, Str, Str, Str, *mut Ptr, Ptr) -> Ptr;
-#[repr(C)]
-pub(super) struct VTable {
-    method: Method,
-    get: GetProperty,
-    set: Option<unsafe extern "C" fn()>,
-    padding: [usize; 8],
-}
 static TABLE: VTable = VTable {
     method,
-    get: property,
+    get: Some(property),
     set: None,
     padding: [0; 8],
 };
