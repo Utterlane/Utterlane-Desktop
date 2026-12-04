@@ -3,7 +3,7 @@ use super::controls::{activate, body, command, covered, heading, hinted_button, 
 use super::style::{Colors, Look, semibold, surface};
 use super::{Action, CONTENT_SCOPE, DRAWER_SCOPE, Layout, Page, RAIL_BUTTON_ID, SKIP_BUTTON_ID, ViewState};
 use iced::widget::{
-    Column, button, column, container, keyed_column, mouse_area, opaque, responsive, row,
+    button, column, container, keyed_column, mouse_area, opaque, responsive, row,
     scrollable, space, stack, text, themer, tooltip,
 };
 use iced::{Center, Color, Element, Fill, Padding};

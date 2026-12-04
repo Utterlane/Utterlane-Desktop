@@ -13,7 +13,7 @@ fn workspace_skip_scope_contains_content_but_is_unreachable_behind_the_drawer() 
             &mut tree, &renderer, &Limits::new(Size::ZERO, Size::new(width, 720.)),
         );
         let mut count = operation::scope(Id::from(CONTENT_SCOPE), operation::focusable::count());
-        view.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut count);
+        view.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut operation::black_box(&mut count));
         assert!(matches!(count.finish(), operation::Outcome::Some(result)
             if (result.total == 0) == covered && result.focused.is_none()));
     }
@@ -38,7 +38,7 @@ fn background_notice_keeps_the_focused_guide_heading() {
     tree.diff(updated.as_widget());
     let node = updated.as_widget_mut().layout(&mut tree, &renderer, &limits);
     let mut focus = operation::focusable::is_focused(target);
-    updated.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+    updated.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut operation::black_box(&mut focus));
     assert!(matches!(focus.finish(), operation::Outcome::Some(true)));
 }
 
