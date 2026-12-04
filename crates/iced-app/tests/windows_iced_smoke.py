@@ -32,6 +32,7 @@ import win32process
 import win32service
 
 from owned_window import Driver, assert_private, desktop_name, locate, until
+from windows_batch4 import check_batch_four
 
 
 HOME = "Utterlane · Home"
@@ -120,6 +121,8 @@ def drive(name, pid, phase, directory, ocr):
     probe = phase == "probe"
     title = PROBE_TITLE if probe else HOME
     hwnd = d.window(title)
+    if phase.endswith("-batch4"):
+        return check_batch_four(d, hwnd, directory, phase.removesuffix("-batch4"))
     try:
         if probe:
             seen = d.observe(hwnd, title, "probe-before", "light", ["Private probe"])
@@ -507,7 +510,7 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         command = [exe, "--data-dir", data, "--no-shortcuts", "--no-tray"]
         if phase.startswith("launch-login-"):
             command.append("--startup")
-    elif phase.endswith(("-storage", "-quit")) or "-typing-" in phase or "-normalize-" in phase:
+    elif phase.endswith(("-storage", "-quit", "-batch4")) or "-typing-" in phase or "-normalize-" in phase:
         data = directory / "workspace"
         data.mkdir()
         # A pre-existing partial settings file uses legacy defaults. Seed a saved copy of the current retention choices, without opting into compression.
@@ -515,6 +518,8 @@ def run_phase(exe, ocr, desktop, scratch, phase):
             "onboarding_complete": True, "keep_history": True, "text_retention": "ThirtyDays",
             "keep_audio": True, "audio_retention": "SevenDays",
         }
+        if phase.endswith("-batch4"):
+            settings.update(keep_history=False, keep_audio=False, auto_hud=False, start_cue=False)
         if phase.endswith("-typing-disable"):
             settings["stream_typing"] = True
         if phase.endswith("-normalize-disable"):
@@ -579,7 +584,7 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         print(f"CLOSE pid={pid} exit=0", flush=True)
         if not driver_ok:
             raise RuntimeError(f"{phase}: driver failed; inspect {directory}")
-    if phase.endswith(("-setup", "-hud-motion")):
+    if phase.endswith(("-setup", "-hud-motion", "-batch4")):
         if list(data.glob("capture-*")) or any((data / "transcription-jobs").glob("*/job.json")):
             raise RuntimeError("Blocked recording produced a capture journal or speech job")
         print("No capture journal or speech job was created", flush=True)
@@ -621,10 +626,11 @@ def main():
     journey.add_argument("--storage-retention", action="store_true", help="verify the qualified M4A option and default WAV policy in both themes")
     journey.add_argument("--quit", action="store_true", help="verify the sidebar quit prompt, cancellation and confirmed exit in both themes")
     journey.add_argument("--hud-motion", action="store_true", help="verify native HUD collapse and keyboard reveal in both themes with the retired animation preference at either value; records but does not change the host animation policy")
+    journey.add_argument("--batch4", action="store_true", help="witness the Workspace skip, Statistics, guide, breakpoints and private-window UIA tree in both themes")
     journey.add_argument("--stream-typing", action="store_true", help="verify that the live-typing option starts off and can be toggled in both themes")
     journey.add_argument("--advanced-normalization", action="store_true", help="verify the Advanced normalization control in both themes")
     args = parser.parse_args()
-    if args.self_test and any((args.recording_setup, args.relaunch_recovery, args.launch, args.storage_retention, args.quit, args.hud_motion, args.stream_typing, args.advanced_normalization)):
+    if args.self_test and any((args.recording_setup, args.relaunch_recovery, args.launch, args.storage_retention, args.quit, args.hud_motion, args.batch4, args.stream_typing, args.advanced_normalization)):
         parser.error("this journey needs an app executable")
     exe = args.exe.resolve() if args.exe else None
     if exe and not exe.is_file():
@@ -662,6 +668,8 @@ def main():
             phases = ["light-quit", "dark-quit"]
         if args.hud_motion:
             phases = ["light-hud-motion", "dark-hud-motion"]
+        if args.batch4:
+            phases = ["light-batch4", "dark-batch4"]
         if args.stream_typing:
             # Start each action with fresh keyboard focus, so an already focused control cannot satisfy the pixel-difference oracle.
             phases = [f"{theme}-typing-{action}" for theme in ("light", "dark") for action in ("enable", "disable")]
