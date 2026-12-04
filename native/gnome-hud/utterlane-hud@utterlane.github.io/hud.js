@@ -316,15 +316,19 @@ export class Hud {
             this.send(live(this.state) ? 'Stop' : 'Record', {}, epoch);
     }
 
+    cancelHoverTimer() {
+        if (this.hoverTimer)
+            GLib.Source.remove(this.hoverTimer);
+        this.hoverTimer = 0;
+    }
+
     hover(inside, event) {
         const related = event?.get_related();
         if (!inside && related && this.root.contains(related))
             return Clutter.EVENT_PROPAGATE;
-        if (this.hoverTimer)
-            GLib.Source.remove(this.hoverTimer);
-        this.hoverTimer = 0;
+        this.cancelHoverTimer();
         this.hovered = inside && this.panel.visible;
-        if (inside && !this.hovered && this.root.visible) {
+        if (inside && !this.hovered && this.root.visible && !this.press) {
             this.hoverTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, HOVER_DELAY_MS, () => {
                 this.hoverTimer = 0;
                 this.hovered = true;
@@ -348,6 +352,7 @@ export class Hud {
     beginPress(target, event, touch) {
         if (this.press || !this.state || !this.root.visible)
             return Clutter.EVENT_PROPAGATE;
+        this.cancelHoverTimer();
         const [x, y] = event.get_coords();
         const hit = target === 'dot' ? this.dot : this.record;
         const [left, top] = hit.get_transformed_position();

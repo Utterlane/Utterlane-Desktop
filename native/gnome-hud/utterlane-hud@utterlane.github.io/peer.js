@@ -17,14 +17,15 @@ export class Peer {
             (_bus, _name, owner) => this.attach(owner), () => this.detach());
     }
 
-    detach(close = false) {
+    detach() {
         const peer = this.peer;
         this.peer = null;
         if (peer) {
             peer.cancel.cancel();
             if (peer.signal)
                 this.bus.signal_unsubscribe(peer.signal);
-            if (close && peer.session)
+            // The former well-known owner can still be connected under its unique name.
+            if (peer.session)
                 this.send(peer, 'Close', '(s)', [peer.session], '()', null).catch(() => {});
         }
         this.model.clear();
@@ -34,7 +35,7 @@ export class Peer {
     destroy() {
         Gio.bus_unwatch_name(this.watch);
         this.watch = 0;
-        this.detach(true);
+        this.detach();
     }
 
     send(peer, method, signature, args, reply, cancellable = peer.cancel) {
@@ -73,7 +74,7 @@ export class Peer {
             this.read(peer);
         } catch {
             if (this.peer === peer)
-                this.detach(true);
+                this.detach();
         }
     }
 
@@ -96,7 +97,7 @@ export class Peer {
             }
         } catch {
             if (this.peer === peer)
-                this.detach(true);
+                this.detach();
         } finally {
             peer.reading = false;
         }
@@ -138,7 +139,7 @@ export class Peer {
             }
         } catch {
             if (this.peer === peer)
-                this.detach(true);
+                this.detach();
         } finally {
             peer.reporting = false;
         }
