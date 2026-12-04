@@ -1,6 +1,7 @@
 use crate::{app::{App, Message, Recovery, Search}, workspace::{Action, Look, action_button, named_action_button, standard_button, standard_button_widget}};
 use iced::{Element, Fill, widget::{column, container, row, scrollable, text}};
 use std::borrow::Cow;
+use utterlane_controller::service::RecordingSetup;
 
 mod library;
 pub use library::{advance_recents, detail, focus_recents, imports, search, session_results};
@@ -14,6 +15,16 @@ pub(crate) const RECOVERY_KEEP_ID: &str = "recovery-keep-take";
 
 fn command<'a>(label: impl Into<Cow<'a, str>>, action: impl Into<Option<Message>>) -> Element<'a, Message> {
     standard_button(label, action.into(), Look::Command, false)
+}
+
+pub(crate) fn recording_setup_action(setup: RecordingSetup) -> (&'static str, crate::preferences::Section) {
+    use crate::preferences::Section;
+    match setup {
+        RecordingSetup::AudioRoutes => ("Open Audio routes", Section::Audio),
+        RecordingSetup::StorageUnavailable => ("Open Storage", Section::Storage),
+        RecordingSetup::EngineUnavailable => ("Open Engine", Section::Engine),
+        RecordingSetup::ChooseModel | RecordingSetup::ModelUnavailable => ("Open Models", Section::Models),
+    }
 }
 
 pub fn main_body<'a>(app: &'a App, body: Element<'a,Message>) -> Element<'a,Message> {
@@ -72,7 +83,11 @@ fn recovery_panel(r: &Recovery) -> Element<'_, Message> {
         panel = panel.push(row![
             command(if r.session_retry { "Transcribe for this session" } else { "Transcribe saved audio" },
                 (r.can_transcribe && !r.busy).then(|| if r.session_retry { Message::RecoverSession(r.id.clone()) } else { Message::RecoveryTranscribe(r.id.clone()) })),
-            command("Choose model…", Message::Workspace(Action::SettingsSection("Models"))),
+            if r.speech_setup == Some(RecordingSetup::EngineUnavailable) {
+                command("Open Engine", Message::Workspace(Action::SettingsSection("Engine")))
+            } else {
+                command("Choose model…", Message::Workspace(Action::SettingsSection("Models")))
+            },
             command("Save audio as…", (!r.busy).then(|| Message::ExportAudio(r.id.clone()))),
             command("Keep for later", (!r.busy).then(|| Message::RecoveryDefer(r.id.clone()))),
             command("Discard…", (!r.busy).then(|| Message::RecoveryConfirm(r.id.clone())))

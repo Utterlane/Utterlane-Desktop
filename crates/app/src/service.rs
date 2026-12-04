@@ -79,6 +79,8 @@ pub enum Request {
     #[cfg(test)]
     FixtureRoute(Sender<()>, Receiver<()>, Option<Receiver<()>>),
     #[cfg(test)]
+    FixturePendingRoute(Sender<()>, Receiver<()>, Arc<AtomicBool>),
+    #[cfg(test)]
     FixtureLabelGate(Sender<()>, Receiver<()>),
     #[cfg(test)]
     FixtureArchiveGate(Sender<()>, Receiver<()>),
@@ -341,6 +343,8 @@ pub enum Update {
         can_transcribe: bool,
         #[cfg(any(test, feature = "workspace-ui"))]
         session_retry: bool,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        speech_setup: Option<RecordingSetup>,
         busy: bool,
         deferred: usize,
     },
@@ -352,14 +356,18 @@ pub enum RecordingSetup {
     ChooseModel,
     ModelUnavailable,
     EngineUnavailable,
+    AudioRoutes,
+    StorageUnavailable,
 }
 
 impl RecordingSetup {
     pub fn message(self) -> &'static str {
         match self {
-            Self::ChooseModel => "Download or select a local speech model in Models before recording.",
+            Self::ChooseModel => "Download or select a local speech model in Models.",
             Self::ModelUnavailable => "The selected speech model is no longer available. Select its current location or another model in Models.",
-            Self::EngineUnavailable => "The selected CrispASR executable is unavailable. Choose a working engine in Engine before recording.",
+            Self::EngineUnavailable => "The selected CrispASR executable is unavailable. Choose a working engine in Engine.",
+            Self::AudioRoutes => "No valid recording source is selected. Choose an available input in Audio routes.",
+            Self::StorageUnavailable => "Recording needs an authorized, writable local destination. Check Storage & privacy before starting.",
         }
     }
 }
@@ -818,7 +826,7 @@ enum Capture {
     Durable(MultiTrackTake),
     Lecture(TransientLecture),
     #[cfg(test)]
-    Fixture(Sender<()>, Receiver<()>, Option<Receiver<()>>),
+    Fixture(Sender<()>, Receiver<()>, Option<Receiver<()>>, Option<Arc<AtomicBool>>),
 }
 
 struct StopTail {
@@ -915,7 +923,7 @@ impl StopWork {
                 return done;
             }
             #[cfg(test)]
-            Capture::Fixture(_, drain, _) => {
+            Capture::Fixture(_, drain, ..) => {
                 let _ = drain.recv();
                 return done;
             }
@@ -1045,7 +1053,7 @@ impl Capture {
             Self::Durable(t) => t.release_devices(),
             Self::Lecture(t) => t.release_devices(),
             #[cfg(test)]
-            Self::Fixture(released, _, gate) => {
+            Self::Fixture(released, _, gate, _) => {
                 let _ = released.send(());
                 if let Some(gate) = gate {
                     let _ = gate.recv();
@@ -1059,7 +1067,13 @@ impl Capture {
             Self::Durable(t) => t.status(),
             Self::Lecture(t) => t.status(),
             #[cfg(test)]
-            Self::Fixture(..) => InputStatus::Ready,
+            Self::Fixture(_, _, _, ready) => {
+                if ready.as_ref().is_none_or(|ready| ready.load(Ordering::Acquire)) {
+                    InputStatus::Ready
+                } else {
+                    InputStatus::Starting
+                }
+            }
         }
     }
     fn live_monitor(&self) -> Option<utterlane_desktop::live::LiveMonitor> {
@@ -1435,17 +1449,23 @@ impl Service {
         }
         found.map(|_| ())
     }
-    fn capture_available(&self) -> bool {
-        self.writable
-            && self.finalizing < 4
+    fn can_start(&self) -> bool {
+        // Start can open setup when capture prerequisites are missing. It cannot interrupt another input epoch.
+        self.finalizing < 4
             && !self.device_release_failed
             && self.capture.is_none()
-            && (self.settings.keep_history || self.settings.keep_audio || self.mode == "Lecture")
     }
-    fn can_start(&self) -> bool {
-        self.capture_available()
-            && (self.take_preferences().is_ok()
-                || self.recording_setup(self.settings.speech_engine().as_deref()).is_some())
+    fn capture_storage_authorized(&self) -> bool {
+        self.writable && (self.settings.keep_history || self.settings.keep_audio || self.mode == "Lecture")
+    }
+    fn require_recording_setup(&self, setup: RecordingSetup, origin: CaptureOrigin) {
+        #[cfg(any(test, feature = "workspace-ui"))]
+        self.send(Update::RecordingSetupRequired { setup, origin });
+        #[cfg(not(any(test, feature = "workspace-ui")))]
+        {
+            let _ = origin;
+            self.notice(setup.message());
+        }
     }
     fn recording_setup(&self, engine: Option<&Path>) -> Option<RecordingSetup> {
         match self.settings.model.as_deref() {
@@ -1469,12 +1489,7 @@ impl Service {
                 "Opening Lecture sources · no audio or captions retained"
             }
             .into()
-        } else if self.capture.is_none()
-            && (!self.writable
-                || self.take_preferences().is_ok_and(|p| {
-                    !p.keep_transcript && !p.keep_audio_tracks && p.mode != "Lecture"
-                }))
-        {
+        } else if self.capture.is_none() && !self.capture_storage_authorized() {
             "Capture unavailable: this recorder requires explicit local storage".into()
         } else {
             self.route_status()
@@ -2028,6 +2043,8 @@ impl Service {
         let mut loss = String::new();
         let mut can_transcribe = false;
         #[cfg(any(test, feature = "workspace-ui"))]
+        let mut speech_setup = None;
+        #[cfg(any(test, feature = "workspace-ui"))]
         let mut session_retry = false;
         if let Some(take) = self.takes.get(&id) {
             title = format!(
@@ -2084,27 +2101,27 @@ impl Service {
                 loss.push_str(" This leaves your Markdown and any unconfirmed Notes delivery text intact.");
             }
             if take.can_export() {
-                if possible_group(&id) != id {
-                    info.push_str(" · Auxiliary source: export its audio independently. Transcription uses the primary source.");
-                } else if self
-                    .catalog
-                    .get(&format!("take-{id}"))
-                    .is_some_and(|job| job.status == JobStatus::Completed)
-                {
+                let completed = self.catalog.get(&format!("take-{id}")).is_some_and(|job| job.status == JobStatus::Completed);
+                let primary = possible_group(&id) == id;
+                #[cfg(any(test, feature = "workspace-ui"))]
+                { session_retry = primary && completed && self.session_retry_available(&id); }
+                #[cfg(not(any(test, feature = "workspace-ui")))]
+                let session_retry = false;
+                if primary && (!completed || session_retry) {
+                    // This checks path metadata only; recovery and Stop never validate or open a model on behalf of the user.
+                    let setup = self.recording_setup(self.settings.speech_engine().as_deref());
+                    can_transcribe = setup.is_none() && self.writable && self.jobs.is_some();
                     #[cfg(any(test, feature = "workspace-ui"))]
-                    { session_retry = self.session_retry_available(&id); }
-                    #[cfg(not(any(test, feature = "workspace-ui")))]
-                    let session_retry = false;
-                    if session_retry {
-                        can_transcribe = self.selection().is_some();
-                        info.push_str(" · No transcript was kept. Transcribe the saved audio for this session only; nothing will be inserted, copied or added to History.");
-                        if !can_transcribe { info.push_str(" Choose a local engine and model first."); }
-                    } else {
-                        info.push_str(" · Transcription completed. This recovery journal is still available for export or explicit discard.");
-                    }
-                } else if self.selection().is_some() {
-                    can_transcribe = true;
-                } else {
+                    { speech_setup = setup; }
+                }
+                if !primary {
+                    info.push_str(" · Auxiliary source: export its audio independently. Transcription uses the primary source.");
+                } else if session_retry {
+                    info.push_str(" · No transcript was kept. Transcribe the saved audio for this session only; nothing will be inserted, copied or added to History.");
+                    if !can_transcribe { info.push_str(" Choose a local engine and model first."); }
+                } else if completed {
+                    info.push_str(" · Transcription completed. This recovery journal is still available for export or explicit discard.");
+                } else if !can_transcribe {
                     info.push_str(" · Check Engine and Models settings to transcribe. Keeping or discarding does not require a model.");
                 }
             }
@@ -2119,6 +2136,8 @@ impl Service {
             can_transcribe,
             #[cfg(any(test, feature = "workspace-ui"))]
             session_retry,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            speech_setup,
             busy,
             deferred,
         });
@@ -2187,6 +2206,12 @@ impl Service {
     }
 
     fn request_stop(&mut self) -> io::Result<()> {
+        if self.capture.is_none() {
+            // Stop can arrive while a queued StartAfterRelease is still in the inbox.
+            self.capture_generation = self.capture_generation.wrapping_add(1);
+            self.publish_capture();
+            return Ok(());
+        }
         if self.stop_tail.is_some() {
             return Ok(());
         }
@@ -2213,6 +2238,8 @@ impl Service {
         let Some((id, handle)) = self.capture.take() else {
             return Ok(());
         };
+        // Retire Start/Stop commands observed against the old input before closing it.
+        self.capture_generation = self.capture_generation.wrapping_add(1);
         #[cfg(all(feature = "workspace-ui", not(test)))]
         if let Some(cancel) = self.start_cue_cancel.take() {
             cancel.cancel();
@@ -2899,36 +2926,37 @@ impl Service {
         if self.capture.is_some() {
             return Ok(());
         }
-        if !self.capture_available() {
+        if !self.can_start() {
             return Err(problem(
                 "Recording is unavailable. Check input, mode and local retention settings.",
             ));
         }
-        // A missing file is actionable setup; probing compatibility or loading weights here would delay capture.
-        let preferences = self.take_preferences();
-        let fallback;
-        let engine = match &preferences {
-            Ok(take) => take.selection.as_ref().map(|s| s.executable.as_path()),
-            Err(_) => {
-                fallback = self.settings.speech_engine();
-                fallback.as_deref()
-            }
-        };
-        if let Some(setup) = self.recording_setup(engine) {
-            #[cfg(any(test, feature = "workspace-ui"))]
-            self.send(Update::RecordingSetupRequired { setup, origin });
-            #[cfg(not(any(test, feature = "workspace-ui")))]
-            self.notice(setup.message());
+        if !self.capture_storage_authorized() {
+            self.require_recording_setup(RecordingSetup::StorageUnavailable, origin);
             return Ok(());
         }
-        let preferences = preferences?;
+        let mut preferences = match self.take_preferences() {
+            Ok(preferences) => preferences,
+            Err(error) => {
+                self.notice(error);
+                self.require_recording_setup(RecordingSetup::AudioRoutes, origin);
+                return Ok(());
+            }
+        };
+        let captions_only = preferences.captions_only();
+        // Check path metadata just once; unknown compatibility is left to the existing asynchronous recognizer.
+        if let Some(setup) = self.recording_setup(preferences.selection.as_ref().map(|s| s.executable.as_path())) {
+            if captions_only {
+                self.require_recording_setup(setup, origin);
+                return Ok(());
+            }
+            preferences.disable_transcription();
+        }
+        let transcribing = preferences.selection.is_some();
         let cue_playback_block = preferences.routes.iter()
             .any(|route| matches!(route, utterlane_desktop::settings::AudioRoute::Playback(_)))
             .then(utterlane_audio_input::cue::PlaybackBlock::begin);
-        if preferences.mode == "Lecture"
-            && !preferences.keep_transcript
-            && !preferences.keep_audio_tracks
-        {
+        if captions_only {
             // Deliberately choose this before creating any ID, journal, route receipt, notebook slot or job. Failure never falls back to saved recording.
             let handle = TransientLecture::start(
                 preferences.native_sources(),
@@ -2952,15 +2980,18 @@ impl Service {
         #[cfg(test)]
         if let Some(capture) = self.fixture_routes.pop_front() {
             self.delivery
-                .started(&id, &self.mode, origin, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
+                .started(&id, &self.mode, origin, transcribing && self.settings.auto_copy, transcribing && self.settings.auto_paste, &self.ui);
             self.active_preferences = Some(preferences);
             self.cue_playback_block = cue_playback_block;
             self.capture_generation = self.capture_generation.wrapping_add(1);
             self.capture = Some((id, capture));
             self.publish_capture();
+            if !transcribing {
+                self.delivery.caption((String::new(), "Transcription unavailable".into()), &self.ui);
+            }
             return Ok(());
         }
-        let planned = if self.mode == "Notes" {
+        let planned = if transcribing && self.mode == "Notes" {
             match self.settings.notes.as_ref() {
                 Some(prefs) => match notes::prepare(self.root(), &id, started, prefs) {
                     Ok(_) => true,
@@ -2979,14 +3010,14 @@ impl Service {
         } else {
             false
         };
-        let stream_requested = cfg!(any(test, feature = "workspace-ui"))
+        let stream_requested = transcribing && cfg!(any(test, feature = "workspace-ui"))
             && self.settings.stream_typing && origin == CaptureOrigin::Shortcut
             && matches!(preferences.mode.as_str(), "Dictation" | "Agentic");
         #[cfg(any(test, feature = "workspace-ui"))]
         let stream_typing = stream_requested && platform_actions::supports_direct_text_input();
         #[cfg(any(test, feature = "workspace-ui"))]
-        let (live_text, committed_segments) = if (origin == CaptureOrigin::Home
-            && matches!(preferences.mode.as_str(), "Dictation" | "Agentic")) || stream_typing
+        let (live_text, committed_segments) = if transcribing && (stream_typing
+            || (origin == CaptureOrigin::Home && matches!(preferences.mode.as_str(), "Dictation" | "Agentic")))
         {
             let (send, receive) = mpsc::channel();
             (Some(send), Some(receive))
@@ -2995,7 +3026,7 @@ impl Service {
         };
         #[cfg(not(any(test, feature = "workspace-ui")))]
         let live_text = None;
-        let model_for_speakers = self.speaker_model.as_ref().filter(|_| preferences.speaker_labels);
+        let model_for_speakers = self.speaker_model.as_ref().filter(|_| transcribing && preferences.speaker_labels);
         let (speaker_capture, speaker_result) = if preferences.retention.text.is_some()
             && preferences.may_reuse_live()
         {
@@ -3027,7 +3058,9 @@ impl Service {
                 {
                     notes::skip(self.root(), &id).map_err(|skip|problem(format!("Microphone start failed: {e}. Could not release the notebook slot for {id}: {skip}")))?;
                 }
-                return Err(e);
+                self.notice(e);
+                self.require_recording_setup(RecordingSetup::StorageUnavailable, origin);
+                return Ok(());
             }
         };
         let speaker_job_eligible = model_for_speakers.is_some() && preferences.retention.text.is_some();
@@ -3037,7 +3070,7 @@ impl Service {
         }
         let delivery = self
             .delivery
-            .started(&id, &self.mode, origin, self.settings.auto_copy, self.settings.auto_paste && !stream_requested, &self.ui);
+            .started(&id, &self.mode, origin, transcribing && self.settings.auto_copy, transcribing && self.settings.auto_paste && !stream_requested, &self.ui);
         #[cfg(any(test, feature = "workspace-ui"))]
         if stream_requested && !stream_typing {
             self.notice("Direct text input is unavailable in this desktop session. Turn off Type while recording to restore the usual delivery settings.");
@@ -3052,7 +3085,7 @@ impl Service {
             }
         }
         let job = format!("take-{id}");
-        if self.release_keys.contains_key(&job) {
+        if transcribing && self.release_keys.contains_key(&job) {
             match delivery {
                 StartedDelivery::Clipboard(bound)
                 | StartedDelivery::CurrentFocus(bound)
@@ -3079,7 +3112,7 @@ impl Service {
                 self.job_speakers
                     .insert(format!("take-{id}"), SpeakerRequest::Automatic { model: model.clone(), live: speaker_result });
             }
-        } else if preferences.speaker_labels {
+        } else if transcribing && preferences.speaker_labels {
             if self.speaker_model.is_none() {
                 self.notice("Speaker labels unavailable: no verified speaker model selected. Recording and plain transcription continue.");
             } else {
@@ -3091,6 +3124,9 @@ impl Service {
         self.capture_generation = self.capture_generation.wrapping_add(1);
         self.capture = Some((id, Capture::Durable(handle)));
         self.publish_capture();
+        if !transcribing {
+            self.delivery.caption((String::new(), "Transcription unavailable".into()), &self.ui);
+        }
         Ok(())
     }
 
@@ -3108,7 +3144,11 @@ impl Service {
             }
             #[cfg(test)]
             Request::FixtureRoute(released, drain, gate) => {
-                self.fixture_routes.push_back(Capture::Fixture(released, drain, gate));
+                self.fixture_routes.push_back(Capture::Fixture(released, drain, gate, None));
+            }
+            #[cfg(test)]
+            Request::FixturePendingRoute(released, drain, ready) => {
+                self.fixture_routes.push_back(Capture::Fixture(released, drain, None, Some(ready)));
             }
             #[cfg(test)]
             Request::FixtureQueueDestination(id) => {

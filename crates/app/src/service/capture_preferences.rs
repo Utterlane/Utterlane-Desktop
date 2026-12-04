@@ -294,6 +294,14 @@ impl std::ops::Deref for TakeSnapshot {
 }
 
 impl TakeSnapshot {
+    pub(super) fn captions_only(&self) -> bool {
+        self.mode == "Lecture" && !self.keep_transcript && !self.keep_audio_tracks
+    }
+
+    pub(super) fn disable_transcription(&mut self) {
+        self.preferences.selection = None;
+    }
+
     fn from_settings(settings: &Settings, mode: &str, devices: &RouteDevices) -> io::Result<Self> {
         let wanted = selected(settings, mode);
         if wanted.is_empty() {

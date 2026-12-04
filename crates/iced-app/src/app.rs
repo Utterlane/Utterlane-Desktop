@@ -102,6 +102,33 @@ mod shutdown_tests {
     }
 
     #[test]
+    fn degraded_capture_keeps_stop_and_shows_nonmodal_status_in_both_themes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        for dark in [false, true] {
+            app.system_dark = dark;
+            let _ = app.service_event(Update::HudLive(String::new(), "Transcription unavailable".into()));
+            let _ = app.service_event(Update::Capture {
+                mode: "Dictation".into(), active: false, can_stop: true, can_start: false,
+                can_edit_notes: false, status: "Opening sources".into(),
+            });
+            assert!(app.recording_started.is_none());
+            assert!(app.workspace.can_stop);
+            assert!(app.recording_setup.is_none());
+            let _ = app.service_event(Update::Capture {
+                mode: "Dictation".into(), active: true, can_stop: true, can_start: false,
+                can_edit_notes: false, status: "Recording · selected sources: Fixture mic".into(),
+            });
+            let body = surfaces::main_body(&app, iced::widget::space().into());
+            assert!(surfaces::surface_words(body).iter().any(|text| text == "Transcription unavailable"));
+            assert!(app.workspace.can_stop);
+            assert!(app.recording_setup.is_none());
+        }
+    }
+
+    #[test]
     fn a_burst_wakes_the_ui_and_drains_in_order_before_disconnect() {
         use iced::futures::{StreamExt, executor::block_on};
         let (wake, signals) = async_mpsc::channel(0);
@@ -446,6 +473,7 @@ pub struct Recovery {
     pub loss: String,
     pub can_transcribe: bool,
     pub session_retry: bool,
+    pub speech_setup: Option<RecordingSetup>,
     pub busy: bool,
     pub deferred: usize,
     pub confirming: Option<String>,
@@ -1008,10 +1036,7 @@ impl App {
             && id == dialog.id
         {
             use iced::widget::{column, container, row, text};
-            let action = match dialog.issue {
-                RecordingSetup::EngineUnavailable => "Open Engine",
-                _ => "Open Models",
-            };
+            let (action, _) = surfaces::recording_setup_action(dialog.issue);
             let close = workspace::named_action_button(
                 RECORDING_SETUP_CANCEL,
                 workspace::standard_button_widget("Cancel", workspace::Look::Command, false),
@@ -1485,6 +1510,10 @@ impl App {
                 self.workspace.can_stop = can_stop;
                 self.workspace.can_start = can_start;
                 self.workspace.capture_status = status;
+                if can_stop && let Some(dialog) = self.recording_setup.take() {
+                    // A distinct Start may succeed through another surface while setup is open.
+                    return window::close(dialog.id);
+                }
             }
             Update::CaptureGeneration(generation) => {
                 if self.capture_generation != generation {
@@ -1703,6 +1732,7 @@ impl App {
                 loss,
                 can_transcribe,
                 session_retry,
+                speech_setup,
                 busy,
                 deferred,
             } => {
@@ -1719,6 +1749,7 @@ impl App {
                     loss,
                     can_transcribe,
                     session_retry,
+                    speech_setup,
                     busy,
                     deferred,
                     confirming,
@@ -1951,6 +1982,7 @@ impl App {
                     Pick::Audio(id) => Request::ExportAudio(
                         id,
                         dialog
+                            .set_title("Save recovered audio")
                             .set_file_name("recovered.wav")
                             .add_filter("WAV", &["wav"])
                             .add_filter("M4A (AAC)", &["m4a"])
@@ -2372,10 +2404,8 @@ impl App {
             Message::Workspace(action) => return self.workspace_action(action),
             Message::OpenRecordingSetup => {
                 if let Some(dialog) = self.recording_setup.take() {
-                    self.prefs.show(match dialog.issue {
-                        RecordingSetup::EngineUnavailable => preferences::Section::Engine,
-                        _ => preferences::Section::Models,
-                    });
+                    let (_, section) = surfaces::recording_setup_action(dialog.issue);
+                    self.prefs.show(section);
                     return window::close(dialog.id).chain(self.open_settings());
                 }
             }
