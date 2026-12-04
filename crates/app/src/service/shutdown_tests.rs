@@ -5,7 +5,7 @@ use utterlane_desktop::recording::{InputFormat, PcmSink};
 // A watchdog for a stuck test, independent of the application's 15-second engine compatibility probe.
 const FIXTURE_WATCHDOG: Duration = Duration::from_secs(30);
 
-fn synthetic_selection(root: &Path) -> (EngineSelection, fs::File) {
+pub(crate) fn synthetic_selection(root: &Path) -> (EngineSelection, fs::File) {
     let owner = fs::File::create(root.join("fixture-owner.lock")).unwrap();
     owner.lock().unwrap();
     let executable = root.join(format!("engine{}", std::env::consts::EXE_SUFFIX));
@@ -33,7 +33,7 @@ fn synthetic_selection(root: &Path) -> (EngineSelection, fs::File) {
     )
 }
 
-fn started_child(model: &Path, events: Option<&Receiver<Update>>) -> Result<fs::File, String> {
+pub(crate) fn started_child(model: &Path, events: Option<&Receiver<Update>>) -> Result<fs::File, String> {
     let deadline = Instant::now() + FIXTURE_WATCHDOG;
     let ready = model.with_extension("ready");
     let mut last_notice = None;

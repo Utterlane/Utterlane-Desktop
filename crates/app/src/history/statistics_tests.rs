@@ -24,6 +24,7 @@ fn both_take_id_generations_use_actual_start_even_when_job_directory_is_newer() 
             source: JobSource::Take(id.into()),
             selection: selection(directory.path()),
             status: JobStatus::Completed,
+            import_cancelled: false,
             retention: None,
             recorded_duration: None,
             one_speaker: false,

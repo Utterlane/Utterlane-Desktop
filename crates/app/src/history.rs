@@ -133,11 +133,47 @@ pub struct WritingStatistics {
 pub(crate) struct Entry {
     pub id: String,
     pub title: String,
+    pub source: Option<HistoryFilter>,
     pub imported: bool,
     pub personal: bool,
     pub seconds: Option<f64>,
     pub day: Option<Day>,
     pub has_audio: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HistoryFilter {
+    #[default]
+    All,
+    Imports,
+    Dictation,
+    Notes,
+    Meeting,
+    Lecture,
+    Agentic,
+}
+
+impl HistoryFilter {
+    pub(crate) fn for_source(source: &JobSource) -> Option<Self> {
+        match source {
+            JobSource::File(_) => Some(Self::Imports),
+            JobSource::Take(id) => Self::for_take(id),
+        }
+    }
+
+    pub(crate) fn for_take(id: &str) -> Option<Self> {
+        // Both generations encode the mode and a numeric start stamp. Arbitrary legacy IDs do not identify a mode.
+        let (mode, stamp) = id.split_once('-')?;
+        stamp.strip_prefix("v2-").unwrap_or(stamp).parse::<u128>().ok()?;
+        match mode {
+            "dictation" => Some(Self::Dictation),
+            "notes" => Some(Self::Notes),
+            "meeting" => Some(Self::Meeting),
+            "lecture" => Some(Self::Lecture),
+            "agentic" => Some(Self::Agentic),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn now() -> u64 {
@@ -247,7 +283,7 @@ pub(crate) enum ReadRequest {
         query: String,
         offset: usize,
         limit: usize,
-        imports_only: bool,
+        filter: HistoryFilter,
         include_audio: bool,
     },
     Statistics(Arc<[Entry]>, Arc<Activity>),
@@ -256,6 +292,7 @@ pub(crate) enum ReadRequest {
         title: String,
         queued: bool,
         session_text: Option<String>,
+        request: Option<u64>,
     },
     Copy(String),
     ExportTrack {
@@ -272,7 +309,7 @@ pub(crate) enum ReadRequest {
 struct Cursor {
     catalog: Weak<[Entry]>,
     query: String,
-    imports_only: bool,
+    filter: HistoryFilter,
     include_audio: bool,
     next_offset: usize,
     next_index: usize,
@@ -301,7 +338,7 @@ impl ReadRequest {
                 query,
                 offset,
                 limit,
-                imports_only,
+                filter,
                 include_audio,
             } => {
                 let query = search_key(&query);
@@ -311,10 +348,10 @@ impl ReadRequest {
                 let mut unavailable = 0;
                 let catalog = Arc::downgrade(&entries);
                 // Resume at the first unread match if this surface is requesting an older page of the same catalog. A new query, jump, or completion safely falls back to the start.
-                let cursor = cache.cursors.iter().find(|c| {
+                let cursor = cache.cursors.iter().rev().find(|c| {
                     c.catalog.ptr_eq(&catalog)
                         && c.query == query
-                        && c.imports_only == imports_only
+                        && c.filter == filter
                         && c.include_audio == include_audio
                         && c.next_offset == offset
                 });
@@ -323,18 +360,20 @@ impl ReadRequest {
                     if stopped.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed) {
                         break;
                     }
-                    if imports_only && !entry.imported {
+                    if filter != HistoryFilter::All && entry.source != Some(filter) {
                         continue;
                     }
                     let text = match store.result(&entry.id) {
                         Ok(Some(result)) if !result.corrected.trim().is_empty() => result.corrected,
-                        Ok(_)
-                            if include_audio
-                                && entry.has_audio
-                                && retention::status(root, &entry.id, now())?
-                                    .is_some_and(|s| !s.audio_tracks.is_empty()) =>
-                        {
-                            String::new()
+                        Ok(_) if include_audio && entry.has_audio => {
+                            match retention::status(root, &entry.id, now()) {
+                                Ok(Some(status)) if !status.audio_tracks.is_empty() => String::new(),
+                                Ok(_) => continue,
+                                Err(_) => {
+                                    unavailable += 1;
+                                    continue;
+                                }
+                            }
                         }
                         Ok(_) => continue,
                         Err(_) => {
@@ -359,7 +398,7 @@ impl ReadRequest {
                         cache.cursors.push_back(Cursor {
                             catalog,
                             query,
-                            imports_only,
+                            filter,
                             include_audio,
                             next_offset: offset + rows.len(),
                             next_index: index,
@@ -442,7 +481,9 @@ impl ReadRequest {
                 let _ = session;
                 Ok(Update::Statistics(totals))
             }
-            Self::Open { id, title, queued, session_text } => {
+            Self::Open { id, title, queued, session_text, request } => {
+                #[cfg(not(any(test, feature = "workspace-ui")))]
+                let _ = request;
                 #[cfg(any(test, feature = "workspace-ui"))]
                 let session_only = session_text.is_some();
                 let (info, text) = if let Some(text) = session_text {
@@ -463,11 +504,14 @@ impl ReadRequest {
                 let original = if id.starts_with("file-") {
                     store.import_reference(&id).ok().flatten().map(|reference| {
                         let available = reference.open_verified().is_ok();
-                        crate::service::OriginalFile { reference, available }
+                        let display_path = reference.path().to_string_lossy().into_owned();
+                        crate::service::OriginalFile { reference, display_path, available }
                     })
                 } else { None };
                 if queued {
                     Ok(Update::QueuedDetail {
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        request_id: request,
                         #[cfg(any(test, feature = "workspace-ui"))]
                         session_only,
                         #[cfg(any(test, feature = "workspace-ui"))]
@@ -479,6 +523,8 @@ impl ReadRequest {
                     })
                 } else {
                     Ok(Update::Detail {
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        request_id: request,
                         #[cfg(any(test, feature = "workspace-ui"))]
                         original,
                         id,
@@ -517,14 +563,14 @@ impl ReadRequest {
 #[cfg(any(test, feature = "workspace-ui"))]
 pub(crate) fn playback_files(
     root: &Path, store: &JobStore, id: &str, track: Option<u16>, cancel: &local_asr::Cancellation,
-) -> io::Result<Vec<crate::service::PlaybackFile>> {
-    use crate::service::PlaybackFile;
+) -> Result<Vec<crate::service::PlaybackFile>, crate::service::PlaybackLoadError> {
+    use crate::service::{PlaybackFile, PlaybackLoadError};
     cancel.check()?;
     if track.is_none() && let Some(reference) = store.import_reference(id)? {
         return Ok(vec![PlaybackFile {
             track: None,
             format: retention::AudioFormat::Wav, // Imports always use the general media decoder.
-            file: reference.open_verified()?,
+            file: reference.open_verified().map_err(|error| PlaybackLoadError::OriginalUnavailable(error.to_string()))?,
             duration: None,
         }]);
     }
@@ -544,7 +590,7 @@ pub(crate) fn playback_files(
         }
     }
     if files.is_empty() {
-        return Err(first_error.unwrap_or_else(|| io::Error::other("Audio was not retained or has expired.")));
+        return Err(first_error.unwrap_or_else(|| io::Error::other("Audio was not retained or has expired.")).into());
     }
     Ok(files)
 }

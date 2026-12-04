@@ -117,7 +117,7 @@ fn finalize(
                     "the last caption has no window completion"
                 );
             }
-            JobProgress::MediaProcessed(_) => {
+            JobProgress::MediaProcessed(_) | JobProgress::Publishing => {
                 panic!("a live take must not use the media import path")
             }
         }

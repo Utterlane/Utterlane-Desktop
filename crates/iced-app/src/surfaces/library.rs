@@ -17,7 +17,10 @@ use iced::{
 };
 use std::borrow::Cow;
 use std::sync::LazyLock;
+use utterlane_controller::service::HistoryFilter;
 use utterlane_desktop::transcription::JobProgress;
+
+pub(crate) const HISTORY_RESULTS: &str = "history-results";
 
 fn strong<'a>(value: impl Into<Cow<'a, str>>, size: f32) -> Text<'a> {
     text(value.into()).size(size).font(Font {
@@ -409,8 +412,10 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
             "No matching recordings."
         } else if picker {
             "No retained transcripts to show."
-        } else if search.imports_only {
+        } else if search.filter == HistoryFilter::Imports {
             "No retained imports to show."
+        } else if search.filter != HistoryFilter::All {
+            "No retained recordings of this type."
         } else {
             "No retained recordings to show."
         }));
@@ -479,8 +484,8 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
             more,
         )
     });
-    let filter = |label, imports| {
-        let selected = search.imports_only == imports;
+    let filter = |label, kind| {
+        let selected = search.filter == kind;
         command(
             if selected {
                 format!("✓ {label}")
@@ -492,7 +497,7 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
             } else {
                 WorkspaceLook::Command
             },
-            Some(Message::Filter(imports)),
+            Some(Message::Filter(kind)),
         )
     };
     let count = search.rows.len();
@@ -514,15 +519,21 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
     let panel = column![
         heading,
         column![strong("Search recordings", 13.), field].spacing(6),
-        row![filter("All", false), filter("Imports", true)]
-            .spacing(8)
-            .wrap(),
+        row![
+            filter("All", HistoryFilter::All),
+            filter("Imports", HistoryFilter::Imports),
+            filter("Dictation", HistoryFilter::Dictation),
+            filter("Notes", HistoryFilter::Notes),
+            filter("Meeting", HistoryFilter::Meeting),
+            filter("Lecture", HistoryFilter::Lecture),
+            filter("Agentic", HistoryFilter::Agentic),
+        ].spacing(8).wrap(),
         list
     ]
     .extend(more)
     .spacing(12);
     document(
-        "history-results",
+        HISTORY_RESULTS,
         column![
             page(
                 "History",
@@ -557,7 +568,7 @@ pub fn imports(app: &App) -> Element<'_, Message> {
         command(
             "View imports in History",
             WorkspaceLook::Command,
-            Some(Message::CompletedImports)
+            Some(Message::ShowHistory(HistoryFilter::Imports))
         )
     ]
     .spacing(8)
@@ -569,11 +580,14 @@ pub fn imports(app: &App) -> Element<'_, Message> {
     ].spacing(12));
     let mut jobs = Column::new().width(Fill).spacing(8);
     let mut count = 0;
+    let mut cancelling = false;
     for (id, name, stage) in &app.queue {
         if id.starts_with("take-") {
             continue;
         }
         count += 1;
+        cancelling |= stage == "Cancelling…";
+        let publishing = stage == "Saving result…" || matches!(app.import_progress.get(id), Some(JobProgress::Publishing));
         let action = if stage.starts_with("Completed") {
             command(
                 "Open result",
@@ -581,22 +595,24 @@ pub fn imports(app: &App) -> Element<'_, Message> {
                 (stage != "Completed · no retained result")
                     .then(|| Message::OpenQueued(id.clone())),
             )
-        } else {
+        } else if !publishing && matches!(stage.as_str(), "Queued" | "Transcribing locally" | "Yielding to live transcription") {
+            command("Cancel", WorkspaceLook::Command, Some(Message::CancelImport(id.clone())))
+        } else if stage.starts_with("Pending") || stage.starts_with("Cancelled") {
             command(
                 "Retry",
                 WorkspaceLook::Command,
-                stage
-                    .starts_with("Pending")
-                    .then(|| Message::Retry(id.clone())),
+                Some(Message::Retry(id.clone())),
             )
+        } else {
+            space().width(0).into()
         };
         let mut description = column![
             strong(name.as_str(), 15.).wrapping(text::Wrapping::WordOrGlyph),
-            muted(queue_stage(stage)).size(13)
+            muted(if publishing { "Saving result…" } else { queue_stage(stage) }).size(13)
         ]
         .width(Fill)
         .spacing(4);
-        if matches!(stage.as_str(), "Transcribing locally" | "Yielding to live transcription") {
+        if !publishing && matches!(stage.as_str(), "Transcribing locally" | "Yielding to live transcription") {
             description = match app.import_progress.get(id) {
                 Some(JobProgress::Decoder(sample)) => {
                     let fraction = sample.completed as f64 / sample.total as f64;
@@ -617,7 +633,7 @@ pub fn imports(app: &App) -> Element<'_, Message> {
                         seconds % 60
                     )).size(12))
                 }
-                None | Some(JobProgress::Caption(_)) => description.push(muted("Progress unavailable").size(12)),
+                None | Some(JobProgress::Caption(_) | JobProgress::Publishing) => description.push(muted("Progress unavailable").size(12)),
             };
         }
         jobs = jobs.push(divider()).push(
@@ -636,7 +652,9 @@ pub fn imports(app: &App) -> Element<'_, Message> {
         ));
     }
     let remaining = app.workspace.imports_remaining;
-    let status = if remaining == 0 {
+    let status = if remaining == 0 && cancelling {
+        "Cancelling…".to_owned()
+    } else if remaining == 0 {
         "Ready".to_owned()
     } else {
         format!("{remaining} remaining")
@@ -809,9 +827,17 @@ pub fn detail(app: &App) -> Element<'_, Message> {
     let Some(d) = &app.detail else {
         return muted("No recording selected.").into();
     };
-    let has_text = !d.text.is_empty();
-    let has_audio = !app.audio_tracks.is_empty();
-    let audio_only = !has_text && (has_audio || d.info == "Audio only · no retained text");
+    let has_text = !d.text.trim().is_empty();
+    let has_tracks = !app.audio_tracks.is_empty();
+    let has_original = d.original.as_ref().is_some_and(|original| original.available);
+    let has_audio = has_tracks || has_original;
+    let inventory_loaded = app.detail_audio.inventory_loaded;
+    let contents = match (has_text, has_audio) {
+        (true, true) => Some("Transcript and audio"),
+        (true, false) if inventory_loaded => Some("Transcript only"),
+        (false, true) => Some("Audio only"),
+        _ => None,
+    };
     let header = column![
         eyebrow("COMPLETED RESULT"),
         row![
@@ -824,17 +850,14 @@ pub fn detail(app: &App) -> Element<'_, Message> {
         .spacing(8),
         muted(d.info.as_str())
     ]
+    .extend(contents.map(chip))
     .spacing(6);
     let mut transcript = column![strong("Transcript", 18.)].spacing(10);
     if has_text {
         transcript = transcript
             .push(crate::workspace::result_transcript(&d.text).map(Message::Workspace));
     } else {
-        transcript = transcript.push(muted(if audio_only {
-            "Audio only. No transcript was retained. Copy, text export and speaker labeling are unavailable."
-        } else {
-            "No transcript text is available to copy, export or label."
-        }));
+        transcript = transcript.push(muted("No transcript text is available to copy, export or label."));
     }
     transcript = transcript.push(
         row![
@@ -882,8 +905,9 @@ pub fn detail(app: &App) -> Element<'_, Message> {
 
     let mut audio = column![strong(if d.original.is_some() { "Original audio file" } else { "Audio" }, 18.)].spacing(8);
     if let Some(original) = &d.original {
-        if let Some(path) = original.reference.path().to_str() {
-            audio = audio.push(crate::workspace::original_path(path).map(Message::Workspace));
+        audio = audio.push(crate::workspace::original_path(&original.display_path).map(Message::Workspace));
+        if original.reference.path().to_str().is_none() {
+            audio = audio.push(muted("Some filename characters could not be displayed exactly. Open original uses the exact verified path."));
         }
         audio = if original.available {
             let path = original.reference.path();
@@ -893,13 +917,24 @@ pub fn detail(app: &App) -> Element<'_, Message> {
         } else {
             audio.push(muted("The original file is missing, changed, or cannot be verified. This is its last known path."))
         };
+        if !app.detail_audio.original_notice.is_empty() {
+            audio = audio.push(muted(&app.detail_audio.original_notice));
+        }
     }
-    if has_audio {
+    if has_tracks {
+        let metadata = &app.detail_audio.metadata;
+        if let Some(primary) = metadata.iter().find(|source| source.ordinal == 0)
+            && !app.audio_tracks.iter().any(|(track, _)| *track == 0)
+        {
+            audio = audio.push(muted(format!("Primary recognition source: {} · audio unavailable", primary.label)));
+        }
         for &(track,format) in &app.audio_tracks {
-            let metadata = app.detail_audio.metadata.iter().find(|source| source.ordinal == track);
-            let label = metadata.map(|source| source.label.clone()).unwrap_or_else(|| format!("Track {} · source name unavailable", u32::from(track) + 1));
+            let source = metadata.iter().find(|source| source.ordinal == track);
+            let label = source.map(|source| source.label.clone()).unwrap_or_else(|| format!("Track {} · source name unavailable", u32::from(track) + 1));
+            let role = if track == 0 && source.is_some() { "Primary recognition source" } else { "Playback source" };
             audio = audio.push(divider())
-                .push(player(app, Source::Track(track), label, metadata.and_then(|source| source.duration)))
+                .push(chip(role))
+                .push(player(app, Source::Track(track), label, source.and_then(|source| source.duration)))
                 .push(command(
                     format!("Save {}…", format.extension().to_ascii_uppercase()),
                     WorkspaceLook::Command,
@@ -907,19 +942,18 @@ pub fn detail(app: &App) -> Element<'_, Message> {
                 ));
         }
         if app.audio_tracks.len() > 1 {
-            let duration = app.detail_audio.metadata.iter().filter(|source| {
-                app.audio_tracks.iter().any(|(ordinal, _)| *ordinal == source.ordinal)
-            }).filter_map(|source| Some(source.offset.checked_add(source.duration?)?)).max();
+            let duration = app.audio_tracks.iter().try_fold(std::time::Duration::ZERO, |latest, (ordinal, _)| {
+                let source = metadata.iter().find(|source| source.ordinal == *ordinal)?;
+                Some(latest.max(source.offset.checked_add(source.duration?)?))
+            });
             audio = audio.push(divider())
                 .push(player(app, Source::All, "All sources".into(), duration));
-            audio = audio.push(muted("Playback mixes these tracks. Recognition for live recordings uses the primary source."));
-            if app.detail_audio.metadata.len() < app.audio_tracks.len() {
-                audio = audio.push(muted("Start times were not saved for every source in this recording."));
+            if duration.is_none() {
+                audio = audio.push(muted("Complete timing was not saved for every track. Playback checks the sources when opened."));
             }
         }
     } else if d.original.is_none() {
-        // Track metadata arrives independently, and a session-only transcript says nothing about whether a History audio copy exists.
-        audio = audio.push(muted("No audio tracks are available for this result."));
+        audio = audio.push(muted(if inventory_loaded { "No audio tracks are available for this result." } else { "Checking for retained audio…" }));
     }
     if !app.detail_audio.notice.is_empty() {
         audio = audio.push(muted(app.detail_audio.notice.as_str()));
@@ -1010,8 +1044,11 @@ fn player(app: &App, source: Source, label: String, hint: Option<std::time::Dura
     use std::time::Duration;
     let active = app.detail_audio.snapshot().filter(|(selection, _)| *selection == source).map(|(_, snapshot)| snapshot);
     let source_info = app.detail_audio.source_info(source);
+    let source_failed = source_info.as_ref().is_some_and(|track| track.error.is_some());
+    let opening = app.detail_audio.opening(source);
     let duration = active.as_ref().map(|state| state.duration).filter(|time| !time.is_zero())
-        .or_else(|| source_info.as_ref().and_then(|track| track.duration)).or(hint);
+        .or_else(|| source_info.as_ref().and_then(|track| track.duration))
+        .or(hint.filter(|_| !source_failed));
     let position = active.as_ref().map_or(Duration::ZERO, |state| state.position);
     let playing = active.as_ref().is_some_and(|state| matches!(state.status, PlaybackStatus::Playing | PlaybackStatus::Buffering));
     let busy = active.as_ref().is_some_and(|state| matches!(state.status, PlaybackStatus::Loading | PlaybackStatus::Buffering));
@@ -1021,7 +1058,7 @@ fn player(app: &App, source: Source, label: String, hint: Option<std::time::Dura
             command(if playing { "Pause" } else { "Play" }, WorkspaceLook::Primary, Some(Message::DetailAudio(
                 if playing { AudioAction::Pause } else { AudioAction::Play(source) },
             ))),
-            command("Stop", WorkspaceLook::Command, active.is_some().then_some(Message::DetailAudio(AudioAction::Stop))),
+            command("Stop", WorkspaceLook::Command, (opening || active.is_some()).then_some(Message::DetailAudio(AudioAction::Stop))),
             muted(format!("{} / {}", playback_time(position), duration.map_or_else(|| "—".into(), playback_time))),
         ].align_y(Center).spacing(8).wrap(),
     ].spacing(6);

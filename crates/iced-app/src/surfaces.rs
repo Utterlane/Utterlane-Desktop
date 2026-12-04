@@ -1,13 +1,13 @@
 use crate::{app::{App, Message, Recovery, Search}, workspace::{Action, Look, action_button, named_action_button, recovery_transcript, standard_button, standard_button_widget}};
 use iced::{Element, Fill, widget::{column, container, row, text}};
 use std::borrow::Cow;
-use utterlane_controller::service::RecordingSetup;
+use utterlane_controller::service::{HistoryFilter, RecordingSetup};
 
 mod library;
 mod dialog_events;
 pub(crate) use dialog_events::ordered_dialog;
 pub use library::{advance_recents, delete_confirmation, detail, imports, note_detail, reveal_recent, search, session_results};
-pub(crate) use library::{DELETE_INVOKER, DELETE_KEEP, DELETE_SCOPE, RECENTS_PANE};
+pub(crate) use library::{DELETE_INVOKER, DELETE_KEEP, DELETE_SCOPE, HISTORY_RESULTS, RECENTS_PANE};
 
 #[cfg(test)]
 mod keyboard_tests;
@@ -63,6 +63,15 @@ pub fn main_body<'a>(app: &'a App, body: Element<'a,Message>) -> Element<'a,Mess
     }
     if r.deferred > 0 {
         top = top.push(command(format!("Review saved recordings ({})",r.deferred), Message::RecoveryReview));
+    }
+    let finishing = app.finishing_count();
+    if finishing > 0 {
+        let summary = if finishing == 1 { "1 recording is finishing".into() } else { format!("{finishing} recordings are finishing") };
+        let mut status = row![text(summary).size(13)].spacing(8).align_y(iced::Center);
+        if app.workspace.page != crate::workspace::Page::History || app.detail.is_some() || app.viewing_session {
+            status = status.push(command("View History", Message::ShowHistory(HistoryFilter::All)));
+        }
+        top = top.push(status.wrap());
     }
     if (!app.session_results.is_empty() || !app.notes_results.is_empty()) && !app.viewing_session && app.detail.is_none() {
         let other = app.session_results.iter().filter(|(id, _)| !id.starts_with("take-notes-")).count();

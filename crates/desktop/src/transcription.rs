@@ -62,9 +62,13 @@ impl EngineSelection {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobSource {
-    File(PathBuf),
+    File(#[serde(with = "import_path")] PathBuf),
     Take(String),
 }
+
+mod import_path;
+mod import_attempt;
+pub use import_attempt::ImportAttempt;
 
 /// File decoding may have an exact decoder total or only a count of audio already processed.
 #[derive(Clone, Eq, PartialEq)]
@@ -72,6 +76,7 @@ pub enum JobProgress {
     Decoder(DecodeProgress),
     MediaProcessed(Duration),
     Caption(String),
+    Publishing,
 }
 
 impl std::fmt::Debug for JobProgress {
@@ -80,6 +85,7 @@ impl std::fmt::Debug for JobProgress {
             Self::Decoder(progress) => formatter.debug_tuple("Decoder").field(progress).finish(),
             Self::MediaProcessed(time) => formatter.debug_tuple("MediaProcessed").field(time).finish(),
             Self::Caption(_) => formatter.write_str("Caption(<redacted>)"),
+            Self::Publishing => formatter.write_str("Publishing"),
         }
     }
 }
@@ -97,6 +103,8 @@ pub struct Job {
     pub source: JobSource,
     pub selection: EngineSelection,
     pub status: JobStatus,
+    /// A pending import explicitly stopped by the user. It can be resumed by an explicit retry of this job.
+    pub import_cancelled: bool,
     /// Effective History policy in the durable job manifest; legacy jobs may have no snapshot.
     pub retention: Option<RetentionPolicy>,
     /// Duration of the verified primary journal prefix used for recognition. Absent for imports and older jobs without timing evidence.
@@ -124,6 +132,8 @@ struct Manifest {
     /// Old manifests have no file identity. Do not assume an external pathname still names the audio originally submitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     import_version: Option<ImportVersion>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    import_cancelled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     primary_timing: Option<RecordedTiming>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -637,6 +647,7 @@ pub struct JobStore {
     root: PathBuf,
     jobs: PathBuf,
     cancellation: Cancellation,
+    import_attempt: Option<ImportAttempt>,
     background_gate: Option<(Arc<AtomicBool>, bool)>,
     speaker_proof: Option<crate::live_speakers::LiveSpeakerProof>,
 }
@@ -661,6 +672,7 @@ impl JobStore {
             root,
             jobs,
             cancellation: Cancellation::default(),
+            import_attempt: None,
             background_gate: None,
             speaker_proof: None,
         })
@@ -669,6 +681,12 @@ impl JobStore {
     /// Bind recognition started through this store and its clones to the owning controller's lifetime. Independent store handles remain independent.
     pub fn with_cancellation(mut self, cancellation: Cancellation) -> Self {
         self.cancellation = cancellation;
+        self
+    }
+
+    pub fn with_import_attempt(mut self, attempt: ImportAttempt) -> Self {
+        self.cancellation = attempt.recognition.clone();
+        self.import_attempt = Some(attempt);
         self
     }
 
@@ -776,6 +794,7 @@ impl JobStore {
                 one_speaker: false,
                 live_coverage: None,
                 import_version: original.version,
+                import_cancelled: false,
                 source: JobSource::File(original.path),
                 selection: selection.clone(),
                 retention,
@@ -888,6 +907,7 @@ impl JobStore {
             selection,
             retention,
             import_version: None,
+            import_cancelled: false,
         };
         match publish(&dir, "job.json", &manifest, false) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -1001,6 +1021,7 @@ impl JobStore {
                 source: manifest.source,
                 selection: manifest.selection,
                 status,
+                import_cancelled: status != JobStatus::Completed && manifest.import_cancelled,
                 retention: manifest.retention,
                 recorded_duration: manifest.primary_timing.and_then(|t| t.duration()),
                 one_speaker: manifest.one_speaker,
@@ -1060,6 +1081,23 @@ impl JobStore {
         Ok(())
     }
 
+    /// Save a user stop or explicit retry under the normal job lock. If completion won, leave the published result untouched.
+    pub fn set_import_cancelled(&self, id: &str, cancelled: bool) -> io::Result<Job> {
+        let dir = self.directory(id)?;
+        let _lock = lock_job(&dir)?;
+        let mut job = self.get(id)?;
+        if !matches!(job.source, JobSource::File(_)) {
+            return Err(invalid("Expected an imported file job."));
+        }
+        if job.status != JobStatus::Completed && job.import_cancelled != cancelled {
+            let mut manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+            manifest.import_cancelled = cancelled;
+            publish(&dir, "job.json", &manifest, true)?;
+            job.import_cancelled = cancelled;
+        }
+        Ok(job)
+    }
+
     pub fn reselect(&self, id: &str, selection: &EngineSelection) -> io::Result<Job> {
         validate_selection(selection)?;
         let dir = self.directory(id)?;
@@ -1107,6 +1145,9 @@ impl JobStore {
         let dir = self.directory(id)?;
         let _lock = lock_job(&dir)?;
         let mut manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+        if manifest.import_cancelled {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "This import was cancelled. Retry it explicitly."));
+        }
         let now = unix_now()?;
         let managed = retention::status_with_consent(&self.root, id, now)?;
         if let Some((selection, _)) = session_model {
@@ -1376,6 +1417,12 @@ impl JobStore {
             recovery_warning,
         };
         if session_model.is_some() { return Ok(result); }
+        if let Some(attempt) = &self.import_attempt {
+            attempt.begin_publication()?;
+            if let Some(observe) = progress {
+                observe(JobProgress::Publishing);
+            }
+        }
         if let Some(version) = damaged {
             replace_damaged_result(&dir, version, &result)?;
         } else if let Some(policy) = manifest.retention {
@@ -2246,6 +2293,7 @@ pub fn run_command(
             let mut existing = jobs.pending_imports()?;
             for file in discovered.files {
                 let queued = match existing.remove(&file) {
+                    Some(job) if job.import_cancelled => Err(invalid("This import was cancelled. Use Retry on the job in the workspace.")),
                     Some(job) => current_selection_for_retry(&jobs, job, settings),
                     None => selection().and_then(|config| {
                         jobs.enqueue_discovered_with_retention(

@@ -1,19 +1,23 @@
 use utterlane_desktop::transcription::ImportReference;
 
+#[derive(Clone, Debug)]
+pub(crate) enum OpenError {
+    Unverified,
+    Launch(String),
+}
+
 /// Reopen the submission, not a path supplied by a button or copied from the displayed label.
-pub(super) async fn open(reference: ImportReference) -> Result<(), String> {
-    let file = reference.open_verified().map_err(|_| {
-        "The original file is no longer available or could not be verified. Reopen the result to refresh its status.".to_owned()
-    })?;
+pub(super) async fn open(reference: ImportReference) -> Result<(), OpenError> {
+    let file = reference.open_verified().map_err(|_| OpenError::Unverified)?;
 
     #[cfg(windows)]
     {
         let launched = open_windows(reference.path().as_os_str());
         drop(file);
         if !launched {
-            return Err(
+            return Err(OpenError::Launch(
                 "Windows could not open the original file in its associated application.".into(),
-            );
+            ));
         }
     }
     #[cfg(target_os = "linux")]
@@ -24,21 +28,21 @@ pub(super) async fn open(reference: ImportReference) -> Result<(), String> {
             .send_file(&file)
             .await
             .and_then(|request| request.response())
-            .map_err(|_| "The desktop portal could not open the original file.".to_owned())?;
+            .map_err(|_| OpenError::Launch("The desktop portal could not open the original file.".into()))?;
     }
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::MetadataExt;
-        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        let metadata = file.metadata().map_err(|e| OpenError::Launch(e.to_string()))?;
         // macOS's file-reference path identifies the object even if the user renames its directory before Launch Services handles the request.
         let file_ref = format!("/.vol/{}/{}", metadata.dev(), metadata.ino());
         let status = std::process::Command::new("/usr/bin/open")
             .arg(file_ref)
             .stderr(std::process::Stdio::null())
             .status()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| OpenError::Launch(e.to_string()))?;
         if !status.success() {
-            return Err("macOS could not open the original file.".into());
+            return Err(OpenError::Launch("macOS could not open the original file.".into()));
         }
     }
     Ok(())

@@ -1,6 +1,6 @@
 use super::{App, Request, playback::{Playback, PlaybackFormat, PlaybackSelection, PlaybackSnapshot, PlaybackSource, PlaybackStatus}};
 use std::time::Duration;
-use utterlane_controller::service::PlaybackFile;
+use utterlane_controller::service::{PlaybackFile, PlaybackLoadError};
 use utterlane_desktop::{retention::AudioFormat, transcription::PlaybackTrack};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,11 +21,13 @@ pub(crate) enum Action {
 #[derive(Default)]
 pub(crate) struct DetailAudio {
     pub(crate) metadata: Vec<PlaybackTrack>,
+    pub(crate) inventory_loaded: bool,
     player: Option<Playback>,
     sources: Vec<Source>,
     loaded_all: bool,
     pending: Option<Preparation>,
     pub(crate) notice: String,
+    pub(crate) original_notice: String,
 }
 
 struct Preparation {
@@ -61,6 +63,10 @@ impl DetailAudio {
         self.pending.is_some() || self.snapshot().is_some_and(|(_, snapshot)| {
             matches!(snapshot.status, PlaybackStatus::Loading | PlaybackStatus::Buffering | PlaybackStatus::Playing)
         })
+    }
+
+    pub(crate) fn opening(&self, source: Source) -> bool {
+        self.pending.as_ref().is_some_and(|pending| pending.source == source)
     }
 
     fn select(&self, source: Source) -> Option<PlaybackSelection> {
@@ -125,12 +131,19 @@ impl App {
         }
     }
 
-    pub(super) fn detail_audio_ready(&mut self, id: &str, request: u64, result: Result<Vec<PlaybackFile>, String>) {
-        let Some(detail) = self.detail.as_ref().filter(|detail| detail.id == id) else { return };
+    pub(super) fn detail_audio_ready(&mut self, id: &str, request: u64, result: Result<Vec<PlaybackFile>, PlaybackLoadError>) {
+        let Some(detail) = self.detail.as_mut().filter(|detail| detail.id == id) else { return };
         let Some(preparation) = self.detail_audio.pending.take_if(|pending| pending.request == request) else { return };
         let files = match result {
             Ok(files) => files,
-            Err(error) => {
+            Err(PlaybackLoadError::OriginalUnavailable(error)) => {
+                if let Some(original) = detail.original.as_mut() {
+                    original.available = false;
+                }
+                self.detail_audio.notice = format!("Could not play the original: {error}");
+                return;
+            }
+            Err(PlaybackLoadError::Other(error)) => {
                 self.detail_audio.notice = format!("Audio unavailable: {error}");
                 return;
             }
