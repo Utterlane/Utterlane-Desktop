@@ -139,6 +139,7 @@ pub enum Request {
     SpeechConfigured {
         result: io::Result<SpeechPaths>,
         model_selection: bool,
+        #[cfg(any(test, feature = "workspace-ui"))]
         pair_checked: bool,
     },
     Vocabulary(String, String),
@@ -1481,6 +1482,7 @@ impl Service {
                 .filter(|path| !matches!(change, SpeechChange::Model) || path.is_file());
             let model = paths.staged_model.as_deref().or(paths.model.as_deref())
                 .filter(|path| !matches!(change, SpeechChange::Engine) || path.is_file());
+            #[cfg(any(test, feature = "workspace-ui"))]
             let pair_checked = engine.is_some() && model.is_some();
             let result = match (engine, model) {
                 (Some(executable), Some(model)) => {
@@ -1493,6 +1495,7 @@ impl Service {
             let _ = tx.send(Request::SpeechConfigured {
                 result: result.map(|_| paths).map_err(io::Error::other),
                 model_selection,
+                #[cfg(any(test, feature = "workspace-ui"))]
                 pair_checked,
             });
         }));
@@ -3885,7 +3888,11 @@ impl Service {
                 model: Some(destination),
                 staged_model: Some(staged),
             }, SpeechChange::Model)?,
-            Request::SpeechConfigured { result, model_selection, pair_checked } => {
+            Request::SpeechConfigured {
+                result, model_selection,
+                #[cfg(any(test, feature = "workspace-ui"))]
+                pair_checked,
+            } => {
                 self.configuring = false;
                 let result = result.and_then(|paths| self.save_speech(paths));
                 #[cfg(any(test, feature = "workspace-ui"))]
@@ -3896,7 +3903,7 @@ impl Service {
                     self.speech_selection_finished(model_selection, result.is_ok());
                 }
                 #[cfg(not(any(test, feature = "workspace-ui")))]
-                let _ = (model_selection, pair_checked);
+                let _ = model_selection;
                 result?;
             }
             Request::Vocabulary(heard, written) => {
