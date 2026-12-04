@@ -55,7 +55,7 @@ fn x11_window(handle: RawWindowHandle) -> io::Result<Window> {
     }
 }
 
-fn connect(window: &(impl HasWindowHandle + ?Sized)) -> io::Result<(RustConnection, Window)> {
+pub(super) fn connect(window: &(impl HasWindowHandle + ?Sized)) -> io::Result<(RustConnection, Window)> {
     let xid = x11_window(window.window_handle().map_err(io::Error::other)?.as_raw())?;
     let display = super::display()?;
     let (connection, _) = x11rb::connect(Some(&display)).map_err(io::Error::other)?;

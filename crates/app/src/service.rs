@@ -421,7 +421,8 @@ fn problem(msg: impl Into<String>) -> io::Error {
     io::Error::other(msg.into())
 }
 
-fn save_text_file(destination: &Path, text: &str) -> io::Result<()> {
+/// Save an explicit export without replacing an existing file.
+pub fn save_text_file(destination: &Path, text: &str) -> io::Result<()> {
     use std::io::Write;
     let parent = destination.parent().ok_or_else(|| problem("Select a local destination."))?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;

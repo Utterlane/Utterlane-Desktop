@@ -4,8 +4,8 @@ use std::borrow::Cow;
 use utterlane_controller::service::RecordingSetup;
 
 mod library;
-pub use library::{advance_recents, delete_confirmation, detail, focus_recents, imports, note_detail, search, session_results};
-pub(crate) use library::{DELETE_INVOKER, DELETE_KEEP, DELETE_SCOPE};
+pub use library::{advance_recents, delete_confirmation, detail, imports, note_detail, reveal_recent, search, session_results};
+pub(crate) use library::{DELETE_INVOKER, DELETE_KEEP, DELETE_SCOPE, RECENTS_PANE};
 
 #[cfg(test)]
 mod keyboard_tests;

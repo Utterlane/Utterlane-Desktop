@@ -517,7 +517,7 @@ pub enum Message {
     RecentsScrolled(window::Id, bool),
     RecentsAdvanced(window::Id, Option<bool>),
     Filter(bool),
-    Recent(bool, String),
+    Recent(Option<window::Id>, String),
     Closed(window::Id),
     DismissReminder,
     StopReminder,
@@ -544,6 +544,8 @@ pub enum Message {
     DiagnosticResult(Result<Option<&'static str>, String>),
     CloseDetail,
     PickRecents,
+    #[cfg(any(windows, target_os = "linux"))]
+    HudRecentsAnchor(window::Id, Option<PointerAnchor>),
     HudEvent(window::Id, hud::Event),
     HideHud,
     HudShown(window::Id, Result<(), String>),
@@ -567,6 +569,7 @@ pub enum Message {
     SessionResults(bool),
     CopyDetail,
     SaveDetail,
+    TranscriptSaved(Option<Result<(), String>>),
     ConfirmDeleteTranscript(String),
     CancelDeleteTranscript,
     DeleteTranscript(String),
@@ -680,6 +683,7 @@ pub struct Search {
     pub unavailable: usize,
     pub first_older: Option<usize>,
     pub recents_hidden_rows: Option<bool>,
+    pub selected: Option<String>,
     pending: Option<u64>,
     append: bool,
 }
@@ -687,6 +691,19 @@ pub struct Search {
 impl Search {
     pub fn loading(&self) -> bool {
         self.pending.is_some()
+    }
+
+    fn move_selection(&mut self, up: bool) -> Option<usize> {
+        let current = self.selected.as_ref().and_then(|id| self.rows.iter().position(|row| row.0 == *id));
+        let last = self.rows.len().checked_sub(1)?;
+        let next = match (current, up) {
+            (Some(index), true) => index.saturating_sub(1),
+            (Some(index), false) => (index + 1).min(last),
+            (None, true) => last,
+            (None, false) => 0,
+        };
+        self.selected = Some(self.rows[next].0.clone());
+        Some(next)
     }
 
     /// Only move keyboard focus for a page the user explicitly requested. A newer search can replace a request while its worker is reading an old result.
@@ -700,6 +717,7 @@ impl Search {
         }
         self.first_older = (self.append && !rows.is_empty()).then_some(self.rows.len());
         self.rows.extend(rows);
+        self.selected = self.selected.take().filter(|id| self.rows.iter().any(|row| row.0 == *id));
         self.has_more = has_more;
         self.unavailable = unavailable;
         self.recents_hidden_rows = None;
@@ -739,6 +757,7 @@ pub struct Detail {
     pub can_retry_archive: bool,
     pub original: Option<service::OriginalFile>,
     pub session_only: bool,
+    pub delivery_fallback: bool,
 }
 
 enum ModelAction {
@@ -802,6 +821,7 @@ pub struct App {
     recording_setup: Option<RecordingSetupDialog>,
     picker: Option<window::Id>,
     picker_global: bool,
+    picker_focused: bool,
     after_close: Option<(window::Id, String)>,
     deliver_result: Option<(u64, String)>,
     inserting: bool,
@@ -855,6 +875,40 @@ pub struct App {
 #[cfg(test)]
 mod recent_picker_tests {
     use super::*;
+    use keyboard::{Modifiers, key::Named};
+
+    fn ready_picker(app: &mut App) -> window::Id {
+        let _ = app.open_picker(true, None);
+        let id = app.picker.unwrap();
+        let _ = app.update(Message::HudEvent(id, hud::Event::Keyboard(true)));
+        app.recents.pending = None;
+        app.recents.rows = ["recent", "older", "oldest"].map(|id| {
+            (id.into(), "Same title".into(), "Same preview".into())
+        }).into();
+        id
+    }
+
+    #[test]
+    fn arrows_only_select_and_enter_accepts_the_selected_id_after_reordering() {
+        let blocked = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let id = ready_picker(&mut app);
+        let press = |key, mods| Message::Key(id, keyboard::Key::Named(key), mods, Instant::now());
+        let _ = app.update(press(Named::Enter, Modifiers::empty()));
+        assert_eq!(app.picker, Some(id));
+        for key in [Named::ArrowDown, Named::ArrowDown, Named::ArrowDown, Named::ArrowUp] {
+            let _ = app.update(press(key, Modifiers::empty()));
+        }
+        assert_eq!(app.picker, Some(id));
+        assert!(app.after_close.is_none(), "focusing or selecting must not deliver");
+        app.recents.rows.swap(0, 1);
+        let _ = app.update(press(Named::Enter, Modifiers::SHIFT));
+        assert_eq!(app.picker, Some(id));
+        let _ = app.update(press(Named::Enter, Modifiers::empty()));
+        assert_eq!(app.after_close, Some((id, "older".into())));
+    }
 
     #[test]
     fn losing_picker_focus_closes_only_the_picker_without_delivering() {
@@ -866,15 +920,52 @@ mod recent_picker_tests {
             startup: false,
             help: false,
         });
-        let _ = app.open_picker(true, None);
-        let picker = app.picker.unwrap();
+        let picker = ready_picker(&mut app);
         let _ = app.update(Message::HudEvent(app.main, hud::Event::Keyboard(false)));
         assert_eq!(app.picker, Some(picker));
 
         let _ = app.update(Message::HudEvent(picker, hud::Event::Keyboard(false)));
+        let _ = app.update(Message::Key(picker, keyboard::Key::Named(Named::Enter), Modifiers::empty(), Instant::now()));
         assert_eq!(app.picker, None);
         assert!(app.recents.pending.is_none());
         assert!(app.after_close.is_none() && app.deliver_result.is_none());
+    }
+
+    #[test]
+    fn query_change_and_old_window_activations_cannot_deliver() {
+        let blocked = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let first = ready_picker(&mut app);
+        let _ = app.update(Message::Key(first, keyboard::Key::Named(Named::ArrowDown), Modifiers::empty(), Instant::now()));
+        let _ = app.update(Message::Search(true, "no matches yet".into()));
+        let _ = app.update(Message::Recent(Some(first), "recent".into()));
+        let _ = app.update(Message::Key(first, keyboard::Key::Named(Named::Enter), Modifiers::empty(), Instant::now()));
+        assert!(app.after_close.is_none());
+        let _ = app.update(Message::Escape(first, Instant::now()));
+        let now = ready_picker(&mut app);
+        let _ = app.update(Message::Recent(Some(first), "recent".into()));
+        assert_eq!(app.picker, Some(now));
+        assert!(app.after_close.is_none());
+    }
+
+    #[test]
+    fn either_delivery_failure_keeps_the_exact_snapshot_for_copy_and_save() {
+        use platform_actions::{Fallback, Insertion};
+        let blocked = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        for failure in [Fallback::ClipboardUnavailable, Fallback::InputBlocked] {
+            let transcript = "Unabridged\n\nDeuxième ligne 🖊";
+            let _ = app.update(Message::InsertionFinished("selected".into(), transcript.into(), Insertion::Fallback(failure)));
+            let detail = app.detail.as_ref().unwrap();
+            assert!(detail.delivery_fallback);
+            assert_eq!(detail.text, transcript);
+            assert!(app.update(Message::CopyDetail).units() > 0);
+            assert!(app.update(Message::SaveDetail).units() > 0);
+        }
     }
 }
 
@@ -1055,6 +1146,7 @@ impl App {
                 recording_setup: None,
                 picker: None,
                 picker_global: false,
+                picker_focused: false,
                 after_close: None,
                 deliver_result: None,
                 inserting: false,
@@ -1215,13 +1307,17 @@ impl App {
             window::close_events().map(Message::Closed),
             window::resize_events().map(|(id, size)| Message::Resize(id, size)),
             iced::system::theme_changes().map(Message::Theme),
-            iced::event::listen_with(|event, _, id| match event {
+            iced::event::listen_with(|event, status, id| match event {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape),
                     repeat: false,
                     modifiers,
                     ..
                 }) if modifiers.is_empty() => Some(Message::Escape(id, std::time::Instant::now())),
+                iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                    ..
+                }) if status == iced::event::Status::Captured => None,
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key,
                     modifiers,
@@ -1342,6 +1438,7 @@ impl App {
         search.append = more;
         if !more {
             search.rows.clear();
+            search.selected = None;
             search.first_older = None;
             search.has_more = false;
             search.recents_hidden_rows = None;
@@ -1517,6 +1614,7 @@ impl App {
             return Task::none();
         }
         self.picker_global = global;
+        self.picker_focused = false;
         self.recents = Search::default();
         self.refresh_search(true, false);
         let (id, open) = window::open(window::Settings {
@@ -1530,19 +1628,41 @@ impl App {
         });
         self.picker = Some(id);
         open.then(move |_| {
-            let placement = if let Some(anchor) = pointer {
-                window::run(id, move |w| {
-                    platform_actions::place_picker(w, anchor, RECENTS_WIDTH, RECENTS_HEIGHT)
-                })
-                .map(|result| match result {
-                    Ok(()) => Message::Idle,
-                    Err(e) => Message::Error(format!("Picker opened at its default position: {e}")),
-                })
-            } else {
-                Task::none()
-            };
-            Task::batch([placement, iced::widget::operation::focus("recent-search")])
+            let placement = pointer.map_or_else(Task::none, |anchor| Self::place_recents(id, anchor));
+            Task::batch([placement, workspace::focus_in(surfaces::RECENTS_PANE, "recent-search")])
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn place_recents(id: window::Id, anchor: PointerAnchor) -> Task<Message> {
+        // On native X11 these are root pixels; ask the toolkit to move the managed window in its logical coordinates. A Wayland session supplies no native X11 anchor.
+        window::scale_factor(id).then(move |scale| {
+            let pixels = |logical| (logical as f32 * scale).ceil() as u32;
+            let Some((x, y, w, h)) = anchor.placement(pixels(RECENTS_WIDTH), pixels(RECENTS_HEIGHT)) else {
+                return Task::none();
+            };
+            window::resize(id, Size::new(w as f32 / scale, h as f32 / scale))
+                .chain(window::move_to(id, iced::Point::new(x as f32 / scale, y as f32 / scale)))
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn place_recents(id: window::Id, anchor: PointerAnchor) -> Task<Message> {
+        window::run(id, move |w| platform_actions::place_picker(w, anchor, RECENTS_WIDTH, RECENTS_HEIGHT))
+            .map(|result| match result {
+                Ok(()) => Message::Idle,
+                Err(e) => Message::Error(format!("Picker opened at its default position: {e}")),
+            })
+    }
+
+    fn accept_recent(&mut self, picker: window::Id, id: String) -> Task<Message> {
+        if self.picker != Some(picker) || !self.picker_focused || self.quitting
+            || !self.recents.rows.iter().any(|row| row.0 == id)
+        {
+            return Task::none();
+        }
+        self.after_close = Some((picker, id));
+        self.close(picker)
     }
     fn restore(&mut self) -> Task<Message> {
         self.main_hidden = false;
@@ -1619,6 +1739,7 @@ impl App {
             return window::close(id).chain(self.restore_invoker(invoker));
         } else if self.picker == Some(id) {
             self.picker = None;
+            self.picker_focused = false;
             if let Some(serial) = self.recents.pending.take() {
                 self.send(Request::CancelSearch(serial));
             }
@@ -1889,10 +2010,15 @@ impl App {
                 let picker = self.recents.pending == Some(request_id);
                 let search = if picker { &mut self.recents } else { &mut self.history };
                 if search.finish_page(request_id, rows, has_more, unavailable)
-                    && (picker && self.picker.is_some() || !picker && self.workspace.page == Page::History)
+                    && (picker && self.picker.is_some() && self.recents.selected.is_none()
+                        || !picker && self.workspace.page == Page::History)
                 {
-                    let id = if picker { "recents-first-older" } else { "history-first-older" };
-                    return iced::widget::operation::focus(id).chain(workspace::reveal_focus());
+                    let (scope, id) = if picker {
+                        (surfaces::RECENTS_PANE, "recents-first-older")
+                    } else {
+                        (workspace::FOCUS_SCOPE, "history-first-older")
+                    };
+                    return workspace::focus_in(scope, id);
                 }
             }
             Update::PickedTranscript {
@@ -1900,7 +2026,7 @@ impl App {
                 id,
                 result,
             } => {
-                if self
+                if !self.quitting && self
                     .deliver_result
                     .as_ref()
                     .is_some_and(|(serial, job)| *serial == request_id && job == &id)
@@ -1913,10 +2039,17 @@ impl App {
                             return self.restore();
                         }
                     };
+                    let paste = self.picker_global;
                     self.inserting = true;
                     return Task::perform(
                         async move {
-                            let result = platform_actions::paste_text(&text);
+                            let result = if paste {
+                                platform_actions::paste_text(&text)
+                            } else if platform_actions::copy_text(&text).is_ok() {
+                                platform_actions::Insertion::Submitted
+                            } else {
+                                platform_actions::Insertion::Fallback(platform_actions::Fallback::ClipboardUnavailable)
+                            };
                             (id, text, result)
                         },
                         |(id, text, result)| Message::InsertionFinished(id, text, result),
@@ -1942,6 +2075,7 @@ impl App {
                     text,
                     queued: false,
                     session_only: false,
+                    delivery_fallback: false,
                     can_retry_archive: false,
                 });
                 // The History worker sends saved Meeting labels after the independently usable plain text.
@@ -1969,6 +2103,7 @@ impl App {
                     text,
                     queued: true,
                     session_only,
+                    delivery_fallback: false,
                     can_retry_archive: false,
                 });
             }
@@ -2148,7 +2283,7 @@ impl App {
             }
             Intent::ToggleRecording => self.send(Request::Toggle),
             Intent::Notes => self.send(Request::Notes),
-            Intent::Recents => return self.open_picker(true, None),
+            Intent::Recents => return self.open_picker(true, platform_actions::pointer_anchor().ok()),
             Intent::TrayUnavailable => {
                 self.workspace.can_tray = false;
                 self.platform_notice = "Tray unavailable. Use the workspace controls.".into();
@@ -2611,6 +2746,9 @@ impl App {
             }
             Message::InsertionFinished(id, text, result) => {
                 self.inserting = false;
+                if self.quitting {
+                    return Task::none();
+                }
                 self.workspace.notice=match result {
                     platform_actions::Insertion::Submitted => return Task::none(),
                     platform_actions::Insertion::Unconfirmed => "The paste shortcut may have been partly sent. Check the focused field before pasting manually.",
@@ -2619,9 +2757,10 @@ impl App {
                 }.into();
                 self.detail = Some(Detail {
                     original: None,
-                    id: id.clone(),
+                    id,
                     title: "Recent transcript".into(),
                     session_only: false,
+                    delivery_fallback: true,
                     info: "Local transcript".into(),
                     text,
                     queued: false,
@@ -2631,7 +2770,9 @@ impl App {
                 self.audio_tracks.clear();
                 self.detail_audio = Default::default();
                 self.delete_confirmation = None;
-                self.send(Request::Open(id));
+                self.note_detail = None;
+                self.opening_note = None;
+                self.viewing_session = false;
                 return self.restore();
             }
             Message::SpeakerRestored(result) => {
@@ -2675,6 +2816,31 @@ impl App {
                 return self.open_settings(invoker);
             }
             Message::Key(id, key, mods, at) => {
+                if self.picker == Some(id) && self.picker_focused && mods.is_empty() {
+                    match key {
+                        keyboard::Key::Named(keyboard::key::Named::ArrowUp | keyboard::key::Named::ArrowDown) => {
+                            let up = key == keyboard::Key::Named(keyboard::key::Named::ArrowUp);
+                            let previous = self.recents.selected.clone();
+                            if let Some(index) = self.recents.move_selection(up) {
+                                if !up && previous == self.recents.selected
+                                    && self.recents.has_more && !self.recents.loading()
+                                {
+                                    self.refresh_search(true, true);
+                                }
+                                return workspace::focus_in(surfaces::RECENTS_PANE, "recent-search")
+                                    .chain(surfaces::reveal_recent(index));
+                            }
+                            return Task::none();
+                        }
+                        keyboard::Key::Named(keyboard::key::Named::Enter) => {
+                            if let Some(selected) = self.recents.selected.clone() {
+                                return self.accept_recent(id, selected);
+                            }
+                            return Task::none();
+                        }
+                        _ => {}
+                    }
+                }
                 if mods.is_empty()
                     && (id == self.main || self.hud == Some(id))
                     && self.prefs.discard_key() != utterlane_desktop::settings::DiscardKey::Escape
@@ -2694,7 +2860,7 @@ impl App {
                         return workspace::cycle_focus(RECORDING_SETUP_SCOPE, mods.shift());
                     }
                     if self.picker == Some(id) {
-                        return surfaces::focus_recents(mods.shift()).chain(workspace::reveal_focus());
+                        return workspace::cycle_focus(surfaces::RECENTS_PANE, mods.shift());
                     }
                     if self.settings == Some(id) {
                         return workspace::cycle_focus(self.prefs.focus_scope(), mods.shift());
@@ -2912,17 +3078,9 @@ impl App {
             }
             Message::ImportFolder => return self.pick(Pick::ImportFolder),
             Message::SkippedImportPage(page) => self.skipped_import_page = page,
-            Message::Recent(in_picker, id) => {
-                if in_picker {
-                    let Some(picker) = self.picker else {
-                        return Task::none();
-                    };
-                    if self.picker_global {
-                        self.after_close = Some((picker, id));
-                    } else {
-                        self.send(Request::Copy(id));
-                    }
-                    return self.close(picker);
+            Message::Recent(picker, id) => {
+                if let Some(picker) = picker {
+                    return self.accept_recent(picker, id);
                 }
                 self.send(Request::Open(id));
             }
@@ -3082,11 +3240,26 @@ impl App {
                 }
             }
             Message::PickRecents => {
-                let anchor = platform_actions::pointer_anchor().ok();
-                return self.open_picker(false, anchor);
+                #[cfg(any(windows, target_os = "linux"))]
+                if let Some(id) = self.hud {
+                    return window::scale_factor(id).then(move |scale| {
+                        window::run(id, move |w| platform_actions::hud_picker_anchor(w, RECENTS_HEIGHT, scale).ok())
+                            .map(move |anchor| Message::HudRecentsAnchor(id, anchor))
+                    });
+                }
+                return self.open_picker(false, platform_actions::pointer_anchor().ok());
+            }
+            #[cfg(any(windows, target_os = "linux"))]
+            Message::HudRecentsAnchor(id, anchor) => {
+                if self.hud == Some(id) {
+                    return self.open_picker(false, anchor.or_else(|| platform_actions::pointer_anchor().ok()));
+                }
             }
             Message::HudEvent(id, hud::Event::Keyboard(false)) if self.picker == Some(id) => {
                 return self.close(id);
+            }
+            Message::HudEvent(id, hud::Event::Keyboard(true)) if self.picker == Some(id) => {
+                self.picker_focused = true;
             }
             Message::HudEvent(id,event) => return self.hud_event(id,event),
             Message::HideHud => {
@@ -3192,6 +3365,9 @@ impl App {
             }
             Message::CopyDetail => {
                 if let Some(d) = &self.detail {
+                    if d.delivery_fallback {
+                        return Task::done(Message::CopyText(d.text.clone()));
+                    }
                     self.send(if d.queued {
                         Request::CopyQueued(d.id.clone())
                     } else {
@@ -3201,6 +3377,19 @@ impl App {
             }
             Message::SaveDetail => {
                 if let Some(d) = &self.detail {
+                    if d.delivery_fallback {
+                        let text = d.text.clone();
+                        return window::run(self.main, |parent| rfd::AsyncFileDialog::new()
+                            .set_parent(parent)
+                            .set_file_name("transcript.txt"))
+                            .then(move |dialog| {
+                                let text = text.clone();
+                                Task::perform(async move {
+                                    let file = dialog.save_file().await?;
+                                    Some(service::save_text_file(file.path(), &text).map_err(|error| error.to_string()))
+                                }, |result| Message::TranscriptSaved(result))
+                            });
+                    }
                     return self.pick(Pick::Text {
                         id: d.id.clone(),
                         queued: d.queued,
@@ -3214,6 +3403,14 @@ impl App {
                 self.prefs
                     .record_failure(preferences::DiagnosticFailure::Application);
                 self.workspace.notice = error;
+            }
+            Message::TranscriptSaved(result) => {
+                if let Some(result) = result {
+                    self.workspace.notice = match result {
+                        Ok(()) => "Transcript saved.".into(),
+                        Err(error) => format!("Could not save the transcript: {error}. The text is still available."),
+                    };
+                }
             }
             Message::LabelSpeakers(id) => {
                 if !self.quitting && self.detail.as_ref().is_some_and(|d| d.id == id && !d.session_only)

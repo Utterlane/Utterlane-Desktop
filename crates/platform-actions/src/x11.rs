@@ -142,6 +142,21 @@ pub fn pointer_anchor() -> io::Result<PointerAnchor> {
     Err(io::Error::other("Pointer screen unavailable"))
 }
 
+#[cfg(target_os = "linux")]
+pub fn hud_picker_anchor(window: &(impl raw_window_handle::HasWindowHandle + ?Sized), height: u32, scale: f32) -> io::Result<PointerAnchor> {
+    let (conn, id) = hud::connect(window)?;
+    let geometry = conn.get_geometry(id).map_err(io::Error::other)?.reply().map_err(io::Error::other)?;
+    let point = conn.translate_coordinates(id, geometry.root, 0, 0)
+        .map_err(io::Error::other)?.reply().map_err(io::Error::other)?;
+    let left = i32::from(point.dst_x);
+    let top = i32::from(point.dst_y);
+    let bottom = top + i32::from(geometry.height);
+    let x = i16::try_from(left + i32::from(geometry.width) / 2).map_err(io::Error::other)?;
+    let y = i16::try_from(top + i32::from(geometry.height) / 2).map_err(io::Error::other)?;
+    let to_pixels = |logical| (logical as f32 * scale).ceil() as i32;
+    Ok(anchor_for(&conn, geometry.root, (x, y))?.adjacent_to(left, top, bottom, to_pixels(8), to_pixels(height)))
+}
+
 fn anchor_for(
     conn: &impl Connection,
     root: Window,

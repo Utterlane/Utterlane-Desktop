@@ -201,6 +201,21 @@ struct Panel {
 pub struct MacHudPanel(Rc<Panel>);
 
 impl MacHudPanel {
+    pub fn picker_anchor(&self, height: u32) -> io::Result<crate::PointerAnchor> {
+        let (_, primary_top) = super::displays()?;
+        let screen = self.0.window.screen().ok_or_else(|| io::Error::other("HUD monitor unavailable"))?;
+        let frame = self.0.window.frame();
+        let scale = screen.backingScaleFactor();
+        let pixels = |points: f64| (points * scale).ceil() as i32;
+        Ok(super::anchor_for(&screen, primary_top, frame.origin).adjacent_to(
+            pixels(frame.origin.x),
+            pixels(primary_top - frame.origin.y - frame.size.height),
+            pixels(primary_top - frame.origin.y),
+            pixels(8.),
+            pixels(f64::from(height)),
+        ))
+    }
+
     pub fn new(actions: Sender<HudAction>, modes: &'static [&'static str]) -> io::Result<Self> {
         let mtm = main_thread()?;
         if !NSApplication::sharedApplication(mtm).isRunning() {

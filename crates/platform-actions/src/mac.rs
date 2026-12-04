@@ -207,16 +207,20 @@ pub fn pointer_anchor() -> io::Result<PointerAnchor> {
     let p = NSEvent::mouseLocation();
     let screen =
         screen_at(&screens, p).ok_or_else(|| io::Error::other("Pointer monitor unavailable"))?;
-    let [left, top, right, bottom] = work_area(&screen, primary_top);
+    Ok(anchor_for(&screen, primary_top, p))
+}
+
+fn anchor_for(screen: &NSScreen, primary_top: f64, p: NSPoint) -> PointerAnchor {
+    let [left, top, right, bottom] = work_area(screen, primary_top);
     let scale = screen.backingScaleFactor();
-    Ok(PointerAnchor {
+    PointerAnchor {
         x: (p.x * scale).floor() as i32,
         y: ((primary_top - p.y) * scale).floor() as i32,
         left,
         top,
         right,
         bottom,
-    })
+    }
 }
 
 /// Position the window containing this Iced view. Setting a frame does not order the window forward or make it key.

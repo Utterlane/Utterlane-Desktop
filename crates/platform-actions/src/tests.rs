@@ -132,3 +132,12 @@ fn appkit_retina_popup_flips_about_the_primary_display_after_fitting_on_the_poin
     );
     assert_eq!(anchor.appkit_frame(0.0, 900.0, 440, 360), None);
 }
+#[test]
+fn picker_next_to_hud_uses_free_space_without_crossing_the_work_area() {
+    let work_area = PointerAnchor { x: -800, y: 450, left: -1000, top: 40, right: -200, bottom: 640 };
+    let below = work_area.adjacent_to(-910, 100, 145, 8, 340);
+    assert_eq!(below.placement(416, 340), Some((-910, 153, 416, 340)));
+    let above = work_area.adjacent_to(-380, 520, 565, 8, 340);
+    assert_eq!(above.placement(416, 340), Some((-616, 172, 416, 340)));
+    assert_eq!(above.placement(1000, 1000), Some((-1000, 40, 800, 600)));
+}

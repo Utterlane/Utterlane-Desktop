@@ -13,7 +13,7 @@ pub use pointer::PointerAnchor;
 mod win;
 #[cfg(windows)]
 pub use win::{
-    HudKeyboardFocus, PlatformActions, begin_hud_keyboard_control, configure_hud, hud_work_area,
+    HudKeyboardFocus, PlatformActions, begin_hud_keyboard_control, configure_hud, hud_picker_anchor, hud_work_area,
     place_picker, pointer_anchor, show_hud,
 };
 #[cfg(windows)]
@@ -43,7 +43,7 @@ mod x11;
 pub use linux::PlatformActions;
 #[cfg(target_os = "linux")]
 pub use x11::{
-    HudKeyboardFocus, begin_hud_keyboard_control, configure_hud, pointer_anchor, show_hud,
+    HudKeyboardFocus, begin_hud_keyboard_control, configure_hud, hud_picker_anchor, pointer_anchor, show_hud,
 };
 #[cfg(target_os = "linux")]
 use x11 as native;

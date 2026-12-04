@@ -186,7 +186,12 @@ impl App {
                         hud.panel.handoff();
                     }
                     tasks.push(match action {
-                        HudAction::Recents => self.open_picker(false, None),
+                        HudAction::Recents => {
+                            let anchor = self.mac_hud.as_ref()
+                                .and_then(|hud| hud.panel.picker_anchor(super::RECENTS_HEIGHT).ok())
+                                .or_else(|| platform_actions::pointer_anchor().ok());
+                            self.open_picker(false, anchor)
+                        }
                         HudAction::Settings => self.open_settings(None),
                         _ => self.restore(),
                     });

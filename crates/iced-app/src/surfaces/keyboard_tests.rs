@@ -337,12 +337,13 @@ fn picker_tab_then_enter_delivers_only_the_explicitly_activated_result() {
     search_state
         .rows
         .push(("file-4".into(), "Title".into(), "Preview".into()));
-    let mut surface = Surface::new(search(&search_state, Some((iced::window::Id::unique(), false))));
+    let picker = iced::window::Id::unique();
+    let mut surface = Surface::new(search(&search_state, Some((picker, false))));
     surface.focus(operation::focusable::focus("recent-search".into()));
     surface.focus(operation::focusable::focus_next()); // Result.
     assert!(surface.press(Named::Enter, true).is_empty());
     assert!(
-        matches!(surface.press(Named::Enter, false).as_slice(), [Message::Recent(true, id)] if id == "file-4")
+        matches!(surface.press(Named::Enter, false).as_slice(), [Message::Recent(Some(window), id)] if *window == picker && id == "file-4")
     );
 }
 
@@ -432,11 +433,12 @@ fn history_and_picker_can_focus_the_first_new_match_by_id_without_delivering_it(
             })
             .collect();
         state.first_older = Some(2);
-        let mut surface = Surface::new(search(&state, picker.then(|| (iced::window::Id::unique(), false))));
+        let window = picker.then(iced::window::Id::unique);
+        let mut surface = Surface::new(search(&state, window.map(|id| (id, false))));
         surface.focus(operation::focusable::focus(target.into()));
         assert!(matches!(
             surface.press(Named::Enter, false).as_slice(),
-            [Message::Recent(surface, id)] if *surface == picker && id == "file-2"
+            [Message::Recent(surface, id)] if *surface == window && id == "file-2"
         ));
     }
 }
