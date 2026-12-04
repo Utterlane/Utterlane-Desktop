@@ -30,7 +30,11 @@ pub(super) fn viewport<'a, M: 'a>(
 }
 
 pub(super) fn read_only<'a, M: 'a>(value: &'a str, height: f32) -> Element<'a, M> {
-    bordered(viewport(value, "", SCROLL_ID, height))
+    read_only_in(value, SCROLL_ID, height)
+}
+
+pub(super) fn read_only_in<'a, M: 'a>(value: &'a str, viewport_id: &'static str, height: f32) -> Element<'a, M> {
+    bordered(viewport(value, "", viewport_id, height))
 }
 
 pub(super) fn controlled<'a, M: 'a>(

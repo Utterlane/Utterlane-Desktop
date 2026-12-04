@@ -1,11 +1,23 @@
 use std::collections::BTreeSet;
 
+#[cfg(any(test, feature = "workspace-ui"))]
+use std::collections::BTreeMap;
+
+#[cfg(any(test, feature = "workspace-ui"))]
+use utterlane_desktop::recording::Take;
+
 /// Decisions are scoped to the notice that is currently visible, never to a row number.
 #[derive(Default)]
 pub struct RecoveryList {
     pub ids: Vec<String>,
     pub deferred: BTreeSet<String>,
     pub reviewing: Option<String>,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub description: Option<(Take, String)>,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub presented: bool,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub export_outcomes: BTreeMap<String, Result<String, String>>,
 }
 
 impl RecoveryList {

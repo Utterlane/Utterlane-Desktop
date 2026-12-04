@@ -79,7 +79,7 @@ pub enum Request {
     #[cfg(test)]
     FixtureRoute(Sender<()>, Receiver<()>, Option<Receiver<()>>),
     #[cfg(test)]
-    FixturePendingRoute(Sender<()>, Receiver<()>, Arc<AtomicBool>),
+    FixturePendingRoute(Sender<()>, Receiver<()>, Arc<AtomicBool>, Option<Sender<()>>),
     #[cfg(test)]
     FixtureLabelGate(Sender<()>, Receiver<()>),
     #[cfg(test)]
@@ -349,6 +349,10 @@ pub enum Update {
         loss: String,
         can_transcribe: bool,
         #[cfg(any(test, feature = "workspace-ui"))]
+        can_export: bool,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        export_outcome: Option<Result<String, String>>,
+        #[cfg(any(test, feature = "workspace-ui"))]
         session_retry: bool,
         #[cfg(any(test, feature = "workspace-ui"))]
         speech_setup: Option<RecordingSetup>,
@@ -402,6 +406,7 @@ fn duration(frames: u64, hz: u32) -> String {
     )
 }
 
+#[cfg(not(any(test, feature = "workspace-ui")))]
 fn describe(take: &Take) -> String {
     let mut info = if let Some(s) = take.summary {
         format!(
@@ -420,16 +425,53 @@ fn describe(take: &Take) -> String {
     info
 }
 
+#[cfg(any(test, feature = "workspace-ui"))]
+fn describe_recovery(root: &Path, take: &Take) -> String {
+    let metadata = tracks::recovery_description(root, possible_group(&take.id), take)
+        .unwrap_or_else(|| "Source unknown · Start time unknown · Gaps unknown".into());
+    let audio = match take.summary {
+        Some(summary) if summary.frames == 0 && take.evidence == Evidence::Empty =>
+            "No audio was committed".to_owned(),
+        Some(summary) if summary.frames == 0 =>
+            "No audio could be verified · duration unknown".to_owned(),
+        Some(summary) => {
+            let frames = summary.frames;
+            let rate = summary.format.sample_rate;
+            let length = if u128::from(frames) * 1000 < u128::from(rate) {
+                "<1 ms".to_owned()
+            } else {
+                duration(frames, rate)
+            };
+            format!("Confirmed audio: {length} · {frames} frame{} at {rate} Hz", if frames == 1 { "" } else { "s" })
+        }
+        None => "Audio duration and journal text could not be verified.".to_owned(),
+    };
+    if let Some(detail) = &take.detail {
+        format!("{metadata}\n{audio} · {detail}")
+    } else {
+        format!("{metadata}\n{audio}")
+    }
+}
+
 fn committed_text(root: &Path, take: &Take) -> io::Result<String> {
     let mut text = String::new();
-    if take.summary.is_some_and(|s| s.segments > 0) {
-        recording::visit_segments(root, &take.id, |_, _, line| {
+    let mut append = |_, _, line: &str| {
+        if !line.trim().is_empty() {
             if !text.is_empty() {
                 text.push('\n');
             }
             text.push_str(line);
-            Ok(())
-        })?;
+        }
+        Ok(())
+    };
+    #[cfg(any(test, feature = "workspace-ui"))]
+    if take.summary.is_some_and(|summary| summary.segments > 0 || take.evidence == Evidence::Damaged) {
+        recording::visit_recovery_segments(root, &take.id, &mut append)?;
+        return Ok(text);
+    }
+    #[cfg(not(any(test, feature = "workspace-ui")))]
+    if take.summary.is_some_and(|s| s.segments > 0) {
+        recording::visit_segments(root, &take.id, &mut append)?;
     }
     Ok(text)
 }
@@ -526,9 +568,10 @@ pub(crate) fn run_with_platform(
         thread::spawn(move || {
             for work in archive_rx {
                 let event = match work {
-                    ArchiveWork::ExportRecovery { id, destination } => {
-                        let result = recording::export_audio(&root, &id, &destination);
-                        WorkerCompletion::RecoveryExport(id, destination, result)
+                    ArchiveWork::ExportRecovery { take, destination } => {
+                        let mut observed = take.clone();
+                        let result = recording::export_recovery_audio(&root, &mut observed, &destination);
+                        WorkerCompletion::RecoveryExport { take, observed, destination, result }
                     }
                     ArchiveWork::Publish { job, take } => {
                         let report = history::archive_audio(&root, &job, &take);
@@ -791,7 +834,7 @@ struct Service {
     device_release_failed: bool,
     takes: BTreeMap<String, Take>,
     recovery: RecoveryList,
-    text_cache: Option<(String, Result<String, String>)>,
+    text_cache: Option<(Take, Result<String, String>)>,
     recovery_reading: Option<String>,
     startup_complete: bool,
     catalog: BTreeMap<String, Job>,
@@ -835,7 +878,7 @@ enum Capture {
     Durable(MultiTrackTake),
     Lecture(TransientLecture),
     #[cfg(test)]
-    Fixture(Sender<()>, Receiver<()>, Option<Receiver<()>>, Option<Arc<AtomicBool>>),
+    Fixture(Sender<()>, Receiver<()>, Option<Receiver<()>>, Option<Arc<AtomicBool>>, Option<Sender<()>>),
 }
 
 struct StopTail {
@@ -932,7 +975,10 @@ impl StopWork {
                 return done;
             }
             #[cfg(test)]
-            Capture::Fixture(_, drain, ..) => {
+            Capture::Fixture(_, drain, _, _, entered) => {
+                if let Some(entered) = entered {
+                    let _ = entered.send(());
+                }
                 let _ = drain.recv();
                 return done;
             }
@@ -1019,8 +1065,13 @@ impl StopWork {
 // Only an actual publisher has a sender. UI actions must never count as proof that archive bytes or speaker annotations were committed.
 enum WorkerCompletion {
     Stopped(Stopped),
-    RecoveryText(Take, Result<String, String>),
-    RecoveryExport(String, PathBuf, io::Result<()>),
+    RecoveryRead {
+        take: Take,
+        text: Option<Result<String, String>>,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        description: Option<String>,
+    },
+    RecoveryExport { take: Take, observed: Take, destination: PathBuf, result: io::Result<()> },
     Archive(String, history::ArchiveReport),
     Compressed(String, history::ArchiveReport),
     Speakers(String, io::Result<Vec<(u64, u64, Option<u8>, String)>>),
@@ -1033,7 +1084,7 @@ enum WorkerCompletion {
 enum ArchiveWork {
     #[cfg(test)]
     FixtureGate(Sender<()>, Receiver<()>),
-    ExportRecovery { id: String, destination: PathBuf },
+    ExportRecovery { take: Take, destination: PathBuf },
     Publish { job: String, take: String },
     Seal(ReleaseKey, Vec<recording::tracks::TrackOutcome>),
     Release(JobStore, ReleaseKey, Vec<Confirmation>),
@@ -1062,7 +1113,7 @@ impl Capture {
             Self::Durable(t) => t.release_devices(),
             Self::Lecture(t) => t.release_devices(),
             #[cfg(test)]
-            Self::Fixture(released, _, gate, _) => {
+            Self::Fixture(released, _, gate, ..) => {
                 let _ = released.send(());
                 if let Some(gate) = gate {
                     let _ = gate.recv();
@@ -1076,7 +1127,7 @@ impl Capture {
             Self::Durable(t) => t.status(),
             Self::Lecture(t) => t.status(),
             #[cfg(test)]
-            Self::Fixture(_, _, _, ready) => {
+            Self::Fixture(_, _, _, ready, _) => {
                 if ready.as_ref().is_none_or(|ready| ready.load(Ordering::Acquire)) {
                     InputStatus::Ready
                 } else {
@@ -1727,26 +1778,38 @@ impl Service {
                         result: result.map_err(|error| error.to_string()),
                     });
                 }
-                WorkerCompletion::RecoveryText(take, result) => {
+                WorkerCompletion::RecoveryRead { take, text, #[cfg(any(test, feature = "workspace-ui"))] description } => {
                     self.recovery_reading = None;
-                    if self.takes.get(&take.id) == Some(&take) {
-                        self.text_cache = Some((take.id, result));
+                    if self.recovery.accepts(&take.id) && self.takes.get(&take.id) == Some(&take) {
+                        if let Some(text) = text {
+                            self.text_cache = Some((take.clone(), text));
+                        }
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        if let Some(description) = description {
+                            self.recovery.description = Some((take, description));
+                        }
                     }
                 }
-                WorkerCompletion::RecoveryExport(id, destination, result) => {
+                WorkerCompletion::RecoveryExport { take, observed, destination, result } => {
+                    let id = take.id.clone();
                     self.recovery_exports.remove(&id);
+                    if observed != take && self.takes.get(&id) == Some(&take) {
+                        self.takes.insert(id.clone(), observed);
+                    }
                     match result {
                         Ok(()) => {
-                            self.notice(format!("Verified audio exported to {}", destination.display()));
+                            self.recovery_export_outcome(&id, Ok(format!("Verified audio exported to {}", destination.display())));
                             let group = possible_group(&id);
                             match release::set_export_hold(self.root(), group, &id, false) {
                                 // Recheck existing evidence: export is not an acknowledgement of any release requirement.
                                 Ok(true) => self.advance_release(&format!("take-{group}"), vec![]),
                                 Ok(false) => (),
-                                Err(e) => self.notice(format!("Audio exported; recovery cleanup remains pending: {e}")),
+                                Err(e) => self.recovery_export_outcome(&id, Ok(format!(
+                                    "Verified audio exported to {}. Recovery cleanup remains pending: {e}", destination.display()
+                                ))),
                             }
                         }
-                        Err(error) => self.send(Update::track_export_error(format!(
+                        Err(error) => self.recovery_export_outcome(&id, Err(format!(
                             "Could not export audio to {}: {error}", destination.display()
                         ))),
                     }
@@ -1798,6 +1861,8 @@ impl Service {
                                 possible_group(id) != key.take_id()
                                     || !fs::symlink_metadata(path).is_err_and(|e| e.kind()==io::ErrorKind::NotFound)
                             });
+                            #[cfg(any(test, feature = "workspace-ui"))]
+                            self.recovery.export_outcomes.retain(|id, _| self.takes.contains_key(id));
                             self.text_cache = None;
                             if let Ok(current) = self.store().and_then(|s| s.get(&job)) {
                                 self.remember_job(current);
@@ -1896,7 +1961,7 @@ impl Service {
         if self.catalog.contains_key(id) {
             self.refresh_assets(id, history::now());
         }
-        if self.text_cache.as_ref().is_some_and(|(take, _)| id.strip_prefix("take-") == Some(take)) {
+        if self.text_cache.as_ref().is_some_and(|(take, _)| id.strip_prefix("take-") == Some(take.id.as_str())) {
             self.text_cache = None;
         }
         self.history_entries = None;
@@ -2070,47 +2135,82 @@ impl Service {
                     _ => "Interrupted take",
                 }
             );
-            info = describe(take);
-            let show_saved_words = !retention::transcript_deleted(self.root(), &format!("take-{id}")).unwrap_or(true);
-            if show_saved_words && !self
+            let job = format!("take-{id}");
+            let show_saved_words = !retention::transcript_deleted(self.root(), &job).unwrap_or(true);
+            let missing_text = show_saved_words && !self
                 .text_cache
                 .as_ref()
-                .is_some_and(|(cached, _)| cached == &id)
+                .is_some_and(|(cached, _)| cached == take);
+            let read_text = missing_text && (take.summary.is_some_and(|s| s.segments > 0)
+                || cfg!(any(test, feature = "workspace-ui")) && take.evidence == Evidence::Damaged && take.summary.is_some());
+            #[cfg(any(test, feature = "workspace-ui"))]
+            let read_description = self.recovery.description.as_ref().is_none_or(|(cached, _)| cached != take);
+            #[cfg(not(any(test, feature = "workspace-ui")))]
+            let read_description = false;
+            // Ready has always meant that the initial recovery selection is actionable. Once requests are admitted, keep recovery reads off the controller.
+            if self.startup_complete && self.finalizer.is_some() && (read_description || read_text)
             {
-                if self.startup_complete
-                    && self.finalizer.is_some()
-                    && take.summary.is_some_and(|s| s.segments > 0)
-                {
-                    if self.recovery_reading.is_none() {
-                        self.recovery_reading = Some(id.clone());
-                        let root = self.root().to_owned();
-                        let take = take.clone();
-                        let tx = self.completed_tx.clone();
-                        self.helpers.push(thread::spawn(move || {
-                            let result = committed_text(&root, &take).map_err(|e| e.to_string());
-                            let _ = tx.send(WorkerCompletion::RecoveryText(take, result));
-                        }));
-                    }
-                    // Publish this selection once its reader has dropped the journal. Otherwise Review can expose a discardable ID while that same journal is still locked.
-                    return;
-                } else if !self.startup_complete || take.summary.is_none_or(|s| s.segments == 0) {
-                    self.text_cache = Some((
-                        id.clone(),
-                        committed_text(self.root(), take).map_err(|e| e.to_string()),
-                    ));
+                if self.recovery_reading.is_none() {
+                    self.recovery_reading = Some(id.clone());
+                    let root = self.root().to_owned();
+                    let take = take.clone();
+                    let tx = self.completed_tx.clone();
+                    self.helpers.push(thread::spawn(move || {
+                        let text = read_text.then(|| committed_text(&root, &take).map_err(|e| e.to_string()));
+                        let _ = tx.send(WorkerCompletion::RecoveryRead {
+                            #[cfg(any(test, feature = "workspace-ui"))]
+                            description: read_description.then(|| describe_recovery(&root, &take)),
+                            take,
+                            text,
+                        });
+                    }));
                 }
+                // Publish this selection once its reader has dropped the journal. Otherwise Review can expose a discardable ID while that same journal is still locked.
+                #[cfg(any(test, feature = "workspace-ui"))]
+                if std::mem::take(&mut self.recovery.presented) {
+                    // Revoke the old controls while the selected snapshot is being read, including when a Save dialog is already open.
+                    self.send(Update::Recovery {
+                        id: String::new(), title: String::new(), info: String::new(), text: String::new(), loss: String::new(),
+                        can_transcribe: false, can_export: false, export_outcome: None, session_retry: false,
+                        speech_setup: None, busy: true, deferred,
+                    });
+                }
+                return;
             }
+            if missing_text && (!self.startup_complete || !read_text) {
+                self.text_cache = Some((
+                    take.clone(),
+                    committed_text(self.root(), take).map_err(|e| e.to_string()),
+                ));
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            {
+                if read_description {
+                    self.recovery.description = Some((take.clone(), describe_recovery(self.root(), take)));
+                }
+                info = self.recovery.description.as_ref().unwrap().1.clone();
+            }
+            #[cfg(not(any(test, feature = "workspace-ui")))]
+            { info = describe(take); }
             if show_saved_words && let Some((cached, value)) = &self.text_cache
-                && cached == &id
+                && cached == take
             {
                 match value {
                     Ok(value) => text = value.clone(),
                     Err(e) => info.push_str(&format!(" · Could not read committed text: {e}")),
                 }
             }
-            loss = format!(
-                "Remove the private audio journal and its committed text for {id} only. {info}. Separate exports and completed job results remain."
-            );
+            #[cfg(any(test, feature = "workspace-ui"))]
+            {
+                loss = format!("Remove the private recovery journal and the text it contains for {id} only. Separate exports and completed job results remain.");
+                if let Some(error) = self.failures.get(&job) {
+                    info.push_str(&format!("\nTranscription failed: {error}"));
+                }
+            }
+            #[cfg(not(any(test, feature = "workspace-ui")))]
+            {
+                loss = format!("Remove the private audio journal and its committed text for {id} only. {info}. Separate exports and completed job results remain.");
+            }
             if id.starts_with("notes-") {
                 loss.push_str(" This leaves your Markdown and any unconfirmed Notes delivery text intact.");
             }
@@ -2136,12 +2236,23 @@ impl Service {
                 } else if completed {
                     info.push_str(" · Transcription completed. This recovery journal is still available for export or explicit discard.");
                 } else if !can_transcribe {
-                    info.push_str(" · Check Engine and Models settings to transcribe. Keeping or discarding does not require a model.");
-                    info.push_str(" This private recovery copy is separate from History. Keep for later leaves it on disk.");
+                    if !self.writable || self.jobs.is_none() {
+                        info.push_str(" · The transcription queue is unavailable. The audio can still be kept or exported.");
+                    } else {
+                        info.push_str(" · Check Engine and Models settings to transcribe. Keeping or discarding does not require a model.");
+                    }
                 }
             }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            info.push_str("\nThis private recovery copy is separate from History. Keep for later leaves it on disk.");
         }
         let busy = self.journal_busy(&id);
+        #[cfg(any(test, feature = "workspace-ui"))]
+        let can_export = self.takes.get(&id).is_some_and(Take::can_export) && self.archiver.is_some();
+        #[cfg(any(test, feature = "workspace-ui"))]
+        let export_outcome = self.recovery.export_outcomes.get(&id).cloned();
+        #[cfg(any(test, feature = "workspace-ui"))]
+        { self.recovery.presented = !id.is_empty(); }
         self.send(Update::Recovery {
             id,
             title,
@@ -2150,12 +2261,32 @@ impl Service {
             loss,
             can_transcribe,
             #[cfg(any(test, feature = "workspace-ui"))]
+            can_export,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            export_outcome,
+            #[cfg(any(test, feature = "workspace-ui"))]
             session_retry,
             #[cfg(any(test, feature = "workspace-ui"))]
             speech_setup,
             busy,
             deferred,
         });
+    }
+
+    fn recovery_export_outcome(&mut self, _id: &str, outcome: Result<String, String>) {
+        #[cfg(any(test, feature = "workspace-ui"))]
+        {
+            // A completed export can release its journal immediately. Report success only while that same notice is selected.
+            if let Ok(message) = &outcome && self.recovery.accepts(_id) {
+                self.notice(message);
+            }
+            self.recovery.export_outcomes.insert(_id.to_owned(), outcome);
+        }
+        #[cfg(not(any(test, feature = "workspace-ui")))]
+        match outcome {
+            Ok(message) => self.notice(message),
+            Err(message) => self.send(Update::track_export_error(message)),
+        }
     }
     fn defer(&mut self, ids: BTreeSet<String>) -> io::Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(self.root())?;
@@ -3166,11 +3297,11 @@ impl Service {
             }
             #[cfg(test)]
             Request::FixtureRoute(released, drain, gate) => {
-                self.fixture_routes.push_back(Capture::Fixture(released, drain, gate, None));
+                self.fixture_routes.push_back(Capture::Fixture(released, drain, gate, None, None));
             }
             #[cfg(test)]
-            Request::FixturePendingRoute(released, drain, ready) => {
-                self.fixture_routes.push_back(Capture::Fixture(released, drain, None, Some(ready)));
+            Request::FixturePendingRoute(released, drain, ready, entered) => {
+                self.fixture_routes.push_back(Capture::Fixture(released, drain, None, Some(ready), entered));
             }
             #[cfg(test)]
             Request::FixtureQueueDestination(id) => {
@@ -3720,6 +3851,9 @@ impl Service {
             }
             Request::Transcribe(id) => {
                 self.check_recovery(&id)?;
+                if !self.takes.get(&id).is_some_and(Take::can_export) {
+                    return Err(problem("This take has no verified audio to transcribe."));
+                }
                 self.queue_take(&id)?;
                 self.publish_catalog();
                 self.publish_recovery();
@@ -3741,9 +3875,7 @@ impl Service {
                 let mut ids = self.recovery.deferred.clone();
                 ids.insert(id);
                 self.defer(ids)?;
-                self.notice(
-                    "Take kept privately. Open History → Review interrupted takes to return to it.",
-                );
+                self.notice("Take kept privately. Use Review saved recordings to return to it.");
             }
             Request::Review => {
                 // Bring one deferred take to the front even when another pending take is already visible.
@@ -3787,25 +3919,34 @@ impl Service {
                     ));
                 }
                 self.takes.remove(&id);
+                #[cfg(any(test, feature = "workspace-ui"))]
+                self.recovery.export_outcomes.remove(&id);
                 self.text_cache = None;
                 self.publish_recovery();
                 self.notice(format!("Discarded the confirmed journal: {id}"));
             }
             Request::ExportAudio(id, destination) => {
                 self.check_recovery(&id)?;
+                let Some(take) = self.takes.get(&id).filter(|take| take.can_export()).cloned() else {
+                    return Err(problem("This take has no verified audio to export."));
+                };
                 // Persist the per-track veto before accepting the save. A failed or interrupted write leaves it in place for retry, including after relaunch.
-                let worker = self.archiver.as_ref()
-                    .ok_or_else(|| problem("Recovery export unavailable."))?;
-                if let Err(e) = release::set_export_hold(self.root(), possible_group(&id), &id, true) {
-                    self.send(Update::track_export_error(format!(
-                        "Could not reserve the source for export to {}: {e}", destination.display()
+                let accepted = (|| {
+                    let worker = self.archiver.as_ref()
+                        .ok_or_else(|| problem("Recovery export unavailable."))?;
+                    release::set_export_hold(self.root(), possible_group(&id), &id, true)?;
+                    worker.send(ArchiveWork::ExportRecovery { take, destination: destination.clone() })
+                        .map_err(|_| problem("Recovery export unavailable."))
+                })();
+                if let Err(e) = accepted {
+                    self.recovery_export_outcome(&id, Err(format!(
+                        "Could not export audio to {}: {e}", destination.display()
                     )));
-                    return Ok(());
+                } else {
+                    self.recovery_exports.insert(id.clone());
+                    #[cfg(any(test, feature = "workspace-ui"))]
+                    self.recovery.export_outcomes.remove(&id);
                 }
-                worker
-                    .send(ArchiveWork::ExportRecovery { id: id.clone(), destination })
-                    .map_err(|_| problem("Recovery export unavailable."))?;
-                self.recovery_exports.insert(id);
                 self.publish_recovery();
             }
             Request::Quit => unreachable!(),

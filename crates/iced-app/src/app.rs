@@ -440,6 +440,7 @@ pub enum Message {
     RecoveryKeep,
     RecoveryDiscard(String),
     ExportAudio(String),
+    RecoveryDestination(String, Option<PathBuf>),
     ChooseOverlap {
         earlier: String,
         later: String,
@@ -489,11 +490,83 @@ pub struct Recovery {
     pub text: String,
     pub loss: String,
     pub can_transcribe: bool,
+    pub can_export: bool,
+    pub export_outcome: Option<Result<String, String>>,
     pub session_retry: bool,
     pub speech_setup: Option<RecordingSetup>,
     pub busy: bool,
     pub deferred: usize,
     pub confirming: Option<String>,
+    pub(crate) choosing_audio: Option<RecoveryPicker>,
+}
+
+pub(crate) struct RecoveryPicker {
+    id: String,
+    current: bool,
+}
+
+impl Recovery {
+    pub(crate) fn actionable(&self, id: &str) -> bool {
+        !id.is_empty() && self.id == id && !self.busy
+            && self.choosing_audio.as_ref().is_none_or(|picker| picker.id != id)
+    }
+
+    pub(crate) fn can_choose_export(&self) -> bool {
+        self.can_export && !self.id.is_empty() && !self.busy
+            && self.confirming.is_none() && self.choosing_audio.is_none()
+    }
+
+    fn selected_destination(&mut self, id: &str, path: Option<PathBuf>) -> Option<PathBuf> {
+        if self.choosing_audio.as_ref().is_none_or(|picker| picker.id != id) {
+            return None;
+        }
+        let picker = self.choosing_audio.take()?;
+        // A nonmodal workspace or service update may have selected a different take while Save was open.
+        if !picker.current || self.id != id || !self.can_choose_export() {
+            return None;
+        }
+        path
+    }
+
+    fn picker_for_update(&mut self, id: &str, can_export: bool, busy: bool) -> Option<RecoveryPicker> {
+        self.choosing_audio.take().map(|mut picker| {
+            picker.current &= picker.id == id && can_export && !busy;
+            picker
+        })
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn audio_picker_is_take_bound_and_releases_selection_on_cancel() {
+        let mut recovery = Recovery {
+            id: "first".into(),
+            can_export: true,
+            ..Default::default()
+        };
+        assert!(recovery.can_choose_export());
+        recovery.choosing_audio = Some(RecoveryPicker { id: "first".into(), current: true });
+        assert!(!recovery.can_choose_export());
+        assert_eq!(recovery.selected_destination("first", None), None);
+        assert!(recovery.can_choose_export());
+        recovery.choosing_audio = Some(RecoveryPicker { id: "first".into(), current: true });
+        recovery.id = "second".into();
+        let path = PathBuf::from("first.wav");
+        assert_eq!(recovery.selected_destination("first", Some(path)), None);
+        assert!(recovery.can_choose_export());
+        recovery.choosing_audio = Some(RecoveryPicker { id: "second".into(), current: true });
+        let path = PathBuf::from("second.wav");
+        recovery.choosing_audio = recovery.picker_for_update("", false, true);
+        recovery.choosing_audio = recovery.picker_for_update("second", true, false);
+        assert_eq!(recovery.selected_destination("second", Some(path.clone())), None);
+        recovery.choosing_audio = Some(RecoveryPicker { id: "second".into(), current: true });
+        assert_eq!(recovery.selected_destination("second", Some(path.clone())), Some(path));
+        recovery.can_export = false;
+        assert!(!recovery.can_choose_export());
+    }
 }
 
 #[derive(Default)]
@@ -587,7 +660,6 @@ enum Pick {
     NotesFolder,
     Files,
     ImportFolder,
-    Audio(String),
     Text { id: String, queued: bool },
     Track(String, u16, utterlane_desktop::retention::AudioFormat),
 }
@@ -1750,11 +1822,14 @@ impl App {
                 text,
                 loss,
                 can_transcribe,
+                can_export,
+                export_outcome,
                 session_retry,
                 speech_setup,
                 busy,
                 deferred,
             } => {
+                let choosing_audio = self.recovery.picker_for_update(&id, can_export, busy);
                 let confirming = self
                     .recovery
                     .confirming
@@ -1767,11 +1842,14 @@ impl App {
                     text,
                     loss,
                     can_transcribe,
+                    can_export,
+                    export_outcome,
                     session_retry,
                     speech_setup,
                     busy,
                     deferred,
                     confirming,
+                    choosing_audio,
                 };
             }
             Update::ShowHud => return self.open_hud(true),
@@ -1999,18 +2077,6 @@ impl App {
                             .path()
                             .into(),
                     )),
-                    Pick::Audio(id) => Request::ExportAudio(
-                        id,
-                        dialog
-                            .set_title("Save recovered audio")
-                            .set_file_name("recovered.wav")
-                            .add_filter("WAV", &["wav"])
-                            .add_filter("M4A (AAC)", &["m4a"])
-                            .save_file()
-                            .await?
-                            .path()
-                            .into(),
-                    ),
                     Pick::Track(id, track, format) => Request::ExportTrack {
                         id,
                         track,
@@ -2617,26 +2683,59 @@ impl App {
             }
             Message::Retry(id) => self.send(Request::RetryJob(id)),
             Message::RecoveryReview => self.send(Request::Review),
-            Message::RecoveryTranscribe(id) => self.send(Request::Transcribe(id)),
-            Message::RecoverSession(id) => self.send(Request::RecoverSession(id)),
+            Message::RecoveryTranscribe(id) => {
+                if self.recovery.actionable(&id) && self.recovery.can_transcribe {
+                    self.send(Request::Transcribe(id));
+                }
+            }
+            Message::RecoverSession(id) => {
+                if self.recovery.actionable(&id) && self.recovery.can_transcribe && self.recovery.session_retry {
+                    self.send(Request::RecoverSession(id));
+                }
+            }
             Message::RecoverArchived(id) => self.send(Request::RecoverArchived(id)),
-            Message::RecoveryDefer(id) => self.send(Request::Defer(id)),
+            Message::RecoveryDefer(id) => {
+                if self.recovery.actionable(&id) {
+                    self.send(Request::Defer(id));
+                }
+            }
             Message::RecoveryConfirm(id) => {
-                if self.recovery.id == id && !self.recovery.busy {
+                if self.recovery.actionable(&id) {
                     self.recovery.confirming = Some(id);
                     return iced::widget::operation::focus(surfaces::RECOVERY_KEEP_ID);
                 }
             }
             Message::RecoveryKeep => self.recovery.confirming = None,
             Message::RecoveryDiscard(id) => {
-                if self.recovery.confirming.take().as_ref() == Some(&id)
-                    && self.recovery.id == id
-                    && !self.recovery.busy
-                {
+                if self.recovery.confirming.as_ref() == Some(&id) && self.recovery.actionable(&id) {
+                    self.recovery.confirming = None;
                     self.send(Request::Discard(id));
                 }
             }
-            Message::ExportAudio(id) => return self.pick(Pick::Audio(id)),
+            Message::ExportAudio(id) => {
+                if self.runtime.is_some() && self.recovery.id == id && self.recovery.can_choose_export() {
+                    self.recovery.choosing_audio = Some(RecoveryPicker { id: id.clone(), current: true });
+                    return Task::perform(
+                        async {
+                            rfd::AsyncFileDialog::new()
+                                .set_title("Save recovered audio")
+                                .set_file_name("recovered.wav")
+                                .add_filter("WAV", &["wav"])
+                                .add_filter("M4A (AAC)", &["m4a"])
+                                .save_file()
+                                .await
+                                .map(|file| file.path().to_owned())
+                        },
+                        move |path| Message::RecoveryDestination(id.clone(), path),
+                    );
+                }
+            }
+            Message::RecoveryDestination(id, path) => {
+                if let Some(path) = self.recovery.selected_destination(&id, path) {
+                    self.recovery.busy = true;
+                    self.send(Request::ExportAudio(id, path));
+                }
+            }
             Message::ChooseOverlap {
                 earlier,
                 later,

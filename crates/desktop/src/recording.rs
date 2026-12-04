@@ -138,20 +138,51 @@ pub fn visit_segments(
     })
 }
 
+#[cfg(feature = "workspace-ui")]
+pub fn visit_recovery_segments(
+    root: &Path,
+    id: &str,
+    visitor: impl FnMut(u64, u64, &str) -> io::Result<()>,
+) -> io::Result<()> {
+    Store::open(root)?.visit_committed_text(id, visitor)
+}
+
 /// Destination type for audio exports. A missing suffix preserves the original WAV-only CLI behavior.
 pub fn wav_destination(destination: &Path) -> bool {
     destination.extension().is_none_or(|ext| ext.eq_ignore_ascii_case("wav"))
 }
 
 pub fn export_audio(root: &Path, id: &str, destination: &Path) -> io::Result<()> {
+    export_audio_checked(root, id, destination, |_| Ok(()))
+}
+
+/// Confirm the source described to the caller against the same recovery reader used to write the export. On a changed verified prefix, return that snapshot for review without publishing a destination.
+pub fn export_recovery_audio(root: &Path, take: &mut Take, destination: &Path) -> io::Result<()> {
+    let id = take.id.clone();
+    export_audio_checked(root, &id, destination, |summary| {
+        if take.summary != Some(summary) {
+            *take = Take::from_summary(id.clone(), summary);
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "The confirmed audio changed. Review the current take before saving again."));
+        }
+        Ok(())
+    })
+}
+
+fn export_audio_checked(
+    root: &Path,
+    id: &str,
+    destination: &Path,
+    verify: impl FnOnce(Summary) -> io::Result<()>,
+) -> io::Result<()> {
     if wav_destination(destination) {
-        return export_wav(root, id, destination);
+        return export_wav_checked(root, id, destination, verify);
     }
     if !destination.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("m4a")) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Save as WAV or M4A/AAC. 3GP is import-only."));
     }
     let mut capture = Store::open(root)?.recover(id)?;
     let summary = capture.summary();
+    verify(summary)?;
     if summary.frames == 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "No recoverable audio frames to export."));
     }
@@ -168,6 +199,15 @@ pub fn export_audio(root: &Path, id: &str, destination: &Path) -> io::Result<()>
 
 /// Export only verified frames. Publish once in the destination directory after a successful write and file sync; never overwrite another file, including one created by a racing export.
 pub fn export_wav(root: &Path, id: &str, destination: &Path) -> io::Result<()> {
+    export_wav_checked(root, id, destination, |_| Ok(()))
+}
+
+fn export_wav_checked(
+    root: &Path,
+    id: &str,
+    destination: &Path,
+    verify: impl FnOnce(Summary) -> io::Result<()>,
+) -> io::Result<()> {
     if !wav_destination(destination) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Use a .wav destination for WAV audio."));
     }
@@ -176,13 +216,24 @@ pub fn export_wav(root: &Path, id: &str, destination: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    publish_new(destination, |out| write_wav(root, id, out))
+    publish_new(destination, |out| write_wav_checked(root, id, out, verify))
 }
 
 /// Stream the verified nonempty journal prefix to a caller-owned output at its current position, using the same eligibility checks as export.
 pub fn write_wav(root: &Path, id: &str, out: &mut fs::File) -> io::Result<()> {
+    write_wav_checked(root, id, out, |_| Ok(()))
+}
+
+fn write_wav_checked(
+    root: &Path,
+    id: &str,
+    out: &mut fs::File,
+    verify: impl FnOnce(Summary) -> io::Result<()>,
+) -> io::Result<()> {
     let mut capture = Store::open(root)?.recover(id)?;
-    if capture.summary().frames == 0 {
+    let summary = capture.summary();
+    verify(summary)?;
+    if summary.frames == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "no recoverable audio frames to export",

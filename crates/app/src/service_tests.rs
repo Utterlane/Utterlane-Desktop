@@ -79,7 +79,7 @@ fn missing_speech_does_not_block_durable_start_from_any_origin() {
             let (released, release) = mpsc::channel();
             let (unblock, drain) = mpsc::channel();
             let first_write = Arc::new(AtomicBool::new(false));
-            session.tx.send(Request::FixturePendingRoute(released, drain, first_write.clone())).unwrap();
+            session.tx.send(Request::FixturePendingRoute(released, drain, first_write.clone(), None)).unwrap();
             session.tx.send(request).unwrap();
             session.until(|event| match event {
                 Update::Capture { active, can_stop: true, status, .. } => {
@@ -201,7 +201,7 @@ fn cancel_before_first_write_ignores_late_readiness_and_start() {
     let (later_released, later_release) = mpsc::channel();
     let (_later_unblock, later_drain) = mpsc::channel();
     let first_write = Arc::new(AtomicBool::new(false));
-    session.tx.send(Request::FixturePendingRoute(released, drain, first_write.clone())).unwrap();
+    session.tx.send(Request::FixturePendingRoute(released, drain, first_write.clone(), None)).unwrap();
     session.tx.send(Request::FixtureRoute(later_released, later_drain, None)).unwrap();
     session.tx.send(Request::Start).unwrap();
     let mut generation = None;
@@ -265,19 +265,44 @@ fn an_audio_only_home_take_does_not_hold_an_earlier_transcript() {
     unblock_old.send(()).unwrap();
 }
 
-// Two complete, distinguishable PCM writes. The finalizer never runs in the child.
 const CRASH_PREFIX: [[i16; 4]; 2] = [[7, -2, 321, -2345], [0, i16::MIN, i16::MAX, 81]];
+const CRASH_BUFFERED_TAIL: [i16; 3] = [77, -88, 123];
+const CRASH_WORDS: &str = "The committed words.\nNext line.";
+
+fn crash_boundary(root: &Path, stage: &str, take: &str) -> ! {
+    let staging = root.join(format!("pending-{stage}"));
+    fs::write(&staging, take).unwrap();
+    fs::rename(staging, root.join(format!("ready-{stage}"))).unwrap();
+    loop {
+        std::hint::black_box(CRASH_BUFFERED_TAIL);
+        thread::park();
+    }
+}
 
 #[test]
 #[ignore = "child of degraded_start_recovers_committed_pcm_after_process_kill"]
 fn degraded_recording_writer() {
     let root = std::path::PathBuf::from(std::env::var_os("UTTERLANE_DEGRADED_TEST_ROOT").unwrap());
+    let stage = std::env::var("UTTERLANE_TEST_CRASH_STAGE").unwrap();
+    if stage == "recovery" {
+        let take = fs::read_to_string(root.join("ready-segment")).unwrap();
+        let session = Session::open(&root);
+        session.until(|e| matches!(e, Update::Recovery { id, text, can_export: true, .. }
+            if id == take && text == CRASH_WORDS));
+        // Enter the real journal replay and stop with the verified reader still holding the source open.
+        recording::visit_segments(&root, &take, |start, end, words| {
+            assert_eq!((start, end, words), (0, 4, CRASH_WORDS));
+            crash_boundary(&root, &stage, &take);
+        }).expect("recovery reader should reach the first committed segment");
+        panic!("no committed segment reached");
+    }
     let session = Session::with_inputs(&root, || Ok(vec![SYNTHETIC_ROUTE.into()]), |_| panic!("unexpected clipboard"));
     session.until(|e| matches!(e, Update::Ready));
-    let (released, _release) = mpsc::channel();
+    let (released, release) = mpsc::channel();
     let (_unblock, drain) = mpsc::channel();
+    let (entered, finalizing) = mpsc::channel();
     let first_write = Arc::new(AtomicBool::new(false));
-    session.tx.send(Request::FixturePendingRoute(released, drain, first_write.clone())).unwrap();
+    session.tx.send(Request::FixturePendingRoute(released, drain, first_write.clone(), Some(entered))).unwrap();
     session.tx.send(Request::StartFrom(service::CaptureOrigin::Home)).unwrap();
     let mut take = String::new();
     session.until(|e| match e {
@@ -290,13 +315,18 @@ fn degraded_recording_writer() {
     for block in CRASH_PREFIX {
         sink.accept(InputFormat { channels: 1, sample_rate: 16_000 }, &block).unwrap();
     }
+    if stage != "capture" {
+        sink.commit_segment(0, 4, CRASH_WORDS).unwrap();
+    }
     first_write.store(true, Ordering::Release);
     session.until(|e| matches!(e, Update::Capture { active: true, can_stop: true, .. }));
-    fs::write(root.join("ready.tmp"), take).unwrap();
-    fs::rename(root.join("ready.tmp"), root.join("writer-ready")).unwrap();
-    loop {
-        thread::park();
+    if stage == "finalization" {
+        session.tx.send(Request::Stop).unwrap();
+        release.recv_timeout(Duration::from_secs(3)).unwrap();
+        finalizing.recv_timeout(Duration::from_secs(3)).unwrap();
     }
+    // Keep the writer and the simulated input tail alive without committing Stop or that tail.
+    crash_boundary(&root, &stage, &take);
 }
 
 #[test]
@@ -310,18 +340,16 @@ fn degraded_start_recovers_committed_pcm_after_process_kill() {
         }
     }
 
-    for discard in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        Settings { microphone: Some(SYNTHETIC_ROUTE.into()), engine: Some(root.join("missing-crispasr.exe")), ..Default::default() }.save(root).unwrap();
+    let kill_at = |root: &Path, stage: &str| {
         let mut writer = Writer(Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "service_tests::degraded_recording_writer", "--ignored", "--nocapture"])
             .env("UTTERLANE_DEGRADED_TEST_ROOT", root)
+            .env("UTTERLANE_TEST_CRASH_STAGE", stage)
             .stdin(Stdio::null())
             .spawn().unwrap());
         let deadline = Instant::now() + Duration::from_secs(10);
         let id = loop {
-            match fs::read_to_string(root.join("writer-ready")) {
+            match fs::read_to_string(root.join(format!("ready-{stage}"))) {
                 Ok(id) => break id,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
                 Err(e) => panic!("read fixture readiness: {e}"),
@@ -332,16 +360,30 @@ fn degraded_start_recovers_committed_pcm_after_process_kill() {
         };
         writer.0.kill().unwrap();
         assert!(!writer.0.wait().unwrap().success());
+        id
+    };
+
+    for (stage, discard) in [("capture", false), ("segment", true), ("finalization", false), ("recovery", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        Settings { microphone: Some(SYNTHETIC_ROUTE.into()), engine: Some(root.join("missing-crispasr.exe")), ..Default::default() }.save(root).unwrap();
+        let id = kill_at(root, if stage == "recovery" { "segment" } else { stage });
+        if stage == "recovery" {
+            assert_eq!(kill_at(root, stage), id);
+        }
         let recovered = recording::inspect(root, &id).unwrap();
         assert_eq!(recovered.evidence, recording::Evidence::Interrupted);
         let summary = recovered.summary.unwrap();
-        assert_eq!((summary.frames, summary.segments), (8, 0));
+        assert_eq!((summary.frames, summary.segments), (8, u64::from(stage != "capture")));
+        println!("{stage}: {} confirmed PCM frames, {} committed segments, {} synthetic buffered frames unwritten",
+            summary.frames, summary.segments, CRASH_BUFFERED_TAIL.len());
         let journal = root.join(format!("capture-{id}.ulc"));
         let original = fs::read(&journal).unwrap();
 
         let expect_take = |event| matches!(event, Update::Recovery {
-            id: current, title, info, text, can_transcribe: false, speech_setup: Some(RecordingSetup::ChooseModel), busy: false, ..
-        } if current == id && title.starts_with("Interrupted take") && info.contains("8 frames") && text.is_empty());
+            id: current, title, info, text, can_export: true, can_transcribe: false, speech_setup: Some(RecordingSetup::ChooseModel), busy: false, ..
+        } if current == id && title.starts_with("Interrupted take") && info.contains("8 frames")
+            && text == if stage == "capture" { "" } else { CRASH_WORDS });
         let session = Session::open(root);
         session.until(expect_take);
         session.tx.send(Request::Defer(id.clone())).unwrap();
@@ -353,6 +395,11 @@ fn degraded_start_recovers_committed_pcm_after_process_kill() {
         session.until(|e| matches!(e, Update::Recovery { id, deferred: 1, .. } if id.is_empty()));
         session.tx.send(Request::Review).unwrap();
         session.until(expect_take);
+        // Check the independently replayed capture-store samples even on the explicit-discard branch.
+        let fixture_output = root.join("fixture-prefix.wav");
+        recording::export_wav(root, &id, &fixture_output).unwrap();
+        let pcm: Vec<_> = CRASH_PREFIX.into_iter().flatten().flat_map(i16::to_le_bytes).collect();
+        assert_eq!(&fs::read(fixture_output).unwrap()[44..], pcm.as_slice());
         if discard {
             session.tx.send(Request::Discard(id.clone())).unwrap();
             session.until(|e| matches!(e, Update::Recovery { id, deferred: 0, .. } if id.is_empty()));
@@ -361,7 +408,8 @@ fn degraded_start_recovers_committed_pcm_after_process_kill() {
             let occupied = root.join("occupied.wav");
             fs::write(&occupied, b"keep existing destination").unwrap();
             session.tx.send(Request::ExportAudio(id.clone(), occupied.clone())).unwrap();
-            session.until(|e| matches!(e, Update::TrackExportError(message) if message.contains("occupied.wav")));
+            session.until(|e| matches!(e, Update::Recovery { id: current, export_outcome: Some(Err(message)), .. }
+                if current == id && message.contains("occupied.wav")));
             assert_eq!(fs::read(&occupied).unwrap(), b"keep existing destination");
             assert_eq!(fs::read(&journal).unwrap(), original);
 
@@ -369,7 +417,6 @@ fn degraded_start_recovers_committed_pcm_after_process_kill() {
             session.tx.send(Request::ExportAudio(id.clone(), output.clone())).unwrap();
             session.until(|e| matches!(e, Update::Notice(message) if message.starts_with("Verified audio exported")));
             let wav = fs::read(output).unwrap();
-            let pcm: Vec<_> = CRASH_PREFIX.into_iter().flatten().flat_map(i16::to_le_bytes).collect();
             assert_eq!(&wav[44..], pcm.as_slice());
             assert_eq!(fs::read(&journal).unwrap(), original);
         }
@@ -2011,7 +2058,8 @@ fn failed_export_survives_eligible_release_quit_and_relaunch_until_retry_or_disc
         session.tx.send(Request::Quit).unwrap();
         session.until(|u| matches!(u, Update::Notice(msg) if msg.starts_with("Closing")));
         drop(resume);
-        session.until(|u| matches!(u, Update::TrackExportError(msg) if msg.contains("occupied.wav")));
+        session.until(|u| matches!(u, Update::Recovery { id, export_outcome: Some(Err(msg)), .. }
+            if id == take && msg.contains("occupied.wav")));
         drop(session);
         assert!(journal.is_file(), "a failed explicit save lost the only audio to group release");
         assert!(!root.join(format!("capture-{neighbor}.ulc")).exists());
@@ -2025,7 +2073,8 @@ fn failed_export_survives_eligible_release_quit_and_relaunch_until_retry_or_disc
         assert_eq!(assets.has_text, keep_history);
         assert!(assets.audio_tracks.is_empty());
         session.tx.send(Request::ExportAudio(take.into(), occupied.clone())).unwrap();
-        session.until(|u| matches!(u, Update::TrackExportError(msg) if msg.contains("occupied.wav")));
+        session.until(|u| matches!(u, Update::Recovery { id, export_outcome: Some(Err(msg)), .. }
+            if id == take && msg.contains("occupied.wav")));
         let dest = root.join("retry.wav");
         let request = if discard { Request::Discard(take.into()) }
             else { Request::ExportAudio(take.into(), dest.clone()) };
@@ -2059,6 +2108,196 @@ fn export_requested_after_release_is_queued_is_not_accepted() {
 }
 
 #[test]
+fn recovery_projects_only_confirmed_track_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (id, rate, samples) in [
+        ("meeting", 4, &[4, 5, 6, 7][..]),
+        ("aux-1-meeting", 8, &[10, 11][..]),
+    ] {
+        let mut sink = PcmSink::new(root, id).unwrap();
+        sink.accept(InputFormat { channels: 1, sample_rate: rate }, samples).unwrap();
+        if id == "meeting" {
+            sink.finish().unwrap();
+        }
+    }
+    let group = root.join("trackset-meeting");
+    fs::create_dir(&group).unwrap();
+    fs::write(group.join("routes.json"), br#"{"version":2,"take_id":"meeting","started_unix_ms":1767225600000,"language":null,"tracks":[{"journal_id":"meeting","source":{"Input":"Selected mic"}},{"journal_id":"aux-1-meeting","source":{"Playback":"Selected speakers"}}]}"#).unwrap();
+    fs::write(group.join("timing-1.jsonl"), concat!(
+        r#"{"FirstBlock":{"callback_us":12000,"frames":1,"sample_rate":8,"channels":1,"endpoint":"Recorded speakers"}}"#, "\n",
+        r#"{"DeliveryGap":{"after_frames":1,"previous_callback_us":12000,"callback_us":512000}}"#, "\n",
+        r#"{"DeliveryGap":{"after_frames":99,"previous_callback_us":512000,"callback_us":2012000}}"#, "\n",
+    )).unwrap();
+    fs::write(group.join("timing-0.jsonl"), concat!(
+        r#"{"FirstBlock":{"callback_us":12000,"frames":4,"sample_rate":4,"channels":1,"endpoint":"Recorded mic"}}"#, "\n",
+    )).unwrap();
+
+    let session = Session::open(root);
+    session.until(|event| match event {
+        Update::Recovery { id, info, .. } if id == "aux-1-meeting" => {
+            assert!(info.contains("Recorded speakers"), "{info}");
+            assert!(info.contains("2026-01-01 00:00:00 UTC"), "{info}");
+            assert!(info.contains("0:00.250") && info.contains("2 frames at 8 Hz"), "{info}");
+            assert!(info.contains("1 observed delivery gap"), "{info}");
+            assert!(info.contains("0:00.125"), "{info}");
+            true
+        }
+        _ => false,
+    });
+    session.tx.send(Request::Defer("aux-1-meeting".into())).unwrap();
+    session.until(|event| match event {
+        Update::Recovery { id, info, .. } if id == "meeting" => {
+            assert!(info.contains("Recorded mic") && !info.contains("Recorded speakers"), "{info}");
+            assert!(info.contains("0:01.000") && info.contains("4 frames at 4 Hz"), "{info}");
+            assert!(info.contains("Gaps unknown"), "{info}");
+            true
+        }
+        _ => false,
+    });
+}
+
+#[test]
+fn recovery_projects_empty_damaged_and_legacy_journals_separately() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // Independent v1 journal fixture: 8 kHz mono header, then one signed PCM frame for the legacy take.
+    let header = b"ULCS16L1\x40\x1f\0\0\x01\0\x26\x38\x4a\xad";
+    let frame = b"\x01\x02\0\0\0\xff\xff\x3e\x67\xf5\xc8";
+    fs::write(root.join("capture-a-empty.ulc"), header).unwrap();
+    fs::write(root.join("capture-b-damaged.ulc"), b"broken header").unwrap();
+    fs::write(root.join("capture-c-legacy.ulc"), [header.as_slice(), frame].concat()).unwrap();
+
+    let session = Session::open(root);
+    for (id, title, description, export) in [
+        ("a-empty", "Empty take", "No audio was committed", false),
+        ("b-damaged", "Damaged take", "Audio duration and journal text could not be verified", false),
+        ("c-legacy", "Interrupted take", "1 frame at 8000 Hz", true),
+    ] {
+        session.until(|event| match event {
+            Update::Recovery { id: current, title: label, info, text, can_export, .. } if current == id => {
+                assert!(label.starts_with(title));
+                assert!(info.contains("Source unknown") && info.contains("Start time unknown") && info.contains("Gaps unknown"));
+                assert!(info.contains(description), "{info}");
+                assert_eq!(can_export, export);
+                assert!(text.is_empty());
+                true
+            }
+            _ => false,
+        });
+        session.tx.send(Request::Defer(id.into())).unwrap();
+    }
+}
+
+#[test]
+fn recovery_keeps_committed_journal_text_reviewable_when_no_audio_survives() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = root.join("capture-words-only.ulc");
+    {
+        let mut sink = PcmSink::new(root, "words-only").unwrap();
+        sink.accept(InputFormat { channels: 1, sample_rate: 16_000 }, &[17, 18]).unwrap();
+        sink.commit_segment(0, 2, "First\nSecond").unwrap();
+    }
+    let original = fs::read(&source).unwrap();
+    fs::OpenOptions::new().write(true).open(root.join("capture-words-only.parts/part-0.wav")).unwrap()
+        .set_len(44).unwrap();
+    let session = Session::open(root);
+    session.until(|event| match event {
+        Update::Recovery { id, text, can_export, can_transcribe, .. } if id == "words-only" => {
+            assert_eq!(text, "First\nSecond");
+            assert!(!can_export && !can_transcribe);
+            true
+        }
+        _ => false,
+    });
+    let target = root.join("empty.wav");
+    session.tx.send(Request::ExportAudio("words-only".into(), target.clone())).unwrap();
+    session.until(|event| matches!(event, Update::Notice(text) if text.contains("no verified audio")));
+    session.tx.send(Request::Transcribe("words-only".into())).unwrap();
+    session.until(|event| matches!(event, Update::Notice(text) if text.contains("no verified audio to transcribe")));
+    assert!(!target.exists());
+    assert_eq!(fs::read(source).unwrap(), original);
+    assert!(JobStore::open(root).unwrap().list().unwrap().is_empty());
+}
+
+#[test]
+fn recovery_export_reconfirms_the_selected_prefix_before_publishing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut sink = PcmSink::new(root, "changes").unwrap();
+    for samples in [[3; 60], [7; 60]] {
+        sink.accept(InputFormat { channels: 1, sample_rate: 1 }, &samples).unwrap();
+    }
+    drop(sink);
+    let session = Session::open(root);
+    session.until(|e| matches!(e, Update::Recovery { id, info, can_export: true, busy: false, .. }
+        if id == "changes" && info.contains("120 frames")));
+    let resume = pause_archive_worker(&session);
+    let target = root.join("out.wav");
+    session.tx.send(Request::ExportAudio("changes".into(), target.clone())).unwrap();
+    session.until(|e| matches!(e, Update::Recovery { id, busy: true, .. } if id == "changes"));
+    fs::OpenOptions::new().write(true).open(root.join("capture-changes.parts/part-1.wav")).unwrap()
+        .set_len(44).unwrap();
+    drop(resume);
+    session.until(|e| match e {
+        Update::Recovery { id, busy: false, export_outcome: Some(result), info, .. } if id == "changes" => {
+            assert!(result.is_err(), "a shorter prefix was saved without confirmation");
+            assert!(info.contains("60 frames at 1 Hz"), "{info}");
+            true
+        }
+        _ => false,
+    });
+    assert!(!target.exists());
+    session.tx.send(Request::ExportAudio("changes".into(), target.clone())).unwrap();
+    session.until(|e| matches!(e, Update::Recovery { id, busy: false, export_outcome: Some(Ok(_)), .. } if id == "changes"));
+    assert_eq!(&fs::read(target).unwrap()[44..], &[3, 0].repeat(60));
+}
+
+#[test]
+fn old_recovery_export_failure_does_not_replace_the_new_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    interrupted_export_fixture(root);
+    PcmSink::new(root, "later").unwrap().accept(
+        InputFormat { channels: 1, sample_rate: 16_000 }, &[99],
+    ).unwrap();
+    fs::write(root.join("deferred-takes.json"), br#"["later"]"#).unwrap();
+    let occupied = root.join("occupied.wav");
+    fs::write(&occupied, b"do not replace").unwrap();
+    let session = Session::open(root);
+    session.until(|e| matches!(e, Update::Recovery { id, can_export: true, busy: false, .. } if id == "interrupted"));
+    let resume = pause_archive_worker(&session);
+    session.tx.send(Request::ExportAudio("interrupted".into(), occupied.clone())).unwrap();
+    session.until(|e| matches!(e, Update::Recovery { id, busy: true, .. } if id == "interrupted"));
+    let duplicate = root.join("duplicate.wav");
+    session.tx.send(Request::ExportAudio("interrupted".into(), duplicate.clone())).unwrap();
+    session.until(|e| matches!(e, Update::Notice(msg) if msg.contains("busy")));
+    session.tx.send(Request::Review).unwrap();
+    session.until(|event| match event {
+        Update::Recovery { id, busy: true, can_export: false, .. } if id.is_empty() => true,
+        Update::Recovery { id, .. } if id == "later" => panic!("the old Save action was never invalidated"),
+        _ => false,
+    });
+    session.until(|e| matches!(e, Update::Recovery { id, busy: false, .. } if id == "later"));
+    drop(resume);
+    session.until(|e| match e {
+        Update::Recovery { id, export_outcome, busy, .. } if !id.is_empty() => {
+            assert_eq!(id, "later");
+            assert!(!busy && export_outcome.is_none());
+            true
+        }
+        Update::TrackExportError(msg) => panic!("late completion escaped its take: {msg}"),
+        _ => false,
+    });
+    session.tx.send(Request::Defer("later".into())).unwrap();
+    session.until(|e| matches!(e, Update::Recovery { id, can_export: true, busy: false, export_outcome: Some(Err(msg)), .. }
+        if id == "interrupted" && msg.contains("occupied.wav")));
+    assert_eq!(fs::read(occupied).unwrap(), b"do not replace");
+    assert!(!duplicate.exists());
+}
+
+#[test]
 fn recovery_export_failure_preserves_source_and_allows_retry() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -2069,16 +2308,70 @@ fn recovery_export_failure_preserves_source_and_allows_retry() {
     fs::write(&occupied, b"keep").unwrap();
     session.tx.send(Request::ExportAudio("interrupted".into(), occupied.clone())).unwrap();
     session.until(|u| match u {
-        Update::TrackExportError(msg) => { assert!(msg.contains("occupied.wav")); true }
+        Update::Recovery { id, can_export: true, busy: false, export_outcome: Some(Err(msg)), .. } if id == "interrupted" => {
+            assert!(msg.contains("occupied.wav"));
+            true
+        }
         Update::Notice(msg) => panic!("export failure needs a destination-specific error: {msg}"),
         _ => false,
     });
     assert_eq!(fs::read(occupied).unwrap(), b"keep");
     let dest = root.join("retry.wav");
     session.tx.send(Request::ExportAudio("interrupted".into(), dest.clone())).unwrap();
+    session.until(|u| matches!(u, Update::Recovery { id, busy: false, export_outcome: Some(Ok(msg)), .. }
+        if id == "interrupted" && msg.contains("retry.wav")));
     drop(session);
     assert_eq!(&fs::read(dest).unwrap()[44..], &[7, 0, 254, 255, 65, 1]);
     assert_eq!(recording::inspect(root, "interrupted").unwrap().summary.unwrap().frames, 3);
+}
+
+#[test]
+#[cfg(windows)]
+fn denied_recovery_destination_preserves_source_and_unrelated_result() {
+    use std::{io::ErrorKind, process::Command};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    interrupted_export_fixture(root);
+    let journal = root.join("capture-interrupted.ulc");
+    let original = fs::read(&journal).unwrap();
+    let store = JobStore::open(root).unwrap();
+    let kept = store.enqueue_take("unrelated", &EngineSelection {
+        executable: root.join("missing-engine"), model: root.join("missing-model"),
+        language: None, resources: Default::default(),
+    }).unwrap();
+    let result_path = root.join("transcription-jobs").join(kept.id).join("result.json");
+    let retained = br#"{"raw":"Unrelated result","corrected":"Unrelated result","recovery_warning":null}"#;
+    fs::write(&result_path, retained).unwrap();
+
+    let protected = root.join("denied");
+    fs::create_dir(&protected).unwrap();
+    let marker = protected.join("existing.txt");
+    fs::write(&marker, b"preserve").unwrap();
+    let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let identity = Command::new(system.join("whoami.exe")).args(["/user", "/fo", "csv", "/nh"]).output().unwrap();
+    assert!(identity.status.success());
+    let identity = String::from_utf8_lossy(&identity.stdout);
+    let sid = identity.split('"').find(|part| part.starts_with("S-1-")).unwrap();
+    let deny_writes = Command::new(system.join("icacls.exe")).arg(&protected)
+        .args(["/deny", &format!("*{sid}:(WD,AD)")]).output().unwrap();
+    assert!(deny_writes.status.success(), "could not deny writes inside the disposable destination");
+    let destination = protected.join("denied.wav");
+    assert_eq!(fs::File::create(&destination).unwrap_err().kind(), ErrorKind::PermissionDenied);
+
+    let session = Session::open(root);
+    session.until(|e| matches!(e, Update::Recovery { id, can_export: true, busy: false, .. } if id == "interrupted"));
+    session.tx.send(Request::ExportAudio("interrupted".into(), destination.clone())).unwrap();
+    session.until(|e| matches!(e, Update::Recovery { id, can_export: true, busy: false, export_outcome: Some(Err(msg)), .. }
+        if id == "interrupted" && msg.contains("denied.wav")));
+    assert!(!destination.exists());
+    assert_eq!(fs::read(marker).unwrap(), b"preserve");
+    assert_eq!(fs::read(journal).unwrap(), original);
+    assert_eq!(fs::read(result_path).unwrap(), retained);
+    let allowed = root.join("allowed.wav");
+    session.tx.send(Request::ExportAudio("interrupted".into(), allowed.clone())).unwrap();
+    session.until(|e| matches!(e, Update::Recovery { id, export_outcome: Some(Ok(_)), .. } if id == "interrupted"));
+    assert_eq!(&fs::read(allowed).unwrap()[44..], &[7, 0, 254, 255, 65, 1]);
 }
 
 #[test]
@@ -2096,7 +2389,8 @@ fn recovery_export_reports_an_unwritable_m4a_destination_before_quit() {
     session.until(|u| matches!(u, Update::Notice(msg) if msg.starts_with("Closing")));
     drop(resume);
     session.until(|u| match u {
-        Update::TrackExportError(message) => message.contains(destination.to_str().unwrap()),
+        Update::Recovery { id, export_outcome: Some(Err(message)), .. } =>
+            id == "interrupted" && message.contains(destination.to_str().unwrap()),
         Update::Quit => panic!("Quit hid the accepted export failure"),
         _ => false,
     });

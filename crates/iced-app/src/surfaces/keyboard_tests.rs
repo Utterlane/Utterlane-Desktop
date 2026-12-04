@@ -447,14 +447,40 @@ fn tabbing_to_an_older_match_reveals_it_above_the_bottom_of_the_picker() {
 }
 
 #[test]
+fn recovery_words_are_selectable_without_an_audio_save_action() {
+    let take = Recovery {
+        id: "words-only".into(),
+        info: "Audio duration and journal text could not be verified.".into(),
+        text: "First committed line.\nSecond committed line.".into(),
+        ..Default::default()
+    };
+    for dark in [false, true] {
+        check_selectable_path(recovery_panel(&take), &take.text, dark);
+    }
+    let mut surface = Surface::new(recovery_panel(&take));
+    let mut copied = false;
+    for _ in 0..8 {
+        surface.focus(operation::focusable::focus_next());
+        for action in surface.press(Named::Enter, false) {
+            assert!(!matches!(action, Message::ExportAudio(_) | Message::RecoveryTranscribe(_)));
+            copied |= matches!(action, Message::CopyText(text) if text == take.text);
+        }
+    }
+    assert!(copied);
+}
+
+#[test]
 fn recovery_skips_disabled_actions_and_requires_a_separate_discard_confirmation() {
     let mut take = Recovery {
         id: "take-8".into(),
         text: "Committed".into(),
+        can_export: true,
+        speech_setup: Some(RecordingSetup::ChooseModel),
         ..Default::default()
     };
     let mut surface = Surface::new(recovery_panel(&take));
     assert!(surface.press(Named::Enter, false).is_empty());
+    surface.focus(operation::focusable::focus_next());
     surface.focus(operation::focusable::focus_next());
     assert!(
         matches!(surface.press(Named::Space, false).as_slice(), [Message::CopyText(t)] if t == "Committed")
@@ -495,6 +521,7 @@ fn recovery_skips_disabled_actions_and_requires_a_separate_discard_confirmation(
 fn recovery_routes_engine_failure_to_engine_setup_without_requesting_transcription() {
     let take = Recovery {
         id: "take-8".into(),
+        can_export: true,
         speech_setup: Some(utterlane_controller::service::RecordingSetup::EngineUnavailable),
         ..Default::default()
     };
@@ -509,6 +536,25 @@ fn recovery_routes_engine_failure_to_engine_setup_without_requesting_transcripti
         surface.press(Named::Enter, false).as_slice(),
         [Message::ExportAudio(id)] if id == "take-8"
     ));
+}
+
+#[test]
+fn retry_audio_export_is_reachable_only_for_the_idle_take() {
+    let mut take = Recovery {
+        id: "take-8".into(),
+        can_export: true,
+        export_outcome: Some(Err("Could not export audio to occupied.wav".into())),
+        ..Default::default()
+    };
+    let mut idle = Surface::new(recovery_panel(&take));
+    idle.focus(operation::focusable::focus_next());
+    assert!(matches!(idle.press(Named::Enter, false).as_slice(), [Message::ExportAudio(id)] if id == "take-8"));
+    drop(idle);
+    take.busy = true;
+    let mut busy = Surface::new(recovery_panel(&take));
+    assert!(busy.press(Named::Enter, false).is_empty());
+    busy.focus(operation::focusable::focus_next());
+    assert!(busy.press(Named::Enter, false).is_empty());
 }
 
 #[test]

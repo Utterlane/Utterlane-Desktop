@@ -288,6 +288,78 @@ pub fn visit_timing(
     }
 }
 
+/// Metadata for a single verified recovery journal, never inferred from its name or another route's clock.
+#[cfg(feature = "workspace-ui")]
+pub fn recovery_description(root: &Path, group: &str, take: &Take) -> Option<String> {
+    let receipt = load_receipt(root, group).ok()?;
+    let ordinal = receipt.tracks.iter().position(|track| track.journal_id == take.id)?;
+    let (kind, selected) = match &receipt.tracks[ordinal].source {
+        CaptureSource::Input(label) => ("Microphone", label),
+        CaptureSource::Playback(label) => ("Computer playback", label),
+    };
+    let mut endpoint = None;
+    let mut previous = None;
+    let mut last_block = false;
+    let mut last_gap = None;
+    let mut gap_count = 0_u64;
+    let timing = take.summary.filter(|summary| summary.frames > 0).is_some_and(|summary| {
+        visit_timing(root, group, ordinal, |event| {
+            match event {
+                TimingEvent::FirstBlock { callback_us, frames, sample_rate, channels, endpoint: label }
+                    if previous.is_none() && frames > 0 && frames <= summary.frames
+                        && sample_rate == summary.format.sample_rate && channels == summary.format.channels =>
+                {
+                    previous = Some((frames, callback_us));
+                    endpoint = label.filter(|label| !label.trim().is_empty() && label.len() <= MAX_LABEL);
+                }
+                TimingEvent::DeliveryGap { after_frames, previous_callback_us, callback_us }
+                    if !last_block && previous.is_some_and(|(frames, at)| frames <= after_frames && at <= previous_callback_us)
+                        && previous_callback_us < callback_us && after_frames < summary.frames =>
+                {
+                    previous = Some((after_frames, callback_us));
+                    last_gap = Some(after_frames);
+                    gap_count += 1;
+                }
+                TimingEvent::LastBlock { callback_us, accepted_frames }
+                    if !last_block && accepted_frames == summary.frames
+                        && previous.is_some_and(|(_, at)| at <= callback_us) =>
+                {
+                    last_block = true;
+                }
+                _ => return Err(invalid("incomplete or inconsistent recovery timing")),
+            }
+            Ok(())
+        }).unwrap_or(false)
+    });
+
+    let source = if let Some(label) = endpoint {
+        format!("{kind} — {label}")
+    } else if let Some(label) = selected {
+        format!("{kind} — {label} (selected)")
+    } else {
+        format!("{kind} (default route; device unknown)")
+    };
+    let started = i64::try_from(receipt.started_unix_ms).ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .filter(|_| receipt.started_unix_ms != 0)
+        .map_or_else(|| "unknown".to_owned(), |instant| instant.format("%Y-%m-%d %H:%M:%S UTC").to_string());
+    let complete_timing = timing && last_block && take.evidence == super::Evidence::Completed;
+    let gaps = if let Some(frames) = last_gap {
+        let rate = u128::from(take.summary?.format.sample_rate);
+        let millis = u128::from(frames) * 1000 / rate;
+        format!(
+            "{gap_count} observed delivery gap{} · last after {}:{:02}.{:03} of confirmed audio · missing time unknown{}",
+            if gap_count == 1 { "" } else { "s" }, millis / 60_000, millis / 1_000 % 60, millis % 1_000,
+            if complete_timing { "" } else { " · timing incomplete" },
+        )
+    } else if !complete_timing {
+        "Gaps unknown".to_owned()
+    } else {
+        "No delivery gaps recorded".to_owned()
+    };
+    Some(format!("Source: {source} · Started: {started} · {gaps}"))
+}
+
 type TimedObservation = (usize, TimingEvent);
 
 struct Timeline {
