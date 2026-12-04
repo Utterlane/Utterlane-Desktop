@@ -466,7 +466,7 @@ impl App {
                             self.send(Request::StopHudTake(self.gnome_hud.capture_generation))
                         }
                         Command::Recents => tasks.push(self.open_picker(false, None)),
-                        Command::Settings => tasks.push(self.open_settings()),
+                        Command::Settings => tasks.push(self.open_settings(None)),
                         Command::Restore => tasks.push(self.restore()),
                         Command::Hide => {
                             self.clear_discard_prompt();

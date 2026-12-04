@@ -4,7 +4,8 @@ use std::borrow::Cow;
 use utterlane_controller::service::RecordingSetup;
 
 mod library;
-pub use library::{advance_recents, detail, focus_recents, imports, note_detail, search, session_results};
+pub use library::{advance_recents, delete_confirmation, detail, focus_recents, imports, note_detail, search, session_results};
+pub(crate) use library::{DELETE_INVOKER, DELETE_KEEP, DELETE_SCOPE};
 
 #[cfg(test)]
 mod keyboard_tests;
@@ -12,6 +13,7 @@ mod keyboard_tests;
 pub(crate) use keyboard_tests::{check_selectable_text, surface_words};
 
 pub(crate) const RECOVERY_KEEP_ID: &str = "recovery-keep-take";
+pub(crate) const RECOVERY_SETTINGS_ID: &str = "recovery-settings";
 
 fn command<'a>(label: impl Into<Cow<'a, str>>, action: impl Into<Option<Message>>) -> Element<'a, Message> {
     standard_button(label, action.into(), Look::Command, false)
@@ -105,8 +107,8 @@ fn recovery_panel(r: &Recovery) -> Element<'_, Message> {
                 }),
             )).push(match r.speech_setup {
                 Some(RecordingSetup::EngineUnavailable) =>
-                    command("Open Engine", Message::Workspace(Action::SettingsSection("Engine"))),
-                _ => command("Choose model…", Message::Workspace(Action::SettingsSection("Models"))),
+                    recovery_settings("Open Engine", "Engine"),
+                _ => recovery_settings("Choose model…", "Models"),
             });
         }
         if r.can_export {
@@ -121,6 +123,13 @@ fn recovery_panel(r: &Recovery) -> Element<'_, Message> {
     container(panel).padding(12).width(Fill).style(container::rounded_box).into()
 }
 
+fn recovery_settings(label: &'static str, section: &'static str) -> Element<'static, Message> {
+    named_action_button(
+        RECOVERY_SETTINGS_ID,
+        standard_button_widget(label, Look::Command, false),
+        Some(Message::Workspace(Action::SettingsSection(section, RECOVERY_SETTINGS_ID))),
+    )
+}
 pub(crate) fn overlap_choice(earlier:&str,later:&str)->Element<'static,Message> {
     let choose = |append| Message::ChooseOverlap {
         earlier: earlier.to_owned(),

@@ -183,7 +183,7 @@ fn modes(s: &ViewState, c: Colors) -> Element<'_, Action> {
             heading("Capture mode", 21, c.ink).width(Fill),
             link(
                 "Configure modes",
-                Action::SettingsSection("Capture modes"),
+                Action::SettingsSection("Capture modes", "home-capture-settings"),
                 c
             )
         ]
@@ -351,12 +351,12 @@ fn setup<'a>(s: &'a ViewState, c: Colors) -> Element<'a, Action> {
         ]
         .spacing(10)
         .align_y(Center);
-        list = list.push(line(c)).push(activate(
+        list = list.push(line(c)).push(super::controls::workspace_action_button(
             button(content)
                 .width(Fill)
                 .padding([6, 1])
                 .style(Look::Nav(false).style()),
-            Some(Action::SettingsSection(section)),
+            Some(Action::SettingsSection(section, section)),
             c.blue,
         ));
     }

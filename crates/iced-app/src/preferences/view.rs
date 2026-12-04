@@ -3,7 +3,7 @@ use iced::{
     Alignment, Border, Color, Element, Fill, Font, Theme, color, font, gradient,
     widget::{
         Column, Text, button, column, container, pick_list, radio, responsive, row, scrollable, space,
-        svg, text, text_input,
+        stack, svg, text, text_input,
     },
 };
 use std::fmt;
@@ -26,6 +26,9 @@ pub(super) const SECTIONS: [(Section, &str); 12] = [
 
 type Pane<'a> = Element<'a, Message>;
 pub(crate) const SETTINGS_FOCUS_SCOPE: &str = "settings-focus-scope";
+pub(crate) const SETTINGS_CLOSE_ID: &str = "settings-close";
+pub(crate) const MODEL_CONFIRM_SCOPE: &str = "model-confirmation";
+pub(crate) const MODEL_CANCEL_ID: &str = "model-confirmation-cancel";
 
 pub(super) fn heading(label: &str, size: u16) -> Text<'_> {
     text(label).size(f32::from(size)).font(Font {
@@ -90,12 +93,13 @@ pub(super) fn card<'a>(title: &'a str, content: Column<'a, Message>) -> Pane<'a>
 }
 
 pub(super) fn action<'a>(label: &'a str, message: Message, enabled: bool) -> Pane<'a> {
-    crate::workspace::standard_button(
-        label,
-        enabled.then_some(message),
-        crate::workspace::Look::Command,
-        false,
-    )
+    let id = message.picker_invoker();
+    let button = crate::workspace::standard_button_widget(label, crate::workspace::Look::Command, false);
+    let action = enabled.then_some(message);
+    match id {
+        Some(id) => crate::workspace::named_action_button(id, button, action),
+        None => crate::workspace::action_button(button, action),
+    }
 }
 
 pub(super) fn field<'a>(
@@ -190,11 +194,10 @@ impl Preferences {
             row![
                 heading("Settings", 21),
                 space().width(Fill),
-                crate::workspace::standard_button(
-                    "Close",
-                    Some(Message::Close),
-                    crate::workspace::Look::Command,
-                    false,
+                 crate::workspace::named_action_button(
+                     SETTINGS_CLOSE_ID,
+                     crate::workspace::standard_button_widget("Close", crate::workspace::Look::Command, false),
+                     Some(Message::Close),
                 )
             ]
             .align_y(Alignment::Center)
@@ -209,11 +212,27 @@ impl Preferences {
                 .add_stop(1.0, pair(theme, color!(0xE3F6FF), color!(0x153349)));
             paper(theme).background(gradient)
         });
-        container(column![header, responsive(|size| self.columns(size.width))])
+        let settings = container(column![header, responsive(|size| self.columns(size.width))])
             .id(SETTINGS_FOCUS_SCOPE)
             .width(Fill)
-            .height(Fill)
-            .into()
+            .height(Fill);
+        if let Some(confirmation) = self.model_confirmation() {
+            stack![
+                crate::workspace::covered(settings.into()),
+                container(
+                    container(scrollable(confirmation).id("model-confirmation-scroll"))
+                        .max_width(580).max_height(240).width(Fill)
+                ).padding(15).center(Fill).style(|_| container::Style::default()
+                    .background(Color::from_rgba(0., 0., 0., 0.38)))
+                    .id(MODEL_CONFIRM_SCOPE),
+            ].into()
+        } else {
+            stack![settings].into()
+        }
+    }
+
+    pub(crate) fn focus_scope(&self) -> &'static str {
+        if self.choosing_model_storage() { MODEL_CONFIRM_SCOPE } else { SETTINGS_FOCUS_SCOPE }
     }
 
     fn columns(&self, width: f32) -> Pane<'_> {
@@ -255,7 +274,8 @@ impl Preferences {
                 Some(Message::Navigate(section)),
             ));
         }
-        let nav = container(scrollable(navigation.padding(if compact { 5 } else { 8 })))
+        let nav = container(scrollable(navigation.padding(if compact { 5 } else { 8 }))
+            .id("settings-navigation-scroll"))
             .width((width * 0.24).clamp(106.0, 200.0))
             .height(Fill)
             .style(paper);
@@ -483,11 +503,11 @@ impl Preferences {
             })))
     }
 
-    fn models(&self) -> Pane<'_> {
+    fn model_confirmation(&self) -> Option<Pane<'_>> {
         if let Some(entry) = self.pending_download.as_ref()
             .and_then(|id| self.catalog.iter().find(|entry| &entry.id == id))
         {
-            return card(
+            return Some(card(
                 "Download model?",
                 column![
                     heading(&entry.label, 15),
@@ -498,10 +518,10 @@ impl Preferences {
                         action("Cancel", Message::CancelModelImport, true),
                     ].spacing(8).wrap(),
                 ],
-            );
+            ));
         }
         if let Some(model) = &self.pending_model {
-            return card(
+            return Some(card(
                 "Where should Utterlane keep this model?",
                 column![
                     text(model.path.display().to_string()).size(14),
@@ -512,8 +532,12 @@ impl Preferences {
                         action("Cancel", Message::CancelModelImport, true),
                     ].spacing(8).wrap(),
                 ],
-            );
+            ));
         }
+        None
+    }
+
+    fn models(&self) -> Pane<'_> {
         let speech_path = self.model.as_deref().filter(|_| {
             !self.catalog.iter().any(|entry| !entry.speaker && self.catalog_selected(entry))
         });
@@ -600,7 +624,11 @@ impl Preferences {
             let size = model_size(entry.bytes);
             let summary = if selected { format!("Selected · {size}") } else { size };
             body = body.push(container(column![
-                crate::workspace::keyboard_choice(option.into(), enabled.then_some(msg)),
+                 crate::workspace::named_keyboard_choice(
+                     catalog_control_id(&entry.id),
+                     option.into(),
+                     enabled.then_some(msg),
+                 ),
                 container(text(summary).size(12).style(|theme| iced::widget::text::Style {
                     color: Some(pair(theme, color!(0x617088), color!(0xADBAD0))),
                 }))
@@ -851,6 +879,10 @@ impl Preferences {
             ])
         ].spacing(12).into()
     }
+}
+
+pub(crate) fn catalog_control_id(id: &str) -> iced::widget::Id {
+    format!("settings-catalog-{id}").into()
 }
 
 // Reuse the approved workspace artwork and cache the handles. The narrow navigation keeps the labels and omits the decorative icons.

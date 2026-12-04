@@ -17,6 +17,7 @@ mod discard;
 
 const RECORDING_SETUP_CANCEL: &str = "recording-setup-cancel";
 const RECORDING_SETUP_OPEN: &str = "recording-setup-open";
+const RECORDING_SETUP_SCOPE: &str = "recording-setup-controls";
 const QUIT_CANCEL: &str = "quit-cancel";
 const QUIT_CONFIRM: &str = "quit-confirm";
 const RECENTS_WIDTH: u32 = 416;
@@ -26,7 +27,6 @@ struct RecordingSetupDialog {
     id: window::Id,
     issue: RecordingSetup,
     origin: CaptureOrigin,
-    open_focused: bool,
 }
 
 pub(crate) mod hud;
@@ -281,13 +281,13 @@ mod shutdown_tests {
         let _ = app.update(Message::Escape(dialog, std::time::Instant::now()));
         assert!(app.quit_dialog.is_none());
         let _ = app.workspace_action(Action::Quit);
-        let _ = app.update(Message::ConfirmQuit);
+        let _ = app.update(Message::ConfirmQuit(app.quit_dialog.unwrap()));
         assert!(matches!(requests.try_recv(), Ok(Request::Quit)));
         assert!(app.quitting && app.quit_dialog.is_none());
     }
 
     #[test]
-    fn tray_quit_bypasses_confirmation_and_does_not_restore_the_workspace() {
+    fn tray_quit_cancellation_keeps_the_take_running() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
             root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
@@ -297,15 +297,26 @@ mod shutdown_tests {
             tx, updates: mpsc::channel().1, intents: mpsc::channel().1,
             registration: None, platform: None, worker: None,
         });
-        let task = app.platform_event(PlatformEvent::Action(Intent::Quit));
-        assert_eq!(task.units(), 0, "tray quit must not open or restore a window");
-        assert!(app.quitting);
-        assert!(app.quit_dialog.is_none());
-        assert!(matches!(requests.try_recv(), Ok(Request::Quit)));
+        app.workspace.active = true;
+        app.capture_generation = Some(7);
+        for escape in [true, false] {
+            let _ = app.platform_event(PlatformEvent::Action(Intent::Quit));
+            let dialog = app.quit_dialog.expect("tray Quit must open the confirmation");
+            assert!(requests.try_recv().is_err());
+            if escape {
+                let _ = app.update(Message::Escape(dialog, Instant::now()));
+            } else {
+                let _ = app.update(Message::Close(dialog));
+            }
+            assert!(app.quit_dialog.is_none());
+            assert!(!app.quitting && app.workspace.active);
+            assert_eq!(app.capture_generation, Some(7));
+            assert!(requests.try_recv().is_err());
+        }
     }
 
     #[test]
-    fn tray_quit_closes_an_open_confirmation_without_waiting() {
+    fn repeated_quit_intents_share_one_confirmation_and_shutdown_request() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
             root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
@@ -316,11 +327,53 @@ mod shutdown_tests {
             registration: None, platform: None, worker: None,
         });
         let _ = app.workspace_action(Action::Quit);
-        assert!(app.quit_dialog.is_some());
+        let dialog = app.quit_dialog.unwrap();
         let _ = app.platform_event(PlatformEvent::Action(Intent::Quit));
+        assert_eq!(app.quit_dialog, Some(dialog));
+        assert!(requests.try_recv().is_err());
+        let _ = app.update(Message::ConfirmQuit(dialog));
         assert!(app.quitting);
         assert!(app.quit_dialog.is_none());
         assert!(matches!(requests.try_recv(), Ok(Request::Quit)));
+        let _ = app.update(Message::ConfirmQuit(dialog));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn no_tray_window_close_stays_on_the_graceful_path() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let (tx, requests) = mpsc::channel();
+        app.runtime = Some(Runtime {
+            tx, updates: mpsc::channel().1, intents: mpsc::channel().1,
+            registration: None, platform: None, worker: None,
+        });
+        app.workspace.active = true;
+        let _ = app.update(Message::Close(app.main));
+        assert!(app.quitting && app.quit_dialog.is_none());
+        assert!(matches!(requests.try_recv(), Ok(Request::Quit)));
+    }
+
+    #[test]
+    fn reopening_settings_preserves_the_original_invoker_until_navigation() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        app.runtime = Some(Runtime {
+            tx: mpsc::channel().0, updates: mpsc::channel().1, intents: mpsc::channel().1,
+            registration: None, platform: None, worker: None,
+        });
+        let _ = app.workspace_action(Action::Settings);
+        let window = app.settings.unwrap();
+        let _ = app.workspace_action(Action::SettingsSection("Models", "later-invoker"));
+        assert_eq!(app.settings, Some(window));
+        assert_eq!(app.settings_invoker.as_ref().unwrap().target.control, workspace::SETTINGS_BUTTON_ID);
+        let _ = app.workspace_action(Action::Navigate(Page::History));
+        let _ = app.workspace_action(Action::Navigate(Page::Home));
+        assert!(app.settings_invoker.is_none(), "leaving and returning to a page cannot revalidate an old invoker");
     }
 
     #[test]
@@ -450,7 +503,8 @@ pub enum Message {
     Theme(iced::theme::Mode),
     Resize(window::Id, Size),
     Close(window::Id),
-    ConfirmQuit,
+    ConfirmQuit(window::Id),
+    HudSettings,
     Escape(window::Id, std::time::Instant),
     Key(window::Id, keyboard::Key, keyboard::Modifiers, std::time::Instant),
     Workspace(Action),
@@ -527,6 +581,7 @@ pub enum Message {
     ModelDone(ModelTarget, Result<Option<PathBuf>, String>),
     ModelDownloadOffered(String, window::Id),
     LocalModelPicked(window::Id, Option<models::LocalModel>),
+    SettingsPickFinished(window::Id, Option<String>),
 }
 
 #[derive(Default)]
@@ -712,10 +767,27 @@ enum Pick {
     Track(String, u16, utterlane_desktop::retention::AudioFormat),
 }
 
+struct FocusReturn {
+    window: window::Id,
+    scope: &'static str,
+    control: &'static str,
+}
+
+struct WorkspaceInvoker {
+    target: FocusReturn,
+    page: Page,
+    detail: Option<String>,
+    note: Option<String>,
+    recovery: Option<String>,
+    guide_step: usize,
+    session_results: bool,
+}
+
 pub struct App {
     runtime: Option<Runtime>,
     root: PathBuf,
     main: window::Id,
+    main_hidden: bool,
     hud: Option<window::Id>,
     hud_state: hud::State,
     capture_generation: Option<u32>,
@@ -726,6 +798,7 @@ pub struct App {
     #[cfg(target_os = "linux")]
     gnome_hud: gnome_hud::Controller,
     settings: Option<window::Id>,
+    settings_invoker: Option<WorkspaceInvoker>,
     recording_setup: Option<RecordingSetupDialog>,
     picker: Option<window::Id>,
     picker_global: bool,
@@ -763,7 +836,9 @@ pub struct App {
     pub platform_notice: String,
     pub shortcut_notice: String,
     transfer: Option<Receiver<models::Progress>>,
-    model_picker: Option<window::Id>,
+    model_picker: Option<(window::Id, &'static str)>,
+    settings_picker: Option<(window::Id, &'static str)>,
+    model_invoker: Option<iced::widget::Id>,
     speaker_model: Option<PathBuf>,
     pub speaker_labels: Vec<local_asr::SpeakerSegment>,
     pub audio_tracks: Vec<(u16, utterlane_desktop::retention::AudioFormat)>,
@@ -773,6 +848,7 @@ pub struct App {
     pub labeling: Option<String>,
     system_dark: bool,
     quit_dialog: Option<window::Id>,
+    quit_invoker: Option<WorkspaceInvoker>,
     quitting: bool,
 }
 
@@ -964,6 +1040,7 @@ impl App {
                 runtime,
                 root,
                 main,
+                main_hidden: !options.show_workspace(options.tray),
                 hud: None,
                 hud_state: hud::State::default(),
                 capture_generation: None,
@@ -974,6 +1051,7 @@ impl App {
                 #[cfg(target_os = "linux")]
                 gnome_hud: gnome_hud::Controller::default(),
                 settings: None,
+                settings_invoker: None,
                 recording_setup: None,
                 picker: None,
                 picker_global: false,
@@ -1012,6 +1090,8 @@ impl App {
                 shortcut_notice: String::new(),
                 transfer: None,
                 model_picker: None,
+                settings_picker: None,
+                model_invoker: None,
                 speaker_model: None,
                 speaker_labels: vec![],
                 audio_tracks: vec![],
@@ -1021,6 +1101,7 @@ impl App {
                 labeling: None,
                 system_dark: false,
                 quit_dialog: None,
+                quit_invoker: None,
                 quitting: false,
             },
             Task::batch([
@@ -1169,7 +1250,7 @@ impl App {
             let quit = workspace::named_action_button(
                 QUIT_CONFIRM,
                 workspace::standard_button_widget("Quit Utterlane", workspace::Look::Danger, false),
-                Some(Message::ConfirmQuit),
+                Some(Message::ConfirmQuit(id)),
             );
             return container(column![
                 text("Quit Utterlane?").size(22),
@@ -1201,6 +1282,7 @@ impl App {
                 .spacing(15),
             )
             .padding(22)
+            .id(RECORDING_SETUP_SCOPE)
             .into();
         }
         if Some(id) == self.settings {
@@ -1228,12 +1310,18 @@ impl App {
                 _ => workspace::page(&self.workspace, self.dark()).map(Message::Workspace),
             }
         };
-        workspace::shell(
+        let body = workspace::shell(
             &self.workspace,
             surfaces::main_body(self, body),
             Message::Workspace,
             self.dark(),
-        )
+        );
+        let body = iced::widget::container(body).id(workspace::FOCUS_SCOPE);
+        if let Some(take) = self.delete_confirmation.as_deref() {
+            iced::widget::stack![workspace::covered(body.into()), surfaces::delete_confirmation(take)].into()
+        } else {
+            iced::widget::stack![body].into()
+        }
     }
     fn refresh_search(&mut self, picker: bool, more: bool) {
         let existing = if picker {
@@ -1329,11 +1417,60 @@ impl App {
             })
         })
     }
-    fn open_settings(&mut self) -> Task<Message> {
-        if self.runtime.is_none() {
+    fn workspace_invoker(&self, control: &'static str) -> WorkspaceInvoker {
+        WorkspaceInvoker {
+            target: FocusReturn { window: self.main, scope: workspace::FOCUS_SCOPE, control },
+            page: self.workspace.page,
+            detail: self.detail.as_ref().map(|detail| detail.id.clone()),
+            note: self.note_detail.as_ref().map(|(id, _)| id.clone()),
+            recovery: (control == surfaces::RECOVERY_SETTINGS_ID).then(|| self.recovery.id.clone()),
+            guide_step: self.workspace.guide.step(),
+            session_results: self.viewing_session,
+        }
+    }
+
+    fn invalidate_workspace_invokers(&mut self) {
+        self.settings_invoker = self.settings_invoker.take().filter(|invoker| invoker.target.window != self.main);
+        self.quit_invoker = None;
+    }
+
+    fn restore_invoker(&self, invoker: Option<WorkspaceInvoker>) -> Task<Message> {
+        let Some(invoker) = invoker else { return Task::none() };
+        let target = invoker.target;
+        if target.window == self.main {
+            if self.main_hidden || self.workspace.page != invoker.page
+                || self.detail.as_ref().map(|detail| &detail.id) != invoker.detail.as_ref()
+                || self.note_detail.as_ref().map(|(id, _)| id) != invoker.note.as_ref()
+                || invoker.recovery.as_ref().is_some_and(|id| *id != self.recovery.id || self.recovery.busy)
+                || self.workspace.guide.step() != invoker.guide_step
+                || self.viewing_session != invoker.session_results
+            {
+                return Task::none();
+            }
+        } else if self.hud != Some(target.window) {
             return Task::none();
         }
+        let focus = workspace::focus_in(target.scope, target.control);
+        if target.window == self.main {
+            window::gain_focus(target.window).chain(focus)
+        } else {
+            // The HUD is nonactivating. Returning a widget highlight must not forcibly activate it.
+            focus
+        }
+    }
+
+    fn open_settings(&mut self, invoker: Option<WorkspaceInvoker>) -> Task<Message> {
+        if self.runtime.is_none() || self.quitting {
+            return Task::none();
+        }
+        if let Some(dialog) = self.quit_dialog {
+            return window::gain_focus(dialog);
+        }
         if let Some(id) = self.settings {
+            // Another open command does not create a new Settings visit or replace its return target.
+            if self.model_picker.is_some() || self.settings_picker.is_some() {
+                return Task::none();
+            }
             return window::gain_focus(id);
         }
         let (id, open) = window::open(window::Settings {
@@ -1344,7 +1481,8 @@ impl App {
             ..Default::default()
         });
         self.settings = Some(id);
-        open.discard()
+        self.settings_invoker = invoker;
+        open.then(|_| workspace::focus_in(preferences::SETTINGS_FOCUS_SCOPE, preferences::SETTINGS_CLOSE_ID))
     }
     fn show_recording_setup(&mut self, setup: RecordingSetup, origin: CaptureOrigin) -> Task<Message> {
         self.workspace.notice = setup.message().into();
@@ -1363,8 +1501,8 @@ impl App {
             resizable: false,
             ..Default::default()
         });
-        self.recording_setup = Some(RecordingSetupDialog { id, issue: setup, origin, open_focused: false });
-        open.then(|_| iced::widget::operation::focus(RECORDING_SETUP_CANCEL))
+        self.recording_setup = Some(RecordingSetupDialog { id, issue: setup, origin });
+        open.then(|_| workspace::focus_in(RECORDING_SETUP_SCOPE, RECORDING_SETUP_CANCEL))
     }
     fn open_picker(
         &mut self,
@@ -1406,12 +1544,13 @@ impl App {
             Task::batch([placement, iced::widget::operation::focus("recent-search")])
         })
     }
-    fn restore(&self) -> Task<Message> {
+    fn restore(&mut self) -> Task<Message> {
+        self.main_hidden = false;
         window::set_mode(self.main, window::Mode::Windowed)
             .chain(window::minimize(self.main, false))
             .chain(window::gain_focus(self.main))
     }
-    fn request_quit(&mut self) -> Task<Message> {
+    fn request_quit(&mut self, invoker: Option<WorkspaceInvoker>) -> Task<Message> {
         if self.quitting {
             return Task::none();
         }
@@ -1426,9 +1565,10 @@ impl App {
             ..Default::default()
         });
         self.quit_dialog = Some(id);
-        open.then(|_| iced::widget::operation::focus(QUIT_CANCEL))
+        self.quit_invoker = invoker;
+        open.then(|_| workspace::focus_in("quit-controls", QUIT_CANCEL))
     }
-    fn quit(&mut self, show_workspace: bool) -> Task<Message> {
+    fn quit(&mut self, show_notice: bool) -> Task<Message> {
         if self.quitting {
             return Task::none();
         }
@@ -1443,12 +1583,10 @@ impl App {
             self.quitting = true;
             #[cfg(target_os = "macos")]
             if let Some(hud) = &self.mac_hud { hud.hide(); }
-            if show_workspace {
+            if show_notice {
                 self.workspace.notice = "Closing · preserving audio and finishing active work".into();
-                self.restore()
-            } else {
-                Task::none()
             }
+            Task::none()
         } else {
             iced::exit()
         }
@@ -1456,21 +1594,29 @@ impl App {
     fn close(&mut self, id: window::Id) -> Task<Message> {
         if self.quit_dialog == Some(id) {
             self.quit_dialog = None;
-            return window::close(id).chain(iced::widget::operation::focus(workspace::QUIT_BUTTON_ID));
+            let invoker = self.quit_invoker.take();
+            return window::close(id).chain(self.restore_invoker(invoker));
         }
         if self.recording_setup.as_ref().is_some_and(|dialog| dialog.id == id) {
             let dialog = self.recording_setup.take().unwrap();
             let restore = match dialog.origin {
-                CaptureOrigin::Home => Some(workspace::HOME_RECORD_ID),
-                CaptureOrigin::Hud => Some(hud::RECORD_ID),
-                CaptureOrigin::Shortcut => None,
+                CaptureOrigin::Home if !self.main_hidden && self.workspace.page == Page::Home =>
+                    workspace::focus_in(workspace::FOCUS_SCOPE, workspace::HOME_RECORD_ID),
+                CaptureOrigin::Hud if self.hud.is_some() => workspace::focus_in(hud::FOCUS_SCOPE, hud::RECORD_ID),
+                _ => Task::none(),
             };
-            return window::close(id).chain(restore.map_or_else(Task::none, iced::widget::operation::focus));
+            return window::close(id).chain(restore);
         }
         if self.settings == Some(id) {
+            if self.model_picker.is_some() || self.settings_picker.is_some() {
+                return Task::none();
+            }
             self.prefs.cancel_model_import();
-            self.model_picker = None;
+            self.prefs.cancel_hotkey();
+            self.model_invoker = None;
             self.settings = None;
+            let invoker = self.settings_invoker.take();
+            return window::close(id).chain(self.restore_invoker(invoker));
         } else if self.picker == Some(id) {
             self.picker = None;
             if let Some(serial) = self.recents.pending.take() {
@@ -1487,6 +1633,8 @@ impl App {
         } else if id == self.main {
             self.detail_audio = Default::default();
             return if self.workspace.can_tray && !self.quitting {
+                self.main_hidden = true;
+                self.invalidate_workspace_invokers();
                 window::set_mode(self.main, window::Mode::Hidden)
             } else {
                 self.quit(false)
@@ -2006,14 +2154,7 @@ impl App {
                 self.platform_notice = "Tray unavailable. Use the workspace controls.".into();
                 return self.restore();
             }
-            Intent::Quit => {
-                // Quitting from the system tray is an explicit exit request. Do not ask again or restore the
-                // workspace; close any confirmation that is already open and let the controller shut down.
-                if let Some(dialog) = self.quit_dialog.take() {
-                    return window::close(dialog).chain(self.quit(false));
-                }
-                return self.quit(false);
-            }
+            Intent::Quit => return self.request_quit(None),
         }
         Task::none()
     }
@@ -2119,10 +2260,28 @@ impl App {
         let Some(runtime) = &self.runtime else {
             return Task::none();
         };
-        let tx = runtime.tx.clone();
+        Self::picker_task(runtime.tx.clone(), kind, None, rfd::AsyncFileDialog::new())
+    }
+
+    fn pick_in_settings(&mut self, kind: Pick, control: &'static str) -> Task<Message> {
+        let Some(id) = self.settings else { return Task::none() };
+        if self.settings_picker.is_some() || self.model_picker.is_some() {
+            return Task::none();
+        }
+        let Some(tx) = self.runtime.as_ref().map(|runtime| runtime.tx.clone()) else { return Task::none() };
+        self.settings_picker = Some((id, control));
+        window::run(id, |parent| rfd::AsyncFileDialog::new().set_parent(parent))
+            .then(move |dialog| Self::picker_task(tx.clone(), kind.clone(), Some(id), dialog))
+    }
+
+    fn picker_task(
+        tx: mpsc::Sender<Request>,
+        kind: Pick,
+        settings: Option<window::Id>,
+        dialog: rfd::AsyncFileDialog,
+    ) -> Task<Message> {
         Task::perform(
             async move {
-                let dialog = rfd::AsyncFileDialog::new();
                 let request = match kind {
                     Pick::Files => Request::Import(
                         dialog
@@ -2211,7 +2370,10 @@ impl App {
                     "Workspace service stopped before the selection could be used.".to_owned()
                 })
             },
-            |error| error.map_or(Message::Idle, Message::Error),
+            move |error| match settings {
+                Some(id) => Message::SettingsPickFinished(id, error),
+                None => error.map_or(Message::Idle, Message::Error),
+            },
         )
     }
 
@@ -2242,12 +2404,16 @@ impl App {
         let Some(settings) = self.settings else {
             return Task::none();
         };
-        if self.transfer.is_some() || self.model_picker.is_some() || self.prefs.choosing_model_storage()
+        if self.transfer.is_some() || self.model_picker.is_some() || self.settings_picker.is_some() || self.prefs.choosing_model_storage()
             || self.prefs.model_selection_busy()
         {
             return Task::none();
         }
-        self.model_picker = Some(settings);
+        let control = match kind {
+            models::LocalKind::CustomSpeech => preferences::Message::PickModel,
+            models::LocalKind::Speaker => preferences::Message::PickSpeakerModel,
+        }.picker_invoker().unwrap();
+        self.model_picker = Some((settings, control));
         window::run(settings, move |parent| {
                 let title = match &kind {
                     models::LocalKind::CustomSpeech => "Choose custom speech model",
@@ -2317,6 +2483,7 @@ impl App {
     fn workspace_action(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Navigate(page) => {
+                self.invalidate_workspace_invokers();
                 self.detail = None;
                 self.note_detail = None;
                 self.opening_note = None;
@@ -2333,11 +2500,13 @@ impl App {
                 }
             }
             Action::ToggleRail => self.workspace.expanded = !self.workspace.expanded,
-            Action::Settings => return self.open_settings(),
+            Action::Settings => return self.open_settings(Some(self.workspace_invoker(workspace::SETTINGS_BUTTON_ID))),
             Action::Hud => return self.open_hud(false),
-            Action::Quit => return self.request_quit(),
+            Action::Quit => return self.request_quit(Some(self.workspace_invoker(workspace::QUIT_BUTTON_ID))),
             Action::Tray => {
                 let has_tray = self.workspace.can_tray;
+                self.main_hidden = true;
+                self.invalidate_workspace_invokers();
                 return if has_tray {
                     window::set_mode(self.main, window::Mode::Hidden)
                 } else {
@@ -2357,7 +2526,10 @@ impl App {
                 self.send(Request::Onboard);
                 self.workspace.navigate(Page::Home);
             }
-            Action::SettingsSection(section) => {
+            Action::SettingsSection(section, invoker) => {
+                if self.prefs.choosing_model_storage() || self.model_picker.is_some() || self.settings_picker.is_some() {
+                    return self.open_settings(None);
+                }
                 use preferences::Section::*;
                 self.prefs.show(match section {
                     "Models" => Models,
@@ -2371,7 +2543,7 @@ impl App {
                     "About" => About,
                     _ => General,
                 });
-                return self.open_settings();
+                return self.open_settings(Some(self.workspace_invoker(invoker)));
             }
             Action::CopyHome => {
                 if self.workspace.can_copy_home() {
@@ -2487,10 +2659,20 @@ impl App {
                 }
             }
             Message::Close(id) => return self.close(id),
-            Message::ConfirmQuit => {
-                if let Some(id) = self.quit_dialog.take() {
-                    return window::close(id).chain(self.quit(true));
+            Message::ConfirmQuit(id) => {
+                if self.quit_dialog == Some(id) {
+                    self.quit_dialog = None;
+                    self.quit_invoker = None;
+                    return window::close(id).chain(self.quit(!self.main_hidden));
                 }
+            }
+            Message::HudSettings => {
+                let invoker = self.hud.map(|id| {
+                    let mut invoker = self.workspace_invoker(hud::SETTINGS_ID);
+                    invoker.target = FocusReturn { window: id, scope: hud::FOCUS_SCOPE, control: hud::SETTINGS_ID };
+                    invoker
+                });
+                return self.open_settings(invoker);
             }
             Message::Key(id, key, mods, at) => {
                 if mods.is_empty()
@@ -2502,45 +2684,29 @@ impl App {
                     return self.discard_pressed(generation, at);
                 }
                 if let Some(task) = self.hud_key(id,&key,mods) { return task; }
-                if key == keyboard::Key::Named(keyboard::key::Named::Tab) {
+                if key == keyboard::Key::Named(keyboard::key::Named::Tab)
+                    && (mods.is_empty() || mods == keyboard::Modifiers::SHIFT)
+                {
                     if self.quit_dialog == Some(id) {
-                        use iced::advanced::widget::{Id, operate, operation};
-                        let scope = Id::from("quit-controls");
-                        return if mods.shift() {
-                            operate(operation::scope(scope, operation::focusable::focus_previous()))
-                        } else {
-                            operate(operation::scope(scope, operation::focusable::focus_next()))
-                        };
+                        return workspace::cycle_focus("quit-controls", mods.shift());
                     }
-                    if let Some(dialog) = &mut self.recording_setup
-                        && dialog.id == id
-                    {
-                        // Iced's default focus traversal includes other open windows. Keep this dialog's two keyboard actions local.
-                        dialog.open_focused = !dialog.open_focused;
-                        return iced::widget::operation::focus(if dialog.open_focused {
-                            RECORDING_SETUP_OPEN
-                        } else {
-                            RECORDING_SETUP_CANCEL
-                        });
+                    if self.recording_setup.as_ref().is_some_and(|dialog| dialog.id == id) {
+                        return workspace::cycle_focus(RECORDING_SETUP_SCOPE, mods.shift());
                     }
                     if self.picker == Some(id) {
                         return surfaces::focus_recents(mods.shift()).chain(workspace::reveal_focus());
                     }
                     if self.settings == Some(id) {
-                        use iced::advanced::widget::{Id, operate, operation};
-                        let scope = Id::from(preferences::SETTINGS_FOCUS_SCOPE);
-                        return if mods.shift() {
-                            operate(operation::scope(scope, operation::focusable::focus_previous()))
-                        } else {
-                            operate(operation::scope(scope, operation::focusable::focus_next()))
-                        }.chain(workspace::reveal_focus());
+                        return workspace::cycle_focus(self.prefs.focus_scope(), mods.shift());
                     }
-                    let focus = if mods.shift() {
-                        iced::widget::operation::focus_previous()
-                    } else {
-                        iced::widget::operation::focus_next()
-                    };
-                    return focus.chain(workspace::reveal_focus());
+                    if id == self.main {
+                        let scope = if self.delete_confirmation.is_some() {
+                            surfaces::DELETE_SCOPE
+                        } else {
+                            workspace::FOCUS_SCOPE
+                        };
+                        return workspace::cycle_focus(scope, mods.shift());
+                    }
                 }
                 if self.settings == Some(id) && self.prefs.recording_hotkey() {
                     return self.update(Message::Preferences(preferences::Message::HotkeyPressed(
@@ -2555,10 +2721,10 @@ impl App {
                 if let Some(task) = self.leave_hud_keyboard_control(id, false) {
                     return task;
                 }
-                if id == self.main && self.workspace.close_drawer() {
-                    return Task::none();
+                if id == self.main && self.delete_confirmation.is_some() {
+                    return self.update(Message::CancelDeleteTranscript);
                 }
-                if id == self.main && self.delete_confirmation.take().is_some() {
+                if id == self.main && self.workspace.close_drawer() {
                     return Task::none();
                 }
                 if id == self.main && self.discard_note_confirmation.take().is_some() {
@@ -2573,11 +2739,14 @@ impl App {
                 {
                     return self.discard_pressed(generation, at);
                 }
-                if self.settings == Some(id) && (self.prefs.cancel_model_import() || self.prefs.cancel_hotkey()) {
+                if self.settings == Some(id) && self.prefs.choosing_model_storage() {
+                    return self.update(Message::Preferences(preferences::Message::CancelModelImport));
+                } else if self.settings == Some(id) && self.prefs.cancel_hotkey() {
                 } else if id != self.main {
                     return self.close(id);
                 } else {
                     if self.recovery.confirming.take().is_none() && !self.workspace.close_drawer() {
+                        self.invalidate_workspace_invokers();
                         let note_closed = self.note_detail.take().is_some() || self.opening_note.is_some();
                         self.opening_note = None;
                         if self.detail.take().is_none() && !note_closed { self.viewing_session = false; }
@@ -2590,7 +2759,16 @@ impl App {
                 if let Some(dialog) = self.recording_setup.take() {
                     let (_, section) = surfaces::recording_setup_action(dialog.issue);
                     self.prefs.show(section);
-                    return window::close(dialog.id).chain(self.open_settings());
+                    let invoker = match dialog.origin {
+                        CaptureOrigin::Home => Some(self.workspace_invoker(workspace::HOME_RECORD_ID)),
+                        _ => None,
+                    };
+                    return window::close(dialog.id).chain(self.open_settings(invoker));
+                }
+            }
+            Message::Preferences(preferences::Message::CancelModelImport) => {
+                if self.prefs.cancel_model_import() && let Some(control) = self.model_invoker.take() {
+                    return workspace::focus_in(preferences::SETTINGS_FOCUS_SCOPE, control);
                 }
             }
             Message::Preferences(msg) => match self.prefs.update(msg, &self.root) {
@@ -2624,8 +2802,8 @@ impl App {
                 Ok(preferences::Effect::PickModel) => {
                     return self.pick_local_model(models::LocalKind::CustomSpeech);
                 }
-                Ok(preferences::Effect::PickEngine) => return self.pick(Pick::Engine),
-                Ok(preferences::Effect::PickCue(kind)) => return self.pick(Pick::Cue(kind)),
+                Ok(preferences::Effect::PickEngine) => return self.pick_in_settings(Pick::Engine, preferences::Message::PickEngine.picker_invoker().unwrap()),
+                Ok(preferences::Effect::PickCue(kind)) => return self.pick_in_settings(Pick::Cue(kind), preferences::Message::PickCue(kind).picker_invoker().unwrap()),
                 Ok(preferences::Effect::PickSpeakerModel) => {
                     return self.pick_local_model(models::LocalKind::Speaker);
                 }
@@ -2635,9 +2813,11 @@ impl App {
                     }
                 }
                 Ok(preferences::Effect::DownloadModel(id)) => {
+                    self.model_invoker = None;
                     return self.model_task(ModelAction::Download(id));
                 }
                 Ok(preferences::Effect::ImportLocal(model, storage)) => {
+                    self.model_invoker = None;
                     return self.model_task(ModelAction::Import(model, storage));
                 }
                 Ok(preferences::Effect::CopyDiagnostics(report)) => {
@@ -2676,8 +2856,8 @@ impl App {
                         Message::DiagnosticResult,
                     );
                 }
-                Ok(preferences::Effect::PickNotebook) => return self.pick(Pick::Notebook),
-                Ok(preferences::Effect::PickFolder) => return self.pick(Pick::NotesFolder),
+                Ok(preferences::Effect::PickNotebook) => return self.pick_in_settings(Pick::Notebook, preferences::Message::PickNotebook.picker_invoker().unwrap()),
+                Ok(preferences::Effect::PickFolder) => return self.pick_in_settings(Pick::NotesFolder, preferences::Message::PickFolder.picker_invoker().unwrap()),
                 Ok(preferences::Effect::Rebind(s, c)) => {
                     if let Some(platform) = self.runtime.as_mut().and_then(|r| r.platform.as_mut())
                     {
@@ -2863,6 +3043,7 @@ impl App {
                 }
             },
             Message::CloseDetail => {
+                self.invalidate_workspace_invokers();
                 self.detail = None;
                 self.note_detail = None;
                 self.opening_note = None;
@@ -2876,10 +3057,16 @@ impl App {
                     && self.deleting_transcript.is_none()
                 {
                     self.delete_confirmation = Some(id);
-                    return iced::widget::operation::focus("keep-transcript");
+                    return workspace::focus_in(surfaces::DELETE_SCOPE, surfaces::DELETE_KEEP);
                 }
             }
-            Message::CancelDeleteTranscript => self.delete_confirmation = None,
+            Message::CancelDeleteTranscript => {
+                if let Some(id) = self.delete_confirmation.take()
+                    && self.detail.as_ref().is_some_and(|detail| detail.id == id && !detail.text.is_empty())
+                {
+                    return workspace::focus_in(workspace::FOCUS_SCOPE, surfaces::DELETE_INVOKER);
+                }
+            }
             Message::DeleteTranscript(id) => {
                 if self.delete_confirmation.as_ref() == Some(&id)
                     && self.detail.as_ref().is_some_and(|detail| detail.id == id)
@@ -3073,14 +3260,31 @@ impl App {
                 self.prefs.observe(&Update::Notice(notice));
             }
             Message::LocalModelPicked(settings, model) => {
-                if self.model_picker != Some(settings) {
+                let Some((owner, control)) = self.model_picker else { return Task::none() };
+                if owner != settings {
                     return Task::none();
                 }
                 self.model_picker = None;
-                if self.settings == Some(settings) && !self.quitting && self.transfer.is_none()
-                    && let Some(model) = model
+                if self.settings == Some(settings) && !self.quitting {
+                    if let Some(model) = model.filter(|_| self.transfer.is_none()) {
+                        self.prefs.offer_model_storage(model);
+                        self.model_invoker = Some(control.into());
+                        return workspace::focus_in(preferences::MODEL_CONFIRM_SCOPE, preferences::MODEL_CANCEL_ID);
+                    }
+                    return workspace::focus_in(preferences::SETTINGS_FOCUS_SCOPE, control);
+                }
+            }
+            Message::SettingsPickFinished(settings, error) => {
+                if let Some((owner, control)) = self.settings_picker
+                    && owner == settings
                 {
-                    self.prefs.offer_model_storage(model);
+                    self.settings_picker = None;
+                    if let Some(error) = error {
+                        self.prefs.observe(&Update::Notice(error));
+                    }
+                    if self.settings == Some(settings) && !self.quitting {
+                        return workspace::focus_in(preferences::SETTINGS_FOCUS_SCOPE, control);
+                    }
                 }
             }
             Message::ModelDone(target, result) => {
@@ -3120,7 +3324,12 @@ impl App {
                 self.prefs.record_transfer(preferences::TransferStage::AwaitingDownload);
                 self.prefs.observe(&Update::Notice(String::new()));
                 if self.settings == Some(settings) && !self.quitting {
+                    let control = preferences::catalog_control_id(&id);
                     self.prefs.offer_model_download(id);
+                    if self.prefs.choosing_model_storage() {
+                        self.model_invoker = Some(control);
+                        return workspace::focus_in(preferences::MODEL_CONFIRM_SCOPE, preferences::MODEL_CANCEL_ID);
+                    }
                 }
             }
         }

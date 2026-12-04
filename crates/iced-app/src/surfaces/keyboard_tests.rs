@@ -209,6 +209,47 @@ fn settings_storage_is_reachable_by_keyboard() {
     panic!("Tab could not reach Settings → Storage & privacy");
 }
 
+#[test]
+fn narrow_settings_model_confirmation_contains_focus_and_starts_on_cancel() {
+    use crate::preferences::{self, Section};
+    use crate::workspace::cycle_operation;
+    let mut prefs = preferences::Preferences::default();
+    prefs.show(Section::Models);
+    prefs.offer_model_storage(crate::models::LocalModel {
+        kind: crate::models::LocalKind::CustomSpeech,
+        path: "test-model.gguf".into(),
+    });
+    let mut view = Surface::at_size(prefs.view().map(Message::Preferences), Size::new(360., 300.));
+    view.focus(operation::scope(
+        preferences::MODEL_CONFIRM_SCOPE.into(),
+        operation::focusable::focus(preferences::MODEL_CANCEL_ID.into()),
+    ));
+    assert!(matches!(view.press(Named::Enter, false).as_slice(),
+        [Message::Preferences(preferences::Message::CancelModelImport)]));
+    for _ in 0..2 {
+        view.focus(cycle_operation(preferences::MODEL_CONFIRM_SCOPE, false));
+        assert!(matches!(view.press(Named::Enter, false).as_slice(),
+            [Message::Preferences(preferences::Message::ModelStorage(_))]));
+    }
+    view.focus(cycle_operation(preferences::MODEL_CONFIRM_SCOPE, false));
+    assert!(matches!(view.press(Named::Enter, false).as_slice(),
+        [Message::Preferences(preferences::Message::CancelModelImport)]));
+}
+
+#[test]
+fn delete_confirmation_wraps_through_its_actions_only() {
+    let mut view = Surface::new(library::delete_confirmation("selected-take"));
+    view.focus(operation::scope(
+        DELETE_SCOPE.into(),
+        operation::focusable::focus(DELETE_KEEP.into()),
+    ));
+    assert!(matches!(view.press(Named::Enter, false).as_slice(), [Message::CancelDeleteTranscript]));
+    view.focus(crate::workspace::cycle_operation(DELETE_SCOPE, false));
+    assert!(matches!(view.press(Named::Enter, false).as_slice(), [Message::DeleteTranscript(id)] if id == "selected-take"));
+    view.focus(crate::workspace::cycle_operation(DELETE_SCOPE, false));
+    assert!(matches!(view.press(Named::Enter, false).as_slice(), [Message::CancelDeleteTranscript]));
+}
+
 /// Tab through the actual detail controls and copy the complete expected value into an in-process clipboard.
 pub(crate) fn check_selectable_text(view: Element<'_, Message>, expected: &str, dark: bool) {
     use iced::advanced::renderer::{Headless, Style};
@@ -526,7 +567,7 @@ fn recovery_skips_disabled_actions_and_requires_a_separate_discard_confirmation(
     surface.focus(operation::focusable::focus_next());
     assert!(matches!(
         surface.press(Named::Enter, false).as_slice(),
-        [Message::Workspace(Action::SettingsSection("Models"))]
+        [Message::Workspace(Action::SettingsSection("Models", super::RECOVERY_SETTINGS_ID))]
     ));
     for _ in 0..3 {
         surface.focus(operation::focusable::focus_next());
@@ -567,7 +608,7 @@ fn recovery_routes_engine_failure_to_engine_setup_without_requesting_transcripti
     surface.focus(operation::focusable::focus_next());
     assert!(matches!(
         surface.press(Named::Enter, false).as_slice(),
-        [Message::Workspace(Action::SettingsSection("Engine"))]
+        [Message::Workspace(Action::SettingsSection("Engine", super::RECOVERY_SETTINGS_ID))]
     ));
     surface.focus(operation::focusable::focus_next());
     assert!(matches!(

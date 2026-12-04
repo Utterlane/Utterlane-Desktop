@@ -187,7 +187,7 @@ impl App {
                     }
                     tasks.push(match action {
                         HudAction::Recents => self.open_picker(false, None),
-                        HudAction::Settings => self.open_settings(),
+                        HudAction::Settings => self.open_settings(None),
                         _ => self.restore(),
                     });
                 }

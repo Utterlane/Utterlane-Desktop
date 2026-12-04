@@ -1,5 +1,5 @@
 use super::artwork::{self, Glyph};
-use super::controls::{activate, body, command, covered, heading, hint, line};
+use super::controls::{activate, body, command, covered, heading, hint, line, workspace_action_button};
 use super::style::{Colors, Look, semibold, surface};
 use super::{Action, Layout, Page, ViewState};
 use iced::widget::{
@@ -43,7 +43,7 @@ fn nav_item(
         .spacing(11)
         .into()
     };
-    let item = activate(
+    let item = workspace_action_button(
         button(contents)
             .width(Fill)
             .height(38)

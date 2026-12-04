@@ -13,7 +13,7 @@ use iced::{Center, Color, Element, Event, Fill, Length, Rectangle, Renderer, Siz
 use std::borrow::Cow;
 
 /// Keep the covered page painted and its scroll/selection state intact, but omit it from pointer, keyboard, clipboard and focus operations while the navigation drawer is open.
-pub(super) fn covered<'a, M: 'a>(body: Element<'a, M>) -> Element<'a, M> {
+pub(crate) fn covered<'a, M: 'a>(body: Element<'a, M>) -> Element<'a, M> {
     struct Covered<'a, M>(Element<'a, M>);
     impl<M> Widget<M, Theme, Renderer> for Covered<'_, M> {
         fn tag(&self) -> tree::Tag {
@@ -124,7 +124,7 @@ pub(super) fn command<'a>(
     )
     .padding(BUTTON_PADDING)
     .style(Look::Command.style());
-    activate(btn, action, c.blue)
+    workspace_action_button(btn, action, c.blue)
 }
 
 pub(super) fn link<'a>(label: &'a str, action: Action, c: Colors) -> Element<'a, Action> {
@@ -138,7 +138,20 @@ pub(super) fn link<'a>(label: &'a str, action: Action, c: Colors) -> Element<'a,
     )
     .padding([5, 3])
     .style(Look::Link.style());
-    activate(btn, Some(action), c.blue)
+    workspace_action_button(btn, Some(action), c.blue)
+}
+
+pub(super) fn workspace_action_button<'a>(
+    button: Button<'a, Action>,
+    action: Option<Action>,
+    ring: Color,
+) -> Element<'a, Action> {
+    let id = action.as_ref().and_then(|action| match action {
+        Action::Settings => Some(super::SETTINGS_BUTTON_ID),
+        Action::SettingsSection(_, invoker) => Some(*invoker),
+        _ => None,
+    });
+    key_button(button, action, Some(ring), id.map(Into::into))
 }
 
 #[derive(Default)]
@@ -216,7 +229,7 @@ pub(crate) fn standard_button<'a, M: Clone + 'a>(
 
 /// Support explicit focus placement without implicitly activating the action.
 pub(crate) fn named_action_button<'a, M: Clone + 'a>(
-    id: &'static str,
+    id: impl Into<iced::widget::Id>,
     button: Button<'a, M>,
     action: Option<M>,
 ) -> Element<'a, M> {
@@ -243,6 +256,16 @@ pub(crate) fn keyboard_choice<'a, M: Clone + 'a>(
     action: Option<M>,
 ) -> Element<'a, M> {
     Element::new(KeyButton { inner: control, action: action.map(KeyAction::Activate), ring: None, id: None })
+}
+
+pub(crate) fn named_keyboard_choice<'a, M: Clone + 'a>(
+    id: impl Into<iced::widget::Id>,
+    control: Element<'a, M>,
+    action: Option<M>,
+) -> Element<'a, M> {
+    Element::new(KeyButton {
+        inner: control, action: action.map(KeyAction::Activate), ring: None, id: Some(id.into()),
+    })
 }
 
 /// Give a passive information icon a tab stop that reveals the same tooltip as hover.
