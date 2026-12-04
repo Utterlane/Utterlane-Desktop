@@ -41,6 +41,13 @@ test("invalid frames cannot paint and valid normalized values survive unchanged"
     assert.deepEqual(hud.applyRead(state, null, frame).frame.levels, [0.2, 0.6]);
 });
 
+test("the Qt sequence shape is normalized before painting", () => {
+    const state = hud.applyRead(hud.emptyView(), idle, null);
+    const levels = { 0: 0.2, 1: 0.6, length: 2 };
+    assert.deepEqual(hud.applyRead(state, null, { ...frame, levels }).frame.levels, [0.2, 0.6]);
+    assert.equal(hud.applyRead(state, null, { ...frame, levels: { length: 513 } }).frame, null);
+});
+
 test("presses have a fixed intent and an epoch even across Stop tail", () => {
     assert.deepEqual(hud.captureIntent(idle), { opcode: "Record", epoch: "12" });
     assert.deepEqual(hud.captureIntent(recording), { opcode: "Stop", epoch: "13" });
