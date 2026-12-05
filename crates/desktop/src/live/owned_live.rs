@@ -411,6 +411,120 @@ fn read_pcm(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::Cell, io::Cursor};
+
+    struct MeetingFeed<'a> {
+        pcm: Cursor<&'a [u8]>,
+        frame_bytes: u64,
+        monitor: &'a LiveMonitor,
+        draft_at: &'a Cell<Option<u64>>,
+        read_frame: &'a Cell<u64>,
+        eof: &'a Cell<bool>,
+    }
+
+    impl Read for MeetingFeed<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.draft_at.get().is_none() && self.monitor.state().tentative.is_some() {
+                self.draft_at.set(Some(self.read_frame.get()));
+            }
+            let count = self.pcm.read(buffer)?;
+            self.read_frame.set(self.pcm.position() / self.frame_bytes);
+            self.eof.set(count == 0);
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn accepted_clock_meeting_feasibility() {
+        // The real reader, windower and seam decide what can become authoritative. The decoder
+        // returns an unambiguous timed word each second and completes with no simulated delay.
+        // A segment sent by the recognizer is only a lower bound: the writer must also commit it.
+        for (case, rate, channels, duration, quiet_cuts, first_draft, first_segment, pre_stop) in [
+            ("quiet control", 16_000, 1, 9, true, 64_000, 112_000, true),
+            ("short", 16_000, 1, 9, false, 96_000, 144_000, false),
+            ("continuous mono", 16_000, 1, 18, false, 96_000, 256_000, true),
+            ("continuous stereo", 48_000, 2, 18, false, 288_000, 716_480, true),
+        ] {
+            let format = InputFormat { sample_rate: rate, channels };
+            let rate = u64::from(rate);
+            let channels = usize::from(channels);
+            let total = duration * rate;
+            let stop = total - rate / 2;
+            let source: Vec<i16> = (0..total)
+                .flat_map(|frame| {
+                    let ms = frame * 1000 / rate;
+                    let sample = if quiet_cuts && ((2400..3100).contains(&ms) || (5400..6100).contains(&ms)) {
+                        0
+                    } else {
+                        // Marks the absolute window origin for the decoder without making a quiet cut.
+                        i16::try_from(1000 + frame / 32).unwrap()
+                    };
+                    std::iter::repeat_n(sample, channels)
+                })
+                .collect();
+            let pcm: Vec<_> = source.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+            let monitor = LiveMonitor::new(None);
+            let draft_at = Cell::new(None);
+            let read_frame = Cell::new(0);
+            let eof = Cell::new(false);
+            let mut requests = Vec::new();
+            let mut segments = Vec::new();
+            assert!(recognize_windows(
+                MeetingFeed {
+                    pcm: Cursor::new(pcm.as_slice()),
+                    frame_bytes: 2 * channels as u64,
+                    monitor: &monitor,
+                    draft_at: &draft_at,
+                    read_frame: &read_frame,
+                    eof: &eof,
+                },
+                format,
+                OwnedWindows::new(format).unwrap(),
+                &monitor,
+                &Cancellation::default(),
+                None,
+                false,
+                |window, _| {
+                    let first = u64::try_from(window[0] - 1000).unwrap() * 32;
+                    let end = first + (window.len() / channels) as u64;
+                    assert_eq!(window, &source[first as usize * channels..end as usize * channels]);
+                    requests.push((first, end));
+                    let words = (0..duration)
+                        .filter_map(|ordinal| {
+                            let at = ordinal * rate + rate / 4;
+                            let until = at + rate / 10;
+                            (first <= at && until <= end).then(|| TimedWord {
+                                start_frame: (at - first) as u32,
+                                end_frame: Some((until - first) as u32),
+                                text: format!(" word{ordinal}"),
+                            })
+                        })
+                        .collect();
+                    Ok(Some(words))
+                },
+                |segment| {
+                    segments.push((read_frame.get(), eof.get(), segment));
+                    Ok(())
+                },
+            ).unwrap(), "{case}");
+
+            let first = &segments[0];
+            eprintln!("{case}: rate={rate} channels={channels} stop={stop} eof={total} draft={:?} first_segment={} segment_at_eof={} requests={requests:?}",
+                draft_at.get(), first.0, first.1);
+            assert_eq!(draft_at.get(), Some(first_draft), "{case}: live draft");
+            assert_eq!(first.0, first_segment, "{case}: earliest word handoff");
+            assert_eq!(first.0 < stop && !first.1, pre_stop, "{case}: pre-Stop clock");
+            assert_eq!(segments.last().unwrap().2.end_frame, total);
+            for pair in segments.windows(2) {
+                assert_eq!(pair[0].2.end_frame, pair[1].2.start_frame, "{case}: owned frames");
+            }
+            let actual: Vec<_> = segments.iter().flat_map(|(_, _, segment)| segment.text.split_whitespace()).collect();
+            let expected: Vec<_> = (0..duration).map(|word| format!("word{word}")).collect();
+            assert_eq!(actual, expected, "{case}: ordered raw words");
+            assert_eq!(read_frame.get(), total, "{case}: synthetic PCM frames");
+            assert_eq!(requests.len(), 3 - usize::from(case == "short"), "{case}: speech requests");
+        }
+    }
 
     #[test]
     fn cancellation_survives_the_transition_to_untimed_recognition() {

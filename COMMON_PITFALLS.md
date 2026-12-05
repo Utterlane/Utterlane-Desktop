@@ -48,6 +48,12 @@ A worker can negotiate timed requests even when the loaded model returns a place
 
 An earlier first cut helps only if there is enough input to emit it during capture. At EOF before its lookahead completes, a cut made solely to show text sooner can decode the full buffer and then decode its suffix again. Keep the ordinary quiet and size cuts, and check both the request count and the last words for a take ending inside the first cut’s lookahead.
 
+## Live captions can precede the accepted word clock
+
+A useful draft is not yet a checkpoint: the timed Meeting scheduler keeps the first hypothesis replaceable until the next decode establishes a shared seam, or until input closes. The `accepted_clock_meeting_feasibility` test runs the real scheduler with instant, deterministic timed words. In a short take the draft arrived at 6 s, Stop was at 8.5 s, and the first checkpoint candidate arrived only at the 9 s input close. A quiet-cut control handed off its first segment at 7 s; sustained input needed 16 s at 16 kHz mono and about 14.93 s at 48 kHz stereo. These are input-clock observations before journal acknowledgment, not native ASR or label latency.
+
+Do not treat a visible draft, a recognizer send, or a helper with usable probabilities as proof that an accepted-word label can appear during recording. Verify short, sustained and quiet-cut takes against distinct draft, Stop, input-close and checkpoint events. Report a missed live label even when finalization later produces complete text.
+
 ## A second speech decode can reject otherwise usable speaker labels
 
 The legacy speaker job identified voices but rejected the labels when its speech decode differed from the retained transcript. Even equal text cannot prove that two decodes chose the same word times, especially in repeated speech. Use the word clock from the decode that actually published the transcript, including on finalized WAV replay. Check the original PCM and label receipt, and run both a timed live recording and a disputed-join replay with the legacy path unavailable. An unsupported timing protocol or incomplete timing must still return plain text.
