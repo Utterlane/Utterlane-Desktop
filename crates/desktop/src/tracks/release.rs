@@ -721,7 +721,12 @@ pub fn confirm(root: &Path, key: &ReleaseKey, event: Confirmation) -> io::Result
     let sealed = plan.sealed.as_ref().ok_or_else(invalid)?;
     match event {
         Confirmation::TextDelivered => plan.text_delivered = true,
-        Confirmation::SpeakersDone if plan.speakers_requested => plan.speakers_done = true,
+        Confirmation::SpeakersDone => {
+            if !plan.speakers_requested {
+                return Ok(());
+            }
+            plan.speakers_done = true;
+        }
         Confirmation::ArchiveStored { ordinal }
             if plan.archive_requested && ordinal < plan.count =>
         {
@@ -1025,12 +1030,29 @@ pub fn synthetic_stopped_take(root: &Path, id: &str, policy: retention::Retentio
 
 #[cfg(feature = "controller-test-fixtures")]
 pub fn synthetic_stopped_pcm(root: &Path,id: &str,policy: retention::RetentionPolicy,rate:u32,pcm:&[i16]) -> Vec<retention::compressed::PendingTrack> {
+    synthetic_capture(root, id, policy, rate, pcm, false)
+}
+
+#[cfg(feature = "controller-test-fixtures")]
+pub fn synthetic_label_take(root: &Path, id: &str, policy: retention::RetentionPolicy) -> ReleaseKey {
+    synthetic_capture(root, id, policy, 16_000, &[1, 2, 3], true);
+    pending(root).unwrap().into_iter().find(|key| key.take_id() == id).unwrap()
+}
+
+#[cfg(feature = "controller-test-fixtures")]
+pub fn synthetic_speaker_delivery_confirmed(root: &Path, key: &ReleaseKey) -> bool {
+    let (path, _, _) = key.paths(root).unwrap();
+    read_plan(&path, key).unwrap().speakers_done
+}
+
+#[cfg(feature = "controller-test-fixtures")]
+fn synthetic_capture(root: &Path,id: &str,policy: retention::RetentionPolicy,rate:u32,pcm:&[i16],speakers: bool) -> Vec<retention::compressed::PendingTrack> {
     use crate::recording::{CaptureSource, InputFormat};
     if policy.audio_format == retention::AudioFormat::M4aAacLc {
         let _ = retention::compressed::qualify(root);
     }
     let mut group = Prepared::new_with_retention(root, id, &[CaptureSource::Input(None)], None, Some(policy)).unwrap();
-    let key = enroll(root, &group, policy.audio.is_some(), false).unwrap();
+    let key = enroll(root, &group, policy.audio.is_some(), speakers).unwrap();
     let outcomes = group.open(|i, _, mut timeline| {
         let mut sink = group.sink(root, i, None)?;
         let format = InputFormat { sample_rate: rate, channels: 1 };

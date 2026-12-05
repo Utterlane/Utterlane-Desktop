@@ -171,7 +171,7 @@ pub(crate) fn changed_source() -> io::Error {
     )
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SpeakerSource {
     journal: Stamp,
     parts: Vec<Stamp>,
@@ -215,7 +215,7 @@ impl Drop for LiveSpeakerResult {
 }
 
 impl LiveSpeakerResult {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "controller-test-fixtures"))]
     pub(crate) fn without_worker_for_test(id: &str) -> Self {
         let (_send, result) = mpsc::channel();
         Self {
@@ -232,6 +232,13 @@ impl LiveSpeakerResult {
             committed: Arc::default(),
             state: Arc::default(),
         }
+    }
+
+    #[cfg(feature = "controller-test-fixtures")]
+    pub fn timed_label_fixture(id: &str) -> Self {
+        let fixture = Self::without_worker_for_test(id);
+        fixture.proof.published(id);
+        fixture
     }
 
     /// Only settled attribution from already-committed words. Never wait for speaker inference or queue text for the UI.
@@ -278,6 +285,21 @@ impl LiveSpeakerResult {
         std::mem::take(&mut *replay)
     }
 
+    pub(crate) fn fresh_take_source(&self, id: &str) -> io::Result<(bool, Option<SpeakerSource>)> {
+        if self.owns_transcript(id) {
+            return Ok((false, None));
+        }
+        if !self.proof.matches(id) {
+            return Ok((true, None));
+        }
+        match &*self.proof.replay.lock().unwrap() {
+            ReplayEvidence::Timed(_) => Ok((false, None)),
+            ReplayEvidence::Legacy(source) => Ok((true, Some(source.clone()))),
+            ReplayEvidence::SourceChanged => Err(changed_source()),
+            ReplayEvidence::Unchecked => Ok((true, None)),
+        }
+    }
+
     pub(crate) fn label_replay(
         self,
         root: &Path,
@@ -289,11 +311,17 @@ impl LiveSpeakerResult {
         self.cancel.request();
         // Only the optional finalization worker waits here. A new stream
         // cannot open until the old worker has reaped its process and released the slot.
-        if self.result.recv_timeout(Duration::from_secs(1)).is_err()
-            && self.worker.as_ref().is_some_and(|worker| !worker.is_finished())
-        {
-            return Err(unavailable());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
+            cancel.check()?;
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "The live speaker worker did not release its slot."));
+            }
+            if !matches!(self.result.recv_timeout(Duration::from_millis(25)), Err(RecvTimeoutError::Timeout)) {
+                break;
+            }
         }
+        cancel.check()?;
         replay.label(root, take, &model, cancel)
     }
 
@@ -1095,6 +1123,26 @@ pub(crate) mod backend_tests {
 
     pub(crate) fn broken_pipe_factory() -> impl Factory {
         TestFactory(Mutex::new(Some(TestBehavior::BrokenPipe)))
+    }
+
+    #[test]
+    fn final_replay_waits_for_slow_live_cleanup() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        let store = Store::open(root).unwrap();
+        let recorder = store.start("slow-replay", capture_store::PcmFormat { sample_rate: 16_000, channels: 1 }).unwrap();
+        recorder.finish().unwrap();
+        let source = SpeakerSource::read(root, "slow-replay").unwrap();
+        std::fs::rename(root.join("capture-slow-replay.ulc"), root.join("original.ulc")).unwrap();
+        let (send, receive) = mpsc::channel();
+        let mut live = LiveSpeakerResult::without_worker_for_test("slow-replay");
+        live.result = receive;
+        live.worker = Some(thread::spawn(move || {
+            thread::sleep(Duration::from_millis(1200));
+            let _ = send.send(Ok(Vec::new()));
+        }));
+        let error = live.label_replay(root, "slow-replay", ReplayWords { source, words: Vec::new() }, &Cancellation::default()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "replay must reach source validation after cleanup: {error}");
     }
 
     pub(crate) struct TimedVoiceFixture { frames: usize, flushed: usize, observed: Arc<AtomicU64> }

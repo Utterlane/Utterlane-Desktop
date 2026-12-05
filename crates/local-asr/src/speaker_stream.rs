@@ -3,7 +3,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{ChildStdin, Stdio},
-    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -23,11 +23,46 @@ pub fn bundled_speaker_stream() -> Option<PathBuf> {
 }
 
 pub struct SpeakerStream {
-    child: OwnedChild,
+    child: SpeakerChild,
     writer: ChildStdin,
     frames: Option<Receiver<io::Result<Vec<Probability>>>>,
     reader: Option<JoinHandle<()>>,
     cancellation: Cancellation,
+}
+
+// File or decoder reads in the caller may stall while the native child is idle. Its lifetime must not depend on that caller reaching the next transport operation.
+struct SpeakerChild {
+    stop: Sender<()>,
+    reaper: Option<JoinHandle<io::Result<()>>>,
+}
+
+impl SpeakerChild {
+    fn supervise(mut child: OwnedChild, cancel: Cancellation) -> io::Result<Self> {
+        let (stop, signal) = mpsc::channel();
+        let reaper = thread::Builder::new().name("utterlane-speaker-reaper".into()).spawn(move || {
+            while cancel.check().is_ok() {
+                if !matches!(signal.recv_timeout(Duration::from_millis(25)), Err(RecvTimeoutError::Timeout)) {
+                    break;
+                }
+            }
+            child.terminate_and_reap()
+        })?;
+        Ok(Self { stop, reaper: Some(reaper) })
+    }
+
+    fn terminate_and_reap(&mut self) -> io::Result<()> {
+        if let Some(reaper) = self.reaper.take() {
+            let _ = self.stop.send(());
+            reaper.join().map_err(|_| io::Error::other("Speaker process supervisor panicked."))??;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SpeakerChild {
+    fn drop(&mut self) {
+        let _ = self.terminate_and_reap();
+    }
 }
 
 impl SpeakerStream {
@@ -44,6 +79,7 @@ impl SpeakerStream {
             .map_err(io::Error::other)?;
         let writer = child.0.stdin.take().expect("piped speaker input");
         let mut stdout = child.0.stdout.take().expect("piped speaker output");
+        let child = SpeakerChild::supervise(child, cancellation.clone())?;
         let (send, frames) = mpsc::sync_channel(1);
         let reader = thread::Builder::new()
             .name("utterlane-speaker-results".into())

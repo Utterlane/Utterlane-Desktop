@@ -156,7 +156,7 @@ pub enum HistoryFilter {
 impl HistoryFilter {
     pub(crate) fn for_source(source: &JobSource) -> Option<Self> {
         match source {
-            JobSource::File(_) => Some(Self::Imports),
+            JobSource::File(_) | JobSource::RecoveredTake(_) => Some(Self::Imports),
             JobSource::Take(id) => Self::for_take(id),
         }
     }

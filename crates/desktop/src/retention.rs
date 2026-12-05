@@ -193,7 +193,7 @@ fn exists(path: &Path, directory: bool) -> io::Result<bool> {
     Ok(true)
 }
 
-fn managed_dir(root: &Path, id: &str) -> io::Result<PathBuf> {
+pub(crate) fn managed_dir(root: &Path, id: &str) -> io::Result<PathBuf> {
     if !(6..=105).contains(&id.len())
         || !(id.starts_with("file-") || id.starts_with("take-"))
         || !id

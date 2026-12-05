@@ -124,6 +124,8 @@ fn import_without_timing_relabels_a_fresh_result_instead_of_the_old_words() {
     let fresh = store.enqueue_import_relabel(&old.id, Some(&selection), policy, &selection.model).unwrap().unwrap();
     assert_ne!(fresh.id, old.id);
     assert_eq!(fresh.source, old.source);
+    let resumed = store.enqueue_import_relabel(&old.id, Some(&selection), policy, &selection.model).unwrap().unwrap();
+    assert_eq!(resumed.id, fresh.id, "replaying a handoff must not create another import");
     let store = JobStore::open(&root).unwrap();
     assert_eq!(store.import_relabel_model(&fresh.id).unwrap(), Some(selection.model.clone()));
     assert!(store.result(&fresh.id).unwrap().is_none());
@@ -134,12 +136,46 @@ fn import_without_timing_relabels_a_fresh_result_instead_of_the_old_words() {
     assert_eq!(store.result(&old.id).unwrap(), Some(old_text.clone()));
     assert_eq!(store.result(&fresh.id).unwrap(), Some(result));
     assert_eq!(fs::read(&audio).unwrap(), original_bytes);
+    let new_request = SpeakerIntent::Manual {
+        model: selection.model.clone(), selection: Some(selection.clone()), policy,
+    };
+    store.save_speaker_intent(&old.id, &new_request).unwrap();
+    let requested = store.enqueue_import_relabel(&old.id, Some(&selection), policy, &selection.model).unwrap().unwrap();
+    assert_ne!(requested.id, fresh.id, "a later explicit request must be able to use a new clock");
+    store.finish_speaker_intent(&old.id).unwrap();
 
     let backup = root.join("prior-original.wav");
     fs::rename(&audio, &backup).unwrap();
     fs::copy(&backup, &audio).unwrap();
     assert!(store.enqueue_import_relabel(&old.id, Some(&selection), policy, &selection.model).is_err());
     assert_eq!(store.result(&old.id).unwrap(), Some(old_text));
+}
+
+#[test]
+fn untimed_take_queues_fresh_recognition_without_rewriting_the_original() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().canonicalize().unwrap();
+    let (selection, _) = speaker_fixture(&root);
+    let capture = Store::open(&root).unwrap();
+    let mut recording = capture.start("untimed", PcmFormat { sample_rate: 16_000, channels: 1 }).unwrap();
+    recording.append_pcm(&[1, 2, 3]).unwrap();
+    recording.finish().unwrap();
+    let source = SpeakerSource::read(&root, "untimed").unwrap();
+    let store = JobStore::open(&root).unwrap();
+    let policy = Settings::default().retention_policy();
+    let old = store.enqueue_take("untimed", &selection).unwrap();
+    let old_text = JobResult { raw: "Earlier words".into(), corrected: "Earlier words".into(), recovery_warning: None };
+    fs::write(store.directory(&old.id).unwrap().join("result.json"), serde_json::to_vec(&old_text).unwrap()).unwrap();
+
+    let fresh = store.enqueue_import_relabel(&old.id, Some(&selection), policy, &selection.model).unwrap().expect("an untimed take must queue a fresh job");
+    assert_ne!(fresh.id, old.id);
+    assert_eq!(store.import_relabel_model(&fresh.id).unwrap(), Some(selection.model.clone()));
+    let result = store.run(&fresh.id, &Vocabulary::new(&[]).unwrap()).unwrap();
+    assert_eq!(result.raw, "Bonjour. 世界。");
+    let error = store.run_speaker_labels(&fresh.id, &selection.model, &result).unwrap_err();
+    assert!(error.to_string().contains("verified word timing"), "{error}");
+    assert_eq!(store.result(&old.id).unwrap(), Some(old_text));
+    source.check(&root, "untimed").unwrap();
 }
 
 #[test]

@@ -57,6 +57,7 @@ pub(super) struct Presentation {
 #[derive(Default)]
 struct Captions {
     accepted: Option<LiveSpeakerCaption>,
+    accepted_through_ms: u64,
     draft: Option<Draft>,
 }
 
@@ -82,24 +83,30 @@ impl Presentation {
 
     pub(super) fn caption(&self, committed: u64) -> Option<LiveSpeakerCaption> {
         let state = self.captions.lock().ok()?;
+        let accepted = state.accepted.as_ref().filter(|caption| caption.journal_boundary <= committed);
         if let Some(draft) = &state.draft {
             if let Some(reconciled) = &draft.reconciled
                 && reconciled.journal_boundary <= committed
             {
-                return Some(reconciled.clone());
+                return accepted.filter(|caption| caption.journal_boundary > reconciled.journal_boundary)
+                    .or(Some(reconciled)).cloned();
             }
             if draft.superseded_at.is_none_or(|boundary| committed < boundary) {
                 return Some(draft.preview.clone());
             }
         }
-        state.accepted.as_ref().filter(|caption| caption.journal_boundary <= committed).cloned()
+        accepted.cloned()
     }
 
     pub(super) fn publish_draft(
         &self, words: &[SpeakerWord], timeline: &SpeakerTimeline<'_>,
     ) -> bool {
+        let mut state = self.captions.lock().unwrap();
+        if words.last().is_some_and(|word| word.end_ms <= state.accepted_through_ms) {
+            return true;
+        }
         let Some((word, speaker)) = words.iter().rev().take(32).find_map(|word| {
-            if !word.text.chars().any(char::is_alphanumeric) {
+            if word.start_ms < state.accepted_through_ms || !word.text.chars().any(char::is_alphanumeric) {
                 return None;
             }
             timeline.direct(word.start_ms..word.end_ms, None).map(|id| (word, id))
@@ -110,7 +117,6 @@ impl Presentation {
         if text.chars().count() > 96 {
             return false;
         }
-        let mut state = self.captions.lock().unwrap();
         // A new hypothesis may borrow older context. It may not replace an already visible excerpt from the same time range.
         if state.draft.as_ref().is_some_and(|draft| word.start_ms <= draft.start_ms.saturating_add(120)) {
             return true;
@@ -127,6 +133,7 @@ impl Presentation {
 
     pub(super) fn reconcile(&self, word: &SpeakerWord, speaker: Option<u8>) {
         let mut state = self.captions.lock().unwrap();
+        state.accepted_through_ms = state.accepted_through_ms.max(word.end_ms);
         let Some(draft) = &mut state.draft else { return };
         if draft.reconciled.is_none()
             && draft.start_ms.abs_diff(word.start_ms) <= 120
@@ -138,19 +145,17 @@ impl Presentation {
                 journal_boundary: word.journal_boundary,
                 provisional: false,
             });
-        } else if word.start_ms >= draft.end_ms.saturating_add(120) && draft.superseded_at.is_none() {
-            // A seam can carry the matching word into a later segment. Only the word stream, not the preceding window checkpoint, can retire the excerpt.
+        } else if (word.start_ms >= draft.start_ms || word.end_ms > draft.start_ms)
+            && draft.superseded_at.is_none()
+        {
+            // Only acknowledged word evidence can replace an excerpt. A window
+            // boundary alone may precede the matching word at a seam.
             draft.superseded_at = Some(word.journal_boundary);
         }
     }
 
     pub(super) fn publish_accepted(&self, caption: LiveSpeakerCaption) {
         let mut state = self.captions.lock().unwrap();
-        if let Some(draft) = &mut state.draft
-            && draft.reconciled.as_ref().is_some_and(|same| same.journal_boundary < caption.journal_boundary)
-        {
-            state.draft = None;
-        }
         state.accepted = Some(caption);
     }
 }
@@ -200,5 +205,43 @@ mod tests {
         assert_eq!(settled.text, first.text);
         assert_eq!(settled.speaker, Some(2));
         assert!(!settled.provisional);
+        presentation.publish_accepted(LiveSpeakerCaption {
+            speaker: Some(2), text: "later".into(), journal_boundary: 1200, provisional: false,
+        });
+        assert_eq!(presentation.caption(1199).unwrap().text, first.text);
+        assert_eq!(presentation.caption(1200).unwrap().text, "later");
+    }
+
+    #[test]
+    fn acknowledged_replacement_retires_stale_provisional_text() {
+        let presentation = Presentation::default();
+        let rows = [observation(1); 80];
+        let timeline = SpeakerTimeline::new(&rows, 0).unwrap();
+        let draft = SpeakerWord { start_ms: 100, end_ms: 300, text: "draft".into(), journal_boundary: 0 };
+        assert!(presentation.publish_draft(&[draft], &timeline));
+        let accepted = SpeakerWord { start_ms: 100, end_ms: 300, text: "actual".into(), journal_boundary: 800 };
+        presentation.reconcile(&accepted, Some(1));
+        presentation.publish_accepted(LiveSpeakerCaption {
+            speaker: Some(1), text: accepted.text, journal_boundary: 800, provisional: false,
+        });
+        assert_eq!(presentation.caption(799).unwrap().text, "draft");
+        let settled = presentation.caption(800).unwrap();
+        assert_eq!(settled.text, "actual");
+        assert!(!settled.provisional);
+    }
+
+    #[test]
+    fn draft_delayed_by_speaker_evidence_cannot_cover_accepted_text() {
+        let presentation = Presentation::default();
+        let rows = [observation(1); 80];
+        let timeline = SpeakerTimeline::new(&rows, 0).unwrap();
+        let accepted = SpeakerWord { start_ms: 100, end_ms: 300, text: "accepted".into(), journal_boundary: 800 };
+        presentation.reconcile(&accepted, Some(1));
+        presentation.publish_accepted(LiveSpeakerCaption {
+            speaker: Some(1), text: accepted.text, journal_boundary: 800, provisional: false,
+        });
+        let delayed = SpeakerWord { start_ms: 110, end_ms: 290, text: "delayed draft".into(), journal_boundary: 0 };
+        assert!(presentation.publish_draft(&[delayed], &timeline));
+        assert_eq!(presentation.caption(800).unwrap().text, "accepted");
     }
 }
