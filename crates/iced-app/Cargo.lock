@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "capture-store"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "cc"
@@ -1889,7 +1889,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "local-asr"
-version = "0.14.0"
+version = "0.15.1"
 dependencies = [
  "embed-resource",
  "libc",
@@ -3700,7 +3700,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "utterlane"
-version = "0.29.5"
+version = "0.29.6"
 dependencies = [
  "ashpd",
  "embed-resource",
@@ -3721,7 +3721,7 @@ dependencies = [
 
 [[package]]
 name = "utterlane-app-controller-tests"
-version = "0.16.0"
+version = "0.18.1"
 dependencies = [
  "local-asr",
  "platform-actions",
@@ -3740,7 +3740,7 @@ dependencies = [
 
 [[package]]
 name = "utterlane-desktop"
-version = "0.23.0"
+version = "0.27.1"
 dependencies = [
  "capture-store",
  "chrono",

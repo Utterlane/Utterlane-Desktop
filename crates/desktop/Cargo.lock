@@ -83,7 +83,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "capture-store"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "cc"
@@ -421,7 +421,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "local-asr"
-version = "0.14.0"
+version = "0.15.1"
 dependencies = [
  "embed-resource",
  "libc",
@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "utterlane-desktop"
-version = "0.23.0"
+version = "0.27.1"
 dependencies = [
  "capture-store",
  "chrono",
