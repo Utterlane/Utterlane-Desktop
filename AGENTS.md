@@ -20,9 +20,15 @@ Before starting any work in this repository, **read [COMMON_PITFALLS.md](COMMON_
 
 ## Interface changes
 
-The production desktop application uses Rust and Iced on Windows, Linux and macOS. Use only CrispASR for local speech recognition, including the intended default Parakeet Ultra. Retain the independent optional speaker-labeling stage. Do not add an alternative transcription runtime for individual Parakeet variants. Select features by the loaded model's capabilities; the approved browser mockup remains a design reference.
+The production desktop application uses Rust and Iced on Windows, Linux and macOS. Use only CrispASR for local speech recognition, including the intended default Parakeet Ultra. Retain speaker labeling as an independent optional stage that produces progressive labels while recording; imported audio without the required metadata may be transcribed from scratch and then labeled. Do not add an alternative transcription runtime for individual Parakeet variants. Select features by the loaded model's capabilities; the approved browser mockup remains a design reference.
 
 Before designing, implementing, or reviewing any interface change, read the [Desktop design kit](docs/design-kit/README.md) and consult the [approved interactive mockup](docs/mockup-design/index.html). Apply them to the main window, dialogs, onboarding, settings, keyboard behavior, tray and floating HUD. Check both system color schemes and the affected end-to-end journey. If a new UI pattern is necessary, document it in the kit; keep the approved reference identifiable rather than silently changing the baseline.
+
+## Live processing and pre-release compatibility
+
+Every user-facing processing stage that can produce useful output while recording must run live and update progressively. The transcription-first priority is a scheduling rule, not permission to compute speaker labels only after Stop; labels must appear during capture while yielding CPU, memory and I/O to transcription. Verify live behavior by observing labels before Stop and updates as committed words arrive; a final-only test is insufficient.
+
+There is no released-version migration or backward-compatibility requirement for the speaker-labeling pipeline or its CLI. The new implementation is the sole product implementation; pre-release CLI or metadata formats do not need compatibility support. When imported or otherwise incomplete audio lacks the timing or provenance needed for labels, transcribe it from scratch and label the new result. The legacy CLI may be retained only when it remains useful for testing, qualification or an independent reference; do not add compatibility shims, migration plans, deprecation warnings or old-format support solely for pre-release versions.
 
 ## Distribution licenses
 
