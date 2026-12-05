@@ -1,11 +1,14 @@
 pub mod backend;
+mod preview;
+pub use preview::SpeakerActivity;
 
 use self::backend::{Backend, Capabilities, Delivery, Factory};
+use self::preview::{ActivityFilter, Presentation};
 use crate::{
     recording::tracks::release::{Stamp, journal_path, part_stamps},
     speaker_timeline::{InitialSpeaker, SpeakerTimeline},
 };
-use capture_store::{Record, Store};
+use capture_store::{PcmFollower, Record, Store};
 use local_asr::{
     Cancellation, SpeakerSegment, TimedWord,
     speaker_stream::{MAX_SPEAKER_PUSH, SPEAKER_CHANNELS},
@@ -39,8 +42,11 @@ pub(crate) struct SpeakerWord {
 }
 
 enum Request {
+    Source(PcmFollower, InputFormat),
+    #[cfg(test)]
     Audio(Vec<i16>),
     Words(Vec<SpeakerWord>),
+    Draft(Vec<SpeakerWord>),
     End,
 }
 
@@ -50,6 +56,7 @@ const LIVE_CALL_TIMEOUT: Duration = Duration::from_secs(8);
 #[derive(Default)]
 struct WorkerState {
     failed: AtomicBool,
+    word_gap: AtomicBool,
     deadline: Mutex<Option<Instant>>,
 }
 
@@ -74,11 +81,30 @@ impl WorkerState {
 pub struct CaptureSpeakers {
     requests: SyncSender<Request>,
     cancel: Cancellation,
+    #[cfg(test)]
     resampler: Resampler,
+    #[cfg(test)]
     source_end: u64,
     finished: bool,
     committed: Arc<AtomicU64>,
     state: Arc<WorkerState>,
+    speech_busy: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+pub(crate) struct SpeakerWords {
+    requests: SyncSender<Request>,
+    committed: Arc<AtomicU64>,
+    speech_busy: Arc<AtomicBool>,
+    state: Arc<WorkerState>,
+}
+
+pub(crate) struct SpeechPriority<'a>(&'a AtomicBool);
+
+impl Drop for SpeechPriority<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 pub struct LiveSpeakerResult {
@@ -87,7 +113,7 @@ pub struct LiveSpeakerResult {
     proof: LiveSpeakerProof,
     worker: Option<thread::JoinHandle<()>>,
     model: PathBuf,
-    caption: Arc<Mutex<Option<LiveSpeakerCaption>>>,
+    presentation: Arc<Presentation>,
     committed: Arc<AtomicU64>,
     state: Arc<WorkerState>,
 }
@@ -96,6 +122,7 @@ pub struct LiveSpeakerResult {
 pub struct LiveSpeakerCaption {
     pub speaker: Option<u8>,
     pub text: String,
+    pub provisional: bool,
     journal_boundary: u64,
 }
 
@@ -201,7 +228,7 @@ impl LiveSpeakerResult {
             },
             worker: None,
             model: PathBuf::new(),
-            caption: Arc::default(),
+            presentation: Arc::default(),
             committed: Arc::default(),
             state: Arc::default(),
         }
@@ -209,12 +236,22 @@ impl LiveSpeakerResult {
 
     /// Only settled attribution from already-committed words. Never wait for speaker inference or queue text for the UI.
     pub fn caption(&self) -> Option<LiveSpeakerCaption> {
-        if self.unavailable() {
+        if self.unavailable() || self.word_labels_unavailable() {
             return None;
         }
-        self.caption.try_lock().ok()?.as_ref()
-            .filter(|caption| caption.journal_boundary <= self.committed.load(Ordering::Acquire))
-            .cloned()
+        self.presentation.caption(self.committed.load(Ordering::Acquire))
+    }
+
+    pub fn activity(&self) -> SpeakerActivity {
+        if self.unavailable() {
+            SpeakerActivity::Unavailable
+        } else {
+            self.presentation.activity()
+        }
+    }
+
+    pub fn word_labels_unavailable(&self) -> bool {
+        self.state.word_gap.load(Ordering::Acquire)
     }
 
     pub fn unavailable(&self) -> bool {
@@ -304,10 +341,11 @@ impl LiveSpeakerResult {
 #[test]
 fn pending_speaker_text_is_not_visible_before_its_journal_commit() {
     let result = LiveSpeakerResult::without_worker_for_test("take-pending");
-    *result.caption.lock().unwrap() = Some(LiveSpeakerCaption {
+    result.presentation.publish_accepted(LiveSpeakerCaption {
         speaker: Some(2),
         text: "pending words".into(),
         journal_boundary: 320,
+        provisional: false,
     });
     assert!(result.caption().is_none());
     result.committed.store(319, Ordering::Release);
@@ -332,16 +370,18 @@ impl CaptureSpeakers {
         let cancel = Cancellation::default();
         let worker_cancel = cancel.clone();
         let worker_model = model.clone();
-        let caption = Arc::new(Mutex::new(None));
-        let worker_caption = Arc::clone(&caption);
+        let presentation = Arc::<Presentation>::default();
+        let worker_presentation = Arc::clone(&presentation);
         let committed = Arc::new(AtomicU64::new(0));
+        let speech_busy = Arc::new(AtomicBool::new(false));
+        let worker_priority = Arc::clone(&speech_busy);
         let state = Arc::<WorkerState>::default();
         let worker_state = Arc::clone(&state);
         let worker = thread::Builder::new()
             .name("utterlane-live-speakers".into())
             .spawn(move || {
                 let result = panic::catch_unwind(AssertUnwindSafe(|| {
-                    run(&factory, &worker_model, receive, worker_cancel, worker_caption, &worker_state, timeout)
+                    run(&factory, &worker_model, receive, worker_cancel, worker_presentation, &worker_state, &worker_priority, timeout)
                 })).unwrap_or_else(|_| Err(unavailable()));
                 if result.is_err() {
                     worker_state.failed.store(true, Ordering::Release);
@@ -353,18 +393,21 @@ impl CaptureSpeakers {
             Self {
                 requests,
                 cancel: cancel.clone(),
+                #[cfg(test)]
                 resampler: Resampler::default(),
+                #[cfg(test)]
                 source_end: 0,
                 finished: false,
                 committed: Arc::clone(&committed),
                 state: Arc::clone(&state),
+                speech_busy,
             },
             LiveSpeakerResult {
                 result,
                 cancel,
                 worker: Some(worker),
                 model,
-                caption,
+                presentation,
                 committed,
                 state,
                 proof: LiveSpeakerProof {
@@ -376,11 +419,22 @@ impl CaptureSpeakers {
         ))
     }
 
-    pub(crate) fn committed_watermark(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.committed)
+    pub(crate) fn word_output(&self) -> SpeakerWords {
+        SpeakerWords {
+            requests: self.requests.clone(), committed: Arc::clone(&self.committed), speech_busy: Arc::clone(&self.speech_busy),
+            state: Arc::clone(&self.state),
+        }
+    }
+
+    pub(crate) fn follow(&self, reader: PcmFollower, format: InputFormat) {
+        if self.requests.try_send(Request::Source(reader, format)).is_err() {
+            self.state.failed.store(true, Ordering::Release);
+            self.cancel.request();
+        }
     }
 
     /// ASR reads back context to reconcile words; Sortformer already owns that history.
+    #[cfg(test)]
     pub(crate) fn audio(&mut self, first: u64, format: InputFormat, pcm: &[i16]) -> bool {
         if self.state.unavailable(&self.cancel) {
             return false;
@@ -396,18 +450,40 @@ impl CaptureSpeakers {
         fresh.is_empty() || self.requests.try_send(Request::Audio(fresh)).is_ok()
     }
 
-    pub(crate) fn words(&self, words: Vec<SpeakerWord>) -> bool {
-        words.is_empty() || (words.len() <= 2048
-            && !self.state.unavailable(&self.cancel)
-            && self.requests.try_send(Request::Words(words)).is_ok())
-    }
-
     pub(crate) fn finish(mut self) {
+        #[cfg(test)]
+        {
         let tail = self.resampler.finish();
         if !tail.is_empty() && self.requests.try_send(Request::Audio(tail)).is_err() {
             return;
         }
+        }
         self.finished = self.requests.try_send(Request::End).is_ok();
+    }
+}
+
+impl SpeakerWords {
+    pub(crate) fn prioritize_speech(&self) -> SpeechPriority<'_> {
+        self.speech_busy.store(true, Ordering::Release);
+        SpeechPriority(&self.speech_busy)
+    }
+
+    pub(crate) fn committed(&self, end: u64) {
+        self.committed.store(end, Ordering::Release);
+    }
+
+    pub(crate) fn words(&self, words: Vec<SpeakerWord>) -> bool {
+        let queued = words.is_empty() || (words.len() <= 2048 && self.requests.try_send(Request::Words(words)).is_ok());
+        if !queued {
+            self.state.word_gap.store(true, Ordering::Release);
+        }
+        queued
+    }
+
+    pub(crate) fn draft(&self, words: Vec<SpeakerWord>) {
+        if !words.is_empty() {
+            let _ = self.requests.try_send(Request::Draft(words));
+        }
     }
 }
 
@@ -429,8 +505,9 @@ fn run(
     model: &Path,
     receive: Receiver<Request>,
     cancel: Cancellation,
-    caption: Arc<Mutex<Option<LiveSpeakerCaption>>>,
+    presentation: Arc<Presentation>,
     state: &WorkerState,
+    speech_busy: &AtomicBool,
     timeout: Duration,
 ) -> io::Result<Vec<SpeakerSegment>> {
     let admission = Instant::now() + Duration::from_secs(1);
@@ -449,10 +526,14 @@ fn run(
         }
         factory.start(model, cancel.clone()).map(|stream| (capabilities, stream))
     })?;
-    let mut attribution = Attribution { caption: Some(caption), ..Attribution::default() };
+    let mut attribution = Attribution { presentation: Some(presentation), ..Attribution::default() };
+    let mut source = None;
+    let mut ended = false;
     let outcome = (|| loop {
         cancel.check()?;
-        match receive.recv_timeout(Duration::from_millis(25)) {
+        match receive.recv_timeout(Duration::from_millis(10)) {
+            Ok(Request::Source(reader, format)) => source = Some(AudioFollower::new(reader, format)),
+            #[cfg(test)]
             Ok(Request::Audio(pcm)) => state.call(timeout, || attribution.push(&mut *stream, capabilities, &pcm))?,
             Ok(Request::Words(words)) => {
                 if words.len() > 2048 - attribution.pending.len() {
@@ -461,7 +542,11 @@ fn run(
                 attribution.pending.extend(words);
                 attribution.drain(false)?;
             }
-            Ok(Request::End) => return state.call(timeout, || attribution.finish(&mut *stream, capabilities)),
+            Ok(Request::Draft(words)) => {
+                attribution.draft = Some(words);
+                attribution.drain(false)?;
+            }
+            Ok(Request::End) => ended = true,
             Err(RecvTimeoutError::Timeout) => {
                 let ready = state.call(timeout, || stream.poll());
                 if !ready.is_empty() {
@@ -469,7 +554,20 @@ fn run(
                     attribution.drain(false)?;
                 }
             }
+            Err(RecvTimeoutError::Disconnected) if ended => {}
             Err(RecvTimeoutError::Disconnected) => return Err(unavailable()),
+        }
+        if !speech_busy.load(Ordering::Acquire)
+            && let Some(audio) = &mut source
+            && !state.call(timeout, || audio.read(&mut attribution, &mut *stream, capabilities))?
+        {
+            source = None;
+        }
+        if ended && source.is_none() {
+            if state.word_gap.load(Ordering::Acquire) {
+                return Err(io::Error::other("Speaker word updates were incomplete."));
+            }
+            return state.call(timeout, || attribution.finish(&mut *stream, capabilities));
         }
     })();
     if outcome.is_err() {
@@ -477,6 +575,46 @@ fn run(
         stream.cancel();
     }
     outcome
+}
+
+struct AudioFollower {
+    reader: PcmFollower,
+    format: InputFormat,
+    bytes: Vec<u8>,
+    pcm: Vec<i16>,
+    carry: usize,
+    resampler: Resampler,
+}
+
+impl AudioFollower {
+    fn new(reader: PcmFollower, format: InputFormat) -> Self {
+        let frame_bytes = usize::from(format.channels) * 2;
+        let frames = (format.sample_rate as usize / 50).max(1).min((64 * 1024 / frame_bytes).max(1));
+        Self { reader, format, bytes: vec![0; frames * frame_bytes], pcm: Vec::new(), carry: 0, resampler: Resampler::default() }
+    }
+
+    fn read(&mut self, attribution: &mut Attribution, stream: &mut dyn Backend, capabilities: Capabilities) -> io::Result<bool> {
+        let Some(count) = self.reader.read_ready(&mut self.bytes[self.carry..])? else {
+            return Ok(true);
+        };
+        if count == 0 {
+            if self.carry != 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            attribution.push(stream, capabilities, &self.resampler.finish())?;
+            return Ok(false);
+        }
+        let end = self.carry + count;
+        let frame_bytes = usize::from(self.format.channels) * 2;
+        let aligned = end - end % frame_bytes;
+        self.pcm.clear();
+        self.pcm.extend(self.bytes[..aligned].chunks_exact(2).map(|p| i16::from_le_bytes([p[0], p[1]])));
+        let mono = self.resampler.accept(self.format, &self.pcm);
+        attribution.push(stream, capabilities, &mono)?;
+        self.bytes.copy_within(aligned..end, 0);
+        self.carry = end - aligned;
+        Ok(true)
+    }
 }
 
 fn speaker_slot() -> io::Result<std::sync::MutexGuard<'static, ()>> {
@@ -626,7 +764,9 @@ struct Attribution {
     spans: Vec<SpeakerSegment>,
     initial: InitialSpeaker,
     accepted: u64,
-    caption: Option<Arc<Mutex<Option<LiveSpeakerCaption>>>>,
+    presentation: Option<Arc<Presentation>>,
+    activity: ActivityFilter,
+    draft: Option<Vec<SpeakerWord>>,
 }
 
 impl Attribution {
@@ -634,8 +774,12 @@ impl Attribution {
         for block in pcm.chunks(MAX_SPEAKER_PUSH) {
             self.accepted += block.len() as u64;
             stream.push(block)?;
-            self.append(stream.poll(), self.accepted, capabilities.live_lag_frames)?;
-            self.drain(false)?;
+            let rows = stream.poll();
+            let changed = !rows.is_empty();
+            self.append(rows, self.accepted, capabilities.live_lag_frames)?;
+            if changed {
+                self.drain(false)?;
+            }
         }
         Ok(())
     }
@@ -669,6 +813,9 @@ impl Attribution {
         }
         self.initial
             .observe(self.first + self.rows.len() as u64, &rows);
+        if let Some(presentation) = &self.presentation {
+            presentation.publish_activity(self.activity.observe(&rows));
+        }
         self.rows.extend(rows);
         let remove = self.rows.len().saturating_sub(HISTORY);
         self.rows.drain(..remove);
@@ -687,6 +834,9 @@ impl Attribution {
     }
 
     fn drain(&mut self, eof: bool) -> io::Result<()> {
+        if self.pending.is_empty() && self.draft.is_none() {
+            return Ok(());
+        }
         let timeline = SpeakerTimeline::new(&self.rows, self.first)?.with_initial(&self.initial);
         let end_ms = (self.first + self.rows.len() as u64) * 10;
         let mut caption: Option<LiveSpeakerCaption> = None;
@@ -711,12 +861,14 @@ impl Attribution {
                     .then(|| timeline.speaker(interval, previous, false))
                     .flatten()
             });
-            if lexical && self.caption.is_some() {
+            if lexical && let Some(presentation) = &self.presentation {
+                presentation.reconcile(&word, direct.or(speaker));
                 // Live display uses direct evidence only. A replay may justify additional context-based labels.
                 let preview = caption.get_or_insert_with(|| LiveSpeakerCaption {
                     speaker: direct,
                     text: String::new(),
                     journal_boundary: word.journal_boundary,
+                    provisional: false,
                 });
                 if preview.speaker != direct {
                     preview.speaker = direct;
@@ -744,13 +896,19 @@ impl Attribution {
                 text: word.text,
             });
         }
-        if let Some(mut caption) = caption
-            && let Some(slot) = &self.caption
-        {
-            let trimmed = caption.text.trim();
-            let first = trimmed.char_indices().rev().nth(95).map_or(0, |(first, _)| first);
-            caption.text = trimmed[first..].to_owned();
-            *slot.lock().expect("speaker caption is not poisoned") = Some(caption);
+        if let Some(presentation) = &self.presentation {
+            if let Some(mut caption) = caption {
+                let trimmed = caption.text.trim();
+                let first = trimmed.char_indices().rev().nth(95).map_or(0, |(first, _)| first);
+                caption.text = trimmed[first..].to_owned();
+                presentation.publish_accepted(caption);
+            }
+            if let Some(words) = &self.draft
+                && words.last().is_some_and(|word| word.end_ms <= end_ms)
+                && presentation.publish_draft(words, &timeline)
+            {
+                self.draft = None;
+            }
         }
         Ok(())
     }
@@ -835,6 +993,7 @@ mod tests {
             finished: false,
             committed: Arc::default(),
             state: Arc::default(),
+            speech_busy: Arc::default(),
         };
         let format = InputFormat {
             sample_rate: 16_000,
@@ -938,6 +1097,59 @@ pub(crate) mod backend_tests {
         TestFactory(Mutex::new(Some(TestBehavior::BrokenPipe)))
     }
 
+    pub(crate) struct TimedVoiceFixture { frames: usize, flushed: usize, observed: Arc<AtomicU64> }
+
+    impl Factory for TimedVoiceFixture {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities { delivery: Delivery::Streaming, live_lag_frames: 159, final_lag_frames: 159 }
+        }
+
+        fn start(&self, _: &Path, _: Cancellation) -> io::Result<Box<dyn Backend + Send>> {
+            Ok(Box::new(Self { frames: 0, flushed: 0, observed: Arc::clone(&self.observed) }))
+        }
+    }
+
+    impl TimedVoiceFixture {
+        pub(crate) fn new() -> (Self, Arc<AtomicU64>) {
+            let observed = Arc::new(AtomicU64::new(0));
+            (Self { frames: 0, flushed: 0, observed: Arc::clone(&observed) }, observed)
+        }
+    }
+
+    impl Backend for TimedVoiceFixture {
+        fn push(&mut self, pcm: &[i16]) -> io::Result<()> {
+            self.frames += pcm.len();
+            self.observed.store(self.frames as u64, Ordering::Release);
+            Ok(())
+        }
+
+        fn poll(&mut self) -> Vec<backend::Observation> {
+            let end = self.frames / 160;
+            (std::mem::replace(&mut self.flushed, end)..end).map(|row| {
+                let mut activity = [0.0; SPEAKER_CHANNELS];
+                activity[usize::from(row >= 1000)] = 0.95;
+                activity
+            }).collect()
+        }
+
+        fn finish(&mut self) -> io::Result<()> { Ok(()) }
+        fn cancel(&mut self) {}
+    }
+
+    #[test]
+    fn a_full_word_queue_marks_labels_unavailable_without_clearing_speaker_activity() {
+        let result = LiveSpeakerResult::without_worker_for_test("take-word-pressure");
+        result.presentation.publish_activity(2);
+        let (send, _recv) = mpsc::sync_channel(0);
+        let words = SpeakerWords {
+            requests: send, committed: Arc::default(), speech_busy: Arc::default(), state: Arc::clone(&result.state),
+        };
+        assert!(!words.words(vec![SpeakerWord { start_ms: 10, end_ms: 200, text: "hello".into(), journal_boundary: 320 }]));
+        assert!(result.word_labels_unavailable());
+        assert_eq!(result.activity(), SpeakerActivity::Speaking(2));
+        assert!(result.caption().is_none());
+    }
+
     struct TestBackend {
         behavior: TestBehavior,
         frames: usize,
@@ -1013,7 +1225,7 @@ pub(crate) mod backend_tests {
             let (mut capture, mut result) = CaptureSpeakers::start_with(
                 "fake", PathBuf::new(), TestFactory(Mutex::new(Some(behavior))), Duration::from_millis(200),
             ).unwrap();
-            assert!(capture.words(vec![SpeakerWord {
+            assert!(capture.word_output().words(vec![SpeakerWord {
                 start_ms: 0, end_ms: 350, text: "accepted words".into(), journal_boundary: 1,
             }]));
             result.committed.store(1, Ordering::Release);

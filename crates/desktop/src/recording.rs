@@ -373,6 +373,7 @@ pub struct PcmSink {
     failed: bool,
     live: Option<Live>,
     owned_live: Option<OwnedLive>,
+    speakers: Option<crate::live_speakers::CaptureSpeakers>,
     live_text: Option<Sender<String>>,
     words: Arc<WordClock>,
 }
@@ -390,6 +391,7 @@ impl PcmSink {
             failed: false,
             live: None,
             owned_live: None,
+            speakers: None,
             live_text: None,
             words: Arc::new(WordClock::default()),
         })
@@ -429,11 +431,12 @@ impl PcmSink {
             .or_else(|| self.owned_live.as_ref().map(|live| live.monitor.clone()))
     }
 
-    /// Attach optional speaker work to the primary timed stream. Older speech paths still support the ordinary labeling job.
+    /// Follow the primary input independently of recognition; timed words are optional display evidence.
     pub fn attach_live_speakers(&mut self, speakers: crate::live_speakers::CaptureSpeakers) {
         if let Some(live) = &mut self.owned_live {
-            live.speakers = Some(speakers);
+            live.speakers = Some(speakers.word_output());
         }
+        self.speakers = Some(speakers);
     }
 
     /// Apply already-computed live results on the sole journal writer. This may synchronize a segment to disk; it never waits for inference. Normal audio callbacks drive this automatically via the storage consumer.
@@ -482,6 +485,7 @@ impl PcmSink {
             sample_rate: format.sample_rate,
             channels: format.channels,
         };
+        let first = self.active.is_none();
         let (original, recorder) = match &mut self.active {
             Some(active) => active,
             None => {
@@ -501,6 +505,9 @@ impl PcmSink {
             ));
         }
         self.frames = recorder.append_pcm(samples)?;
+        if first && let Some(speakers) = &self.speakers {
+            speakers.follow(recorder.follow_pcm(), InputFormat { sample_rate: format.sample_rate, channels: format.channels });
+        }
         if let Some(live) = &mut self.owned_live {
             live.captured(self.frames);
             if live.needs_reader() {
@@ -561,6 +568,9 @@ impl PcmSink {
             .active
             .ok_or_else(|| io::Error::other("capture stopped before the first block"))?;
         recorder.finish()?;
+        if let Some(speakers) = self.speakers.take() {
+            speakers.finish();
+        }
         Ok(Take::from_summary(
             self.id,
             Summary {

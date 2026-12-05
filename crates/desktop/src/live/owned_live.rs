@@ -3,14 +3,13 @@ use super::{
     owned_windows::OwnedWindows, preprocessing::Preprocessing,
 };
 use crate::transcription::{EngineSelection, SpeechInputs};
-use crate::live_speakers::CaptureSpeakers;
+use crate::live_speakers::SpeakerWords;
 use local_asr::{Cancellation, CrispAsr, TimedWord};
 use std::{
     io::{self, Read},
     ops::Range,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::Ordering,
         mpsc::{self, Receiver},
     },
     thread::{self, JoinHandle},
@@ -25,9 +24,8 @@ pub(crate) struct OwnedLive {
     cancellation: Cancellation,
     results: Option<Receiver<SavedResult>>,
     worker: Option<JoinHandle<bool>>,
-    pub(crate) speakers: Option<CaptureSpeakers>,
+    pub(crate) speakers: Option<SpeakerWords>,
     pub(crate) pre_normalize_audio: bool,
-    speaker_committed: Option<Arc<AtomicU64>>,
 }
 
 enum SavedResult {
@@ -60,7 +58,6 @@ impl OwnedLive {
             worker: None,
             speakers: None,
             pre_normalize_audio: false,
-            speaker_committed: None,
         }
     }
 
@@ -76,8 +73,7 @@ impl OwnedLive {
         let cancellation = self.cancellation.clone();
         let pre_normalize_audio = self.pre_normalize_audio;
         let (send, results) = mpsc::sync_channel(2);
-        let speakers = self.speakers.take();
-        self.speaker_committed = speakers.as_ref().map(CaptureSpeakers::committed_watermark);
+        let speakers = self.speakers.clone();
         match thread::Builder::new()
             .name("utterlane-saved-asr".into())
             .spawn(move || {
@@ -201,8 +197,8 @@ impl OwnedLive {
         }
         let mut status = self.monitor.state();
         status.committed_frames = segment.end_frame;
-        if let Some(committed) = &self.speaker_committed {
-            committed.store(segment.end_frame, Ordering::Release);
+        if let Some(speakers) = &self.speakers {
+            speakers.committed(segment.end_frame);
         }
         status.committed_segments += 1;
         if status
@@ -243,7 +239,7 @@ fn read_and_recognize(
     monitor: &LiveMonitor,
     cancellation: &Cancellation,
     selection: EngineSelection,
-    speakers: Option<CaptureSpeakers>,
+    speakers: Option<SpeakerWords>,
     pre_normalize_audio: bool,
     mut send: impl FnMut(SavedResult) -> io::Result<()>,
 ) -> io::Result<bool> {
@@ -293,7 +289,7 @@ fn recognize_windows(
     mut windows: OwnedWindows,
     monitor: &LiveMonitor,
     cancellation: &Cancellation,
-    mut speakers: Option<CaptureSpeakers>,
+    mut speakers: Option<SpeakerWords>,
     pre_normalize_audio: bool,
     mut decode: impl FnMut(&[i16], InputFormat) -> io::Result<Option<Vec<TimedWord>>>,
     mut commit: impl FnMut(LiveSegment) -> io::Result<()>,
@@ -305,7 +301,7 @@ fn recognize_windows(
     let mut timing_unavailable = false;
     let mut preprocessing = Preprocessing::new(format, pre_normalize_audio);
     let mut have_speaker_text = false;
-    let mut send_words = |speaker: &mut Option<CaptureSpeakers>, mut words: Vec<crate::live_speakers::SpeakerWord>, boundary| {
+    let mut send_words = |speaker: &mut Option<SpeakerWords>, mut words: Vec<crate::live_speakers::SpeakerWord>, boundary| {
         if let Some(first) = words.first_mut() {
             if have_speaker_text {
                 first.text.insert(0, ' ');
@@ -321,21 +317,21 @@ fn recognize_windows(
     };
     let mut emit = |first: u64, owned: Range<u64>, pcm: &[i16], eof: bool| {
         cancellation.check()?;
-        if speakers.as_mut().is_some_and(|speaker| !speaker.audio(first, format, pcm)) {
-            speakers.take();
-        }
         monitor.stage(LivePhase::Recognizing);
         let started = Instant::now();
-        let prepared = preprocessing.prepare(first, pcm, eof, cancellation)?;
-        let decoded = if pcm.iter().all(|&sample| sample == 0) {
-            Vec::new()
-        } else {
-            let Some(mut words) = decode(prepared.pcm, prepared.format)? else {
-                timing_unavailable = !checkpointed;
-                return Err(io::Error::other("This speech result has no verified word timestamps."));
-            };
-            prepared.restore_clock(&mut words);
-            words
+        let decoded = {
+            let _priority = speakers.as_ref().map(SpeakerWords::prioritize_speech);
+            let prepared = preprocessing.prepare(first, pcm, eof, cancellation)?;
+            if pcm.iter().all(|&sample| sample == 0) {
+                Vec::new()
+            } else {
+                let Some(mut words) = decode(prepared.pcm, prepared.format)? else {
+                    timing_unavailable = !checkpointed;
+                    return Err(io::Error::other("This speech result has no verified word timestamps."));
+                };
+                prepared.restore_clock(&mut words);
+                words
+            }
         };
         monitor.measure_decode(owned.end - owned.start, started.elapsed());
         let mut next = WindowText::new(first, owned, decoded);
@@ -348,6 +344,9 @@ fn recognize_windows(
             checkpointed = true;
         }
         // The current hypothesis can paint immediately without launching a second decode.
+        if !eof && let Some(speaker) = &speakers {
+            speaker.draft(next.speaker_draft(format.sample_rate));
+        }
         monitor.state().tentative = next.draft();
         previous = Some(next);
         monitor.stage(LivePhase::Ready);
@@ -367,9 +366,6 @@ fn recognize_windows(
         let boundary = segment.end_frame;
         commit(segment)?;
         send_words(&mut speakers, words, boundary);
-    }
-    if let Some(speaker) = speakers {
-        speaker.finish();
     }
     Ok(true)
 }
@@ -436,6 +432,7 @@ mod tests {
 
     #[test]
     fn accepted_clock_meeting_feasibility() {
+        use crate::live_speakers::CaptureSpeakers;
         use crate::live_speakers::backend_tests::{SERIAL, broken_pipe_factory};
 
         let _serial = SERIAL.lock().unwrap();
@@ -474,10 +471,11 @@ mod tests {
             let eof = Cell::new(false);
             let mut requests = Vec::new();
             let mut segments = Vec::new();
-            let (speakers, optional_result) = if case == "quiet with failing speaker" {
-                let (speaker, result) = CaptureSpeakers::start_with(
+            let (speaker_input, optional_result) = if case == "quiet with failing speaker" {
+                let (mut speaker, result) = CaptureSpeakers::start_with(
                     "pipe-failure", Default::default(), broken_pipe_factory(), std::time::Duration::from_secs(2),
                 ).unwrap();
+                speaker.audio(0, format, &vec![1; 12_800]);
                 (Some(speaker), Some(result))
             } else {
                 (None, None)
@@ -495,7 +493,7 @@ mod tests {
                 OwnedWindows::new(format).unwrap(),
                 &monitor,
                 &Cancellation::default(),
-                speakers,
+                speaker_input.as_ref().map(CaptureSpeakers::word_output),
                 false,
                 |window, _| {
                     let first = u64::try_from(window[0] - 1000).unwrap() * 32;
@@ -540,11 +538,129 @@ mod tests {
             assert_eq!(read_frame.get(), total, "{case}: synthetic PCM frames");
             assert_eq!(requests.len(), 3 - usize::from(case == "short"), "{case}: speech requests");
             if let Some(result) = optional_result {
+                speaker_input.unwrap().finish();
                 assert!(result.wait(&Cancellation::default()).is_err());
                 assert_eq!(quiet_requests.as_ref().unwrap(), &requests, "a speaker failure must not change ASR input");
             } else if case == "quiet control" {
                 quiet_requests = Some(requests);
             }
+        }
+    }
+
+    #[test]
+    fn short_and_continuous_meetings_show_activity_and_draft_labels_before_stop() {
+        use crate::live_speakers::{CaptureSpeakers, SpeakerActivity, backend_tests::{SERIAL, TimedVoiceFixture}};
+        use capture_store::{PcmFormat, Store};
+        use std::{sync::mpsc, time::Duration};
+
+        fn await_live<T>(mut witness: impl FnMut() -> Option<T>) -> T {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            loop {
+                if let Some(value) = witness() {
+                    return value;
+                }
+                assert!(Instant::now() < deadline, "missing live speaker observation");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let _serial = SERIAL.lock().unwrap();
+        let format = InputFormat { sample_rate: 16_000, channels: 1 };
+        for duration in [9u64, 18] {
+            let root = tempfile::tempdir().unwrap();
+            let store = Store::open(root.path()).unwrap();
+            let mut recorder = store.start("meeting", PcmFormat { sample_rate: 16_000, channels: 1 }).unwrap();
+            let pcm: Vec<_> = (0..duration * 16_000).map(|frame| (1000 + frame / 32) as i16).collect();
+            let (factory, observed) = TimedVoiceFixture::new();
+            let (capture, speakers) = CaptureSpeakers::start_with(
+                "meeting", Default::default(), factory, Duration::from_secs(2),
+            ).unwrap();
+            let words = capture.word_output();
+            let ack = words.clone();
+            let input = recorder.follow_pcm();
+            capture.follow(recorder.follow_pcm(), format);
+            let (send, commits) = mpsc::channel();
+            let (entered, decoding) = mpsc::sync_channel(1);
+            let (resume, permit) = mpsc::sync_channel(1);
+            let worker = thread::spawn(move || {
+                let mut requests = Vec::new();
+                let complete = recognize_windows(
+                    input, format, OwnedWindows::new(format).unwrap(), &LiveMonitor::new(None),
+                    &Cancellation::default(), Some(words), false,
+                    |samples, _| {
+                        let start = (samples[0] as u64 - 1000) * 32;
+                        let end = start + samples.len() as u64;
+                        if requests.is_empty() {
+                            entered.send(()).unwrap();
+                            permit.recv_timeout(Duration::from_secs(2)).unwrap();
+                        }
+                        requests.push((start, end));
+                        Ok(Some((0..duration).filter_map(|word| {
+                            let at = word * 16_000 + 4000;
+                            (start <= at && at + 2400 <= end).then(|| TimedWord {
+                                start_frame: (at - start) as u32,
+                                end_frame: (at + 2400 - start).try_into().ok(),
+                                text: format!(" word{word}"),
+                            })
+                        }).collect()))
+                    },
+                    |segment| send.send(segment).map_err(io::Error::other),
+                ).unwrap();
+                assert!(complete);
+                requests
+            });
+            let frames = |recorder: &mut capture_store::Recorder, from: usize, to: usize| {
+                assert_eq!(recorder.append_pcm(&pcm[from..to]).unwrap(), to as u64);
+            };
+            frames(&mut recorder, 0, 16_000);
+            await_live(|| (speakers.activity() == SpeakerActivity::Speaking(1)).then_some(()));
+            assert!(speakers.caption().is_none(), "activity must not wait for the word clock");
+            frames(&mut recorder, 16_000, 96_000);
+            decoding.recv_timeout(Duration::from_secs(2)).unwrap();
+            let before_decode = observed.load(Ordering::Acquire);
+            thread::sleep(Duration::from_millis(70));
+            // A push admitted immediately before the decode may complete; subsequent blocks must wait.
+            assert!(observed.load(Ordering::Acquire) <= before_decode + 320);
+            resume.send(()).unwrap();
+            let first = await_live(|| speakers.caption().filter(|caption| caption.provisional));
+            assert_eq!(first.speaker, Some(1));
+            assert_eq!(first.text, "word4");
+            assert!(commits.try_recv().is_err(), "the first provisional excerpt precedes ownership");
+
+            let mut published = Vec::new();
+            if duration == 18 {
+                frames(&mut recorder, 96_000, 176_000);
+                await_live(|| (speakers.activity() == SpeakerActivity::Speaking(2)).then_some(()));
+                assert_eq!(speakers.caption().unwrap().text, first.text);
+                frames(&mut recorder, 176_000, 256_000);
+                let segment = commits.recv_timeout(Duration::from_secs(2)).unwrap();
+                recorder.commit_segment(segment.start_frame, segment.end_frame, &segment.text).unwrap();
+                ack.committed(segment.end_frame);
+                published.push(segment.text);
+                let updated = await_live(|| speakers.caption().filter(|caption| caption.provisional && caption.speaker == Some(2)));
+                assert_ne!(updated.text, first.text);
+                assert_eq!(speakers.activity(), SpeakerActivity::Speaking(2));
+            }
+
+            let stop = duration as usize * 16_000 - 8000;
+            frames(&mut recorder, if duration == 9 { 96_000 } else { 256_000 }, stop);
+            assert!(speakers.caption().is_some(), "a label must be visible before Stop");
+            frames(&mut recorder, stop, pcm.len());
+            recorder.end_pcm_followers();
+            let requests = worker.join().unwrap();
+            for segment in commits {
+                recorder.commit_segment(segment.start_frame, segment.end_frame, &segment.text).unwrap();
+                ack.committed(segment.end_frame);
+                published.push(segment.text);
+            }
+            recorder.finish().unwrap();
+            capture.finish();
+            let labels = speakers.wait(&Cancellation::default()).unwrap();
+            assert!(labels.iter().any(|label| label.speaker == Some(1)));
+            let expected: Vec<_> = (0..duration).map(|word| format!("word{word}")).collect();
+            assert_eq!(published.join(" "), expected.join(" "));
+            assert_eq!(requests.len(), if duration == 9 { 2 } else { 3 });
+            eprintln!("{duration} s Meeting: speaker activity before first draft, provisional '{}' before Stop, {} ASR requests; exact fixture text", first.text, requests.len());
         }
     }
 

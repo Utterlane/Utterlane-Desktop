@@ -69,7 +69,7 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    pub(super) fn follow(&self, committed: u64) -> (Watermark, impl Read + Send + use<>) {
+    pub(super) fn follow(&self, committed: u64) -> (Watermark, Follower) {
         let bytes = Arc::new(AtomicU64::new(committed));
         let (wake, receiver) = mpsc::sync_channel(1);
         let reader = Follower {
@@ -150,7 +150,7 @@ impl Watermark {
     }
 }
 
-struct Follower {
+pub struct Follower {
     dir: PathBuf,
     bytes: Arc<AtomicU64>,
     receiver: mpsc::Receiver<()>,
@@ -161,16 +161,34 @@ struct Follower {
 
 impl Read for Follower {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_pcm(buf, true).map(|result| result.expect("blocking follower waits for input"))
+    }
+}
+
+impl Follower {
+    /// `None` means the recorder is still open but has no further acknowledged bytes. `Some(0)` means end of input.
+    pub fn read_ready(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        self.read_pcm(buf, false)
+    }
+
+    fn read_pcm(&mut self, buf: &mut [u8], wait: bool) -> io::Result<Option<usize>> {
         if buf.is_empty() {
-            return Ok(0);
+            return Ok(Some(0));
         }
         loop {
             let available = self.bytes.load(Ordering::Acquire) - self.consumed;
             if available == 0 {
-                if self.receiver.recv().is_err()
-                    && self.bytes.load(Ordering::Acquire) == self.consumed
-                {
-                    return Ok(0);
+                let closed = if wait {
+                    self.receiver.recv().is_err()
+                } else {
+                    match self.receiver.try_recv() {
+                        Ok(()) => false,
+                        Err(mpsc::TryRecvError::Disconnected) => true,
+                        Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                    }
+                };
+                if closed && self.bytes.load(Ordering::Acquire) == self.consumed {
+                    return Ok(Some(0));
                 }
                 continue;
             }
@@ -188,7 +206,7 @@ impl Read for Follower {
             let read = self.file.as_mut().unwrap().read(&mut buf[..limit])?;
             if read != 0 {
                 self.consumed += read as u64;
-                return Ok(read);
+                return Ok(Some(read));
             }
             // The writer published more bytes after syncing them. EOF here therefore means rotation, not a reason to wait on the capture writer.
             self.part = self

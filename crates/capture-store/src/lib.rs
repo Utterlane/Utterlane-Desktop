@@ -396,7 +396,7 @@ pub struct Recorder {
 
 impl Recorder {
     /// Follow acknowledged PCM with an independent offset. Parts hold the backlog; each reader has one coalesced wakeup.
-    pub fn follow_pcm(&mut self) -> impl std::io::Read + Send + use<> {
+    pub fn follow_pcm(&mut self) -> PcmFollower {
         let (watermark, reader) = self
             .parts
             .follow(self.frames * u64::from(self.format.block_align()));
@@ -491,6 +491,7 @@ impl Recorder {
         self.commit(journal::STOP)
     }
 }
+pub use parts::Follower as PcmFollower;
 
 /// Borrowed contents of a verified record. PCM bytes are interleaved s16le.
 pub enum Record<'a> {

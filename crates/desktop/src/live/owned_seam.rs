@@ -107,6 +107,12 @@ impl WindowText {
         })
     }
 
+    pub(super) fn speaker_draft(&self, rate: u32) -> Vec<SpeakerWord> {
+        let end = self.before_end(self.owned.end).max(self.start);
+        let first = self.start.max(end.saturating_sub(32));
+        speaker_words(&self.words[first..end], self.first, self.owned.end, rate)
+    }
+
     fn text(&self, end: usize) -> String {
         let text: String = self.words[self.start..end.max(self.start)]
             .iter()
