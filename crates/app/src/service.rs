@@ -2889,6 +2889,7 @@ impl Service {
             let job = format!("take-{id}");
             self.release_keys.remove(&job);
             self.live_destinations.remove(&job);
+            self.job_speakers.remove(&job);
             if id.starts_with("notes-") && let Err(error) = notes::skip(self.root(), &id)
                 && error.kind() != io::ErrorKind::NotFound
             {
@@ -3047,11 +3048,29 @@ impl Service {
                     })
                 } else {
                     match self.job_speakers.get(&format!("take-{id}")) {
-                        Some(SpeakerRequest::Automatic { live: Some(live), .. }) if !live.unavailable() => live.caption().map(|caption| match caption.speaker {
-                            Some(speaker) => format!("Speaker {speaker}: {}", caption.text),
-                            None => format!("Speaker unclear: {}", caption.text),
-                        }),
+                        Some(SpeakerRequest::Automatic { live: Some(live), .. }) => {
+                            use utterlane_desktop::live_speakers::SpeakerActivity;
+                            let indicator = match live.activity() {
+                                SpeakerActivity::Speaking(speaker) => format!("Speaking: Speaker {speaker}"),
+                                SpeakerActivity::Unknown => "Speaker unknown".into(),
+                                SpeakerActivity::Unavailable => "Speaker labels unavailable".into(),
+                            };
+                            Some(match live.caption() {
+                                None if live.word_labels_unavailable() && !live.unavailable() => {
+                                    format!("{indicator} · Word labels unavailable")
+                                }
+                                None => indicator,
+                                Some(caption) => {
+                                    let status = if caption.provisional { "Provisional " } else { "" };
+                                    let speaker = caption.speaker.map_or_else(|| "Speaker unclear".into(), |speaker| format!("Speaker {speaker}"));
+                                    format!("{indicator} · {status}{speaker}: {}", caption.text)
+                                }
+                            })
+                        }
                         Some(SpeakerRequest::Automatic { .. }) => Some("Speaker labels unavailable".into()),
+                        _ if self.active_preferences.as_ref().is_some_and(|preferences| preferences.speaker_labels) => {
+                            Some("Speaker labels unavailable".into())
+                        }
                         _ => None,
                     }
                 };
@@ -3407,7 +3426,7 @@ impl Service {
                 self.label_queue.push_back((id.clone(), request));
             } else {
                 self.advance_release(&id, vec![Confirmation::SpeakersDone]);
-                self.notice("Speaker labels require retained text. Plain transcription remains available separately.");
+                self.notice("Speaker labels were not saved because this transcript is not retained.");
             }
         }
         if temporary {
@@ -3622,15 +3641,10 @@ impl Service {
         if transcribing && let Some(cancel) = &self.label_cancel {
             cancel.request();
         }
-        let model_for_speakers = self.speaker_model.as_ref().filter(|_| transcribing && preferences.speaker_labels);
-        let (speaker_capture, speaker_result) = if preferences.retention.text.is_some()
-            && preferences.may_reuse_live()
-        {
-            model_for_speakers.and_then(|model| CaptureSpeakers::start(&id, model.clone()))
-                .map_or((None, None), |(capture, result)| (Some(capture), Some(result)))
-        } else {
-            (None, None)
-        };
+        let model_for_speakers = self.speaker_model.as_ref().filter(|_| preferences.speaker_labels);
+        let (speaker_capture, speaker_result) = model_for_speakers
+            .and_then(|model| CaptureSpeakers::start(&id, model.clone()))
+            .map_or((None, None), |(capture, result)| (Some(capture), Some(result)));
         let handle = MultiTrackTake::start_with_behavior(
             self.root(),
             &id,
@@ -3659,7 +3673,7 @@ impl Service {
                 return Ok(());
             }
         };
-        let speaker_job_eligible = model_for_speakers.is_some() && preferences.retention.text.is_some();
+        let speaker_job_eligible = transcribing && model_for_speakers.is_some() && preferences.retention.text.is_some();
         match release::register(self.root(),&handle,preferences.keep_audio_tracks,speaker_job_eligible) {
             Ok(key) => { self.release_keys.insert(format!("take-{id}"),key); }
             Err(e) => self.notice(format!("Automatic journal release unavailable: {e}. Recording continues; use recovery to review the source.")),
@@ -3703,16 +3717,13 @@ impl Service {
                 _ => (), // Unknown ownership cannot relax the release requirement.
             }
         }
-        if speaker_job_eligible {
-            if let Some(model) = model_for_speakers {
-                self.job_speakers
-                    .insert(format!("take-{id}"), SpeakerRequest::Automatic { model: model.clone(), live: speaker_result });
-            }
+        if let Some(model) = model_for_speakers {
+            self.job_speakers.insert(
+                format!("take-{id}"), SpeakerRequest::Automatic { model: model.clone(), live: speaker_result },
+            );
         } else if transcribing && preferences.speaker_labels {
             if self.speaker_model.is_none() {
                 self.notice("Speaker labels unavailable: no verified speaker model selected. Recording and plain transcription continue.");
-            } else {
-                self.notice("Speaker labels require retained text. Plain transcription remains available separately.");
             }
         }
         self.active_preferences = Some(preferences);

@@ -95,7 +95,7 @@ mod shutdown_tests {
     }
 
     #[test]
-    fn meeting_labels_keep_the_current_plain_caption_visible_in_both_themes() {
+    fn meeting_activity_and_provisional_labels_use_a_separate_live_line_in_both_themes() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
             root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
@@ -105,18 +105,29 @@ mod shutdown_tests {
             mode: "Meeting".into(), active, can_stop: active, can_start: !active, ready_to_capture: !active,
             can_edit_notes: !active, status: String::new(),
         };
-        let _ = app.service_event(capture(true));
-        let _ = app.service_event(Update::HudLive("Current plain caption".into(), "Listening".into()));
         for dark in [false, true] {
             app.system_dark = dark;
-            let _ = app.service_event(Update::HudSpeakerCaption(Some("Speaker 2: Earlier committed words".into())));
+            let _ = app.service_event(capture(true));
+            let _ = app.service_event(Update::HudLive(String::new(), String::new()));
+            let activity = "Speaking: Speaker 2";
+            let _ = app.service_event(Update::HudSpeakerCaption(Some(activity.into())));
+            let home = crate::surfaces::main_body(&app, iced::widget::space().into());
+            assert!(crate::surfaces::surface_words(home).iter().any(|text| text == activity));
+            assert!(crate::surfaces::surface_words(hud::view(&app)).iter().any(|text| text == activity));
+
+            let _ = app.service_event(Update::HudLive("Current plain caption".into(), "Listening".into()));
+            let provisional = "Speaking: Speaker 2 · Provisional Speaker 1: earlier";
+            let _ = app.service_event(Update::HudSpeakerCaption(Some(provisional.into())));
             let widgets = crate::surfaces::surface_words(hud::view(&app));
             assert!(widgets.iter().any(|text| text == "Current plain caption"), "{widgets:?}");
-            assert!(widgets.iter().any(|text| text == "Speaker 2: Earlier committed words"), "{widgets:?}");
+            assert!(widgets.iter().any(|text| text == provisional), "{widgets:?}");
+            let home = crate::surfaces::main_body(&app, iced::widget::space().into());
+            assert!(crate::surfaces::surface_words(home).iter().any(|text| text == provisional));
+
+            let _ = app.service_event(capture(false));
+            let widgets = crate::surfaces::surface_words(hud::view(&app));
+            assert!(!widgets.iter().any(|text| text == provisional));
         }
-        let _ = app.service_event(capture(false));
-        let widgets = crate::surfaces::surface_words(hud::view(&app));
-        assert!(!widgets.iter().any(|text| text.starts_with("Speaker 2:")));
     }
 
     #[test]
