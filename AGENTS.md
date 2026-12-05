@@ -42,6 +42,20 @@ Keep `crates/platform-actions` under its existing GPL-3.0-only grant. Other orig
 
 Use the [build-scratch workflow](docs/build-scratch.md) for material Cargo build or test batches. Keep the target outside disposable checkouts and isolated by lane. Admit the batch against the target volume's measured peak plus reserve, and keep Cargo locked and offline. Preserve required receipts, evidence, and exact accepted binaries before closing the batch. Verify the registered target and pins, exclude consumers, and record `clean`, `retained intentionally`, or `unresolved`; only remove the exact target with authorization.
 
+## Delegated cleanup
+
+Use the `post-merge-cleanup-review` skill after every confirmed merge and when storage, shared-volume pressure or a user request calls for a cleanup review. The default is report-only. Only the delegated cleanup mode may delete under this skill, and only under an explicit, unexpired grant; ordinary build-scratch teardown and Git worktree or branch removal keep their own approvals. Do not infer a grant from a merge, a disk warning or a request to review.
+
+The grant must name the assignment, responsible operator and expiry; the trigger (merge closeout, disk blocker or shared-volume pressure) and intended benefit; Level 1 and/or Level 2; the exact paths or a registered runner-owned boundary; the allowed classes (disposable temp and staging, build intermediates, generated binaries and bundles, inactive build-source downloads, inactive dependency caches); an explicit byte or action cap; the surviving evidence store; the peer, unknown and out-of-scope exclusions; and what may run again without asking. A class selection or "clean whatever" is an invitation to prepare a plan, not an executable grant.
+
+Prefer delegated Level 1/2 cleanup for project-owned, retired, receipt-backed build output. Hold the [build-scratch](docs/build-scratch.md) allocator or a dated owner-confirmed window through deletion and readback; a sampled idle handle is not clearance. If no lock or window covers the target, stop and ask. Once a grant covers a target and its identity, ownership, activity, classification and evidence still qualify, execute it without asking again; ask only for a missing material decision, a changed target or work outside the grant.
+
+Follow the skill's report contract: the content-class table, an exact evidence manifest for every keep and every owned footprint at or above 1 GiB or of unknown size, and the bundled validator. A build tree is not evidence; a receipt or accepted payload protects only its exact bytes and lookup.
+
+Keep peer-owned roots at Level 3: shallow, report-only and referred to their owner. A separate peer cleanup needs an owner-approved shared-scratch annex for the exact target and an allocator lock through verification; it cannot inherit this project's grant. Unknown ownership is not deletable.
+
+Warm caches, generated binaries, build-source archives and dependency caches are separate opt-ins: include them only when the grant names that class. Git worktree or branch removal always needs its own exact plan. Never use force, a prefix or a glob as a removal target, and never delete the accepted executables, Cargo offline inputs, evidence receipts or a worktree or ref without its own exact approval.
+
 ## Source releases
 
 Commit coherent milestones regularly. Bump the affected packages according to SemVer for functional releases and update consuming lockfiles; initialize an unversioned package at `0.1.0`. Publish verified source on `main` only, following the [milestone review and integration procedure](TODO.md#publishing-each-milestone). Desktop testing covers Windows, Linux and macOS.
