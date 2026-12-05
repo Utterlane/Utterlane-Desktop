@@ -64,11 +64,21 @@ impl EngineSelection {
 pub enum JobSource {
     File(#[serde(with = "import_path")] PathBuf),
     Take(String),
+    RecoveredTake(String),
+}
+
+impl JobSource {
+    pub fn is_import(&self) -> bool {
+        !matches!(self, Self::Take(_))
+    }
 }
 
 mod import_path;
 mod import_attempt;
 pub use import_attempt::ImportAttempt;
+mod relabel;
+pub use relabel::SpeakerIntent;
+use relabel::RelabelAudio;
 
 /// File decoding may have an exact decoder total or only a count of audio already processed.
 #[derive(Clone, Eq, PartialEq)]
@@ -134,6 +144,16 @@ struct Manifest {
     import_version: Option<ImportVersion>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     import_cancelled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relabel_speaker_model: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    speaker_intent: Option<SpeakerIntent>,
+    #[serde(default)]
+    speaker_request_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relabel_parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relabel_audio: Option<RelabelAudio>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     primary_timing: Option<RecordedTiming>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -352,7 +372,7 @@ impl Manifest {
                 path: path.clone(),
                 version: self.import_version.clone(),
             }),
-            JobSource::Take(_) => None,
+            JobSource::Take(_) | JobSource::RecoveredTake(_) => None,
         }
     }
 }
@@ -795,6 +815,11 @@ impl JobStore {
                 live_coverage: None,
                 import_version: original.version,
                 import_cancelled: false,
+                relabel_speaker_model: None,
+                speaker_intent: None,
+                speaker_request_generation: 0,
+                relabel_parent: None,
+                relabel_audio: None,
                 source: JobSource::File(original.path),
                 selection: selection.clone(),
                 retention,
@@ -908,6 +933,11 @@ impl JobStore {
             retention,
             import_version: None,
             import_cancelled: false,
+            relabel_speaker_model: None,
+            speaker_intent: None,
+            speaker_request_generation: 0,
+            relabel_parent: None,
+            relabel_audio: None,
         };
         match publish(&dir, "job.json", &manifest, false) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -929,7 +959,7 @@ impl JobStore {
         let dir = self.directory(id)?;
         import_recovery::sweep(&dir, || {
             let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
-            if !matches!(manifest.source, JobSource::File(_)) {
+            if !manifest.source.is_import() {
                 return Err(invalid("Expected an imported file job."));
             }
             // A damaged result is reported separately. It cannot extend the lifetime of pending words.
@@ -1075,7 +1105,7 @@ impl JobStore {
             sync_dir(&dir)?;
         }
         retention::delete_transcript(&self.root, id)?;
-        if matches!(manifest.source, JobSource::File(_)) {
+        if manifest.source.is_import() {
             import_recovery::clear(&dir)?;
         }
         Ok(())
@@ -1086,7 +1116,7 @@ impl JobStore {
         let dir = self.directory(id)?;
         let _lock = lock_job(&dir)?;
         let mut job = self.get(id)?;
-        if !matches!(job.source, JobSource::File(_)) {
+        if !job.source.is_import() {
             return Err(invalid("Expected an imported file job."));
         }
         if job.status != JobStatus::Completed && job.import_cancelled != cancelled {
@@ -1107,8 +1137,7 @@ impl JobStore {
             return Err(invalid("This job already has a committed result."));
         }
         let mut manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
-        let changed_import =
-            matches!(manifest.source, JobSource::File(_)) && manifest.selection != *selection;
+        let changed_import = manifest.source.is_import() && manifest.selection != *selection;
         manifest.selection = selection.clone();
         manifest.live_coverage = None;
         publish(&dir, "job.json", &manifest, true)?;
@@ -1170,7 +1199,7 @@ impl JobStore {
         };
         let damaged = match payload {
             Ok(Some(existing)) => {
-                if matches!(manifest.source, JobSource::File(_)) {
+                if manifest.source.is_import() {
                     let _ = import_recovery::clear(&dir);
                 }
                 return Ok(existing);
@@ -1194,7 +1223,7 @@ impl JobStore {
             Err(e) => return Err(e),
         };
         if session_model.is_none() && managed.as_ref().is_some_and(|(assets, _)| assets.completed) {
-            if matches!(manifest.source, JobSource::File(_)) {
+            if manifest.source.is_import() {
                 let _ = import_recovery::clear(&dir);
             }
             return Err(io::Error::new(
@@ -1214,7 +1243,7 @@ impl JobStore {
             let original = match (&manifest.retention, &manifest.source) {
                 (Some(snapshot), _) => Some(*snapshot),
                 (None, JobSource::Take(take)) => crate::recording::capture_consent::read(&self.root, take)?,
-                (None, JobSource::File(_)) => None,
+                (None, JobSource::File(_) | JobSource::RecoveredTake(_)) => None,
             };
             let mut snapshot = original.unwrap_or(RetentionPolicy {
                 text: None,
@@ -1225,7 +1254,7 @@ impl JobStore {
             });
             snapshot.restrict(policy);
             if manifest.retention != Some(snapshot) {
-                if matches!(manifest.source, JobSource::File(_)) {
+                if manifest.source.is_import() {
                     import_recovery::retire_stale(&dir, snapshot.text, now)?;
                 }
                 manifest.retention = Some(snapshot);
@@ -1238,17 +1267,21 @@ impl JobStore {
         let mut replay = ReplayEvidence::Unchecked;
         let speaker_proof = self.speaker_proof.as_ref().filter(|proof| proof.matches(id));
         let (raw, recovery_warning) = match &manifest.source {
-            JobSource::File(_) => {
-                let original = manifest.import_reference().expect("file source");
+            JobSource::File(_) | JobSource::RecoveredTake(_) => {
                 // A managed publication already in progress may have a narrower or expired text grant. Let its existing receipt govern the result independently.
                 let checkpoint_window = if managed.is_none() && damaged.is_none() {
                     manifest.retention.and_then(|policy| policy.text)
                 } else {
                     None
                 };
-                let recognized = import_recovery::transcribe(
-                    self, &dir, &manifest, &original, checkpoint_window, progress,
-                )?;
+                let transcribe = |original: &ImportReference| import_recovery::transcribe(
+                    self, &dir, &manifest, original, checkpoint_window, progress,
+                );
+                let recognized = if let JobSource::RecoveredTake(take) = &manifest.source {
+                    self.with_relabel_audio(take, manifest.relabel_audio.as_ref(), &dir, transcribe)?
+                } else {
+                    transcribe(&manifest.import_reference().expect("file source"))?
+                };
                 import_timing = recognized.timing;
                 (recognized.text, None)
             }
@@ -1453,7 +1486,7 @@ impl JobStore {
                 proof.publish_replay(replay);
             }
         }
-        if matches!(manifest.source, JobSource::File(_)) {
+        if manifest.source.is_import() {
             // Once publication commits, ordinary retries observe the result. A crash before this cleanup is reconciled by discovery under the same lock.
             let _ = import_recovery::clear(&dir);
         }
@@ -1678,6 +1711,33 @@ impl JobStore {
         self.run_speaker_labels_with_live(id, speaker_model, plain, None)
     }
 
+    /// Qualification only. Runs against the same published words without
+    /// consulting or replacing the product's speaker annotations.
+    #[cfg(feature = "speaker-cli-oracle")]
+    pub fn run_legacy_speaker_oracle(
+        &self,
+        id: &str,
+        speaker_model: &Path,
+        plain: &JobResult,
+    ) -> io::Result<Vec<SpeakerSegment>> {
+        self.cancellation.check()?;
+        let dir = self.directory(id)?;
+        let _lock = lock_worker(&dir, "speaker.lock")?;
+        self.check_plain(id, plain)?;
+        let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+        let artifact = MODEL_CATALOG.iter().find(|model| model.kind == ModelKind::Speaker)
+            .ok_or_else(|| invalid("No verified speaker model is available in the catalog."))?;
+        let pinned = match &manifest.source {
+            JobSource::Take(take) => Some((take, crate::live_speakers::SpeakerSource::read(&self.root, take)?)),
+            JobSource::File(_) | JobSource::RecoveredTake(_) => None,
+        };
+        let result = self.cli_speaker_segments(id, &dir, &manifest, speaker_model, plain, artifact, pinned.as_ref().map(|(_, source)| source))?;
+        if let Some((take, source)) = pinned {
+            source.check(&self.root, take)?;
+        }
+        Ok(result)
+    }
+
     pub fn run_speaker_labels_with_live(
         &self,
         id: &str,
@@ -1689,7 +1749,7 @@ impl JobStore {
             .iter()
             .find(|model| model.kind == ModelKind::Speaker)
             .ok_or_else(|| invalid("No verified speaker model is available in the catalog."))?;
-        self.label_with_artifact(id, speaker_model, plain, artifact, live)
+        self.label_with_artifact(id, speaker_model, plain, artifact, live, false)
     }
 
     fn label_with_artifact(
@@ -1697,8 +1757,9 @@ impl JobStore {
         id: &str,
         speaker_model: &Path,
         plain: &JobResult,
-        artifact: &ModelArtifact,
+        _artifact: &ModelArtifact,
         live: Option<crate::live_speakers::LiveSpeakerResult>,
+        _cli_oracle: bool,
     ) -> io::Result<Vec<SpeakerSegment>> {
         self.cancellation.check()?;
         let dir = self.directory(id)?;
@@ -1707,6 +1768,7 @@ impl JobStore {
             return Ok(existing);
         }
         self.check_plain(id, plain)?;
+        #[cfg(any(test, feature = "speaker-cli-oracle"))]
         let mut legacy_source = None;
         if let Some(live) = live {
             let timed = if live.owns_transcript(id) {
@@ -1718,18 +1780,21 @@ impl JobStore {
                         Some(live.label_replay(&self.root, take, replay, &self.cancellation)?)
                     }
                     ReplayEvidence::SourceChanged => {
-                        live.cancel_and_join();
+                        live.cancel();
                         return Err(changed_source());
                     }
                     ReplayEvidence::Legacy(source) => {
-                        live.cancel_and_join();
+                        live.cancel();
                         let take = id.strip_prefix("take-").ok_or_else(|| invalid("The job does not own this audio source."))?;
                         source.check(&self.root, take)?;
-                        legacy_source = Some(source);
+                        #[cfg(any(test, feature = "speaker-cli-oracle"))]
+                        {
+                            legacy_source = Some(source);
+                        }
                         None
                     }
                     ReplayEvidence::Unchecked => {
-                        live.cancel_and_join();
+                        live.cancel();
                         None
                     }
                 }
@@ -1749,13 +1814,18 @@ impl JobStore {
             }
         }
         let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
-        if let Some(original) = manifest.import_reference()
+        if manifest.source.is_import()
             && let Some(timing) = retention::read_import_timing(&self.root, id, unix_now()?)?
         {
             if local_asr::speaker_stream::bundled_speaker_stream().is_none() {
                 return Err(invalid("The streaming speaker worker is required for this import's verified word clock."));
             }
-            let mut segments = timing.label(&original, &plain.raw, speaker_model, &self.cancellation)?;
+            let label = |original: &ImportReference| timing.label(original, &plain.raw, speaker_model, &self.cancellation);
+            let mut segments = if let JobSource::RecoveredTake(take) = &manifest.source {
+                self.with_relabel_audio(take, manifest.relabel_audio.as_ref(), &dir.join("speaker-work"), label)?
+            } else {
+                label(&manifest.import_reference().expect("file source"))?
+            };
             if !segments.iter().any(|span| span.speaker.is_some()) {
                 return Ok(Vec::new());
             }
@@ -1768,6 +1838,26 @@ impl JobStore {
             }
             return self.publish_speaker_segments(id, plain, &dir, receipt, segments);
         }
+        #[cfg(any(test, feature = "speaker-cli-oracle"))]
+        if _cli_oracle {
+            let segments = self.cli_speaker_segments(id, &dir, &manifest, speaker_model, plain, _artifact, legacy_source.as_ref())?;
+            let receipt = SpeakerReceipt::from_segments(id, &segments);
+            return self.publish_speaker_segments(id, plain, &dir, receipt, segments);
+        }
+        Err(invalid("Speaker labels require verified word timing from this result's speech decode."))
+    }
+
+    #[cfg(any(test, feature = "speaker-cli-oracle"))]
+    fn cli_speaker_segments(
+        &self,
+        id: &str,
+        dir: &Path,
+        manifest: &Manifest,
+        speaker_model: &Path,
+        plain: &JobResult,
+        artifact: &ModelArtifact,
+        legacy_source: Option<&crate::live_speakers::SpeakerSource>,
+    ) -> io::Result<Vec<SpeakerSegment>> {
         let work = dir.join("speaker-work");
         private_directory(&work)?;
         clear_speaker_scratch(&work)?;
@@ -1786,14 +1876,15 @@ impl JobStore {
                 let mut wav = speaker_temp(&work, ".wav")?;
                 recovered.write_wav(wav.as_file_mut())?;
                 drop(recovered);
-                if let Some(source) = &legacy_source {
+                if let Some(source) = legacy_source {
                     source.check(&self.root, take_id)?;
                 }
+                let wav = wav.into_temp_path();
                 let segments = engine.label_verified_wav_file(
-                    File::open(wav.path())?, model, &pinned.file, &plain.raw,
-                ).map_err(io::Error::other)?;
+                    File::open(&wav)?, model, &pinned.file, &plain.raw,
+                ).map_err(io::Error::other);
                 wav.close()?;
-                segments
+                segments?
             }
             JobSource::File(_) if id.starts_with("file-") => {
                 manifest.import_reference().expect("file source").with_file(|mut file| {
@@ -1807,8 +1898,7 @@ impl JobStore {
             _ => return Err(invalid("The job does not own this audio source.")),
         };
         pinned.check_unchanged()?;
-        let receipt = SpeakerReceipt::from_segments(id, &segments);
-        self.publish_speaker_segments(id, plain, &dir, receipt, segments)
+        Ok(segments)
     }
 
     fn publish_speaker_segments(

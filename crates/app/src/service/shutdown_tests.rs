@@ -204,6 +204,406 @@ fn manual_labels_cancel_on_quit_preserve_plain_and_can_retry() {
 }
 
 #[test]
+fn completed_fresh_import_label_intent_is_requeued_after_quit() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().canonicalize().unwrap();
+    let (selection, _owner) = synthetic_selection(&root);
+    let store = JobStore::open(&root).unwrap();
+    let policy = Settings::default().retention_policy();
+    let source = root.join("original.wav");
+    let audio = include_bytes!("../../../desktop/tests/fixtures/jfk-inaugural-1961-ask-what.wav");
+    fs::write(&source, audio).unwrap();
+    let old = store.enqueue_file_with_retention(&source, &selection, policy).unwrap();
+    let plain = transcription::JobResult { raw: "Recognized words".into(), corrected: "Recognized words".into(), recovery_warning: None };
+    retention::publish_result(&root, &old.id, policy, history::now(), &plain).unwrap();
+    let fresh = run_label_fixture(&root, |tx, events| {
+        wait_for_workspace(events, "workspace ready", |event| matches!(event, Update::Ready)).unwrap();
+        let fresh = store.enqueue_import_relabel(&old.id, Some(&selection), policy, &root.join("speaker.gguf")).unwrap().unwrap();
+        retention::publish_result(&root, &fresh.id, policy, history::now(), &plain).unwrap();
+        let (entered, entry) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        tx.send(Request::FixtureLabelGate(entered, gate)).unwrap();
+        tx.send(Request::FixtureCompleted(fresh.id.clone(), plain.clone())).unwrap();
+        entry.recv_timeout(Duration::from_secs(3)).unwrap();
+        tx.send(Request::Quit).unwrap();
+        wait_for_workspace(events, "Quit with completed fresh recognition", |event| {
+            matches!(event, Update::Notice(reason) if reason.starts_with("Closing:"))
+        }).unwrap();
+        release.send(()).unwrap();
+        fresh
+    });
+
+    // At reopen the plain result is already committed and no ASR completion callback will run.
+    let result = run_label_fixture(&root, |_, events| {
+        wait_for_workspace(events, "completed fresh job label attempt", |event| {
+            matches!(event, Update::SpeakerLabelingFinished { id, error: Some(reason) }
+                if id == &fresh.id && reason.contains("verified word timing"))
+        })
+    });
+    result.unwrap();
+    assert_eq!(store.result(&old.id).unwrap(), Some(plain.clone()));
+    assert_eq!(store.result(&fresh.id).unwrap(), Some(plain));
+    assert_eq!(fs::read(source).unwrap(), audio);
+}
+
+fn run_label_fixture<T>(root: &Path, run: impl FnOnce(&Sender<Request>, &Receiver<Update>) -> T) -> T {
+    let (tx, rx) = mpsc::channel();
+    let (ui, events) = mpsc::channel();
+    let sender = tx.clone();
+    let workspace = AppData::open(root).unwrap();
+    let controller = thread::spawn(move || {
+        run_with_platform(workspace, rx, sender, ui, || Ok(vec!["Fixture mic".into()]), || Ok(vec![]), |_| panic!("clipboard"))
+    });
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&tx, &events)));
+    let _ = tx.send(Request::Quit);
+    controller.join().unwrap();
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+#[test]
+fn quit_does_not_wait_indefinitely_for_a_stalled_final_label_worker() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path();
+    let (selection, _owner) = synthetic_selection(root);
+    let store = JobStore::open(root).unwrap();
+    let job = store.enqueue_take("stalled-label", &selection).unwrap();
+    let plain = transcription::JobResult { raw: "Keep me".into(), corrected: "Keep me".into(), recovery_warning: None };
+    retention::publish_result(root, &job.id, Settings::default().retention_policy(), history::now(), &plain).unwrap();
+    let finished = run_label_fixture(root, |tx, events| {
+        let (entered, entry) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        tx.send(Request::SpeakerModel(Some(root.join("speaker.gguf")))).unwrap();
+        tx.send(Request::FixtureLabelGate(entered, gate)).unwrap();
+        tx.send(Request::LabelSpeakers(job.id.clone())).unwrap();
+        entry.recv_timeout(Duration::from_secs(3)).unwrap();
+        tx.send(Request::Quit).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let quit = wait_for_workspace(events, "Quit while final speaker worker is stalled", |event| matches!(event, Update::Quit));
+        // Release the fake backend after checking the deadline, even when the check failed.
+        let _ = release.send(());
+        assert!(Instant::now() < deadline, "Quit exceeded the final worker shutdown deadline");
+        quit
+    });
+    finished.unwrap();
+    assert_eq!(store.result(&job.id).unwrap(), Some(plain));
+}
+
+#[test]
+fn quitting_final_label_worker_reaps_a_native_child_stuck_in_push() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path();
+    let (selection, _owner) = synthetic_selection(root);
+    let store = JobStore::open(root).unwrap();
+    let job = store.enqueue_take("stuck-child-label", &selection).unwrap();
+    let plain = transcription::JobResult { raw: "Keep me".into(), corrected: "Keep me".into(), recovery_warning: None };
+    retention::publish_result(root, &job.id, Settings::default().retention_policy(), history::now(), &plain).unwrap();
+    run_label_fixture(root, |tx, events| {
+        let fixture = selection.clone();
+        tx.send(Request::FixtureLabelTask(Box::new(move |cancel| {
+            let mut stream = local_asr::speaker_stream::SpeakerStream::open(&fixture.executable, &fixture.model, cancel.clone())?;
+            stream.push(&[1; 320])?;
+            Ok(())
+        }))).unwrap();
+        tx.send(Request::SpeakerModel(Some(selection.model.clone()))).unwrap();
+        tx.send(Request::LabelSpeakers(job.id.clone())).unwrap();
+        let held = started_child(&selection.model, Some(events)).unwrap();
+        tx.send(Request::Quit).unwrap();
+        wait_for_workspace(events, "Quit reaped stalled speaker child", |event| matches!(event, Update::Quit)).unwrap();
+        assert_child_terminated(&held, &selection.model);
+    });
+    assert_eq!(store.result(&job.id).unwrap(), Some(plain));
+}
+
+#[test]
+fn quitting_reaps_the_native_label_child_even_when_its_caller_cannot_unwind() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path();
+    let (selection, _owner) = synthetic_selection(root);
+    fs::write(selection.model.with_extension("ack"), []).unwrap();
+    let store = JobStore::open(root).unwrap();
+    let job = store.enqueue_take("stalled-native-label", &selection).unwrap();
+    let plain = transcription::JobResult { raw: "Keep me".into(), corrected: "Keep me".into(), recovery_warning: None };
+    retention::publish_result(root, &job.id, Settings::default().retention_policy(), history::now(), &plain).unwrap();
+    run_label_fixture(root, |tx, events| {
+        let fixture = selection.clone();
+        let (entered, entry) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        tx.send(Request::FixtureLabelTask(Box::new(move |cancel| {
+            let mut stream = local_asr::speaker_stream::SpeakerStream::open(&fixture.executable, &fixture.model, cancel.clone())?;
+            stream.push(&[1; 320])?;
+            let _ = entered.send(());
+            let _ = stalled.recv(); // Simulate a source read that cannot return before Quit.
+            drop(stream);
+            cancel.check()
+        }))).unwrap();
+        tx.send(Request::SpeakerModel(Some(selection.model.clone()))).unwrap();
+        tx.send(Request::LabelSpeakers(job.id.clone())).unwrap();
+        entry.recv_timeout(Duration::from_secs(3)).unwrap();
+        let held = started_child(&selection.model, Some(events)).unwrap();
+        tx.send(Request::Quit).unwrap();
+        wait_for_workspace(events, "Quit without a live label child", |event| matches!(event, Update::Quit)).unwrap();
+        assert_child_terminated(&held, &selection.model);
+        release.send(()).unwrap();
+    });
+    assert_eq!(store.result(&job.id).unwrap(), Some(plain));
+}
+
+#[test]
+fn final_label_worker_panic_reports_optional_failure_and_leaves_result_available() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path();
+    let (selection, _owner) = synthetic_selection(root);
+    let store = JobStore::open(root).unwrap();
+    let job = store.enqueue_take("panic-label", &selection).unwrap();
+    let plain = transcription::JobResult { raw: "Keep me".into(), corrected: "Keep me".into(), recovery_warning: None };
+    retention::publish_result(root, &job.id, Settings::default().retention_policy(), history::now(), &plain).unwrap();
+    run_label_fixture(root, |tx, events| {
+        let (entered, entry) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        tx.send(Request::SpeakerModel(Some(root.join("speaker.gguf")))).unwrap();
+        tx.send(Request::FixtureLabelGate(entered, gate)).unwrap();
+        tx.send(Request::LabelSpeakers(job.id.clone())).unwrap();
+        entry.recv_timeout(Duration::from_secs(3)).unwrap();
+        drop(release);
+        wait_for_workspace(events, "final worker panic", |event| {
+            matches!(event, Update::SpeakerLabelingFinished { id, error: Some(reason) }
+                if id == &job.id && reason.contains("panicked"))
+        }).unwrap();
+    });
+    assert_eq!(store.result(&job.id).unwrap(), Some(plain));
+}
+
+#[test]
+fn both_meeting_start_paths_preempt_and_retry_a_final_take_label_request() {
+    for speech in [true, false] {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        let (selection, _owner) = synthetic_selection(&root);
+        let settings = Settings {
+            engine: speech.then(|| selection.executable.clone()),
+            model: speech.then(|| selection.model.clone()),
+            meeting_speaker_labels: true,
+            ..Default::default()
+        };
+        settings.save(&root).unwrap();
+        let store = JobStore::open(&root).unwrap();
+        release::synthetic_stopped_pcm(&root, "meeting-v2-711", settings.retention_policy(), 16_000, &[1, 2, 3]);
+        let old = store.enqueue_take("meeting-v2-711", &selection).unwrap();
+        let plain = transcription::JobResult { raw: "Keep me".into(), corrected: "Keep me".into(), recovery_warning: None };
+        retention::publish_result(&root, &old.id, settings.retention_policy(), history::now(), &plain).unwrap();
+
+        run_label_fixture(&root, |tx, events| {
+            let (entered, entry) = mpsc::channel();
+            let (release_label, gate) = mpsc::channel();
+            tx.send(Request::SpeakerModel(Some(root.join("speaker.gguf")))).unwrap();
+            tx.send(Request::Mode("Meeting".into())).unwrap();
+            tx.send(Request::FixtureLabelGate(entered, gate)).unwrap();
+            tx.send(Request::LabelSpeakers(old.id.clone())).unwrap();
+            entry.recv_timeout(Duration::from_secs(3)).unwrap();
+            let (released, release_input) = mpsc::channel();
+            let (done, drain) = mpsc::channel();
+            tx.send(Request::FixtureRoute(released, drain, None)).unwrap();
+            tx.send(Request::Start).unwrap();
+            wait_for_workspace(events, "Meeting input opened", |event| matches!(event, Update::FixtureCaptureOpened(_))).unwrap();
+            release_label.send(()).unwrap();
+            // The held worker was already admitted. If Start did not preempt it,
+            // it would publish a fresh job while the fixture input remains open.
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while let Ok(event) = events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                assert!(!matches!(event, Update::SpeakerLabelingFinished { id, .. } if id == old.id));
+                if Instant::now() >= deadline { break; }
+            }
+            assert_eq!(store.list().unwrap().len(), 1);
+            done.send(()).unwrap();
+            tx.send(Request::Stop).unwrap();
+            release_input.recv_timeout(Duration::from_secs(3)).unwrap();
+            wait_for_workspace(events, "preempted take label was retried after Stop", |event| {
+                matches!(event, Update::SpeakerLabelingFinished { id, error: None } if id == &old.id)
+            }).unwrap();
+        });
+        assert_eq!(store.result(&old.id).unwrap(), Some(plain));
+        assert_eq!(store.list().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn preempted_timed_label_releases_its_optional_claim_without_another_decode() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().canonicalize().unwrap();
+    let (selection, _owner) = synthetic_selection(&root);
+    let settings = Settings { meeting_speaker_labels: true, ..Default::default() };
+    settings.save(&root).unwrap();
+    let store = JobStore::open(&root).unwrap();
+    let take = "meeting-v2-712";
+    let key = release::synthetic_label_take(&root, take, settings.retention_policy());
+    let old = store.enqueue_take(take, &selection).unwrap();
+    let plain = transcription::JobResult { raw: "Keep me".into(), corrected: "Keep me".into(), recovery_warning: None };
+    retention::publish_result(&root, &old.id, settings.retention_policy(), history::now(), &plain).unwrap();
+    run_label_fixture(&root, |tx, events| {
+        let (entered, entry) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        tx.send(Request::FixtureLabelGate(entered, gate)).unwrap();
+        tx.send(Request::FixtureTimedLabel(old.id.clone(), plain.clone())).unwrap();
+        entry.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (released, _input_closed) = mpsc::channel();
+        let (finish_input, drain) = mpsc::channel();
+        tx.send(Request::SpeakerModel(Some(root.join("speaker.gguf")))).unwrap();
+        tx.send(Request::Mode("Meeting".into())).unwrap();
+        tx.send(Request::FixtureRoute(released, drain, None)).unwrap();
+        tx.send(Request::Start).unwrap();
+        wait_for_workspace(events, "Meeting input opened", |event| matches!(event, Update::FixtureCaptureOpened(_))).unwrap();
+        resume.send(()).unwrap();
+        wait_for_workspace(events, "timed label discard acknowledged", |event| {
+            matches!(event, Update::SpeakerLabelingFinished { id, error: Some(reason) }
+                if id == &old.id && reason.contains("discarded"))
+        }).unwrap();
+        finish_input.send(()).unwrap();
+    });
+    assert_eq!(store.list().unwrap().len(), 1);
+    assert_eq!(store.result(&old.id).unwrap(), Some(plain));
+    assert!(release::synthetic_speaker_delivery_confirmed(&root, &key));
+    assert!(store.speaker_intent(&old.id).unwrap().is_none());
+    assert!(root.join(format!("capture-{take}.ulc")).exists(), "optional completion alone cannot release the journal");
+}
+
+#[test]
+fn startup_completes_a_terminal_speaker_release_marker_without_running_asr() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().canonicalize().unwrap();
+    let (selection, _owner) = synthetic_selection(&root);
+    let store = JobStore::open(&root).unwrap();
+    let policy = Settings::default().retention_policy();
+    let take = "meeting-v2-713";
+    let key = release::synthetic_label_take(&root, take, policy);
+    let job = store.enqueue_take(take, &selection).unwrap();
+    let plain = transcription::JobResult { raw: "Keep me".into(), corrected: "Keep me".into(), recovery_warning: None };
+    retention::publish_result(&root, &job.id, policy, history::now(), &plain).unwrap();
+    store.save_speaker_intent(&job.id, &SpeakerIntent::Release).unwrap();
+    assert!(!release::synthetic_speaker_delivery_confirmed(&root, &key));
+    run_label_fixture(&root, |_, events| {
+        wait_for_workspace(events, "workspace ready", |event| matches!(event, Update::Ready)).unwrap();
+    });
+    assert!(release::synthetic_speaker_delivery_confirmed(&root, &key));
+    assert!(store.speaker_intent(&job.id).unwrap().is_none());
+    assert_eq!(store.list().unwrap().len(), 1);
+    assert_eq!(store.result(&job.id).unwrap(), Some(plain));
+    assert!(root.join(format!("capture-{take}.ulc")).exists());
+}
+
+#[test]
+fn startup_clears_the_terminal_speaker_marker_when_the_ready_journal_is_purged() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().canonicalize().unwrap();
+    let (selection, _owner) = synthetic_selection(&root);
+    let store = JobStore::open(&root).unwrap();
+    let policy = Settings { keep_audio: false, ..Default::default() }.retention_policy();
+    let take = "meeting-v2-714";
+    let key = release::synthetic_label_take(&root, take, policy);
+    let job = store.enqueue_take(take, &selection).unwrap();
+    let plain = transcription::JobResult { raw: "Keep me".into(), corrected: "Keep me".into(), recovery_warning: None };
+    retention::publish_result(&root, &job.id, policy, history::now(), &plain).unwrap();
+    store.save_speaker_intent(&job.id, &SpeakerIntent::Release).unwrap();
+    release::confirm(&root, &key, Confirmation::TextDelivered).unwrap();
+    release::confirm(&root, &key, Confirmation::SpeakersDone).unwrap();
+    run_label_fixture(&root, |_, events| {
+        wait_for_workspace(events, "workspace ready", |event| matches!(event, Update::Ready)).unwrap();
+    });
+    assert!(!root.join(format!("capture-{take}.ulc")).exists());
+    assert!(release::pending(&root).unwrap().is_empty());
+    assert!(store.speaker_intent(&job.id).unwrap().is_none());
+    assert_eq!(store.result(&job.id).unwrap(), Some(plain));
+}
+
+#[test]
+fn queued_relabel_survives_quit_before_a_worker_starts() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().canonicalize().unwrap();
+    let (selection, _owner) = synthetic_selection(&root);
+    let settings = Settings { engine: Some(selection.executable.clone()), model: Some(selection.model.clone()), ..Default::default() };
+    settings.save(&root).unwrap();
+    let store = JobStore::open(&root).unwrap();
+    let source = root.join("original.wav");
+    fs::write(&source, include_bytes!("../../../desktop/tests/fixtures/jfk-inaugural-1961-ask-what.wav")).unwrap();
+    let policy = settings.retention_policy();
+    let blocked = store.enqueue_take("blocked", &selection).unwrap();
+    let old = store.enqueue_file_with_retention(&source, &selection, policy).unwrap();
+    let plain = transcription::JobResult { raw: "Earlier words".into(), corrected: "Earlier words".into(), recovery_warning: None };
+    for id in [&blocked.id, &old.id] {
+        retention::publish_result(&root, id, policy, history::now(), &plain).unwrap();
+    }
+
+    run_label_fixture(&root, |tx, events| {
+        let (entered, entry) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        tx.send(Request::SpeakerModel(Some(root.join("speaker.gguf")))).unwrap();
+        tx.send(Request::FixtureLabelGate(entered, gate)).unwrap();
+        tx.send(Request::LabelSpeakers(blocked.id.clone())).unwrap();
+        entry.recv_timeout(Duration::from_secs(3)).unwrap();
+        tx.send(Request::LabelSpeakers(old.id.clone())).unwrap();
+        tx.send(Request::Quit).unwrap();
+        wait_for_workspace(events, "Quit with a queued label request", |event| {
+            matches!(event, Update::Notice(reason) if reason.starts_with("Closing:"))
+        }).unwrap();
+        release.send(()).unwrap();
+    });
+    assert_eq!(store.list().unwrap().len(), 2, "fresh job must not exist before the first Quit");
+    run_label_fixture(&root, |_, events| {
+        wait_for_workspace(events, "queued relabel replay", |event| {
+            matches!(event, Update::SpeakerLabelingFinished { id, error: None } if id == &old.id)
+        }).unwrap();
+    });
+    assert_eq!(store.list().unwrap().len(), 3);
+    assert_eq!(store.result(&old.id).unwrap(), Some(plain));
+}
+
+#[test]
+fn fresh_import_label_request_survives_quit_before_recognition_finishes() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().canonicalize().unwrap();
+    let (selection, _owner) = synthetic_selection(&root);
+    let settings = Settings {
+        engine: Some(selection.executable.clone()),
+        model: Some(selection.model.clone()),
+        ..Settings::default()
+    };
+    settings.save(&root).unwrap();
+    let policy = settings.retention_policy();
+    let source = root.join("original.wav");
+    let audio = include_bytes!("../../../desktop/tests/fixtures/jfk-inaugural-1961-ask-what.wav");
+    fs::write(&source, audio).unwrap();
+    let store = JobStore::open(&root).unwrap();
+    let old = store.enqueue_file_with_retention(&source, &selection, policy).unwrap();
+    let previous = transcription::JobResult { raw: "Earlier words".into(), corrected: "Earlier words".into(), recovery_warning: None };
+    retention::publish_result(&root, &old.id, policy, history::now(), &previous).unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let (ui, events) = mpsc::channel();
+    let sender = tx.clone();
+    let workspace = AppData::open(&root).unwrap();
+    let controller = thread::spawn(move || {
+        run_with_platform(workspace, rx, sender, ui, || Ok(vec![]), || Ok(vec![]), |_| panic!("clipboard"))
+    });
+    let speaker = root.join("speaker.gguf");
+    tx.send(Request::SpeakerModel(Some(speaker.clone()))).unwrap();
+    tx.send(Request::LabelSpeakers(old.id.clone())).unwrap();
+    wait_for_workspace(&events, "fresh import queued", |event| {
+        matches!(event, Update::SpeakerLabelingFinished { id, error: None } if id == &old.id)
+    }).unwrap();
+    let child = started_child(&selection.model, Some(&events)).unwrap();
+    tx.send(Request::Quit).unwrap();
+    controller.join().unwrap();
+    assert_child_terminated(&child, &selection.model);
+
+    let reopened = JobStore::open(&root).unwrap();
+    let fresh = reopened.list().unwrap().into_iter().find(|job| job.id != old.id).unwrap();
+    assert_eq!(fresh.source, old.source);
+    assert_eq!(reopened.import_relabel_model(&fresh.id).unwrap(), Some(speaker));
+    assert!(reopened.result(&fresh.id).unwrap().is_none());
+    assert_eq!(reopened.result(&old.id).unwrap(), Some(previous));
+    assert_eq!(fs::read(source).unwrap(), audio);
+}
+
+#[test]
 fn quit_reaps_delayed_engine_and_leaves_current_and_queued_journals_pending() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

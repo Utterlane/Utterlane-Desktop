@@ -714,6 +714,13 @@ fn archive(root: &Path, key: &ReleaseKey, ordinal: usize) -> io::Result<(retenti
 pub fn confirm(root: &Path, key: &ReleaseKey, event: Confirmation) -> io::Result<()> {
     let (path, dir, _) = key.paths(root)?;
     let _namespace = namespace_lock(root)?;
+    if matches!(event, Confirmation::SpeakersDone) {
+        let plan = read_plan(&path, key)?;
+        // A purging plan can outlive its original directory. Acknowledge only a satisfied speaker stage; resume still validates the files before removing anything.
+        if plan.purging && (!plan.speakers_requested || plan.speakers_done) {
+            return Ok(());
+        }
+    }
     let _owner = owner(&dir)?;
     drop(_namespace);
     let mut plan = read_plan(&path, key)?;
@@ -721,7 +728,12 @@ pub fn confirm(root: &Path, key: &ReleaseKey, event: Confirmation) -> io::Result
     let sealed = plan.sealed.as_ref().ok_or_else(invalid)?;
     match event {
         Confirmation::TextDelivered => plan.text_delivered = true,
-        Confirmation::SpeakersDone if plan.speakers_requested => plan.speakers_done = true,
+        Confirmation::SpeakersDone => {
+            if !plan.speakers_requested {
+                return Ok(());
+            }
+            plan.speakers_done = true;
+        }
         Confirmation::ArchiveStored { ordinal }
             if plan.archive_requested && ordinal < plan.count =>
         {
@@ -1025,12 +1037,29 @@ pub fn synthetic_stopped_take(root: &Path, id: &str, policy: retention::Retentio
 
 #[cfg(feature = "controller-test-fixtures")]
 pub fn synthetic_stopped_pcm(root: &Path,id: &str,policy: retention::RetentionPolicy,rate:u32,pcm:&[i16]) -> Vec<retention::compressed::PendingTrack> {
+    synthetic_capture(root, id, policy, rate, pcm, false)
+}
+
+#[cfg(feature = "controller-test-fixtures")]
+pub fn synthetic_label_take(root: &Path, id: &str, policy: retention::RetentionPolicy) -> ReleaseKey {
+    synthetic_capture(root, id, policy, 16_000, &[1, 2, 3], true);
+    pending(root).unwrap().into_iter().find(|key| key.take_id() == id).unwrap()
+}
+
+#[cfg(feature = "controller-test-fixtures")]
+pub fn synthetic_speaker_delivery_confirmed(root: &Path, key: &ReleaseKey) -> bool {
+    let (path, _, _) = key.paths(root).unwrap();
+    read_plan(&path, key).unwrap().speakers_done
+}
+
+#[cfg(feature = "controller-test-fixtures")]
+fn synthetic_capture(root: &Path,id: &str,policy: retention::RetentionPolicy,rate:u32,pcm:&[i16],speakers: bool) -> Vec<retention::compressed::PendingTrack> {
     use crate::recording::{CaptureSource, InputFormat};
     if policy.audio_format == retention::AudioFormat::M4aAacLc {
         let _ = retention::compressed::qualify(root);
     }
     let mut group = Prepared::new_with_retention(root, id, &[CaptureSource::Input(None)], None, Some(policy)).unwrap();
-    let key = enroll(root, &group, policy.audio.is_some(), false).unwrap();
+    let key = enroll(root, &group, policy.audio.is_some(), speakers).unwrap();
     let outcomes = group.open(|i, _, mut timeline| {
         let mut sink = group.sink(root, i, None)?;
         let format = InputFormat { sample_rate: rate, channels: 1 };
@@ -1674,9 +1703,10 @@ mod tests {
     fn restart_after_metadata_rename_preserves_a_new_group_at_the_old_name() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let (key, outcomes) = fixture(root, false, false);
+        let (key, outcomes) = fixture(root, false, true);
         seal(root, &key, &outcomes).unwrap();
         confirm(root, &key, Confirmation::TextDelivered).unwrap();
+        confirm(root, &key, Confirmation::SpeakersDone).unwrap();
         let (path, dir, tomb) = key.paths(root).unwrap();
         let mut plan = read_plan(&path, &key).unwrap();
         let store = Store::open(root).unwrap();
@@ -1687,6 +1717,7 @@ mod tests {
         plan.purging = true;
         save(&path, &plan).unwrap();
         fs::rename(&dir, &tomb).unwrap();
+        confirm(root, &key, Confirmation::SpeakersDone).expect("acknowledge the persisted speaker stage after the metadata rename");
         let new =
             Prepared::new(root, key.take_id(), &[CaptureSource::Playback(None)], None).unwrap();
         let mut sink = new.sink(root, 0, None).unwrap();
@@ -1699,6 +1730,7 @@ mod tests {
         )
         .unwrap();
         sink.finish().unwrap();
+        confirm(root, &key, Confirmation::SpeakersDone).expect("acknowledge the old plan even after the name has been reused");
         assert_eq!(resume(root, &key).unwrap(), Progress::Released);
         assert_eq!(store.recover(key.take_id()).unwrap().summary().frames, 11);
         assert!(dir.join("routes.json").is_file());

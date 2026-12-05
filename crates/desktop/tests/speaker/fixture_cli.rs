@@ -1,12 +1,29 @@
 //! Stand-in for the external CrispASR process. Only accepts the probe or the synthetic test WAV; performs no inference.
 use std::{
     env, fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::Path,
 };
 
 fn main() {
     let args: Vec<_> = env::args_os().collect();
+    if args.get(2).is_some_and(|arg| arg == "16") {
+        let mut input = io::stdin().lock();
+        let mut output = io::stdout().lock();
+        output.write_all(b"ULSP\x01\0\0\0").unwrap();
+        output.flush().unwrap();
+        for request in 0..2 {
+            let mut size = [0; 4];
+            input.read_exact(&mut size).unwrap();
+            assert_eq!(u32::from_le_bytes(size), 160);
+            input.read_exact(&mut [0; 320]).unwrap();
+            if request == 0 {
+                output.write_all(&[0; 12]).unwrap();
+                output.flush().unwrap();
+            }
+        }
+        std::process::exit(19);
+    }
     let has = |flag: &str| args.iter().any(|arg| arg == flag);
     if has("--dry-run-resolve") {
         let index = args.iter().position(|arg| arg == "--model").unwrap();

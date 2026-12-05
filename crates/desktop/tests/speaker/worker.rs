@@ -104,6 +104,93 @@ fn speaker_fixture(root: &Path) -> (EngineSelection, ModelArtifact) {
 }
 
 #[test]
+fn import_without_timing_relabels_a_fresh_result_instead_of_the_old_words() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().canonicalize().unwrap();
+    let (selection, _) = speaker_fixture(&root);
+    let capture = Store::open(&root).unwrap();
+    let mut recording = capture.start("import", PcmFormat { sample_rate: 16_000, channels: 1 }).unwrap();
+    recording.append_pcm(&[1, 2, 3]).unwrap();
+    drop(recording);
+    let audio = root.join("original.wav");
+    capture.recover("import").unwrap().write_wav(&mut File::create(&audio).unwrap()).unwrap();
+    let original_bytes = fs::read(&audio).unwrap();
+    let store = JobStore::open(&root).unwrap();
+    let policy = Settings::default().retention_policy();
+    let old = store.enqueue_file_with_retention(&audio, &selection, policy).unwrap();
+    let old_text = JobResult { raw: "Earlier words".into(), corrected: "Earlier words".into(), recovery_warning: None };
+    retention::publish_result(&root, &old.id, policy, unix_now().unwrap(), &old_text).unwrap();
+
+    let fresh = store.enqueue_import_relabel(&old.id, Some(&selection), policy, &selection.model).unwrap().unwrap();
+    assert_ne!(fresh.id, old.id);
+    assert_eq!(fresh.source, old.source);
+    let resumed = store.enqueue_import_relabel(&old.id, Some(&selection), policy, &selection.model).unwrap().unwrap();
+    assert_eq!(resumed.id, fresh.id, "replaying a handoff must not create another import");
+    let store = JobStore::open(&root).unwrap();
+    assert_eq!(store.import_relabel_model(&fresh.id).unwrap(), Some(selection.model.clone()));
+    assert!(store.result(&fresh.id).unwrap().is_none());
+    let result = store.run_with_retention(&fresh.id, &Vocabulary::new(&[]).unwrap(), policy).unwrap();
+    assert_eq!(result.raw, "Bonjour. 世界。");
+    let error = store.run_speaker_labels(&fresh.id, &selection.model, &result).unwrap_err();
+    assert!(error.to_string().contains("verified word timing"), "{error}");
+    assert_eq!(store.result(&old.id).unwrap(), Some(old_text.clone()));
+    assert_eq!(store.result(&fresh.id).unwrap(), Some(result));
+    assert_eq!(fs::read(&audio).unwrap(), original_bytes);
+    let new_request = SpeakerIntent::Manual {
+        model: selection.model.clone(), selection: Some(selection.clone()), policy,
+    };
+    store.save_speaker_intent(&old.id, &new_request).unwrap();
+    let requested = store.enqueue_import_relabel(&old.id, Some(&selection), policy, &selection.model).unwrap().unwrap();
+    assert_ne!(requested.id, fresh.id, "a later explicit request must be able to use a new clock");
+    store.finish_speaker_intent(&old.id).unwrap();
+
+    let backup = root.join("prior-original.wav");
+    fs::rename(&audio, &backup).unwrap();
+    fs::copy(&backup, &audio).unwrap();
+    assert!(store.enqueue_import_relabel(&old.id, Some(&selection), policy, &selection.model).is_err());
+    assert_eq!(store.result(&old.id).unwrap(), Some(old_text));
+}
+
+#[test]
+fn untimed_take_queues_fresh_recognition_without_rewriting_the_original() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().canonicalize().unwrap();
+    let (selection, _) = speaker_fixture(&root);
+    let capture = Store::open(&root).unwrap();
+    let mut recording = capture.start("untimed", PcmFormat { sample_rate: 16_000, channels: 1 }).unwrap();
+    recording.append_pcm(&[1, 2, 3]).unwrap();
+    recording.finish().unwrap();
+    let source = SpeakerSource::read(&root, "untimed").unwrap();
+    let store = JobStore::open(&root).unwrap();
+    let policy = Settings::default().retention_policy();
+    let old = store.enqueue_take("untimed", &selection).unwrap();
+    let old_text = JobResult { raw: "Earlier words".into(), corrected: "Earlier words".into(), recovery_warning: None };
+    fs::write(store.directory(&old.id).unwrap().join("result.json"), serde_json::to_vec(&old_text).unwrap()).unwrap();
+
+    let fresh = store.enqueue_import_relabel(&old.id, Some(&selection), policy, &selection.model).unwrap().expect("an untimed take must queue a fresh job");
+    assert_ne!(fresh.id, old.id);
+    assert_eq!(store.import_relabel_model(&fresh.id).unwrap(), Some(selection.model.clone()));
+    let result = store.run(&fresh.id, &Vocabulary::new(&[]).unwrap()).unwrap();
+    assert_eq!(result.raw, "Bonjour. 世界。");
+    let error = store.run_speaker_labels(&fresh.id, &selection.model, &result).unwrap_err();
+    assert!(error.to_string().contains("verified word timing"), "{error}");
+    assert_eq!(store.result(&old.id).unwrap(), Some(old_text));
+    source.check(&root, "untimed").unwrap();
+}
+
+#[test]
+fn abruptly_exiting_speaker_child_reports_a_protocol_failure() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().canonicalize().unwrap();
+    let (selection, _) = speaker_fixture(&root);
+    let mut child = local_asr::speaker_stream::SpeakerStream::open(
+        &selection.executable, &selection.model, Cancellation::default(),
+    ).unwrap();
+    assert!(child.push(&[0; 160]).unwrap().is_empty());
+    assert_eq!(child.push(&[0; 160]).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+}
+
+#[test]
 fn automatic_wav_replay_does_not_publish_legacy_labels_for_replaced_audio() {
     use crate::live_speakers::LiveSpeakerResult;
 
@@ -161,6 +248,7 @@ fn automatic_wav_replay_does_not_publish_legacy_labels_for_replaced_audio() {
             &plain,
             &artifact,
             Some(automatic),
+            true,
         );
         if changed {
             let error = labeled.unwrap_err();
@@ -230,7 +318,7 @@ fn speaker_worker_only_enriches_its_published_raw_words_and_preserves_both_input
         assert_ne!(result.corrected, result.raw);
         let dir = jobs.directory(&job.id).unwrap();
         let result_bytes = fs::read(dir.join("result.json")).unwrap();
-        let labels = || jobs.label_with_artifact(&job.id, &model, &result, &speaker, None);
+        let labels = || jobs.label_with_artifact(&job.id, &model, &result, &speaker, None, true);
         assert!(jobs.speaker_labels(&job.id, &result).unwrap().is_none());
         // The real entry rejects this synthetic model even though it has a GGUF header.
         assert!(
@@ -373,7 +461,7 @@ fn speaker_worker_only_enriches_its_published_raw_words_and_preserves_both_input
     assert_eq!(jobs.run(&interrupted.id, &vocabulary).unwrap(), original);
     assert_eq!(jobs.result(&interrupted.id).unwrap(), Some(original));
     let got = jobs
-        .label_with_artifact(&managed.id, &model, &result, &speaker, None)
+        .label_with_artifact(&managed.id, &model, &result, &speaker, None, true)
         .unwrap();
     assert_eq!(
         jobs.speaker_labels(&managed.id, &result).unwrap(),
@@ -395,7 +483,7 @@ fn speaker_worker_only_enriches_its_published_raw_words_and_preserves_both_input
     other_audio.extend_from_slice(b"changed external file");
     fs::write(&audio, &other_audio).unwrap();
     let error = jobs
-        .label_with_artifact(&changed.id, &model, &result, &speaker, None)
+        .label_with_artifact(&changed.id, &model, &result, &speaker, None, true)
         .unwrap_err();
     assert!(error.to_string().contains("changed"), "{error}");
     assert!(jobs.speaker_labels(&changed.id, &result).unwrap().is_none());

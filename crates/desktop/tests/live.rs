@@ -566,7 +566,11 @@ fn streaming_meeting_labels(replay: bool, repetitions: usize) -> io::Result<()> 
     let mut fed = 0;
     let mut first_plain = None;
     let mut first_label = None;
-    let mut first_excerpt = None;
+    let mut first_activity = None;
+    let mut first_provisional = None;
+    let mut accepted_excerpt = None;
+    let mut last_provisional = None;
+    let mut provisional_updates = 0;
     for block in pcm.chunks(640) {
         fed += block.len();
         if !replay {
@@ -579,11 +583,20 @@ fn streaming_meeting_labels(replay: bool, repetitions: usize) -> io::Result<()> 
                 first_plain = Some(start.elapsed());
             }
         }
-        if first_label.is_none()
-            && let Some(caption) = speakers.caption().filter(|caption| caption.speaker.is_some())
-        {
-            first_label = Some(start.elapsed());
-            first_excerpt = Some(caption.text);
+        if matches!(speakers.activity(), utterlane_desktop::live_speakers::SpeakerActivity::Speaking(_)) {
+            first_activity.get_or_insert_with(|| start.elapsed());
+        }
+        if let Some(caption) = speakers.caption().filter(|caption| caption.speaker.is_some()) {
+            first_label.get_or_insert_with(|| start.elapsed());
+            if caption.provisional {
+                first_provisional.get_or_insert_with(|| start.elapsed());
+                if last_provisional.as_ref() != Some(&caption.text) {
+                    provisional_updates += 1;
+                    last_provisional = Some(caption.text);
+                }
+            } else {
+                accepted_excerpt.get_or_insert(caption.text);
+            }
         }
     }
     let stopped = Instant::now();
@@ -655,7 +668,10 @@ fn streaming_meeting_labels(replay: bool, repetitions: usize) -> io::Result<()> 
                 "voice {voice} did not retain the same label in {interval:?}: {turns:?}");
         }
         assert!(first_plain.is_some() && first_label.is_some(), "no recognized text or labels during capture");
-        assert!(plain.raw.contains(first_excerpt.as_deref().unwrap()), "the live annotation must carry words from this transcript");
+        assert!(provisional_updates >= 2, "no progressive provisional updates on repeated speech");
+        if let Some(accepted_excerpt) = &accepted_excerpt {
+            assert!(plain.raw.contains(accepted_excerpt), "settled live words must belong to this transcript");
+        }
     }
     let mut frames = 0;
     Store::open(root.path())?.recover("meeting")?.visit(|record| {
@@ -667,7 +683,18 @@ fn streaming_meeting_labels(replay: bool, repetitions: usize) -> io::Result<()> 
         Ok(())
     })?;
     assert_eq!(frames, pcm.len());
+    if !replay {
+        assert!(first_activity.is_some() && first_provisional.is_some(), "activity and provisional attribution must appear before Stop");
+    }
     eprintln!("meeting first plain {first_plain:.2?}, first label {first_label:.2?}; feed-end to plain {plain_time:.2?}, labels {labels_time:.2?}; {} spans, {} speakers, sample-exact PCM", labels.len(), distinct.len());
+    eprintln!("meeting first activity {first_activity:.2?}; first provisional {first_provisional:.2?}; {provisional_updates} changed provisional excerpts during feed");
+    #[cfg(feature = "speaker-cli-oracle")]
+    {
+        let started = Instant::now();
+        let reference = jobs.run_legacy_speaker_oracle(&job.id, &path("UTTERLANE_TEST_SPEAKER_GGUF"), &plain);
+        eprintln!("legacy post-hoc Meeting oracle: {:.3?}; {:?}", started.elapsed(), reference.as_ref().map(Vec::len));
+        assert_eq!(jobs.speaker_labels(&job.id, &plain)?, Some(labels));
+    }
     local_asr::resident::shutdown();
     Ok(())
 }
