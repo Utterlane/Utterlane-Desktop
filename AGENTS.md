@@ -28,6 +28,8 @@ Before designing, implementing, or reviewing any interface change, read the [Des
 
 Every user-facing processing stage that can produce useful output while recording must run live and update progressively. The transcription-first priority is a scheduling rule, not permission to compute speaker labels only after Stop; labels must appear during capture while yielding CPU, memory and I/O to transcription. Verify live behavior by observing labels before Stop and updates as committed words arrive; a final-only test is insufficient.
 
+Speaker labeling must sit behind a replaceable backend interface in the shared core, integrated in the source rather than an external CLI, so a different model or even a different pipeline can be swapped in without changing capture, transcription or the workspace. A native model runs in a supervised child process; a panic-safe pure-Rust backend may run in a supervised thread. A labeling crash, hang or model failure must leave capture and ASR running, degrade only the labels, and never block the ASR path.
+
 There is no released-version migration or backward-compatibility requirement for the speaker-labeling pipeline or its CLI. The new implementation is the sole product implementation; pre-release CLI or metadata formats do not need compatibility support. When imported or otherwise incomplete audio lacks the timing or provenance needed for labels, transcribe it from scratch and label the new result. The legacy CLI may be retained only when it remains useful for testing, qualification or an independent reference; do not add compatibility shims, migration plans, deprecation warnings or old-format support solely for pre-release versions.
 
 ## Distribution licenses
