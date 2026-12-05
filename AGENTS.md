@@ -30,6 +30,8 @@ Every user-facing processing stage that can produce useful output while recordin
 
 Speaker labeling must sit behind a replaceable backend interface in the shared core, integrated in the source rather than an external CLI, so a different model or even a different pipeline can be swapped in without changing capture, transcription or the workspace. A native model runs in a supervised child process; a panic-safe pure-Rust backend may run in a supervised thread. A labeling crash, hang or model failure must leave capture and ASR running, degrade only the labels, and never block the ASR path.
 
+V2, the continuous live speaker backend, is the default product path. The legacy CLI is deprecated as a product path and remains optional and test-only for live and imported comparison until its removal; it must not be the default and must not block the product.
+
 There is no released-version migration or backward-compatibility requirement for the speaker-labeling pipeline or its CLI. The new implementation is the sole product implementation; pre-release CLI or metadata formats do not need compatibility support. When imported or otherwise incomplete audio lacks the timing or provenance needed for labels, transcribe it from scratch and label the new result. The legacy CLI may be retained only when it remains useful for testing, qualification or an independent reference; do not add compatibility shims, migration plans, deprecation warnings or old-format support solely for pre-release versions.
 
 ## Distribution licenses
