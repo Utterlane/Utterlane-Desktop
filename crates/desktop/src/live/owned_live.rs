@@ -459,7 +459,7 @@ mod tests {
                         // Marks the absolute window origin for the decoder without making a quiet cut.
                         i16::try_from(1000 + frame / 32).unwrap()
                     };
-                    std::iter::repeat_n(sample, channels)
+                    (0..channels).map(move |channel| if channel == 0 { sample } else { -sample })
                 })
                 .collect();
             let pcm: Vec<_> = source.iter().flat_map(|sample| sample.to_le_bytes()).collect();
@@ -511,9 +511,12 @@ mod tests {
             let first = &segments[0];
             eprintln!("{case}: rate={rate} channels={channels} stop={stop} eof={total} draft={:?} first_segment={} segment_at_eof={} requests={requests:?}",
                 draft_at.get(), first.0, first.1);
+            assert_eq!(first.2.start_frame, 0, "{case}: first owned interval");
+            assert!(!first.2.text.trim().is_empty(), "{case}: first interval contains words");
             assert_eq!(draft_at.get(), Some(first_draft), "{case}: live draft");
             assert_eq!(first.0, first_segment, "{case}: earliest word handoff");
-            assert_eq!(first.0 < stop && !first.1, pre_stop, "{case}: pre-Stop clock");
+            assert_eq!(first.1, !pre_stop, "{case}: EOF at first handoff");
+            assert_eq!(first.0 < stop, pre_stop, "{case}: pre-Stop clock");
             assert_eq!(segments.last().unwrap().2.end_frame, total);
             for pair in segments.windows(2) {
                 assert_eq!(pair[0].2.end_frame, pair[1].2.start_frame, "{case}: owned frames");
