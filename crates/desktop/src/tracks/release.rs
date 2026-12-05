@@ -714,6 +714,13 @@ fn archive(root: &Path, key: &ReleaseKey, ordinal: usize) -> io::Result<(retenti
 pub fn confirm(root: &Path, key: &ReleaseKey, event: Confirmation) -> io::Result<()> {
     let (path, dir, _) = key.paths(root)?;
     let _namespace = namespace_lock(root)?;
+    if matches!(event, Confirmation::SpeakersDone) {
+        let plan = read_plan(&path, key)?;
+        // A purging plan can outlive its original directory. Acknowledge only a satisfied speaker stage; resume still validates the files before removing anything.
+        if plan.purging && (!plan.speakers_requested || plan.speakers_done) {
+            return Ok(());
+        }
+    }
     let _owner = owner(&dir)?;
     drop(_namespace);
     let mut plan = read_plan(&path, key)?;
@@ -1696,9 +1703,10 @@ mod tests {
     fn restart_after_metadata_rename_preserves_a_new_group_at_the_old_name() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let (key, outcomes) = fixture(root, false, false);
+        let (key, outcomes) = fixture(root, false, true);
         seal(root, &key, &outcomes).unwrap();
         confirm(root, &key, Confirmation::TextDelivered).unwrap();
+        confirm(root, &key, Confirmation::SpeakersDone).unwrap();
         let (path, dir, tomb) = key.paths(root).unwrap();
         let mut plan = read_plan(&path, &key).unwrap();
         let store = Store::open(root).unwrap();
@@ -1709,6 +1717,7 @@ mod tests {
         plan.purging = true;
         save(&path, &plan).unwrap();
         fs::rename(&dir, &tomb).unwrap();
+        confirm(root, &key, Confirmation::SpeakersDone).expect("acknowledge the persisted speaker stage after the metadata rename");
         let new =
             Prepared::new(root, key.take_id(), &[CaptureSource::Playback(None)], None).unwrap();
         let mut sink = new.sink(root, 0, None).unwrap();
@@ -1721,6 +1730,7 @@ mod tests {
         )
         .unwrap();
         sink.finish().unwrap();
+        confirm(root, &key, Confirmation::SpeakersDone).expect("acknowledge the old plan even after the name has been reused");
         assert_eq!(resume(root, &key).unwrap(), Progress::Released);
         assert_eq!(store.recover(key.take_id()).unwrap().summary().frames, 11);
         assert!(dir.join("routes.json").is_file());

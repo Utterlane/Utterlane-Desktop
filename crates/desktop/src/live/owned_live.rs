@@ -549,17 +549,40 @@ mod tests {
 
     #[test]
     fn short_and_continuous_meetings_show_activity_and_draft_labels_before_stop() {
-        use crate::live_speakers::{CaptureSpeakers, SpeakerActivity, backend_tests::{SERIAL, TimedVoiceFixture}};
+        use crate::live_speakers::{CaptureSpeakers, LiveSpeakerResult, SpeakerActivity, backend_tests::{SERIAL, TimedVoiceFixture}};
         use capture_store::{PcmFormat, Store};
         use std::{sync::mpsc, time::Duration};
 
-        fn await_live<T>(mut witness: impl FnMut() -> Option<T>) -> T {
-            let deadline = Instant::now() + Duration::from_secs(12);
+        fn await_live<T>(
+            duration: u64,
+            phase: &str,
+            speakers: &LiveSpeakerResult,
+            observed: &std::sync::atomic::AtomicU64,
+            mut witness: impl FnMut() -> Option<T>,
+        ) -> T {
+            // The scripted Stop depends on input-clock evidence. Give a progressing follower time to consume the burst, with separate bounds for stalls and overall fixture runtime.
+            let started = Instant::now();
+            let mut last_progress = started;
+            let mut frames = observed.load(Ordering::Acquire);
             loop {
                 if let Some(value) = witness() {
                     return value;
                 }
-                assert!(Instant::now() < deadline, "missing live speaker observation");
+                let now = Instant::now();
+                let current = observed.load(Ordering::Acquire);
+                if current > frames {
+                    last_progress = now;
+                    frames = current;
+                }
+                assert!(
+                    now.duration_since(last_progress) < Duration::from_secs(12)
+                        && now.duration_since(started) < Duration::from_secs(30),
+                    "{duration} s Meeting: missing {phase}; activity {:?}, caption {:?}, unavailable words {}, speaker input frames {}",
+                    speakers.activity(),
+                    speakers.caption(),
+                    speakers.word_labels_unavailable(),
+                    frames,
+                );
                 thread::sleep(Duration::from_millis(10));
             }
         }
@@ -613,7 +636,9 @@ mod tests {
                 assert_eq!(recorder.append_pcm(&pcm[from..to]).unwrap(), to as u64);
             };
             frames(&mut recorder, 0, 16_000);
-            await_live(|| (speakers.activity() == SpeakerActivity::Speaking(1)).then_some(()));
+            await_live(duration, "first speaker activity", &speakers, &observed, || {
+                (speakers.activity() == SpeakerActivity::Speaking(1)).then_some(())
+            });
             assert!(speakers.caption().is_none(), "activity must not wait for the word clock");
             frames(&mut recorder, 16_000, 96_000);
             decoding.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -622,7 +647,9 @@ mod tests {
             // A push admitted immediately before the decode may complete; subsequent blocks must wait.
             assert!(observed.load(Ordering::Acquire) <= before_decode + 320);
             resume.send(()).unwrap();
-            let first = await_live(|| speakers.caption().filter(|caption| caption.provisional));
+            let first = await_live(duration, "first provisional excerpt", &speakers, &observed, || {
+                speakers.caption().filter(|caption| caption.provisional)
+            });
             assert_eq!(first.speaker, Some(1));
             assert_eq!(first.text, "word4");
             assert!(commits.try_recv().is_err(), "the first provisional excerpt precedes ownership");
@@ -630,14 +657,18 @@ mod tests {
             let mut published = Vec::new();
             if duration == 18 {
                 frames(&mut recorder, 96_000, 176_000);
-                await_live(|| (speakers.activity() == SpeakerActivity::Speaking(2)).then_some(()));
+                await_live(duration, "second speaker activity", &speakers, &observed, || {
+                    (speakers.activity() == SpeakerActivity::Speaking(2)).then_some(())
+                });
                 assert_eq!(speakers.caption().unwrap().text, first.text);
                 frames(&mut recorder, 176_000, 256_000);
                 let segment = commits.recv_timeout(Duration::from_secs(2)).unwrap();
                 recorder.commit_segment(segment.start_frame, segment.end_frame, &segment.text).unwrap();
                 ack.committed(segment.end_frame);
                 published.push(segment.text);
-                let updated = await_live(|| speakers.caption().filter(|caption| caption.provisional && caption.speaker == Some(2)));
+                let updated = await_live(duration, "second provisional excerpt", &speakers, &observed, || {
+                    speakers.caption().filter(|caption| caption.provisional && caption.speaker == Some(2))
+                });
                 assert_ne!(updated.text, first.text);
                 assert_eq!(speakers.activity(), SpeakerActivity::Speaking(2));
             }
