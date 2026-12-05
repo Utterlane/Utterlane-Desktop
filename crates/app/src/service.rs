@@ -153,8 +153,17 @@ pub enum Request {
     SpeechConfigured {
         result: io::Result<SpeechPaths>,
         model_selection: bool,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        pair_checked: bool,
     },
     Vocabulary(String, String),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    SaveCorrection {
+        submission: u64,
+        original: Option<(String, String)>,
+        heard: String,
+        written: String,
+    },
     RemoveWord(String),
     Import(Vec<PathBuf>),
     Imported(io::Result<(Vec<Job>, Vec<String>)>),
@@ -236,10 +245,20 @@ pub struct NoteResult {
 }
 
 pub enum Update {
+    #[cfg(any(test, feature = "workspace-ui"))]
+    CorrectionSaved { submission: u64, applied: bool },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    SettingsSyncWarning(bool),
     #[cfg(test)]
     FixtureCaptureOpened(String),
     #[cfg(any(test, feature = "workspace-ui"))]
     SpeechModelSelectionFinished { applied: bool },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    SpeechEngineSelectionFinished { applied: bool },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    SpeechPairChecked(bool),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    DiagnosticTake(String),
     #[cfg(any(test, feature = "workspace-ui"))]
     CaptureGeneration(Option<u32>),
     #[cfg(all(target_os = "linux", feature = "workspace-ui"))]
@@ -1473,9 +1492,7 @@ impl Service {
         let model_selection = matches!(change, SpeechChange::Model);
         if self.configuring || !self.writable {
             #[cfg(any(test, feature = "workspace-ui"))]
-            if model_selection {
-                self.send(Update::SpeechModelSelectionFinished { applied: false });
-            }
+            self.speech_selection_finished(model_selection, false);
             return Err(problem("Speech selection unavailable or already in progress."));
         }
         self.notice("Checking the local CrispASR selection…");
@@ -1488,17 +1505,25 @@ impl Service {
                 .filter(|path| !matches!(change, SpeechChange::Model) || path.is_file());
             let model = paths.staged_model.as_deref().or(paths.model.as_deref())
                 .filter(|path| !matches!(change, SpeechChange::Engine) || path.is_file());
-            let result = match (engine, model) {
-                (Some(executable), Some(model)) => {
-                    local_asr::CrispAsr::new_with_cancellation(executable, model, cancellation).map(drop)
-                }
-                (Some(executable), None) => local_asr::validate_executable(&executable).map(drop),
-                (None, Some(model)) => local_asr::validate_model_file(model),
-                (None, None) => Ok(()),
+            #[cfg(any(test, feature = "workspace-ui"))]
+            let pair_checked = engine.is_some() && model.is_some();
+            let result = if engine.is_none() && matches!(change, SpeechChange::Engine) {
+                Err(problem("Bundled CrispASR is unavailable. The current engine selection was kept."))
+            } else {
+                match (engine, model) {
+                    (Some(executable), Some(model)) => {
+                        local_asr::CrispAsr::new_with_cancellation(executable, model, cancellation).map(drop)
+                    }
+                    (Some(executable), None) => local_asr::validate_executable(&executable).map(drop),
+                    (None, Some(model)) => local_asr::validate_model_file(model),
+                    (None, None) => Ok(()),
+                }.map_err(io::Error::other)
             };
             let _ = tx.send(Request::SpeechConfigured {
-                result: result.map(|_| paths).map_err(io::Error::other),
+                result: result.map(|_| paths),
                 model_selection,
+                #[cfg(any(test, feature = "workspace-ui"))]
+                pair_checked,
             });
         }));
         Ok(())
@@ -1516,7 +1541,7 @@ impl Service {
         next.engine = paths.engine;
         next.model = paths.model;
         if let Err(error) = self.save(next) {
-            // On Unix the settings rename can succeed before the directory sync fails. Do not remove a model the file may already reference.
+            // Reclaim the staged copy only when the on-disk settings do not refer to it.
             if let Some(path) = installed
                 && Settings::load(self.root()).is_ok_and(|saved| saved.model.as_ref() != Some(&path))
             {
@@ -1530,6 +1555,15 @@ impl Service {
             Some(problem) => problem.message(),
         });
         Ok(())
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    fn speech_selection_finished(&self, model_selection: bool, applied: bool) {
+        self.send(if model_selection {
+            Update::SpeechModelSelectionFinished { applied }
+        } else {
+            Update::SpeechEngineSelectionFinished { applied }
+        });
     }
 
     fn store(&self) -> io::Result<&JobStore> {
@@ -1558,7 +1592,7 @@ impl Service {
                 "Preferences cannot be changed until the existing settings file is readable.",
             ));
         }
-        next.save(self.root())?;
+        let sync_warning = next.save_with_sync_warning(self.root())?;
         if next.discard_key != self.settings.discard_key && self.capture.is_some() {
             // Retire all presses and confirmations made under the previous binding.
             self.capture_generation = self.capture_generation.wrapping_add(1);
@@ -1571,8 +1605,47 @@ impl Service {
         self.publish_options();
         self.publish_capture();
         self.publish_recovery();
+        #[cfg(any(test, feature = "workspace-ui"))]
+        self.send(Update::SettingsSyncWarning(sync_warning.is_some()));
+        #[cfg(not(any(test, feature = "workspace-ui")))]
+        if sync_warning.is_some() {
+            self.notice("Preferences are published. Their survival after a power failure could not be confirmed.");
+        }
         Ok(())
     }
+
+    fn save_correction(
+        &mut self,
+        original: Option<&(String, String)>,
+        heard: &str,
+        written: &str,
+    ) -> io::Result<()> {
+        let (heard, written) = (heard.trim(), written.trim());
+        if heard.is_empty() || written.is_empty() {
+            return Err(problem("Enter both the heard phrase and its replacement."));
+        }
+        let mut next = self.settings.clone();
+        // The saved pair identifies the original rule independent of row position, and prevents replacing a rule whose value changed since editing began.
+        let position = original.map(|rule| {
+            next.vocabulary.iter().position(|saved| saved == rule)
+                .ok_or_else(|| problem("The original correction has changed."))
+        }).transpose()?;
+        let normalized = heard.to_lowercase();
+        if next.vocabulary.iter().enumerate().any(|(index, (old, _))| {
+            Some(index) != position && old.to_lowercase() == normalized
+        }) {
+            return Err(problem("This phrase already has a correction."));
+        }
+        let replacement = (heard.into(), written.into());
+        if let Some(position) = position {
+            next.vocabulary[position] = replacement;
+        } else {
+            next.vocabulary.push(replacement);
+        }
+        Vocabulary::new(&next.vocabulary).map_err(io::Error::other)?;
+        self.save(next)
+    }
+
     fn refresh_inputs(&mut self) -> io::Result<()> {
         let enabled = self.writable
             && (self.settings.keep_history || self.settings.keep_audio || self.mode == "Lecture");
@@ -2949,10 +3022,14 @@ impl Service {
             let _ = id;
             self.delivery.caption(view, &self.ui);
         }
-        if let Some((_, take)) = &self.capture {
+        if let Some((_id, take)) = &self.capture {
             match take.status() {
                 InputStatus::Ready if !self.capture_ready => {
                     self.capture_ready = true;
+                    #[cfg(any(test, feature = "workspace-ui"))]
+                    if !_id.is_empty() {
+                        self.send(Update::DiagnosticTake(format!("take-{_id}")));
+                    }
                     #[cfg(all(feature = "workspace-ui", not(test)))]
                     {
                         // Ready follows the storage consumer's first successful PCM write. A prior take's completion sound must not silently swallow this cue.
@@ -3852,9 +3929,6 @@ impl Service {
                 })?;
             }
             Request::SelectEngine(engine) => {
-                if engine.is_none() && local_asr::bundled_executable().is_none() {
-                    return Err(problem("Bundled CrispASR is unavailable. The current engine selection was kept."));
-                }
                 self.configure_speech(SpeechPaths {
                     engine,
                     model: self.settings.model.clone(),
@@ -3871,36 +3945,34 @@ impl Service {
                 model: Some(destination),
                 staged_model: Some(staged),
             }, SpeechChange::Model)?,
-            Request::SpeechConfigured { result, model_selection } => {
+            Request::SpeechConfigured {
+                result, model_selection,
+                #[cfg(any(test, feature = "workspace-ui"))]
+                pair_checked,
+            } => {
                 self.configuring = false;
                 let result = result.and_then(|paths| self.save_speech(paths));
                 #[cfg(any(test, feature = "workspace-ui"))]
-                if model_selection {
-                    self.send(Update::SpeechModelSelectionFinished { applied: result.is_ok() });
+                {
+                    if result.is_ok() {
+                        self.send(Update::SpeechPairChecked(pair_checked));
+                    }
+                    self.speech_selection_finished(model_selection, result.is_ok());
                 }
                 #[cfg(not(any(test, feature = "workspace-ui")))]
                 let _ = model_selection;
                 result?;
             }
             Request::Vocabulary(heard, written) => {
-                let (h, w) = (heard.trim(), written.trim());
-                if h.is_empty() || w.is_empty() {
-                    return Err(problem("Enter both the heard phrase and its replacement."));
-                }
-                let mut next = self.settings.clone();
-                if next
-                    .vocabulary
-                    .iter()
-                    .any(|(old, _)| old.to_lowercase() == h.to_lowercase())
-                {
-                    return Err(problem(
-                        "This phrase already has a correction; remove the old correction before replacing it.",
-                    ));
-                }
-                next.vocabulary.push((h.into(), w.into()));
-                Vocabulary::new(&next.vocabulary).map_err(io::Error::other)?;
-                self.save(next)?;
+                self.save_correction(None, &heard, &written)?;
                 self.send(Update::ClearDraft(heard, written));
+                self.notice("Correction saved for future transcription.");
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            Request::SaveCorrection { submission, original, heard, written } => {
+                let result = self.save_correction(original.as_ref(), &heard, &written);
+                self.send(Update::CorrectionSaved { submission, applied: result.is_ok() });
+                result?;
                 self.notice("Correction saved for future transcription.");
             }
             Request::RemoveWord(heard) => {

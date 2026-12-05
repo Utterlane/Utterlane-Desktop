@@ -89,6 +89,30 @@ impl<'a> Surface<'a> {
 }
 
 #[test]
+fn keyboard_pick_list_changes_only_on_a_deliberate_arrow_press() {
+    use crate::workspace;
+    use utterlane_controller::service::capture_preferences::CapturePreference;
+    let languages = workspace::keyboard_pick_list(["en", "fr", "de"], Some("en"), "", |language| {
+        Message::Preferences(crate::preferences::Message::Routes(
+            crate::preferences::RouteMessage::Change(
+                CapturePreference::Language(Some(language.into())),
+            ),
+        ))
+    });
+    let mut surface = Surface::new(languages);
+    assert!(surface.press(Named::ArrowDown, false).is_empty());
+    surface.focus(operation::focusable::focus_next());
+    assert!(surface.press(Named::ArrowDown, true).is_empty());
+    assert!(surface.press(Named::ArrowUp, false).is_empty());
+    assert!(matches!(
+        surface.press(Named::ArrowDown, false).as_slice(),
+        [Message::Preferences(crate::preferences::Message::Routes(crate::preferences::RouteMessage::Change(
+            CapturePreference::Language(Some(language))
+        )))] if language == "fr"
+    ));
+}
+
+#[test]
 fn notes_retry_uses_the_open_result_id_and_is_disabled_while_pending() {
     use utterlane_controller::service::NoteResult;
     use utterlane_desktop::notes::DeliveryState;

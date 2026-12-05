@@ -7,7 +7,7 @@ mod library;
 mod dialog_events;
 pub(crate) use dialog_events::ordered_dialog;
 pub use library::{advance_recents, delete_confirmation, detail, imports, note_detail, reveal_recent, search, session_results};
-pub(crate) use library::{DELETE_INVOKER, DELETE_KEEP, DELETE_SCOPE, HISTORY_RESULTS, RECENTS_PANE};
+pub(crate) use library::{DELETE_INVOKER, DELETE_KEEP, DELETE_SCOPE, HISTORY_RESULTS, IMPORT_JOBS, RECENTS_PANE};
 
 #[cfg(test)]
 mod keyboard_tests;
@@ -77,7 +77,8 @@ pub fn main_body<'a>(app: &'a App, body: Element<'a,Message>) -> Element<'a,Mess
         let other = app.session_results.iter().filter(|(id, _)| !id.starts_with("take-notes-")).count();
         top = top.push(command(format!("Session results ({})", other + app.notes_results.len()), Message::SessionResults(true)));
     }
-    top.push(body).into()
+    // Keep the page's widget state when a transient banner appears or disappears before it.
+    iced::widget::keyed_column([(0, top.into()), (1, body)]).spacing(6).into()
 }
 
 fn recovery_panel(r: &Recovery) -> Element<'_, Message> {

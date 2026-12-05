@@ -1,6 +1,48 @@
 use super::*;
 
 #[test]
+fn workspace_skip_scope_contains_content_but_is_unreachable_behind_the_drawer() {
+    use iced::advanced::{Layout, layout::Limits, widget::{Id, Operation, Tree, operation}};
+    use iced::{Font, Pixels, Renderer, Size};
+    let renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+    for (width, expanded, covered) in [(360., false, false), (360., true, true), (641., false, false), (1101., false, false)] {
+        let state = ViewState { width, expanded, can_start: true, ..Default::default() };
+        let mut view = view(&state, None, false);
+        let mut tree = Tree::new(view.as_widget());
+        let node = view.as_widget_mut().layout(
+            &mut tree, &renderer, &Limits::new(Size::ZERO, Size::new(width, 720.)),
+        );
+        let mut count = operation::scope(Id::from(CONTENT_SCOPE), operation::focusable::count());
+        view.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut operation::black_box(&mut count));
+        assert!(matches!(count.finish(), operation::Outcome::Some(result)
+            if (result.total == 0) == covered && result.focused.is_none()));
+    }
+}
+
+#[test]
+fn background_notice_keeps_the_focused_guide_heading() {
+    use iced::advanced::{Layout, layout::Limits, widget::{Id, Operation, Tree, operation}};
+    use iced::{Font, Pixels, Renderer, Size};
+    let before = ViewState { page: Page::Guide, ..Default::default() };
+    let after = ViewState { page: Page::Guide, notice: "Background result is available".into(), ..Default::default() };
+    let renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+    let limits = Limits::new(Size::ZERO, Size::new(1200., 720.));
+    let mut initial = view(&before, None, false);
+    let mut tree = Tree::new(initial.as_widget());
+    let node = initial.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let target = Id::from(GUIDE_HEADING_ID);
+    let mut focus = operation::focusable::focus(target.clone());
+    initial.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+
+    let mut updated = view(&after, None, false);
+    tree.diff(updated.as_widget());
+    let node = updated.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let mut focus = operation::focusable::is_focused(target);
+    updated.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut operation::black_box(&mut focus));
+    assert!(matches!(focus.finish(), operation::Outcome::Some(true)));
+}
+
+#[test]
 fn narrow_drawer_removes_covered_record_button_from_widget_traversal() {
     use iced::advanced::{
         Layout,

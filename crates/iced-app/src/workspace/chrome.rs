@@ -1,9 +1,9 @@
 use super::artwork::{self, Glyph};
-use super::controls::{activate, body, command, covered, heading, hint, line, workspace_action_button};
+use super::controls::{activate, body, command, covered, heading, hinted_button, line, workspace_action_button};
 use super::style::{Colors, Look, semibold, surface};
-use super::{Action, Layout, Page, ViewState};
+use super::{Action, CONTENT_SCOPE, DRAWER_SCOPE, Layout, Page, RAIL_BUTTON_ID, SKIP_BUTTON_ID, ViewState};
 use iced::widget::{
-    Column, button, column, container, keyed_column, mouse_area, opaque, responsive, row,
+    Column, button, column, container, mouse_area, opaque, responsive, row,
     scrollable, space, stack, text, themer, tooltip,
 };
 use iced::{Center, Color, Element, Fill, Padding};
@@ -30,7 +30,8 @@ fn nav_item(
     let contents: Element<_> = if compact {
         container(icon).center(Fill).into()
     } else {
-        let caption = text(label).size(14);
+        let caption = text(if current { format!("✓ {label}") } else { label.to_owned() })
+            .wrapping(text::Wrapping::WordOrGlyph).size(14);
         row![
             icon,
             if current {
@@ -43,26 +44,38 @@ fn nav_item(
         .spacing(11)
         .into()
     };
-    let item = workspace_action_button(
-        button(contents)
-            .width(Fill)
-            .height(38)
-            .padding([7, 11])
-            .style(Look::Nav(current).style()),
-        Some(action),
-        c.blue,
-    );
+    let item = button(contents)
+        .width(Fill)
+        .height(if compact { iced::Length::Fixed(38.) } else { iced::Length::Shrink })
+        .padding([7, 11])
+        .style(Look::Nav(current).style());
     if compact {
-        hint(item, label, tooltip::Position::Right, c)
+        let name = if current { format!("{label} · Current page") } else { label.to_owned() };
+        let id = matches!(&action, Action::Settings).then_some(super::SETTINGS_BUTTON_ID);
+        hinted_button(id, item, Some(action), name, tooltip::Position::Right, c)
     } else {
-        item
+        workspace_action_button(item, Some(action), c.blue)
     }
 }
 
 fn sidebar(s: &ViewState, l: Layout, c: Colors) -> Element<'_, Action> {
     let compact = l.sidebar == 66.;
     let interior = responsive(move |bounds| {
-        let mut nav = Column::new().spacing(2).width(Fill);
+        let skip = if compact {
+            hinted_button(
+                Some(SKIP_BUTTON_ID),
+                button(Glyph::Arrow.icon(17., c.blue)).padding(7).style(Look::Link.style()),
+                Some(Action::SkipWorkspace),
+                "Skip to workspace (Ctrl+F6)", tooltip::Position::Right, c,
+            )
+        } else {
+            super::named_action_button(
+                SKIP_BUTTON_ID,
+                super::standard_button_widget("Skip to workspace", Look::Link, true),
+                Some(Action::SkipWorkspace),
+            )
+        };
+        let mut nav = column![skip].spacing(2).width(Fill);
         if !l.drawer {
             let brand = activate(
                 button(artwork::brand(compact || s.width <= 880., c.dark))
@@ -105,14 +118,14 @@ fn sidebar(s: &ViewState, l: Layout, c: Colors) -> Element<'_, Action> {
                 .padding([4, 3])
                 .into()
         };
-        let quit = super::named_action_button(
-            super::QUIT_BUTTON_ID,
+        let quit = hinted_button(
+            Some(super::QUIT_BUTTON_ID),
             button(Glyph::Logoff.icon(17., c.ink))
                 .padding(5)
                 .style(Look::Link.style()),
             Some(Action::Quit),
+            "Quit Utterlane", tooltip::Position::Top, c,
         );
-        let quit = hint(quit, "Quit Utterlane", tooltip::Position::Top, c);
         let footer = column![
             nav_item(
                 "Settings",
@@ -151,8 +164,9 @@ fn sidebar(s: &ViewState, l: Layout, c: Colors) -> Element<'_, Action> {
             left: horizontal,
         };
         // Preserve access to the footer even on a short window instead of overflowing a fixed-height column.
-        if bounds.height < 475. {
+        if bounds.height < 520. {
             scrollable(nav.push(space().height(20)).push(footer).padding(padding))
+                .id("workspace-navigation-scroll")
                 .width(Fill)
                 .height(Fill)
                 .into()
@@ -173,6 +187,7 @@ fn sidebar(s: &ViewState, l: Layout, c: Colors) -> Element<'_, Action> {
     ])
     .width(l.sidebar)
     .height(Fill)
+    .id(DRAWER_SCOPE)
     .style(surface(c.paper, c.ink, c.line, 0., 0.))
     .into()
 }
@@ -184,21 +199,30 @@ fn icon_tool(
     c: Colors,
 ) -> Element<'static, Action> {
     let color = if action.is_some() { c.blue } else { c.muted };
-    let tool = activate(
+    hinted_button(
+        None,
         button(glyph.icon(18., color))
             .padding(6)
             .style(Look::Link.style()),
         action,
-        c.blue,
-    );
-    hint(tool, label, tooltip::Position::Bottom, c)
+        label, tooltip::Position::Bottom, c,
+    )
 }
 
 fn toolbar(s: &ViewState, l: Layout, c: Colors) -> Element<'_, Action> {
-    let rail = icon_tool(Glyph::Rail, "Toggle sidebar", Some(Action::ToggleRail), c);
-    let mut tools = row![rail]
+    let rail = hinted_button(
+        Some(RAIL_BUTTON_ID),
+        button(Glyph::Rail.icon(18., c.blue)).padding(6).style(Look::Link.style()),
+        Some(Action::ToggleRail),
+        "Toggle sidebar", tooltip::Position::Bottom, c,
+    );
+    let mut tools = row![]
         .spacing(if l.narrow { 8. } else { 12. })
         .align_y(Center);
+    if l.narrow {
+        tools = tools.push(icon_tool(Glyph::Arrow, "Skip to workspace (Ctrl+F6)", Some(Action::SkipWorkspace), c));
+    }
+    tools = tools.push(rail);
     if s.width >= 440. {
         tools = tools
             .push(
@@ -277,34 +301,44 @@ pub fn shell<'a, M: Clone + 'a>(
         (s.width * 0.025).clamp(22., 38.)
     };
     let fills_viewport = body.as_widget().size_hint().height.is_fill();
-    let mut content = Column::new()
-        .spacing(if l.narrow { 17. } else { 23. })
-        .width(Fill);
-    if !fills_viewport {
-        content = content.push(page_head(s, c).map(map));
-    }
-    if !s.notice.is_empty() {
-        content = content.push(
-            container(text(&s.notice).size(14))
-                .width(Fill)
-                .padding([9, 13])
-                .style(surface(c.tint, c.on_tint, c.outline, 8., 1.)),
-        );
-    }
-    // Keep scroll position across live updates, but never open the next destination halfway down the previous page.
-    let viewport: Element<M> = if fills_viewport {
-        content.push(body).height(Fill).into()
+    let gap = if l.narrow { 17. } else { 23. };
+    let title: Element<M> = if fills_viewport {
+        space().height(0).into()
     } else {
-        let content = container(content.push(body).padding([inset_y, l.inset]))
+        container(page_head(s, c).map(map)).padding(Padding::ZERO.bottom(gap)).into()
+    };
+    let notice_after_body = s.page == Page::Statistics && !fills_viewport;
+    let notice: Element<M> = if s.notice.is_empty() {
+        space().height(0).into()
+    } else {
+        let panel = container(text(&s.notice).size(14))
+            .width(Fill)
+            .padding([9, 13])
+            .style(surface(c.tint, c.on_tint, c.outline, 8., 1.));
+        let padding = if notice_after_body { Padding::ZERO.top(gap) } else { Padding::ZERO.bottom(gap) };
+        container(panel).padding(padding).width(Fill).into()
+    };
+    // Keep an explicit zero-height slot for absent notices. Reconciliation must never give a notice the page's widget state or vice versa.
+    let sections = if notice_after_body {
+        vec![title, body, notice]
+    } else {
+        vec![title, notice, body]
+    };
+    let content = Column::from_vec(sections).width(Fill);
+    // Keep the viewport, and therefore its scroll position, across live updates.
+    let viewport: Element<M> = if fills_viewport {
+        content.height(Fill).into()
+    } else {
+        let content = container(content.padding([inset_y, l.inset]))
             .max_width(1390)
             .width(Fill);
         scrollable(container(content).center_x(Fill))
-            .id("workspace-document")
+            .id(super::DOCUMENT_SCROLL_ID)
             .width(Fill)
             .height(Fill)
             .into()
     };
-    let viewport = keyed_column([(s.page, viewport)]).width(Fill).height(Fill);
+    let viewport = container(viewport).id(CONTENT_SCOPE).width(Fill).height(Fill);
     let page: Element<M> = if l.drawer {
         let backdrop = mouse_area(container(space()).width(Fill).height(Fill).style(surface(
             Color::from_rgba8(16, 36, 63, 0.2),
@@ -328,13 +362,12 @@ pub fn shell<'a, M: Clone + 'a>(
     } else {
         viewport.into()
     };
-    let mut pane = column![toolbar(s, l, c).map(map)].width(Fill).height(Fill);
-    if let Some(warning) = &s.discard_warning {
-        pane = pane.push(container(text(warning).size(14).color(c.warning))
-            .width(Fill)
-            .padding([9, 13]));
-    }
-    let pane = pane.push(page);
+    let warning = s.discard_warning.as_ref().map_or_else(
+        || space().height(0).into(),
+        |warning| container(text(warning).size(14).color(c.warning)).width(Fill).padding([9, 13]).into(),
+    );
+    let pane = Column::from_vec(vec![toolbar(s, l, c).map(map), warning, page])
+        .width(Fill).height(Fill);
     let root: Element<M> = if l.sidebar > 0. && !l.drawer {
         row![sidebar(s, l, c).map(map), pane]
             .width(Fill)

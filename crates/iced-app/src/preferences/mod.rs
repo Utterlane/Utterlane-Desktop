@@ -9,7 +9,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 mod view;
-pub(crate) use view::{MODEL_CANCEL_ID, MODEL_CONFIRM_SCOPE, SETTINGS_CLOSE_ID, SETTINGS_FOCUS_SCOPE, catalog_control_id};
+pub(crate) use view::{DIAGNOSTICS_OPEN_ID, MODEL_CANCEL_ID, MODEL_CONFIRM_SCOPE, SETTINGS_CLOSE_ID, SETTINGS_CONTENT_SCOPE, SETTINGS_FOCUS_SCOPE, catalog_control_id};
 
 pub use diagnostics::{DiagnosticFailure, TransferStage};
 pub use reminders::ReminderAction;
@@ -70,6 +70,7 @@ impl AboutLink {
 pub enum Message {
     Navigate(Section),
     OpenAboutLink(AboutLink),
+    OpenGuide,
     Close,
     ReviewDiagnostics,
     LeaveDiagnostics,
@@ -114,6 +115,8 @@ pub enum Message {
     Heard(String),
     Written(String),
     Sample(String),
+    EditCorrection((String, String)),
+    CancelCorrection,
     SaveCorrection,
     RemoveCorrection(String),
 }
@@ -130,6 +133,7 @@ impl Message {
             Self::PickCue(CueKind::Started) => "settings-pick-start-cue",
             Self::PickCue(CueKind::Completed) => "settings-pick-ready-cue",
             Self::CancelModelImport => view::MODEL_CANCEL_ID,
+            Self::ReviewDiagnostics => view::DIAGNOSTICS_OPEN_ID,
             _ => return None,
         })
     }
@@ -138,6 +142,10 @@ impl Message {
 pub enum Effect {
     None,
     OpenAboutLink(AboutLink),
+    OpenGuide,
+    FocusCorrection,
+    FocusSection,
+    FocusDiagnosticsInvoker,
     Notify(u64, platform_actions::reminders::Command),
     ClearDesktopReminder,
     ClearTestReminder,
@@ -169,9 +177,16 @@ pub struct CatalogEntry {
     pub speaker: bool,
 }
 
+struct CorrectionSubmission {
+    id: u64,
+    saved_rule: (String, String),
+    changed: bool,
+}
+
 #[derive(Default)]
 pub struct Preferences {
     section: Section,
+    return_to_guide: bool,
     reminders: reminders::Reminders,
     diagnostics: diagnostics::SessionLog,
     reviewed_log: Option<text_editor::Content>,
@@ -181,16 +196,19 @@ pub struct Preferences {
     saved: Option<UiSettings>,
     ui_draft: Option<UiSettings>,
     writable: Option<bool>,
+    service_sync_warning: bool,
     system_startup: Option<bool>,
     engine: Option<PathBuf>,
     bundled_engine: bool,
     bundled_resident: bool,
     model: Option<PathBuf>,
+    speech_pair_checked: bool,
     microphone: Option<String>,
     job_store: bool,
     inputs: Option<BTreeMap<String, usize>>,
     mode: String,
     editable_capture: bool,
+    capture_open: bool,
     capture_status: String,
     live_status: String,
     notes: Option<NotesPreferences>,
@@ -201,7 +219,11 @@ pub struct Preferences {
     dictionary: Option<Vocabulary>,
     heard: String,
     written: String,
-    correction_submitted: bool,
+    correction_original: Option<(String, String)>,
+    correction_serial: u64,
+    correction_pending: Option<CorrectionSubmission>,
+    correction_error: Option<String>,
+    correction_focus: Option<&'static str>,
     sample: String,
     corrected: String,
     shortcut_status: String,
@@ -211,7 +233,8 @@ pub struct Preferences {
     catalog_directory: Option<PathBuf>,
     pending_model: Option<crate::models::LocalModel>,
     pending_download: Option<String>,
-    model_busy: bool,
+    model_stage: Option<TransferStage>,
+    model_bytes: Option<(u64, u64)>,
     speaker: Option<PathBuf>,
     notice: String,
     error: Option<String>,
@@ -316,6 +339,9 @@ impl Preferences {
 
     pub(crate) fn cancel_model_import(&mut self) -> bool {
         let had_download = self.pending_download.take().is_some();
+        if had_download {
+            self.record_transfer(TransferStage::Canceled);
+        }
         self.pending_model.take().is_some() || had_download
     }
 
@@ -333,6 +359,7 @@ impl Preferences {
     }
 
     pub fn show(&mut self, section: Section) {
+        self.routes.clear_home_context();
         if self.section != section {
             self.cancel_model_import();
             self.cancel_hotkey();
@@ -342,22 +369,58 @@ impl Preferences {
         self.error = None;
     }
 
+    pub(crate) fn set_return_to_guide(&mut self, enabled: bool) {
+        self.return_to_guide = enabled;
+    }
+
+    pub(crate) fn end_visit(&mut self) {
+        self.return_to_guide = false;
+        if self.routes.clear_home_context() {
+            self.show(Section::General);
+        }
+        self.reviewed_log = None;
+    }
+
+    pub(crate) fn take_correction_focus(&mut self) -> Option<&'static str> {
+        self.correction_focus.take()
+    }
+
     /// Optional status from the actual platform registration attempt; mere existence of a binding is never evidence of registration.
     pub fn set_shortcut_status(&mut self, status: String) {
         self.shortcut_status = status;
     }
 
     pub fn record_transfer(&mut self, stage: TransferStage) {
-        match stage {
-            TransferStage::Started => self.model_busy = true,
-            TransferStage::Transferring | TransferStage::Verifying => {}
-            _ => self.model_busy = false,
-        }
+        self.model_stage = Some(stage);
+        self.model_bytes = None;
         self.diagnostics.transfer(stage);
     }
 
+    pub(crate) fn record_model_progress(&mut self, progress: crate::models::Progress) {
+        use crate::models::Progress;
+        if !matches!(self.model_stage, Some(TransferStage::Preparing | TransferStage::Transferring | TransferStage::Verifying)) {
+            return;
+        }
+        match progress {
+            Progress::Transferring { bytes, total } => {
+                self.record_transfer(TransferStage::Transferring);
+                self.model_bytes = Some((bytes, total));
+            }
+            Progress::Verifying => self.record_transfer(TransferStage::Verifying),
+        }
+    }
+
     pub(crate) fn model_selection_busy(&self) -> bool {
-        self.model_busy
+        self.model_stage.is_some_and(TransferStage::busy)
+    }
+
+    pub(crate) fn service_stopped(&mut self) {
+        if self.model_stage == Some(TransferStage::CheckingCompatibility) {
+            self.record_transfer(TransferStage::Failed);
+        }
+        if let Some(submission) = self.correction_pending.as_ref().map(|pending| pending.id) {
+            self.observe(&Update::CorrectionSaved { submission, applied: false });
+        }
     }
 
     pub fn record_failure(&mut self, failure: DiagnosticFailure) {
@@ -372,12 +435,14 @@ impl Preferences {
     pub fn observe(&mut self, update: &Update) {
         self.diagnostics.observe(update);
         match update {
-            Update::SpeechModelSelectionFinished { applied } => self.record_transfer(if *applied {
-                TransferStage::Completed
-            } else {
-                TransferStage::Failed
-            }),
+            Update::SpeechModelSelectionFinished { applied } | Update::SpeechEngineSelectionFinished { applied }
+                if self.model_stage == Some(TransferStage::CheckingCompatibility) =>
+            {
+                self.record_transfer(if *applied { TransferStage::Selected } else { TransferStage::Failed });
+            }
             Update::ArchiveCapability(ready) => self.retention.can_compress = *ready,
+            Update::SettingsSyncWarning(warning) => self.service_sync_warning = *warning,
+            Update::SpeechPairChecked(checked) => self.speech_pair_checked = *checked,
             // An unreadable settings file makes the service publish fallback defaults. They do not establish the user's saved consent.
             Update::RetentionPolicy(policy) if self.writable == Some(true) => {
                 self.retention.observe(*policy)
@@ -393,6 +458,9 @@ impl Preferences {
                 ..
             } => {
                 self.writable = Some(*writable);
+                if (&self.engine, &self.model) != (engine, model) {
+                    self.speech_pair_checked = false;
+                }
                 self.engine.clone_from(engine);
                 self.model.clone_from(model);
                 self.microphone.clone_from(mic);
@@ -418,11 +486,13 @@ impl Preferences {
             }
             Update::Capture {
                 mode,
+                can_stop,
                 can_edit_notes,
                 status,
                 ..
             } => {
                 self.mode.clone_from(mode);
+                self.capture_open = *can_stop;
                 // Unlike `active`, this is already false before the first audio block, while the service is opening the input.
                 self.editable_capture = *can_edit_notes;
                 self.capture_status.clone_from(status);
@@ -454,21 +524,32 @@ impl Preferences {
                     _ => {}
                 }
             }
-            Update::ClearDraft(h, w)
-                if self.correction_submitted && (&self.heard, &self.written) == (h, w) =>
+            Update::CorrectionSaved { submission, applied }
+                if self.correction_pending.as_ref().is_some_and(|pending| pending.id == *submission) =>
             {
-                self.heard.clear();
-                self.written.clear();
-                self.correction_submitted = false;
-                self.error = None;
+                let pending = self.correction_pending.take().unwrap();
+                if !applied {
+                    self.correction_error = Some("The correction could not be saved. Your draft is still here.".into());
+                } else if pending.changed {
+                    // Further edits still refer to the rule just saved, even if its key was renamed in that save.
+                    self.correction_original = Some(pending.saved_rule);
+                } else {
+                    self.clear_correction();
+                }
             }
             _ => {}
         }
     }
 
     pub fn update(&mut self, msg: Message, root: &Path) -> io::Result<Effect> {
+        let is_correction = matches!(&msg, Message::SaveCorrection | Message::EditCorrection(_));
         let result = self.apply(msg, root);
-        self.error = result.as_ref().err().map(ToString::to_string);
+        let error = result.as_ref().err().map(ToString::to_string);
+        if is_correction {
+            self.correction_error = error;
+        } else {
+            self.error = error;
+        }
         result
     }
 
@@ -477,12 +558,20 @@ impl Preferences {
             Message::Reminder(action) => return self.reminder_action(action, root),
             Message::ReviewDiagnostics => {
                 if self.section == Section::Engine {
+                    let opening = self.reviewed_log.is_none();
                     self.reviewed_log =
                         Some(text_editor::Content::with_text(&self.diagnostics.report()));
                     self.diagnostic_feedback = None;
+                    if opening {
+                        return Ok(Effect::FocusSection);
+                    }
                 }
             }
-            Message::LeaveDiagnostics => self.reviewed_log = None,
+            Message::LeaveDiagnostics => {
+                if self.reviewed_log.take().is_some() {
+                    return Ok(Effect::FocusDiagnosticsInvoker);
+                }
+            }
             Message::ReadDiagnostics(action) => {
                 if !action.is_edit()
                     && let Some(review) = &mut self.reviewed_log
@@ -527,8 +616,16 @@ impl Preferences {
                 }
                 self.retention.edit(edit);
             }
-            Message::Navigate(section) => self.show(section),
+            Message::Navigate(section) => {
+                let changed = self.section != section || self.home_route_context() || self.reviewed_log.is_some();
+                self.show(section);
+                self.reviewed_log = None;
+                if changed {
+                    return Ok(Effect::FocusSection);
+                }
+            }
             Message::OpenAboutLink(link) => return Ok(Effect::OpenAboutLink(link)),
+            Message::OpenGuide => return Ok(Effect::OpenGuide),
             Message::Close => {
                 self.cancel_hotkey();
                 self.reviewed_log = None;
@@ -624,11 +721,13 @@ impl Preferences {
             }
             Message::PickSpeakerModel => {
                 self.require_write()?;
-                return Ok(Effect::PickSpeakerModel);
+                if !self.model_selection_busy() {
+                    return Ok(Effect::PickSpeakerModel);
+                }
             }
             Message::ActivateCatalogModel(id) => {
                 self.require_catalog_entry(&id)?;
-                if !self.model_busy && !self.choosing_model_storage() {
+                if !self.model_selection_busy() && !self.choosing_model_storage() {
                     return Ok(Effect::ActivateCatalogModel(id));
                 }
             }
@@ -697,35 +796,74 @@ impl Preferences {
             }
             Message::Heard(value) => {
                 self.heard = value;
-                self.correction_submitted = false;
+                self.correction_changed();
             }
             Message::Written(value) => {
                 self.written = value;
-                self.correction_submitted = false;
+                self.correction_changed();
             }
             Message::Sample(value) => {
                 self.sample = value;
                 self.preview();
             }
-            Message::SaveCorrection => {
+            Message::EditCorrection(original) => {
                 self.require_write()?;
-                let heard = self.heard.trim().to_lowercase();
-                if heard.is_empty() || self.written.trim().is_empty() {
+                if self.correction_pending.is_some() || self.has_correction_draft() {
+                    return Err(invalid("Save or clear the current draft before editing another correction."));
+                }
+                if !self.words.contains(&original) {
+                    return Err(invalid("This correction is no longer in the vocabulary."));
+                }
+                self.heard.clone_from(&original.0);
+                self.written.clone_from(&original.1);
+                self.correction_original = Some(original);
+                self.correction_focus = Some(view::CORRECTION_HEARD);
+                return Ok(Effect::FocusCorrection);
+            }
+            Message::CancelCorrection => {
+                if self.correction_pending.is_none() {
+                    self.clear_correction();
+                }
+            }
+            Message::SaveCorrection => {
+                if self.correction_pending.is_some() {
+                    return Ok(Effect::None);
+                }
+                self.correction_focus = Some(view::CORRECTION_HEARD);
+                self.require_write()?;
+                let (heard, written) = (self.heard.trim(), self.written.trim());
+                if heard.is_empty() || written.is_empty() {
+                    if !heard.is_empty() {
+                        self.correction_focus = Some(view::CORRECTION_WRITTEN);
+                    }
                     return Err(invalid(
                         "Enter both the recognized phrase and the spelling to use.",
                     ));
                 }
-                if self.words.iter().any(|(h, _)| h.to_lowercase() == heard) {
+                if self.correction_original.as_ref().is_some_and(|rule| !self.words.contains(rule)) {
+                    return Err(invalid("The original correction changed. Your draft has not been saved."));
+                }
+                let normalized = heard.to_lowercase();
+                if self.words.iter().any(|rule| {
+                    Some(rule) != self.correction_original.as_ref() && rule.0.to_lowercase() == normalized
+                }) {
                     return Err(invalid(
-                        "This phrase already has a correction. Remove its existing rule before replacing it.",
+                        "This phrase already has a correction.",
                     ));
                 }
-                // Send the original field values: ClearDraft echoes them after a successful durable save.
-                self.correction_submitted = true;
-                return Ok(Effect::Request(Request::Vocabulary(
-                    self.heard.clone(),
-                    self.written.clone(),
-                )));
+                self.correction_focus = None;
+                self.correction_serial += 1;
+                self.correction_pending = Some(CorrectionSubmission {
+                    id: self.correction_serial,
+                    saved_rule: (heard.into(), written.into()),
+                    changed: false,
+                });
+                return Ok(Effect::Request(Request::SaveCorrection {
+                    submission: self.correction_serial,
+                    original: self.correction_original.clone(),
+                    heard: self.heard.clone(),
+                    written: self.written.clone(),
+                }));
             }
             Message::RemoveCorrection(heard) => {
                 self.require_write()?;
@@ -736,6 +874,24 @@ impl Preferences {
             }
         }
         Ok(Effect::None)
+    }
+
+    fn has_correction_draft(&self) -> bool {
+        self.correction_original.is_some() || !self.heard.is_empty() || !self.written.is_empty()
+    }
+
+    fn clear_correction(&mut self) {
+        self.correction_original = None;
+        self.correction_error = None;
+        self.heard.clear();
+        self.written.clear();
+    }
+
+    fn correction_changed(&mut self) {
+        self.correction_error = None;
+        if let Some(pending) = &mut self.correction_pending {
+            pending.changed = true;
+        }
     }
 
     fn ui_choice(&self) -> UiSettings {

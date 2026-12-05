@@ -180,7 +180,10 @@ fn modes(s: &ViewState, c: Colors) -> Element<'_, Action> {
     let gap = if s.width > 1100. { 9 } else { 6 };
     let mut group = column![
         row![
-            heading("Capture mode", 21, c.ink).width(Fill),
+            column![
+                heading("Capture mode", 21, c.ink),
+                text(format!("Selected: {}", s.mode)).size(12).color(c.muted),
+            ].width(Fill).spacing(3),
             link(
                 "Configure modes",
                 Action::SettingsSection("Capture modes", "home-capture-settings"),
@@ -307,31 +310,28 @@ pub(super) fn recent(s: &ViewState, c: Colors, home: bool) -> Element<'_, Action
     panel(contents, s.layout().panel_padding, c)
 }
 
-fn setup<'a>(s: &'a ViewState, c: Colors) -> Element<'a, Action> {
+fn setup<'a>(s: &'a ViewState, c: Colors, language: Option<Element<'a, Action>>) -> Element<'a, Action> {
     let mut list = column![heading("Recording settings", 18, c.ink)].spacing(6);
-    for (label, value, section, glyph) in [
-        (
-            "Recognition language".into(),
-            s.language.as_str(),
-            "Models",
-            Glyph::Book,
-        ),
+    if let Some(language) = language {
+        list = list.push(line(c)).push(language);
+    }
+    for (label, value, action, glyph) in [
         (
             format!("Audio routes · {}", s.mode),
             s.route_name.as_str(),
-            "Audio routes",
+            Action::HomeRoutes(s.mode.clone()),
             Glyph::Mic,
         ),
         (
             "Speech model".into(),
             s.model_name.as_str(),
-            "Models",
+            Action::SettingsSection("Models", "home-models"),
             Glyph::Layers,
         ),
         (
             "Processing".into(),
             "Local engine status",
-            "Engine",
+            Action::SettingsSection("Engine", "home-engine"),
             Glyph::Shield,
         ),
     ] {
@@ -356,14 +356,14 @@ fn setup<'a>(s: &'a ViewState, c: Colors) -> Element<'a, Action> {
                 .width(Fill)
                 .padding([6, 1])
                 .style(Look::Nav(false).style()),
-            Some(Action::SettingsSection(section, section)),
+            Some(action),
             c.blue,
         ));
     }
     panel(list, s.layout().panel_padding, c)
 }
 
-pub(super) fn home(s: &ViewState, c: Colors) -> Element<'_, Action> {
+pub(super) fn home<'a>(s: &'a ViewState, c: Colors, language: Option<Element<'a, Action>>) -> Element<'a, Action> {
     let l = s.layout();
     let live_heading = row![
         heading("Live dictation", 18, c.ink).width(Fill),
@@ -386,15 +386,16 @@ pub(super) fn home(s: &ViewState, c: Colors) -> Element<'_, Action> {
                 .color(c.muted),
         );
     }
+    let setup = setup(s, c, language);
     let dashboard: Element<_> = if l.stack_dashboard {
-        column![recent(s, c, true), setup(s, c)].spacing(12).into()
+        column![recent(s, c, true), setup].spacing(12).into()
     } else {
         let width = ((s.width - l.sidebar).min(1390.) - 2. * l.inset).max(0.);
         let gap = if s.width <= 1100. { 12. } else { 19. };
         let secondary = ((width - gap) / 2.75).max(228.);
         row![
             container(recent(s, c, true)).width(Fill),
-            container(setup(s, c)).width(secondary)
+            container(setup).width(secondary)
         ]
         .spacing(gap)
         .into()

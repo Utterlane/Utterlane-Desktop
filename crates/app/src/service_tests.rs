@@ -1458,6 +1458,18 @@ fn completed_job_content_and_saved_preferences_survive_a_new_controller() {
         s.tx.send(Request::Vocabulary("raw".into(), "Correct".into()))
             .unwrap();
         s.until(|event| matches!(event, Update::ClearDraft(_, _)));
+        for (submission, expected, replacement) in [(1, "Stale", "Wrong"), (2, "Correct", "Future")] {
+            s.tx.send(Request::SaveCorrection {
+                submission,
+                original: Some(("raw".into(), expected.into())),
+                heard: "raw".into(),
+                written: replacement.into(),
+            }).unwrap();
+            s.until(|event| matches!(event, Update::CorrectionSaved { submission: id, applied }
+                if id == submission && applied == (submission == 2)));
+            let saved = if submission == 1 { "Correct" } else { "Future" };
+            assert_eq!(Settings::load(root).unwrap().vocabulary, vec![("raw".into(), saved.into())]);
+        }
     }
     assert!(Settings::load(root).unwrap().onboarding_complete);
     {
@@ -1473,7 +1485,45 @@ fn completed_job_content_and_saved_preferences_survive_a_new_controller() {
     }
     assert_eq!(
         Settings::load(root).unwrap().vocabulary,
-        vec![("raw".into(), "Correct".into())]
+        vec![("raw".into(), "Future".into())]
+    );
+}
+
+#[test]
+fn correction_replacement_can_retry_after_a_failed_settings_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let initial = Settings {
+        vocabulary: vec![("old words".into(), "Original".into()), ("another".into(), "Kept".into())],
+        ..Default::default()
+    };
+    initial.save(root).unwrap();
+    let session = Session::open(root);
+    session.until(|event| matches!(event, Update::Ready));
+
+    // Let the real atomic write fail at publication, without relying on process permissions.
+    let settings = root.join("settings.json");
+    let backup = root.join("original-settings-fixture.json");
+    let original = fs::read(&settings).unwrap();
+    fs::rename(&settings, &backup).unwrap();
+    fs::create_dir(&settings).unwrap();
+    let replace = |submission| Request::SaveCorrection {
+        submission,
+        original: Some(("old words".into(), "Original".into())),
+        heard: "new words".into(),
+        written: "Replacement".into(),
+    };
+    session.tx.send(replace(1)).unwrap();
+    session.until(|event| matches!(event, Update::CorrectionSaved { submission: 1, applied: false }));
+    assert_eq!(fs::read(&backup).unwrap(), original);
+
+    fs::remove_dir(&settings).unwrap();
+    fs::rename(backup, &settings).unwrap();
+    session.tx.send(replace(2)).unwrap();
+    session.until(|event| matches!(event, Update::CorrectionSaved { submission: 2, applied: true }));
+    assert_eq!(
+        Settings::load(root).unwrap().vocabulary,
+        vec![("new words".into(), "Replacement".into()), ("another".into(), "Kept".into())],
     );
 }
 
@@ -2757,6 +2807,10 @@ fn speech_choices_update_only_the_selected_path_and_reject_invalid_replacement()
     session.until(|update| matches!(update, Update::Options {
         engine: Some(engine), model: Some(selected), ..
     } if engine == executable && selected == model));
+    session.until(|update| matches!(update, Update::SpeechEngineSelectionFinished { applied: true }));
+    session.tx.send(Request::SelectEngine(Some(root.join("missing-engine")))).unwrap();
+    session.until(|update| matches!(update, Update::SpeechEngineSelectionFinished { applied: false }));
+    assert_eq!(Settings::load(root).unwrap().engine, Some(executable.clone()));
     session.tx.send(Request::SelectSpeechModel(invalid)).unwrap();
     session.until(|update| matches!(update, Update::SpeechModelSelectionFinished { applied: false }));
     session.until(|update| matches!(update, Update::Notice(message) if message.contains("GGUF")));

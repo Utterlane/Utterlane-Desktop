@@ -10,7 +10,14 @@ mod multiline;
 pub(crate) const HOME_RECORD_ID: &str = "home-record";
 pub(crate) const QUIT_BUTTON_ID: &str = "workspace-quit";
 pub(crate) const SETTINGS_BUTTON_ID: &str = "workspace-settings";
+pub(crate) const HOME_ROUTES_ID: &str = "home-recording-routes";
 pub(crate) const FOCUS_SCOPE: &str = "workspace-focus";
+pub(crate) const CONTENT_SCOPE: &str = "workspace-content";
+pub(crate) const DRAWER_SCOPE: &str = "workspace-drawer";
+pub(crate) const RAIL_BUTTON_ID: &str = "workspace-rail";
+pub(crate) const SKIP_BUTTON_ID: &str = "workspace-skip";
+pub(crate) const DOCUMENT_SCROLL_ID: &str = "workspace-document";
+pub(crate) use guide::GUIDE_HEADING_ID;
 mod statistics;
 mod style;
 mod switch;
@@ -19,10 +26,10 @@ pub(crate) use transcript::LIVE_SCROLL;
 
 pub use chrome::shell;
 pub(crate) use controls::{
-    action_button, covered, focusable_tooltip, keyboard_choice, named_action_button,
+    action_button, covered, focusable_tooltip, keyboard_choice, keyboard_pick_list, keyboard_toggle, named_action_button,
     named_keyboard_choice, standard_button, standard_button_widget,
 };
-pub(crate) use focus::{cycle_focus, focus_in, focus_target_exists, reveal_focus};
+pub(crate) use focus::{cycle_focus, focus_first_in, focus_in, focus_target_exists, reveal_focus};
 #[cfg(test)]
 pub(crate) use focus::{cycle_operation, reveal_operation};
 pub use guide::Guide;
@@ -90,6 +97,7 @@ impl Page {
 pub enum Action {
     Navigate(Page),
     ToggleRail,
+    SkipWorkspace,
     Settings,
     Hud,
     Tray,
@@ -102,11 +110,14 @@ pub enum Action {
     ImportFiles,
     GuideComplete,
     SettingsSection(&'static str, &'static str),
+    HomeRoutes(String),
+    RecordingPreference(crate::preferences::Message),
     CopyHome,
     HomeScroll(bool),
     ResizeHome(f32),
     GuideTo(usize),
     GuideBack,
+    GuidePractice(guide::PracticeAction),
     StatisticsFilter(statistics::Filters),
 }
 
@@ -137,7 +148,6 @@ pub struct ViewState {
     pub can_tray: bool,
     pub model_name: String,
     pub route_name: String,
-    pub language: String,
     pub recognition_status: String,
     /// Set only for a registered shortcut; rebindings replace this hint immediately.
     pub shortcut: String,
@@ -171,7 +181,6 @@ impl Default for ViewState {
             can_tray: false,
             model_name: String::new(),
             route_name: String::new(),
-            language: String::new(),
             recognition_status: String::new(),
             shortcut: String::new(),
             home_status: String::new(),
@@ -188,6 +197,9 @@ impl ViewState {
     }
 
     pub fn navigate(&mut self, page: Page) {
+        if self.page == Page::Guide && page != Page::Guide {
+            self.guide.leave_step();
+        }
         self.page = page;
         if self.width <= 880. {
             self.expanded = false;
@@ -201,6 +213,10 @@ impl ViewState {
             return true;
         }
         false
+    }
+
+    pub(crate) fn drawer_open(&self) -> bool {
+        self.layout().drawer
     }
 
     fn record_enabled(&self) -> bool {
@@ -267,7 +283,7 @@ impl Layout {
 pub fn page(s: &ViewState, dark: bool) -> Element<'_, Action> {
     let c = Colors::new(dark);
     match s.page {
-        Page::Home => home::home(s, c),
+        Page::Home => home::home(s, c, None),
         Page::Statistics => statistics::page(s, c),
         Page::Guide => guide::page(s, c),
         Page::History => home::recent(s, c, false),
@@ -278,6 +294,18 @@ pub fn page(s: &ViewState, dark: bool) -> Element<'_, Action> {
             c,
         ),
     }
+}
+
+pub(crate) fn home_page<'a>(
+    state: &'a ViewState,
+    preferences: &'a crate::preferences::Preferences,
+    dark: bool,
+) -> Element<'a, Action> {
+    home::home(
+        state,
+        Colors::new(dark),
+        Some(preferences.language_view().map(Action::RecordingPreference)),
+    )
 }
 
 pub fn view<'a>(

@@ -54,6 +54,12 @@ pub(crate) fn cycle_focus<M: Send + 'static>(scope: &'static str, backwards: boo
     operate(cycle_operation(scope, backwards)).chain(reveal_in(scope))
 }
 
+pub(crate) fn focus_first_in<M: Send + 'static>(window_scope: &'static str, content_scope: &'static str) -> Task<M> {
+    operate(operation::scope(Id::from(window_scope), operation::focusable::unfocus()))
+        .chain(operate(cycle_operation(content_scope, false)))
+        .chain(reveal_in(window_scope))
+}
+
 pub(crate) fn focus_in<M: Send + 'static>(
     scope: &'static str,
     target: impl Into<Id>,
@@ -127,7 +133,7 @@ impl Operation<Vec<(Id, f32)>> for Find {
             let top = parent.bounds.y;
             let bottom = top + parent.bounds.height;
             y -= parent.offset.y;
-            let delta = if y < top {
+            let delta = if y < top || bounds.height > parent.bounds.height {
                 y - top
             } else {
                 (y + bounds.height - bottom).max(0.)
@@ -178,6 +184,24 @@ pub(crate) fn reveal_operation<M: Send + 'static>() -> impl Operation<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reveal_places_the_start_of_an_overheight_control_in_view() {
+        struct Focus;
+        impl Focusable for Focus {
+            fn is_focused(&self) -> bool { true }
+            fn focus(&mut self) {}
+            fn unfocus(&mut self) {}
+        }
+        let rect = |y, height| Rectangle { x: 0., y, width: 100., height };
+        let viewport = Id::from("large-text-pane");
+        let mut find = Find {
+            parents: vec![Viewport { id: viewport.clone(), bounds: rect(0., 80.), offset: Vector::ZERO }],
+            ..Default::default()
+        };
+        find.focusable(None, rect(40., 160.), &mut Focus);
+        assert_eq!(find.scroll, vec![(viewport, 40.)]);
+    }
 
     #[test]
     fn focusing_overflowing_transcript_reveals_only_its_outer_viewport() {

@@ -1,8 +1,9 @@
 use super::*;
+use crate::workspace::{keyboard_pick_list, keyboard_toggle};
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Theme, color, font, gradient,
     widget::{
-        Column, Text, button, column, container, pick_list, radio, responsive, row, scrollable, space,
+        Column, Text, button, column, container, keyed_column, radio, responsive, row, scrollable, space,
         stack, svg, text, text_input,
     },
 };
@@ -27,8 +28,12 @@ pub(super) const SECTIONS: [(Section, &str); 12] = [
 type Pane<'a> = Element<'a, Message>;
 pub(crate) const SETTINGS_FOCUS_SCOPE: &str = "settings-focus-scope";
 pub(crate) const SETTINGS_CLOSE_ID: &str = "settings-close";
+pub(crate) const SETTINGS_CONTENT_SCOPE: &str = "settings-content";
+pub(crate) const DIAGNOSTICS_OPEN_ID: &str = "settings-diagnostics-open";
 pub(crate) const MODEL_CONFIRM_SCOPE: &str = "model-confirmation";
 pub(crate) const MODEL_CANCEL_ID: &str = "model-confirmation-cancel";
+pub(super) const CORRECTION_HEARD: &str = "correction-heard";
+pub(super) const CORRECTION_WRITTEN: &str = "correction-written";
 
 pub(super) fn heading(label: &str, size: u16) -> Text<'_> {
     text(label).size(f32::from(size)).font(Font {
@@ -167,17 +172,16 @@ fn history_asset(
     change: fn(RetentionWindow) -> RetentionMessage,
 ) -> Pane<'static> {
     let mut controls = column![
-        iced::widget::checkbox(on)
-            .label(name)
-            .on_toggle_maybe(writable.then_some(move |on| Message::Retention(toggle(on))))
+        keyboard_toggle(on, name, writable, move |on| Message::Retention(toggle(on)))
     ]
     .spacing(6);
     if on {
         controls = controls.push(heading("Keep for", 14));
         if writable {
-            controls = controls.push(pick_list(
+            controls = controls.push(keyboard_pick_list(
                 WindowChoice::ALL.map(WindowChoice),
                 Some(WindowChoice(window)),
+                "",
                 move |selected| Message::Retention(change(selected.0)),
             ));
         } else {
@@ -192,11 +196,15 @@ impl Preferences {
     pub fn view(&self) -> Element<'_, Message> {
         let header = container(
             row![
-                heading("Settings", 21),
+                heading(if self.home_route_context() { "Recording settings" } else { "Settings" }, 21),
                 space().width(Fill),
                  crate::workspace::named_action_button(
                      SETTINGS_CLOSE_ID,
-                     crate::workspace::standard_button_widget("Close", crate::workspace::Look::Command, false),
+                      crate::workspace::standard_button_widget(
+                          if self.return_to_guide { "Back to guide" } else { "Close" },
+                          crate::workspace::Look::Command,
+                          false,
+                      ),
                      Some(Message::Close),
                 )
             ]
@@ -248,7 +256,10 @@ impl Preferences {
             if !compact {
                 content = content.push(glyph(section));
             }
-            content = content.push(heading(label, if compact { 13 } else { 14 }));
+            let title = if selected { format!("✓ {label}") } else { label.to_owned() };
+            content = content.push(text(title)
+                .size(if compact { 13 } else { 14 })
+                .wrapping(text::Wrapping::WordOrGlyph));
             navigation = navigation.push(crate::workspace::action_button(
                 button(content)
                     .width(Fill)
@@ -285,6 +296,9 @@ impl Preferences {
         }
         if let Some(error) = &self.error {
             feedback = feedback.push(hint(format!("Not saved: {error}")));
+        }
+        if self.service_sync_warning {
+            feedback = feedback.push(hint("Preferences are published. Their survival after a power failure could not be confirmed."));
         }
         if self.ui_draft.is_some() {
             feedback = feedback.push(card(
@@ -332,13 +346,21 @@ impl Preferences {
         });
         let content = scrollable(body.padding(if compact { 10 } else { 20 }))
             .id("settings-content-scroll");
+        // Navigation starts a new viewport. Background updates and explicit refreshes keep the same reader position.
+        let content = keyed_column([((self.section, self.home_route_context(), self.reviewed_log.is_some()), content.into())])
+            .width(Fill).height(Fill);
         let pane = container(content)
+            .id(SETTINGS_CONTENT_SCOPE)
             .width(Fill)
             .height(Fill)
             .style(|theme| {
                 paper(theme).background(pair(theme, color!(0xF1F5FB), color!(0x0E1727)))
             });
-        row![nav, pane].height(Fill).into()
+        if self.home_route_context() {
+            pane.into()
+        } else {
+            row![nav, pane].height(Fill).into()
+        }
     }
 
     fn about(&self) -> Pane<'_> {
@@ -364,19 +386,21 @@ impl Preferences {
     }
 
     fn general(&self) -> Pane<'_> {
-        let mut startup = iced::widget::checkbox(self.system_startup.unwrap_or_default())
-            .label("Start at system startup");
-        if self.system_startup.is_some() {
-            startup = startup.on_toggle(Message::StartAtSystemStartup);
-        }
+        let startup = keyboard_toggle(
+            self.system_startup.unwrap_or_default(),
+            "Start at system startup",
+            self.system_startup.is_some(),
+            Message::StartAtSystemStartup,
+        );
         column![
             card(
                 "Appearance",
                 column![
                     heading("Theme", 14),
-                    pick_list(
+                    keyboard_pick_list(
                         [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark],
                         Some(self.ui_choice().appearance),
+                        "",
                         Message::Theme
                     ),
                     hint("System follows your device’s light or dark appearance.")
@@ -420,7 +444,11 @@ impl Preferences {
                     self.cue_control(utterlane_controller::service::capture_preferences::CueKind::Completed),
                     hint("Use short PCM WAV files under 0.2 seconds. Cues are skipped while recording computer playback.")
                 ].spacing(10)
-            )
+            ),
+            card("Getting started", column![
+                hint("Return to the setup guide for recording, model setup or file transcription."),
+                action("Open getting started guide", Message::OpenGuide, true),
+            ]),
         ]
         .spacing(12)
         .into()
@@ -428,20 +456,17 @@ impl Preferences {
 
     fn floating(&self) -> Pane<'_> {
         let controls = column![
-            iced::widget::checkbox(self.ui_choice().open_hud_at_launch)
-                .label("Open HUD at app launch")
-                .on_toggle(Message::OpenHudAtLaunch),
-            iced::widget::checkbox(self.collapse_hud())
-                .label("Collapse idle HUD to a green dot")
-                .on_toggle(Message::CollapseHud),
+            keyboard_toggle(self.ui_choice().open_hud_at_launch, "Open HUD at app launch", true, Message::OpenHudAtLaunch),
+            keyboard_toggle(self.collapse_hud(), "Collapse idle HUD to a green dot", true, Message::CollapseHud),
         ];
         card(
             "HUD appearance",
             controls
                 .push(heading("HUD scale", 14))
-                .push(pick_list(
+                .push(keyboard_pick_list(
                     storage::SCALES.map(Percent),
                     Some(Percent(self.ui_choice().hud_percent)),
+                    "",
                     |scale| Message::HudScale(scale.0)
                 ))
                 .push(hint(
@@ -569,6 +594,7 @@ impl Preferences {
             "Choose local speaker model…", Message::PickSpeakerModel, self.model_controls_enabled(),
         ));
         column![
+            self.model_setup_status(),
             card("Speech models", speech),
             card("Multi-speaker diarization", speaker),
             card(
@@ -639,7 +665,27 @@ impl Preferences {
     }
 
     fn model_controls_enabled(&self) -> bool {
-        self.writable == Some(true) && !self.model_busy
+        self.writable == Some(true) && !self.model_selection_busy()
+    }
+
+    fn model_setup_status(&self) -> Pane<'_> {
+        let label = match self.model_stage {
+            None => return space().height(0).into(),
+            Some(TransferStage::Preparing) => "Preparing local model setup…",
+            Some(TransferStage::Transferring) => {
+                if let Some((bytes, total)) = self.model_bytes {
+                    return hint(format!("Transferring model · {} of {}", model_size(bytes), model_size(total)));
+                }
+                "Transferring model…"
+            }
+            Some(TransferStage::Verifying) => "Verifying the model file…",
+            Some(TransferStage::CheckingCompatibility) => "Checking the selection with the local CrispASR configuration…",
+            Some(TransferStage::AwaitingDownload) => "No verified local copy. Download confirmation is required.",
+            Some(TransferStage::Selected) => "Selection saved for future work.",
+            Some(TransferStage::Canceled) => "Model setup canceled before transfer.",
+            Some(TransferStage::Failed) => "Setup failed. The previous selection is unchanged.",
+        };
+        hint(label)
     }
 
     fn engine(&self) -> Pane<'_> {
@@ -672,6 +718,9 @@ impl Preferences {
                 "This build has no bundled CrispASR. Choose a trusted external executable to enable recognition."
             }
             Some(true) if self.model.is_none() => "Choose a speech model in Models.",
+            Some(true) if self.speech_pair_checked => {
+                "Compatibility checked for the saved engine and model. The decoder loads when needed."
+            }
             Some(true) => "An engine and speech model are selected. The decoder loads when needed.",
         };
         let path = self
@@ -685,6 +734,7 @@ impl Preferences {
             "Local CrispASR engine",
             column![
                 hint(selection),
+                self.model_setup_status(),
                 hint("The bundled resident decoder can reuse one loaded model for live speech. Parallel imports use separate workers."),
                 heading("Executable", 14),
                 text(path).size(14),
@@ -700,11 +750,11 @@ impl Preferences {
                 heading("CrispASR processors per decode", 14),
                 self.speech_resource_control(false),
                 hint("Auto uses CrispASR’s defaults. More than one processor uses CrispASR’s CLI and may load additional model copies; this is separate from parallel file jobs."),
-                heading("Live recognition", 14),
-                hint(if self.live_status.is_empty() {
-                    "No live decoder status reported."
-                } else {
-                    &self.live_status
+                heading("Active take decoder", 14),
+                hint(match (self.capture_open, self.live_status.is_empty()) {
+                    (false, _) => "No active take. A saved selection does not indicate a loaded decoder.",
+                    (true, true) => "Waiting for the active take’s decoder status.",
+                    (true, false) => &self.live_status,
                 }),
                 action(
                     "Open model selection",
@@ -720,9 +770,10 @@ impl Preferences {
         let editable = self.editable_capture && self.writable == Some(true);
         let mut modes = column![heading("Current capture mode", 14)];
         if editable {
-            modes = modes.push(pick_list(
+            modes = modes.push(keyboard_pick_list(
                 MODES,
                 MODES.iter().copied().find(|m| *m == self.mode),
+                "",
                 |value| Message::Mode(value.into()),
             ));
         } else {
@@ -776,43 +827,53 @@ impl Preferences {
 
     fn vocabulary(&self) -> Pane<'_> {
         let writable = self.writable == Some(true);
+        let pending = self.correction_pending.is_some();
+        let has_draft = self.has_correction_draft();
         let mut rules = column![hint(
             "Use corrections for names or phrases in future transcriptions. Existing History entries are unchanged."
         )];
         if self.words.is_empty() && writable {
             rules = rules.push(hint("No saved corrections."));
         }
-        for (heard, written) in &self.words {
+        for rule @ (heard, written) in &self.words {
             rules = rules.push(
-                row![
-                    text(format!("{heard} → {written}")).size(14).width(Fill),
-                    action("Remove", Message::RemoveCorrection(heard.clone()), writable)
-                ]
-                .align_y(Alignment::Center)
-                .spacing(8),
+                column![
+                    text(format!("{heard} → {written}")).size(14).width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    row![
+                        action("Edit", Message::EditCorrection(rule.clone()), writable && !pending && !has_draft),
+                        action("Remove", Message::RemoveCorrection(heard.clone()), writable && !pending
+                            && self.correction_original.as_ref() != Some(rule)),
+                    ].spacing(8).wrap(),
+                ].spacing(4),
             );
+        }
+        let correction_field = |label, id, value, message: fn(String) -> Message, placeholder| column![
+            heading(label, 14),
+            text_input(placeholder, value)
+                .id(id)
+                .size(14)
+                .padding([8, 10])
+                .on_input_maybe(writable.then_some(message))
+                .on_submit_maybe((writable && !pending).then_some(Message::SaveCorrection)),
+        ].spacing(5);
+        let mut editor = column![
+            correction_field("When a transcript says", CORRECTION_HEARD, &self.heard, Message::Heard, "Example: utter lane"),
+            correction_field("Write it as", CORRECTION_WRITTEN, &self.written, Message::Written, "Example: Utterlane"),
+            row![
+                // Keep the focused Save control mounted and operable for traversal. The state machine ignores duplicate submits while a save is pending.
+                action(if pending { "Saving…" } else { "Save correction" }, Message::SaveCorrection, writable),
+                action("Clear draft", Message::CancelCorrection, has_draft && !pending),
+            ].spacing(8).wrap(),
+        ];
+        if let Some(error) = &self.correction_error {
+            editor = editor.push(hint(error.as_str()));
         }
         column![
             card("Personal corrections", rules),
             card(
-                "Add correction",
-                column![
-                    field(
-                        "When a transcript says",
-                        &self.heard,
-                        Message::Heard,
-                        writable,
-                        "Example: utter lane"
-                    ),
-                    field(
-                        "Write it as",
-                        &self.written,
-                        Message::Written,
-                        writable,
-                        "Example: Utterlane"
-                    ),
-                    action("Save correction", Message::SaveCorrection, writable)
-                ]
+                if self.correction_original.is_some() { "Edit correction" } else { "Add correction" },
+                editor,
             ),
             card(
                 "Try a sample phrase",
@@ -859,9 +920,10 @@ impl Preferences {
                 hint(format!("Saved policy · Text: {} · Audio: {audio_description}", summarize(saved.text))),
                 history_asset("Keep transcripts in History", editor.text, editor.text_window, writable, RetentionMessage::Text, RetentionMessage::TextWindow),
                 history_asset("Keep audio from live recordings", editor.audio, editor.audio_window, writable, RetentionMessage::Audio, RetentionMessage::AudioWindow),
-                iced::widget::checkbox(editor.compress)
-                    .label("Compress retained live audio (M4A / AAC-LC)")
-                    .on_toggle_maybe(edit_compression.then_some(|on| Message::Retention(RetentionMessage::Compress(on)))),
+                keyboard_toggle(
+                    editor.compress, "Compress retained live audio (M4A / AAC-LC)", edit_compression,
+                    |on| Message::Retention(RetentionMessage::Compress(on)),
+                ),
                 hint(if editor.can_compress {
                     "New recordings only. The audio retention window starts at Stop. Capture uses lossless WAV, which History keeps if compression fails."
                 } else {

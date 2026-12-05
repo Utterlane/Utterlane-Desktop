@@ -188,13 +188,16 @@ fn import_custom(
     mut progress: impl FnMut(Progress),
 ) -> io::Result<AcquiredModel> {
     let source = local_file(source)?;
-    progress(Progress::Verifying);
-    local_asr::validate_model_file(&source).map_err(io::Error::other)?;
     if matches!(storage, Storage::Reference) {
+        progress(Progress::Verifying);
+        local_asr::validate_model_file(&source).map_err(io::Error::other)?;
         return Ok(AcquiredModel::Speech(source));
     }
+    // A header check before copying can reject a bad source without transferring it. The verification stage belongs to the actual selected file.
+    local_asr::validate_model_file(&source).map_err(io::Error::other)?;
     let dir = ensure_model_dir(root)?;
     if source.parent() == Some(dir.as_path()) {
+        progress(Progress::Verifying);
         return Ok(AcquiredModel::Speech(source));
     }
     let mut options = File::options();

@@ -90,6 +90,12 @@ The maintainer's Windows A/B isolated another cause: the same preview stuttered 
 
 The [Windows W4 check](TODO.md#w4--linux-x11-hud-adapter) initially returned the pre-W4 tests from a shared target; scoped profile changes avoided that collision. Keep writable targets outside disposable checkouts and isolate each worktree and build configuration with the [batch wrapper](docs/build-scratch.md). For acceptance, match the checkout and receipt to the exact executable hash and the expected new tests; a successful Cargo exit alone does not establish that the candidate ran.
 
+On Windows, the default scratch root can put intermediate MSVC link inputs past 260 characters, even when the file exists. Batch 4 reproduced `LNK1104` on existing paths of 265 and 283 characters. Retry with the wrapper's `--scratch` option and a short local root outside the checkout; keep admission, lane isolation, and `--locked --offline`. Verify the original invocation links and runs in the shorter lane.
+
+## Inserting an Iced notice can invalidate the next widget's state
+
+Iced 0.14's keyed column can hand a newly inserted notice the tree state of the following workspace body. This can panic during text layout or lose the user's focus. Give the notice a fixed slot with a zero-height placeholder when absent, and reset the document scroll explicitly on navigation. Verify by inserting a notice into a laid-out, focused Guide, reconciling the same widget tree and confirming that its heading is still focused.
+
 ## Antivirus can quarantine a locally built build script
 
 **Symptom.** A build script or artifact named `build.exe`, or Cargo's `build-script-build.exe`, is flagged, quarantined, or becomes inaccessible; a build reports access denied, or a file that existed disappears.

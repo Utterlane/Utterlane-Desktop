@@ -25,10 +25,12 @@ fn diagnostics_report_excludes_private_event_payloads_and_keeps_the_reviewed_sna
         panic!("expected a reviewed report")
     };
     assert!(first.contains("Import #1") && first.contains("ERROR") && !first.contains("Private"));
-    prefs.record_transfer(TransferStage::Transferring);
-    prefs.record_transfer(TransferStage::Transferring);
-    prefs.record_transfer(TransferStage::Verifying);
-    prefs.record_transfer(TransferStage::Completed);
+    prefs.record_transfer(TransferStage::Preparing);
+    prefs.record_model_progress(crate::models::Progress::Transferring { bytes: 1, total: 3 });
+    prefs.record_model_progress(crate::models::Progress::Transferring { bytes: 3, total: 3 });
+    prefs.record_model_progress(crate::models::Progress::Verifying);
+    prefs.record_transfer(TransferStage::CheckingCompatibility);
+    prefs.record_transfer(TransferStage::Selected);
     prefs
         .update(
             Message::ReadDiagnostics(text_editor::Action::Edit(text_editor::Edit::Paste(
@@ -64,7 +66,8 @@ fn diagnostics_report_excludes_private_event_payloads_and_keeps_the_reviewed_sna
         panic!("expected refreshed report")
     };
     assert_eq!(latest.matches("Transferring model").count(), 1);
-    assert!(latest.contains("Verifying model") && latest.contains("Model setup completed"));
+    assert!(latest.contains("Verifying model") && latest.contains("Selection saved"));
+    assert!(latest.contains("Checking speech compatibility"));
     prefs.show(Section::General);
     assert!(
         prefs
@@ -255,22 +258,41 @@ fn duplicate_correction_stays_in_editor_and_late_ack_never_clears_newer_typing()
         .unwrap();
     assert!(matches!(
         prefs.update(Message::SaveCorrection, root).unwrap(),
-        Effect::Request(Request::Vocabulary(_, _))
+        Effect::Request(Request::SaveCorrection { submission: 1, original: None, .. })
     ));
     prefs
         .update(Message::Written("Newer typing".into()), root)
         .unwrap();
-    prefs.observe(&Update::ClearDraft(
-        "new phrase".into(),
-        "Something else".into(),
-    ));
+    prefs.observe(&options(true, &[("utter lane", "Utterlane"), ("new phrase", "Something else")]));
+    prefs.observe(&Update::CorrectionSaved { submission: 1, applied: true });
     assert_eq!(prefs.written, "Newer typing");
     prefs.update(Message::SaveCorrection, root).unwrap();
-    prefs.observe(&Update::ClearDraft(
-        "new phrase".into(),
-        "Newer typing".into(),
-    ));
+    prefs.observe(&Update::CorrectionSaved { submission: 2, applied: true });
     assert!(prefs.heard.is_empty() && prefs.written.is_empty());
+}
+
+#[test]
+fn rejected_replace_keeps_the_original_identity_and_draft() {
+    let root = Path::new(".");
+    let mut prefs = Preferences::default();
+    prefs.observe(&options(true, &[("old name", "Original"), ("other", "Other")]));
+    let original = ("old name".to_owned(), "Original".to_owned());
+    prefs.update(Message::EditCorrection(original.clone()), root).unwrap();
+    prefs.update(Message::Heard("OTHER".into()), root).unwrap();
+    assert!(prefs.update(Message::SaveCorrection, root).is_err());
+    assert_eq!(prefs.correction_focus, Some(view::CORRECTION_HEARD));
+    prefs.update(Message::Heard("new name".into()), root).unwrap();
+    assert!(matches!(
+        prefs.update(Message::SaveCorrection, root).unwrap(),
+        Effect::Request(Request::SaveCorrection { original: Some(rule), heard, submission: 1, .. })
+            if rule == original && heard == "new name"
+    ));
+    assert_eq!(prefs.correction_focus, None, "submission must leave the current focus alone");
+    prefs.observe(&Update::CorrectionSaved { submission: 1, applied: false });
+    assert_eq!(prefs.correction_original, Some(original));
+    assert_eq!(prefs.heard, "new name");
+    assert_eq!(prefs.written, "Original");
+    assert!(prefs.correction_error.is_some());
 }
 
 #[test]
@@ -579,7 +601,7 @@ fn only_explicit_catalog_actions_request_a_transfer_and_speaker_selection_is_sep
         prefs
             .update(Message::Navigate(Section::Models), root)
             .unwrap(),
-        Effect::None
+        Effect::FocusSection
     ));
     assert!(matches!(
         prefs.update(Message::PickSpeakerModel, root).unwrap(),
@@ -614,12 +636,14 @@ fn model_setup_blocks_new_choices_until_the_controller_replies() {
     let root = Path::new(".");
     let mut prefs = Preferences::default();
     prefs.observe(&options(true, &[]));
-    prefs.record_transfer(TransferStage::Started);
+    prefs.record_transfer(TransferStage::Preparing);
     for action in [Message::PickModel, Message::PickEngine, Message::UseBundledEngine] {
         assert!(matches!(prefs.update(action, root).unwrap(), Effect::None));
     }
+    prefs.record_transfer(TransferStage::CheckingCompatibility);
     prefs.observe(&Update::SpeechModelSelectionFinished { applied: false });
-    prefs.record_transfer(TransferStage::Verifying); // A queued local status must not relock the controls.
+    prefs.record_model_progress(crate::models::Progress::Verifying); // A queued local status must not relock the controls or hide the result.
+    assert_eq!(prefs.model_stage, Some(TransferStage::Failed));
     assert!(matches!(prefs.update(Message::PickModel, root).unwrap(), Effect::PickModel));
     assert!(matches!(prefs.update(Message::PickEngine, root).unwrap(), Effect::PickEngine));
 }
