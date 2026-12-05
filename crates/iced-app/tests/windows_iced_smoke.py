@@ -121,9 +121,9 @@ def drive(name, pid, phase, directory, ocr):
     probe = phase == "probe"
     title = PROBE_TITLE if probe else HOME
     hwnd = d.window(title)
-    if phase.endswith("-batch4"):
-        return check_batch_four(d, hwnd, directory, phase.removesuffix("-batch4"))
     try:
+        if phase.endswith("-batch4"):
+            return check_batch_four(d, hwnd, directory, phase.removesuffix("-batch4"))
         if probe:
             seen = d.observe(hwnd, title, "probe-before", "light", ["Private probe"])
             d.click(hwnd, title, seen["Private probe"])
@@ -193,7 +193,8 @@ def drive(name, pid, phase, directory, ocr):
         ])
         # A compact radio row has less vertical padding than the ordinary action buttons.
         d.keyboard_activate(settings, SETTINGS, seen["Parakeet Ultra"], phase, "choose-catalog-model", min_ring_distance=5)
-        d.observe(settings, SETTINGS, "models-download-confirmation", phase, ["Download model?", "Parakeet Ultra", "674 MB", "Cancel"])
+        d.observe(settings, SETTINGS, "models-download-confirmation", phase, ["Download model?", "Parakeet Ultra", "674 MB", "Cancel"],
+                  dimmed=True)
         d.escape(settings, SETTINGS)
         d.observe(settings, SETTINGS, "models-after-cancel", phase, ["Speech models", "No speech model selected", "Choose custom speech model"])
         if (directory / "workspace/models").exists():
@@ -202,6 +203,10 @@ def drive(name, pid, phase, directory, ocr):
         d.observe(hwnd, HOME, "home-return", phase, evidence)
     finally:
         if win32gui.IsWindow(hwnd):
+            if phase.endswith("-batch4"):
+                title = win32gui.GetWindowText(hwnd)
+                if title not in {HOME, "Utterlane · Imports", "Utterlane · Statistics", "Utterlane · Guide"}:
+                    raise RuntimeError(f"Unexpected Batch 4 close target: {title!r}")
             d.post(hwnd, title, wc.WM_CLOSE)
             print(f"POST WM_CLOSE pid={pid} hwnd={hwnd}", flush=True)
         try:
@@ -333,7 +338,8 @@ def check_quit(d, home, theme):
     quit_button = [(round(194 * dpi), y)]
     if not 0 < quit_button[0][0] - x < 125 * dpi:
         raise RuntimeError("Quit icon would not be immediately right of Local workspace")
-    focused = d.keyboard_activate(home, HOME, quit_button, theme, "sidebar-logoff", half_width=4)
+    ink = (21, 38, 63) if theme == "light" else (233, 239, 252)
+    focused = d.keyboard_activate(home, HOME, quit_button, theme, "sidebar-logoff", half_width=4, glyph_ink=ink)
     quit_x, quit_y = quit_button[0]
     margin = round(26 * dpi)
     icon_box = (quit_x - margin, quit_y - margin, quit_x + margin, quit_y + margin)
@@ -449,14 +455,18 @@ def check_hud_motion(d, theme, directory):
         pre_reveal = watch_resize(lambda w: w >= expanded_px, "pre-reveal")
 
     collapsed = watch_resize(lambda w: w == dot_px, "collapse")
-    dot = d.capture(hud, HUD)
-    dot.save(directory / "dot.png")
+    def painted_dot():
+        # HWND resize and Tiny-Skia presentation are separate; wait for the dot frame after checking the resize timing.
+        image = d.capture(hud, HUD)
+        image.save(directory / "dot.png")
+        centre = image.getpixel((image.width // 2, image.height // 2))[:3]
+        if image.width == dot_px and all(abs(actual - expected) <= 3 for actual, expected in zip(centre, (0x23, 0x87, 0x63))):
+            return image
+
+    dot = until("The collapsed HUD did not paint its idle green dot", painted_dot, timeout=3)
     # The idle dot is #238763. Sample the fill at the client centre so the native colour is
     # witnessed independently of OCR and of the test-only preference seed.
     centre = dot.getpixel((dot.width // 2, dot.height // 2))[:3]
-    assert all(abs(actual - expected) <= 3 for actual, expected in zip(centre, (0x23, 0x87, 0x63))), (
-        "idle dot colour", theme, centre
-    )
     # The window is on a non-input desktop; its true pointer cannot enter or hold a pressed input. Use the existing keyboard reveal for the native animation witness.
     d.key(hud, HUD, wc.VK_TAB)
     expanded = watch_resize(lambda w: w >= expanded_px, "reveal")
@@ -519,7 +529,8 @@ def run_phase(exe, ocr, desktop, scratch, phase):
             "keep_audio": True, "audio_retention": "SevenDays",
         }
         if phase.endswith("-batch4"):
-            settings.update(keep_history=False, keep_audio=False, auto_hud=False, start_cue=False)
+            settings.update(keep_history=False, keep_audio=False, auto_hud=False, start_cue=False,
+                            microphone="QA unavailable " + uuid.uuid4().hex[:8])
         if phase.endswith("-typing-disable"):
             settings["stream_typing"] = True
         if phase.endswith("-normalize-disable"):
@@ -587,6 +598,11 @@ def run_phase(exe, ocr, desktop, scratch, phase):
     if phase.endswith(("-setup", "-hud-motion", "-batch4")):
         if list(data.glob("capture-*")) or any((data / "transcription-jobs").glob("*/job.json")):
             raise RuntimeError("Blocked recording produced a capture journal or speech job")
+        if phase.endswith("-batch4") and (
+            json.loads((data / "settings.json").read_text(encoding="utf-8")).get("model")
+            or any(p.is_file() for p in (data / "models").rglob("*"))
+        ):
+            raise RuntimeError("Declining model setup changed the speech selection or created model files")
         print("No capture journal or speech job was created", flush=True)
     elif "-recovery-" in phase:
         journal = data / f"capture-{TAKE}.ulc"
@@ -626,7 +642,7 @@ def main():
     journey.add_argument("--storage-retention", action="store_true", help="verify the qualified M4A option and default WAV policy in both themes")
     journey.add_argument("--quit", action="store_true", help="verify the sidebar quit prompt, cancellation and confirmed exit in both themes")
     journey.add_argument("--hud-motion", action="store_true", help="verify native HUD collapse and keyboard reveal in both themes with the retired animation preference at either value; records but does not change the host animation policy")
-    journey.add_argument("--batch4", action="store_true", help="witness the Workspace skip, Statistics, guide, breakpoints and private-window UIA tree in both themes")
+    journey.add_argument("--batch4", action="store_true", help="verify keyboard workspace skip, Statistics, guide-to-Models return, pre-transfer cancellation and breakpoints in both themes")
     journey.add_argument("--stream-typing", action="store_true", help="verify that the live-typing option starts off and can be toggled in both themes")
     journey.add_argument("--advanced-normalization", action="store_true", help="verify the Advanced normalization control in both themes")
     args = parser.parse_args()

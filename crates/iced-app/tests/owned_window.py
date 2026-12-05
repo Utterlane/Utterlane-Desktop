@@ -122,9 +122,12 @@ class Driver:
         finally:
             gui.ReleaseDC(hwnd, source)
 
-    def observe(self, hwnd, title, stage, theme, labels, *, stable=False):
+    def observe(self, hwnd, title, stage, theme, labels, *, stable=False, text_region=None, dimmed=False):
         path = self.artifacts / stage
         theme_bg = (241, 245, 251) if theme == "light" else (14, 23, 39)
+        if dimmed:
+            # The Settings confirmation dims its parent with a 38% black scrim.
+            theme_bg = tuple(round(channel * 0.62) for channel in theme_bg)
         last = None
         missing = list(labels)
 
@@ -143,7 +146,8 @@ class Driver:
             if background < 192:
                 missing = [f"{theme} client background ({background}/19200 sample pixels)"]
                 return None
-            original_gray = ImageOps.grayscale(image)
+            source = image if text_region is None else image.crop(text_region)
+            original_gray = ImageOps.grayscale(source)
             gray = original_gray
             if theme == "dark":
                 gray = ImageOps.invert(gray)
@@ -156,10 +160,17 @@ class Driver:
             if theme == "dark":
                 # Preserve both polarities of mixed-contrast dark windows: a primary button has dark ink, while outlined commands have light ink.
                 modes += ("native-polarity", "light-ink")
-            for mode in modes:
+            for mode in (("label-region",) if text_region is not None else modes):
                 segmentation = {"button-ink": "11", "native-polarity": "3", "light-ink": "11", "unscaled": "12"}.get(mode, mode)
                 scale = 2
-                if mode == "button-ink":
+                if mode == "label-region":
+                    scale, segmentation = 1, "7"
+                    ink = original_gray
+                    if ink.resize((1, 1), Image.Resampling.BOX).getpixel((0, 0)) < 128:
+                        ink = ImageOps.invert(ink)
+                    stream = io.BytesIO()
+                    ImageOps.expand(ink, border=12, fill=255).save(stream, format="PNG")
+                elif mode == "button-ink":
                     # A colored button's text can disappear into the panel in grayscale. Keep the actual theme's button ink and OCR the same pixels at the same scale.
                     ink = (255, 255, 255) if theme == "light" else (8, 41, 87)
                     red, green, blue = [band.point(lambda n, target=color: 255 if abs(n - target) <= 8 else 0)
@@ -183,7 +194,12 @@ class Driver:
                 tsv = run.stdout.decode("utf-8")
                 path.with_suffix(f".psm{mode}.tsv").write_text(tsv, encoding="utf-8", newline="")
                 rows = [r for r in csv.DictReader(io.StringIO(tsv), delimiter="\t", quoting=csv.QUOTE_NONE) if r["level"] == "5" and r["text"].strip()]
-                matches.update((label, locate(rows, label, image.width, scale)) for label in missing)
+                for label in missing:
+                    hits = locate(rows, label, source.width + (24 if text_region else 0), scale)
+                    if text_region is not None:
+                        left, top, _, _ = text_region
+                        hits = [(x + left - 12, y + top - 12) for x, y in hits]
+                    matches[label] = hits
                 missing = [label for label in missing if not matches[label]]
                 if not missing:
                     break
@@ -231,9 +247,12 @@ class Driver:
         gui.PostMessage(hwnd, message, key, pos)
 
     def key(self, hwnd, title, key):
+        self.verify(hwnd, title)
         scan = win32api.MapVirtualKey(key, 0) << 16
-        self.post(hwnd, title, wc.WM_KEYDOWN, key, scan | 1)
-        self.post(hwnd, title, wc.WM_KEYUP, key, scan | 0xC0000001)
+        # A navigation key may change the title before its release is queued.
+        gui.PostMessage(hwnd, wc.WM_KEYDOWN, key, scan | 1)
+        if gui.IsWindow(hwnd) and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid:
+            gui.PostMessage(hwnd, wc.WM_KEYUP, key, scan | 0xC0000001)
 
     def escape(self, hwnd, title):
         self.key(hwnd, title, wc.VK_ESCAPE)
@@ -244,7 +263,8 @@ class Driver:
         self.post(hwnd, title, wc.WM_KEYDOWN, wc.VK_ESCAPE, scan | 1)
         until("Escape did not close Settings", lambda: not gui.IsWindow(hwnd))
 
-    def keyboard_activate(self, hwnd, title, hits, theme, stage, *, default_focus=False, half_width=12, min_ring_distance=9):
+    def keyboard_activate(self, hwnd, title, hits, theme, stage, *, default_focus=False, wait_for_focus=False,
+                          half_width=12, min_ring_distance=9, glyph_ink=None):
         """Press Enter only when both horizontal edges of a visible focus ring bracket the OCR-verified control text."""
         if len(hits) != 1 or self.observation is None or self.observation[:2] != (hwnd, title):
             raise RuntimeError("Keyboard target lacks a unique current observation")
@@ -278,10 +298,18 @@ class Driver:
                     (above if distance < 0 else below).add(ink)
             return bool(above & below)
         deadline = time.monotonic() + 20
-        for count in ([0] if default_focus else range(1, 31)):
+        for count in ([0] if default_focus or wait_for_focus else range(1, 31)):
             if time.monotonic() >= deadline:
                 break
-            if default_focus:
+            if wait_for_focus:
+                try:
+                    def focused_frame():
+                        image = self.capture(hwnd, title)
+                        return image if ring(image) else None
+                    after = until(f"Waiting for the UI to focus {stage}", focused_frame, timeout=5)
+                except TimeoutError:
+                    break
+            elif default_focus:
                 after = self.capture(hwnd, title)
             else:
                 self.key(hwnd, title, wc.VK_TAB)
@@ -301,7 +329,17 @@ class Driver:
                     raise RuntimeError("Keyboard focus changed before activation; Enter not sent")
                 label_half_width = min(24, round(half_width * dpi))
                 box = (x - label_half_width, y - 8, x + label_half_width, y + 8)
-                if confirmed.crop(box).tobytes() != self.observation[2].crop(box).tobytes():
+                previous = self.observation[2].crop(box)
+                current = confirmed.crop(box)
+                if glyph_ink is None:
+                    same_target = current.tobytes() == previous.tobytes()
+                else:
+                    # The Quit icon retains its ink when keyboard focus tints the whole button background.
+                    shape = lambda image: [pixel == glyph_ink for pixel in image.getdata()]
+                    reference = shape(previous)
+                    same_target = any(reference) and shape(current) == reference
+                if not same_target:
+                    confirmed.save(self.artifacts / f"{stage}-changed.png")
                     raise RuntimeError("Keyboard target label changed after observation")
                 confirmed.save(self.artifacts / f"{stage}-focused.png")
                 print(f"FOCUS pid={self.pid} hwnd={hwnd} tabs={count} target=({x},{y})", flush=True)
