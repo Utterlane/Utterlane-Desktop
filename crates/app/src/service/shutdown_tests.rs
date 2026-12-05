@@ -204,6 +204,53 @@ fn manual_labels_cancel_on_quit_preserve_plain_and_can_retry() {
 }
 
 #[test]
+fn fresh_import_label_request_survives_quit_before_recognition_finishes() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().canonicalize().unwrap();
+    let (selection, _owner) = synthetic_selection(&root);
+    let settings = Settings {
+        engine: Some(selection.executable.clone()),
+        model: Some(selection.model.clone()),
+        ..Settings::default()
+    };
+    settings.save(&root).unwrap();
+    let policy = settings.retention_policy();
+    let source = root.join("original.wav");
+    let audio = include_bytes!("../../../desktop/tests/fixtures/jfk-inaugural-1961-ask-what.wav");
+    fs::write(&source, audio).unwrap();
+    let store = JobStore::open(&root).unwrap();
+    let old = store.enqueue_file_with_retention(&source, &selection, policy).unwrap();
+    let previous = transcription::JobResult { raw: "Earlier words".into(), corrected: "Earlier words".into(), recovery_warning: None };
+    retention::publish_result(&root, &old.id, policy, history::now(), &previous).unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let (ui, events) = mpsc::channel();
+    let sender = tx.clone();
+    let workspace = AppData::open(&root).unwrap();
+    let controller = thread::spawn(move || {
+        run_with_platform(workspace, rx, sender, ui, || Ok(vec![]), || Ok(vec![]), |_| panic!("clipboard"))
+    });
+    let speaker = root.join("speaker.gguf");
+    tx.send(Request::SpeakerModel(Some(speaker.clone()))).unwrap();
+    tx.send(Request::LabelSpeakers(old.id.clone())).unwrap();
+    wait_for_workspace(&events, "fresh import queued", |event| {
+        matches!(event, Update::SpeakerLabelingFinished { id, error: None } if id == &old.id)
+    }).unwrap();
+    let child = started_child(&selection.model, Some(&events)).unwrap();
+    tx.send(Request::Quit).unwrap();
+    controller.join().unwrap();
+    assert_child_terminated(&child, &selection.model);
+
+    let reopened = JobStore::open(&root).unwrap();
+    let fresh = reopened.list().unwrap().into_iter().find(|job| job.id != old.id).unwrap();
+    assert_eq!(fresh.source, old.source);
+    assert_eq!(reopened.import_relabel_model(&fresh.id).unwrap(), Some(speaker));
+    assert!(reopened.result(&fresh.id).unwrap().is_none());
+    assert_eq!(reopened.result(&old.id).unwrap(), Some(previous));
+    assert_eq!(fs::read(source).unwrap(), audio);
+}
+
+#[test]
 fn quit_reaps_delayed_engine_and_leaves_current_and_queued_journals_pending() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

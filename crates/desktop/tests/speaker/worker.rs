@@ -121,9 +121,11 @@ fn import_without_timing_relabels_a_fresh_result_instead_of_the_old_words() {
     let old_text = JobResult { raw: "Earlier words".into(), corrected: "Earlier words".into(), recovery_warning: None };
     retention::publish_result(&root, &old.id, policy, unix_now().unwrap(), &old_text).unwrap();
 
-    let fresh = store.enqueue_import_relabel(&old.id, Some(&selection), policy).unwrap().unwrap();
+    let fresh = store.enqueue_import_relabel(&old.id, Some(&selection), policy, &selection.model).unwrap().unwrap();
     assert_ne!(fresh.id, old.id);
     assert_eq!(fresh.source, old.source);
+    let store = JobStore::open(&root).unwrap();
+    assert_eq!(store.import_relabel_model(&fresh.id).unwrap(), Some(selection.model.clone()));
     assert!(store.result(&fresh.id).unwrap().is_none());
     let result = store.run_with_retention(&fresh.id, &Vocabulary::new(&[]).unwrap(), policy).unwrap();
     assert_eq!(result.raw, "Bonjour. 世界。");
@@ -136,7 +138,7 @@ fn import_without_timing_relabels_a_fresh_result_instead_of_the_old_words() {
     let backup = root.join("prior-original.wav");
     fs::rename(&audio, &backup).unwrap();
     fs::copy(&backup, &audio).unwrap();
-    assert!(store.enqueue_import_relabel(&old.id, Some(&selection), policy).is_err());
+    assert!(store.enqueue_import_relabel(&old.id, Some(&selection), policy, &selection.model).is_err());
     assert_eq!(store.result(&old.id).unwrap(), Some(old_text));
 }
 

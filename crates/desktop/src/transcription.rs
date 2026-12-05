@@ -135,6 +135,8 @@ struct Manifest {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     import_cancelled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    relabel_speaker_model: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     primary_timing: Option<RecordedTiming>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     playback_tracks: Vec<PlaybackTrack>,
@@ -710,7 +712,7 @@ impl JobStore {
 
     pub fn enqueue_file(&self, path: &Path, selection: &EngineSelection) -> io::Result<Job> {
         let original = ImportReference::inspect(checked_path(path)?)?;
-        self.enqueue_file_inner(original, selection, None)
+        self.enqueue_file_inner(original, selection, None, None)
     }
 
     pub fn enqueue_file_with_retention(
@@ -721,7 +723,7 @@ impl JobStore {
     ) -> io::Result<Job> {
         policy.validate()?;
         let original = ImportReference::inspect(checked_path(path)?)?;
-        self.enqueue_file_inner(original, selection, Some(policy.for_import()))
+        self.enqueue_file_inner(original, selection, Some(policy.for_import()), None)
     }
 
     /// A later open can confirm the probe's identity, but may never nominate a new original.
@@ -733,7 +735,7 @@ impl JobStore {
     ) -> io::Result<Job> {
         policy.validate()?;
         let _verified = original.open_verified()?;
-        self.enqueue_file_inner(original.clone(), selection, Some(policy.for_import()))
+        self.enqueue_file_inner(original.clone(), selection, Some(policy.for_import()), None)
     }
 
     /// Explicit selection may resume a verified pending import, including a repairable legacy result. Damaged managed text is immutable: selecting its file starts a separate job.
@@ -781,6 +783,7 @@ impl JobStore {
         id: &str,
         selection: Option<&EngineSelection>,
         policy: RetentionPolicy,
+        speaker_model: &Path,
     ) -> io::Result<Option<Job>> {
         self.cancellation.check()?;
         let Some(mut original) = self.import_reference(id)? else {
@@ -810,7 +813,15 @@ impl JobStore {
             return Err(invalid("A freshly labeled import requires text retention."));
         }
         let selection = selection.ok_or_else(|| invalid("Select a speech model and engine to transcribe this audio again."))?;
-        self.enqueue_discovered_with_retention(&original, selection, policy).map(Some)
+        policy.validate()?;
+        let _verified = original.open_verified()?;
+        self.enqueue_file_inner(original.clone(), selection, Some(policy.for_import()), Some(speaker_model.to_path_buf())).map(Some)
+    }
+
+    pub fn import_relabel_model(&self, id: &str) -> io::Result<Option<PathBuf>> {
+        let dir = self.directory(id)?;
+        let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+        Ok(manifest.relabel_speaker_model)
     }
 
     fn enqueue_file_inner(
@@ -818,6 +829,7 @@ impl JobStore {
         original: ImportReference,
         selection: &EngineSelection,
         retention: Option<RetentionPolicy>,
+        relabel_speaker_model: Option<PathBuf>,
     ) -> io::Result<Job> {
         validate_selection(selection)?;
         let tmp = tempfile::Builder::new()
@@ -834,6 +846,7 @@ impl JobStore {
                 live_coverage: None,
                 import_version: original.version,
                 import_cancelled: false,
+                relabel_speaker_model,
                 source: JobSource::File(original.path),
                 selection: selection.clone(),
                 retention,
@@ -947,6 +960,7 @@ impl JobStore {
             retention,
             import_version: None,
             import_cancelled: false,
+            relabel_speaker_model: None,
         };
         match publish(&dir, "job.json", &manifest, false) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -1730,10 +1744,18 @@ impl JobStore {
         let dir = self.directory(id)?;
         let _lock = lock_worker(&dir, "speaker.lock")?;
         self.check_plain(id, plain)?;
-        let manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+        let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
         let artifact = MODEL_CATALOG.iter().find(|model| model.kind == ModelKind::Speaker)
             .ok_or_else(|| invalid("No verified speaker model is available in the catalog."))?;
-        self.cli_speaker_segments(id, &dir, &manifest, speaker_model, plain, artifact, None)
+        let pinned = match &manifest.source {
+            JobSource::Take(take) => Some((take, crate::live_speakers::SpeakerSource::read(&self.root, take)?)),
+            JobSource::File(_) => None,
+        };
+        let result = self.cli_speaker_segments(id, &dir, &manifest, speaker_model, plain, artifact, pinned.as_ref().map(|(_, source)| source))?;
+        if let Some((take, source)) = pinned {
+            source.check(&self.root, take)?;
+        }
+        Ok(result)
     }
 
     pub fn run_speaker_labels_with_live(

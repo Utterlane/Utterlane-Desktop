@@ -19,7 +19,7 @@ cmake --build <build-directory> --config Release --target utterlane-speaker-stre
 
 In the app bundle, stage `utterlane-speaker-stream` (`utterlane-speaker-stream.exe` on Windows) beside `crispasr`. No model weights are embedded.
 
-On Desktop, this speeds up new Meetings with speaker labeling and retained text enabled, when the speech worker can prove timed coverage. A matching speech worker can also provide word intervals from its finalized WAV decode; the speaker helper then reads the sealed journal independently of plain-text publication. The legacy labeling job remains available for existing transcripts, imports, and recordings without usable timing. The helper source is portable; the application currently has a native timed speech worker on Windows only.
+On Desktop, this serves new Meetings with automatic speaker labels and retained text enabled when the speech worker provides a verified word clock. A finalized WAV decode can also provide its own word intervals for speaker-only replay of the sealed journal. If an imported result has no usable timing, the label request starts a fresh import. Missing speaker evidence leaves plain text readable. The legacy CLI is an optional test oracle only.
 
 ## Protocol and witness
 

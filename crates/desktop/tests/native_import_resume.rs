@@ -215,7 +215,8 @@ fn fresh_native_import_relabels_from_scratch() -> io::Result<()> {
     let old = store.enqueue_file_with_retention(&source, &selection, policy)?;
     let prior = store.run_with_retention(&old.id, &words, policy)?;
     assert!(store.speaker_labels(&old.id, &prior)?.is_none());
-    let fresh = store.enqueue_import_relabel(&old.id, Some(&selection), policy)?
+    let model = input("UTTERLANE_TEST_SPEAKER_GGUF");
+    let fresh = store.enqueue_import_relabel(&old.id, Some(&selection), policy, &model)?
         .expect("an import without a word clock enqueues a separate result");
     assert_ne!(old.id, fresh.id);
     assert!(store.result(&fresh.id)?.is_none());
@@ -225,8 +226,7 @@ fn fresh_native_import_relabels_from_scratch() -> io::Result<()> {
     let raw = jobs.run_with_retention(&fresh.id, &words, policy)?;
     let recognition = start.elapsed();
     local_asr::resident::shutdown();
-    assert!(store.enqueue_import_relabel(&fresh.id, None, policy)?.is_none());
-    let model = input("UTTERLANE_TEST_SPEAKER_GGUF");
+    assert!(store.enqueue_import_relabel(&fresh.id, None, policy, &model)?.is_none());
     let start = Instant::now();
     let labels = store.run_speaker_labels(&fresh.id, &model, &raw)?;
     let elapsed = start.elapsed();

@@ -261,12 +261,24 @@ impl LiveSpeakerResult {
     }
 
     pub fn cancel(mut self) {
-        self.cancel.request();
+        self.request_cancel();
         // A non-cooperative Rust backend cannot be force-killed. It continues
         // to own the slot, but no caller waits for it.
         if let Some(worker) = self.worker.take().filter(|worker| worker.is_finished()) {
             let _ = worker.join();
         }
+    }
+
+    pub fn request_cancel(&self) {
+        self.cancel.request();
+    }
+
+    /// Only call after input is stopped on the shutdown path. Completion is
+    /// sent after the backend and its process have been dropped.
+    pub fn wait_for_shutdown(self, deadline: Instant) -> bool {
+        self.request_cancel();
+        self.result.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok()
+            || self.worker.as_ref().is_none_or(|worker| worker.is_finished())
     }
 
     pub(crate) fn wait(self, cancel: &Cancellation) -> io::Result<Vec<SpeakerSegment>> {
@@ -421,7 +433,15 @@ fn run(
     state: &WorkerState,
     timeout: Duration,
 ) -> io::Result<Vec<SpeakerSegment>> {
-    let _slot = speaker_slot()?;
+    let admission = Instant::now() + Duration::from_secs(1);
+    let _slot = loop {
+        cancel.check()?;
+        match speaker_slot() {
+            Ok(slot) => break slot,
+            Err(error) if Instant::now() >= admission => return Err(error),
+            Err(_) => thread::sleep(Duration::from_millis(10)),
+        }
+    };
     let (capabilities, mut stream) = state.call(timeout, || {
         let capabilities = factory.capabilities();
         if capabilities.delivery != Delivery::Streaming {
