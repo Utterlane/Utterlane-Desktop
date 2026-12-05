@@ -7,6 +7,7 @@ publish = false
 
 [features]
 controller-test-fixtures = []
+speaker-cli-oracle = []
 workspace-ui = []
 
 [dependencies]

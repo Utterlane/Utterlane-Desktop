@@ -811,7 +811,7 @@ pub(crate) fn run_with_platform(
         .chain(service.label_queue.drain(..).map(|(_, request)| request))
     {
         if let SpeakerRequest::Automatic { live: Some(live), .. } = request {
-            live.cancel_and_join();
+            live.cancel();
         }
     }
     for drain in service.saved_audio_drains.values() {
@@ -875,6 +875,8 @@ pub(crate) fn run_with_platform(
 
 enum SpeakerRequest {
     Automatic { model: PathBuf, live: Option<LiveSpeakerResult> },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    Manual(PathBuf),
     One,
 }
 
@@ -1172,6 +1174,8 @@ enum WorkerCompletion {
     Archive(String, history::ArchiveReport),
     Compressed(String, history::ArchiveReport),
     Speakers(String, io::Result<Vec<(u64, u64, Option<u8>, String)>>),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    ImportRelabel { previous: String, fresh: Job, model: PathBuf },
     Release(ReleaseKey, io::Result<Progress>),
     Sealed(ReleaseKey, io::Result<()>),
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -1984,11 +1988,11 @@ impl Service {
                 }
                 WorkerCompletion::Speakers(id, result) => {
                     self.speakers_running.remove(&id);
+                    if !self.catalog.get(&id).is_some_and(|job| job.one_speaker) {
+                        self.advance_release(&id, vec![Confirmation::SpeakersDone]);
+                    }
                     let error = match result {
                         Ok(segments) => {
-                            if !self.catalog.get(&id).is_some_and(|job| job.one_speaker) {
-                                self.advance_release(&id, vec![Confirmation::SpeakersDone]);
-                            }
                             if !segments.is_empty() {
                                 self.send(Update::SpeakerLabels { id: id.clone(), segments });
                             }
@@ -2002,6 +2006,22 @@ impl Service {
                     self.send(Update::SpeakerLabelingFinished { id, error });
                     #[cfg(not(any(test, feature = "workspace-ui")))]
                     if let Some(error) = error { self.notice(error); }
+                }
+                #[cfg(any(test, feature = "workspace-ui"))]
+                WorkerCompletion::ImportRelabel { previous, fresh, model } => {
+                    self.speakers_running.remove(&previous);
+                    let id = fresh.id.clone();
+                    let selection = fresh.selection.clone();
+                    let error = match self.queue(fresh, &selection) {
+                        Ok(()) => {
+                            self.job_speakers.insert(id, SpeakerRequest::Automatic { model, live: None });
+                            self.publish_catalog();
+                            self.notice("A fresh transcription with speaker labels was queued in Imports. The earlier transcript is still available.");
+                            None
+                        }
+                        Err(error) => Some(error.to_string()),
+                    };
+                    self.send(Update::SpeakerLabelingFinished { id: previous, error });
                 }
                 WorkerCompletion::Release(key, result) => {
                     let job = format!("take-{}", key.take_id());
@@ -2998,21 +3018,23 @@ impl Service {
         self.expire_due();
         self.worker_completions();
         self.refresh_background_pause();
-        if let Some((id, take)) = &self.capture
-            && let Some(view) = take.caption()
-        {
+        if let Some((id, take)) = &self.capture {
+            let view = take.caption();
             #[cfg(any(test, feature = "workspace-ui"))]
             {
                 let caption = if self.active_preferences.as_ref().is_some_and(|p| p.one_speaker) {
-                    let text = view.0.trim();
-                    let first = text.char_indices().rev().nth(95).map_or(0, |(first, _)| first);
-                    (!text.is_empty()).then(|| format!("Speaker 1: {}", &text[first..]))
+                    view.as_ref().and_then(|view| {
+                        let text = view.0.trim();
+                        let first = text.char_indices().rev().nth(95).map_or(0, |(first, _)| first);
+                        (!text.is_empty()).then(|| format!("Speaker 1: {}", &text[first..]))
+                    })
                 } else {
                     match self.job_speakers.get(&format!("take-{id}")) {
-                        Some(SpeakerRequest::Automatic { live: Some(live), .. }) => live.caption().map(|caption| match caption.speaker {
+                        Some(SpeakerRequest::Automatic { live: Some(live), .. }) if !live.unavailable() => live.caption().map(|caption| match caption.speaker {
                             Some(speaker) => format!("Speaker {speaker}: {}", caption.text),
                             None => format!("Speaker unclear: {}", caption.text),
                         }),
+                        Some(SpeakerRequest::Automatic { .. }) => Some("Speaker labels unavailable".into()),
                         _ => None,
                     }
                 };
@@ -3020,7 +3042,9 @@ impl Service {
             }
             #[cfg(not(any(test, feature = "workspace-ui")))]
             let _ = id;
-            self.delivery.caption(view, &self.ui);
+            if let Some(view) = view {
+                self.delivery.caption(view, &self.ui);
+            }
         }
         if let Some((_id, take)) = &self.capture {
             match take.status() {
@@ -3148,7 +3172,8 @@ impl Service {
                         store = store.with_live_speaker_proof(speaker.proof());
                     }
                     if !self.live_jobs.contains(&id) {
-                        let reuse_resident = self.settings.background_jobs() == 1;
+                        let label_import = import.is_some() && self.job_speakers.contains_key(&id);
+                        let reuse_resident = self.settings.background_jobs() == 1 || label_import;
                         store = store.with_background_gate(self.background_paused.clone(), reuse_resident);
                     }
                     if let Some((selection, source)) = self.session_retries.get(&id).cloned() {
@@ -3217,10 +3242,19 @@ impl Service {
             let _ = self.label_worker.take().unwrap().join();
         }
         if self.label_worker.is_none()
+            && !live_busy
             && let Some((id, request)) = self.label_queue.pop_front()
             && let Some(store) = self.jobs.clone()
         {
             let tx = self.completed_tx.clone();
+            #[cfg(any(test, feature = "workspace-ui"))]
+            let relabel_selection = if matches!(&request, SpeakerRequest::Manual(_)) {
+                self.selection()
+            } else {
+                None
+            };
+            #[cfg(any(test, feature = "workspace-ui"))]
+            let relabel_policy = self.settings.retention_policy();
             #[cfg(test)]
             let gate = self.label_gate.take();
             self.label_worker = Some(thread::spawn(move || {
@@ -3233,18 +3267,29 @@ impl Service {
                     let plain = store
                         .result(&id)?
                         .ok_or_else(|| problem("Plain transcript is no longer retained."))?;
+                    #[cfg(any(test, feature = "workspace-ui"))]
+                    if let SpeakerRequest::Manual(model) = &request
+                        && let Some(fresh) = store.enqueue_import_relabel(&id, relabel_selection.as_ref(), relabel_policy)?
+                    {
+                        let _ = tx.send(WorkerCompletion::ImportRelabel { previous: id.clone(), fresh, model: model.clone() });
+                        return Ok(None);
+                    }
                     let segments = match request {
                         SpeakerRequest::Automatic { model, live } => store.run_speaker_labels_with_live(&id, &model, &plain, live),
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        SpeakerRequest::Manual(model) => store.run_speaker_labels(&id, &model, &plain),
                         SpeakerRequest::One => store.run_single_speaker_labels(&id, &plain),
                     }?;
                     Ok::<_, io::Error>(
-                        segments
+                        Some(segments
                             .into_iter()
                             .map(|s| (s.start_ms, s.end_ms, s.speaker, s.text))
-                            .collect(),
+                            .collect()),
                     )
                 })();
-                let _ = tx.send(WorkerCompletion::Speakers(id, result));
+                if let Some(result) = result.transpose() {
+                    let _ = tx.send(WorkerCompletion::Speakers(id, result));
+                }
             }));
         }
     }
@@ -3796,7 +3841,7 @@ impl Service {
                     if job.one_speaker {
                         Ok(SpeakerRequest::One)
                     } else {
-                        self.speaker_model.clone().map(|model| SpeakerRequest::Automatic { model, live: None })
+                        self.speaker_model.clone().map(SpeakerRequest::Manual)
                             .ok_or_else(|| problem("Select a local speaker model before labeling."))
                     }
                 });

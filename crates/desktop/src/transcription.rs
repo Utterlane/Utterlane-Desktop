@@ -774,6 +774,45 @@ impl JobStore {
         Ok(manifest.import_reference())
     }
 
+    /// An explicit label request can create a fresh import when the old words have no usable clock.
+    /// Keep the old result immutable and send the new job through ordinary import recognition.
+    pub fn enqueue_import_relabel(
+        &self,
+        id: &str,
+        selection: Option<&EngineSelection>,
+        policy: RetentionPolicy,
+    ) -> io::Result<Option<Job>> {
+        self.cancellation.check()?;
+        let Some(mut original) = self.import_reference(id)? else {
+            return Ok(None);
+        };
+        let plain = self.result(id)?.ok_or_else(|| invalid("Plain transcript is no longer retained."))?;
+        if self.speaker_labels(id, &plain)?.is_some() {
+            return Ok(None);
+        }
+        if original.version.is_some() {
+            original.open_verified()?;
+            match retention::read_import_timing(&self.root, id, unix_now()?) {
+                Ok(Some(mut timing)) => {
+                    if timing.checked_words(&plain.raw).is_ok() {
+                        return Ok(None);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) if matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) => {}
+                Err(error) => return Err(error),
+            }
+        } else {
+            // A fresh job binds the file open now; it does not assert that it supplied the old text.
+            original = ImportReference::inspect(checked_path(original.path())?)?;
+        }
+        if policy.text.is_none() {
+            return Err(invalid("A freshly labeled import requires text retention."));
+        }
+        let selection = selection.ok_or_else(|| invalid("Select a speech model and engine to transcribe this audio again."))?;
+        self.enqueue_discovered_with_retention(&original, selection, policy).map(Some)
+    }
+
     fn enqueue_file_inner(
         &self,
         original: ImportReference,
@@ -1678,6 +1717,25 @@ impl JobStore {
         self.run_speaker_labels_with_live(id, speaker_model, plain, None)
     }
 
+    /// Qualification only. Runs against the same published words without
+    /// consulting or replacing the product's speaker annotations.
+    #[cfg(feature = "speaker-cli-oracle")]
+    pub fn run_legacy_speaker_oracle(
+        &self,
+        id: &str,
+        speaker_model: &Path,
+        plain: &JobResult,
+    ) -> io::Result<Vec<SpeakerSegment>> {
+        self.cancellation.check()?;
+        let dir = self.directory(id)?;
+        let _lock = lock_worker(&dir, "speaker.lock")?;
+        self.check_plain(id, plain)?;
+        let manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+        let artifact = MODEL_CATALOG.iter().find(|model| model.kind == ModelKind::Speaker)
+            .ok_or_else(|| invalid("No verified speaker model is available in the catalog."))?;
+        self.cli_speaker_segments(id, &dir, &manifest, speaker_model, plain, artifact, None)
+    }
+
     pub fn run_speaker_labels_with_live(
         &self,
         id: &str,
@@ -1689,7 +1747,7 @@ impl JobStore {
             .iter()
             .find(|model| model.kind == ModelKind::Speaker)
             .ok_or_else(|| invalid("No verified speaker model is available in the catalog."))?;
-        self.label_with_artifact(id, speaker_model, plain, artifact, live)
+        self.label_with_artifact(id, speaker_model, plain, artifact, live, false)
     }
 
     fn label_with_artifact(
@@ -1697,8 +1755,9 @@ impl JobStore {
         id: &str,
         speaker_model: &Path,
         plain: &JobResult,
-        artifact: &ModelArtifact,
+        _artifact: &ModelArtifact,
         live: Option<crate::live_speakers::LiveSpeakerResult>,
+        _cli_oracle: bool,
     ) -> io::Result<Vec<SpeakerSegment>> {
         self.cancellation.check()?;
         let dir = self.directory(id)?;
@@ -1707,6 +1766,7 @@ impl JobStore {
             return Ok(existing);
         }
         self.check_plain(id, plain)?;
+        #[cfg(any(test, feature = "speaker-cli-oracle"))]
         let mut legacy_source = None;
         if let Some(live) = live {
             let timed = if live.owns_transcript(id) {
@@ -1718,18 +1778,21 @@ impl JobStore {
                         Some(live.label_replay(&self.root, take, replay, &self.cancellation)?)
                     }
                     ReplayEvidence::SourceChanged => {
-                        live.cancel_and_join();
+                        live.cancel();
                         return Err(changed_source());
                     }
                     ReplayEvidence::Legacy(source) => {
-                        live.cancel_and_join();
+                        live.cancel();
                         let take = id.strip_prefix("take-").ok_or_else(|| invalid("The job does not own this audio source."))?;
                         source.check(&self.root, take)?;
-                        legacy_source = Some(source);
+                        #[cfg(any(test, feature = "speaker-cli-oracle"))]
+                        {
+                            legacy_source = Some(source);
+                        }
                         None
                     }
                     ReplayEvidence::Unchecked => {
-                        live.cancel_and_join();
+                        live.cancel();
                         None
                     }
                 }
@@ -1768,6 +1831,26 @@ impl JobStore {
             }
             return self.publish_speaker_segments(id, plain, &dir, receipt, segments);
         }
+        #[cfg(any(test, feature = "speaker-cli-oracle"))]
+        if _cli_oracle {
+            let segments = self.cli_speaker_segments(id, &dir, &manifest, speaker_model, plain, _artifact, legacy_source.as_ref())?;
+            let receipt = SpeakerReceipt::from_segments(id, &segments);
+            return self.publish_speaker_segments(id, plain, &dir, receipt, segments);
+        }
+        Err(invalid("Speaker labels require verified word timing from this result's speech decode."))
+    }
+
+    #[cfg(any(test, feature = "speaker-cli-oracle"))]
+    fn cli_speaker_segments(
+        &self,
+        id: &str,
+        dir: &Path,
+        manifest: &Manifest,
+        speaker_model: &Path,
+        plain: &JobResult,
+        artifact: &ModelArtifact,
+        legacy_source: Option<&crate::live_speakers::SpeakerSource>,
+    ) -> io::Result<Vec<SpeakerSegment>> {
         let work = dir.join("speaker-work");
         private_directory(&work)?;
         clear_speaker_scratch(&work)?;
@@ -1786,7 +1869,7 @@ impl JobStore {
                 let mut wav = speaker_temp(&work, ".wav")?;
                 recovered.write_wav(wav.as_file_mut())?;
                 drop(recovered);
-                if let Some(source) = &legacy_source {
+                if let Some(source) = legacy_source {
                     source.check(&self.root, take_id)?;
                 }
                 let segments = engine.label_verified_wav_file(
@@ -1807,8 +1890,7 @@ impl JobStore {
             _ => return Err(invalid("The job does not own this audio source.")),
         };
         pinned.check_unchanged()?;
-        let receipt = SpeakerReceipt::from_segments(id, &segments);
-        self.publish_speaker_segments(id, plain, &dir, receipt, segments)
+        Ok(segments)
     }
 
     fn publish_speaker_segments(
@@ -2001,6 +2083,7 @@ fn regular_file(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
+#[cfg(any(test, feature = "speaker-cli-oracle"))]
 fn speaker_temp(dir: &Path, suffix: &str) -> io::Result<tempfile::NamedTempFile> {
     tempfile::Builder::new()
         .prefix("pass-")

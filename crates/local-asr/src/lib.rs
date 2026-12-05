@@ -32,10 +32,16 @@ struct CancellationState {
 }
 
 impl Cancellation {
+    /// Request cancellation without waiting for a concurrently spawning child.
+    /// For optional workers that check this flag on their own bounded polling loop.
+    pub fn request(&self) {
+        self.0.cancelled.store(true, Ordering::Release);
+    }
+
     pub fn cancel(&self) {
         {
             let _gate = self.0.spawn_gate.lock().unwrap_or_else(|e| e.into_inner());
-            self.0.cancelled.store(true, Ordering::Release);
+            self.request();
         }
         resident::wake_cancelled_requests();
     }

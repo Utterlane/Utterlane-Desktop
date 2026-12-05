@@ -1,16 +1,19 @@
+pub mod backend;
+
+use self::backend::{Backend, Capabilities, Delivery, Factory};
 use crate::{
     recording::tracks::release::{Stamp, journal_path, part_stamps},
     speaker_timeline::{InitialSpeaker, SpeakerTimeline},
-    transcription::PinnedSpeaker,
 };
 use capture_store::{Record, Store};
 use local_asr::{
-    Cancellation, MODEL_CATALOG, ModelKind, SpeakerSegment, TimedWord,
-    speaker_stream::{MAX_SPEAKER_PUSH, SPEAKER_CHANNELS, SpeakerStream, bundled_speaker_stream},
+    Cancellation, SpeakerSegment, TimedWord,
+    speaker_stream::{MAX_SPEAKER_PUSH, SPEAKER_CHANNELS},
 };
 use std::{
     collections::VecDeque,
     io,
+    panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -18,7 +21,7 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use utterlane_audio_input::InputFormat;
 
@@ -41,6 +44,32 @@ enum Request {
     End,
 }
 
+static SPEAKER_SLOT: Mutex<()> = Mutex::new(());
+const LIVE_CALL_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Default)]
+struct WorkerState {
+    failed: AtomicBool,
+    deadline: Mutex<Option<Instant>>,
+}
+
+impl WorkerState {
+    fn call<T>(&self, timeout: Duration, run: impl FnOnce() -> T) -> T {
+        *self.deadline.lock().unwrap() = Some(Instant::now() + timeout);
+        let result = run();
+        *self.deadline.lock().unwrap() = None;
+        result
+    }
+
+    fn unavailable(&self, cancel: &Cancellation) -> bool {
+        if self.deadline.try_lock().is_ok_and(|deadline| deadline.is_some_and(|end| Instant::now() >= end)) {
+            self.failed.store(true, Ordering::Release);
+            cancel.request();
+        }
+        self.failed.load(Ordering::Acquire)
+    }
+}
+
 /// A separate optional worker; the capture and recognition writers never wait on this queue.
 pub struct CaptureSpeakers {
     requests: SyncSender<Request>,
@@ -49,6 +78,7 @@ pub struct CaptureSpeakers {
     source_end: u64,
     finished: bool,
     committed: Arc<AtomicU64>,
+    state: Arc<WorkerState>,
 }
 
 pub struct LiveSpeakerResult {
@@ -59,6 +89,7 @@ pub struct LiveSpeakerResult {
     model: PathBuf,
     caption: Arc<Mutex<Option<LiveSpeakerCaption>>>,
     committed: Arc<AtomicU64>,
+    state: Arc<WorkerState>,
 }
 
 #[derive(Clone, Debug)]
@@ -152,7 +183,7 @@ impl std::fmt::Debug for ReplayWords {
 
 impl Drop for LiveSpeakerResult {
     fn drop(&mut self) {
-        self.cancel.cancel();
+        self.cancel.request();
     }
 }
 
@@ -172,14 +203,22 @@ impl LiveSpeakerResult {
             model: PathBuf::new(),
             caption: Arc::default(),
             committed: Arc::default(),
+            state: Arc::default(),
         }
     }
 
     /// Only settled attribution from already-committed words. Never wait for speaker inference or queue text for the UI.
     pub fn caption(&self) -> Option<LiveSpeakerCaption> {
-        self.caption.lock().ok()?.as_ref()
+        if self.unavailable() {
+            return None;
+        }
+        self.caption.try_lock().ok()?.as_ref()
             .filter(|caption| caption.journal_boundary <= self.committed.load(Ordering::Acquire))
             .cloned()
+    }
+
+    pub fn unavailable(&self) -> bool {
+        self.state.unavailable(&self.cancel)
     }
 
     pub fn proof(&self) -> LiveSpeakerProof {
@@ -210,19 +249,31 @@ impl LiveSpeakerResult {
         cancel: &Cancellation,
     ) -> io::Result<Vec<SpeakerSegment>> {
         let model = self.model.clone();
-        self.cancel_and_join();
+        self.cancel.request();
+        // Only the optional finalization worker waits here. A new stream
+        // cannot open until the old worker has reaped its process and released the slot.
+        if self.result.recv_timeout(Duration::from_secs(1)).is_err()
+            && self.worker.as_ref().is_some_and(|worker| !worker.is_finished())
+        {
+            return Err(unavailable());
+        }
         replay.label(root, take, &model, cancel)
     }
 
-    pub fn cancel_and_join(mut self) {
-        self.cancel.cancel();
-        if let Some(worker) = self.worker.take() {
+    pub fn cancel(mut self) {
+        self.cancel.request();
+        // A non-cooperative Rust backend cannot be force-killed. It continues
+        // to own the slot, but no caller waits for it.
+        if let Some(worker) = self.worker.take().filter(|worker| worker.is_finished()) {
             let _ = worker.join();
         }
     }
 
     pub(crate) fn wait(self, cancel: &Cancellation) -> io::Result<Vec<SpeakerSegment>> {
         let result = loop {
+            if self.unavailable() {
+                break Err(unavailable());
+            }
             if let Err(error) = cancel.check() {
                 break Err(error);
             }
@@ -232,7 +283,7 @@ impl LiveSpeakerResult {
                 Err(RecvTimeoutError::Timeout) => (),
             }
         };
-        self.cancel_and_join();
+        self.cancel();
         result
     }
 }
@@ -255,7 +306,15 @@ fn pending_speaker_text_is_not_visible_before_its_journal_commit() {
 
 impl CaptureSpeakers {
     pub fn start(take_id: &str, model: PathBuf) -> Option<(Self, LiveSpeakerResult)> {
-        let worker = bundled_speaker_stream()?;
+        Self::start_with(take_id, model, backend::selected()?, LIVE_CALL_TIMEOUT)
+    }
+
+    pub fn start_with(
+        take_id: &str,
+        model: PathBuf,
+        factory: impl Factory + 'static,
+        timeout: Duration,
+    ) -> Option<(Self, LiveSpeakerResult)> {
         let (requests, receive) = mpsc::sync_channel(8);
         let (send, result) = mpsc::channel();
         let cancel = Cancellation::default();
@@ -264,10 +323,18 @@ impl CaptureSpeakers {
         let caption = Arc::new(Mutex::new(None));
         let worker_caption = Arc::clone(&caption);
         let committed = Arc::new(AtomicU64::new(0));
+        let state = Arc::<WorkerState>::default();
+        let worker_state = Arc::clone(&state);
         let worker = thread::Builder::new()
             .name("utterlane-live-speakers".into())
             .spawn(move || {
-                let _ = send.send(run(&worker, &worker_model, receive, worker_cancel, worker_caption));
+                let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                    run(&factory, &worker_model, receive, worker_cancel, worker_caption, &worker_state, timeout)
+                })).unwrap_or_else(|_| Err(unavailable()));
+                if result.is_err() {
+                    worker_state.failed.store(true, Ordering::Release);
+                }
+                let _ = send.send(result);
             })
             .ok()?;
         Some((
@@ -278,6 +345,7 @@ impl CaptureSpeakers {
                 source_end: 0,
                 finished: false,
                 committed: Arc::clone(&committed),
+                state: Arc::clone(&state),
             },
             LiveSpeakerResult {
                 result,
@@ -286,6 +354,7 @@ impl CaptureSpeakers {
                 model,
                 caption,
                 committed,
+                state,
                 proof: LiveSpeakerProof {
                     job_id: format!("take-{take_id}"),
                     published: Arc::new(AtomicBool::new(false)),
@@ -301,6 +370,9 @@ impl CaptureSpeakers {
 
     /// ASR reads back context to reconcile words; Sortformer already owns that history.
     pub(crate) fn audio(&mut self, first: u64, format: InputFormat, pcm: &[i16]) -> bool {
+        if self.state.unavailable(&self.cancel) {
+            return false;
+        }
         let channels = usize::from(format.channels);
         let end = first + (pcm.len() / channels) as u64;
         if !(first..=end).contains(&self.source_end) {
@@ -313,7 +385,9 @@ impl CaptureSpeakers {
     }
 
     pub(crate) fn words(&self, words: Vec<SpeakerWord>) -> bool {
-        words.is_empty() || self.requests.try_send(Request::Words(words)).is_ok()
+        words.is_empty() || (words.len() <= 2048
+            && !self.state.unavailable(&self.cancel)
+            && self.requests.try_send(Request::Words(words)).is_ok())
     }
 
     pub(crate) fn finish(mut self) {
@@ -328,7 +402,8 @@ impl CaptureSpeakers {
 impl Drop for CaptureSpeakers {
     fn drop(&mut self) {
         if !self.finished {
-            self.cancel.cancel();
+            self.state.failed.store(true, Ordering::Release);
+            self.cancel.request();
         }
     }
 }
@@ -338,44 +413,58 @@ fn unavailable() -> io::Error {
 }
 
 fn run(
-    worker: &Path,
+    factory: &dyn Factory,
     model: &Path,
     receive: Receiver<Request>,
     cancel: Cancellation,
     caption: Arc<Mutex<Option<LiveSpeakerCaption>>>,
+    state: &WorkerState,
+    timeout: Duration,
 ) -> io::Result<Vec<SpeakerSegment>> {
-    let (pin, mut stream) = open_stream(worker, model, &cancel)?;
+    let _slot = speaker_slot()?;
+    let (capabilities, mut stream) = state.call(timeout, || {
+        let capabilities = factory.capabilities();
+        if capabilities.delivery != Delivery::Streaming {
+            return Err(unavailable());
+        }
+        factory.start(model, cancel.clone()).map(|stream| (capabilities, stream))
+    })?;
     let mut attribution = Attribution { caption: Some(caption), ..Attribution::default() };
-    loop {
+    let outcome = (|| loop {
         cancel.check()?;
         match receive.recv_timeout(Duration::from_millis(25)) {
-            Ok(Request::Audio(pcm)) => attribution.push(&mut stream, &pcm)?,
+            Ok(Request::Audio(pcm)) => state.call(timeout, || attribution.push(&mut *stream, capabilities, &pcm))?,
             Ok(Request::Words(words)) => {
+                if words.len() > 2048 - attribution.pending.len() {
+                    return Err(unavailable());
+                }
                 attribution.pending.extend(words);
                 attribution.drain(false)?;
             }
-            Ok(Request::End) => return attribution.finish(&mut stream, &pin),
-            Err(RecvTimeoutError::Timeout) => (),
+            Ok(Request::End) => return state.call(timeout, || attribution.finish(&mut *stream, capabilities)),
+            Err(RecvTimeoutError::Timeout) => {
+                let ready = state.call(timeout, || stream.poll());
+                if !ready.is_empty() {
+                    attribution.append(ready, attribution.accepted, capabilities.live_lag_frames)?;
+                    attribution.drain(false)?;
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => return Err(unavailable()),
         }
+    })();
+    if outcome.is_err() {
+        state.failed.store(true, Ordering::Release);
+        stream.cancel();
     }
+    outcome
 }
 
-fn open_stream(
-    worker: &Path,
-    model: &Path,
-    cancel: &Cancellation,
-) -> io::Result<(PinnedSpeaker, SpeakerStream)> {
-    let artifact = MODEL_CATALOG
-        .iter()
-        .find(|model| model.kind == ModelKind::Speaker)
-        .ok_or_else(unavailable)?;
-    let pin = PinnedSpeaker::open(model, artifact.bytes)?;
-    artifact.verify_file(&pin.file).map_err(io::Error::other)?;
-    pin.check_unchanged()?;
-    cancel.check()?;
-    let stream = SpeakerStream::open(worker, &pin.path, cancel.clone())?;
-    Ok((pin, stream))
+fn speaker_slot() -> io::Result<std::sync::MutexGuard<'static, ()>> {
+    match SPEAKER_SLOT.try_lock() {
+        Ok(slot) => Ok(slot),
+        Err(std::sync::TryLockError::Poisoned(slot)) => Ok(slot.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => Err(unavailable()),
+    }
 }
 
 impl ReplayWords {
@@ -397,8 +486,10 @@ impl ReplayWords {
         let words = speaker_words(&self.words, 0, summary.frames, format.sample_rate);
         // Only enqueue words near the current audio. Far-future words must not force the rolling attributor to evict early, unresolved words.
         let mut words = words.into_iter().peekable();
-        let worker = bundled_speaker_stream().ok_or_else(unavailable)?;
-        let (pin, mut stream) = open_stream(&worker, model, cancel)?;
+        let _slot = speaker_slot()?;
+        let factory = backend::selected().ok_or_else(unavailable)?;
+        let capabilities = factory.capabilities();
+        let mut stream = factory.start(model, cancel.clone())?;
         let mut resampler = Resampler::default();
         let mut buffered = Vec::new();
         recovered.visit(|record| {
@@ -410,15 +501,15 @@ impl ReplayWords {
                     .collect();
                 buffered.extend(resampler.accept(format, &pcm));
                 let full = buffered.len() / MAX_SPEAKER_PUSH * MAX_SPEAKER_PUSH;
-                push_replay(&mut attribution, &mut stream, &buffered[..full], &mut words)?;
+                push_replay(&mut attribution, &mut *stream, capabilities, &buffered[..full], &mut words)?;
                 buffered.drain(..full);
             }
             Ok(())
         })?;
         buffered.extend(resampler.finish());
-        push_replay(&mut attribution, &mut stream, &buffered, &mut words)?;
+        push_replay(&mut attribution, &mut *stream, capabilities, &buffered, &mut words)?;
         attribution.pending.extend(words);
-        let spans = attribution.finish(&mut stream, &pin)?;
+        let spans = attribution.finish(&mut *stream, capabilities)?;
         self.source.check(root, take)?;
         Ok(spans)
     }
@@ -426,7 +517,8 @@ impl ReplayWords {
 
 fn push_replay(
     attribution: &mut Attribution,
-    stream: &mut SpeakerStream,
+    stream: &mut (dyn Backend + Send),
+    capabilities: Capabilities,
     pcm: &[i16],
     words: &mut std::iter::Peekable<impl Iterator<Item = SpeakerWord>>,
 ) -> io::Result<()> {
@@ -435,7 +527,7 @@ fn push_replay(
         while words.peek().is_some_and(|word| word.start_ms < end_ms) {
             attribution.pending.push_back(words.next().unwrap());
         }
-        attribution.push(stream, block)?;
+        attribution.push(stream, capabilities, block)?;
     }
     Ok(())
 }
@@ -448,19 +540,21 @@ pub(crate) fn label_import_pcm(
     words: &[TimedWord],
     input: impl FnOnce(&mut (dyn FnMut(&[i16]) -> io::Result<()> + Send)) -> io::Result<()>,
 ) -> io::Result<Vec<SpeakerSegment>> {
-    let worker = bundled_speaker_stream().ok_or_else(unavailable)?;
-    let (pin, mut stream) = open_stream(&worker, model, cancel)?;
+    let _slot = speaker_slot()?;
+    let factory = backend::selected().ok_or_else(unavailable)?;
+    let capabilities = factory.capabilities();
+    let mut stream = factory.start(model, cancel.clone())?;
     let mut attribution = Attribution::default();
     let mut words = speaker_words(words, 0, frames, format.sample_rate).into_iter().peekable();
     let mut resampler = Resampler::default();
     input(&mut |pcm| {
         cancel.check()?;
         let mono = resampler.accept(format, pcm);
-        push_replay(&mut attribution, &mut stream, &mono, &mut words)
+        push_replay(&mut attribution, &mut *stream, capabilities, &mono, &mut words)
     })?;
-    push_replay(&mut attribution, &mut stream, &resampler.finish(), &mut words)?;
+    push_replay(&mut attribution, &mut *stream, capabilities, &resampler.finish(), &mut words)?;
     attribution.pending.extend(words);
-    attribution.finish(&mut stream, &pin)
+    attribution.finish(&mut *stream, capabilities)
 }
 
 pub(crate) fn speaker_words(
@@ -516,10 +610,11 @@ struct Attribution {
 }
 
 impl Attribution {
-    fn push(&mut self, stream: &mut SpeakerStream, pcm: &[i16]) -> io::Result<()> {
+    fn push(&mut self, stream: &mut dyn Backend, capabilities: Capabilities, pcm: &[i16]) -> io::Result<()> {
         for block in pcm.chunks(MAX_SPEAKER_PUSH) {
             self.accepted += block.len() as u64;
-            self.append(stream.push(block)?, self.accepted, false)?;
+            stream.push(block)?;
+            self.append(stream.poll(), self.accepted, capabilities.live_lag_frames)?;
             self.drain(false)?;
         }
         Ok(())
@@ -527,26 +622,26 @@ impl Attribution {
 
     fn finish(
         mut self,
-        stream: &mut SpeakerStream,
-        pin: &PinnedSpeaker,
+        stream: &mut dyn Backend,
+        capabilities: Capabilities,
     ) -> io::Result<Vec<SpeakerSegment>> {
-        self.append(stream.push(&[])?, self.accepted, true)?;
+        stream.finish()?;
+        self.append(stream.poll(), self.accepted, capabilities.final_lag_frames)?;
         self.finish_clock(self.accepted);
         self.drain(true)?;
-        pin.check_unchanged()?;
         Ok(self.spans)
     }
     fn append(
         &mut self,
         rows: Vec<[f32; SPEAKER_CHANNELS]>,
         accepted: u64,
-        eof: bool,
+        limit: u64,
     ) -> io::Result<()> {
         let next = (self.first + self.rows.len() as u64 + rows.len() as u64) * 160;
-        // The fixed low-latency preset can hold one 9+4 encoder-frame step
-        // and the centered STFT tail. A final shortfall may be only that tail.
-        let limit = if eof { 256 } else { (9 + 4) * 80 * 16 + 256 };
-        if !accepted.checked_sub(next).is_some_and(|lag| lag <= limit) {
+        if rows.len() > HISTORY
+            || rows.iter().flatten().any(|probability| !(0.0..=1.0).contains(probability))
+            || !accepted.checked_sub(next).is_some_and(|lag| lag <= limit)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Speaker probabilities do not cover the acknowledged audio clock.",
@@ -719,6 +814,7 @@ mod tests {
             source_end: 0,
             finished: false,
             committed: Arc::default(),
+            state: Arc::default(),
         };
         let format = InputFormat {
             sample_rate: 16_000,
@@ -741,17 +837,17 @@ mod tests {
         let mut attribution = Attribution::default();
         assert!(
             attribution
-                .append(vec![[0.0; SPEAKER_CHANNELS]; 2], 320, false)
+                .append(vec![[0.0; SPEAKER_CHANNELS]; 2], 320, 16_896)
                 .is_ok()
         );
         assert!(
             attribution
-                .append(vec![[0.0; SPEAKER_CHANNELS]; 1], 320, false)
+                .append(vec![[0.0; SPEAKER_CHANNELS]; 1], 320, 16_896)
                 .is_err()
         );
-        assert!(attribution.append(Vec::new(), 20_000, false).is_err());
-        assert!(attribution.append(Vec::new(), 577, true).is_err());
-        assert!(attribution.append(Vec::new(), 576, true).is_ok());
+        assert!(attribution.append(Vec::new(), 20_000, 16_896).is_err());
+        assert!(attribution.append(Vec::new(), 577, 256).is_err());
+        assert!(attribution.append(Vec::new(), 576, 256).is_ok());
     }
 
     #[test]
@@ -801,5 +897,197 @@ mod tests {
             )
             .unwrap();
         assert!(source.check(root.path(), "replay").is_err());
+    }
+}
+#[cfg(test)]
+pub(crate) mod backend_tests {
+    use super::*;
+
+    pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
+
+    enum TestBehavior {
+        AlternateCadence,
+        BrokenPipe,
+        Panic,
+        Hang(Receiver<()>),
+    }
+
+    struct TestFactory(Mutex<Option<TestBehavior>>);
+
+    pub(crate) fn broken_pipe_factory() -> impl Factory {
+        TestFactory(Mutex::new(Some(TestBehavior::BrokenPipe)))
+    }
+
+    struct TestBackend {
+        behavior: TestBehavior,
+        frames: usize,
+        defer_observations: bool,
+    }
+
+    impl Factory for TestFactory {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities { delivery: Delivery::Streaming, live_lag_frames: 12_800, final_lag_frames: 0 }
+        }
+
+        fn start(&self, _: &Path, _: Cancellation) -> io::Result<Box<dyn Backend + Send>> {
+            Ok(Box::new(TestBackend {
+                behavior: self.0.lock().unwrap().take().unwrap(), frames: 0, defer_observations: true,
+            }))
+        }
+    }
+
+    impl Backend for TestBackend {
+        fn push(&mut self, pcm: &[i16]) -> io::Result<()> {
+            self.frames += pcm.len();
+            if self.frames <= 6400 {
+                return Ok(());
+            }
+            match &self.behavior {
+                TestBehavior::AlternateCadence => Ok(()),
+                TestBehavior::BrokenPipe => Err(io::ErrorKind::BrokenPipe.into()),
+                TestBehavior::Panic => panic!("controlled speaker panic"),
+                TestBehavior::Hang(release) => {
+                    let _ = release.recv();
+                    Err(io::ErrorKind::Interrupted.into())
+                }
+            }
+        }
+
+        fn poll(&mut self) -> Vec<backend::Observation> {
+            if self.frames < 12_800 {
+                return Vec::new();
+            }
+            if std::mem::take(&mut self.defer_observations) {
+                return Vec::new();
+            }
+            let rows = std::mem::take(&mut self.frames) / 160;
+            let mut observed = [0.0; SPEAKER_CHANNELS];
+            observed[3] = 0.99;
+            vec![observed; rows]
+        }
+
+        fn finish(&mut self) -> io::Result<()> { Ok(()) }
+        fn cancel(&mut self) {}
+    }
+
+    #[test]
+    fn speaker_backend_isolation_and_alternate_cadence() {
+        let _serial = SERIAL.lock().unwrap();
+        fn await_condition(mut ready: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !ready() {
+                assert!(Instant::now() < deadline, "speaker fixture did not reach its expected state");
+                thread::yield_now();
+            }
+        }
+
+        let (unblock, hang) = mpsc::channel();
+        let format = InputFormat { sample_rate: 16_000, channels: 1 };
+        let audio = vec![1; 6400];
+        for (behavior, succeeds, hangs) in [
+            (TestBehavior::AlternateCadence, true, false),
+            (TestBehavior::BrokenPipe, false, false),
+            (TestBehavior::Panic, false, false),
+            (TestBehavior::Hang(hang), false, true),
+        ] {
+            let (mut capture, mut result) = CaptureSpeakers::start_with(
+                "fake", PathBuf::new(), TestFactory(Mutex::new(Some(behavior))), Duration::from_millis(200),
+            ).unwrap();
+            assert!(capture.words(vec![SpeakerWord {
+                start_ms: 0, end_ms: 350, text: "accepted words".into(), journal_boundary: 1,
+            }]));
+            result.committed.store(1, Ordering::Release);
+            assert!(capture.audio(0, format, &audio));
+            assert!(capture.audio(6400, format, &audio));
+            if succeeds {
+                await_condition(|| result.caption().is_some());
+                assert_eq!(result.caption().unwrap().speaker, Some(4));
+                capture.finish();
+            } else {
+                await_condition(|| result.unavailable());
+                assert!(result.caption().is_none());
+                // A failed worker cannot stall a producer. Fill its bounded
+                // queue while the hung fixture is still blocked in inference.
+                for block in 2..12 {
+                    let _ = capture.audio(block * 6400, format, &audio);
+                }
+                drop(capture);
+                if hangs {
+                    unblock.send(()).unwrap();
+                }
+            }
+            result.worker.take().unwrap().join().unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "diagnostic wall-clock comparison on synthetic 10 ms chunks"]
+    fn speaker_boundary_processing_cost() {
+        use std::hint::black_box;
+
+        struct Probe {
+            done: Option<SyncSender<()>>,
+            ready: bool,
+        }
+        impl Backend for Probe {
+            fn push(&mut self, pcm: &[i16]) -> io::Result<()> {
+                self.ready = !black_box(pcm).is_empty();
+                Ok(())
+            }
+            fn poll(&mut self) -> Vec<backend::Observation> {
+                if !std::mem::take(&mut self.ready) {
+                    return Vec::new();
+                }
+                if let Some(done) = &self.done {
+                    let _ = done.try_send(());
+                }
+                vec![[0.0; SPEAKER_CHANNELS]]
+            }
+            fn finish(&mut self) -> io::Result<()> { Ok(()) }
+            fn cancel(&mut self) {}
+        }
+        struct ProbeFactory(SyncSender<()>);
+        impl Factory for ProbeFactory {
+            fn capabilities(&self) -> Capabilities {
+                Capabilities { delivery: Delivery::Streaming, live_lag_frames: 0, final_lag_frames: 0 }
+            }
+            fn start(&self, _: &Path, _: Cancellation) -> io::Result<Box<dyn Backend + Send>> {
+                Ok(Box::new(Probe { done: Some(self.0.clone()), ready: false }))
+            }
+        }
+
+        const CALLS: u64 = 10_000;
+        let _serial = SERIAL.lock().unwrap();
+        let pcm = [1; 160];
+        let mut direct = Probe { done: None, ready: false };
+        let start = Instant::now();
+        for _ in 0..CALLS {
+            direct.push(&pcm).unwrap();
+            black_box(direct.poll());
+        }
+        let plain = start.elapsed();
+        let mut adapted = black_box(Box::new(direct) as Box<dyn Backend + Send>);
+        let start = Instant::now();
+        for _ in 0..CALLS {
+            adapted.push(&pcm).unwrap();
+            black_box(adapted.poll());
+        }
+        let dispatch = start.elapsed();
+        let format = InputFormat { sample_rate: 16_000, channels: 1 };
+        let (done, ready) = mpsc::sync_channel(1);
+        let (mut capture, mut result) = CaptureSpeakers::start_with(
+            "probe", PathBuf::new(), ProbeFactory(done), LIVE_CALL_TIMEOUT,
+        ).unwrap();
+        assert!(capture.audio(0, format, &pcm));
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let start = Instant::now();
+        for index in 1..=CALLS {
+            assert!(capture.audio(index * 160, format, &pcm));
+            ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        let supervised = start.elapsed();
+        capture.finish();
+        result.worker.take().unwrap().join().unwrap();
+        eprintln!("{CALLS} synthetic 10 ms chunks: direct {plain:.3?}; trait {dispatch:.3?}; supervised round trip {supervised:.3?}");
     }
 }

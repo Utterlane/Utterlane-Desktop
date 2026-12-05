@@ -668,6 +668,13 @@ fn streaming_meeting_labels(replay: bool, repetitions: usize) -> io::Result<()> 
     })?;
     assert_eq!(frames, pcm.len());
     eprintln!("meeting first plain {first_plain:.2?}, first label {first_label:.2?}; feed-end to plain {plain_time:.2?}, labels {labels_time:.2?}; {} spans, {} speakers, sample-exact PCM", labels.len(), distinct.len());
+    #[cfg(feature = "speaker-cli-oracle")]
+    {
+        let started = Instant::now();
+        let reference = jobs.run_legacy_speaker_oracle(&job.id, &path("UTTERLANE_TEST_SPEAKER_GGUF"), &plain);
+        eprintln!("legacy post-hoc Meeting oracle: {:.3?}; {:?}", started.elapsed(), reference.as_ref().map(Vec::len));
+        assert_eq!(jobs.speaker_labels(&job.id, &plain)?, Some(labels));
+    }
     local_asr::resident::shutdown();
     Ok(())
 }

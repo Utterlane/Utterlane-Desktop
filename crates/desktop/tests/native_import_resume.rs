@@ -192,6 +192,107 @@ fn approved_two_voice_pcm() -> io::Result<Vec<u8>> {
     Ok(pcm)
 }
 
+#[test]
+#[ignore = "requires a private native CrispASR bundle and pinned local speech and speaker models"]
+fn fresh_native_import_relabels_from_scratch() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("fresh-relabel.wav");
+    let pcm = approved_two_voice_pcm()?;
+    let mut wav = include_bytes!("fixtures/jfk-inaugural-1961-ask-what.wav")[..44].to_vec();
+    wav[4..8].copy_from_slice(&(pcm.len() as u32 + 36).to_le_bytes());
+    wav[40..44].copy_from_slice(&(pcm.len() as u32).to_le_bytes());
+    wav.extend(pcm);
+    fs::write(&source, &wav)?;
+    let selection = EngineSelection {
+        executable: input("UTTERLANE_TEST_CRISPASR"),
+        model: input("UTTERLANE_TEST_GGUF"),
+        language: Some("en".into()),
+        resources: Default::default(),
+    };
+    let policy = Settings::default().retention_policy();
+    let store = JobStore::open(root.path())?;
+    let words = Vocabulary::new(&[]).unwrap();
+    let old = store.enqueue_file_with_retention(&source, &selection, policy)?;
+    let prior = store.run_with_retention(&old.id, &words, policy)?;
+    assert!(store.speaker_labels(&old.id, &prior)?.is_none());
+    let fresh = store.enqueue_import_relabel(&old.id, Some(&selection), policy)?
+        .expect("an import without a word clock enqueues a separate result");
+    assert_ne!(old.id, fresh.id);
+    assert!(store.result(&fresh.id)?.is_none());
+    local_asr::resident::enable();
+    let jobs = store.clone().with_background_gate(Arc::new(AtomicBool::new(false)), true);
+    let start = Instant::now();
+    let raw = jobs.run_with_retention(&fresh.id, &words, policy)?;
+    let recognition = start.elapsed();
+    local_asr::resident::shutdown();
+    assert!(store.enqueue_import_relabel(&fresh.id, None, policy)?.is_none());
+    let model = input("UTTERLANE_TEST_SPEAKER_GGUF");
+    let start = Instant::now();
+    let labels = store.run_speaker_labels(&fresh.id, &model, &raw)?;
+    let elapsed = start.elapsed();
+    assert_eq!(labels.iter().filter_map(|s| s.speaker).collect::<std::collections::BTreeSet<_>>().len(), 2);
+    assert_eq!(store.speaker_labels(&fresh.id, &raw)?, Some(labels.clone()));
+    assert_eq!(store.result(&old.id)?, Some(prior));
+    assert_eq!(store.result(&fresh.id)?, Some(raw.clone()));
+    assert_eq!(fs::read(source)?, wav);
+    eprintln!("fresh native import: ASR {recognition:.3?}; V2 label-only {elapsed:.3?}; {} spans", labels.len());
+    #[cfg(feature = "speaker-cli-oracle")]
+    {
+        let start = Instant::now();
+        let reference = store.run_legacy_speaker_oracle(&fresh.id, &model, &raw);
+        eprintln!("legacy import oracle: {:.3?}; {:?}", start.elapsed(), reference.as_ref().map(Vec::len));
+        assert_eq!(store.speaker_labels(&fresh.id, &raw)?, Some(labels));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a pinned native speaker bundle; compares the same child protocol with and without the V2 adapter"]
+fn native_speaker_adapter_processing_cost() -> io::Result<()> {
+    use local_asr::speaker_stream::{SpeakerStream, bundled_speaker_stream};
+    use utterlane_desktop::live_speakers::backend::{Factory, selected};
+
+    let model = input("UTTERLANE_TEST_SPEAKER_GGUF");
+    let bytes = approved_two_voice_pcm()?;
+    let pcm: Vec<_> = bytes.chunks_exact(2).map(|p| i16::from_le_bytes([p[0], p[1]])).collect();
+    let mut expected = None;
+    for adapted in [false, true, true, false] {
+        let cancel = Cancellation::default();
+        let start = Instant::now();
+        let (load, process, rows) = if adapted {
+            let mut session = selected().unwrap().start(&model, cancel)?;
+            let load = start.elapsed();
+            let started = Instant::now();
+            let mut rows = Vec::new();
+            for block in pcm.chunks(12_800) {
+                session.push(block)?;
+                rows.extend(session.poll());
+            }
+            session.finish()?;
+            rows.extend(session.poll());
+            (load, started.elapsed(), rows)
+        } else {
+            let mut stream = SpeakerStream::open(&bundled_speaker_stream().unwrap(), &model, cancel)?;
+            let load = start.elapsed();
+            let started = Instant::now();
+            let mut rows = Vec::new();
+            for block in pcm.chunks(12_800) {
+                rows.extend(stream.push(block)?);
+            }
+            rows.extend(stream.push(&[])?);
+            (load, started.elapsed(), rows)
+        };
+        assert!(!rows.is_empty());
+        if let Some(expected) = &expected {
+            assert_eq!(&rows, expected);
+        } else {
+            expected = Some(rows);
+        }
+        eprintln!("native adapter={adapted}: setup {load:.3?}; pushes and flush {process:.3?}");
+    }
+    Ok(())
+}
+
 fn label_after_removing_the_speech_model(root: &Path, source: &Path, minimum_start_ms: u64) -> io::Result<()> {
     let original = fs::read(source)?;
     local_asr::resident::enable();

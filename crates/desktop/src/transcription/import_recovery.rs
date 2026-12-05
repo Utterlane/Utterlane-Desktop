@@ -300,9 +300,7 @@ fn store_words(words: Vec<TimedWord>) -> Vec<StoredWord> {
 }
 
 impl ImportTiming {
-    pub(super) fn label(
-        self, original: &ImportReference, plain: &str, model: &Path, cancel: &Cancellation,
-    ) -> io::Result<Vec<SpeakerSegment>> {
+    pub(super) fn checked_words(&mut self, plain: &str) -> io::Result<Vec<TimedWord>> {
         let rate = self.clock.rate();
         if self.words.len() > MAX_STREAM_WORDS || plain.len() > MAX_STREAM_WORD_BYTES
             || !(8_000..=384_000).contains(&rate)
@@ -310,9 +308,16 @@ impl ImportTiming {
         {
             return Err(invalid("Invalid import word clock."));
         }
-        let words = self.words.into_iter().map(|(start_frame, end_frame, text)| TimedWord { start_frame, end_frame, text }).collect();
-        let words = final_stream::offset_words(words, plain, 0..self.frames, rate, false)
-            .ok_or_else(|| invalid("Import word timing does not match the retained text."))?;
+        let words = std::mem::take(&mut self.words).into_iter().map(|(start_frame, end_frame, text)| TimedWord { start_frame, end_frame, text }).collect();
+        final_stream::offset_words(words, plain, 0..self.frames, rate, false)
+            .ok_or_else(|| invalid("Import word timing does not match the retained text."))
+    }
+
+    pub(super) fn label(
+        mut self, original: &ImportReference, plain: &str, model: &Path, cancel: &Cancellation,
+    ) -> io::Result<Vec<SpeakerSegment>> {
+        let rate = self.clock.rate();
+        let words = self.checked_words(plain)?;
         original.with_file(|mut file| {
             let wav = match self.clock {
                 ImportClock::Codec => None,

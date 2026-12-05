@@ -1,5 +1,11 @@
 # Incremental CrispASR speaker worker
 
+The default Desktop speaker path is the in-source Rust `live_speakers::backend` trait and factory. The bundled Sortformer adapter runs this native helper in a child process. Observations use the take-local audio clock and attach only to accepted word timing. Batch-only factories cannot replace live labeling during capture.
+
+The supervisor exchanges bounded messages with capture. It observes deadlines without joining the backend on capture or ASR threads. A backend failure clears the live estimate and reports that speaker labels are unavailable; plain captions continue. A non-cooperative Rust backend can be detached after its deadline, but retains the speaker slot until it exits. This avoids starting more workers against an already stuck host.
+
+`speaker-cli-oracle` is a **test-only** Cargo feature of `crates/desktop`. It exposes `JobStore::run_legacy_speaker_oracle` for post-hoc qualification on the same saved Meeting or import. The normal label entry points continue to select V2 with the feature enabled; the oracle neither consults nor writes the V2 annotation. To compare in a staged Windows test bundle, build the existing `live` and `native_import_resume` witnesses with `--features speaker-cli-oracle`; run `streaming_speakers_attach_to_the_committed_meeting_without_another_decode` and `fresh_native_import_relabels_from_scratch` with the pinned native helper and fixture inputs. `native_speaker_adapter_processing_cost` compares only the native protocol calls and adapter setup, not whole-app responsiveness or ASR p95.
+
 The worker runs the same Sortformer `low_latency` stream as [Utterlane Mobile](https://github.com/lrq3000/Utterlane/blob/ac53f2da37714af3a418e7598e92cdc08616e2bc/app/src/main/cpp/crisp_session_jni.cpp#L158-L209). It uses four CPU threads, 192 cache frames, 192 FIFO frames, a 160-frame update interval, and batches at most 16 **already buffered** steps. The build-local adaptation follows [Mobile's checked source changes](https://github.com/lrq3000/Utterlane/blob/ac53f2da37714af3a418e7598e92cdc08616e2bc/tools/native_stream_options.py); CrispASR owns the model implementation. The worker does not load a speech recognition model, download files, or use FFmpeg.
 
 ## Build and stage

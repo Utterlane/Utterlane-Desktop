@@ -436,11 +436,16 @@ mod tests {
 
     #[test]
     fn accepted_clock_meeting_feasibility() {
+        use crate::live_speakers::backend_tests::{SERIAL, broken_pipe_factory};
+
+        let _serial = SERIAL.lock().unwrap();
+        let mut quiet_requests = None;
         // The real reader, windower and seam decide what can become authoritative. The decoder
         // returns an unambiguous timed word each second and completes with no simulated delay.
         // A segment sent by the recognizer is only a lower bound: the writer must also commit it.
         for (case, rate, channels, duration, quiet_cuts, first_draft, first_segment, pre_stop) in [
             ("quiet control", 16_000, 1, 9, true, 64_000, 112_000, true),
+            ("quiet with failing speaker", 16_000, 1, 9, true, 64_000, 112_000, true),
             ("short", 16_000, 1, 9, false, 96_000, 144_000, false),
             ("continuous mono", 16_000, 1, 18, false, 96_000, 256_000, true),
             ("continuous stereo", 48_000, 2, 18, false, 288_000, 716_480, true),
@@ -469,6 +474,14 @@ mod tests {
             let eof = Cell::new(false);
             let mut requests = Vec::new();
             let mut segments = Vec::new();
+            let (speakers, optional_result) = if case == "quiet with failing speaker" {
+                let (speaker, result) = CaptureSpeakers::start_with(
+                    "pipe-failure", Default::default(), broken_pipe_factory(), std::time::Duration::from_secs(2),
+                ).unwrap();
+                (Some(speaker), Some(result))
+            } else {
+                (None, None)
+            };
             assert!(recognize_windows(
                 MeetingFeed {
                     pcm: Cursor::new(pcm.as_slice()),
@@ -482,7 +495,7 @@ mod tests {
                 OwnedWindows::new(format).unwrap(),
                 &monitor,
                 &Cancellation::default(),
-                None,
+                speakers,
                 false,
                 |window, _| {
                     let first = u64::try_from(window[0] - 1000).unwrap() * 32;
@@ -526,6 +539,12 @@ mod tests {
             assert_eq!(actual, expected, "{case}: ordered raw words");
             assert_eq!(read_frame.get(), total, "{case}: synthetic PCM frames");
             assert_eq!(requests.len(), 3 - usize::from(case == "short"), "{case}: speech requests");
+            if let Some(result) = optional_result {
+                assert!(result.wait(&Cancellation::default()).is_err());
+                assert_eq!(quiet_requests.as_ref().unwrap(), &requests, "a speaker failure must not change ASR input");
+            } else if case == "quiet control" {
+                quiet_requests = Some(requests);
+            }
         }
     }
 
