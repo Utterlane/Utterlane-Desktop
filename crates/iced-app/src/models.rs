@@ -71,6 +71,9 @@ pub(crate) fn download_model(
         .iter()
         .find(|entry| entry.id == id)
         .ok_or_else(|| invalid("This model is not in the pinned catalog."))?;
+    if entry.url.is_empty() {
+        return Err(invalid("This speaker model is local-only. Choose the local Q5_K file in Models."));
+    }
     download_artifact(root, entry, progress, download)
 }
 
@@ -92,17 +95,29 @@ fn activate_artifact(
     let directory = models_directory(root)?;
     match check_directory(&directory) {
         Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return if entry.url.is_empty() {
+                Err(invalid("This speaker model is local-only. Choose the local Q5_K file in Models."))
+            } else {
+                Ok(None)
+            }
+        }
         Err(error) => return Err(error),
     }
     let path = directory.join(entry.filename);
     if !regular_file_exists(&path)? {
-        return Ok(None);
+        return if entry.url.is_empty() {
+            Err(invalid("This speaker model is local-only. Choose the local Q5_K file in Models."))
+        } else {
+            Ok(None)
+        };
     }
     progress(Progress::Verifying);
     let path = match verify(entry, &path) {
         Ok(path) => path,
-        Err(error) if matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::NotFound) => return Ok(None),
+        Err(error) if matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::NotFound) => {
+            return if entry.url.is_empty() { Err(error) } else { Ok(None) };
+        }
         Err(error) => return Err(error),
     };
     complete_catalog_selection(root, entry, path, Storage::Copy).map(Some)
@@ -916,6 +931,18 @@ mod tests {
     }
 
     #[test]
+    fn local_only_speaker_entry_cannot_start_a_network_download() {
+        let root = tempfile::tempdir().unwrap();
+        let result = download_model(root.path(), "nemotron-3-diarization-q5_k", |_| {});
+        match result {
+            Err(error) => assert!(error.to_string().contains("local-only"), "{error}"),
+            Ok(_) => panic!("a local-only speaker model started a download"),
+        }
+        fs::create_dir_all(root.path().join("models")).unwrap();
+        assert!(activate_installed(root.path(), "nemotron-3-diarization-q5_k", |_| {}).is_err());
+    }
+
+    #[test]
     fn catalog_distinguishes_speech_and_speaker_and_discloses_the_pinned_source() {
         let rows = catalog();
         assert_eq!(rows.len(), MODEL_CATALOG.len());
@@ -926,6 +953,10 @@ mod tests {
             assert_eq!(row.filename, entry.filename);
             assert_eq!(row.bytes, entry.bytes);
         }
+        assert_eq!(
+            rows.iter().find(|row| row.speaker).unwrap().id,
+            "nemotron-3-diarization-q8_0"
+        );
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("unknown.gguf");
         fs::write(&source, fixture()).unwrap();
