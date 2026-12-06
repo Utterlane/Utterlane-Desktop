@@ -2,7 +2,7 @@
 
 ## Verdict
 
-Implemented on `feature/finishing-estimate`, created from Desktop `main` at `26c10e2`. Do not merge as part of this assignment. Final candidate: `29a66a8` (includes `61d474d`, `b3efe51`, `83dd0c2`, `73f897e`).
+Implemented on `feature/finishing-estimate`, created from Desktop `main` at `26c10e2`. Do not merge as part of this assignment. Verified code candidate: `29a66a8` (includes `61d474d`, `b3efe51`, `83dd0c2`, `73f897e`); later documentation commits do not change production code.
 
 The HUD, AppKit/Linux HUD and workspace now read one shared projection of the remaining finalization work. The projection includes live speech and live speaker work (overlapped), the final speech pass and the final speaker pass for audio the live schedule needs to revisit. A take keeps its finalization display until queued speaker labels finish.
 
