@@ -13,7 +13,7 @@ A take can still run four stages before it is fully finalized:
 1. **Live ASR during capture.** Completed work is the committed or verified-reusable prefix; the remainder is the captured audio not yet recognized.
 2. **Live speaker labeling during capture.** It overlaps live ASR and yields to speech. The follower reports source frames read, 16 kHz frames processed, an audio-seconds-per-wall-second rate and the frames a future adaptive schedule deliberately skipped.
 3. **Final ASR.** It runs only for the audio the live path did not prove reusable, or for the whole source when the user enabled a full final decode.
-4. **Final speaker labeling.** It runs only when speaker labels are enabled and the result needs a later pass: either the verified replay path labels the whole source, or an adaptive live schedule skipped audio that the final pass must revisit. A live-owned result with no skipped audio adds no final speaker stage.
+4. **Final speaker labeling.** It runs only when speaker labels are enabled, the take retains text, and the result needs a later pass: either the verified replay path labels the whole source, or an adaptive live schedule skipped audio that the final pass must revisit. A live-owned result with no skipped audio adds no final speaker stage.
 
 Live ASR and live speakers overlap, so their remaining wall time is the **larger** of the two. The final stages add **serially** after Stop. A disabled stage is absent from the plan; it contributes neither weight nor time.
 
