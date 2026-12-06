@@ -721,6 +721,31 @@ fn just_stopped_hud_uses_live_timing_before_the_first_final_decoder_event() {
 }
 
 #[test]
+fn workspace_and_hud_read_the_same_finalization_projection() {
+    use utterlane_desktop::finalization::{FinishingPlan, StagePlan};
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, _) = App::boot(&crate::launch::Options {
+        root: Some(directory.path().to_owned()),
+        tray: false,
+        shortcuts: false,
+        startup: false,
+        help: false,
+    });
+    let plan = FinishingPlan::new(1_000, StagePlan::from_seconds(1.0, 0.5, 1.0))
+        .with_final_asr(Some(StagePlan::from_seconds(0.5, 0.0, 1.0)));
+    let _ = app.service_event(utterlane_controller::service::Update::HudFinishing {
+        id: "take-shared".into(),
+        caption: "Shared caption".into(),
+        plan: Some(plan),
+    });
+    let (fraction, measurement) = app.finishing_progress().expect("finalization projection");
+    let take = app.hud_finishing.visible(false).expect("visible finishing take");
+    assert_eq!(take.fraction(), Some(fraction));
+    assert_eq!(take.measurement(false), measurement);
+    assert_eq!(measurement, "≈ 1s left");
+}
+
+#[test]
 fn finalization_eta_uses_the_recording_clock_format_for_long_waits() {
     use utterlane_desktop::finalization::{FinishingPlan, StagePlan};
     let mut finishing = Finishing::default();
