@@ -76,6 +76,18 @@ pub const MODEL_CATALOG: &[ModelArtifact] = &[
         bytes: 107_012_128,
         sha256: "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1",
     },
+    // Locally produced Q5_K from the Q8_0 above with the pre-encode projection,
+    // output head, subpixel convolution and mel filterbank held at F32. No
+    // published download exists yet; the empty URL marks a local-only artifact.
+    ModelArtifact {
+        id: "nemotron-3-diarization-q5_k",
+        name: "NVIDIA Nemotron-3-Diarization Q5_K",
+        kind: ModelKind::Speaker,
+        filename: "Nemotron-3-Diarization.q5_k.gguf",
+        url: "",
+        bytes: 73_715_776,
+        sha256: "28ab2ef94b80c694099952a7eed70a21682f5362c4399d97886b2d8d5e4235aa",
+    },
 ];
 
 impl ModelArtifact {

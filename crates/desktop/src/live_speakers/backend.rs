@@ -60,7 +60,12 @@ impl Factory for SortformerFactory {
     }
 
     fn start(&self, model: &Path, cancel: Cancellation) -> io::Result<Box<dyn Backend + Send>> {
-        let artifact = MODEL_CATALOG.iter().find(|item| item.kind == ModelKind::Speaker)
+        // Select the catalog entry that matches the selected file, rather than
+        // assuming the first speaker artifact. The size and SHA-256 check below
+        // remains the capability gate for every optional speaker model.
+        let bytes = model.metadata()?.len();
+        let artifact = MODEL_CATALOG.iter()
+            .find(|item| item.kind == ModelKind::Speaker && item.bytes == bytes)
             .ok_or_else(super::unavailable)?;
         let pin = PinnedSpeaker::open(model, artifact.bytes)?;
         artifact.verify_file(&pin.file).map_err(io::Error::other)?;
