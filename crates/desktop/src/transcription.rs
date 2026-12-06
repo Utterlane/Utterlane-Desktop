@@ -1745,14 +1745,50 @@ impl JobStore {
         plain: &JobResult,
         live: Option<crate::live_speakers::LiveSpeakerResult>,
     ) -> io::Result<Vec<SpeakerSegment>> {
+        self.run_speaker_labels_with_live_progress(id, speaker_model, plain, live, None, None)
+    }
+
+    /// A controller can forward final-pass and live-drain progress to the finishing estimate
+    /// without changing the transcript path.
+    pub fn run_speaker_labels_with_live_progress(
+        &self,
+        id: &str,
+        speaker_model: &Path,
+        plain: &JobResult,
+        live: Option<crate::live_speakers::LiveSpeakerResult>,
+        progress: Option<std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>>,
+        live_progress: Option<std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>>,
+    ) -> io::Result<Vec<SpeakerSegment>> {
         let artifact = MODEL_CATALOG
             .iter()
             .find(|model| model.kind == ModelKind::Speaker)
             .ok_or_else(|| invalid("No verified speaker model is available in the catalog."))?;
-        self.label_with_artifact(id, speaker_model, plain, artifact, live, false)
+        self.label_with_artifact_progress(
+            id,
+            speaker_model,
+            plain,
+            artifact,
+            live,
+            false,
+            progress.as_deref(),
+            live_progress.as_deref(),
+        )
     }
 
+    #[cfg(test)]
     fn label_with_artifact(
+        &self,
+        id: &str,
+        speaker_model: &Path,
+        plain: &JobResult,
+        artifact: &ModelArtifact,
+        live: Option<crate::live_speakers::LiveSpeakerResult>,
+        cli_oracle: bool,
+    ) -> io::Result<Vec<SpeakerSegment>> {
+        self.label_with_artifact_progress(id, speaker_model, plain, artifact, live, cli_oracle, None, None)
+    }
+
+    fn label_with_artifact_progress(
         &self,
         id: &str,
         speaker_model: &Path,
@@ -1760,6 +1796,8 @@ impl JobStore {
         _artifact: &ModelArtifact,
         live: Option<crate::live_speakers::LiveSpeakerResult>,
         _cli_oracle: bool,
+        progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+        live_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
     ) -> io::Result<Vec<SpeakerSegment>> {
         self.cancellation.check()?;
         let dir = self.directory(id)?;
@@ -1772,12 +1810,12 @@ impl JobStore {
         let mut legacy_source = None;
         if let Some(live) = live {
             let timed = if live.owns_transcript(id) {
-                Some(live.wait(&self.cancellation)?)
+                Some(live.wait_observed(&self.cancellation, live_progress)?)
             } else {
                 match live.take_replay(id) {
                     ReplayEvidence::Timed(replay) => {
                         let take = id.strip_prefix("take-").ok_or_else(|| invalid("The job does not own this audio source."))?;
-                        Some(live.label_replay(&self.root, take, replay, &self.cancellation)?)
+                        Some(live.label_replay(&self.root, take, replay, &self.cancellation, progress)?)
                     }
                     ReplayEvidence::SourceChanged => {
                         live.cancel();

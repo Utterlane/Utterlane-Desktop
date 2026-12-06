@@ -1,0 +1,650 @@
+//! Work-weighted projection of how long a take still needs before it is fully finalized.
+//!
+//! Live recognition and live speaker labeling overlap, so their remaining wall time is the
+//! slower of the two, not a sum. Final passes run after Stop and add serially. The projection
+//! deliberately uses wall-time weights rather than raw audio seconds: a speaker stage that
+//! processes one audio second per wall second is a hundred times more expensive than a speech
+//! stage that processes ten, and the bar must reflect that before the final pass starts.
+//!
+//! Throughput is learned per stage with a bounded exponential moving average. A conservative
+//! seed keeps the first estimate honest, and a sample is clamped relative to the current rate
+//! so one unusually fast or slow window cannot dominate the estimate.
+
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
+
+/// Conservative speech throughput until a real window is measured (audio seconds per wall second).
+pub const ASR_AUDIO_PER_WALL_SEED: f64 = 1.0;
+/// Conservative speaker throughput until a real window is measured. The recorded Meeting
+/// baseline was about 0.75 audio/wall, so 0.5 leaves room for slower machines and contention.
+pub const SPEAKER_AUDIO_PER_WALL_SEED: f64 = 0.5;
+
+/// A new sample moves the estimate by this share. Higher values react faster to a genuinely
+/// slower stage, at the cost of more visible ETA movement.
+const EMA_WEIGHT: f64 = 0.35;
+/// A sample may not move the estimate by more than this factor in one update. A stalled window
+/// still slows the estimate, but one outlier cannot redefine it.
+const OUTLIER_FACTOR: f64 = 4.0;
+const MIN_AUDIO_PER_WALL: f64 = 0.02;
+const MAX_AUDIO_PER_WALL: f64 = 100.0;
+
+/// One throughput estimate, in audio seconds processed per wall second.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RateEstimate {
+    audio_per_wall: f64,
+}
+
+impl RateEstimate {
+    pub fn new(seed: f64) -> Self {
+        Self {
+            audio_per_wall: finite_positive(seed).clamp(MIN_AUDIO_PER_WALL, MAX_AUDIO_PER_WALL),
+        }
+    }
+
+    pub fn audio_per_wall(self) -> f64 {
+        self.audio_per_wall
+    }
+
+    /// Update from one measured window. `audio` is the duration of input the stage consumed and
+    /// `elapsed` is the wall time spent on that window, excluding idle waiting.
+    pub fn observe(&mut self, audio: Duration, elapsed: Duration) {
+        if audio.is_zero() || elapsed.is_zero() {
+            return;
+        }
+        let sample = audio.as_secs_f64() / elapsed.as_secs_f64();
+        self.observe_rate(sample);
+    }
+
+    pub fn observe_frames(&mut self, frames: u64, sample_rate: u32, elapsed: Duration) {
+        if frames == 0 || sample_rate == 0 {
+            return;
+        }
+        self.observe(
+            Duration::from_secs_f64(frames as f64 / f64::from(sample_rate)),
+            elapsed,
+        );
+    }
+
+    fn observe_rate(&mut self, sample: f64) {
+        if !sample.is_finite() || sample <= 0.0 {
+            return;
+        }
+        let lower = (self.audio_per_wall / OUTLIER_FACTOR).max(MIN_AUDIO_PER_WALL);
+        let upper = (self.audio_per_wall * OUTLIER_FACTOR).min(MAX_AUDIO_PER_WALL);
+        let bounded = sample.clamp(lower, upper);
+        self.audio_per_wall = self.audio_per_wall * (1.0 - EMA_WEIGHT) + bounded * EMA_WEIGHT;
+    }
+}
+
+/// How much audio a stage has to process and how far it has got.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StagePlan {
+    pub total: Duration,
+    pub completed: Duration,
+    pub rate: f64,
+}
+
+impl StagePlan {
+    pub fn new(total: Duration, completed: Duration, rate: f64) -> Self {
+        let total = total.as_secs_f64().max(0.0);
+        Self {
+            total: Duration::from_secs_f64(total),
+            completed: Duration::from_secs_f64(completed.as_secs_f64().clamp(0.0, total)),
+            rate: RateEstimate::new(rate).audio_per_wall(),
+        }
+    }
+
+    pub fn from_seconds(total: f64, completed: f64, rate: f64) -> Self {
+        Self::new(
+            Duration::from_secs_f64(finite_non_negative(total)),
+            Duration::from_secs_f64(finite_non_negative(completed)),
+            rate,
+        )
+    }
+
+    pub fn from_frames(total: u64, completed: u64, sample_rate: u32, rate: f64) -> Self {
+        if sample_rate == 0 {
+            return Self::from_seconds(0.0, 0.0, rate);
+        }
+        let seconds = |frames: u64| frames as f64 / f64::from(sample_rate);
+        Self::from_seconds(seconds(total), seconds(completed.min(total)), rate)
+    }
+
+    pub fn enabled(&self) -> bool {
+        !self.total.is_zero()
+    }
+}
+
+/// The stages that will run before this take is complete. A missing stage is a stage that will
+/// not run, which is how disabled final passes are excluded from both the work weight and the ETA.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FinishingPlan {
+    pub sample_rate: u32,
+    pub live_asr: StagePlan,
+    pub live_speakers: Option<StagePlan>,
+    pub final_asr: Option<StagePlan>,
+    pub final_speakers: Option<StagePlan>,
+}
+
+impl FinishingPlan {
+    pub fn new(sample_rate: u32, live_asr: StagePlan) -> Self {
+        Self {
+            sample_rate,
+            live_asr,
+            live_speakers: None,
+            final_asr: None,
+            final_speakers: None,
+        }
+    }
+
+    pub fn with_live_speakers(mut self, stage: Option<StagePlan>) -> Self {
+        self.live_speakers = stage;
+        self
+    }
+
+    pub fn with_final_asr(mut self, stage: Option<StagePlan>) -> Self {
+        self.final_asr = stage;
+        self
+    }
+
+    pub fn with_final_speakers(mut self, stage: Option<StagePlan>) -> Self {
+        self.final_speakers = stage;
+        self
+    }
+}
+
+/// The value both surfaces render. `fraction` is already clamped and monotone within the take.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FinishingProjection {
+    pub fraction: f64,
+    pub remaining: Duration,
+}
+
+#[derive(Clone, Debug)]
+struct Stage {
+    total: f64,
+    completed: f64,
+    rate: RateEstimate,
+}
+
+impl Stage {
+    fn from_plan(plan: StagePlan) -> Self {
+        Self {
+            total: plan.total.as_secs_f64().max(0.0),
+            completed: plan
+                .completed
+                .as_secs_f64()
+                .clamp(0.0, plan.total.as_secs_f64().max(0.0)),
+            rate: RateEstimate::new(plan.rate),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.total > 0.0
+    }
+
+    fn remaining_audio(&self) -> f64 {
+        (self.total - self.completed).max(0.0)
+    }
+
+    fn remaining_wall(&self) -> f64 {
+        self.remaining_audio() / self.rate.audio_per_wall()
+    }
+
+    fn total_wall(&self) -> f64 {
+        self.total / self.rate.audio_per_wall()
+    }
+
+    fn observe(&mut self, completed: f64) {
+        self.completed = completed.clamp(0.0, self.total);
+    }
+
+    fn finish(&mut self) {
+        self.completed = self.total;
+    }
+}
+
+/// Mutable tracker. Observations are cheap and lock-free; the UI can update it from progress
+/// events without waiting for inference or for the journal writer.
+#[derive(Clone, Debug)]
+pub struct FinishingProgress {
+    sample_rate: u32,
+    live_asr: Stage,
+    live_speakers: Option<Stage>,
+    final_asr: Option<Stage>,
+    final_speakers: Option<Stage>,
+    last_final_asr: Option<(u64, Instant)>,
+    last_final_speakers: Option<(u64, Instant)>,
+    last_fraction: Cell<f64>,
+}
+
+impl FinishingProgress {
+    pub fn new(plan: FinishingPlan) -> Self {
+        let sample_rate = plan.sample_rate;
+        Self {
+            sample_rate,
+            live_asr: Stage::from_plan(plan.live_asr),
+            live_speakers: plan
+                .live_speakers
+                .filter(StagePlan::enabled)
+                .map(Stage::from_plan),
+            final_asr: plan
+                .final_asr
+                .filter(StagePlan::enabled)
+                .map(Stage::from_plan),
+            final_speakers: plan
+                .final_speakers
+                .filter(StagePlan::enabled)
+                .map(Stage::from_plan),
+            last_final_asr: None,
+            last_final_speakers: None,
+            last_fraction: Cell::new(0.0),
+        }
+    }
+
+    /// True when at least one stage has work. An empty plan is a take that needs no estimate.
+    pub fn is_empty(&self) -> bool {
+        !self.live_asr.enabled()
+            && self
+                .live_speakers
+                .as_ref()
+                .is_none_or(|stage| !stage.enabled())
+            && self.final_asr.as_ref().is_none_or(|stage| !stage.enabled())
+            && self
+                .final_speakers
+                .as_ref()
+                .is_none_or(|stage| !stage.enabled())
+    }
+
+    pub fn observe_live_asr(&mut self, completed: Duration) {
+        self.live_asr.observe(completed.as_secs_f64());
+    }
+
+    pub fn measure_live_asr(&mut self, audio: Duration, elapsed: Duration) {
+        self.live_asr.rate.observe(audio, elapsed);
+    }
+
+    pub fn observe_live_speakers(&mut self, completed: Duration) {
+        if let Some(stage) = &mut self.live_speakers {
+            stage.observe(completed.as_secs_f64());
+        }
+    }
+
+    pub fn measure_live_speakers(&mut self, audio: Duration, elapsed: Duration) {
+        if let Some(stage) = &mut self.live_speakers {
+            stage.rate.observe(audio, elapsed);
+        }
+    }
+
+    /// A full final decode replaces earlier measurement with a new total. The fraction never
+    /// moves backwards, so the caller can report this transition without a visual reset.
+    pub fn reset_final_asr(&mut self, total_frames: u64) {
+        if let Some(stage) = &mut self.final_asr {
+            let total = frames_to_seconds(total_frames, self.sample_rate);
+            if total > 0.0 {
+                stage.total = total;
+            }
+            stage.completed = 0.0;
+            self.last_final_asr = None;
+        }
+    }
+
+    pub fn observe_final_asr(&mut self, completed_frames: u64, total_frames: u64, at: Instant) {
+        let Some(stage) = &mut self.final_asr else {
+            return;
+        };
+        if total_frames > 0 {
+            let total = frames_to_seconds(total_frames, self.sample_rate);
+            if total > 0.0 {
+                // A verified fast path can report one native work unit. Keep the real audio
+                // duration as the weight; only the completed share moves.
+                stage.total = stage.total.max(total);
+            }
+        }
+        if let Some((previous, started)) = self.last_final_asr
+            && completed_frames > previous
+            && let Some(elapsed) = at.checked_duration_since(started)
+        {
+            stage
+                .rate
+                .observe_frames(completed_frames - previous, self.sample_rate, elapsed);
+        }
+        self.last_final_asr = Some((completed_frames, at));
+        stage.observe(frames_to_seconds(completed_frames, self.sample_rate));
+    }
+
+    pub fn finish_final_asr(&mut self) {
+        if let Some(stage) = &mut self.final_asr {
+            stage.finish();
+        }
+    }
+
+    pub fn observe_final_speakers(
+        &mut self,
+        completed_frames: u64,
+        total_frames: u64,
+        at: Instant,
+    ) {
+        let Some(stage) = &mut self.final_speakers else {
+            return;
+        };
+        if total_frames > 0 {
+            let total = frames_to_seconds(total_frames, self.sample_rate);
+            if total > 0.0 {
+                stage.total = stage.total.max(total);
+            }
+        }
+        if let Some((previous, started)) = self.last_final_speakers
+            && completed_frames > previous
+            && let Some(elapsed) = at.checked_duration_since(started)
+        {
+            stage
+                .rate
+                .observe_frames(completed_frames - previous, self.sample_rate, elapsed);
+        }
+        self.last_final_speakers = Some((completed_frames, at));
+        stage.observe(frames_to_seconds(completed_frames, self.sample_rate));
+    }
+
+    pub fn finish_final_speakers(&mut self) {
+        if let Some(stage) = &mut self.final_speakers {
+            stage.finish();
+        }
+    }
+
+    /// Called when the live worker has ended, so a small scheduling remainder does not keep the
+    /// bar below 100 percent after everything else has been published.
+    pub fn finish_live(&mut self) {
+        self.live_asr.finish();
+        if let Some(stage) = &mut self.live_speakers {
+            stage.finish();
+        }
+    }
+
+    pub fn finish(&mut self) {
+        self.finish_live();
+        self.finish_final_asr();
+        self.finish_final_speakers();
+    }
+
+    /// Current projection. The returned fraction is monotone for the lifetime of this tracker.
+    pub fn projection(&self) -> FinishingProjection {
+        let live_remaining = self.live_asr.remaining_wall().max(
+            self.live_speakers
+                .as_ref()
+                .map_or(0.0, Stage::remaining_wall),
+        );
+        let live_total = self
+            .live_asr
+            .total_wall()
+            .max(self.live_speakers.as_ref().map_or(0.0, Stage::total_wall));
+        let final_asr_remaining = self.final_asr.as_ref().map_or(0.0, Stage::remaining_wall);
+        let final_asr_total = self.final_asr.as_ref().map_or(0.0, Stage::total_wall);
+        let final_speakers_remaining = self
+            .final_speakers
+            .as_ref()
+            .map_or(0.0, Stage::remaining_wall);
+        let final_speakers_total = self.final_speakers.as_ref().map_or(0.0, Stage::total_wall);
+
+        let total = live_total + final_asr_total + final_speakers_total;
+        let remaining = live_remaining + final_asr_remaining + final_speakers_remaining;
+        let raw = if total <= 0.0 {
+            1.0
+        } else {
+            (1.0 - remaining / total).clamp(0.0, 1.0)
+        };
+        let fraction = raw.max(self.last_fraction.get()).clamp(0.0, 1.0);
+        self.last_fraction.set(fraction);
+        FinishingProjection {
+            fraction,
+            remaining: Duration::from_secs_f64(finite_non_negative(remaining)),
+        }
+    }
+}
+
+fn frames_to_seconds(frames: u64, sample_rate: u32) -> f64 {
+    if sample_rate == 0 {
+        0.0
+    } else {
+        frames as f64 / f64::from(sample_rate)
+    }
+}
+
+fn finite_positive(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        ASR_AUDIO_PER_WALL_SEED
+    }
+}
+
+fn finite_non_negative(value: f64) -> f64 {
+    if value.is_finite() && value >= 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seconds(value: f64) -> Duration {
+        Duration::from_secs_f64(value)
+    }
+
+    fn plan(
+        live_asr: StagePlan,
+        live_speakers: Option<StagePlan>,
+        final_asr: Option<StagePlan>,
+        final_speakers: Option<StagePlan>,
+    ) -> FinishingPlan {
+        FinishingPlan::new(16_000, live_asr)
+            .with_live_speakers(live_speakers)
+            .with_final_asr(final_asr)
+            .with_final_speakers(final_speakers)
+    }
+
+    #[test]
+    fn ema_clamps_an_outlier_and_recovers_toward_the_measured_rate() {
+        let mut rate = RateEstimate::new(1.0);
+        // One ten-times window may not turn a one-times seed into a ten-times estimate.
+        rate.observe(seconds(10.0), seconds(1.0));
+        assert!(rate.audio_per_wall() > 1.0);
+        assert!(rate.audio_per_wall() < 4.0);
+        // Ordinary windows pull the estimate back toward the real throughput.
+        for _ in 0..12 {
+            rate.observe(seconds(1.0), seconds(1.0));
+        }
+        assert!((0.8..1.2).contains(&rate.audio_per_wall()), "{rate:?}");
+    }
+
+    #[test]
+    fn a_stalled_window_slows_the_estimate_without_zeroing_it() {
+        let mut rate = RateEstimate::new(1.0);
+        rate.observe(seconds(1.0), seconds(100.0));
+        assert!(rate.audio_per_wall() >= 0.25, "{rate:?}");
+        assert!(rate.audio_per_wall() < 1.0, "{rate:?}");
+    }
+
+    #[test]
+    fn overlap_uses_the_slower_live_stage_not_the_sum() {
+        let progress = FinishingProgress::new(plan(
+            StagePlan::from_seconds(60.0, 60.0, 6.0),
+            Some(StagePlan::from_seconds(60.0, 30.0, 1.0)),
+            None,
+            None,
+        ));
+        let projection = progress.projection();
+        assert_eq!(projection.remaining, seconds(30.0));
+        assert!((projection.fraction - 0.5).abs() < 0.001, "{projection:?}");
+    }
+
+    #[test]
+    fn final_passes_add_serially_and_only_when_present() {
+        let without_finals = plan(
+            StagePlan::from_seconds(60.0, 60.0, 6.0),
+            Some(StagePlan::from_seconds(60.0, 60.0, 1.0)),
+            None,
+            None,
+        );
+        assert_eq!(
+            FinishingProgress::new(without_finals)
+                .projection()
+                .remaining,
+            Duration::ZERO
+        );
+
+        let with_finals = plan(
+            StagePlan::from_seconds(60.0, 60.0, 6.0),
+            Some(StagePlan::from_seconds(60.0, 60.0, 1.0)),
+            Some(StagePlan::from_seconds(10.0, 0.0, 2.0)),
+            Some(StagePlan::from_seconds(20.0, 0.0, 1.0)),
+        );
+        assert_eq!(
+            FinishingProgress::new(with_finals).projection().remaining,
+            seconds(25.0)
+        );
+    }
+
+    #[test]
+    fn a_slow_final_speaker_stage_is_weighted_before_it_starts() {
+        let progress = FinishingProgress::new(plan(
+            StagePlan::from_seconds(10.0, 10.0, 10.0),
+            None,
+            Some(StagePlan::from_seconds(10.0, 10.0, 10.0)),
+            Some(StagePlan::from_seconds(100.0, 0.0, 1.0)),
+        ));
+        // Live and the short final ASR are done, but the bar must not sit at 90 percent while
+        // the 100-second speaker pass remains. Its weight was present from the start.
+        let projection = progress.projection();
+        assert!(projection.fraction < 0.02, "{projection:?}");
+        assert_eq!(projection.remaining, seconds(100.0));
+    }
+
+    #[test]
+    fn fraction_is_clamped_and_never_moves_backwards() {
+        let mut progress = FinishingProgress::new(plan(
+            StagePlan::from_seconds(100.0, 50.0, 1.0),
+            None,
+            Some(StagePlan::from_seconds(100.0, 0.0, 1.0)),
+            None,
+        ));
+        // Live is half done and the final pass is entirely ahead: one third of the weighted work.
+        assert!((progress.projection().fraction - 0.25).abs() < 0.001);
+        // A full final pass replaces the earlier total with more work. The fraction must not
+        // move backwards even though the raw ratio just fell.
+        progress.reset_final_asr(16_000 * 300);
+        assert!((progress.projection().fraction - 0.25).abs() < 0.001);
+        progress.finish_live();
+        progress.observe_final_asr(16_000 * 300, 16_000 * 200, Instant::now());
+        assert!((progress.projection().fraction - 1.0).abs() < 0.001);
+        progress.observe_live_asr(seconds(0.0));
+        assert!((progress.projection().fraction - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn an_empty_plan_is_complete_and_has_no_pending_work() {
+        let progress = FinishingProgress::new(plan(
+            StagePlan::from_seconds(0.0, 0.0, 1.0),
+            None,
+            None,
+            None,
+        ));
+        assert!(progress.is_empty());
+        let projection = progress.projection();
+        assert_eq!(projection.fraction, 1.0);
+        assert_eq!(projection.remaining, Duration::ZERO);
+    }
+
+    /// Controlled measured run. The stage clocks below are simulated in wall time so the test
+    /// measures the tracker's predictions rather than model-loading variance. The same code path
+    /// is used by the live UI. Error is reported at each quarter of the known completion time.
+    #[test]
+    fn measured_projection_tracks_completion_at_each_quarter() {
+        // A 120-second Meeting: live ASR at 4x, live speakers at 0.8x, then a 10-second final
+        // ASR tail at 4x and a 30-second skipped-speaker pass at 0.8x.
+        let mut progress = FinishingProgress::new(plan(
+            StagePlan::from_seconds(120.0, 0.0, 4.0),
+            Some(StagePlan::from_seconds(120.0, 0.0, 0.8)),
+            Some(StagePlan::from_seconds(10.0, 0.0, 4.0)),
+            Some(StagePlan::from_seconds(30.0, 0.0, 0.8)),
+        ));
+        let live_asr: f64 = 120.0 / 4.0;
+        let live_speakers: f64 = 120.0 / 0.8;
+        let final_asr: f64 = 10.0 / 4.0;
+        let final_speakers: f64 = 30.0 / 0.8;
+        let live_wall = live_asr.max(live_speakers);
+        let total_wall = live_wall + final_asr + final_speakers;
+        let mut elapsed: f64 = 0.0;
+        let step: f64 = 0.05;
+        let mut milestone = 0;
+        let targets = [0.25, 0.5, 0.75, 1.0];
+        let mut rows = Vec::new();
+        let mut last_fraction = 0.0;
+        while elapsed < total_wall + 0.001 {
+            let live_audio = (elapsed.min(live_wall) * 4.0).min(120.0);
+            let speaker_audio = (elapsed.min(live_wall) * 0.8).min(120.0);
+            progress.observe_live_asr(seconds(live_audio));
+            progress.observe_live_speakers(seconds(speaker_audio));
+            if elapsed > live_wall {
+                let final_elapsed = elapsed - live_wall;
+                let asr_audio = (final_elapsed * 4.0).min(10.0);
+                // The final speaker pass starts only after the final ASR pass ends.
+                let speaker_elapsed = (final_elapsed - final_asr).max(0.0);
+                let speaker_audio = (speaker_elapsed * 0.8).min(30.0);
+                progress.observe_final_asr(
+                    (asr_audio * 16_000.0) as u64,
+                    160_000,
+                    Instant::now() + Duration::from_secs_f64(elapsed),
+                );
+                progress.observe_final_speakers(
+                    (speaker_audio * 16_000.0) as u64,
+                    480_000,
+                    Instant::now() + Duration::from_secs_f64(elapsed),
+                );
+                if final_elapsed >= final_asr {
+                    progress.finish_final_asr();
+                }
+                if final_elapsed >= final_asr + final_speakers {
+                    progress.finish_final_speakers();
+                }
+            }
+            if milestone < targets.len() && elapsed >= total_wall * targets[milestone] {
+                let projection = progress.projection();
+                assert!(
+                    projection.fraction >= last_fraction,
+                    "fraction moved backwards at {}",
+                    targets[milestone]
+                );
+                last_fraction = projection.fraction;
+                let predicted = projection.remaining.as_secs_f64();
+                let actual = (total_wall - elapsed).max(0.0);
+                let error = if actual > 0.01 {
+                    (predicted - actual).abs() / actual * 100.0
+                } else {
+                    predicted * 100.0
+                };
+                rows.push((targets[milestone], predicted, actual, error));
+                milestone += 1;
+            }
+            elapsed += step;
+        }
+        progress.finish();
+        assert_eq!(progress.projection().fraction, 1.0);
+        for (quarter, predicted, actual, error) in &rows {
+            println!(
+                "at {:>3}%: predicted {:.2}s, actual {:.2}s, error {:.1}%",
+                quarter * 100.0,
+                predicted,
+                actual,
+                error
+            );
+            assert!(*error < 12.0, "{quarter}: {error}%");
+        }
+        assert_eq!(rows.len(), 4);
+    }
+}

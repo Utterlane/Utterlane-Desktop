@@ -64,6 +64,8 @@ pub struct LiveStatus {
     pub tentative: Option<LiveSegment>,
     pub committed_segments: u64,
     pub captured_frames: u64,
+    /// Source sample rate of the first accepted block. Zero until capture reports a format.
+    pub sample_rate: u32,
     /// Total covered frames, not the end of the latest segment: windows may have been skipped between commits.
     pub committed_frames: u64,
     /// Smoothed wall-clock inference cost per input frame, excluding idle time and tentative drafts.
@@ -134,6 +136,7 @@ impl LiveMonitor {
                 tentative: None,
                 committed_segments: 0,
                 captured_frames: 0,
+                sample_rate: 0,
                 committed_frames: 0,
                 decode_seconds_per_frame: None,
                 skipped_frames: 0,
@@ -386,7 +389,10 @@ impl Live {
 
     /// Called only after all supplied frames have been journaled. Neither feeding windows nor observing results waits for model work.
     pub(crate) fn offer(&mut self, format: InputFormat, end: u64, pcm: &[i16]) {
-        self.monitor.state().captured_frames = end;
+        let mut status = self.monitor.state();
+        status.captured_frames = end;
+        status.sample_rate = format.sample_rate;
+        drop(status);
         if self.sender.is_none() {
             self.monitor.settle(false);
             return;

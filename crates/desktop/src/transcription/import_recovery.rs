@@ -327,7 +327,7 @@ impl ImportTiming {
             };
             let channels = wav.as_ref().map_or(1, |wav| wav.format.channels);
             let format = utterlane_audio_input::InputFormat { sample_rate: rate, channels };
-            crate::live_speakers::label_import_pcm(model, cancel, format, self.frames, &words, |consume| {
+            crate::live_speakers::label_import_pcm(model, cancel, format, self.frames, &words, None, |consume| {
                 let mut digest = Sha256::new();
                 let mut frames = 0;
                 if let Some(wav) = wav {
