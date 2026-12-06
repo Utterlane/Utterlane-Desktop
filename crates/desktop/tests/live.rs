@@ -509,25 +509,44 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
 #[test]
 #[ignore = "requires bundled timed speech and speaker workers, local catalog weights and the public CrispASR multispeaker fixture"]
 fn streaming_speakers_attach_to_the_committed_meeting_without_another_decode() -> io::Result<()> {
-    streaming_meeting_labels(false, 1)
+    streaming_meeting(false, 1, true, None)
 }
 
 #[cfg(windows)]
 #[test]
 #[ignore = "requires bundled timed speech and speaker workers, local catalog weights and the public CrispASR multispeaker fixture"]
 fn streaming_speakers_attach_to_the_replayed_meeting_without_another_decode() -> io::Result<()> {
-    streaming_meeting_labels(true, 1)
+    streaming_meeting(true, 1, true, None)
 }
 
 #[cfg(windows)]
 #[test]
 #[ignore = "paces six repetitions of independently selected voices from the approved public multi-speaker fixture"]
 fn streaming_meeting_tracks_returning_speakers() -> io::Result<()> {
-    streaming_meeting_labels(false, 6)
+    streaming_meeting(false, 6, true, None)
+}
+
+#[cfg(all(windows, feature = "meeting-bench"))]
+#[test]
+#[ignore = "use scripts/measure_meeting.py with the pinned local Meeting fixture and native workers"]
+fn measure_live_meeting_pair() -> io::Result<()> {
+    let labels = match env::var("UTTERLANE_BENCH_LABELS").as_deref() {
+        Ok("off") => false,
+        Ok("on") => true,
+        _ => panic!("UTTERLANE_BENCH_LABELS must be off or on"),
+    };
+    let threads: u16 = env::var("UTTERLANE_BENCH_THREADS").unwrap().parse().unwrap();
+    assert!(matches!(threads, 2 | 4 | 6 | 8));
+    let repetitions = match env::var("UTTERLANE_BENCH_SMOKE").as_deref() {
+        Ok("1") => 1,
+        Err(env::VarError::NotPresent) => 6,
+        _ => panic!("UTTERLANE_BENCH_SMOKE must be unset or 1"),
+    };
+    streaming_meeting(false, repetitions, labels, Some(threads))
 }
 
 #[cfg(windows)]
-fn streaming_meeting_labels(replay: bool, repetitions: usize) -> io::Result<()> {
+fn streaming_meeting(replay: bool, repetitions: usize, with_labels: bool, threads: Option<u16>) -> io::Result<()> {
     let path = |key| PathBuf::from(env::var_os(key).unwrap());
     let (source, rate, digest) = public_speech_pcm(path("UTTERLANE_TEST_MULTISPEAKER_WAV"))?;
     assert_eq!(digest, "89df66bf07244cdb967d5dea8c944f0920bc0ade2bb429a9c602947ea102784c");
@@ -553,21 +572,31 @@ fn streaming_meeting_labels(replay: bool, repetitions: usize) -> io::Result<()> 
         executable: path("UTTERLANE_TEST_CRISPASR"),
         model: path("UTTERLANE_TEST_GGUF"),
         language: Some("en".into()),
-        resources: Default::default(),
+        resources: utterlane_desktop::settings::DecodeResources { threads, ..Default::default() },
     };
+    #[cfg(feature = "meeting-bench")]
+    if threads.is_some() {
+        local_asr::resident::begin_test_exchanges();
+    }
     local_asr::resident::enable();
     let root = tempfile::tempdir()?;
+    #[cfg(feature = "meeting-bench")]
+    let wall_start = Instant::now();
     let mut sink = PcmSink::new_with_live(root.path(), "meeting", engine.clone())?;
     let monitor = sink.live_monitor().unwrap();
-    let (stream, speakers) = utterlane_desktop::live_speakers::CaptureSpeakers::start("meeting", path("UTTERLANE_TEST_SPEAKER_GGUF"))
-        .expect("matching speaker worker beside the engine");
-    sink.attach_live_speakers(stream);
+    let speakers = with_labels.then(|| {
+        let (stream, result) = utterlane_desktop::live_speakers::CaptureSpeakers::start("meeting", path("UTTERLANE_TEST_SPEAKER_GGUF"))
+            .expect("matching speaker worker beside the engine");
+        sink.attach_live_speakers(stream);
+        result
+    });
     let start = Instant::now();
     let mut fed = 0;
     let mut first_plain = None;
     let mut first_label = None;
     let mut first_activity = None;
     let mut first_provisional = None;
+    let mut first_accepted = None;
     let mut accepted_excerpt = None;
     let mut last_provisional = None;
     let mut provisional_updates = 0;
@@ -579,10 +608,11 @@ fn streaming_meeting_labels(replay: bool, repetitions: usize) -> io::Result<()> 
         sink.accept(FORMAT, block)?;
         if first_plain.is_none() {
             let view = monitor.snapshot();
-            if view.latest.is_some() || view.tentative.is_some() {
+            if [view.latest, view.tentative].iter().flatten().any(|segment| !segment.text.trim().is_empty()) {
                 first_plain = Some(start.elapsed());
             }
         }
+        let Some(speakers) = &speakers else { continue };
         if matches!(speakers.activity(), utterlane_desktop::live_speakers::SpeakerActivity::Speaking(_)) {
             first_activity.get_or_insert_with(|| start.elapsed());
         }
@@ -595,6 +625,7 @@ fn streaming_meeting_labels(replay: bool, repetitions: usize) -> io::Result<()> 
                     last_provisional = Some(caption.text);
                 }
             } else {
+                first_accepted.get_or_insert_with(|| start.elapsed());
                 accepted_excerpt.get_or_insert(caption.text);
             }
         }
@@ -603,27 +634,43 @@ fn streaming_meeting_labels(replay: bool, repetitions: usize) -> io::Result<()> 
     let summary = sink.finish()?.summary.unwrap();
     let coverage = StoppedLiveCoverage::from_stop(root.path(), "meeting", &engine, &monitor, summary);
     assert_eq!(coverage.is_none(), replay, "{:?}", monitor.snapshot());
-    let jobs = JobStore::open(root.path())?.with_live_speaker_proof(speakers.proof());
+    if threads.is_some() {
+        // A timed proof requires coverage through EOF; an untimed prefix may use an uncounted CLI suffix.
+        assert!(monitor.follows_saved_audio() && coverage.is_some(), "matched witness requires timed reuse through EOF");
+    }
+    let jobs = JobStore::open(root.path())?;
+    let jobs = match &speakers {
+        Some(speakers) => jobs.with_live_speaker_proof(speakers.proof()),
+        None => jobs,
+    };
     let job = jobs.enqueue_streamed_take("meeting", &engine, Settings::default().retention_policy(), coverage, true)?;
     let (progress_tx, progress_rx) = std::sync::mpsc::channel();
     let plain = jobs.spawn_with_job_progress(&job.id, Vocabulary::new(&[]).unwrap(), None, move |event| {
         let _ = progress_tx.send(event);
     })?.join().expect("speech job panicked")?;
     let plain_time = stopped.elapsed();
+    assert!(!plain.raw.trim().is_empty(), "Meeting did not produce text");
+    // Publication cannot silently pass via the legacy CLI path: only the worker started with the verified catalog file.
+    let (labels, labels_time) = if let Some(speakers) = speakers {
+        let model = root.path().join("no-legacy-model.gguf");
+        let labels = jobs.run_speaker_labels_with_live(&job.id, &model, &plain, Some(speakers))?;
+        let elapsed = stopped.elapsed();
+        assert_eq!(jobs.speaker_labels(&job.id, &plain)?.unwrap(), labels);
+        (labels, Some(elapsed))
+    } else {
+        assert!(jobs.speaker_labels(&job.id, &plain)?.is_none());
+        (Vec::new(), None)
+    };
     assert_eq!(progress_rx.try_iter().any(|event| matches!(
         event,
         utterlane_desktop::transcription::JobProgress::Decoder(local_asr::DecodeProgress::RESET),
     )), replay);
     assert_eq!(jobs.result(&job.id)?.unwrap().raw, plain.raw);
-    // Publication cannot silently pass via the legacy CLI path: only the worker started with the verified catalog file.
-    let model = root.path().join("no-legacy-model.gguf");
-    let labels = jobs.run_speaker_labels_with_live(&job.id, &model, &plain, Some(speakers))?;
-    let labels_time = stopped.elapsed();
-    assert_eq!(jobs.result(&job.id)?.unwrap().raw, plain.raw);
-    assert_eq!(jobs.speaker_labels(&job.id, &plain)?.unwrap(), labels);
     let distinct: std::collections::BTreeSet<_> = labels.iter().filter_map(|s| s.speaker).collect();
     let turns: Vec<_> = labels.iter().map(|span| (span.start_ms, span.end_ms, span.speaker)).collect();
-    if replay {
+    if !with_labels {
+        assert!(first_plain.is_some(), "no recognized text during capture");
+    } else if replay {
         let voices_in = |start, end| {
             labels.iter().filter(|span| span.start_ms < end && span.end_ms > start)
                 .filter_map(|span| span.speaker).collect::<std::collections::BTreeSet<_>>()
@@ -669,9 +716,6 @@ fn streaming_meeting_labels(replay: bool, repetitions: usize) -> io::Result<()> 
         }
         assert!(first_plain.is_some() && first_label.is_some(), "no recognized text or labels during capture");
         assert!(provisional_updates >= 2, "no progressive provisional updates on repeated speech");
-        if let Some(accepted_excerpt) = &accepted_excerpt {
-            assert!(plain.raw.contains(accepted_excerpt), "settled live words must belong to this transcript");
-        }
     }
     let mut frames = 0;
     Store::open(root.path())?.recover("meeting")?.visit(|record| {
@@ -683,13 +727,45 @@ fn streaming_meeting_labels(replay: bool, repetitions: usize) -> io::Result<()> 
         Ok(())
     })?;
     assert_eq!(frames, pcm.len());
-    if !replay {
+    if with_labels && !replay {
         assert!(first_activity.is_some() && first_provisional.is_some(), "activity and provisional attribution must appear before Stop");
     }
+    if let Some(accepted_excerpt) = &accepted_excerpt {
+        assert!(plain.raw.contains(accepted_excerpt), "settled live words must belong to this transcript");
+    }
     eprintln!("meeting first plain {first_plain:.2?}, first label {first_label:.2?}; feed-end to plain {plain_time:.2?}, labels {labels_time:.2?}; {} spans, {} speakers, sample-exact PCM", labels.len(), distinct.len());
-    eprintln!("meeting first activity {first_activity:.2?}; first provisional {first_provisional:.2?}; {provisional_updates} changed provisional excerpts during feed");
+    eprintln!("meeting first activity {first_activity:.2?}; first provisional {first_provisional:.2?}; first accepted-word label {first_accepted:.2?}; {provisional_updates} changed provisional excerpts during feed");
+    #[cfg(feature = "meeting-bench")]
+    if let Some(threads) = threads {
+        let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+        let exchanges = local_asr::resident::take_test_exchanges();
+        assert!(!exchanges.is_empty(), "Meeting must use the resident speech decoder");
+        assert!(exchanges.iter().all(|exchange| exchange.succeeded && exchange.owned.is_some()),
+            "matched witness requires every resident exchange to complete on the timed route");
+        let wall = stopped.duration_since(wall_start) + labels_time.unwrap_or(plain_time);
+        eprintln!("MEETING_BENCH {}", serde_json::json!({
+            "labels": if with_labels { "on" } else { "off" },
+            "threads": threads,
+            "fixture_frames": pcm.len(),
+            "first_plain_ms": first_plain.map(ms),
+            "first_activity_ms": first_activity.map(ms),
+            "first_provisional_ms": first_provisional.map(ms),
+            "first_accepted_label_ms": first_accepted.map(ms),
+            "stop_ms": ms(stopped.duration_since(start)),
+            "stop_to_plain_ms": ms(plain_time),
+            "stop_to_labels_ms": labels_time.map(ms),
+            "wall_ms": ms(wall),
+            "raw_sha256": format!("{:x}", Sha256::digest(plain.raw.as_bytes())),
+            "request_frames": exchanges.iter().map(|exchange| exchange.frames).collect::<Vec<_>>(),
+            "request_owned_ranges": exchanges.iter().map(|exchange| {
+                let owned = exchange.owned.as_ref().unwrap();
+                [owned.start, owned.end]
+            }).collect::<Vec<_>>(),
+            "decode_ms": exchanges.iter().map(|exchange| ms(exchange.elapsed)).collect::<Vec<_>>(),
+        }));
+    }
     #[cfg(feature = "speaker-cli-oracle")]
-    {
+    if with_labels && threads.is_none() {
         let started = Instant::now();
         let reference = jobs.run_legacy_speaker_oracle(&job.id, &path("UTTERLANE_TEST_SPEAKER_GGUF"), &plain);
         eprintln!("legacy post-hoc Meeting oracle: {:.3?}; {:?}", started.elapsed(), reference.as_ref().map(Vec::len));

@@ -42,6 +42,31 @@ pub fn enable() {
     ADMISSION.set_enabled(true);
 }
 
+// Only the opt-in Meeting integration test consumes these observations. Start the clock after admission and model startup.
+#[cfg(feature = "meeting-bench")]
+static TEST_EXCHANGES: Mutex<Option<Vec<TestExchange>>> = Mutex::new(None);
+
+#[cfg(feature = "meeting-bench")]
+#[doc(hidden)]
+pub struct TestExchange {
+    pub frames: u32,
+    pub owned: Option<Range<u32>>,
+    pub elapsed: Duration,
+    pub succeeded: bool,
+}
+
+#[cfg(feature = "meeting-bench")]
+#[doc(hidden)]
+pub fn begin_test_exchanges() {
+    *TEST_EXCHANGES.lock().unwrap() = Some(Vec::new());
+}
+
+#[cfg(feature = "meeting-bench")]
+#[doc(hidden)]
+pub fn take_test_exchanges() -> Vec<TestExchange> {
+    TEST_EXCHANGES.lock().unwrap().take().expect("Meeting exchange collection was not started")
+}
+
 pub(super) fn close_recording_input(priority: &RecordingPriority) {
     ADMISSION.close_input(priority);
 }
@@ -320,7 +345,22 @@ impl Lease {
         if owns_frames && session.protocol < TIMED_WORD_PROTOCOL {
             return Ok(None);
         }
+        #[cfg(feature = "meeting-bench")]
+        let observation = TEST_EXCHANGES.lock().unwrap().is_some()
+            .then(|| (Instant::now(), owned.clone()));
         let result = session.decode(input, pcm, language, cancel, observer, owned);
+        #[cfg(feature = "meeting-bench")]
+        if let Some((started, owned)) = observation {
+            let elapsed = started.elapsed();
+            if let Some(exchanges) = TEST_EXCHANGES.lock().unwrap().as_mut() {
+                exchanges.push(TestExchange {
+                    frames: pcm.samples / u32::from(pcm.channels),
+                    owned,
+                    elapsed,
+                    succeeded: result.is_ok(),
+                });
+            }
+        }
         match result {
             Ok((bytes, timing)) => {
                 session.last_used = Instant::now();
