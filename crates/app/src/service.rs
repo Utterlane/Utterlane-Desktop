@@ -1362,7 +1362,10 @@ impl Capture {
                 progress.audio_per_wall,
             )
         });
-        let final_speakers = (preferences.speaker_labels && speaker.is_some()).then(|| {
+        let final_speakers = (preferences.speaker_labels
+            && preferences.keep_transcript
+            && speaker.is_some())
+        .then(|| {
             let seconds = if live_can_own {
                 // Only the adaptive schedule's skipped audio needs a later pass; a held label is
                 // final enough and must not be counted as new work.
