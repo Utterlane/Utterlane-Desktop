@@ -63,3 +63,41 @@ In the [native admission witness](../crates/local-asr/src/resident.rs), an in-fl
 A 24-second paired handoff experiment compared source-rate windows with one-time conversion to 16 kHz mono. The smaller input reduced request bytes from **5,376,060** to **896,060** and returned identical timed words. Across four observations per variant, median decode time rose from **4.285 s** to **4.510 s**, before counting conversion. The experiment did not establish an end-to-end benefit; source-rate windows remain the default.
 
 **Settings → Advanced → Pre-normalize to 16 kHz** opts compatible timed live recognition into bounded one-pass conversion. In a separate Windows CPU regression using Parakeet Ultra Q8_0 and the repeated 30-second public JFK phrase at 48 kHz, both settings returned identical text with all 80 reference words, no replay, and unchanged recorded PCM. This was a buffered-feed correctness check, not a latency comparison. Native Linux/macOS qualification is pending.
+
+## Adaptive live speaker labeling and its coverage limit
+
+Full-rate labels-on speech does not keep up on the pinned 70.8 s Windows fixture: the recorded baseline is **0.7562 audio/wall**, a **22.8 s** Stop-to-final-label tail, and about **2 CPU-seconds per audio-second**. The speaker worker is slower than realtime while ASR also occupies the machine. Processing the same audio harder cannot close that gap; only processing less audio or a cheaper model can.
+
+The adaptive schedule measures label lag, not CPU: unread source audio divided by the measured label-consumption rate. It starts at the current live window duration, cuts one coverage step when lag exceeds about 3 s, restores one step after 30 s below 1 s, and never processes less than its floor. The final label pass reads the capture-store journal in frame-ordered records, bounded by the largest record rather than the whole recording; it runs in the background after text publication, is cancellable, and is skipped when no window was skipped. Fixed full rate processes every window and is a no-op for the final pass. The shared user-facing copy is in [speaker-labeling-cadence-copy.md](speaker-labeling-cadence-copy.md).
+
+The approximation is boundary position, not speaker identity. Wider windows may move a label boundary earlier or later; the speaker identified must remain the same. The final pass can correct boundary error; it is not a license to misidentify a speaker.
+
+### Coverage screening
+
+One run per point against the same full-rate labels-on reference, with the final pass off to isolate live identity. Identity is counted only on words where the reference has a speaker; a different non-null speaker and an unlabeled word are separate outcomes.
+
+| Point | Pattern | Audio/wall | Wall s | CPU s | Identity agreement | Different-speaker words / segments | Unlabeled words / segments | Boundary median / p95 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Full rate reference | every window | 0.6585 | 107.509 | 183.563 | 100% (92/92) | 0 / 0 | 0 / 0 | 0 / 0 |
+| 75% duty | 1.5 s on / 0.5 s off | 0.7295 | 97.051 | 140.234 | 75.0% (69/92) | 5 / 1 | 18 / 10 | 480 / 2560 |
+| 75% stride-style control | 6 s on / 2 s off | 0.7371 | 96.048 | 135.312 | 80.435% (74/92) | 1 / 1 | 17 / 6 | 0 / 2000 |
+
+The reference and control runs are slower than the historical 0.7562 / 22.8 s baseline because the host was contended; the control's pre-run check recorded concurrent `cargo` and `utterlane_desktop` test processes. Wall and CPU are therefore contended, while the identity comparison remains the schedule result. The stride-style control reduced different-speaker words from 5 to 1 but did not reach zero, and it left 17 words in six segments unlabeled. Because it did not hold identity, the 50% point was not run under the stop rule. Both 75% patterns fail the requirement of zero different-speaker segments and every segment labeled, so **the last viable coverage is none** and the recommended safety floor remains **100%**. The evidence supports coverage, not fragmentation, as the remaining cause; it does not show that fragmentation has no effect. The adaptive controller on this branch is clamped to full rate; it does not reach **0.95 audio/wall**. Closing the remaining gap requires a cheaper identity-preserving model or a lower target, not a wider skip cap.
+
+The mobile measurement is **3.586 wall/audio**; speaker labeling cost **93 s** of ASR contention, and overlap alone saved only **3.2%**. That is the same conclusion: concurrency is not a substitute for less identity-preserving work.
+
+The final-pass timing was not exercised at a viable adaptive point because the floor is full rate; its design cost is one full-take speaker pass after the live worker releases its slot, with slot release, worker startup and decode reported separately. The fixed mode remains the exact full-rate behavior and the final pass is a no-op there.
+
+## What the speaker stage still costs
+
+The current model, Nemotron-3-Diarization Q8_0, is **102.1 MiB** and consumes about **2.0 CPU-seconds per audio-second** on the pinned desktop fixture. On the ARM emulator, speaker labeling adds about **93 s** of work to **93.7 s** of audio and takes CPU time away from ASR. These are measured costs, not estimates from model size.
+
+Three levers exist for that cost: process less audio, use a cheaper model, or use a smaller quantization of the same model. The adaptive cadence is the lever implemented on this branch. Model substitution has returned the evaluation below; it is not adopted.
+
+Quantization is not a simple size-for-speed trade here. Speaker embeddings can degrade differently from ASR output under quantization because the model must keep voices separable rather than choose the next token. A smaller file is a candidate to be measured, not an assumed saving.
+
+Any replacement is evaluated on identity accuracy on multilingual speech, CPU seconds per audio-second on ARM64, a license compatible with distribution, Android support, streaming behaviour, and integration effort against the existing replaceable speaker backend. The app already ships sherpa-onnx, so reuse of that runtime is evaluated first.
+
+**Status:** no replacement model or alternative quantization is adopted. Adoption requires a measured multilingual identity comparison and a license review.
+
+**Evaluated, not adopted:** no smaller Nemotron GGUF is published publicly; the smallest existing artifact is the official Q8_0 at 107,012,128 bytes, while Q6_K (about 86 MB) and Q5_K (about 73 MB) can be produced locally from that Q8_0 with crispasr-quantize, keeping the pre-encode projection, output head, subpixel convolution and mel filterbank at F32, so that path needs no download. LiteRT FP32 streaming Nemotron is the only candidate that removes the CPU cost rather than reducing it: 0.238 RTF on a Galaxy S26 GPU with 100% frame agreement, but it needs a new runtime, a 199 MB model and device-dependent GPU support. Its FP16 variant changed speaker-cache frames and segment boundaries, so FP32 is the parity-safe setting. pyannote plus CAM++ is about 31 MB and fast offline, but its meeting DER is roughly double Nemotron's (AMI 18.8 versus 9.25, DIHARD 21.4 versus 12.73) and it has no streaming path, so it is a fallback at best. The sherpa-onnx build already shipped by the mobile app compiles diarization out (SHERPA_ONNX_ENABLE_SPEAKER_DIARIZATION=OFF), so it is not a drop-in reuse. The recorded recommendation is to test Q5_K first because it needs no download and keeps the existing CrispASR child process, with Q6_K as the fallback, and to consider LiteRT only for GPU-capable devices and only with a separate authorization.
