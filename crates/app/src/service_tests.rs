@@ -1081,6 +1081,7 @@ fn live_status_keeps_failures_and_skips_out_of_caption_text() {
         latest: None,
         committed_segments: 0,
         captured_frames: 32,
+        sample_rate: 16_000,
         committed_frames: 0,
         decode_seconds_per_frame: None,
         skipped_frames: 32,

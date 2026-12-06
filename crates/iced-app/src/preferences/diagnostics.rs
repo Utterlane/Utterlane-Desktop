@@ -481,7 +481,7 @@ mod tests {
         for _ in 0..MAX_EVENTS {
             log.failure(DiagnosticFailure::Application);
         }
-        log.observe(&Update::HudFinishing { id: id.clone(), caption: "private".into(), estimate: None });
+        log.observe(&Update::HudFinishing { id: id.clone(), caption: "private".into(), plan: None });
         log.observe(&capture(false));
         log.observe(&Update::HomeFinal { id, text: "private".into(), copied: false });
         let report = log.report();

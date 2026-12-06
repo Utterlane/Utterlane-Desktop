@@ -684,7 +684,7 @@ fn finalizing_hud_uses_the_newest_stopped_take_and_learns_from_measured_work() {
         local_asr::DecodeProgress { completed: 2, total: 4 },
         now + Duration::from_secs(4),
     );
-    assert_eq!(finishing.visible(false).unwrap().measurement(false), "≈ 8 s left");
+    assert_eq!(finishing.visible(false).unwrap().measurement(false), "≈ 8s left");
     assert_eq!(finishing.visible(false).unwrap().measurement(true), "≈8s");
     finishing.progress(
         "take-next",
@@ -701,19 +701,19 @@ fn finalizing_hud_uses_the_newest_stopped_take_and_learns_from_measured_work() {
 
 #[test]
 fn just_stopped_hud_uses_live_timing_before_the_first_final_decoder_event() {
+    use utterlane_desktop::finalization::{FinishingPlan, StagePlan};
     let mut finishing = Finishing::default();
     finishing.begin(
         "take-a".into(),
         "Last words".into(),
-        Some(utterlane_desktop::live::FinishingEstimate {
-            work: local_asr::DecodeProgress { completed: 800, total: 1_000 },
-            remaining: Duration::from_secs(2),
-            full_decode: Duration::from_secs(10),
-        }),
+        Some(
+            FinishingPlan::new(1_000, StagePlan::from_seconds(1.0, 1.0, 0.1))
+                .with_final_asr(Some(StagePlan::from_seconds(0.2, 0.0, 0.1))),
+        ),
     );
     let take = finishing.visible(false).unwrap();
-    assert_eq!(take.fraction(), Some(0.8));
-    assert_eq!(take.measurement(false), "≈ 2 s left");
+    assert!((take.fraction().unwrap() - 10.0 / 12.0).abs() < 0.001);
+    assert_eq!(take.measurement(false), "≈ 2s left");
 
     // A verified fast path can finish as a single native work unit.
     finishing.progress("take-a", local_asr::DecodeProgress { completed: 1, total: 1 }, Instant::now());
@@ -721,21 +721,81 @@ fn just_stopped_hud_uses_live_timing_before_the_first_final_decoder_event() {
 }
 
 #[test]
+fn workspace_and_hud_read_the_same_finalization_projection() {
+    use utterlane_desktop::finalization::{FinishingPlan, StagePlan};
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, _) = App::boot(&crate::launch::Options {
+        root: Some(directory.path().to_owned()),
+        tray: false,
+        shortcuts: false,
+        startup: false,
+        help: false,
+    });
+    let plan = FinishingPlan::new(1_000, StagePlan::from_seconds(1.0, 0.5, 1.0))
+        .with_final_asr(Some(StagePlan::from_seconds(0.5, 0.0, 1.0)));
+    let _ = app.service_event(utterlane_controller::service::Update::HudFinishing {
+        id: "take-shared".into(),
+        caption: "Shared caption".into(),
+        plan: Some(plan),
+    });
+    let (fraction, measurement) = app.finishing_progress().expect("finalization projection");
+    let take = app.hud_finishing.visible(false).expect("visible finishing take");
+    assert_eq!(take.fraction(), Some(fraction));
+    assert_eq!(take.measurement(false), measurement);
+    assert_eq!(measurement, "≈ 1s left");
+}
+
+#[test]
+fn finalization_eta_uses_the_recording_clock_format_for_long_waits() {
+    use utterlane_desktop::finalization::{FinishingPlan, StagePlan};
+    let mut finishing = Finishing::default();
+    finishing.begin(
+        "take-long".into(),
+        "Long take".into(),
+        Some(FinishingPlan::new(
+            16_000,
+            StagePlan::from_seconds(5_400.0, 0.0, 1.0),
+        )),
+    );
+    let take = finishing.visible(false).unwrap();
+    assert_eq!(take.measurement(false), "≈ 1h 30min left");
+    assert_eq!(take.measurement(true), "≈1h 30min");
+}
+
+#[test]
+fn a_slow_final_speaker_stage_keeps_the_hud_bar_below_high_before_it_runs() {
+    use utterlane_desktop::finalization::{FinishingPlan, StagePlan};
+    let mut finishing = Finishing::default();
+    finishing.begin(
+        "take-speakers".into(),
+        "Meeting".into(),
+        Some(
+            FinishingPlan::new(16_000, StagePlan::from_seconds(10.0, 10.0, 10.0))
+                .with_final_asr(Some(StagePlan::from_seconds(10.0, 10.0, 10.0)))
+                .with_final_speakers(Some(StagePlan::from_seconds(100.0, 0.0, 1.0))),
+        ),
+    );
+    let take = finishing.visible(false).unwrap();
+    assert!(take.fraction().unwrap() < 0.1, "{:?}", take.fraction());
+    assert_eq!(take.measurement(false), "≈ 1min 40s left");
+}
+
+#[test]
 fn a_full_pass_restarts_progress_with_live_timing_and_streams_only_the_current_take() {
+    use utterlane_desktop::finalization::{FinishingPlan, StagePlan};
     let mut finishing = Finishing::default();
     let now = Instant::now();
     finishing.begin(
         "take-a".into(), "Live words".into(),
-        Some(utterlane_desktop::live::FinishingEstimate {
-            work: local_asr::DecodeProgress { completed: 800, total: 1_000 },
-            remaining: Duration::from_secs(2),
-            full_decode: Duration::from_secs(10),
-        }),
+        Some(
+            FinishingPlan::new(1_000, StagePlan::from_seconds(1.0, 1.0, 0.1))
+                .with_final_asr(Some(StagePlan::from_seconds(1.0, 0.0, 0.1))),
+        ),
     );
     finishing.progress("take-a", local_asr::DecodeProgress::RESET, now);
-    assert_eq!(finishing.visible(false).unwrap().measurement(false), "≈ 10 s left");
-    finishing.progress("take-a", local_asr::DecodeProgress { completed: 1, total: 4 }, now);
-    assert_eq!(finishing.visible(false).unwrap().measurement(false), "≈ 8 s left");
+    assert_eq!(finishing.visible(false).unwrap().measurement(false), "≈ 10s left");
+    finishing.progress("take-a", local_asr::DecodeProgress { completed: 250, total: 1_000 }, now);
+    assert_eq!(finishing.visible(false).unwrap().measurement(false), "≈ 8s left");
     finishing.caption("older", "Unrelated speech".into());
     assert_eq!(finishing.visible(false).unwrap().caption, "Live words");
     finishing.caption("take-a", "New decoded words".into());

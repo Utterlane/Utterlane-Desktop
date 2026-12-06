@@ -69,6 +69,7 @@ impl OwnedLive {
         let Some(selection) = self.selection.take() else {
             return;
         };
+        self.monitor.state().sample_rate = format.sample_rate;
         let monitor = self.monitor.clone();
         let cancellation = self.cancellation.clone();
         let pre_normalize_audio = self.pre_normalize_audio;

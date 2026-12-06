@@ -1,5 +1,5 @@
 use crate::{app::{App, Message, Recovery, Search}, workspace::{Action, Look, action_button, named_action_button, recovery_transcript, standard_button, standard_button_widget}};
-use iced::{Element, Fill, widget::{column, container, row, text}};
+use iced::{Element, Fill, widget::{column, container, progress_bar, row, text}};
 use std::borrow::Cow;
 use utterlane_controller::service::{HistoryFilter, RecordingSetup};
 
@@ -56,6 +56,10 @@ pub fn main_body<'a>(app: &'a App, body: Element<'a,Message>) -> Element<'a,Mess
     if app.workspace.active && let Some(speaker) = &app.speaker_caption {
         top = top.push(text(speaker).size(13));
     }
+    let finishing_progress = app.finishing_progress();
+    if let Some((fraction, measurement)) = &finishing_progress {
+        top = top.push(finishing_progress_card(*fraction, measurement.clone()));
+    }
     if let Some(warning)=&app.warning {top=top.push(text(warning).size(13));}
     let r = &app.recovery;
     if !r.id.is_empty() {
@@ -65,8 +69,15 @@ pub fn main_body<'a>(app: &'a App, body: Element<'a,Message>) -> Element<'a,Mess
         top = top.push(command(format!("Review saved recordings ({})",r.deferred), Message::RecoveryReview));
     }
     let finishing = app.finishing_count();
-    if finishing > 0 {
-        let summary = if finishing == 1 { "1 recording is finishing".into() } else { format!("{finishing} recordings are finishing") };
+    // The progress card already names the take it describes. Keep a separate count only for
+    // additional takes that are waiting behind it.
+    let finishing_without_card = finishing.saturating_sub(usize::from(finishing_progress.is_some()));
+    if finishing_without_card > 0 {
+        let summary = if finishing_without_card == 1 {
+            "Another recording is finishing".into()
+        } else {
+            format!("{finishing_without_card} more recordings are finishing")
+        };
         let mut status = row![text(summary).size(13)].spacing(8).align_y(iced::Center);
         if app.workspace.page != crate::workspace::Page::History || app.detail.is_some() || app.viewing_session {
             status = status.push(command("View History", Message::ShowHistory(HistoryFilter::All)));
@@ -79,6 +90,29 @@ pub fn main_body<'a>(app: &'a App, body: Element<'a,Message>) -> Element<'a,Mess
     }
     // Keep the page's widget state when a transient banner appears or disappears before it.
     iced::widget::keyed_column([(0, top.into()), (1, body)]).spacing(6).into()
+}
+
+/// The workspace mirror of the HUD finalization track. The percentage and remaining time come
+/// from the same shared tracker, so switching surfaces cannot show a different estimate.
+fn finishing_progress_card(fraction: f64, measurement: String) -> Element<'static, Message> {
+    let percent = (fraction.clamp(0., 1.) * 100.).round() as u32;
+    container(
+        column![
+            row![
+                text("Transcribing").size(13),
+                text(format!("{percent}%")).size(13),
+                text(measurement).size(13).width(Fill).align_x(iced::alignment::Horizontal::Right),
+            ]
+            .spacing(8)
+            .align_y(iced::Center),
+            progress_bar(0.0..=1.0, fraction.clamp(0., 1.) as f32).girth(8),
+        ]
+        .spacing(7),
+    )
+    .padding(12)
+    .width(Fill)
+    .style(container::rounded_box)
+    .into()
 }
 
 fn recovery_panel(r: &Recovery) -> Element<'_, Message> {
@@ -170,8 +204,7 @@ mod button_tests {
     /// The overlap prompt once fell back to Iced's default button because it was built without a
     /// workspace style. Paint it over black and read the first button's fill.
     #[test]
-    fn overlap_prompt_buttons_use_the_standard_command_style() {
-        for dark in [false, true] {
+    fn overlap_prompt_buttons_use_the_standard_command_style() {        for dark in [false, true] {
             let theme = crate::workspace::theme(dark);
             let size = Size::new(640., 96.);
             let mut element = overlap_choice("2", "3");
@@ -214,6 +247,47 @@ mod button_tests {
             let paper = theme.extended_palette().secondary.base.color;
             let expected = [paper.r, paper.g, paper.b].map(|value| (value * 255.).round() as u8);
             assert_eq!(at(16, 84), &expected, "dark = {dark}");
+        }
+    }
+
+    /// The workspace progress card must paint the measured fill and readable labels in both
+    /// schemes. A half-full track has ink in the left half and track surface on the right.
+    #[test]
+    fn finishing_card_paints_a_measured_track_in_both_themes() {
+        for dark in [false, true] {
+            let theme = crate::workspace::theme(dark);
+            let size = Size::new(420., 74.);
+            let render = |fraction: f64| {
+                let mut element = finishing_progress_card(fraction, "≈ 30s left".into());
+                let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+                let mut tree = Tree::new(element.as_widget());
+                let node = element.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, size),
+                );
+                element.as_widget().draw(
+                    &tree,
+                    &mut renderer,
+                    &theme,
+                    &renderer::Style { text_color: theme.palette().text },
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &Rectangle::with_size(size),
+                );
+                renderer.screenshot(Size::new(420, 74), 1., Color::WHITE)
+            };
+            let empty = render(0.0);
+            let half = render(0.5);
+            // The label row is readable at the top, and the measured fill reaches the middle.
+            let ink = |pixels: &[u8], y: usize| {
+                (2..68).any(|x| pixels[(y * 420 + x) * 4] != 255)
+            };
+            assert!(ink(&half, 14), "label ink in dark = {dark}");
+            let filled = (30..70).any(|y| {
+                (40..180).any(|x| half[(y * 420 + x) * 4] != empty[(y * 420 + x) * 4])
+            });
+            assert!(filled, "measured fill in dark = {dark}");
         }
     }
 }
