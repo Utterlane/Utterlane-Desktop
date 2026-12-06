@@ -42,6 +42,10 @@ use utterlane_desktop::{
     transcription::{self, EngineSelection, Job, JobSource, JobStatus, JobStore, SessionAudio, SpeakerIntent},
     vocabulary::Vocabulary,
 };
+#[cfg(any(test, feature = "workspace-ui"))]
+use utterlane_desktop::finalization::{
+    ASR_AUDIO_PER_WALL_SEED, FinishingPlan, SPEAKER_AUDIO_PER_WALL_SEED, StagePlan,
+};
 
 #[cfg(any(test, feature = "workspace-ui"))]
 use retention::RecoveryStatus as ManagedStatus;
@@ -291,9 +295,13 @@ pub enum Update {
     #[cfg(any(test, feature = "workspace-ui"))]
     HudSpeakerCaption(Option<String>),
     #[cfg(any(test, feature = "workspace-ui"))]
-    HudFinishing { id: String, caption: String, estimate: Option<utterlane_desktop::live::FinishingEstimate> },
+    HudFinishing { id: String, caption: String, plan: Option<FinishingPlan> },
     #[cfg(any(test, feature = "workspace-ui"))]
     HudProgress { id: String, progress: local_asr::DecodeProgress, at: std::time::Instant },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    HudSpeakerProgress { id: String, completed: u64, total: u64, at: std::time::Instant },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    HudLiveSpeaker { id: String, completed: u64, total: u64 },
     #[cfg(any(test, feature = "workspace-ui"))]
     HudCaption { id: String, caption: String },
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -720,6 +728,10 @@ pub(crate) fn run_with_platform(
         active_preferences: None,
         speaker_model: None,
         job_speakers: BTreeMap::new(),
+        #[cfg(any(test, feature = "workspace-ui"))]
+        live_speaker_reports: BTreeMap::new(),
+        #[cfg(any(test, feature = "workspace-ui"))]
+        finishing_hud: BTreeSet::new(),
         label_queue: VecDeque::new(),
         label_worker: None,
         label_cancel: None,
@@ -962,6 +974,12 @@ struct Service {
     active_preferences: Option<capture_preferences::TakeSnapshot>,
     speaker_model: Option<PathBuf>,
     job_speakers: BTreeMap<String, SpeakerRequest>,
+    /// Last live speaker counters reported to the UI, to avoid resending unchanged ticks.
+    #[cfg(any(test, feature = "workspace-ui"))]
+    live_speaker_reports: BTreeMap<String, (u64, u64)>,
+    /// Takes whose finalization display is currently owned by the HUD/workspace.
+    #[cfg(any(test, feature = "workspace-ui"))]
+    finishing_hud: BTreeSet<String>,
     label_queue: VecDeque<(String, SpeakerRequest)>,
     label_worker: Option<JoinHandle<()>>,
     label_cancel: Option<local_asr::Cancellation>,
@@ -1300,6 +1318,87 @@ impl Capture {
             Self::Durable(take) => take.primary()?.live_monitor(),
             _ => None,
         }
+    }
+
+    /// Freeze the stages that this take will still run after Stop. Live speech and live speakers
+    /// overlap; final passes are serial. A disabled final pass is represented by `None`, so it
+    /// cannot inflate the work weight and then cause a late jump.
+    #[cfg(any(test, feature = "workspace-ui"))]
+    fn finishing_plan(
+        &self,
+        preferences: &capture_preferences::TakeSnapshot,
+        speaker: Option<&LiveSpeakerResult>,
+    ) -> Option<FinishingPlan> {
+        let monitor = self.live_monitor()?;
+        let status = monitor.snapshot();
+        let sample_rate = status.sample_rate;
+        if sample_rate == 0 || status.captured_frames == 0 {
+            return None;
+        }
+        let total_frames = status.captured_frames;
+        let total_seconds = total_frames as f64 / f64::from(sample_rate);
+        let asr_rate = status
+            .decode_seconds_per_frame
+            .filter(|seconds| *seconds > 0.0)
+            .map_or(ASR_AUDIO_PER_WALL_SEED, |seconds_per_frame| {
+                1.0 / seconds_per_frame
+            });
+        let live_asr = StagePlan::from_frames(
+            total_frames,
+            status.committed_frames.min(total_frames),
+            sample_rate,
+            asr_rate,
+        );
+
+        let live_speaker = speaker
+            .filter(|live| !live.unavailable())
+            .map(LiveSpeakerResult::progress);
+        let live_can_own = preferences.may_reuse_live()
+            && speaker.is_some_and(|live| !live.unavailable() && !live.word_labels_unavailable());
+        let live_speakers = live_speaker.map(|progress| {
+            StagePlan::from_seconds(
+                total_seconds,
+                progress.processed_frames as f64 / 16_000.0,
+                progress.audio_per_wall,
+            )
+        });
+        let final_speakers = (preferences.speaker_labels && speaker.is_some()).then(|| {
+            let seconds = if live_can_own {
+                // Only the adaptive schedule's skipped audio needs a later pass; a held label is
+                // final enough and must not be counted as new work.
+                live_speaker.map_or(0.0, |progress| progress.skipped_frames as f64 / 16_000.0)
+            } else {
+                // No live ownership: the verified timing replay labels the whole source.
+                total_seconds
+            };
+            StagePlan::from_seconds(
+                seconds,
+                0.0,
+                live_speaker.map_or(SPEAKER_AUDIO_PER_WALL_SEED, |progress| progress.audio_per_wall),
+            )
+        }).filter(StagePlan::enabled);
+
+        // The final decoder still processes the uncovered tail. A forced full decode processes
+        // the whole source. When live coverage is complete and reuse is allowed, no final ASR
+        // stage exists.
+        let reusable = monitor
+            .finishing_estimate(preferences.may_reuse_live())
+            .map_or(0, |estimate| estimate.work.completed);
+        let final_asr_frames = if preferences.may_reuse_live() {
+            total_frames.saturating_sub(reusable)
+        } else {
+            total_frames
+        };
+        let final_asr = (final_asr_frames > 0).then(|| {
+            StagePlan::from_frames(final_asr_frames, 0, sample_rate, asr_rate)
+        });
+
+        Some(
+            FinishingPlan::new(sample_rate, live_asr)
+                .with_live_speakers(live_speakers)
+                .with_final_asr(final_asr)
+                .with_final_speakers(final_speakers),
+        )
     }
     fn caption(&self) -> Option<(String, String)> {
         match self {
@@ -2110,7 +2209,9 @@ impl Service {
                         self.notice(format!("Could not persist the final speaker outcome for {id}: {error}"));
                     }
                     #[cfg(any(test, feature = "workspace-ui"))]
-                    self.send(Update::SpeakerLabelingFinished { id, error });
+                    self.send(Update::SpeakerLabelingFinished { id: id.clone(), error });
+                    #[cfg(any(test, feature = "workspace-ui"))]
+                    self.finish_hud(&id);
                     #[cfg(not(any(test, feature = "workspace-ui")))]
                     if let Some(error) = error { self.notice(error); }
                 }
@@ -2120,7 +2221,9 @@ impl Service {
                     } else {
                         self.speakers_running.remove(&id);
                         #[cfg(any(test, feature = "workspace-ui"))]
-                        self.send(Update::SpeakerLabelingFinished { id, error: Some("Speaker labeling cancelled while closing; its request is retained.".into()) });
+                        self.send(Update::SpeakerLabelingFinished { id: id.clone(), error: Some("Speaker labeling cancelled while closing; its request is retained.".into()) });
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        self.finish_hud(&id);
                     }
                 }
                 WorkerCompletion::ImportRelabel { previous, fresh } => {
@@ -2142,7 +2245,9 @@ impl Service {
                         Err(error) => Some(error.to_string()),
                     };
                     #[cfg(any(test, feature = "workspace-ui"))]
-                    self.send(Update::SpeakerLabelingFinished { id: previous, error });
+                    self.send(Update::SpeakerLabelingFinished { id: previous.clone(), error });
+                    #[cfg(any(test, feature = "workspace-ui"))]
+                    self.finish_hud(&previous);
                     #[cfg(not(any(test, feature = "workspace-ui")))]
                     if let Some(error) = error { self.notice(error); }
                 }
@@ -2875,11 +2980,19 @@ impl Service {
         });
         #[cfg(any(test, feature = "workspace-ui"))]
         if let Some(prefs) = preferences.as_ref().filter(|prefs| !id.is_empty() && prefs.selection.is_some()) {
+            let job = format!("take-{id}");
+            let speaker = self
+                .job_speakers
+                .get(&job)
+                .and_then(|request| match request {
+                    SpeakerRequest::Automatic { live: Some(live), .. } => Some(live),
+                    _ => None,
+                });
+            self.finishing_hud.insert(job.clone());
             self.send(Update::HudFinishing {
-                id: format!("take-{id}"),
+                id: job,
                 caption: handle.caption().map(|(caption, _)| caption).unwrap_or_default(),
-                estimate: handle.live_monitor()
-                    .and_then(|monitor| monitor.finishing_estimate(prefs.may_reuse_live())),
+                plan: handle.finishing_plan(prefs, speaker),
             });
         }
         self.capture_ready = false;
@@ -2969,7 +3082,7 @@ impl Service {
             #[cfg(any(test, feature = "workspace-ui"))]
             self.delivery.finish_stream(&job, None);
             #[cfg(any(test, feature = "workspace-ui"))]
-            self.send(Update::HudFinished(job));
+            self.finish_hud(&job);
             #[cfg(not(any(test, feature = "workspace-ui")))]
             let _ = job;
             self.publish_capture();
@@ -3075,7 +3188,7 @@ impl Service {
             })();
             if let Err(error) = enqueued {
                 #[cfg(any(test, feature = "workspace-ui"))]
-                self.send(Update::HudFinished(format!("take-{id}")));
+                self.finish_hud(&format!("take-{id}"));
                 self.delivery
                     .terminal(&format!("take-{id}"), false, &self.ui, self.copy);
                 self.job_speakers.remove(&format!("take-{id}"));
@@ -3086,7 +3199,7 @@ impl Service {
             self.publish_recovery();
         } else {
             #[cfg(any(test, feature = "workspace-ui"))]
-            self.send(Update::HudFinished(format!("take-{id}")));
+            self.finish_hud(&format!("take-{id}"));
             self.delivery
                 .terminal(&format!("take-{id}"), false, &self.ui, self.copy);
             self.job_speakers.remove(&format!("take-{id}"));
@@ -3135,7 +3248,45 @@ impl Service {
         cue::try_play(kind, custom.as_deref(), requested)
     }
 
+    /// Retire a take's finalization display only once the service owns that display. This keeps
+    /// old imports and unrelated jobs from clearing or faking the newest take's progress.
+    #[cfg(any(test, feature = "workspace-ui"))]
+    fn finish_hud(&mut self, id: &str) {
+        let owned = self.finishing_hud.remove(id);
+        // Live takes always get a terminal event, even a degraded take that never opened a
+        // finalization display. Import ids are excluded: an old import must not disturb the
+        // current take's display or a test waiting for a fresh engine.
+        if owned || id.starts_with("take-") {
+            self.send(Update::HudFinished(id.to_owned()));
+        }
+    }
+
     fn tick(&mut self) {
+        #[cfg(any(test, feature = "workspace-ui"))]
+        {
+            // Live speaker counters are cheap snapshots. Send only changes; the finishing view
+            // combines them with the plan total so the bar keeps moving while labels drain.
+            let mut reports = BTreeMap::new();
+            for (id, request) in &self.job_speakers {
+                if !self.finishing_hud.contains(id) {
+                    continue;
+                }
+                let SpeakerRequest::Automatic { live: Some(live), .. } = request else {
+                    continue;
+                };
+                let progress = live.progress();
+                let counters = (progress.consumed_frames, progress.processed_frames);
+                if self.live_speaker_reports.get(id) != Some(&counters) {
+                    let _ = self.ui.send(Update::HudLiveSpeaker {
+                        id: id.clone(),
+                        completed: progress.processed_frames,
+                        total: 0,
+                    });
+                    reports.insert(id.clone(), counters);
+                }
+            }
+            self.live_speaker_reports = reports;
+        }
         #[cfg(any(test, feature = "workspace-ui"))]
         for (id, drain) in &mut self.saved_audio_drains {
             let snapshot = drain.monitor.snapshot();
@@ -3318,7 +3469,9 @@ impl Service {
             self.publish_catalog();
             self.publish_recovery();
             #[cfg(any(test, feature = "workspace-ui"))]
-            self.send(Update::HudFinished(completed_take));
+            if !self.speakers_running.contains(&completed_take) {
+                self.finish_hud(&completed_take);
+            }
         }
         let live_busy = self.refresh_background_pause();
         while let Some(id) = queue::next_job(
@@ -3393,7 +3546,7 @@ impl Service {
                 Err(e) => {
                     self.live_jobs.remove(&id);
                     #[cfg(any(test, feature = "workspace-ui"))]
-                    self.send(Update::HudFinished(id.clone()));
+                    self.finish_hud(&id);
                     if self.session_retries.remove(&id).is_none() {
                         self.delivery.terminal(&id, false, &self.ui, self.copy);
                     }
@@ -3427,6 +3580,39 @@ impl Service {
                 .unwrap_or_else(|| self.settings.retention_policy());
             #[cfg(test)]
             let fixture = self.label_fixture.take();
+            #[cfg(any(test, feature = "workspace-ui"))]
+            let speaker_progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>> =
+                id.starts_with("take-").then(|| {
+                    let ui = self.ui.clone();
+                    let job = id.clone();
+                    let callback: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(move |completed, total| {
+                        let _ = ui.send(Update::HudSpeakerProgress {
+                            id: job.clone(),
+                            completed,
+                            total,
+                            at: Instant::now(),
+                        });
+                    });
+                    callback
+                });
+            #[cfg(any(test, feature = "workspace-ui"))]
+            let live_speaker_progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>> =
+                id.starts_with("take-").then(|| {
+                    let ui = self.ui.clone();
+                    let job = id.clone();
+                    let callback: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(move |completed, _| {
+                        let _ = ui.send(Update::HudLiveSpeaker {
+                            id: job.clone(),
+                            completed,
+                            total: 0,
+                        });
+                    });
+                    callback
+                });
+            #[cfg(not(any(test, feature = "workspace-ui")))]
+            let speaker_progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>> = None;
+            #[cfg(not(any(test, feature = "workspace-ui")))]
+            let live_speaker_progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>> = None;
             self.label_worker = Some(thread::spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     #[cfg(test)]
@@ -3447,7 +3633,7 @@ impl Service {
                         return Ok(None);
                     }
                     let segments = match request {
-                        SpeakerRequest::Automatic { model, live } => store.run_speaker_labels_with_live(&id, &model, &plain, live),
+                        SpeakerRequest::Automatic { model, live } => store.run_speaker_labels_with_live_progress(&id, &model, &plain, live, speaker_progress, live_speaker_progress),
                         SpeakerRequest::Manual { model, .. } => store.run_speaker_labels(&id, &model, &plain),
                         SpeakerRequest::One => store.run_single_speaker_labels(&id, &plain),
                     }?;

@@ -14,7 +14,7 @@ mod view;
 mod waveform;
 pub(crate) use view::view;
 
-fn format_recording_time(seconds: u64) -> String {
+pub(crate) fn format_recording_time(seconds: u64) -> String {
     match seconds {
         0..60 => format!("{seconds}s"),
         60..3600 => format!("{}min {}s", seconds / 60, seconds % 60),

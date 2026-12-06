@@ -218,7 +218,7 @@ mod shutdown_tests {
         });
         let (updates, receiver) = mpsc::channel();
         let id = String::from("take-test");
-        updates.send(Update::HudFinishing { id: id.clone(), caption: "Last words".into(), estimate: None }).unwrap();
+        updates.send(Update::HudFinishing { id: id.clone(), caption: "Last words".into(), plan: None }).unwrap();
         updates.send(Update::HudProgress {
             id,
             progress: local_asr::DecodeProgress { completed: 2, total: 4 },
@@ -798,7 +798,7 @@ mod search_tests {
             root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
         });
         for id in ["take-first", "take-second"] {
-            let _ = app.service_event(Update::HudFinishing { id: id.into(), caption: String::new(), estimate: None });
+            let _ = app.service_event(Update::HudFinishing { id: id.into(), caption: String::new(), plan: None });
         }
         let _ = app.service_event(Update::HudFinished("take-first".into()));
         let _ = app.service_event(Update::HudFinished("file-unrelated".into()));
@@ -1518,6 +1518,13 @@ impl App {
         self.finishing_takes.len()
     }
 
+    /// The newest stopped take that is still finalizing. Both the workspace and the HUD read the
+    /// same projection so their percentage and remaining time cannot disagree.
+    pub(crate) fn finishing_progress(&self) -> Option<(f64, String)> {
+        let take = self.hud_finishing.visible(self.workspace.can_stop)?;
+        Some((take.fraction()?, take.measurement(false)))
+    }
+
     fn refresh_search(&mut self, picker: bool, more: bool) {
         let existing = if picker {
             self.recents.pending
@@ -1943,11 +1950,17 @@ impl App {
                 self.caption_status = status;
             }
             Update::HudSpeakerCaption(caption) => self.speaker_caption = caption,
-            Update::HudFinishing { id, caption, estimate } => {
+            Update::HudFinishing { id, caption, plan } => {
                 self.finishing_takes.insert(id.clone());
-                self.hud_finishing.begin(id, caption, estimate);
+                self.hud_finishing.begin(id, caption, plan);
             }
             Update::HudProgress { id, progress, at } => self.hud_finishing.progress(&id, progress, at),
+            Update::HudSpeakerProgress { id, completed, total, at } => {
+                self.hud_finishing.speaker_progress(&id, completed, total, at)
+            }
+            Update::HudLiveSpeaker { id, completed, .. } => {
+                self.hud_finishing.live_speaker(&id, completed)
+            }
             Update::HudCaption { id, caption } => self.hud_finishing.caption(&id, caption),
             Update::HudFinished(id) => {
                 self.finishing_takes.remove(&id);

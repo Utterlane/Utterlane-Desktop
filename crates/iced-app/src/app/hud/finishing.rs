@@ -1,19 +1,25 @@
-use local_asr::DecodeProgress;
 use std::time::{Duration, Instant};
-use utterlane_desktop::live::FinishingEstimate;
+use utterlane_desktop::finalization::{FinishingPlan, FinishingProgress};
 
 #[derive(Default)]
 pub(in crate::app) struct Finishing(Option<Take>);
 
+/// Plan-less takes still deserve progress when a final decoder reports its own work. This is a
+/// narrow fallback for surfaces that cannot supply stage weights; the shared tracker remains the
+/// product path.
+#[derive(Default)]
+struct Fallback {
+    completed: u64,
+    total: u64,
+    first: Option<(u64, Instant)>,
+    remaining: Option<Duration>,
+}
+
 pub(in crate::app) struct Take {
     id: String,
     pub(in crate::app) caption: String,
-    progress: Option<DecodeProgress>,
-    live_progress: Option<DecodeProgress>,
-    first_measurement: Option<(u64, Instant)>,
-    remaining: Option<Duration>,
-    estimated_pass: Option<Duration>,
-    estimated_full: Option<(u64, Duration)>,
+    progress: Option<FinishingProgress>,
+    fallback: Fallback,
 }
 
 impl Finishing {
@@ -26,57 +32,66 @@ impl Finishing {
         &mut self,
         id: String,
         caption: String,
-        estimate: Option<FinishingEstimate>,
+        plan: Option<FinishingPlan>,
     ) {
         self.0 = Some(Take {
             id,
             caption,
-            progress: None,
-            live_progress: estimate.map(|estimate| estimate.work),
-            first_measurement: None,
-            remaining: estimate.map(|estimate| estimate.remaining),
-            estimated_pass: estimate.map(|estimate| estimate.remaining),
-            estimated_full: estimate.map(|estimate| (estimate.work.total, estimate.full_decode)),
+            progress: plan.map(FinishingProgress::new),
+            fallback: Fallback::default(),
         });
     }
 
-    pub(in crate::app) fn progress(&mut self, id: &str, sample: DecodeProgress, at: Instant) {
+    pub(in crate::app) fn progress(&mut self, id: &str, sample: local_asr::DecodeProgress, at: Instant) {
         let Some(take) = self.0.as_mut().filter(|take| take.id == id) else {
             return;
         };
-        if sample == DecodeProgress::RESET {
-            take.progress = None;
-            take.live_progress = take.estimated_full.map(|(total, _)| DecodeProgress { completed: 0, total });
-            take.first_measurement = None;
-            take.estimated_pass = take.estimated_full.map(|(_, duration)| duration);
-            take.remaining = take.estimated_pass;
+        let Some(progress) = &mut take.progress else {
+            take.fallback.progress(sample, at);
+            return;
+        };
+        if sample == local_asr::DecodeProgress::RESET {
+            // The plan already holds the full-source weight. Reset only the completed share.
+            progress.reset_final_asr(0);
             return;
         }
-        if sample == (DecodeProgress { completed: 1, total: 1 }) {
-            take.progress = Some(sample);
+        if sample == (local_asr::DecodeProgress { completed: 1, total: 1 }) {
+            progress.finish_final_asr();
             return;
         }
-        if sample.completed == 0
-            || sample.total == 0
-            || sample.completed > sample.total
-            || take.progress.is_some_and(|prior| {
-                sample.total != prior.total || sample.completed <= prior.completed
-            })
+        if sample.completed == 0 || sample.total == 0 || sample.completed > sample.total {
+            return;
+        }
+        progress.observe_final_asr(sample.completed, sample.total, at);
+    }
+
+    pub(in crate::app) fn speaker_progress(
+        &mut self,
+        id: &str,
+        completed: u64,
+        total: u64,
+        at: Instant,
+    ) {
+        if let Some(progress) = self
+            .0
+            .as_mut()
+            .filter(|take| take.id == id)
+            .and_then(|take| take.progress.as_mut())
         {
-            return;
+            progress.observe_final_speakers(completed, total, at);
         }
-        let (first, started) = *take.first_measurement.get_or_insert((sample.completed, at));
-        let elapsed = at.saturating_duration_since(started);
-        let advanced = sample.completed - first;
-        // Ignore the initial model load and IPC bursts: derive a rate only from distinct, timed completions.
-        if advanced != 0 && elapsed >= Duration::from_millis(100) {
-            let remaining =
-                elapsed.as_secs_f64() * (sample.total - sample.completed) as f64 / advanced as f64;
-            take.remaining = Duration::try_from_secs_f64(remaining).ok();
-        } else if let Some(duration) = take.estimated_pass {
-            take.remaining = Some(duration.mul_f64((sample.total - sample.completed) as f64 / sample.total as f64));
+    }
+
+    /// The live speaker follower reports its 16 kHz clock. It never waits for the worker.
+    pub(in crate::app) fn live_speaker(&mut self, id: &str, completed_frames: u64) {
+        if let Some(progress) = self
+            .0
+            .as_mut()
+            .filter(|take| take.id == id)
+            .and_then(|take| take.progress.as_mut())
+        {
+            progress.observe_live_speakers(Duration::from_secs_f64(completed_frames as f64 / 16_000.0));
         }
-        take.progress = Some(sample);
     }
 
     pub(in crate::app) fn caption(&mut self, id: &str, caption: String) {
@@ -96,47 +111,98 @@ impl Finishing {
     }
 }
 
+impl Fallback {
+    fn progress(&mut self, sample: local_asr::DecodeProgress, at: Instant) {
+        if sample == local_asr::DecodeProgress::RESET {
+            self.completed = 0;
+            self.total = 0;
+            self.first = None;
+            self.remaining = None;
+            return;
+        }
+        if sample == (local_asr::DecodeProgress { completed: 1, total: 1 }) {
+            self.completed = 1;
+            self.total = 1;
+            self.remaining = Some(Duration::ZERO);
+            return;
+        }
+        if sample.completed == 0 || sample.total == 0 || sample.completed > sample.total {
+            return;
+        }
+        let (first, started) = *self.first.get_or_insert((sample.completed, at));
+        let elapsed = at.saturating_duration_since(started);
+        let advanced = sample.completed - first;
+        if advanced != 0 && elapsed >= Duration::from_millis(100) {
+            let remaining = elapsed.as_secs_f64() * (sample.total - sample.completed) as f64
+                / advanced as f64;
+            self.remaining = Duration::try_from_secs_f64(remaining).ok();
+        }
+        self.completed = sample.completed;
+        self.total = sample.total;
+    }
+
+    fn fraction(&self) -> Option<f64> {
+        (self.total > 0).then(|| self.completed as f64 / self.total as f64)
+    }
+}
+
 impl Take {
     #[cfg(target_os = "linux")]
     pub(in crate::app) fn eta_seconds(&self) -> Option<u32> {
-        self.remaining.map(|duration| duration.as_secs_f64().ceil().max(1.0) as u32)
+        self.progress
+            .as_ref()
+            .map(|progress| progress.projection().remaining.as_secs_f64().ceil().max(1.0) as u32)
+            .or_else(|| {
+                self.fallback
+                    .remaining
+                    .map(|remaining| remaining.as_secs_f64().ceil().max(1.0) as u32)
+            })
     }
 
     pub(in crate::app) fn fraction(&self) -> Option<f64> {
-        self.progress.or(self.live_progress)
-            .map(|work| work.completed as f64 / work.total as f64)
+        self.progress
+            .as_ref()
+            .map(|progress| progress.projection().fraction)
+            .or_else(|| self.fallback.fraction())
     }
 
     pub(in crate::app) fn measurement(&self, compact: bool) -> String {
-        let Some(progress) = self.progress.or(self.live_progress) else {
-            return if compact {
-                "No ETA"
-            } else {
-                "Time unavailable"
+        let Some(progress) = &self.progress else {
+            let Some(fraction) = self.fallback.fraction() else {
+                return if compact {
+                    "No ETA"
+                } else {
+                    "Time unavailable"
+                }
+                .into();
+            };
+            if fraction >= 1.0 {
+                return "Finishing…".into();
             }
-            .into();
+            let Some(remaining) = self.fallback.remaining else {
+                return if compact {
+                    "Estimating"
+                } else {
+                    "Estimating…"
+                }
+                .into();
+            };
+            return eta_text(remaining, compact);
         };
-        if progress.completed == progress.total {
+        let projection = progress.projection();
+        if projection.fraction >= 1.0 {
             return "Finishing…".into();
         }
-        let Some(remaining) = self.remaining else {
-            return if compact {
-                "Estimating"
-            } else {
-                "Estimating…"
-            }
-            .into();
-        };
-        let seconds = remaining.as_secs_f64().ceil().max(1.0) as u64;
-        let (amount, unit) = if seconds < 60 {
-            (seconds, "s")
-        } else {
-            (seconds.div_ceil(60), "min")
-        };
-        if compact {
-            format!("≈{amount}{unit}")
-        } else {
-            format!("≈ {amount} {unit} left")
-        }
+        eta_text(projection.remaining, compact)
+    }
+}
+
+fn eta_text(remaining: Duration, compact: bool) -> String {
+    let seconds = remaining.as_secs_f64().ceil().max(1.0) as u64;
+    let text = super::format_recording_time(seconds);
+    if compact {
+        format!("≈{text}")
+    } else {
+        format!("≈ {text} left")
     }
 }
