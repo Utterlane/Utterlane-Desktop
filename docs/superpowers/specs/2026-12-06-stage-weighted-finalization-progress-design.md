@@ -50,7 +50,7 @@ A full final decode replaces the final ASR total with the full source duration w
 ## Surfaces
 
 - `FinishingProgress` and `FinishingProjection` live in `crates/desktop/src/finalization.rs`, independent of Iced and of any platform.
-- `Update::HudFinishing` carries the frozen plan. `Update::HudProgress`, `Update::HudSpeakerProgress` and `Update::HudLiveSpeaker` feed the same tracker.
+- `Update::HudFinishing` carries the frozen plan. `Update::HudProgress`, `Update::HudSpeakerProgress` and `Update::HudLiveSpeaker` feed the same tracker. A take keeps its finalization display until its queued speaker request finishes, and live speaker counters continue updating while the final label worker drains the last audio.
 - The HUD finalization bar and the workspace card read one projection. The workspace card shows `Transcribing`, the whole percent and the same two-unit clock text (`30s`, `1min 30s`, `1h 30min`) above the measured track.
 - A plan-less finalization still shows decoder-only progress through a narrow fallback; the shared tracker remains the product path.
 
