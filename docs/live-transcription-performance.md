@@ -120,4 +120,32 @@ Two paired word-level witness runs with final labels off and full-rate fixed lab
 
 The gate passes: identity is not worse than Q8_0 on this fixture and CPU is meaningfully lower. Q5_K is an optional catalog speaker model, not the default; its catalog entry is local-only because no published download exists, so the user selects the local Q5_K file. Q6_K remains the documented fallback.
 
-**Other evaluated candidates, not adopted:** no smaller Nemotron GGUF is published publicly; the smallest existing artifact is the official Q8_0 at 107,012,128 bytes, while Q6_K (about 86 MB) and Q5_K (about 73 MB) can be produced locally from that Q8_0 with crispasr-quantize, keeping the pre-encode projection, output head, subpixel convolution and mel filterbank at F32, so that path needs no download. LiteRT FP32 streaming Nemotron is the only candidate that removes the CPU cost rather than reducing it: 0.238 RTF on a Galaxy S26 GPU with 100% frame agreement, but it needs a new runtime, a 199 MB model and device-dependent GPU support. Its FP16 variant changed speaker-cache frames and segment boundaries, so FP32 is the parity-safe setting. pyannote plus CAM++ is about 31 MB and fast offline, but its meeting DER is roughly double Nemotron's (AMI 18.8 versus 9.25, DIHARD 21.4 versus 12.73) and it has no streaming path, so it is a fallback at best. The sherpa-onnx build already shipped by the mobile app compiles diarization out (SHERPA_ONNX_ENABLE_SPEAKER_DIARIZATION=OFF), so it is not a drop-in reuse. The Q5_K path was tested and is recorded above; Q6_K remains the fallback, and LiteRT is considered only for GPU-capable devices and only with a separate authorization.
+### Quantization ladder
+
+The Q5_K result invited the full ladder from the same upstream file. Twelve quantizations were produced with `crispasr-quantize` under the same four F32 carve-outs, each measured once on the pinned 70.8 s fixture and compared word by word against the upstream Q8_0.
+
+| Quant | Bytes | Identity on the fixture | Gate |
+|---|---:|---|---|
+| q2_k | 38,635,072 | 72.727% of 132 words; 36 wrong-speaker words in 4 segments | fail |
+| q3_k | 48,549,184 | 100%; no wrong or unlabeled word | pass |
+| iq4_xs | 58,463,296 | 100% | pass |
+| iq4_nl | 61,513,792 | 100% | pass |
+| q4_0 | 61,513,792 | 100% | pass |
+| q4_k | 61,513,792 | 100% | pass |
+| q4_1 | 67,614,784 | 100% | pass |
+| q5_k | 73,715,776 | 100% | pass |
+| q5_0 | 73,715,776 | 100% | pass |
+| q5_1 | 79,816,768 | 100% | pass |
+| q6_k | 86,680,384 | 100% | pass |
+| q8_0, re-quantized | 110,321,728 | 100% | pass |
+| q8_0, upstream | 107,012,128 | reference | reference |
+
+The cliff is between two and three bits, not between four and five: **q3_k at 48,549,184 bytes, 55% below the upstream file, still returned every reference word with its original speaker**, while q2_k moved 36 words to the wrong speaker in four segments. Eleven of twelve quantizations pass.
+
+The identity column is the stable result; the timing columns are not. In the ladder pass the same Q8_0 bytes measured 0.1604 and 0.2734 CPU-seconds per audio-second, so the CPU figures carry up to roughly 70% run-to-run noise and are recorded as indicative only. Every row is a single run on one English, two-voice, clean and repeated fixture. It is not a multilingual evaluation, and every number is from this Windows x64 host and the CrispASR CPU backend: Android, ARM64, CUDA and Vulkan were not exercised. The IQ4 files are unweighted because `nemotron3_diar.cpp` does not install an importance-matrix collector. Whole-process peak RSS is ASR-dominated at about 1.9 GiB; the speaker worker alone peaks at 62-128 MiB, which is the figure that scales with the diarization file.
+
+The ladder is published at <https://huggingface.co/lrq3000/Nemotron-3-Diarization-GGUF> with the per-file SHA-256 values, the exact conversion commands, the F32 carve-outs and the OpenMDW-1.1 attribution to NVIDIA's base model.
+
+In the app, the incremental speaker path resolves the selected file against its catalog by size and then verifies SHA-256, so only catalogued files run there. The ladder rows above were measured through the runtime's offline Sortformer CLI, which accepts any GGUF; adding catalog entries is a model-selection change, not a quantization result.
+
+**Other evaluated candidates, not adopted:** before this ladder, no smaller Nemotron GGUF was published; Q6_K and Q5_K were first produced locally from the official Q8_0, keeping the four F32 carve-outs, and the full ladder is now published as recorded above. LiteRT FP32 streaming Nemotron was evaluated and set aside: it removes the CPU cost rather than reducing it, at 0.238 RTF on a Galaxy S26 GPU with 100% frame agreement, but it needs a new runtime, a 199 MB model and device-dependent GPU support, and its FP16 variant changed speaker-cache frames and segment boundaries, so FP32 was the only parity-safe setting. The adopted route is the quantization ladder, which reuses the existing CPU runtime. pyannote plus CAM++ is about 31 MB and fast offline, but its meeting DER is roughly double Nemotron's (AMI 18.8 versus 9.25, DIHARD 21.4 versus 12.73) and it has no streaming path, so it is a fallback at best. The sherpa-onnx build already shipped by the mobile app compiles diarization out (SHERPA_ONNX_ENABLE_SPEAKER_DIARIZATION=OFF), so it is not a drop-in reuse.
