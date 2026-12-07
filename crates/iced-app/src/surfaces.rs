@@ -12,7 +12,9 @@ pub(crate) use library::{DELETE_INVOKER, DELETE_KEEP, DELETE_SCOPE, HISTORY_RESU
 #[cfg(test)]
 mod keyboard_tests;
 #[cfg(test)]
-pub(crate) use keyboard_tests::{check_selectable_text, surface_words};
+pub(crate) use keyboard_tests::{
+    check_selectable_text, surface_choose_next, surface_focusable_count, surface_words,
+};
 
 pub(crate) const RECOVERY_KEEP_ID: &str = "recovery-keep-take";
 pub(crate) const RECOVERY_SETTINGS_ID: &str = "recovery-settings";

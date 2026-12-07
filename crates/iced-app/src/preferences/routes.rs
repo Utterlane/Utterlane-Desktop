@@ -466,6 +466,10 @@ impl Preferences {
         let Some(state) = &self.routes.confirmed else {
             return hint("Waiting for speech model settings…");
         };
+        // The stored choice survives an engine that cannot apply it. Never present the
+        // stored value as effective there: only a compatible bundled resident worker
+        // honours the idle timer, while an external command-line engine releases its
+        // model after each call. A read-only settings file keeps the same honest value.
         let choices = if available && self.writable == Some(true) {
             keyboard_pick_list(
                 utterlane_desktop::settings::SPEECH_MODEL_IDLE_CHOICES.map(Idle),
@@ -473,15 +477,19 @@ impl Preferences {
                 "",
                 |limit| change(CapturePreference::ModelIdle(limit.0)),
             )
-        } else {
+        } else if available {
             hint(Idle(state.model_idle).to_string())
+        } else {
+            hint("N/A")
         };
         column![
             choices,
             hint(if available {
                 "For Parakeet with the bundled engine. The timer starts after recognition finishes."
+            } else if self.engine.is_some() {
+                "The timer is unavailable with this command-line engine: it releases its model after each call. Your saved preference will apply when a compatible bundled session worker runs."
             } else {
-                "Your choice applies with a compatible bundled session worker. The command-line engine releases its model after each call."
+                "The timer is unavailable because no compatible bundled session worker is installed. Your saved preference will apply when one becomes available."
             })
         ].spacing(6).into()
     }
@@ -550,6 +558,7 @@ impl Preferences {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::path::PathBuf;
 
     #[test]
     fn home_routes_are_pinned_to_the_opening_mode_without_overwriting_general_routes() {
@@ -622,6 +631,130 @@ mod tests {
             Effect::Request(Request::CapturePreference(CapturePreference::Language(Some(lang)))) if lang == "fr"
         ));
         assert!(prefs.routes.confirmed.as_ref().unwrap().language.is_none());
+    }
+
+    #[test]
+    fn an_unavailable_engine_shows_na_instead_of_a_value_it_cannot_apply() {
+        // A command-line engine releases its model after each call, and a missing
+        // bundled worker cannot honour a timer. Neither may present the stored limit
+        // as effective, including the ordinary 20-minute default.
+        for (engine, resident, stored) in [
+            (Some(PathBuf::from("external-crispasr.exe")), true, Some(20)),
+            (Some(PathBuf::from("external-crispasr.exe")), true, Some(180)),
+            (None, false, Some(60)),
+        ] {
+            let mut prefs = Preferences {
+                writable: Some(true),
+                engine,
+                bundled_resident: resident,
+                ..Default::default()
+            };
+            prefs
+                .routes
+                .observe(&CapturePreferences { model_idle: stored, ..Default::default() });
+            let words = crate::surfaces::surface_words(
+                prefs
+                    .model_idle_view()
+                    .map(crate::app::Message::Preferences),
+            );
+            assert!(
+                words.iter().any(|word| word == "N/A"),
+                "unavailable engine must show N/A: {words:?}"
+            );
+            assert!(
+                !words
+                    .iter()
+                    .any(|word| matches!(word.as_str(), "20 min" | "1 h" | "3 h")),
+                "unavailable engine must not display a stored limit: {words:?}"
+            );
+            assert_eq!(
+                crate::surfaces::surface_focusable_count(
+                    prefs
+                        .model_idle_view()
+                        .map(crate::app::Message::Preferences)
+                ),
+                0,
+                "an unavailable engine must keep the idle value uneditable"
+            );
+        }
+    }
+
+    #[test]
+    fn the_unavailable_idle_hint_names_the_engine_limitation() {
+        for (engine, resident, limitation) in [
+            (
+                Some(PathBuf::from("external-crispasr.exe")),
+                true,
+                "releases its model after each call",
+            ),
+            (
+                None,
+                false,
+                "no compatible bundled session worker is installed",
+            ),
+        ] {
+            let mut prefs = Preferences {
+                writable: Some(true),
+                engine,
+                bundled_resident: resident,
+                ..Default::default()
+            };
+            prefs.routes.observe(&CapturePreferences {
+                model_idle: Some(180),
+                ..Default::default()
+            });
+            let words = crate::surfaces::surface_words(
+                prefs
+                    .model_idle_view()
+                    .map(crate::app::Message::Preferences),
+            );
+            assert!(
+                words.iter().any(|word| word.contains("timer is unavailable")),
+                "missing unavailable hint: {words:?}"
+            );
+            assert!(
+                words.iter().any(|word| word.contains(limitation)),
+                "missing engine limitation: {words:?}"
+            );
+            assert!(words.iter().any(|word| word.contains("saved preference")));
+        }
+    }
+
+    #[test]
+    fn the_bundled_resident_engine_shows_the_idle_picker_and_forwards_a_choice() {
+        let mut prefs = Preferences {
+            writable: Some(true),
+            engine: None,
+            bundled_resident: true,
+            ..Default::default()
+        };
+        prefs
+            .routes
+            .observe(&CapturePreferences { model_idle: Some(20), ..Default::default() });
+        let view = || {
+            prefs
+                .model_idle_view()
+                .map(crate::app::Message::Preferences)
+        };
+        let words = crate::surfaces::surface_words(view());
+        assert!(!words.iter().any(|word| word == "N/A"));
+        assert!(
+            crate::surfaces::surface_focusable_count(view()) > 0,
+            "the bundled resident engine must expose an editable idle picker"
+        );
+        // The picker starts at the stored 20 minutes; one arrow step submits 60.
+        assert!(matches!(
+            crate::surfaces::surface_choose_next(view()).as_slice(),
+            [crate::app::Message::Preferences(Message::Routes(RouteMessage::Change(
+                CapturePreference::ModelIdle(Some(60))
+            )))]
+        ));
+        assert!(matches!(
+            prefs
+                .apply_routes(RouteMessage::Change(CapturePreference::ModelIdle(Some(180))))
+                .unwrap(),
+            Effect::Request(Request::CapturePreference(CapturePreference::ModelIdle(Some(180))))
+        ));
     }
 
     #[test]

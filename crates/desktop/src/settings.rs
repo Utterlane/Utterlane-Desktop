@@ -254,6 +254,23 @@ mod speech_model_idle_tests {
             assert_eq!(reopened.speech_model_idle(), limit);
         }
     }
+
+    #[test]
+    fn a_saved_idle_choice_survives_relaunch_and_the_default_stays_twenty_minutes() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(Settings::default().speech_model_idle(), Some(20));
+        // An external command-line engine cannot honour the timer, but the choice is
+        // still persisted so a later bundled resident worker can apply it.
+        let chosen = Settings {
+            engine: Some("external-crispasr".into()),
+            idle_unload_minutes: Some(180),
+            ..Settings::default()
+        };
+        chosen.save(root.path()).unwrap();
+        let reopened = Settings::load(root.path()).unwrap();
+        assert_eq!(reopened.speech_model_idle(), Some(180));
+        assert!(reopened.engine.is_some());
+    }
 }
 
 #[cfg(test)]
