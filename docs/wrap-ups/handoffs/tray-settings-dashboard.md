@@ -4,6 +4,8 @@ Date: 2026-12-07
 
 Repository: `C:/git/Utterlane-Desktop`, branch `feat/tray-settings`, branched from `origin/main` at `9a321cd`. No merge and no push were made.
 
+Candidate: `b438457` (feature, release bump, native menu dump and the two handoff commits); the handoff itself is a docs-only commit on top. `origin/main` advanced to `2441df64` while the branch was open (HUD keyboard-control icon and an idle-timer settings fix; no file overlap with this branch), so the integrator can merge or rebase cleanly.
+
 Scope: the native tray/menu-bar menu on Windows, Linux (X11 and Wayland sessions) and macOS; a new **Settings** entry that opens the in-app Settings surface and brings it forward; the existing workspace entry renamed from **Restore Utterlane** to **Utterlane Dashboard**; menu construction, tests and documentation.
 
 Version: `platform-actions` 0.7.0 (new `TrayEntry`/`Activation` API, `Intent::Settings`, `activate_window`) and `utterlane` 0.33.0 (new user-facing entry), each a minor bump for one qualifying functional commit.
