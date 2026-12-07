@@ -87,7 +87,9 @@ Exit status is zero on success and one on a preflight or verification refusal. T
 
 `utterlane.exe` links `crates/platform-actions` and is distributed under GPL-3.0-only. `NOTICE` and `README.txt` name that obligation and point to the source tree and source archive for the exact commit. Original Utterlane source outside `crates/platform-actions` retains Apache-2.0. The CrispASR bundle is MIT, and the FFmpeg shared libraries are an LGPL build whose upstream revisions are recorded in `native/audio-codec/ffmpeg-windows-x64-sources.json`.
 
-Including the FFmpeg libraries in a release is a deliberate packaging decision, not a default the repository makes elsewhere. The [audio codec README](../native/audio-codec/README.md#distribution-boundary) and the pinned SDK file remain authoritative for which build may be distributed and with what notices. Do not substitute DLLs from an unrelated FFmpeg installation.
+The pinned SDK file currently instructs maintainers not to redistribute the DLLs or SDK inside Utterlane packages. This script nevertheless requires those libraries because the shared worker cannot start without them. That is a policy decision the script does not make: before publishing, either approve a codec-bearing package with the matching LGPL notices and source records, or use a WAV-only mode that omits the worker and these libraries. Do not publish a package that contains the worker but not its libraries.
+
+The [audio codec README](../native/audio-codec/README.md#distribution-boundary) and the pinned SDK file remain authoritative for which build may be distributed and with what notices. Do not substitute DLLs from an unrelated FFmpeg installation.
 
 Because the script requires the worker and its shared libraries, it cannot produce a WAV-only release folder. If a WAV-only package is intended, add an explicit mode that omits the worker instead of deleting the completeness checks; the application must then present compressed imports and M4A export as unavailable.
 
