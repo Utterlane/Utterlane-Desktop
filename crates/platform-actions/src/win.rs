@@ -724,6 +724,8 @@ mod tests {
             assert_eq!(dump[1], (2, "Settings".to_owned()));
             assert_eq!(dump[0], (1, "Utterlane Dashboard".to_owned()));
             assert!(!dump.iter().any(|(_, label)| label == "Restore Utterlane"));
+            // Evidence for the QA record: the exact native rows, read back from Win32.
+            println!("{dump:?}");
             DestroyMenu(menu);
         }
     }
