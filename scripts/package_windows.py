@@ -54,6 +54,17 @@ PLATFORM = "windows-x64"
 SCHEMA = 1
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 GPL_LICENSE_SOURCE = REPOSITORY_ROOT / "licenses" / "GPL-3.0-only.txt"
+# The approved FFmpeg distribution notice set, captured from the pinned SDK and the maintained source inventory. A missing file is a packaging refusal, not a warning.
+FFMPEG_NOTICE_DIR = REPOSITORY_ROOT / "native" / "audio-codec" / "licenses"
+FFMPEG_SOURCE_RECORD = REPOSITORY_ROOT / "native" / "audio-codec" / "ffmpeg-windows-x64-source-record.txt"
+FFMPEG_SOURCE_INVENTORY = REPOSITORY_ROOT / "native" / "audio-codec" / "ffmpeg-windows-x64-sources.json"
+FFMPEG_NOTICE_FILES = (
+    ("FFmpeg-LGPL-3.0.txt", "licenses/FFmpeg-LGPL-3.0.txt", "FFmpeg LGPL v3 license text from the pinned SDK"),
+    ("FFmpeg-LICENSE.md", "licenses/FFmpeg-LICENSE.md", "FFmpeg licensing explanation at the pinned revision"),
+    ("FFmpeg-build.txt", "licenses/FFmpeg-build.txt", "captured FFmpeg build configuration"),
+    ("FFmpeg-THIRD-PARTY-NOTICES.txt", "licenses/FFmpeg-THIRD-PARTY-NOTICES.txt", "third-party component notices"),
+    ("FFmpeg-Builds-MIT.txt", "licenses/FFmpeg-Builds-MIT.txt", "FFmpeg-Builds build-tooling license"),
+)
 VERSION_PATTERN = re.compile(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 COMMIT_PATTERN = re.compile(r"[0-9a-f]{7,40}")
 HASH_CHUNK = 1024 * 1024
@@ -206,6 +217,14 @@ def required_sources(spec: PackageSpec) -> list[SourceFile]:
         for name in CRISPASR_REQUIRED
     )
     sources.append(SourceFile(GPL_LICENSE_SOURCE, "LICENSE", "GPL-3.0-only license text"))
+    sources.extend(
+        SourceFile(FFMPEG_NOTICE_DIR / name, destination, role)
+        for name, destination, role in FFMPEG_NOTICE_FILES
+    )
+    sources.append(SourceFile(FFMPEG_SOURCE_RECORD, "licenses/FFmpeg-SOURCE.txt", "FFmpeg source record"))
+    sources.append(
+        SourceFile(FFMPEG_SOURCE_INVENTORY, "licenses/FFmpeg-SOURCE-INVENTORY.json", "FFmpeg source inventory")
+    )
     return sources
 
 
@@ -260,7 +279,7 @@ Corresponding source for this build
 Bundled components
   - CrispASR engine and helpers: MIT. See crispasr/LICENSE.txt and crispasr/THIRD_PARTY_NOTICES.txt.
   - utterlane-audio-codec.exe: original Apache-2.0 source in native/audio-codec.
-  - FFmpeg shared libraries ({", ".join(FFMPEG_RUNTIME_DLLS)}): LGPL-2.1-or-later build. The build recipe, upstream revisions and archive hashes are recorded in native/audio-codec/ffmpeg-windows-x64.toml and native/audio-codec/ffmpeg-windows-x64-sources.json at the source commit.
+  - FFmpeg shared libraries ({", ".join(FFMPEG_RUNTIME_DLLS)}): LGPL v3 build. The complete LGPL text is in licenses/FFmpeg-LGPL-3.0.txt. The build configuration, third-party notices, upstream source index and exact SDK checksum are in licenses/FFmpeg-build.txt, licenses/FFmpeg-THIRD-PARTY-NOTICES.txt, licenses/FFmpeg-SOURCE-INVENTORY.json and licenses/FFmpeg-SOURCE.txt.
 
 No speech model is included. Models and any separately obtained components retain their own terms.
 """
@@ -279,6 +298,8 @@ Contents
   avcodec/avformat/avutil/swresample DLLs
                                  Shared libraries the codec worker loads at startup.
   crispasr/                      Bundled CrispASR engine, speech worker, speaker worker and notices.
+  licenses/                      FFmpeg LGPL text, build configuration, third-party notices,
+                                 source record and source inventory.
   LICENSE                        GPL-3.0-only license text.
   NOTICE                         Distribution terms and corresponding-source pointer.
   manifest.json                  Byte size and SHA-256 for every packaged file.
@@ -291,6 +312,22 @@ License and source
 
   See NOTICE for the other bundled components and their terms.
 """
+
+
+def source_record_text(spec: PackageSpec, package_root: Path) -> str:
+    """Append the exact packaged worker and DLL receipts to the committed source record."""
+    template = FFMPEG_SOURCE_RECORD.read_text(encoding="utf-8").rstrip()
+    lines = [
+        template,
+        "",
+        "Packaged binaries",
+        f"  Package version: {spec.version}",
+        f"  Source commit: {spec.source_commit}",
+    ]
+    for name in (CODEC_EXE_NAME, *FFMPEG_RUNTIME_DLLS):
+        path = package_root / name
+        lines.append(f"  {name}: {path.stat().st_size} bytes, SHA-256 {sha256_file(path)}")
+    return "\n".join(lines) + "\n"
 
 
 def build(spec: PackageSpec) -> BuildResult:
@@ -312,6 +349,7 @@ def build(spec: PackageSpec) -> BuildResult:
 
         write_utf8(temporary / "NOTICE", notice_text(spec))
         write_utf8(temporary / "README.txt", readme_text(spec))
+        write_utf8(temporary / "licenses" / "FFmpeg-SOURCE.txt", source_record_text(spec, temporary))
 
         entries = []
         total_bytes = 0
