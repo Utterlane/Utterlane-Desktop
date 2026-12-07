@@ -157,11 +157,16 @@ class Driver:
             missing = list(labels)
             # Sparse-layout OCR can omit entire solid buttons; block-layout OCR on exactly the same pixels recovers the label and its rectangle.
             modes = ("11", "6", "button-ink", "unscaled")
+            if theme == "light":
+                # Outlined light-theme commands keep dark lettering on a white panel. The plain
+                # grayscale keeps that large bright card, and sparse layout analysis can drop the
+                # button row entirely; masking to the dark ink alone leaves the lettering readable.
+                modes += ("dark-ink",)
             if theme == "dark":
                 # Preserve both polarities of mixed-contrast dark windows: a primary button has dark ink, while outlined commands have light ink.
                 modes += ("native-polarity", "light-ink")
             for mode in (("label-region",) if text_region is not None else modes):
-                segmentation = {"button-ink": "11", "native-polarity": "3", "light-ink": "11", "unscaled": "12"}.get(mode, mode)
+                segmentation = {"button-ink": "11", "native-polarity": "3", "light-ink": "11", "unscaled": "12", "dark-ink": "11"}.get(mode, mode)
                 scale = 2
                 if mode == "label-region":
                     scale, segmentation = 1, "7"
@@ -180,6 +185,12 @@ class Driver:
                     mask.resize((image.width * 2, image.height * 2), Image.Resampling.BICUBIC).save(stream, format="PNG")
                 elif mode in ("native-polarity", "light-ink"):
                     gray = original_gray if mode == "native-polarity" else original_gray.point(lambda n: 0 if n >= 212 else 255)
+                    stream = io.BytesIO()
+                    gray.resize((image.width * 2, image.height * 2), Image.Resampling.BICUBIC).save(stream, format="PNG")
+                elif mode == "dark-ink":
+                    # Command outlines measure near luminance 128 and the panel near 255; label ink
+                    # measures near 36. Keep only that ink so an outline cannot merge into a label.
+                    gray = original_gray.point(lambda n: 0 if n <= 110 else 255)
                     stream = io.BytesIO()
                     gray.resize((image.width * 2, image.height * 2), Image.Resampling.BICUBIC).save(stream, format="PNG")
                 elif mode == "unscaled":

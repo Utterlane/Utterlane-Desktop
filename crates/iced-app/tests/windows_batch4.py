@@ -136,7 +136,9 @@ def check_guide_settings(driver, hwnd, guide, settings, directory, theme):
 
     restored = until("Back to guide did not restore the invoking control", invoker_restored)
     restored.save(directory / "guide-back-return-focused.png")
-    for step, bounds in [(2, (375, 325, 416, 343)), (1, (405, 495, 439, 516))]:
+    # Step 2 carries the quant-aware model card, whose source and availability lines push the
+    # action row below the card. Both insets bracket only the outlined Back label at this client size.
+    for step, bounds in [(2, (375, 596, 416, 621)), (1, (405, 495, 439, 516))]:
         region = tuple(round(value * dpi) for value in bounds)
         labels = driver.observe(hwnd, guide, f"guide-step-{step}", theme, ["Back"], stable=True, text_region=region)
         driver.keyboard_activate(hwnd, guide, labels["Back"], theme, f"guide-back-{step}")
