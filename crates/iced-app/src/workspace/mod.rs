@@ -26,8 +26,8 @@ pub(crate) use transcript::LIVE_SCROLL;
 
 pub use chrome::shell;
 pub(crate) use controls::{
-    action_button, covered, focusable_tooltip, keyboard_choice, keyboard_pick_list, keyboard_toggle, named_action_button,
-    named_keyboard_choice, standard_button, standard_button_widget,
+    action_button, covered, focusable_tooltip, keyboard_choice, keyboard_pick_list,
+    keyboard_toggle, named_action_button, standard_button, standard_button_widget,
 };
 pub(crate) use focus::{cycle_focus, focus_first_in, focus_in, focus_target_exists, reveal_focus};
 #[cfg(test)]
@@ -281,11 +281,19 @@ impl Layout {
 
 /// Body only. `shell` owns the page heading, navigation, global notice and vertical scrolling.
 pub fn page(s: &ViewState, dark: bool) -> Element<'_, Action> {
+    page_with_preferences(s, None, dark)
+}
+
+pub(crate) fn page_with_preferences<'a>(
+    s: &'a ViewState,
+    preferences: Option<&'a crate::preferences::Preferences>,
+    dark: bool,
+) -> Element<'a, Action> {
     let c = Colors::new(dark);
     match s.page {
         Page::Home => home::home(s, c, None),
         Page::Statistics => statistics::page(s, c),
-        Page::Guide => guide::page(s, c),
+        Page::Guide => guide::page(s, preferences, c),
         Page::History => home::recent(s, c, false),
         Page::Imports => controls::command(
             "Choose audio files…",

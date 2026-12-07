@@ -189,10 +189,10 @@ def drive(name, pid, phase, directory, ocr):
         seen = d.observe(settings, SETTINGS, "about", phase, ["Utterlane Desktop", "Version", "GitHub repository", "GPL-3.0-only", "CrispASR", "Models"])
         d.keyboard_activate(settings, SETTINGS, seen["Models"], phase, "settings-models")
         seen = d.observe(settings, SETTINGS, "models", phase, [
-            "Speech models", "Parakeet Ultra", "Parakeet Redux", "674 MB", "402 MB", "Choose custom speech model",
+            "Speech models", "Parakeet Ultra", "Parakeet Redux", "Choose a quant", "Choose custom speech model",
         ])
-        # A compact radio row has less vertical padding than the ordinary action buttons.
-        d.keyboard_activate(settings, SETTINGS, seen["Parakeet Ultra"], phase, "choose-catalog-model", min_ring_distance=5)
+        first_action = sorted(seen["Download and enable"], key=lambda point: (point[1], point[0]))[0]
+        d.keyboard_activate(settings, SETTINGS, [first_action], phase, "choose-catalog-model")
         d.observe(settings, SETTINGS, "models-download-confirmation", phase, ["Download model?", "Parakeet Ultra", "674 MB", "Cancel"],
                   dimmed=True)
         d.escape(settings, SETTINGS)

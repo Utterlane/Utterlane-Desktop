@@ -154,7 +154,9 @@ fn notes_retry_uses_the_open_result_id_and_is_disabled_while_pending() {
 fn narrow_settings_catalog_radio_activates_from_the_keyboard() {
     use crate::preferences::{self, Section};
     let mut preferences = preferences::Preferences::default();
-    preferences.set_model_catalog(crate::models::catalog());
+    preferences.set_model_catalog(
+        crate::models::catalog(std::path::Path::new(".")).unwrap_or_default(),
+    );
     preferences.show(Section::Models);
     preferences.observe(&utterlane_controller::service::Update::Options {
         writable: true,

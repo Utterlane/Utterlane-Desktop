@@ -2,10 +2,14 @@
 //! the recording, word ownership, and presentation code do not know the model.
 use crate::transcription::PinnedSpeaker;
 use local_asr::{
-    Cancellation, MODEL_CATALOG, ModelKind,
+    Cancellation, speaker_pin_for,
     speaker_stream::{SPEAKER_CHANNELS, SpeakerStream, bundled_speaker_stream},
+    verify_file_bytes,
 };
-use std::{io, path::{Path, PathBuf}};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Delivery {
@@ -60,19 +64,23 @@ impl Factory for SortformerFactory {
     }
 
     fn start(&self, model: &Path, cancel: Cancellation) -> io::Result<Box<dyn Backend + Send>> {
-        // Select the catalog entry that matches the selected file, rather than
-        // assuming the first speaker artifact. The size and SHA-256 check below
-        // remains the capability gate for every optional speaker model.
-        let bytes = model.metadata()?.len();
-        let artifact = MODEL_CATALOG.iter()
-            .find(|item| item.kind == ModelKind::Speaker && item.bytes == bytes)
-            .ok_or_else(super::unavailable)?;
-        let pin = PinnedSpeaker::open(model, artifact.bytes)?;
-        artifact.verify_file(&pin.file).map_err(io::Error::other)?;
-        pin.check_unchanged()?;
+        // Resolve by size and then SHA-256 across every native quant and every
+        // persisted user-added catalog. This remains the capability gate for
+        // every optional speaker model; similarly sized quants cannot shadow
+        // one another.
+        let pin = speaker_pin_for(model).map_err(io::Error::other)?;
+        let pinned = PinnedSpeaker::open(model, pin.bytes)?;
+        verify_file_bytes(&pinned.file, pin.bytes, &pin.sha256).map_err(io::Error::other)?;
+        pinned.check_unchanged()?;
+        let pin = pinned;
         cancel.check()?;
         let stream = SpeakerStream::open(&self.worker, &pin.path, cancel.clone())?;
-        Ok(Box::new(Sortformer { stream, pin, cancel, pending: Vec::new() }))
+        Ok(Box::new(Sortformer {
+            stream,
+            pin,
+            cancel,
+            pending: Vec::new(),
+        }))
     }
 }
 

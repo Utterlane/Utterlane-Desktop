@@ -95,15 +95,20 @@ def check_guide_settings(driver, hwnd, guide, settings, directory, theme):
     region = tuple(round(value * dpi) for value in (286.5, 495, 384, 515))
     labels = driver.observe(hwnd, guide, "guide-make-it-yours", theme, ["it yours"], stable=True, text_region=region)
     driver.keyboard_activate(hwnd, guide, labels["it yours"], theme, "guide-make-it-yours")
-    invoker = "Model and language settings"
+    invoker = "More model and language settings"
     labels = driver.observe(hwnd, guide, "guide-model", theme, [invoker], stable=True)
     before_open = driver.observation
     driver.keyboard_activate(hwnd, guide, labels[invoker], theme, "guide-open-model-settings")
     modal = driver.window(settings)
     snapshot_uia(driver, modal, settings, directory / "uia-settings.json")
     model = "Moondream Parakeet Ultra"
-    controls = driver.observe(modal, settings, "model-settings", theme, [model], stable=True)
-    driver.keyboard_activate(modal, settings, controls[model], theme, "request-model-offer", min_ring_distance=4)
+    action = "Download and enable"
+    controls = driver.observe(modal, settings, "model-settings", theme, [model, action], stable=True)
+    # Every speech card has the same primary action label. Target the topmost
+    # card (Parakeet Ultra) deterministically rather than treating the shared
+    # label as ambiguous.
+    first_action = sorted(controls[action], key=lambda point: (point[1], point[0]))[0]
+    driver.keyboard_activate(modal, settings, [first_action], theme, "request-model-offer", min_ring_distance=4)
     driver.observe(modal, settings, "model-offer", theme, ["Download model?", "Cancel"], stable=True, dimmed=True)
     driver.escape(modal, settings)
     driver.observe(modal, settings, "model-offer-declined", theme, ["canceled before transfer"], stable=True)

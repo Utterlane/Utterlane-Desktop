@@ -9,16 +9,19 @@ mod storage;
 #[cfg(test)]
 mod tests;
 mod view;
-pub(crate) use view::{DIAGNOSTICS_OPEN_ID, MODEL_CANCEL_ID, MODEL_CONFIRM_SCOPE, SETTINGS_CLOSE_ID, SETTINGS_CONTENT_SCOPE, SETTINGS_FOCUS_SCOPE, catalog_control_id};
+pub(crate) use view::{
+    DIAGNOSTICS_OPEN_ID, MODEL_CANCEL_ID, MODEL_CONFIRM_SCOPE, SETTINGS_CLOSE_ID,
+    SETTINGS_CONTENT_SCOPE, SETTINGS_FOCUS_SCOPE, catalog_control_id,
+};
 
 pub use diagnostics::{DiagnosticFailure, TransferStage};
-pub use reminders::ReminderAction;
 use iced::widget::text_editor;
 use platform_actions::{Bindings, Chord, Shortcut};
+pub use reminders::ReminderAction;
 pub use retention::RetentionMessage;
 pub use routes::RouteMessage;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
 };
@@ -58,7 +61,9 @@ pub enum AboutLink {
 impl AboutLink {
     pub fn url(self) -> &'static str {
         match self {
-            Self::License => "https://github.com/lrq3000/Utterlane-Desktop/blob/main/licenses/GPL-3.0-only.txt",
+            Self::License => {
+                "https://github.com/lrq3000/Utterlane-Desktop/blob/main/licenses/GPL-3.0-only.txt"
+            }
             Self::Repository => "https://github.com/lrq3000/Utterlane-Desktop",
             Self::Website => "https://utterlane.app/",
             Self::Engine => "https://github.com/lrq3000/CrispASR",
@@ -99,9 +104,19 @@ pub enum Message {
     UseBundledEngine,
     PickSpeakerModel,
     ActivateCatalogModel(String),
+    ChooseQuant { family: String, id: String },
     ConfirmModelDownload(String),
     ModelStorage(crate::models::Storage),
     CancelModelImport,
+    AddHfUrl(String),
+    ResolveHfRepo,
+    HfResolved(Result<crate::models::HfPreview, String>),
+    HfQuant(String),
+    ConfirmAddHf,
+    CancelHf,
+    RequestRemoveCustom(String),
+    ConfirmRemoveCustom,
+    CancelRemoveCustom,
     PickNotebook,
     PickFolder,
     Mode(String),
@@ -160,21 +175,59 @@ pub enum Effect {
     PickSpeakerModel,
     ActivateCatalogModel(String),
     DownloadModel(String),
+    ResolveHf(String),
+    AddHf(crate::models::HfPreview),
+    RemoveCustom(String),
     ImportLocal(crate::models::LocalModel, crate::models::Storage),
     Rebind(Shortcut, Chord),
     PickNotebook,
     PickFolder,
 }
 
-/// Display metadata and a stable ID from the host's pinned local model catalog. The transfer layer resolves the ID; a view never supplies its own URL or destination.
+/// Display metadata and a stable ID from the host's pinned local model catalog or one persisted Hugging Face catalog. The transfer layer resolves the ID; a view never supplies its own URL or destination.
 #[derive(Debug, Clone)]
 pub struct CatalogEntry {
     pub id: String,
     pub label: String,
-    pub filename: String,
-    pub bytes: u64,
+    /// One card groups every quant with the same family.
+    pub family: String,
+    pub family_name: String,
+    pub quant: String,
+    /// Repository-relative path used by the Hub download.
+    pub remote_name: String,
+    pub bytes: Option<u64>,
+    pub sha256: Option<String>,
     pub source: String,
-    pub speaker: bool,
+    pub license: Option<String>,
+    pub ram_mib: Option<u32>,
+    pub ram_measured: bool,
+    pub kind: Option<local_asr::ModelKind>,
+    pub user_added: bool,
+    pub repo_id: Option<String>,
+    pub revision: Option<String>,
+    pub expected_path: PathBuf,
+    /// Architecture learned from a verified download, kept across restarts.
+    pub architecture: Option<String>,
+    /// A user-added catalog's saved quant choice. Native entries leave this false.
+    pub preferred: bool,
+}
+
+impl CatalogEntry {
+    pub fn speaker(&self) -> bool {
+        self.kind == Some(local_asr::ModelKind::Speaker)
+    }
+
+    /// Acquisition and enablement require a complete size and SHA-256 pin. A known unsupported architecture stays visible but cannot be enabled.
+    pub fn installable(&self) -> bool {
+        self.bytes.is_some()
+            && self.sha256.is_some()
+            && match self.architecture.as_deref() {
+                Some(architecture) => self
+                    .kind
+                    .is_some_and(|kind| local_asr::supported_architecture(kind, architecture)),
+                None => true,
+            }
+    }
 }
 
 struct CorrectionSubmission {
@@ -230,12 +283,18 @@ pub struct Preferences {
     rebinding_available: bool,
     hotkey: Option<hotkeys::Edit>,
     catalog: Vec<CatalogEntry>,
-    catalog_directory: Option<PathBuf>,
+    ready: BTreeSet<String>,
+    catalog_choice: BTreeMap<String, String>,
     pending_model: Option<crate::models::LocalModel>,
     pending_download: Option<String>,
     model_stage: Option<TransferStage>,
     model_bytes: Option<(u64, u64)>,
     speaker: Option<PathBuf>,
+    hf_url: String,
+    hf_preview: Option<crate::models::HfPreview>,
+    hf_error: Option<String>,
+    hf_busy: bool,
+    pending_custom_removal: Option<String>,
     notice: String,
     error: Option<String>,
 }
@@ -267,7 +326,10 @@ impl Preferences {
         if increase {
             storage::SCALES.into_iter().find(|&scale| scale > current)
         } else {
-            storage::SCALES.into_iter().rev().find(|&scale| scale < current)
+            storage::SCALES
+                .into_iter()
+                .rev()
+                .find(|&scale| scale < current)
         }
     }
 
@@ -277,22 +339,33 @@ impl Preferences {
 
     #[cfg(any(target_os = "macos", test))]
     pub fn mac_hud_bar_size(&self, mode: &str) -> [f64; 2] {
-        self.saved.unwrap_or_default().mac_hud_bars.slot(mode)
-            .and_then(|size| *size).filter(|&size| storage::MacHudBars::valid(size))
+        self.saved
+            .unwrap_or_default()
+            .mac_hud_bars
+            .slot(mode)
+            .and_then(|size| *size)
+            .filter(|&size| storage::MacHudBars::valid(size))
             .unwrap_or([if mode == "Lecture" { 540. } else { 400. }, 40.])
     }
 
     #[cfg(any(target_os = "macos", test))]
     pub fn save_mac_hud_bar(&mut self, mode: &str, size: [f64; 2], root: &Path) -> io::Result<()> {
         let mut next = self.saved.unwrap_or_default();
-        let slot = next.mac_hud_bars.slot(mode).filter(|_| storage::MacHudBars::valid(size))
+        let slot = next
+            .mac_hud_bars
+            .slot(mode)
+            .filter(|_| storage::MacHudBars::valid(size))
             .ok_or_else(|| invalid("Invalid floating control dimensions or mode."))?;
-        if *slot == Some(size) { return Ok(()); }
+        if *slot == Some(size) {
+            return Ok(());
+        }
         *slot = Some(size);
         let warning = next.save(root, self.saved)?;
         self.saved = Some(next);
         // A failed save of another Settings field must not get published as part of this geometry write.
-        if let Some(draft) = &mut self.ui_draft { draft.mac_hud_bars = next.mac_hud_bars; }
+        if let Some(draft) = &mut self.ui_draft {
+            draft.mac_hud_bars = next.mac_hud_bars;
+        }
         self.report_sync_warning(warning);
         Ok(())
     }
@@ -313,21 +386,137 @@ impl Preferences {
     }
 
     pub fn set_model_catalog(&mut self, catalog: Vec<CatalogEntry>) {
+        for entry in catalog.iter().filter(|entry| entry.preferred) {
+            self.catalog_choice
+                .entry(entry.family.clone())
+                .or_insert_with(|| entry.id.clone());
+        }
         self.catalog = catalog;
     }
 
-    pub(crate) fn set_catalog_directory(&mut self, directory: Option<PathBuf>) {
-        self.catalog_directory = directory;
+    pub(crate) fn set_ready_models(&mut self, ready: impl IntoIterator<Item = String>) {
+        self.ready = ready.into_iter().collect();
+    }
+
+    pub(crate) fn catalog(&self) -> &[CatalogEntry] {
+        &self.catalog
+    }
+
+    pub(crate) fn catalog_entry(&self, id: &str) -> Option<&CatalogEntry> {
+        self.catalog.iter().find(|entry| entry.id == id)
+    }
+
+    pub(crate) fn selected_model_path(&self) -> Option<&Path> {
+        self.model.as_deref()
+    }
+
+    pub(crate) fn set_hf_error(&mut self, error: String) {
+        self.hf_busy = false;
+        self.hf_error = Some(error);
+    }
+
+    pub(crate) fn catalog_choice(&self, family: &str) -> Option<&str> {
+        self.catalog_choice.get(family).map(String::as_str)
+    }
+
+    pub(crate) fn ready(&self, id: &str) -> bool {
+        self.ready.contains(id)
+    }
+
+    pub(crate) fn pending_download(&self) -> Option<&str> {
+        self.pending_download.as_deref()
+    }
+
+    /// Build one card per model family. Everything here is local state; no Hub call is involved.
+    pub(crate) fn model_cards(&self) -> Vec<crate::model_card::CardData> {
+        use crate::model_card::{CardData, VariantData};
+        let mut cards: Vec<CardData> = Vec::new();
+        for entry in &self.catalog {
+            let index = match cards.iter().position(|card| card.key == entry.family) {
+                Some(index) => index,
+                None => {
+                    let subtitle = if entry.user_added {
+                        match entry.kind {
+                            Some(local_asr::ModelKind::Speaker) => "Added speaker model".to_owned(),
+                            Some(local_asr::ModelKind::Speech) => "Added speech model".to_owned(),
+                            None => "Added model · architecture checked on download".to_owned(),
+                        }
+                    } else if entry.speaker() {
+                        "Speaker labels".to_owned()
+                    } else {
+                        "Speech recognition".to_owned()
+                    };
+                    cards.push(CardData {
+                        key: entry.family.clone(),
+                        title: entry.family_name.clone(),
+                        subtitle,
+                        license: entry.license.clone(),
+                        user_added: entry.user_added,
+                        speaker: entry.speaker(),
+                        variants: Vec::new(),
+                        selected: String::new(),
+                        enabled: None,
+                        remove_repo: entry.user_added.then(|| entry.repo_id.clone()).flatten(),
+                    });
+                    cards.len() - 1
+                }
+            };
+            let card = &mut cards[index];
+            if self.catalog_selected(entry) {
+                card.enabled = Some(entry.id.clone());
+            }
+            if entry.preferred && card.selected.is_empty() {
+                card.selected = entry.id.clone();
+            }
+            card.variants.push(VariantData {
+                id: entry.id.clone(),
+                quant: entry.quant.clone(),
+                bytes: entry.bytes,
+                sha256: entry.sha256.clone(),
+                source: entry.source.clone(),
+                ready: self.ready(entry.id.as_str()),
+                ram_mib: entry.ram_mib,
+                ram_measured: entry.ram_measured,
+                installable: entry.installable(),
+                architecture: entry.architecture.clone(),
+            });
+        }
+        for card in &mut cards {
+            if let Some(choice) = self.catalog_choice(card.key.as_str())
+                && card.variants.iter().any(|variant| variant.id == choice)
+            {
+                card.selected = choice.to_owned();
+            }
+            if card.selected.is_empty() {
+                card.selected = card
+                    .enabled
+                    .clone()
+                    .or_else(|| {
+                        card.variants
+                            .iter()
+                            .find(|variant| variant.ready)
+                            .map(|variant| variant.id.clone())
+                    })
+                    .or_else(|| card.variants.first().map(|variant| variant.id.clone()))
+                    .unwrap_or_default();
+            }
+        }
+        cards
     }
 
     fn catalog_selected(&self, entry: &CatalogEntry) -> bool {
-        let selected = if entry.speaker { &self.speaker } else { &self.model };
-        selected.as_ref().zip(self.catalog_directory.as_ref())
-            .is_some_and(|(path, dir)| path.parent() == Some(dir.as_path()) && path.file_name() == Some(entry.filename.as_ref()))
+        let selected = if entry.speaker() {
+            &self.speaker
+        } else {
+            &self.model
+        };
+        selected
+            .as_ref()
+            .is_some_and(|path| same_path(path, &entry.expected_path))
     }
 
     pub(crate) fn offer_model_download(&mut self, id: String) {
-        if self.section == Section::Models && self.require_catalog_entry(&id).is_ok() {
+        if self.require_catalog_entry(&id).is_ok() {
             self.pending_download = Some(id);
         }
     }
@@ -350,7 +539,9 @@ impl Preferences {
     }
 
     pub fn has_speech_engine(&self) -> bool {
-        self.engine.as_deref().map_or(self.bundled_engine, Path::is_file)
+        self.engine
+            .as_deref()
+            .map_or(self.bundled_engine, Path::is_file)
     }
 
     /// Pass only a speaker selection confirmed by the controller, never a picker result or an in-flight download.
@@ -364,6 +555,10 @@ impl Preferences {
             self.cancel_model_import();
             self.cancel_hotkey();
             self.reviewed_log = None;
+            self.pending_custom_removal = None;
+            self.hf_preview = None;
+            self.hf_error = None;
+            self.hf_busy = false;
         }
         self.section = section;
         self.error = None;
@@ -398,7 +593,10 @@ impl Preferences {
 
     pub(crate) fn record_model_progress(&mut self, progress: crate::models::Progress) {
         use crate::models::Progress;
-        if !matches!(self.model_stage, Some(TransferStage::Preparing | TransferStage::Transferring | TransferStage::Verifying)) {
+        if !matches!(
+            self.model_stage,
+            Some(TransferStage::Preparing | TransferStage::Transferring | TransferStage::Verifying)
+        ) {
             return;
         }
         match progress {
@@ -419,7 +617,10 @@ impl Preferences {
             self.record_transfer(TransferStage::Failed);
         }
         if let Some(submission) = self.correction_pending.as_ref().map(|pending| pending.id) {
-            self.observe(&Update::CorrectionSaved { submission, applied: false });
+            self.observe(&Update::CorrectionSaved {
+                submission,
+                applied: false,
+            });
         }
     }
 
@@ -435,10 +636,15 @@ impl Preferences {
     pub fn observe(&mut self, update: &Update) {
         self.diagnostics.observe(update);
         match update {
-            Update::SpeechModelSelectionFinished { applied } | Update::SpeechEngineSelectionFinished { applied }
+            Update::SpeechModelSelectionFinished { applied }
+            | Update::SpeechEngineSelectionFinished { applied }
                 if self.model_stage == Some(TransferStage::CheckingCompatibility) =>
             {
-                self.record_transfer(if *applied { TransferStage::Selected } else { TransferStage::Failed });
+                self.record_transfer(if *applied {
+                    TransferStage::Selected
+                } else {
+                    TransferStage::Failed
+                });
             }
             Update::ArchiveCapability(ready) => self.retention.can_compress = *ready,
             Update::SettingsSyncWarning(warning) => self.service_sync_warning = *warning,
@@ -524,12 +730,18 @@ impl Preferences {
                     _ => {}
                 }
             }
-            Update::CorrectionSaved { submission, applied }
-                if self.correction_pending.as_ref().is_some_and(|pending| pending.id == *submission) =>
+            Update::CorrectionSaved {
+                submission,
+                applied,
+            } if self
+                .correction_pending
+                .as_ref()
+                .is_some_and(|pending| pending.id == *submission) =>
             {
                 let pending = self.correction_pending.take().unwrap();
                 if !applied {
-                    self.correction_error = Some("The correction could not be saved. Your draft is still here.".into());
+                    self.correction_error =
+                        Some("The correction could not be saved. Your draft is still here.".into());
                 } else if pending.changed {
                     // Further edits still refer to the rule just saved, even if its key was renamed in that save.
                     self.correction_original = Some(pending.saved_rule);
@@ -617,7 +829,9 @@ impl Preferences {
                 self.retention.edit(edit);
             }
             Message::Navigate(section) => {
-                let changed = self.section != section || self.home_route_context() || self.reviewed_log.is_some();
+                let changed = self.section != section
+                    || self.home_route_context()
+                    || self.reviewed_log.is_some();
                 self.show(section);
                 self.reviewed_log = None;
                 if changed {
@@ -731,6 +945,90 @@ impl Preferences {
                     return Ok(Effect::ActivateCatalogModel(id));
                 }
             }
+            Message::ChooseQuant { family, id } => {
+                self.require_catalog_entry(&id)?;
+                let entry = self
+                    .catalog
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .cloned()
+                    .ok_or_else(|| invalid("This model is no longer listed in the catalog."))?;
+                if self
+                    .pending_download
+                    .as_deref()
+                    .is_some_and(|pending| pending != entry.id)
+                {
+                    self.pending_download = None;
+                    self.record_transfer(TransferStage::Canceled);
+                }
+                self.catalog_choice.insert(family, entry.id.clone());
+                if entry.user_added
+                    && let Some(repo_id) = entry.repo_id.as_deref()
+                {
+                    local_asr::custom::set_selected(root, repo_id, &entry.quant)?;
+                }
+            }
+            Message::AddHfUrl(value) => self.hf_url = value,
+            Message::ResolveHfRepo => {
+                self.require_write()?;
+                if self.hf_url.trim().is_empty() {
+                    return Err(invalid("Paste a Hugging Face repository URL first."));
+                }
+                self.hf_busy = true;
+                self.hf_error = None;
+                return Ok(Effect::ResolveHf(self.hf_url.trim().to_owned()));
+            }
+            Message::HfResolved(result) => {
+                self.hf_busy = false;
+                match result {
+                    Ok(mut preview) => {
+                        preview.selected = preview
+                            .variants
+                            .iter()
+                            .find(|variant| variant.bytes.is_some() && variant.sha256.is_some())
+                            .or_else(|| preview.variants.first())
+                            .map(|variant| variant.quant.clone())
+                            .unwrap_or_default();
+                        self.hf_preview = Some(preview);
+                        self.hf_error = None;
+                    }
+                    Err(error) => {
+                        self.hf_preview = None;
+                        self.hf_error = Some(error);
+                    }
+                }
+            }
+            Message::HfQuant(quant) => {
+                if let Some(preview) = &mut self.hf_preview
+                    && preview.variant(&quant).is_some()
+                {
+                    preview.selected = quant;
+                }
+            }
+            Message::ConfirmAddHf => {
+                self.require_write()?;
+                let preview = self
+                    .hf_preview
+                    .take()
+                    .ok_or_else(|| invalid("Resolve a repository before adding it."))?;
+                self.hf_error = None;
+                return Ok(Effect::AddHf(preview));
+            }
+            Message::CancelHf => {
+                self.hf_preview = None;
+                self.hf_error = None;
+                self.hf_busy = false;
+            }
+            Message::RequestRemoveCustom(repo_id) => {
+                self.require_catalog_entry_by_repo(&repo_id)?;
+                self.pending_custom_removal = Some(repo_id);
+            }
+            Message::ConfirmRemoveCustom => {
+                if let Some(repo_id) = self.pending_custom_removal.take() {
+                    return Ok(Effect::RemoveCustom(repo_id));
+                }
+            }
+            Message::CancelRemoveCustom => self.pending_custom_removal = None,
             Message::ConfirmModelDownload(id) => {
                 if self.pending_download.as_ref() == Some(&id) && !self.model_selection_busy() {
                     self.require_catalog_entry(&id)?;
@@ -809,7 +1107,9 @@ impl Preferences {
             Message::EditCorrection(original) => {
                 self.require_write()?;
                 if self.correction_pending.is_some() || self.has_correction_draft() {
-                    return Err(invalid("Save or clear the current draft before editing another correction."));
+                    return Err(invalid(
+                        "Save or clear the current draft before editing another correction.",
+                    ));
                 }
                 if !self.words.contains(&original) {
                     return Err(invalid("This correction is no longer in the vocabulary."));
@@ -840,16 +1140,21 @@ impl Preferences {
                         "Enter both the recognized phrase and the spelling to use.",
                     ));
                 }
-                if self.correction_original.as_ref().is_some_and(|rule| !self.words.contains(rule)) {
-                    return Err(invalid("The original correction changed. Your draft has not been saved."));
+                if self
+                    .correction_original
+                    .as_ref()
+                    .is_some_and(|rule| !self.words.contains(rule))
+                {
+                    return Err(invalid(
+                        "The original correction changed. Your draft has not been saved.",
+                    ));
                 }
                 let normalized = heard.to_lowercase();
                 if self.words.iter().any(|rule| {
-                    Some(rule) != self.correction_original.as_ref() && rule.0.to_lowercase() == normalized
+                    Some(rule) != self.correction_original.as_ref()
+                        && rule.0.to_lowercase() == normalized
                 }) {
-                    return Err(invalid(
-                        "This phrase already has a correction.",
-                    ));
+                    return Err(invalid("This phrase already has a correction."));
                 }
                 self.correction_focus = None;
                 self.correction_serial += 1;
@@ -966,6 +1271,34 @@ impl Preferences {
         }
     }
 
+    fn require_catalog_entry_by_repo(&self, repo_id: &str) -> io::Result<()> {
+        self.require_write()?;
+        if self
+            .catalog
+            .iter()
+            .any(|entry| entry.user_added && entry.repo_id.as_deref() == Some(repo_id))
+        {
+            Ok(())
+        } else {
+            Err(invalid("This added model is no longer listed."))
+        }
+    }
+
+    pub(crate) fn finish_hf_add(&mut self) {
+        self.hf_url.clear();
+        self.hf_preview = None;
+        self.hf_error = None;
+        self.hf_busy = false;
+    }
+
+    pub(crate) fn finish_custom_removal(&mut self, repo_id: &str) {
+        self.catalog_choice
+            .retain(|_, id| !id.starts_with(&format!("custom:{repo_id}:")));
+        if self.pending_custom_removal.as_deref() == Some(repo_id) {
+            self.pending_custom_removal = None;
+        }
+    }
+
     fn require_editable_capture(&self) -> io::Result<()> {
         self.require_write()?;
         if self.editable_capture {
@@ -982,6 +1315,13 @@ const MODES: [&str; 5] = ["Dictation", "Notes", "Meeting", "Lecture", "Agentic"]
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    left == right
+        || (left.exists()
+            && right.exists()
+            && left.canonicalize().ok() == right.canonicalize().ok())
 }
 
 // These single-line fields can represent arbitrary existing notebook formats, including literal backslashes and CRLF separators.

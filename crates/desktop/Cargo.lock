@@ -425,7 +425,10 @@ version = "0.16.0"
 dependencies = [
  "embed-resource",
  "libc",
+ "serde",
+ "serde_json",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]
