@@ -13,15 +13,18 @@ pub use pointer::PointerAnchor;
 mod win;
 #[cfg(windows)]
 pub use win::{
-    HudKeyboardFocus, PlatformActions, begin_hud_keyboard_control, configure_hud, hud_picker_anchor, hud_work_area,
-    place_picker, pointer_anchor, show_hud,
+    HudKeyboardFocus, PlatformActions, activate_window, begin_hud_keyboard_control, configure_hud,
+    hud_picker_anchor, hud_work_area, place_picker, pointer_anchor, show_hud,
 };
 #[cfg(windows)]
 use win as native;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
-pub use mac::{HudAction, HudCaptureState, MacHudPanel, MacHudPresentation, MacHudProgress, PlatformActions, place_picker, pointer_anchor};
+pub use mac::{
+    HudAction, HudCaptureState, MacHudPanel, MacHudPresentation, MacHudProgress, PlatformActions,
+    activate_window, place_picker, pointer_anchor,
+};
 #[cfg(target_os = "macos")]
 use mac as native;
 #[cfg(all(test, not(target_os = "macos")))]
@@ -43,7 +46,8 @@ mod x11;
 pub use linux::PlatformActions;
 #[cfg(target_os = "linux")]
 pub use x11::{
-    HudKeyboardFocus, begin_hud_keyboard_control, configure_hud, hud_picker_anchor, pointer_anchor, show_hud,
+    HudKeyboardFocus, activate_window, begin_hud_keyboard_control, configure_hud, hud_picker_anchor,
+    pointer_anchor, show_hud,
 };
 #[cfg(target_os = "linux")]
 use x11 as native;
@@ -174,11 +178,89 @@ pub enum Intent {
     Notes,
     Recents,
     Restore,
+    /// Open the same Settings surface as the in-app control and bring it forward.
+    Settings,
     ShowHud,
     KeyboardControl,
     Quit,
     /// Explorer restarted and could not restore the icon. Make the workspace reachable again.
     TrayUnavailable,
+}
+
+/// One product-level tray menu. Every desktop builds its native menu from this table so
+/// an entry cannot appear on one platform with a different label, order or command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayEntry {
+    /// Bring the existing workspace forward. This is the dashboard itself.
+    Dashboard,
+    /// Open the existing Settings surface and bring it to the foreground.
+    Settings,
+    /// Show the floating controls.
+    ShowHud,
+    /// Quit through the ordinary confirmation and recovery path.
+    Quit,
+}
+
+impl TrayEntry {
+    /// Top-to-bottom menu order. The dashboard stays first as the destination people use
+    /// most often, Settings joins the destinations, the HUD action stays third and Quit
+    /// stays last as the destructive escape.
+    pub const ALL: [Self; 4] = [Self::Dashboard, Self::Settings, Self::ShowHud, Self::Quit];
+
+    /// Stable native row identifier shared by Win32 menu ids, AppKit item tags and the
+    /// Linux D-Bus menu (0 is reserved for its root submenu). Keep a value stable once
+    /// published: a click must map back to the entry that was displayed.
+    pub const fn id(self) -> u16 {
+        match self {
+            Self::Dashboard => 1,
+            Self::Settings => 2,
+            Self::ShowHud => 3,
+            Self::Quit => 4,
+        }
+    }
+
+    /// Recover the entry from a native row identifier. An unknown id is never dispatched.
+    pub const fn from_id(id: u16) -> Option<Self> {
+        match id {
+            1 => Some(Self::Dashboard),
+            2 => Some(Self::Settings),
+            3 => Some(Self::ShowHud),
+            4 => Some(Self::Quit),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Utterlane Dashboard",
+            Self::Settings => "Settings",
+            Self::ShowHud => "Show HUD",
+            Self::Quit => "Quit Utterlane",
+        }
+    }
+
+    /// The command each displayed row dispatches. A tray row never starts a take and
+    /// never changes an active take's delivery target.
+    pub const fn intent(self) -> Intent {
+        match self {
+            Self::Dashboard => Intent::Restore,
+            Self::Settings => Intent::Settings,
+            Self::ShowHud => Intent::ShowHud,
+            Self::Quit => Intent::Quit,
+        }
+    }
+}
+
+/// Outcome of asking the desktop shell to bring an already-open window forward after an
+/// explicit user command, such as the tray Settings entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activation {
+    /// The platform confirmed that the window is active or has keyboard focus.
+    Activated,
+    /// The request reached the desktop shell, which decides whether to honour it.
+    Requested,
+    /// This window has no activation path on this desktop; the shell alone may raise it.
+    Unavailable,
 }
 
 /// Extended receiver for the contextual history picker.
@@ -291,6 +373,15 @@ pub fn place_picker(
     _: u32,
 ) -> io::Result<()> {
     Err(unsupported())
+}
+
+/// Desktops without a native adapter have no activation call of their own; the window
+/// still opens, and the shell alone decides whether to raise it.
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub fn activate_window(
+    _: &(impl raw_window_handle::HasWindowHandle + ?Sized),
+) -> io::Result<Activation> {
+    Ok(Activation::Unavailable)
 }
 #[cfg(not(windows))]
 fn unsupported() -> io::Error {

@@ -257,6 +257,57 @@ fn own_window(window: &(impl HasWindowHandle + ?Sized)) -> io::Result<HWND> {
     }
 }
 
+/// Bring one of our own top-level windows forward after an explicit user command.
+///
+/// Windows only lets the foreground process change the foreground window. The tray menu
+/// is owned by this process while it is open, which is usually enough. A refused request
+/// is retried once with the foreground thread's input queue attached — the documented
+/// alternative to synthesising an Alt keystroke — and, if Windows still keeps the focus
+/// where it is, the window is raised without activation and `Requested` is reported.
+pub fn activate_window(window: &(impl HasWindowHandle + ?Sized)) -> io::Result<Activation> {
+    let hwnd = own_window(window)?;
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        if GetForegroundWindow() == hwnd {
+            return Ok(Activation::Activated);
+        }
+        if SetForegroundWindow(hwnd) != 0 && GetForegroundWindow() == hwnd {
+            return Ok(Activation::Activated);
+        }
+        let foreground = GetForegroundWindow();
+        let mut process = 0;
+        let foreground_thread = if foreground.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(foreground, &mut process)
+        };
+        let ui_thread = GetCurrentThreadId();
+        let attached = foreground_thread != 0
+            && foreground_thread != ui_thread
+            && AttachThreadInput(foreground_thread, ui_thread, 1) != 0;
+        let activated = SetForegroundWindow(hwnd) != 0 && GetForegroundWindow() == hwnd;
+        if attached {
+            AttachThreadInput(foreground_thread, ui_thread, 0);
+        }
+        if activated {
+            return Ok(Activation::Activated);
+        }
+        // Keep the request visible even when the keyboard focus stays elsewhere.
+        SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        Ok(Activation::Requested)
+    }
+}
+
 fn position_popup(hwnd: HWND, anchor: PointerAnchor, width: u32, height: u32) -> io::Result<()> {
     unsafe {
         let (current, monitor) = anchor_at(POINT {
@@ -641,6 +692,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tray_menu_rows_dump_the_shared_labels_and_ids() {
+        use super::*;
+
+        let menu = unsafe { CreatePopupMenu() };
+        assert!(!menu.is_null());
+        assert!(append_tray_entries(menu));
+        unsafe {
+            assert_eq!(
+                GetMenuItemCount(menu),
+                i32::try_from(TrayEntry::ALL.len()).unwrap()
+            );
+            let dump = TrayEntry::ALL.map(|entry| {
+                let mut label = [0u16; 64];
+                let length = GetMenuStringW(
+                    menu,
+                    u32::from(entry.id()),
+                    label.as_mut_ptr(),
+                    i32::try_from(label.len()).unwrap(),
+                    MF_BYCOMMAND,
+                );
+                assert!(length > 0, "row {} has no native label", entry.id());
+                (
+                    entry.id(),
+                    String::from_utf16_lossy(&label[..length as usize]),
+                )
+            });
+            // The native rows are the shared table, not a second copy of the labels.
+            assert_eq!(dump, TrayEntry::ALL.map(|entry| (entry.id(), entry.label().to_owned())));
+            assert_eq!(dump[1], (2, "Settings".to_owned()));
+            assert_eq!(dump[0], (1, "Utterlane Dashboard".to_owned()));
+            assert!(!dump.iter().any(|(_, label)| label == "Restore Utterlane"));
+            DestroyMenu(menu);
+        }
+    }
+
 
 }
 
@@ -755,21 +842,27 @@ fn tray_icon(hwnd: HWND, action: u32) -> bool {
     unsafe { Shell_NotifyIconW(action, &icon) != 0 }
 }
 
+/// Append every shared tray row to a popup menu. Kept separate from showing the menu so
+/// the native labels and identifiers can be inspected without a notification area, and so
+/// Windows cannot drift from the table the other desktops use.
+fn append_tray_entries(menu: HMENU) -> bool {
+    TrayEntry::ALL.into_iter().all(|entry| {
+        // AppendMenuW borrows a NUL-terminated UTF-16 string; the table stores UTF-8.
+        let mut label: Vec<u16> = entry.label().encode_utf16().collect();
+        label.push(0);
+        unsafe { AppendMenuW(menu, MF_STRING, usize::from(entry.id()), label.as_ptr()) != 0 }
+    })
+}
+
 fn tray_menu(hwnd: HWND) {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
-            emit(Intent::Restore);
+            // Without a native menu the click still has one useful destination.
+            emit(TrayEntry::Dashboard.intent());
             return;
         }
-        let entries = [
-            (1, w!("Restore Utterlane")),
-            (2, w!("Show HUD")),
-            (3, w!("Quit Utterlane")),
-        ];
-        let built = entries
-            .into_iter()
-            .all(|(id, label)| AppendMenuW(menu, MF_STRING, id, label) != 0);
+        let built = append_tray_entries(menu);
         let mut cursor = POINT::default();
         let command = if built && GetCursorPos(&mut cursor) != 0 {
             SetForegroundWindow(hwnd);
@@ -783,15 +876,15 @@ fn tray_menu(hwnd: HWND) {
                 null(),
             )
         } else {
-            1
+            i32::from(TrayEntry::Dashboard.id())
         };
         DestroyMenu(menu);
         PostMessageW(hwnd, WM_NULL, 0, 0);
-        match command {
-            1 => emit(Intent::Restore),
-            2 => emit(Intent::ShowHud),
-            3 => emit(Intent::Quit),
-            _ => (),
+        // TrackPopupMenu returns the chosen row id, or zero when the menu was dismissed.
+        if command > 0
+            && let Some(entry) = u16::try_from(command).ok().and_then(TrayEntry::from_id)
+        {
+            emit(entry.intent());
         }
     }
 }

@@ -141,3 +141,38 @@ fn picker_next_to_hud_uses_free_space_without_crossing_the_work_area() {
     assert_eq!(above.placement(416, 340), Some((-616, 172, 416, 340)));
     assert_eq!(above.placement(1000, 1000), Some((-1000, 40, 800, 600)));
 }
+
+#[test]
+fn tray_menu_table_names_settings_and_the_dashboard_without_touching_a_take() {
+    use super::*;
+
+    let labels: Vec<_> = TrayEntry::ALL.iter().map(|entry| entry.label()).collect();
+    assert_eq!(
+        labels,
+        ["Utterlane Dashboard", "Settings", "Show HUD", "Quit Utterlane"]
+    );
+    assert!(
+        !labels.iter().any(|label| label.contains("Restore Utterlane")),
+        "the retired tray label must not return"
+    );
+    // A native click must recover exactly the row that was displayed.
+    for entry in TrayEntry::ALL {
+        assert_eq!(TrayEntry::from_id(entry.id()), Some(entry));
+    }
+    assert_eq!(TrayEntry::from_id(0), None);
+    assert_eq!(TrayEntry::from_id(5), None);
+    assert_eq!(
+        TrayEntry::ALL.map(TrayEntry::intent),
+        [
+            Intent::Restore,
+            Intent::Settings,
+            Intent::ShowHud,
+            Intent::Quit,
+        ]
+    );
+    // Opening the tray never starts capture, dictation or a HUD keyboard visit.
+    assert!(TrayEntry::ALL.into_iter().all(|entry| !matches!(
+        entry.intent(),
+        Intent::ToggleRecording | Intent::Notes | Intent::KeyboardControl
+    )));
+}

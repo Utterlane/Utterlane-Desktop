@@ -157,6 +157,69 @@ pub fn hud_picker_anchor(window: &(impl raw_window_handle::HasWindowHandle + ?Si
     Ok(anchor_for(&conn, geometry.root, (x, y))?.adjacent_to(left, top, bottom, to_pixels(8), to_pixels(height)))
 }
 
+/// Ask the X11 window manager to activate and raise one of our own top-level windows.
+///
+/// EWMH `_NET_ACTIVE_WINDOW` is a request, not a command: the window manager may refuse
+/// it, apply focus-stealing prevention, or switch desktop. The client id is correct even
+/// under a reparenting window manager, which owns the frame and does the raising.
+#[cfg(target_os = "linux")]
+pub fn activate_window(
+    window: &(impl raw_window_handle::HasWindowHandle + ?Sized),
+) -> io::Result<Activation> {
+    use raw_window_handle::RawWindowHandle;
+    use x11rb::protocol::xproto::{ClientMessageEvent, ConfigureWindowAux, EventMask, StackMode};
+    // A Wayland toplevel has no activation request of its own; the compositor alone
+    // decides whether a newly mapped window is raised, so this is not an error.
+    let handle = window.window_handle().map_err(io::Error::other)?;
+    if !matches!(
+        handle.as_raw(),
+        RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)
+    ) {
+        return Ok(Activation::Unavailable);
+    }
+    let (conn, id) = match hud::connect(window) {
+        Ok(connected) => connected,
+        // The display helper also refuses an SSH-forwarded or Xwayland-only desktop. The
+        // window still exists; only the native activation request is unavailable.
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            return Ok(Activation::Unavailable);
+        }
+        Err(error) => return Err(error),
+    };
+    let root = conn
+        .get_geometry(id)
+        .map_err(io::Error::other)?
+        .reply()
+        .map_err(io::Error::other)?
+        .root;
+    // Without the published atom this window manager does not implement EWMH activation,
+    // and a synthetic message would be ignored.
+    let atom = conn
+        .intern_atom(true, b"_NET_ACTIVE_WINDOW")
+        .map_err(io::Error::other)?
+        .reply()
+        .map_err(io::Error::other)?
+        .atom;
+    if atom == x11rb::NONE {
+        return Ok(Activation::Unavailable);
+    }
+    // Source indication 1 identifies an ordinary application request. The timestamp is
+    // CURRENT_TIME because no input event accompanies a tray command here.
+    let event = ClientMessageEvent::new(32, id, atom, [1u32, x11rb::CURRENT_TIME, 0, 0, 0]);
+    conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        event,
+    )
+    .map_err(io::Error::other)?;
+    // Also raise inside the frame in case the manager honoured only the stacking part.
+    conn.configure_window(id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
+        .map_err(io::Error::other)?;
+    conn.flush().map_err(io::Error::other)?;
+    Ok(Activation::Requested)
+}
+
 fn anchor_for(
     conn: &impl Connection,
     root: Window,

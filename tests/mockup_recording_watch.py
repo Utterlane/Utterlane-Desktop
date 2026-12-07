@@ -134,7 +134,7 @@ def check_reminders(page, option, permission):
     if permission == "granted":
         assert page.evaluate("notices.length") == 2
         assert "2 hours" in page.evaluate("notices[1].body")
-    page.get_by_role("button", name="Restore Utterlane").click()
+    page.get_by_role("button", name="Utterlane Dashboard").click()
     page.locator(".navitem[data-go=Settings]").click()
     page.locator("[data-settings-section='Recording reminders']").click()
     option.uncheck()

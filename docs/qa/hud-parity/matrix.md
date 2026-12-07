@@ -112,8 +112,8 @@ Each check below names the native trigger, the fixture, the oracle and the evide
 
 ### C11 · Tray
 
-- **Native trigger.** In a real session with an active synthetic take: close the workspace to the tray; open the tray menu; use Show HUD, Restore Utterlane and Quit; hide the HUD; cancel Quit; confirm Quit; then run with no tray host.
-- **Oracle.** The tray/menu-bar item exists and its accessible menu names all actions; closing hides rather than quits; the take survives; Restore focuses the workspace on the same page; Quit is last and its confirmation defaults to Cancel; with no tray the workspace opens and remains usable.
+- **Native trigger.** In a real session with an active synthetic take: close the workspace to the tray; open the tray menu; use Utterlane Dashboard, Settings and Show HUD; hide the HUD; cancel Quit; confirm Quit; then run with no tray host.
+- **Oracle.** The tray/menu-bar item exists and its accessible menu names all actions; Settings opens the same Settings dialog as the in-app gear and comes to the foreground without starting a take or moving an active take's focus; closing hides rather than quits; the take survives; Utterlane Dashboard focuses the workspace on the same page; Quit is last and its confirmation defaults to Cancel; with no tray the workspace opens and remains usable.
 - **Evidence.** Tray/menu-bar screenshot or accessibility tree, process state before/after each action, and the no-tray PNG.
 - **Current gate.** The Windows private desktop has no Explorer tray. The no-tray launch path is native; the tray itself is PART.
 

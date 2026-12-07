@@ -5,7 +5,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSEvent, NSMenu, NSMenuItem, NSScreen, NSStatusBar, NSStatusItem,
-    NSVariableStatusItemLength, NSView,
+    NSVariableStatusItemLength, NSView, NSWindow,
 };
 use objc2_foundation::{NSArray, NSObject, NSPoint, NSRect, NSSize, NSString, ns_string};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -33,13 +33,15 @@ define_class!(
     impl MenuTarget {
         #[unsafe(method(utterlaneMenuCommand:))]
         fn invoke(&self, sender: &NSMenuItem) {
-            let intent = match sender.tag() {
-                1 => Intent::Restore,
-                2 => Intent::ShowHud,
-                3 => Intent::Quit,
-                _ => return,
+            // Unknown or stale tags are ignored: a row must map back to the entry that
+            // was actually displayed, and the shared table is that only source.
+            let Some(entry) = u16::try_from(sender.tag())
+                .ok()
+                .and_then(TrayEntry::from_id)
+            else {
+                return;
             };
-            self.ivars().send(PlatformEvent::Action(intent));
+            self.ivars().send(PlatformEvent::Action(entry.intent()));
         }
     }
 );
@@ -48,6 +50,15 @@ struct Tray {
     item: Retained<NSStatusItem>,
     // The action target on NSMenuItem is weak. Retain it until the item has been removed from the system status bar.
     _target: Retained<MenuTarget>,
+}
+
+/// The native menu-bar rows in top-to-bottom order. Building them from `TrayEntry` keeps
+/// the AppKit labels and tags identical to the other desktop menus.
+fn menu_entries() -> impl Iterator<Item = (isize, &'static str)> {
+    TrayEntry::ALL
+        .into_iter()
+        // AppKit tags are NSInteger. The shared ids are small positive row numbers.
+        .map(|entry| (entry.id() as isize, entry.label()))
 }
 
 impl Tray {
@@ -61,7 +72,7 @@ impl Tray {
         let allocated = mtm.alloc::<MenuTarget>().set_ivars(sender);
         let target: Retained<MenuTarget> = unsafe { msg_send![super(allocated), init] };
         let menu = NSMenu::new(mtm);
-        for (tag, title) in [(1, "Restore Utterlane"), (2, "Show HUD"), (3, "Quit Utterlane")] {
+        for (tag, title) in menu_entries() {
             // The action is defined above with exactly one NSMenuItem sender. The retained target and menu outlive these entries.
             let entry = unsafe {
                 NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -97,6 +108,43 @@ impl Tray {
 impl Drop for Tray {
     fn drop(&mut self) {
         NSStatusBar::systemStatusBar().removeStatusItem(&self.item);
+    }
+}
+
+/// Recover the AppKit window that owns a supplied raw handle.
+fn appkit_window(window: &(impl HasWindowHandle + ?Sized)) -> io::Result<Retained<NSWindow>> {
+    let handle = window.window_handle().map_err(io::Error::other)?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected an AppKit view",
+        ));
+    };
+    // The view outlives the activation call; `window()` only borrows it.
+    let view = unsafe { &*(handle.ns_view.as_ptr() as *const NSView) };
+    view.window()
+        .ok_or_else(|| io::Error::other("The AppKit view has no window"))
+}
+
+/// Bring one of our own windows forward after an explicit user command: activate the
+/// application, restore it from the Dock, make it the key window and order it to the
+/// front. AppKit requires the main thread, so callers run this from the event loop.
+pub fn activate_window(window: &(impl HasWindowHandle + ?Sized)) -> io::Result<Activation> {
+    let mtm = main_thread()?;
+    let window = appkit_window(window)?;
+    if window.isMiniaturized() {
+        window.deminiaturize(None);
+    }
+    // `activate()` is macOS 14 and later; the ignoring-other-apps call is the only way to
+    // request activation on every supported macOS version. It is a request: the Dock and
+    // the user's focus still win.
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    window.makeKeyAndOrderFront(None);
+    if window.isKeyWindow() {
+        Ok(Activation::Activated)
+    } else {
+        Ok(Activation::Requested)
     }
 }
 
@@ -332,4 +380,27 @@ fn post_key_pair(key: u16, flags: u64, unicode: Option<&[u16]>) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_bar_rows_follow_the_shared_tray_table() {
+        let rows: Vec<_> = menu_entries().collect();
+        assert_eq!(
+            rows,
+            vec![
+                (1, "Utterlane Dashboard"),
+                (2, "Settings"),
+                (3, "Show HUD"),
+                (4, "Quit Utterlane"),
+            ]
+        );
+        // A tag that no longer exists must not dispatch an unrelated command.
+        assert_eq!(TrayEntry::from_id(9), None);
+        assert_eq!(TrayEntry::from_id(1).map(TrayEntry::intent), Some(Intent::Restore));
+        assert_eq!(TrayEntry::from_id(2).map(TrayEntry::intent), Some(Intent::Settings));
+    }
 }
