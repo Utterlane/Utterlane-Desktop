@@ -8,6 +8,10 @@ use iced::keyboard::{
     key::{Code, Named, Physical},
 };
 use iced::{Event, Font, Pixels, Rectangle, Renderer, Size};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 /// Exercise normal Iced focus operations and key events in memory, with no window, OS clipboard or app update side effects.
 struct Surface<'a> {
@@ -352,6 +356,47 @@ pub(crate) fn check_selectable_text(view: Element<'_, Message>, expected: &str, 
         }
     }
     panic!("The full expected text could not be selected and copied");
+}
+
+// Count controls that accept keyboard focus. A static hint is not focusable, so this
+// distinguishes an editable pick list from a read-only value with the same wording.
+pub(crate) fn surface_focusable_count(view: Element<'_, Message>) -> usize {
+    struct Count(Arc<AtomicUsize>);
+
+    impl Operation for Count {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+
+        fn focusable(
+            &mut self,
+            _: Option<&iced::advanced::widget::Id>,
+            _: Rectangle,
+            _: &mut dyn iced::advanced::widget::operation::Focusable,
+        ) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let mut surface = Surface::at_size(view, Size::new(380., 640.));
+    let total = Arc::new(AtomicUsize::new(0));
+    let mut count = Count(total.clone());
+    surface.view.as_widget_mut().operate(
+        &mut surface.tree,
+        Layout::new(&surface.node),
+        &surface.renderer,
+        &mut count,
+    );
+    total.load(Ordering::Relaxed)
+}
+
+// Iced's pick list paints its selected label directly rather than through a text
+// widget. Focus it and activate the next choice to prove an editable picker is
+// present and to observe the value it would submit.
+pub(crate) fn surface_choose_next(view: Element<'_, Message>) -> Vec<Message> {
+    let mut surface = Surface::at_size(view, Size::new(380., 640.));
+    surface.focus(operation::focusable::focus_next());
+    surface.press(Named::ArrowDown, false)
 }
 
 // Native widget operations expose the text that actually made it into the laid-out result.
