@@ -17,7 +17,7 @@ Implemented on `feat/windows-release-packaging`, created from Desktop `main` at 
 | P5 codec offline build | Build from `native/audio-codec` without a download | Qualified worker and libraries | Blocked: the pinned SDK is absent; the only local ZIP is a different build | blocked |
 | P6 full real package | Package, zip and launch with real artifacts | Complete hashed folder and working app | Not run: no qualified codec worker | not run |
 
-Commands: `python -m pytest -q tests/test_package_windows.py` (25 passed, 9.79 s after the final code change); real preflight from the worktree with the accepted executable, witness `crispasr` directory and a missing codec path.
+Commands: `python -m pytest -q tests/test_package_windows.py` (25 passed, 13.33 s on the final script); real preflight from commit `e2d64f9` with the accepted executable, witness `crispasr` directory and a missing codec path.
 
 ## Known limits and open decisions
 
