@@ -247,7 +247,7 @@ class SettingsTest(unittest.TestCase):
 
     def test_tray_invoker_and_existing_guide_route(self):
         self.page.locator("[data-act=tray]").click()
-        restore = self.page.get_by_role("button", name="Restore Utterlane")
+        restore = self.page.get_by_role("button", name="Utterlane Dashboard")
         self.page.locator("#desk").get_by_role("button", name="Show HUD").click()
         gear = self.page.locator("#studio-hud [data-go=Settings]")
         gear.click()

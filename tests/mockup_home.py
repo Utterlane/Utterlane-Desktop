@@ -58,7 +58,7 @@ def check(browser, url, theme):
     before = field.input_value()
     page.get_by_role("button", name="Minimize to demo tray").click()
     page.clock.run_for(3000)
-    page.get_by_role("button", name="Restore Utterlane").click()
+    page.get_by_role("button", name="Utterlane Dashboard").click()
     assert len(field.input_value()) > len(before)
     page.keyboard.press("Control+Space")
     page.clock.run_for(4100)

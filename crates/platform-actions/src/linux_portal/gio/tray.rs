@@ -67,7 +67,7 @@ mod tests {
                 "(osta{sv})",
             ),
             (
-                "(uint32 1,(0,{'children-display': <'submenu'>},[<(1,{'label': <'Restore Utterlane'>},@av [])>]))",
+                "(uint32 1,(0,{'children-display': <'submenu'>},[<(1,{'label': <'Utterlane Dashboard'>},@av [])>]))",
                 "(u(ia{sv}av))",
             ),
         ] {
@@ -149,14 +149,8 @@ unsafe extern "C" fn method(
             (Ok(MENU), Ok("GetProperty")) => {
                 let id = unsafe { (item.g.g_variant_get_int32)(args.child(0)?.1) };
                 let key = args.child(1)?;
-                let value = match (id, key.string()?) {
-                    (0, "children-display") => "'submenu'",
-                    (1, "label") => "'Restore Utterlane'",
-                    (2, "label") => "'Show HUD'",
-                    (3, "label") => "'Quit Utterlane'",
-                    (0..=3, "visible" | "enabled") => "true",
-                    _ => return Err(bad()),
-                };
+                // The shared menu module owns every advertised label and its row id.
+                let value = crate::linux_portal::menu::property(id, key.string()?).ok_or_else(bad)?;
                 Ok(format!("(<{value}>,)"))
             }
             (Ok(MENU), Ok("GetGroupProperties")) => {
@@ -167,46 +161,16 @@ unsafe extern "C" fn method(
                 let which: Vec<i32> = (0..ids.len())
                     .map(|i| Ok(unsafe { (item.g.g_variant_get_int32)(ids.child(i)?.1) }))
                     .collect::<io::Result<_>>()?;
-                let entries = [
-                    "(0, {'children-display': <'submenu'>})",
-                    "(1, {'label': <'Restore Utterlane'>})",
-                    "(2, {'label': <'Show HUD'>})",
-                    "(3, {'label': <'Quit Utterlane'>})",
-                ];
-                let rows: Vec<_> = entries
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(id, _)| which.is_empty() || which.contains(&(*id as i32)))
-                    .map(|(_, row)| row)
-                    .collect();
-                Ok(format!("(@a(ia{{sv}}) [{}],)", rows.join(",")))
+                Ok(crate::linux_portal::menu::group_properties(&which))
             }
             (Ok(MENU), Ok("GetLayout")) => {
                 let id = unsafe { (item.g.g_variant_get_int32)(args.child(0)?.1) };
                 let depth = unsafe { (item.g.g_variant_get_int32)(args.child(1)?.1) };
-                let restore = "(1, {'label': <'Restore Utterlane'>}, @av [])";
-                let hud = "(2, {'label': <'Show HUD'>}, @av [])";
-                let quit = "(3, {'label': <'Quit Utterlane'>}, @av [])";
-                let row = match id {
-                    0 if depth != 0 => {
-                        format!("(0, {{'children-display': <'submenu'>}}, [<{restore}>,<{hud}>,<{quit}>])")
-                    }
-                    0 => "(0, {'children-display': <'submenu'>}, @av [])".into(),
-                    1 => restore.into(),
-                    2 => hud.into(),
-                    3 => quit.into(),
-                    _ => return Err(bad()),
-                };
-                Ok(format!("(uint32 1,{row})"))
+                crate::linux_portal::menu::layout(id, depth).ok_or_else(bad)
             }
             (Ok(MENU), Ok("Event")) => {
                 let id = unsafe { (item.g.g_variant_get_int32)(args.child(0)?.1) };
-                let action = match id {
-                    1 => Some(Intent::Restore),
-                    2 => Some(Intent::ShowHud),
-                    3 => Some(Intent::Quit),
-                    _ => None,
-                };
+                let action = crate::linux_portal::menu::intent(id);
                 if item.ready.get()
                     && args.child(1)?.string()? == "clicked"
                     && let Some(action) = action

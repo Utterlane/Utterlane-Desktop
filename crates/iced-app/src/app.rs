@@ -1,7 +1,7 @@
 use crate::{launch, models, preferences, surfaces, workspace};
 use iced::futures::channel::mpsc as async_mpsc;
 use iced::{Element, Size, Subscription, Task, Theme, keyboard, window};
-use platform_actions::{Intent, PlatformActions, PlatformEvent, PointerAnchor, Shortcut};
+use platform_actions::{Activation, Intent, PlatformActions, PlatformEvent, PointerAnchor, Shortcut};
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -385,6 +385,58 @@ mod shutdown_tests {
         let _ = app.workspace_action(Action::Navigate(Page::History));
         let _ = app.workspace_action(Action::Navigate(Page::Home));
         assert!(app.settings_invoker.is_none(), "leaving and returning to a page cannot revalidate an old invoker");
+    }
+
+    #[test]
+    fn tray_settings_reaches_the_same_surface_and_window_as_the_workspace_command() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        app.runtime = Some(Runtime {
+            tx: mpsc::channel().0, updates: mpsc::channel().1, intents: mpsc::channel().1,
+            registration: None, platform: None, worker: None,
+        });
+        let _ = app.platform_event(PlatformEvent::Action(Intent::Settings));
+        let window = app.settings.expect("the tray Settings command must open the settings surface");
+        assert_eq!(
+            app.settings_invoker.as_ref().expect("Settings opens with its in-app invoker").target.control,
+            workspace::SETTINGS_BUTTON_ID,
+            "the tray entry must open the same surface the in-app control opens"
+        );
+        // A repeated tray command reuses that window instead of creating a duplicate surface.
+        let _ = app.platform_event(PlatformEvent::Action(Intent::Settings));
+        assert_eq!(app.settings, Some(window));
+        // The in-app command still reaches the same window.
+        let _ = app.workspace_action(Action::Settings);
+        assert_eq!(app.settings, Some(window));
+    }
+
+    #[test]
+    fn tray_settings_keeps_a_tucked_workspace_and_an_active_take_untouched() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let (tx, requests) = mpsc::channel();
+        app.runtime = Some(Runtime {
+            tx, updates: mpsc::channel().1, intents: mpsc::channel().1,
+            registration: None, platform: None, worker: None,
+        });
+        app.workspace.active = true;
+        app.capture_generation = Some(7);
+        app.main_hidden = true;
+        let page = app.workspace.page;
+        let _ = app.platform_event(PlatformEvent::Action(Intent::Settings));
+        assert!(app.settings.is_some(), "the surface must still open");
+        assert!(app.workspace.active, "opening Settings cannot stop a take");
+        assert_eq!(app.capture_generation, Some(7));
+        assert!(app.main_hidden, "opening Settings must not restore the workspace");
+        assert_eq!(app.workspace.page, page);
+        assert!(
+            requests.try_recv().is_err(),
+            "the tray entry must not send a recording or navigation command"
+        );
     }
 
     #[test]
@@ -1704,6 +1756,43 @@ impl App {
         self.settings_invoker = invoker;
         open.then(|_| workspace::focus_in(preferences::SETTINGS_FOCUS_SCOPE, preferences::SETTINGS_CLOSE_ID))
     }
+
+    /// The tray Settings entry reaches exactly the surface the in-app control opens, then
+    /// asks the desktop to raise the application and that window. It never restores the
+    /// workspace, starts capture or moves HUD keyboard control, so a take in progress keeps
+    /// its own focus and delivery target.
+    fn open_settings_from_tray(&mut self) -> Task<Message> {
+        let invoker = self.workspace_invoker(workspace::SETTINGS_BUTTON_ID);
+        let opened = self.open_settings(Some(invoker));
+        let Some(id) = self.settings else {
+            // The surface was refused (quitting or no service), so there is nothing to
+            // raise and the refusal stays visible through the ordinary notice.
+            return opened;
+        };
+        if self.quitting || self.model_picker.is_some() || self.settings_picker.is_some() {
+            // `open_settings` refuses during shutdown and while its own file picker is in
+            // front; raising the window then would fight the dialog or the shutdown path.
+            return opened;
+        }
+        opened.chain(Self::activate_settings(id))
+    }
+
+    /// Run the native activation after the Settings window exists. Each desktop decides
+    /// how far it can go: AppKit activates the application and orders the window front,
+    /// Windows takes the foreground within its lock rules, and an X11 window manager may
+    /// refuse the request; a Wayland toplevel has no activation request of its own.
+    fn activate_settings(id: window::Id) -> Task<Message> {
+        window::run(id, |window| platform_actions::activate_window(window)).map(|result| {
+            match result {
+                Ok(Activation::Activated | Activation::Requested | Activation::Unavailable) => {
+                    Message::Idle
+                }
+                Err(error) => Message::Error(format!(
+                    "Settings opened, but its window could not be raised: {error}"
+                )),
+            }
+        })
+    }
     fn show_recording_setup(&mut self, setup: RecordingSetup, origin: CaptureOrigin) -> Task<Message> {
         self.workspace.notice = setup.message().into();
         if self.quitting {
@@ -2431,6 +2520,7 @@ impl App {
         };
         match event {
             Intent::Restore => return self.restore(),
+            Intent::Settings => return self.open_settings_from_tray(),
             Intent::ShowHud => return self.open_hud(false),
             Intent::KeyboardControl => {
                 #[cfg(target_os = "linux")]

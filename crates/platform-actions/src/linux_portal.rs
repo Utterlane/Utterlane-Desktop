@@ -10,6 +10,9 @@ const COMMANDS: [(&str, Shortcut); Shortcut::COUNT] = [
     ("keyboard-control", Shortcut::KeyboardControl),
 ];
 
+/// Static StatusNotifierItem menu generation, shared with the device-independent tests.
+mod menu;
+
 fn trigger(chord: Chord) -> String {
     let key = chord.to_string();
     let key = key.rsplit('+').next().unwrap_or("");
