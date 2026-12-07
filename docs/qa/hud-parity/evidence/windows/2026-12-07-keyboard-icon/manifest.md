@@ -6,11 +6,11 @@ Source: `973720c` on `feat/hud-keyboard-icon`, branched from `origin/main` `dec3
 
 ## Before
 
-The published 0.29.x HUD put a labelled **Keyboard control** button in a second band under the bar. The captured before frames are the accepted 0.29.x Windows evidence, kept unchanged in the earlier run:
+The published 0.29.1 HUD put a labelled **Keyboard control** button in a second band under the bar. The captured before frames are the accepted Windows evidence, kept unchanged in the earlier run:
 
 - [light, 400×70 logical (800×140 physical)](../2026-12-04-01/hud-motion-light-expanded.png)
 - [dark, 400×70 logical (800×140 physical)](../2026-12-04-01/hud-motion-dark-expanded.png)
-- [candidate and host fields](../2026-12-04-01/candidate-hud-motion.json)
+- [0.29.1 release candidate, `589b635…`](../2026-12-04-01/candidate-release.json)
 
 The second band accounted for 30 logical units of the 70-unit expanded bar.
 
