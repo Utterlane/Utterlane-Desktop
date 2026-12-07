@@ -1,0 +1,158 @@
+FFmpeg third-party notices - pinned Windows x64 SDK
+===================================================
+SDK: FFmpeg-Builds autobuild-2026-11-29-12-41
+Version: n8.1.3-1004-g8524289d26
+Variant: win64-lgpl-shared-8.1
+URL: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-29-12-41/ffmpeg-n8.1.3-1004-g8524289d26-win64-lgpl-shared-8.1.zip
+Archive bytes: 81,587,771
+Archive SHA-256: f20d214787c8032f8f5427e88363e4dec0eb9d41307f34c016a1c76ac466a8fe
+
+This package includes four FFmpeg shared libraries from the pinned SDK above. The SDK archive contains the LGPL v3 text as LICENSE.txt but no separate third-party notice file. This notice records the build's third-party components and the upstream source coordinates maintained in `ffmpeg-windows-x64-sources.json`, which is copied into this package as `licenses/FFmpeg-SOURCE-INVENTORY.json`.
+
+FFmpeg's licensing explanation at the pinned revision is included as `FFmpeg-LICENSE.md`. The captured build configuration is `FFmpeg-build.txt`. The FFmpeg-Builds build tooling is MIT-licensed; its license is `FFmpeg-Builds-MIT.txt`.
+
+Enabled external libraries from the captured configuration:
+iconv, zlib, libxml2, libvmaf, fontconfig, libharfbuzz, libfreetype, libfribidi, lcms2, vulkan, libshaderc, libdav1d, libvorbis, librav1e, librsvg, gmp, lzma, liblcevc-dec, opencl, amf, libaom, chromaprint, ffnvcodec, cuda-llvm, libgme, libkvazaar, libaribb24, libaribcaption, libass, libbluray, libjxl, libmp3lame, libopus, libplacebo, librist, libssh, libtheora, libvpx, libwebp, libzmq, lv2, libvpl, openal, liboapv, libopencore-amrnb, libopencore-amrwb, libopenh264, libopenjpeg, libopenmpt, schannel, sdl2, libsnappy, libsoxr, libsrt, libsvtav1, libtwolame, libuavs3d, vaapi, vapoursynth, libvvenc, libzimg
+
+Not every indexed component is linked into every DLL; the inventory also includes build tools and dependencies of enabled libraries. Each component retains its own copyright and license. Follow its upstream link at the recorded revision for the exact license text. This notice does not relicense any component.
+
+Inventory caveats:
+- The Windows build enabled rav1e. Its recipe runs `cargo update cc` after downloading the archived snapshot. The November 29 job reused a cached rav1e layer and does not report the resulting lockfile. The upstream lockfile linked above records the pre-update state.
+- The five build-input archives were removed from the v0.13.3 release. Their entries and checksums below are historical. The upstream coordinates and lockfile links have not been verified as a complete substitute for those archives.
+
+Appendix: upstream source index
+-------------------------------
+- amf - https://github.com/GPUOpen-LibrariesAndSDKs/AMF/tree/57ee0cfb0e1a08d9041f77435653794c1b012be0
+- aom - https://aomedia.googlesource.com/aom at aac27b8f291ed449fac576bcce0ad0ca189be851
+- brotli - https://github.com/google/brotli/tree/3dce8720b74194027c7b4cf42dee5bd159786df5
+- cairo - https://gitlab.freedesktop.org/cairo/cairo.git at 07adef44b00a9765e9bdb92c4e6f3772debc83c2
+- chromaprint - https://github.com/acoustid/chromaprint/tree/3b38c100022bdfb49be7797c4828a476f1621d55
+- dav1d - https://code.videolan.org/videolan/dav1d.git at 6c7bee685677fd997a431302be4fea8ea4017606
+- ffnvcodec/ffnvcodec - https://github.com/FFmpeg/nv-codec-headers/tree/f2053071ea93137255b6dcf42e9b4c9e0965a44e
+- ffnvcodec/ffnvcodec2 - https://github.com/FFmpeg/nv-codec-headers/tree/ced4f8eba3ba5dd431932cba17928f0dffdaeb2b
+- ffnvcodec/ffnvcodec3 - https://github.com/FFmpeg/nv-codec-headers/tree/833faee5f7b8d3f56444347c587f4aed11ee213f
+- fftw3 - https://github.com/FFTW/fftw3/tree/a7b679c528330cf6258253d6dcf5ec90552e6c93
+- fontconfig - https://gitlab.freedesktop.org/fontconfig/fontconfig.git at bb21be622280981392c0335fc22202fbba46d247
+- freetype - https://gitlab.freedesktop.org/freetype/freetype.git at dbb00e529e69a2be629a9ef98498e4f9b188aab1
+- fribidi - https://github.com/fribidi/fribidi/tree/15393e4937aa95bcf865d92143735746aeb654fa
+- glib - https://github.com/GNOME/glib/tree/5cf924587ed152260d85c6ca8733546bcad5ee42
+- glib/subprojects/gvdb - https://github.com/GNOME/gvdb/tree/93b9891602b0428e1303ba6e94b46de6a11314f8
+- gme - https://github.com/libgme/game-music-emu/tree/8238afd9503a59ffcec0e2685584d5ce819ad7c6
+- gmp - https://github.com/BtbN/gmplib/tree/f9095918ead819c0a2340232891b5acac24b8085
+- harfbuzz - https://github.com/harfbuzz/harfbuzz/tree/8f1a4e0634a35182e5dd04401edcf57acf5eb12e
+- kvazaar - https://github.com/ultravideo/kvazaar/tree/ec7562da7f5971f9fa3f984db358371e74bf3c7d
+- lcevcdec - https://github.com/v-novaltd/LCEVCdec/tree/e295d8438ba554bc541fb269baa9cbd567b626a8
+- lcms2 - https://github.com/mm2/Little-CMS/tree/ed288c301bd85eaabcb9e1ae0f73540c5f129e1e
+- libaribb24 - https://github.com/nkoriyama/aribb24/tree/5e9be272f96e00f15a2f3c5f8ba7e124862aec38
+- libaribcaption - https://github.com/xqq/libaribcaption/tree/d59c9d6403645dd7e8098b02b887a6723b15259b
+- libass - https://github.com/libass/libass/tree/21b5a54fceff49c126c201d4b51c6445287a5072
+- libbluray - https://code.videolan.org/videolan/libbluray.git at 4613535451af402c6d72665e8cd88be1b29c9158
+- libffi - https://github.com/libffi/libffi/tree/de7afe7aa9e8ab7ac36429428a7222caae1e7988
+- libiconv - https://git.savannah.gnu.org/git/libiconv.git at baaba39736e3b498e1597bf0e5e899b1f753fb01
+- libjxl - https://github.com/libjxl/libjxl/tree/a14f4e0ff32c07cbd19eae144c850e8bbfee2261
+- libjxl/third_party/highway - https://github.com/google/highway/tree/457c891775a7397bdb0376bb1031e6e027af1c48
+- libmp3lame - https://svn.code.sf.net/p/lame/svn/trunk/lame at SVN r7153
+- libogg - https://github.com/xiph/ogg/tree/06a5e0262cdc28aa4ae6797627a783b5010440f0
+- libopus - https://github.com/xiph/opus/tree/f1afc4222aff7c5456d27581ec618ae64158fbe1
+- libplacebo - https://code.videolan.org/videolan/libplacebo.git at e608e5b799b6515af2689fddbbed66ffae7b724c
+- libplacebo/3rdparty/Vulkan-Headers - https://github.com/KhronosGroup/Vulkan-Headers/tree/74d8a6cb930c68ef617b202c3ff3c59d919e086b
+- libplacebo/3rdparty/fast_float - https://github.com/fastfloat/fast_float/tree/97b54ca9e75f5303507699d27c6b4f4efe4641a1
+- libplacebo/3rdparty/glad - https://github.com/Dav1dde/glad/tree/73db193f853e2ee079bf3ca8a64aa2eaf6459043
+- libplacebo/3rdparty/jinja - https://github.com/pallets/jinja/tree/15206881c006c79667fe5154fe80c01c65410679
+- libplacebo/3rdparty/markupsafe - https://github.com/pallets/markupsafe/tree/297fc8e356e6836a62087949245d09a28e9f1b13
+- libplacebo/demos/3rdparty/nuklear - https://github.com/Immediate-Mode-UI/Nuklear/tree/242f35efa067a46c595645eeda7b1771ea1f83b1
+- libpng - https://github.com/glennrp/libpng/tree/5408ee7a2e56555cc4b0acc4051ae241fee38cf3
+- libpsl - https://github.com/rockdaboot/libpsl/tree/88331dae18f1824ab033f7e77880cf65814fc21a
+- libpsl/list - https://github.com/publicsuffix/list/tree/ee4f2faaca9387a7cf3d433e68484b82c9542543
+- librist - https://code.videolan.org/rist/librist.git at a911bee8904d88beb1ccd3349ff9a3de1cadc1a6
+- librsvg - https://github.com/GNOME/librsvg/tree/a6ab2529560de5e17551a9ca3ed9e8a9b9bc9a2e
+- libsamplerate - https://github.com/libsndfile/libsamplerate/tree/0844c208f683527c08ea8a80acc13b398aa9c8bf
+- libssh - https://gitlab.com/libssh/libssh-mirror.git at 5138d46fd3b844d525b05938bf55a6d0d924c8d2
+- libtheora - https://github.com/xiph/theora/tree/28fd5ec77f0ad0e07a371cef1047828116f6bd8a
+- libudfread - https://code.videolan.org/videolan/libudfread.git at b0bc6957e7e07d5f35391f210596d9eb71cffdd9
+- libunibreak - https://github.com/adah1972/libunibreak/tree/ff24f284a567a006c183b3507b6c650d6ec68b94
+- libva - https://github.com/intel/libva/tree/f052e984e0c8bf10784198cc311b23c567b1367f
+- libvorbis - https://github.com/xiph/vorbis/tree/1b75110b5a2754ba1931d82dd83cb822b266a21d
+- libvpx - https://chromium.googlesource.com/webm/libvpx at 7e000a41a7727d5b9477dbbe5727431560d6a16c
+- libwebp - https://chromium.googlesource.com/webm/libwebp at 67b8354c37d21f36d6d5cdd027ca0bcf94d3243d
+- libxml2 - https://github.com/GNOME/libxml2/tree/21c8223ac091b81d5914c52eb20b1b063e29cb92
+- libzmq - https://github.com/zeromq/libzmq/tree/46493370217ac135246617fa2f6ac819d8b61bfc
+- lilv - https://github.com/lv2/lilv/tree/4b8f30055fa5cb4134a2eb45fc1555bc04289314
+- lv2 - https://github.com/lv2/lv2/tree/3c57dae600a5ad8d05acd53ee3490f7d91cb7be6
+- mbedtls - https://github.com/ARMmbed/mbedtls/tree/eafb4a72592addfd5ba1326caad2f3e9adef49ad
+- mbedtls/framework - https://github.com/Mbed-TLS/mbedtls-framework/tree/ced31491c5ec907a6be533512f19dc1779230ac1
+- mbedtls/tf-psa-crypto - https://github.com/Mbed-TLS/TF-PSA-Crypto/tree/1161f3fc92b07e4d9f88a80ea735891de20308a7
+- mbedtls/tf-psa-crypto/drivers/pqcp/mldsa-native - https://github.com/Mbed-TLS/mldsa-native/tree/5772b4f4a0105694b1203abb582273f78fa951b7
+- mbedtls/tf-psa-crypto/framework - https://github.com/Mbed-TLS/mbedtls-framework/tree/ced31491c5ec907a6be533512f19dc1779230ac1
+- mingw - https://git.code.sf.net/p/mingw-w64/mingw-w64.git at 41eb042358a52011b35350392130dcdc94a8ead8
+- mingw-std-threads - https://github.com/meganz/mingw-std-threads/tree/c931bac289dd431f1dd30fc4a5d1a7be36668073
+- nghttp2 - https://github.com/nghttp2/nghttp2/tree/c785bf23f9d77966085ae1b32717f3e8c8d12090
+- nghttp3 - https://github.com/ngtcp2/nghttp3/tree/e06a63ac6a0267149b480cd7fe04c8ea9a366d9e
+- nghttp3/lib/sfparse - https://github.com/ngtcp2/sfparse/tree/4b313cfd2e1b389ae632b36dcd50402307289af2
+- nghttp3/lib/sfparse/munit - https://github.com/ngtcp2/munit/tree/11e8e3466b2d6a8bdfd4b05a3d1ee7805c5d3442
+- ngtcp2 - https://github.com/ngtcp2/ngtcp2/tree/9595a0dda7990b95cc2ff728d2524d7db0a8b7f3
+- onevpl - https://github.com/intel/libvpl/tree/412c5cffe3022d5ebb8a955c3b30afe7bd2e3929
+- openal - https://github.com/kcat/openal-soft/tree/0609c8df5848040a13d67d790ac65ed95fad265f
+- openapv - https://github.com/AcademySoftwareFoundation/openapv/tree/3f0291391dbb1fbc27229b2543aad4ce778b0d72
+- opencl/headers - https://github.com/KhronosGroup/OpenCL-Headers/tree/82f60316cc142e7b21dc1d8983b26de18858fbd9
+- opencl/loader - https://github.com/KhronosGroup/OpenCL-ICD-Loader/tree/d0be526adb156de7f701024acc811182c984d4c5
+- opencore-amr - https://git.code.sf.net/p/opencore-amr/code at 7dba8c32238418ce0b316a852b2224df586ca896
+- openh264 - https://github.com/cisco/openh264/tree/1bca62311e447fd9c39fc93de2c4b96cd5ce971c
+- openjpeg - https://github.com/uclouvain/openjpeg/tree/8314119b067c0fc77834731168daaebd379fdb12
+- openmpt - https://github.com/OpenMPT/openmpt/tree/ad7ba02b3fd1212e65cca02c41476af4368491ce
+- openssl - https://github.com/openssl/openssl/tree/c8bd5a57108599ac650bbae77fcabe3109dab2e8
+- openssl/cloudflare-quiche - https://github.com/cloudflare/quiche/tree/7ab6a55cfe471267d61e4d28ba43d41defcd87e0
+- openssl/cloudflare-quiche/quiche/deps/boringssl - https://github.com/google/boringssl/tree/f1c75347daa2ea81a941e953f2263e0a4d970c8d
+- openssl/fuzz/corpora - https://github.com/openssl/fuzz-corpora/tree/ce771805c094d098c25a218bc8e9f7344eccbc5a
+- openssl/gost-engine - https://github.com/gost-engine/engine/tree/74b1f4fddbc2d6de969815b1992ddc1ae7c643fe
+- openssl/gost-engine/libprov - https://github.com/provider-corner/libprov/tree/0b445c73ae1e87577430c6884cdeeca1afa36dbd
+- openssl/krb5 - https://github.com/krb5/krb5/tree/784c38f50e70a739400cdd3f2620bac2e2788e6c
+- openssl/oqs-provider - https://github.com/open-quantum-safe/oqs-provider/tree/7bc597c04b534ddea9b6654481deb31ded8e1bbc
+- openssl/pkcs11-provider - https://github.com/latchset/pkcs11-provider/tree/64fc325ac0f91d03d76b3546df2998d3a38c525b
+- openssl/pkcs11-provider/python-ecdsa - https://github.com/tlsfuzzer/python-ecdsa/tree/ea9666903c109a8e88a37eb1c60d4e98f01f0299
+- openssl/pkcs11-provider/tlsfuzzer - https://github.com/tlsfuzzer/tlsfuzzer/tree/32fcb0d8e78fd9ffc4568d11ba5916936a46af8c
+- openssl/pkcs11-provider/tlslite-ng - https://github.com/tlsfuzzer/tlslite-ng/tree/4e16574d7c52f17c81c3f5e0aa547776a67fdf8e
+- openssl/pyca-cryptography - https://github.com/pyca/cryptography/tree/0e855f952693c8b730abb2fc5a84dfc69562f210
+- openssl/python-ecdsa - https://github.com/tlsfuzzer/python-ecdsa/tree/4096fa01715929e08b97e73f3173aee9d57f2a3f
+- openssl/tlsfuzzer - https://github.com/tlsfuzzer/tlsfuzzer/tree/61f45d9701294fd87ef92d2a7e3dfb076653a562
+- openssl/tlslite-ng - https://github.com/tlsfuzzer/tlslite-ng/tree/77ef321dde1a9e6bcf94d73c80f8789a770d8031
+- openssl/wycheproof - https://github.com/google/wycheproof/tree/aca47066256c167f0ce04d611d718cc85654341e
+- pango - https://github.com/GNOME/pango/tree/6bd640fdbdfe4d751cc17e0fff25caa6a372d303
+- pcre2 - https://github.com/PCRE2Project/pcre2/tree/49d26bca00694ae940adde6d8bd056d8bfc168fa
+- pixman - https://gitlab.freedesktop.org/pixman/pixman.git at b88b92e512a33a222e08352e87ff90a57d33c7b5
+- rav1e - https://github.com/xiph/rav1e/tree/31435de9d76fddd38f6dcc31d4014574cebb2092
+- sdl - https://github.com/libsdl-org/SDL/tree/fe30456e94e89ef2cab50172121bffb7f7f50830
+- serd - https://github.com/drobilla/serd/tree/b621b0bc790d1e8102d3138ead16b974ddda8432
+- shaderc - https://github.com/google/shaderc/tree/05814952134d09f8b54ae925afe578fc341cf6c1
+- shaderc/third_party/abseil_cpp - https://github.com/abseil/abseil-cpp/tree/dbf88f932096c7f7714356e919f04749eb87c3e9
+- shaderc/third_party/effcee - https://github.com/google/effcee/tree/66c954c82ab04686b3b3583adbdc7c06c891cc29
+- shaderc/third_party/glslang - https://github.com/KhronosGroup/glslang/tree/385445a87d21d7a5c7bee2f7bef8a87850f6bf28
+- shaderc/third_party/googletest - https://github.com/google/googletest/tree/52eb8108c5bdec04579160ae17225d66034bd723
+- shaderc/third_party/re2 - https://github.com/google/re2/tree/2da0056814cf180480a19f5cf811e7e1c054bf6d
+- shaderc/third_party/spirv-headers - https://github.com/KhronosGroup/SPIRV-Headers/tree/5c6004e758e0c80185ef2cee93ae5c10fa342a5b
+- shaderc/third_party/spirv-tools - https://github.com/KhronosGroup/SPIRV-Tools/tree/45d4e0402a9900af83e97fe8ed6786f4c33bf65c
+- snappy - https://github.com/google/snappy/tree/946606459314e55d029c85f9a8c46f8809467f0f
+- sord - https://github.com/drobilla/sord/tree/4b5232bb91e7f2f1b84df384494d073fabbcd312
+- soxr - https://git.code.sf.net/p/soxr/code at 945b592b70470e29f917f4de89b4281fbbd540c0
+- spirv-cross - https://github.com/KhronosGroup/SPIRV-Cross/tree/57e4efcc84112abcd426dc5ec248b5339bee04f2
+- spirv-headers - https://github.com/KhronosGroup/SPIRV-Headers/tree/5c6004e758e0c80185ef2cee93ae5c10fa342a5b
+- sratom - https://github.com/lv2/sratom/tree/9e8ee84eed502e6030ce8bb49694fd28542b08fc
+- srt - https://github.com/Haivision/srt/tree/23af65f7dafb0f65b80312b859f80aeece557924
+- svtav1 - https://github.com/AOMediaCodec/SVT-AV1/tree/5fdf6b2f373bd96256bb6b45f892077b1b4431d9
+- twolame - https://github.com/njh/twolame/tree/6fced852d4d5cfad58cf9dbe3ea619b08e87d398
+- uavs3d - https://github.com/uavs3/uavs3d/tree/0e20d2c291853f196c68922a264bcd8471d75b68
+- vapoursynth - https://github.com/vapoursynth/vapoursynth/tree/e0fadcc1c8977e99b11ce2e478996a867a939874
+- vmaf - https://github.com/Netflix/vmaf/tree/cf677baaa039723876fff8c2677164f25102e684
+- vulkan-headers - https://github.com/KhronosGroup/Vulkan-Headers/tree/88487f687f3100ebe1d3559a8a34d971ee85b977
+- vulkan-loader - https://github.com/BtbN/Vulkan-Shim-Loader/tree/65b3936528cd92eb4ea3de485d03f858a3850484
+- vulkan-loader/Vulkan-Headers - https://github.com/KhronosGroup/Vulkan-Headers/tree/88487f687f3100ebe1d3559a8a34d971ee85b977
+- vvenc - https://github.com/fraunhoferhhi/vvenc/tree/7804c92e133983e5d81c88d0ae642201d73ee457
+- xxhash - https://github.com/Cyan4973/xxHash/tree/2ec67caeb18ec15ae60c0853174331089acddfc0
+- xz - https://github.com/tukaani-project/xz/tree/f54febc540607b3bdee0a0e6793355df2a7e9f61
+- zimg - https://github.com/sekrit-twc/zimg/tree/67e0603271c080e22c8429856dd4a8a56587e61e
+- zimg/graphengine - https://github.com/sekrit-twc/graphengine/tree/cb5b2ce13384ec2491f0c37256ea210034799f69
+- zimg/graphengine/test/googletest - https://github.com/google/googletest/tree/e2239ee6043f73722e7aa812a459f54a28552929
+- zimg/test/extra/googletest - https://github.com/google/googletest/tree/6910c9d9165801d8827d628cb72eb7ea9dd538c5
+- zix - https://github.com/drobilla/zix/tree/17d632393f5addb6fa24dda2927b96515407cca7
+- zlib - https://github.com/madler/zlib/tree/99623ef7097352da7993ba614161fd6a311e046e
+- zstd - https://github.com/facebook/zstd/tree/de6359d7ea2949afa1407ed2fc2423777ebf1e23

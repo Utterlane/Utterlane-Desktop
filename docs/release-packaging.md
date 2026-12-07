@@ -20,6 +20,13 @@ The release folder `Utterlane-Desktop-<version>-windows-x64/` contains:
 | `crispasr/ggml.dll`, `ggml-base.dll`, `ggml-cpu.dll` | `--crispasr-dir` | CrispASR's inference runtime. |
 | `crispasr/msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`, `vcomp140.dll` | `--crispasr-dir` | The engine's MSVC and OpenMP runtime. |
 | `crispasr/LICENSE.txt`, `crispasr/THIRD_PARTY_NOTICES.txt` | `--crispasr-dir` | CrispASR and bundled third-party notices. |
+| `licenses/FFmpeg-LGPL-3.0.txt` | `native/audio-codec/licenses/` | LGPL v3 text from the pinned SDK. |
+| `licenses/FFmpeg-LICENSE.md` | `native/audio-codec/licenses/` | FFmpeg's licensing explanation at the pinned revision. |
+| `licenses/FFmpeg-build.txt` | `native/audio-codec/licenses/` | Captured SDK build configuration. |
+| `licenses/FFmpeg-THIRD-PARTY-NOTICES.txt` | `native/audio-codec/licenses/` | Third-party component notice and upstream source index. |
+| `licenses/FFmpeg-Builds-MIT.txt` | `native/audio-codec/licenses/` | FFmpeg-Builds build-tooling license. |
+| `licenses/FFmpeg-SOURCE.txt` | `native/audio-codec/ffmpeg-windows-x64-source-record.txt` | SDK URL, byte size, SHA-256, upstream revisions, build recipe and packaged binary hashes. |
+| `licenses/FFmpeg-SOURCE-INVENTORY.json` | `native/audio-codec/ffmpeg-windows-x64-sources.json` | Source coordinates for every third-party build input. |
 | `LICENSE` | `licenses/GPL-3.0-only.txt` | The linked application is GPL-3.0-only. |
 | `NOTICE` | generated | Distribution terms, bundled-component notices and the corresponding-source pointer. |
 | `README.txt` | generated | A short run and licensing note for the recipient. |
@@ -85,12 +92,12 @@ Exit status is zero on success and one on a preflight or verification refusal. T
 
 ## Licensing and distribution boundary
 
-`utterlane.exe` links `crates/platform-actions` and is distributed under GPL-3.0-only. `NOTICE` and `README.txt` name that obligation and point to the source tree and source archive for the exact commit. Original Utterlane source outside `crates/platform-actions` retains Apache-2.0. The CrispASR bundle is MIT, and the FFmpeg shared libraries are an LGPL build whose upstream revisions are recorded in `native/audio-codec/ffmpeg-windows-x64-sources.json`.
+`utterlane.exe` links `crates/platform-actions` and is distributed under GPL-3.0-only. `NOTICE` and `README.txt` name that obligation and point to the source tree and source archive for the exact commit. Original Utterlane source outside `crates/platform-actions` retains Apache-2.0. The CrispASR bundle is MIT.
 
-The pinned SDK file currently instructs maintainers not to redistribute the DLLs or SDK inside Utterlane packages. This script nevertheless requires those libraries because the shared worker cannot start without them. That is a policy decision the script does not make: before publishing, either approve a codec-bearing package with the matching LGPL notices and source records, or use a WAV-only mode that omits the worker and these libraries. Do not publish a package that contains the worker but not its libraries.
+The maintainer approved shipping the pinned FFmpeg codec worker and its four shared libraries. A package carries the SDK's LGPL v3 text, FFmpeg's licensing explanation at the pinned revision, the captured build configuration, the third-party component notices, the source record and the source inventory. The source record names the exact SDK URL, byte size and SHA-256, the upstream revisions and the worker build recipe; it also records the packaged worker and DLL hashes. The script refuses a package when any licence, notice, source-record or inventory file is missing.
 
-The [audio codec README](../native/audio-codec/README.md#distribution-boundary) and the pinned SDK file remain authoritative for which build may be distributed and with what notices. Do not substitute DLLs from an unrelated FFmpeg installation.
+The [audio codec README](../native/audio-codec/README.md#distribution-boundary) and the pinned SDK file are authoritative for the approved build and its notices. Do not substitute DLLs from an unrelated FFmpeg installation.
 
-Because the script requires the worker and its shared libraries, it cannot produce a WAV-only release folder. If a WAV-only package is intended, add an explicit mode that omits the worker instead of deleting the completeness checks; the application must then present compressed imports and M4A export as unavailable.
+This script packages a codec-bearing release; it is not a WAV-only mode. If a WAV-only package is intended, add an explicit mode that omits the worker and its libraries instead of deleting the completeness checks; the application must then present compressed imports and M4A export as unavailable.
 
 The script does not sign binaries, build an installer, upload a release or qualify the codec, engine or model. Those remain separate release gates.

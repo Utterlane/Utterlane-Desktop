@@ -41,6 +41,17 @@ REQUIRED = {
     **{name: None for name in PACKAGER.FFMPEG_RUNTIME_DLLS},
     **{f"crispasr/{name}": None for name in PACKAGER.CRISPASR_REQUIRED},
 }
+# Repository-side licence, notice and source-record inputs. Each tuple is (checkout-relative path, source, package destination).
+REPOSITORY_FILES = [
+    ("licenses/GPL-3.0-only.txt", PACKAGER.GPL_LICENSE_SOURCE, "LICENSE"),
+    *[
+        (f"native/audio-codec/licenses/{name}", PACKAGER.FFMPEG_NOTICE_DIR / name, destination)
+        for name, destination, _role in PACKAGER.FFMPEG_NOTICE_FILES
+    ],
+    ("native/audio-codec/ffmpeg-windows-x64-source-record.txt", PACKAGER.FFMPEG_SOURCE_RECORD, "licenses/FFmpeg-SOURCE.txt"),
+    ("native/audio-codec/ffmpeg-windows-x64-sources.json", PACKAGER.FFMPEG_SOURCE_INVENTORY, "licenses/FFmpeg-SOURCE-INVENTORY.json"),
+]
+PACKAGE_NOTICE_SET = {destination for _relative, _source, destination in REPOSITORY_FILES}
 
 
 def fill(path: Path, marker: str) -> None:
@@ -115,7 +126,7 @@ def test_complete_tree_packages_and_verifies(artifacts: Artifacts, tmp_path: Pat
     assert manifest["source_url"] == SOURCE_URL
     assert manifest["package"] == FOLDER
 
-    expected = set(REQUIRED) | {"LICENSE", "NOTICE", "README.txt"}
+    expected = set(REQUIRED) | {"NOTICE", "README.txt"} | PACKAGE_NOTICE_SET
     assert {entry["path"] for entry in manifest["files"]} == expected
     for entry in manifest["files"]:
         path = package / entry["path"]
@@ -124,7 +135,13 @@ def test_complete_tree_packages_and_verifies(artifacts: Artifacts, tmp_path: Pat
         assert entry["sha256"] == digest(path)
 
     assert (package / "LICENSE").read_bytes() == (REPOSITORY / "licenses" / "GPL-3.0-only.txt").read_bytes()
+    assert (package / "licenses" / "FFmpeg-LGPL-3.0.txt").read_bytes() == (REPOSITORY / "native" / "audio-codec" / "licenses" / "FFmpeg-LGPL-3.0.txt").read_bytes()
+    assert (package / "licenses" / "FFmpeg-THIRD-PARTY-NOTICES.txt").is_file()
+    source_record = (package / "licenses" / "FFmpeg-SOURCE.txt").read_text(encoding="utf-8")
+    assert "f20d214787c8032f8f5427e88363e4dec0eb9d41307f34c016a1c76ac466a8fe" in source_record
+    assert f"{PACKAGER.CODEC_EXE_NAME}: {artifacts.codec.stat().st_size} bytes, SHA-256 {digest(artifacts.codec)}" in source_record
     assert "GPL-3.0-only" in (package / "NOTICE").read_text(encoding="utf-8")
+    assert "LGPL v3" in (package / "NOTICE").read_text(encoding="utf-8")
     assert f"{SOURCE_URL}/tree/{COMMIT}" in (package / "README.txt").read_text(encoding="utf-8")
 
     archive = output / f"{FOLDER}.zip"
@@ -151,18 +168,30 @@ def test_each_missing_required_file_refuses_without_package(artifacts: Artifacts
     assert not output.exists()
 
 
-def test_missing_repository_license_refuses(artifacts: Artifacts, tmp_path: Path) -> None:
-    """The GPL text is an input too; a checkout without it must not produce a package."""
+@pytest.mark.parametrize("relative", sorted(relative for relative, _source, _destination in REPOSITORY_FILES))
+def test_each_missing_repository_notice_or_source_file_refuses(
+    artifacts: Artifacts, tmp_path: Path, relative: str
+) -> None:
+    """Every GPL, FFmpeg licence, notice, source-record and inventory file is a required input."""
     isolated = tmp_path / "isolated-repository"
     (isolated / "scripts").mkdir(parents=True)
     copied = isolated / "scripts" / "package_windows.py"
     shutil.copy2(SCRIPT, copied)
+    destination = ""
+    for repository_relative, source, package_destination in REPOSITORY_FILES:
+        if repository_relative == relative:
+            destination = package_destination
+            continue
+        target = isolated / repository_relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
     output = tmp_path / "release"
 
     result = run(*artifacts.package_arguments(output), program=copied)
 
     assert result.returncode == 1
-    assert "LICENSE: missing" in result.stderr
+    assert f"{destination}: missing" in result.stderr
+    assert "Preflight failed; no package was written." in result.stderr
     assert not output.exists()
 
 
