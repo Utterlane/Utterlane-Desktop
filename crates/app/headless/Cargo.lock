@@ -155,9 +155,9 @@ dependencies = [
 
 [[package]]
 name = "combine"
-version = "4.6.8"
+version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfc320937d09e6de266b31b9afb480f197d7a861be86be7cb2ea7e5d1bfffc5e"
+checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
 dependencies = [
  "bytes",
  "memchr",
@@ -476,11 +476,14 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "local-asr"
-version = "0.15.1"
+version = "0.17.0"
 dependencies = [
  "embed-resource",
  "libc",
+ "serde",
+ "serde_json",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]
@@ -745,7 +748,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "platform-actions"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "arboard",
  "block2",
@@ -1105,7 +1108,7 @@ dependencies = [
 
 [[package]]
 name = "utterlane-desktop"
-version = "0.27.1"
+version = "0.31.0"
 dependencies = [
  "capture-store",
  "chrono",
