@@ -493,13 +493,13 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             Signal { sequence: 0, levels: &[] }
         };
         let wave: Element<'_, Message> = if let Some(take) = finishing {
-            super::progress_bar::view(take, size.width - 16. - 6. * width)
+            super::progress_bar::view(take, size.width - 16. - 7. * width)
         } else {
             let mut contents = row![Element::new(signal)].align_y(Center).spacing(4);
             if let Some(elapsed) = app.recording_elapsed() {
                 let clock = container(text(elapsed).size(11).wrapping(text::Wrapping::None).color(color!(0xD6E5FF)))
                     .padding([0, 4]).style(|_| shape(color!(0x233954), 5.));
-                if size.width - 16. - 6. * width < 145. {
+                if size.width - 16. - 7. * width < 145. {
                     contents = contents.push(column![
                         text(&w.mode).size(11).line_height(iced::widget::text::LineHeight::Absolute(12.0.into())).color(Color::WHITE),
                         clock,
@@ -513,27 +513,32 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             container(contents)
                 .padding([0,6]).width(Fill).height(28).align_y(Center).style(gradient_bar).into()
         };
+        // The approved keyboard glyph from the mockup's 24-unit, 1.65-stroke set. It joins the other
+        // top-row icons at the same 16-unit optical size, so its accessible name and tooltip carry the words.
+        let keyboard=icon!(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="black" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="13" rx="2"/><path d="M5 10h1m3 0h1m3 0h1m3 0h1M6 14h1m3 0h7"/></g></svg>"#.as_slice(),ink);
         let recents=icon!(include_bytes!("../../workspace/assets/history.svg").as_slice(),ink);
         let settings=icon!(include_bytes!("../../workspace/assets/settings.svg").as_slice(),ink);
         let restore=icon!(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="black" stroke-width="1.65"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M3 9h18"/></g></svg>"#.as_slice(),ink);
         let close=icon!(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="1.65" d="m6 6 12 12M6 18 18 6"/></svg>"#.as_slice(),ink);
-        let bar=row![grip,record,wave,tool(recents,"Recent transcripts",Some(Message::PickRecents),width),
+        // Keep the keyboard control immediately left of Record: the move grip and its scale menu come first,
+        // then the explicit keyboard visit, then the capture action the rest of the bar follows.
+        let keyboard_control = hint(
+            named_action_button(
+                KEYBOARD,
+                button(container(keyboard).center_x(Fill).center_y(Fill))
+                    .padding(0).width(width).height(28).style(button::text),
+                Some(Message::HudKeyboardControl(id)),
+            ),
+            if state.keyboard_visit.is_some() {
+                "Keyboard control · Esc to leave"
+            } else {
+                "Keyboard control"
+            },
+        );
+        let bar=row![grip,keyboard_control,record,wave,tool(recents,"Recent transcripts",Some(Message::PickRecents),width),
             tool(settings,"Settings",Some(Message::HudSettings),width),
             tool(restore,"Show main window",Some(Message::Restore),width),tool(close,"Hide floating controls",Some(Message::HideHud),width)]
             .padding([6,8]).width(Fill).height(state.current.map_or(40.,|f|f.bar)).align_y(Center);
-        let keyboard_control = hint(
-            standard_button(
-                "Keyboard control",
-                Some(Message::HudKeyboardControl(id)),
-                Look::Command,
-                true,
-            ),
-            "Move keyboard focus into floating controls. Escape returns focus.",
-        );
-        let mut keyboard_row = row![keyboard_control].spacing(8).align_y(Center);
-        if state.keyboard_visit.is_some() {
-            keyboard_row = keyboard_row.push(text("Esc to leave").size(12));
-        }
         let mut body = column![bar];
         if state.scale_menu {
             let item = |name, label, increase| {
@@ -550,7 +555,6 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             body = body.push(container(container(menu).width(150).style(container::rounded_box))
                 .height(SCALE_MENU_HEIGHT).padding([0, 8]));
         }
-        body = body.push(container(keyboard_row).padding([0, 8]).height(KEYBOARD_ROW_HEIGHT));
         if app.hud_has_output() {
             let mut output=column![].spacing(4).padding([0,8]).width(Fill);
             if let Some(warning) = &w.discard_warning {
@@ -612,9 +616,12 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     container(stack![panel, input]).id(FOCUS_SCOPE).into()
 }
 
-fn tool_width(hud_width: f32) -> f32 {
-    // Six controls and the two shell insets must leave at least 100 units for both status labels.
-    if hud_width < 6. * 28. + 16. + 100. {
+pub(super) fn tool_width(hud_width: f32) -> f32 {
+    // Seven top-row controls and the two shell insets must leave at least 100 units for both status
+    // labels. Tighten the pointer slots before the waveform or a status label loses readable width.
+    if hud_width < 7. * 24. + 16. + 100. {
+        20.
+    } else if hud_width < 7. * 28. + 16. + 100. {
         24.
     } else {
         28.
@@ -626,8 +633,9 @@ mod tests {
     use super::*;
     #[test]
     fn widening_the_hud_does_not_make_the_progress_slot_too_narrow() {
-        for width in 260..=300 {
-            let bar_width = width as f32 - 6. * tool_width(width as f32) - 16.;
+        // Seven slots: the grip, the keyboard control, Record and the four trailing icons.
+        for width in 260..=340 {
+            let bar_width = width as f32 - 7. * tool_width(width as f32) - 16.;
             assert!(bar_width >= 100., "HUD width {width} leaves only {bar_width} for progress");
         }
     }

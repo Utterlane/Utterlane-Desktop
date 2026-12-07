@@ -162,8 +162,43 @@ impl Edge {
 
 pub(super) const INSET: f64 = 10.;
 pub(super) const UTILITY_HEIGHT: f64 = 26.;
-pub(super) const UTILITY_WIDTHS: [f64; 5] = [112., 60., 66., 38., 42.];
+/// Recents, Settings, Show main window and Hide, in display order. The keyboard control moved into
+/// the primary row, so these four always fit on one band even at the 260-point minimum.
+pub(super) const UTILITY_WIDTHS: [f64; 4] = [60., 66., 38., 42.];
 pub(super) const MIN_BAR: [f64; 2] = [260., 40.];
+
+/// Top-row columns in HUD points, left to right: move grip and its scale menu, the icon-only
+/// keyboard control, Record/Stop, the mode menu, then the waveform up to the elapsed label.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PrimaryRow {
+    pub grip: [f64; 2],
+    pub keyboard: [f64; 2],
+    pub record: [f64; 2],
+    pub mode: [f64; 2],
+    pub meter: f64,
+}
+
+/// The narrow bar trims pointer padding and the Record and mode widths, so the waveform keeps a
+/// usable width at the documented 260-point minimum instead of collapsing next to the icons.
+pub(super) fn primary_row(width: f64) -> PrimaryRow {
+    if width < 336. {
+        PrimaryRow {
+            grip: [INSET, 20.],
+            keyboard: [32., 20.],
+            record: [56., 48.],
+            mode: [108., 64.],
+            meter: 176.,
+        }
+    } else {
+        PrimaryRow {
+            grip: [INSET, 24.],
+            keyboard: [36., 24.],
+            record: [64., 55.],
+            mode: [122., 70.],
+            meter: 196.,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct HudGeometry {
@@ -171,7 +206,7 @@ pub(super) struct HudGeometry {
     pub width: f64,
     pub bar: f64,
     pub height: f64,
-    pub utilities: [[f64; 2]; 5],
+    pub utilities: [[f64; 2]; 4],
     pub output_top: f64,
     area: [f64; 4],
     pub center: [f64; 2],
@@ -201,7 +236,7 @@ impl HudGeometry {
         let mut scale = preferred.min(aw / size[0].max(MIN_BAR[0]));
         loop {
             let width = size[0].max(MIN_BAR[0]).min(aw / scale);
-            let mut utilities = [[0.; 2]; 5];
+            let mut utilities = [[0.; 2]; 4];
             let mut x = INSET;
             let mut depth = 0.;
             for (position, button) in utilities.iter_mut().zip(UTILITY_WIDTHS) {
@@ -455,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn panel_wraps_at_the_work_area_edge_and_keeps_the_last_button_reachable() {
+    fn panel_keeps_every_utility_on_one_band_at_the_minimum_width() {
         let panel = HudGeometry::fit(
             [-1200., 150., 320., 950.],
             [-900., 152.],
@@ -464,12 +499,34 @@ mod tests {
             18.,
         )
         .unwrap();
-        assert_eq!(panel.frame(1.), [-1140., 150., 260., 130.]);
-        assert!(panel.utilities[4][1] < panel.utilities[0][1]);
+        assert_eq!(panel.frame(1.), [-1140., 150., 260., 104.]);
         for ([x, y], width) in panel.utilities.into_iter().zip(UTILITY_WIDTHS) {
             assert!(x >= INSET && x + width <= panel.width - INSET);
+            assert_eq!(y, panel.utilities[0][1], "one utility band");
             assert!(y > 18.);
         }
+    }
+
+    #[test]
+    fn the_top_row_places_the_keyboard_control_between_the_grip_and_record() {
+        for width in [260., 300., 335., 336., 400., 540., 900.] {
+            let row = primary_row(width);
+            let [grip, grip_width] = row.grip;
+            let [keyboard, keyboard_width] = row.keyboard;
+            let [record, record_width] = row.record;
+            let [mode, mode_width] = row.mode;
+            assert_eq!(grip, INSET);
+            assert!(grip + grip_width < keyboard, "width {width}");
+            assert!(keyboard + keyboard_width < record, "width {width}");
+            assert!(record + record_width < mode, "width {width}");
+            assert!(mode + mode_width < row.meter, "width {width}");
+            assert!(row.meter + 10. + 54. <= width, "width {width} leaves no waveform");
+        }
+        // The narrow bar keeps a usable waveform at the minimum; the standard bar keeps the
+        // approved spacing once there is room for it.
+        assert_eq!(primary_row(260.).meter, 176.);
+        assert!(260. - primary_row(260.).meter - 10. - 54. >= 20.);
+        assert_eq!(primary_row(400.).meter, 196.);
     }
 }
 #[cfg(test)]

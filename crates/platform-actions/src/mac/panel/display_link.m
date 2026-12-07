@@ -244,6 +244,42 @@ void utterlane_hud_capture_tint(NSButton *button, bool active, bool dark) {
         attributes:@{NSForegroundColorAttributeName: color}];
 }
 
+void utterlane_hud_keyboard_icon(NSButton *button) {
+    // Draw the approved 24-unit, 1.65-stroke keyboard glyph at the same 16-point optical size as
+    // the other HUD icons. A template image lets AppKit tint it for the active appearance.
+    NSImage *image = [NSImage imageWithSize:NSMakeSize(16, 16) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+        [NSGraphicsContext saveGraphicsState];
+        NSAffineTransform *transform = [NSAffineTransform transform];
+        [transform scaleBy:16. / 24.];
+        [transform concat];
+        NSBezierPath *path = [NSBezierPath bezierPath];
+        // The SVG's top-left coordinates become AppKit's bottom-left canvas: the keycap occupies
+        // y 5..18, the key row y 14 and the space bar y 10.
+        [path appendBezierPathWithRoundedRect:NSMakeRect(2, 5, 20, 13) xRadius:2 yRadius:2];
+        const CGFloat keys[] = {5, 9, 13, 17, 21};
+        for (NSUInteger index = 0; index < sizeof(keys) / sizeof(keys[0]); ++index) {
+            [path moveToPoint:NSMakePoint(keys[index], 14)];
+            [path lineToPoint:NSMakePoint(keys[index] + 1, 14)];
+        }
+        [path moveToPoint:NSMakePoint(6, 10)];
+        [path lineToPoint:NSMakePoint(7, 10)];
+        [path moveToPoint:NSMakePoint(10, 10)];
+        [path lineToPoint:NSMakePoint(17, 10)];
+        path.lineWidth = 1.65;
+        path.lineCapStyle = NSLineCapStyleRound;
+        path.lineJoinStyle = NSLineJoinStyleRound;
+        [NSColor.blackColor setStroke];
+        [path stroke];
+        [NSGraphicsContext restoreGraphicsState];
+        return YES;
+    }];
+    image.template = YES;
+    button.title = @"";
+    button.image = image;
+    button.imagePosition = NSImageOnly;
+    button.imageScaling = NSImageScaleNone;
+}
+
 void utterlane_hud_accessibility(NSView *view, NSString *label, NSString *identifier, bool enabled) {
     view.accessibilityElement = enabled;
     view.accessibilityLabel = label;

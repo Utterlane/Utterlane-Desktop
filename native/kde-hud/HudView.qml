@@ -246,6 +246,62 @@ FocusScope {
                 }
             }
             HudButton {
+                id: keyboardControl
+                width: 26 * hud.unit
+                actionLabel: qsTr("Keyboard control")
+                onClicked: hud.send("KeyboardControl", { intent: hud.keyboardFocused ? "leave" : "enter" })
+                // The approved 24-unit, 1.65-stroke keyboard glyph at the shared 16-unit optical size.
+                // The accessible name and tooltip stay textual on the button itself.
+                Canvas {
+                    anchors.centerIn: parent
+                    width: 16 * hud.unit
+                    height: width
+                    property bool dark: hud.dark
+                    Accessible.ignored: true
+                    onDarkChanged: requestPaint()
+                    onVisibleChanged: if (visible) requestPaint()
+                    onWidthChanged: requestPaint()
+                    onPaint: {
+                        const ctx = getContext("2d");
+                        ctx.clearRect(0, 0, width, height);
+                        if (width <= 0)
+                            return;
+                        ctx.save();
+                        ctx.scale(width / 24, width / 24);
+                        ctx.strokeStyle = hud.ink;
+                        ctx.lineWidth = 1.65;
+                        ctx.lineCap = "round";
+                        ctx.lineJoin = "round";
+                        ctx.beginPath();
+                        ctx.moveTo(4, 6);
+                        ctx.lineTo(20, 6);
+                        ctx.quadraticCurveTo(22, 6, 22, 8);
+                        ctx.lineTo(22, 17);
+                        ctx.quadraticCurveTo(22, 19, 20, 19);
+                        ctx.lineTo(4, 19);
+                        ctx.quadraticCurveTo(2, 19, 2, 17);
+                        ctx.lineTo(2, 8);
+                        ctx.quadraticCurveTo(2, 6, 4, 6);
+                        ctx.moveTo(5, 10);
+                        ctx.lineTo(6, 10);
+                        ctx.moveTo(9, 10);
+                        ctx.lineTo(10, 10);
+                        ctx.moveTo(13, 10);
+                        ctx.lineTo(14, 10);
+                        ctx.moveTo(17, 10);
+                        ctx.lineTo(18, 10);
+                        ctx.moveTo(21, 10);
+                        ctx.lineTo(22, 10);
+                        ctx.moveTo(6, 14);
+                        ctx.lineTo(7, 14);
+                        ctx.moveTo(10, 14);
+                        ctx.lineTo(17, 14);
+                        ctx.stroke();
+                        ctx.restore();
+                    }
+                }
+            }
+            HudButton {
                 property var pressIntent: null
                 text: hud.captureActive ? "■" : "●"
                 width: 26 * hud.unit
@@ -370,10 +426,6 @@ FocusScope {
             anchors.rightMargin: 8 * hud.unit
             anchors.verticalCenter: parent.verticalCenter
             spacing: 4 * hud.unit
-            HudButton {
-                text: qsTr("Keyboard control")
-                onClicked: hud.send("KeyboardControl", { intent: hud.keyboardFocused ? "leave" : "enter" })
-            }
             HudButton {
                 visible: !hud.narrow; text: "≡"; width: 26 * hud.unit
                 actionLabel: qsTr("Recents"); onClicked: hud.send("Recents")

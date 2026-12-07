@@ -33,6 +33,7 @@ unsafe extern "C" {
     pub(super) fn utterlane_hud_track(view: &NSView);
     pub(super) fn utterlane_hud_appearance(view: &NSView, dark: bool);
     pub(super) fn utterlane_hud_capture_tint(button: &NSButton, active: bool, dark: bool);
+    pub(super) fn utterlane_hud_keyboard_icon(button: &NSButton);
     pub(super) fn utterlane_hud_accessibility(
         view: &NSView,
         label: Option<&NSString>,

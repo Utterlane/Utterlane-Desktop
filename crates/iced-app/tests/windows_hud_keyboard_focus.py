@@ -1,16 +1,13 @@
 """Witness Keyboard control with an owned editor and the ordinary app on a never-selected desktop."""
 
 import base64
-import csv
 import ctypes
 from ctypes import wintypes
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
 import uuid
@@ -21,7 +18,7 @@ import win32gui as gui
 import win32process
 import win32service
 
-from owned_window import Driver, assert_private, desktop_name, locate, until
+from owned_window import Driver, assert_private, desktop_name, until
 from windows_iced_smoke import HOME, HUD, child
 
 
@@ -59,24 +56,38 @@ def focus_for(thread):
     return info.focus if query(thread, ctypes.byref(info)) else None
 
 
+def tool_width(logical):
+    """Match the Iced bar's pointer-slot width at the current HUD width."""
+    if logical < 7 * 24 + 16 + 100:
+        return 20
+    return 24 if logical < 7 * 28 + 16 + 100 else 28
+
+
 def button(driver, hud):
+    """Locate the icon-only Keyboard control without OCR.
+
+    The control is one slot left of the Record dot, so the coloured dot is a stable native anchor even
+    when the visible label is gone. Its accessible name and tooltip remain the textual witnesses.
+    """
     image = driver.capture(hud, HUD)
     path = driver.artifacts / "keyboard-control.png"
     image.save(path)
-    pixels = io.BytesIO()
-    image.resize((image.width * 2, image.height * 2)).save(pixels, format="PNG")
-    run = subprocess.run(
-        [driver.ocr, "stdin", "stdout", "-l", "eng", "--psm", "11", "tsv"],
-        input=pixels.getvalue(), capture_output=True, timeout=10, check=True,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
-    tsv = run.stdout.decode("utf-8")
-    path.with_suffix(".tsv").write_text(tsv, encoding="utf-8")
-    rows = [row for row in csv.DictReader(tsv.splitlines(), delimiter="\t") if row["level"] == "5"]
-    hits = locate(rows, "Keyboard control", image.width)
-    if len(hits) != 1:
-        raise RuntimeError(f"No unique visible Keyboard control button: {path}")
+    dpi = ctypes.windll.user32.GetDpiForWindow(hud) / 96
+    bar = round(40 * dpi)
+    red = [
+        (x, y)
+        for y in range(min(bar, image.height))
+        for x in range(image.width)
+        if (lambda r, g, b: r > g + 40 and r > b + 40)(*image.getpixel((x, y)))
+    ]
+    if not red:
+        raise RuntimeError(f"No Record dot in the top row: {path}")
+    dot_x = sum(x for x, _ in red) / len(red)
+    dot_y = sum(y for _, y in red) / len(red)
+    slot = tool_width(image.width / dpi) * dpi
+    hits = [(round(dot_x - slot), round(dot_y))]
     driver.observation = (hud, HUD, image)
+    print(f"LOCATE keyboard slot slot={slot:.1f}px dot=({dot_x:.1f},{dot_y:.1f}) at {hits}", flush=True)
     return hits
 
 
@@ -109,7 +120,7 @@ def drive(name, pid, editor_pid, directory, ocr):
     hud = app.window(HUD)
     try:
         hits = button(app, hud)
-        print("Visible Keyboard control label verified.", flush=True)
+        print("Icon-only Keyboard control located between the grip and Record.", flush=True)
         target = foreground_editor(editor, external)
         if target is None:
             return 77
@@ -155,9 +166,8 @@ def editor_preflight(name, pid, directory):
 def main(exe):
     candidate = exe.resolve(strict=True) if exe else None
     scratch = Path(tempfile.mkdtemp(prefix="utterlane-hud-keyboard-", dir=Path(os.environ["LOCALAPPDATA"]) / "Temp/opencode"))
+    # The icon-only control is located from the Record dot, so this witness does not depend on OCR.
     ocr = shutil.which("tesseract")
-    if candidate and not ocr:
-        raise RuntimeError("Tesseract is required to identify the visible control")
     if candidate:
         with candidate.open("rb") as binary:
             print(f"CANDIDATE {candidate} sha256={hashlib.file_digest(binary, 'sha256').hexdigest()}", flush=True)
