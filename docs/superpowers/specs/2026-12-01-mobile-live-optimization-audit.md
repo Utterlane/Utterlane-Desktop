@@ -1,5 +1,7 @@
 # Mobile-to-Desktop live optimization audit
 
+> **Consolidated optimization record:** [Utterlane Desktop optimizations](../../live-transcription-performance.md). The audit's optimization items and platform statuses now live in the Common and Desktop-specific sections there. This file is retained as the dated source comparison; its Mobile reference is `ac53f2da`.
+
 Source reference: Mobile [`ac53f2da`](https://github.com/lrq3000/Utterlane/tree/ac53f2da37714af3a418e7598e92cdc08616e2bc). This compares app implementations rather than hardware or a particular installed Android build.
 
 ## What the recording port brings across
@@ -9,7 +11,7 @@ Source reference: Mobile [`ac53f2da`](https://github.com/lrq3000/Utterlane/tree/
 
 ## Remaining differences worth investigation
 
-**Maintainer priority:** Baseline and port applicable Mobile speaker-labeling optimizations before the other experiments below. Compare time to plain text and time to labels independently; require speaker-accuracy and failure-isolation checks. See the [Desktop performance recap](../../live-transcription-performance.md#priority-multiple-speakers).
+**Maintainer priority:** Baseline and port applicable Mobile speaker-labeling optimizations before the other experiments below. Compare time to plain text and time to labels independently; require speaker-accuracy and failure-isolation checks. See the [Desktop optimization record](../../live-transcription-performance.md#9-label-speakers-live-from-fresh-audio-and-bypass-labeling-for-one-speaker).
 
 The [Windows preview](2026-12-01-mobile-live-pipeline-port-design.md#windows-preview-evidence) removes final replay on both public fixtures, while its first tentative caption can still take more than ten seconds. In the now-default timed route, compare one bounded early draft against the no-extra-decode path and stop requesting drafts when recognition falls behind. Measure its effect on both time to first useful text and final latency.
 
