@@ -37,7 +37,7 @@ All three menus are built from one table, `platform_actions::TrayEntry::ALL`, wi
 | T4 macOS menu rows | Build the AppKit row list | Four tags and titles in order | `menu_bar_rows_follow_the_shared_tray_table` | Source-complete only; the test cannot run on Windows |
 | T5 Settings reaches the surface | Tray command -> app | Same window and invoker as the in-app command; repeat reuses it | `tray_settings_reaches_the_same_surface_and_window_as_the_workspace_command` | PASS on the bumped tree |
 | T6 Active take untouched | Tucked workspace with an active take -> tray Settings | Settings opens; take, capture generation and page unchanged; no request sent | `tray_settings_keeps_a_tucked_workspace_and_an_active_take_untouched` | PASS on the bumped tree |
-| T7 Design reference | Click the simulated desktop Dashboard button | Workspace returns | `tests/mockup_home.py`, `tests/mockup_settings.py`, `tests/mockup_recording_watch.py` on Edge | PASS, both themes |
+| T7 Design reference | Click the simulated desktop Dashboard button | Workspace returns | `tests/mockup_home.py`, `tests/mockup_settings.py`, `tests/mockup_recording_watch.py`, `tests/mockup_theme.py` and `tests/mockup_hud.py` on Edge | PASS, both themes |
 
 ## Verification runs
 
