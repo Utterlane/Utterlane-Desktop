@@ -1,5 +1,7 @@
 # Remaining Desktop transcription optimizations
 
+> **Consolidated optimization record:** [Utterlane Desktop optimizations](../../live-transcription-performance.md). The optimization items, measured evidence and platform statuses now live there. This file is retained as the dated acceptance record for the 0.23.0 follow-up.
+
 The goal is faster useful text and labels under contention and after interrupted work, with equivalent recognition and recovery. The [Mobile audit](2026-12-01-mobile-live-optimization-audit.md) and [released performance evidence](../../live-transcription-performance.md) define the baseline; the report about 0.22.0 predates 0.23.0’s active-take priority, progress-based deadlines, earlier authoritative window and quiet-join word timing.
 
 ## Approach

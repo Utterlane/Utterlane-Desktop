@@ -23,7 +23,7 @@ Check invalid timestamps, old workers and manifests, incomplete or silent last c
 - [x] Prove the pinned CrispASR ABI exposes native complete words and bounded half-open window selection; keep ordinary decoding compatible with older worker protocols.
 - [x] Connect overlapped ownership to the opt-in live route and verify that Stop can reuse it without trusting drafts or noncontiguous ranges.
 - [x] Reuse acknowledged PCM followers for backlog and EOF; test two independent readers, complete saved-audio coverage and cancellation before final recognition.
-- [x] Run paced comparisons through the production journal and decoder, build a local preview, then [audit remaining Mobile optimizations](../specs/2026-12-01-mobile-live-optimization-audit.md).
+- [x] Run paced comparisons through the production journal and decoder, build a local preview, then [review the consolidated optimization record](../../live-transcription-performance.md).
 
 The two independent timestamp comparisons at a hard join duplicated words on the continuous fixture. Require one shared, matched join, and corroborate a word with different timestamps using a neighboring word. Use normal saved-audio decoding when the adjacent hypotheses cannot support the join. The initial preview was opt-in; the later approval below supersedes that launch arrangement.
 

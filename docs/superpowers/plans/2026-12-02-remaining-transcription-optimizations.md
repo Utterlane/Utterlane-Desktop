@@ -8,7 +8,7 @@
 
 **Tech stack:** Rust, existing CrispASR worker and optional Sortformer worker, versioned job and recovery stores.
 
-**Spec:** [Remaining Desktop transcription optimizations](../specs/2026-12-02-remaining-transcription-optimizations.md).
+**Spec:** [Utterlane Desktop optimizations](../../live-transcription-performance.md).
 
 ## Global constraints
 
