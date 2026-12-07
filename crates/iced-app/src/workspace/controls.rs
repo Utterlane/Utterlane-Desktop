@@ -287,16 +287,6 @@ pub(crate) fn keyboard_choice<'a, M: Clone + 'a>(
     Element::new(KeyButton { inner: control, action: action.map(KeyAction::Activate), ring: None, id: None })
 }
 
-pub(crate) fn named_keyboard_choice<'a, M: Clone + 'a>(
-    id: impl Into<iced::widget::Id>,
-    control: Element<'a, M>,
-    action: Option<M>,
-) -> Element<'a, M> {
-    Element::new(KeyButton {
-        inner: control, action: action.map(KeyAction::Activate), ring: None, id: Some(id.into()),
-    })
-}
-
 /// Iced's pick list handles pointer selection. The focused field also accepts the standard directional keys without opening its pointer menu.
 pub(crate) fn keyboard_pick_list<'a, T, M>(
     options: impl Borrow<[T]> + 'a,

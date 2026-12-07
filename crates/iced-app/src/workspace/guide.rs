@@ -2,6 +2,8 @@ use super::artwork::{Glyph, illustration};
 use super::controls::{activate, body, command, heading, line, panel};
 use super::style::{Colors, Look, semibold, surface};
 use super::{Action, Page, ViewState};
+use crate::model_card::{CardData, CardMessage, VariantData};
+use crate::preferences::{Message as PreferenceMessage, Preferences};
 use iced::widget::{Column, button, column, container, row, text};
 use iced::{Center, Element, Fill};
 
@@ -121,7 +123,24 @@ fn illustrated<'a>(
     .into()
 }
 
-fn step_body(s: &ViewState, c: Colors) -> Column<'_, Action> {
+fn model_card(card: &CardData, prefs: &Preferences) -> Element<'static, Action> {
+    let key = card.key.clone();
+    let confirmation: Option<&VariantData> = prefs
+        .pending_download()
+        .and_then(|id| card.variants.iter().find(|variant| variant.id == id));
+    let map = std::sync::Arc::new(move |message: CardMessage| {
+        Action::RecordingPreference(match message {
+            CardMessage::Choose(id) => PreferenceMessage::ChooseQuant { family: key.clone(), id },
+            CardMessage::Activate(id) => PreferenceMessage::ActivateCatalogModel(id),
+            CardMessage::Confirm(id) => PreferenceMessage::ConfirmModelDownload(id),
+            CardMessage::Cancel => PreferenceMessage::CancelModelImport,
+            CardMessage::Remove => PreferenceMessage::CancelModelImport,
+        })
+    });
+    crate::model_card::card(card, true, prefs.model_selection_busy(), confirmation, map)
+}
+
+fn step_body<'a>(s: &'a ViewState, prefs: Option<&'a Preferences>, c: Colors) -> Column<'a, Action> {
     let detail = |label| body(label, c.muted);
     let settings =
         |label, glyph, section| command(label, glyph, Some(Action::SettingsSection(section, label)), c);
@@ -158,12 +177,32 @@ fn step_body(s: &ViewState, c: Colors) -> Column<'_, Action> {
                 c
             ),
         ],
-        2 => column![
-            detail(
-                "CrispASR uses a local speech model to turn audio into words. Select the model and check language options in Models."
-            ),
-            settings("Model and language settings", Glyph::Layers, "Models"),
-        ],
+        2 => {
+            let mut body = column![
+                detail(
+                    "CrispASR uses a local speech model to turn audio into words. Every published quant is listed in one card; choose one and Utterlane downloads, verifies and enables it."
+                ),
+                settings("More model and language settings", Glyph::Layers, "Models"),
+            ];
+            if let Some(prefs) = prefs {
+                let cards = prefs.model_cards();
+                let speech: Vec<_> = cards
+                    .iter()
+                    .filter(|card| !card.speaker && !card.user_added)
+                    .collect();
+                if let Some(card) = speech
+                    .iter()
+                    .find(|card| card.enabled.is_some())
+                    .or_else(|| speech.first())
+                {
+                    body = body.push(model_card(card, prefs));
+                }
+                body = body.push(detail(
+                    "All speech model families, every quant and the recognition language are available in Models.",
+                ));
+            }
+            body
+        }
         3 => column![
             detail(
                 "Start a recording from Home or open the floating controls. File transcription needs neither a microphone nor a recording shortcut."
@@ -189,24 +228,36 @@ fn step_body(s: &ViewState, c: Colors) -> Column<'_, Action> {
             }),
             command("Open imports", Glyph::Folder, Some(Action::Navigate(Page::Imports)), c),
         ],
-        5 => column![
-            illustrated(
-                Glyph::Meeting,
-                "Meeting speaker labels",
-                "Labels distinguish voices; they do not identify people. Plain transcription does not need a speaker model.",
-                c
-            ),
-            example(
-                if s.guide.speaker_labels { "Hide example speaker labels" } else { "Show example speaker labels" },
-                Glyph::Meeting, PracticeAction::SpeakerLabels,
-            ),
-            detail(if s.guide.speaker_labels {
-                "Speaker 1: Shall we meet tomorrow?\nSpeaker 2: Yes, that works for me."
-            } else {
-                "Shall we meet tomorrow?\nYes, that works for me."
-            }),
-            settings("View model settings", Glyph::Layers, "Models"),
-        ],
+        5 => {
+            let mut body = column![
+                illustrated(
+                    Glyph::Meeting,
+                    "Meeting speaker labels",
+                    "Labels distinguish voices; they do not identify people. Plain transcription does not need a speaker model.",
+                    c
+                ),
+                example(
+                    if s.guide.speaker_labels { "Hide example speaker labels" } else { "Show example speaker labels" },
+                    Glyph::Meeting, PracticeAction::SpeakerLabels,
+                ),
+                detail(if s.guide.speaker_labels {
+                    "Speaker 1: Shall we meet tomorrow?\nSpeaker 2: Yes, that works for me."
+                } else {
+                    "Shall we meet tomorrow?\nYes, that works for me."
+                }),
+                settings("More speaker-model settings", Glyph::Layers, "Models"),
+            ];
+            if let Some(prefs) = prefs {
+                let cards = prefs.model_cards();
+                if let Some(card) = cards
+                    .iter()
+                    .find(|card| card.speaker && !card.user_added)
+                {
+                    body = body.push(model_card(card, prefs));
+                }
+            }
+            body
+        }
         6 => column![
             detail("Try a prepared sentence. The microphone stays closed and no History entry is created."),
             example(
@@ -286,7 +337,11 @@ fn step_body(s: &ViewState, c: Colors) -> Column<'_, Action> {
     content.width(Fill).spacing(14)
 }
 
-pub(super) fn page(s: &ViewState, c: Colors) -> Element<'_, Action> {
+pub(super) fn page<'a>(
+    s: &'a ViewState,
+    prefs: Option<&'a Preferences>,
+    c: Colors,
+) -> Element<'a, Action> {
     let step = s.guide.step;
     let (phase, title, next) = STEPS[step];
     let next = match step {
@@ -347,7 +402,7 @@ pub(super) fn page(s: &ViewState, c: Colors) -> Element<'_, Action> {
         ));
     }
     panel(
-        column![header, step_body(s, c), buttons.wrap()].spacing(16),
+        column![header, step_body(s, prefs, c), buttons.wrap()].spacing(16),
         s.layout().panel_padding,
         c,
     )

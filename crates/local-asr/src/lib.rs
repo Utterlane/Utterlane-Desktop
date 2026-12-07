@@ -13,13 +13,30 @@ use std::{
 };
 
 mod catalog;
+pub mod custom;
+mod gguf;
 pub mod media;
 pub mod resident;
 mod speaker;
 pub mod speaker_stream;
 mod speech_protocol;
-pub use catalog::{MODEL_CATALOG, ModelArtifact, ModelKind};
+pub use catalog::{
+    MODEL_CATALOG, ModelArtifact, ModelKind, SpeakerPin, speaker_pin_for, verify_file_bytes,
+};
+pub use gguf::architecture as gguf_architecture;
 pub use speaker::SpeakerSegment;
+
+/// Architecture names accepted by the bundled speech and speaker runtimes. A user-added GGUF is never enabled before this check.
+pub fn supported_architecture(kind: ModelKind, architecture: &str) -> bool {
+    let architecture = architecture.trim().to_ascii_lowercase();
+    match kind {
+        ModelKind::Speech => matches!(
+            architecture.as_str(),
+            "parakeet" | "qwen3" | "qwen3-asr" | "qwen3_asr" | "qwen3-1.7b" | "r2t2" | "confucius4-r2t2"
+        ),
+        ModelKind::Speaker => matches!(architecture.as_str(), "sortformer" | "nemotron"),
+    }
+}
 
 /// A one-way cancellation scope. Clones share it; independently created scopes never affect each other.
 #[derive(Clone, Debug, Default)]

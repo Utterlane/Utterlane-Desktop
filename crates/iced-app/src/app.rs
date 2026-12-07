@@ -593,6 +593,9 @@ pub enum Message {
     LabelSpeakers(String),
     LabelsReady(String, Result<Vec<local_asr::SpeakerSegment>, String>),
     ModelWorkFinished,
+    ModelReadiness(Result<Vec<String>, String>),
+    HfAdded(Result<(), String>),
+    CustomRemoved(String, Result<(), String>),
     LocalModelPicked(window::Id, Option<models::LocalModel>),
     SettingsPickFinished(window::Id, Option<String>),
     EnginePicked(window::Id, Option<PathBuf>),
@@ -840,15 +843,15 @@ pub struct Detail {
 }
 
 enum ModelAction {
-    Activate(String, window::Id),
-    Download(String),
+    Activate(preferences::CatalogEntry, Option<window::Id>),
+    Download(preferences::CatalogEntry),
     Import(models::LocalModel, models::Storage),
 }
 
 enum ModelTransfer {
     Progress(models::Progress),
     Finished(io::Result<models::AcquiredModel>),
-    OfferDownload(String, window::Id),
+    OfferDownload(String, Option<window::Id>),
 }
 
 #[derive(Clone, Debug)]
@@ -1201,8 +1204,12 @@ impl App {
         if let Err(err) = result {
             workspace.notice = format!("Could not open the local workspace settings: {err}");
         }
-        prefs.set_model_catalog(models::catalog());
-        prefs.set_catalog_directory(models::models_directory(&root).ok());
+        prefs.set_model_catalog(models::catalog(&root).unwrap_or_default());
+        let readiness_root = root.clone();
+        let model_readiness = Task::perform(
+            async move { models::ready_ids(&readiness_root).map_err(|error| error.to_string()) },
+            Message::ModelReadiness,
+        );
         let load_speaker = if runtime.is_some() {
             let dir = root.clone();
             Task::perform(
@@ -1291,6 +1298,7 @@ impl App {
                 open.map(move |_| Message::MainOpened(launch_options.clone())),
                 iced::system::theme().map(Message::Theme),
                 load_speaker,
+                model_readiness,
                 runtime_events,
             ]),
         )
@@ -1495,6 +1503,11 @@ impl App {
         } else {
             match self.workspace.page {
                 Page::Home => workspace::home_page(&self.workspace, &self.prefs, self.dark()).map(Message::Workspace),
+                Page::Guide => workspace::page_with_preferences(
+                    &self.workspace,
+                    Some(&self.prefs),
+                    self.dark(),
+                ).map(Message::Workspace),
                 Page::History => surfaces::search(&self.history, None),
                 Page::Imports => surfaces::imports(self),
                 _ => workspace::page(&self.workspace, self.dark()).map(Message::Workspace),
@@ -2729,24 +2742,41 @@ impl App {
         {
             return Task::none();
         }
-        // Transfer reports are rate-limited by the copy and are consumed in order, including phase transitions just before completion.
-        let (tx, rx) = mpsc::channel();
+        // Transfer reports are rate-limited by the adapter and are consumed in order, including phase transitions just before completion.
+        let (tx, rx) = mpsc::sync_channel(256);
         self.transfer = Some(rx);
         self.prefs.record_transfer(preferences::TransferStage::Preparing);
         let dir = self.root.clone();
         Task::perform(
             async move {
-                let progress = |p| {
-                    let _ = tx.send(ModelTransfer::Progress(p));
-                };
+                let tx_progress = tx.clone();
+                let progress: models::ProgressSink = std::sync::Arc::new(move |p| {
+                    let _ = tx_progress.send(ModelTransfer::Progress(p));
+                });
                 let result = match action {
-                    ModelAction::Activate(id, settings) => match models::activate_installed(&dir, &id, progress) {
-                        Ok(None) => ModelTransfer::OfferDownload(id, settings),
-                        Ok(Some(model)) => ModelTransfer::Finished(Ok(model)),
-                        Err(error) => ModelTransfer::Finished(Err(error)),
-                    },
-                    ModelAction::Download(id) => ModelTransfer::Finished(models::download_model(&dir, &id, progress)),
-                    ModelAction::Import(model, storage) => ModelTransfer::Finished(models::import_local(&dir, &model, storage, progress)),
+                    ModelAction::Activate(entry, settings) => {
+                        let id = entry.id.clone();
+                        let progress = progress.clone();
+                        match models::activate_installed(&dir, &entry, progress) {
+                            Ok(None) => ModelTransfer::OfferDownload(id, settings),
+                            Ok(Some(model)) => ModelTransfer::Finished(Ok(model)),
+                            Err(error) => ModelTransfer::Finished(Err(error)),
+                        }
+                    }
+                    ModelAction::Download(entry) => {
+                        let result = models::HfHub::new()
+                            .map_err(io::Error::other)
+                            .and_then(|hub| models::download_model(&dir, &entry, &hub, progress));
+                        ModelTransfer::Finished(result)
+                    }
+                    ModelAction::Import(model, storage) => {
+                        let progress = std::sync::Arc::new(std::sync::Mutex::new(progress));
+                        ModelTransfer::Finished(models::import_local(&dir, &model, storage, move |event| {
+                            if let Ok(progress) = progress.lock() {
+                                progress(event);
+                            }
+                        }))
+                    }
                 };
                 let _ = tx.send(result);
             },
@@ -2764,6 +2794,7 @@ impl App {
 
     fn poll_model_transfer(&mut self) -> Task<Message> {
         use preferences::TransferStage;
+        let mut refresh_readiness = false;
         while let Some(event) = self.transfer.as_ref().map(Receiver::try_recv) {
             match event {
                 Ok(ModelTransfer::Progress(progress)) => self.prefs.record_model_progress(progress),
@@ -2772,9 +2803,11 @@ impl App {
                     match result {
                         Ok(models::AcquiredModel::Speech(path)) => {
                             self.check_speech_selection(Request::SelectSpeechModel(path));
+                            refresh_readiness = true;
                         }
                         Ok(models::AcquiredModel::CopiedSpeech(staged, destination)) => {
                             self.check_speech_selection(Request::SelectCopiedSpeechModel(staged, destination));
+                            refresh_readiness = true;
                         }
                         Ok(models::AcquiredModel::Speaker(path)) => {
                             // The verified speaker reference has already been published by its own independent store.
@@ -2782,6 +2815,7 @@ impl App {
                             self.send(Request::SpeakerModel(Some(path.clone())));
                             self.speaker_model = Some(path);
                             self.prefs.record_transfer(TransferStage::Selected);
+                            refresh_readiness = true;
                         }
                         Err(error) => {
                             self.prefs.record_transfer(TransferStage::Failed);
@@ -2791,13 +2825,35 @@ impl App {
                 }
                 Ok(ModelTransfer::OfferDownload(id, settings)) => {
                     self.transfer = None;
-                    if self.settings == Some(settings) && !self.quitting {
+                    if self.quitting {
+                        self.prefs.record_transfer(TransferStage::Canceled);
+                        continue;
+                    }
+                    if let Some(settings) = settings
+                        && self.settings == Some(settings)
+                    {
                         let control = preferences::catalog_control_id(&id);
                         self.prefs.offer_model_download(id);
                         if self.prefs.choosing_model_storage() {
                             self.prefs.record_transfer(TransferStage::AwaitingDownload);
                             self.model_invoker = Some(control);
                             return workspace::focus_in(preferences::MODEL_CONFIRM_SCOPE, preferences::MODEL_CANCEL_ID);
+                        }
+                    } else if self.workspace.page == Page::Guide {
+                        self.model_invoker = None;
+                        let family = self
+                            .prefs
+                            .catalog_entry(&id)
+                            .map(|entry| entry.family.clone());
+                        self.prefs.offer_model_download(id);
+                        if self.prefs.choosing_model_storage() {
+                            self.prefs.record_transfer(TransferStage::AwaitingDownload);
+                            if let Some(family) = family {
+                                return workspace::focus_in(
+                                    workspace::FOCUS_SCOPE,
+                                    crate::model_card::confirm_id(&family),
+                                );
+                            }
                         }
                     }
                     self.prefs.record_transfer(TransferStage::Canceled);
@@ -2809,7 +2865,27 @@ impl App {
                 Err(TryRecvError::Empty) => break,
             }
         }
-        Task::none()
+        if refresh_readiness {
+            self.reload_model_catalog()
+        } else {
+            Task::none()
+        }
+    }
+
+    fn model_readiness_task(&self) -> Task<Message> {
+        let root = self.root.clone();
+        Task::perform(
+            async move { models::ready_ids(&root).map_err(|error| error.to_string()) },
+            Message::ModelReadiness,
+        )
+    }
+
+    fn reload_model_catalog(&mut self) -> Task<Message> {
+        match models::catalog(&self.root) {
+            Ok(catalog) => self.prefs.set_model_catalog(catalog),
+            Err(error) => self.workspace.notice = format!("Could not read the added-model catalog: {error}"),
+        }
+        self.model_readiness_task()
     }
 
     fn open_result(&mut self, id: String, queued: bool) {
@@ -3191,8 +3267,22 @@ impl App {
                 }
             }
             Message::Preferences(preferences::Message::CancelModelImport) => {
-                if self.prefs.cancel_model_import() && let Some(control) = self.model_invoker.take() {
-                    return workspace::focus_in(preferences::SETTINGS_FOCUS_SCOPE, control);
+                let pending = self.prefs.pending_download().map(str::to_owned);
+                if self.prefs.cancel_model_import() {
+                    if let Some(control) = self.model_invoker.take() {
+                        return workspace::focus_in(preferences::SETTINGS_FOCUS_SCOPE, control);
+                    }
+                    if self.workspace.page == Page::Guide
+                        && let Some(family) = pending
+                            .as_deref()
+                            .and_then(|id| self.prefs.catalog_entry(id))
+                            .map(|entry| entry.family.clone())
+                    {
+                        return workspace::focus_in(
+                            workspace::FOCUS_SCOPE,
+                            crate::model_card::action_id(&family),
+                        );
+                    }
                 }
             }
             Message::Preferences(msg) => match self.prefs.update(msg, &self.root) {
@@ -3263,17 +3353,55 @@ impl App {
                     return self.pick_local_model(models::LocalKind::Speaker);
                 }
                 Ok(preferences::Effect::ActivateCatalogModel(id)) => {
-                    if let Some(settings) = self.settings {
-                        return self.model_task(ModelAction::Activate(id, settings));
-                    }
+                    let Some(entry) = self.prefs.catalog_entry(&id).cloned() else {
+                        self.workspace.notice = "This model is no longer in the local catalog.".into();
+                        return Task::none();
+                    };
+                    let settings = if self.workspace.page == Page::Guide {
+                        None
+                    } else if self.settings.is_some() {
+                        self.settings
+                    } else {
+                        self.workspace.notice = "Open Settings → Models to change models.".into();
+                        return Task::none();
+                    };
+                    return self.model_task(ModelAction::Activate(entry, settings));
                 }
                 Ok(preferences::Effect::DownloadModel(id)) => {
+                    let Some(entry) = self.prefs.catalog_entry(&id).cloned() else {
+                        self.workspace.notice = "This model is no longer in the local catalog.".into();
+                        return Task::none();
+                    };
                     self.model_invoker = None;
-                    return self.model_task(ModelAction::Download(id));
+                    return self.model_task(ModelAction::Download(entry));
                 }
                 Ok(preferences::Effect::ImportLocal(model, storage)) => {
                     self.model_invoker = None;
                     return self.model_task(ModelAction::Import(model, storage));
+                }
+                Ok(preferences::Effect::ResolveHf(url)) => {
+                    return Task::perform(
+                        async move {
+                            let hub = models::HfHub::new()?;
+                            models::resolve_hf(&url, &hub)
+                        },
+                        |result| Message::Preferences(preferences::Message::HfResolved(result)),
+                    );
+                }
+                Ok(preferences::Effect::AddHf(preview)) => {
+                    let root = self.root.clone();
+                    return Task::perform(
+                        async move { models::add_custom(&root, &preview).map_err(|error| error.to_string()) },
+                        Message::HfAdded,
+                    );
+                }
+                Ok(preferences::Effect::RemoveCustom(repo_id)) => {
+                    let root = self.root.clone();
+                    let completed = repo_id.clone();
+                    return Task::perform(
+                        async move { models::remove_custom(&root, &repo_id) },
+                        move |result| Message::CustomRemoved(completed.clone(), result.map_err(|error| error.to_string())),
+                    );
                 }
                 Ok(preferences::Effect::CopyDiagnostics(report)) => {
                     return Task::perform(
@@ -3765,6 +3893,49 @@ impl App {
                 }
             }
             Message::ModelWorkFinished => return self.poll_model_transfer(),
+            Message::ModelReadiness(result) => match result {
+                Ok(ids) => self.prefs.set_ready_models(ids),
+                Err(error) => self.workspace.notice = format!("Could not verify installed models: {error}"),
+            },
+            Message::HfAdded(result) => {
+                match result {
+                    Ok(()) => {
+                        self.prefs.finish_hf_add();
+                        self.workspace.notice = "Model added. Choose Download and enable to acquire its selected quant.".into();
+                        return self.reload_model_catalog();
+                    }
+                    Err(error) => self.prefs.set_hf_error(error),
+                }
+            }
+            Message::CustomRemoved(repo_id, result) => {
+                match result {
+                    Ok(()) => {
+                        let speaker_removed = self.prefs.catalog().iter().any(|entry| {
+                            entry.user_added
+                                && entry.repo_id.as_deref() == Some(repo_id.as_str())
+                                && self.speaker_model.as_deref() == Some(entry.expected_path.as_path())
+                        });
+                        let model_removed = self.prefs.catalog().iter().any(|entry| {
+                            entry.user_added
+                                && entry.repo_id.as_deref() == Some(repo_id.as_str())
+                                && self.prefs.selected_model_path() == Some(entry.expected_path.as_path())
+                        });
+                        if speaker_removed {
+                            self.speaker_model = None;
+                            self.prefs.set_speaker_model(None);
+                            self.send(Request::SpeakerModel(None));
+                        }
+                        self.prefs.finish_custom_removal(&repo_id);
+                        self.workspace.notice = if model_removed {
+                            "Added model removed. Choose another speech model for new recordings.".into()
+                        } else {
+                            "Added model removed. Native models were not changed.".into()
+                        };
+                        return self.reload_model_catalog();
+                    }
+                    Err(error) => self.workspace.notice = format!("Could not remove the added model: {error}"),
+                }
+            }
             Message::LocalModelPicked(settings, model) => {
                 let Some((owner, control)) = self.model_picker else { return Task::none() };
                 if owner != settings {

@@ -269,6 +269,50 @@ fn redux_q2_0_catalog_entry_pins_the_smaller_standard_quantization() {
 }
 
 #[test]
+fn catalog_ladders_cover_the_published_quant_sets() {
+    let speaker: Vec<_> = MODEL_CATALOG
+        .iter()
+        .filter(|model| model.kind == ModelKind::Speaker)
+        .collect();
+    for quant in [
+        "q3_k", "iq4_xs", "iq4_nl", "q4_0", "q4_k", "q4_1", "q5_0", "q5_1", "q5_k", "q6_k", "q8_0",
+    ] {
+        assert!(
+            speaker.iter().any(|model| model.quant == quant),
+            "missing speaker quant {quant}"
+        );
+    }
+    assert!(!speaker.iter().any(|model| model.quant == "q2_k"));
+    let q8 = speaker.iter().find(|model| model.quant == "q8_0").unwrap();
+    assert_eq!(q8.repo_id, "nvidia/Nemotron-3-Diarization");
+    assert_eq!(q8.bytes, 107_012_128);
+    for (family, quants) in [
+        ("parakeet-ultra", vec!["f16", "q4_k", "q8_0"]),
+        ("parakeet-redux", vec!["f16", "q2_0", "q4_k", "q8_0"]),
+        ("r2t2", vec!["f16", "q4_k", "q8_0"]),
+    ] {
+        for quant in quants {
+            assert!(
+                MODEL_CATALOG
+                    .iter()
+                    .any(|model| model.family == family && model.quant == quant),
+                "{family} missing {quant}"
+            );
+        }
+    }
+    for model in MODEL_CATALOG {
+        assert!(!model.url.is_empty() && !model.license.is_empty() && model.ram_mib > 0);
+        assert_eq!(
+            model.url,
+            format!(
+                "https://huggingface.co/{}/resolve/{}/{}",
+                model.repo_id, model.revision, model.filename
+            )
+        );
+    }
+}
+
+#[test]
 fn catalog_verifies_all_bytes_including_after_the_first_buffer() {
     let root = std::env::temp_dir().join(format!("utterlane-catalog-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
@@ -276,11 +320,19 @@ fn catalog_verifies_all_bytes_including_after_the_first_buffer() {
     let model = ModelArtifact {
         id: "fixture",
         name: "Fixture",
+        family: "fixture",
+        family_name: "Fixture",
+        quant: "q4_k",
         kind: ModelKind::Speaker,
         filename: "original.gguf",
         url: "",
+        repo_id: "fixture/repo",
+        revision: "0123456789abcdef0123456789abcdef01234567",
         bytes: 130004,
         sha256: "e68ad29d28d4403db22913f19409be91d5adec2d13943cd892be5f05cbf093c5",
+        license: "test",
+        ram_mib: 1,
+        ram_measured: false,
     };
     let mut bytes = b"GGUF".to_vec();
     bytes.resize(130004, b'a');

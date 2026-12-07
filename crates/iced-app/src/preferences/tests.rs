@@ -585,6 +585,57 @@ fn hotkey_conflict_names_its_owner_and_escape_keeps_the_original() {
 }
 
 #[test]
+fn model_cards_report_ready_enabled_and_selected_quant_transitions() {
+    let root = Path::new(".");
+    let mut prefs = Preferences::default();
+    let mut options = options(true, &[]);
+    if let Update::Options { model, .. } = &mut options {
+        *model = Some(PathBuf::from("models/fixture-q4_k.gguf"));
+    }
+    prefs.observe(&options);
+    let entry = |id: &str, quant: &str| CatalogEntry {
+        id: id.into(),
+        label: format!("Fixture {quant}"),
+        family: "fixture".into(),
+        family_name: "Fixture".into(),
+        quant: quant.into(),
+        remote_name: format!("fixture-{quant}.gguf"),
+        bytes: Some(100),
+        sha256: Some("0".repeat(64)),
+        source: format!("https://huggingface.co/fixture/repo/resolve/0123456/fixture-{quant}.gguf"),
+        license: Some("test".into()),
+        ram_mib: Some(1),
+        ram_measured: false,
+        kind: Some(local_asr::ModelKind::Speech),
+        user_added: false,
+        repo_id: Some("fixture/repo".into()),
+        revision: Some("0123456789abcdef0123456789abcdef01234567".into()),
+        expected_path: PathBuf::from(format!("models/fixture-{quant}.gguf")),
+        architecture: None,
+        preferred: false,
+    };
+    prefs.set_model_catalog(vec![entry("fixture-q4", "q4_k"), entry("fixture-q6", "q6_k")]);
+    prefs.set_ready_models(["fixture-q6".to_owned()]);
+    let cards = prefs.model_cards();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].selected, "fixture-q4");
+    assert_eq!(cards[0].enabled.as_deref(), Some("fixture-q4"));
+    assert_eq!(cards[0].variants[0].label(true), "q4_k (enabled)");
+    assert_eq!(cards[0].variants[1].label(false), "q6_k (ready)");
+
+    prefs
+        .update(
+            Message::ChooseQuant { family: "fixture".into(), id: "fixture-q6".into() },
+            root,
+        )
+        .unwrap();
+    let cards = prefs.model_cards();
+    assert_eq!(cards[0].selected, "fixture-q6");
+    assert!(cards[0].variants.iter().any(|variant| variant.quant == "q6_k" && variant.ready));
+    assert!(cards[0].variants.iter().any(|variant| variant.quant == "q4_k" && !variant.ready));
+}
+
+#[test]
 fn only_explicit_catalog_actions_request_a_transfer_and_speaker_selection_is_separate() {
     let root = Path::new(".");
     let mut prefs = Preferences::default();
@@ -592,10 +643,23 @@ fn only_explicit_catalog_actions_request_a_transfer_and_speaker_selection_is_sep
     prefs.set_model_catalog(vec![CatalogEntry {
         id: "speaker-q8".into(),
         label: "Test speaker model".into(),
-        speaker: true,
-        filename: "speaker.gguf".into(),
-        bytes: 100,
-        source: "test catalog".into(),
+        family: "speaker".into(),
+        family_name: "Test speaker model".into(),
+        quant: "q8_0".into(),
+        remote_name: "speaker.gguf".into(),
+        bytes: Some(100),
+        sha256: Some("0".repeat(64)),
+        source: "https://huggingface.co/test/catalog/resolve/0123456/speaker.gguf".into(),
+        license: Some("test".into()),
+        ram_mib: Some(1),
+        ram_measured: false,
+        kind: Some(local_asr::ModelKind::Speaker),
+        user_added: false,
+        repo_id: Some("test/catalog".into()),
+        revision: Some("0123456789abcdef0123456789abcdef01234567".into()),
+        expected_path: PathBuf::from("speaker.gguf"),
+        architecture: None,
+        preferred: false,
     }]);
     assert!(matches!(
         prefs

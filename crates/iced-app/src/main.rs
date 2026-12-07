@@ -18,6 +18,7 @@ fn main() -> std::process::ExitCode {
 mod app;
 mod caption;
 mod launch;
+mod model_card;
 mod models;
 mod preferences;
 mod surfaces;

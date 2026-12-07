@@ -3,7 +3,7 @@ use crate::workspace::{keyboard_pick_list, keyboard_toggle};
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Theme, color, font, gradient,
     widget::{
-        Column, Text, button, column, container, keyed_column, radio, responsive, row, scrollable, space,
+        Column, Text, button, column, container, keyed_column, responsive, row, scrollable, space,
         stack, svg, text, text_input,
     },
 };
@@ -536,7 +536,10 @@ impl Preferences {
                 "Download model?",
                 column![
                     heading(&entry.label, 15),
-                    hint(format!("{} · Download and verify before selecting.", model_size(entry.bytes))),
+                    hint(format!(
+                        "{} · Download and verify before selecting.",
+                        entry.bytes.map_or_else(|| "Size not declared".to_owned(), model_size)
+                    )),
                     text(&entry.source).size(12).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                     row![
                         action("Download and select", Message::ConfirmModelDownload(entry.id.clone()), self.model_controls_enabled()),
@@ -564,7 +567,10 @@ impl Preferences {
 
     fn models(&self) -> Pane<'_> {
         let speech_path = self.model.as_deref().filter(|_| {
-            !self.catalog.iter().any(|entry| !entry.speaker && self.catalog_selected(entry))
+            !self
+                .catalog
+                .iter()
+                .any(|entry| !entry.speaker() && self.catalog_selected(entry))
         });
         let current = match (self.writable, self.model.as_deref()) {
             (None, _) => Some("Waiting for model settings…"),
@@ -572,31 +578,84 @@ impl Preferences {
             (_, None) => Some("No speech model selected."),
             _ => None,
         };
-        let mut speech = column![hint("Choose the speech model for new recordings.")];
+        let controls = self.model_controls_enabled();
+        let busy = self.model_selection_busy();
+        let cards = self.model_cards();
+        let mut speech = column![hint(
+            "Choose the speech model for new recordings. One card lists every available quant."
+        )];
         if let Some(current) = current {
             speech = speech.push(hint(current));
         }
-        let speech = self.catalog_rows(speech, false).push(action(
-            "Choose custom speech model…", Message::PickModel, self.model_controls_enabled(),
+        for card in cards
+            .iter()
+            .filter(|card| !card.speaker && !card.user_added)
+        {
+            speech = speech.push(self.card_view(card, controls, busy, None));
+        }
+        speech = speech.push(action(
+            "Choose custom speech model…",
+            Message::PickModel,
+            controls,
         ));
-        let speech = if let Some(path) = speech_path {
+        speech = if let Some(path) = speech_path {
             speech.push(local_model_path(path))
         } else {
             speech
         };
-        let mut speaker = column![hint("Optional. Adds speaker labels without changing your speech model.")];
+
+        let mut speaker = column![hint(
+            "Optional. Adds speaker labels without changing your speech model."
+        )];
         if let Some(path) = self.speaker.as_deref()
-            && !self.catalog.iter().any(|entry| entry.speaker && self.catalog_selected(entry))
+            && !self
+                .catalog
+                .iter()
+                .any(|entry| entry.speaker() && self.catalog_selected(entry))
         {
             speaker = speaker.push(local_model_path(path));
         }
-        let speaker = self.catalog_rows(speaker, true).push(action(
-            "Choose local speaker model…", Message::PickSpeakerModel, self.model_controls_enabled(),
+        for card in cards.iter().filter(|card| card.speaker && !card.user_added) {
+            speaker = speaker.push(self.card_view(card, controls, busy, None));
+        }
+        speaker = speaker.push(action(
+            "Choose local speaker model…",
+            Message::PickSpeakerModel,
+            controls,
         ));
+
+        let added: Vec<_> = cards.iter().filter(|card| card.user_added).collect();
+        let mut added_body = column![hint(
+            "Models added from Hugging Face keep their complete offline catalog, including sizes, hashes and the selected quant."
+        )];
+        if let Some(repo_id) = self.pending_custom_removal.as_deref() {
+            let name = added
+                .iter()
+                .find(|card| card.remove_repo.as_deref() == Some(repo_id))
+                .map(|card| card.title.as_str())
+                .unwrap_or(repo_id);
+            added_body = added_body.push(card(
+                "Remove this added model?",
+                column![
+                    hint(format!("{name} · Its downloaded weights and offline catalog will be removed. Native models are never touched. If it is currently selected, choose another model after removal.")),
+                    row![
+                        action("Remove model and files", Message::ConfirmRemoveCustom, true),
+                        action("Cancel", Message::CancelRemoveCustom, true),
+                    ]
+                    .spacing(8)
+                    .wrap(),
+                ],
+            ));
+        }
+        for card in added {
+            added_body = added_body.push(self.card_view(card, controls, busy, None));
+        }
+        added_body = added_body.push(self.hf_add_form(controls));
         column![
             self.model_setup_status(),
             card("Speech models", speech),
             card("Multi-speaker diarization", speaker),
+            card("Added from Hugging Face", added_body),
             card(
                 "Speech recognition",
                 column![
@@ -622,46 +681,118 @@ impl Preferences {
         .into()
     }
 
-    fn catalog_rows<'a>(
-        &'a self,
-        mut body: Column<'a, Message>,
-        speaker: bool,
-    ) -> Column<'a, Message> {
-        let enabled = self.model_controls_enabled();
-        for entry in self.catalog.iter().filter(|entry| entry.speaker == speaker) {
-            let selected = self.catalog_selected(entry);
-            let msg = Message::ActivateCatalogModel(entry.id.clone());
-            let option = radio(&entry.label, true, Some(selected), |_| msg.clone())
-                .width(Fill)
-                .text_size(15)
-                .style(move |theme, status| {
-                    if enabled {
-                        radio::default(theme, status)
+    fn card_view(
+        &self,
+        card: &crate::model_card::CardData,
+        controls: bool,
+        busy: bool,
+        confirmation: Option<&crate::model_card::VariantData>,
+    ) -> Pane<'static> {
+        let key = card.key.clone();
+        let remove = card.remove_repo.clone();
+        let map = std::sync::Arc::new(
+            move |message: crate::model_card::CardMessage| match message {
+                crate::model_card::CardMessage::Choose(id) => Message::ChooseQuant {
+                    family: key.clone(),
+                    id,
+                },
+                crate::model_card::CardMessage::Activate(id) => Message::ActivateCatalogModel(id),
+                crate::model_card::CardMessage::Confirm(id) => Message::ConfirmModelDownload(id),
+                crate::model_card::CardMessage::Cancel => Message::CancelModelImport,
+                crate::model_card::CardMessage::Remove => {
+                    Message::RequestRemoveCustom(remove.clone().unwrap_or_default())
+                }
+            },
+        );
+        crate::model_card::card(card, controls, busy, confirmation, map)
+    }
+
+    fn hf_add_form(&self, enabled: bool) -> Pane<'_> {
+        let mut content = column![
+            hint(
+                "Paste a public repository URL. Utterlane resolves it once through the official Hugging Face client, then keeps the complete catalog offline."
+            ),
+            field(
+                "Repository URL",
+                &self.hf_url,
+                Message::AddHfUrl,
+                enabled && !self.hf_busy,
+                "https://huggingface.co/owner/repo",
+            ),
+            row![
+                action(
+                    if self.hf_busy {
+                        "Resolving…"
                     } else {
-                        let muted = pair(theme, color!(0x617088), color!(0xADBAD0));
-                        radio::Style {
-                            dot_color: muted,
-                            border_color: muted,
-                            text_color: Some(muted),
-                            ..radio::default(theme, radio::Status::Active { is_selected: selected })
-                        }
-                    }
-                });
-            let size = model_size(entry.bytes);
-            let summary = if selected { format!("Selected · {size}") } else { size };
-            body = body.push(container(column![
-                 crate::workspace::named_keyboard_choice(
-                     catalog_control_id(&entry.id),
-                     option.into(),
-                     enabled.then_some(msg),
-                 ),
-                container(text(summary).size(12).style(|theme| iced::widget::text::Style {
-                    color: Some(pair(theme, color!(0x617088), color!(0xADBAD0))),
-                }))
-                    .padding(iced::Padding { left: 24.0, ..Default::default() }),
-            ].spacing(3)).padding([4, 0]).width(Fill));
+                        "Resolve repository"
+                    },
+                    Message::ResolveHfRepo,
+                    enabled && !self.hf_busy,
+                ),
+                action(
+                    "Clear",
+                    Message::CancelHf,
+                    !self.hf_busy && (!self.hf_url.is_empty() || self.hf_preview.is_some())
+                ),
+            ]
+            .spacing(8)
+            .wrap(),
+        ];
+        if let Some(error) = &self.hf_error {
+            content = content.push(hint(format!("Not added: {error}")));
         }
-        body
+        if let Some(preview) = &self.hf_preview {
+            let license = preview.license.as_deref().unwrap_or("License not stated");
+            let mut body = column![
+                heading(&preview.name, 15),
+                hint(format!(
+                    "{license} · revision {}",
+                    &preview.revision[..preview.revision.len().min(12)]
+                )),
+                hint(
+                    "Choose the quant to save with this offline card. The file is downloaded and verified only after you press Download and enable on the card."
+                ),
+            ];
+            let quants: Vec<String> = preview
+                .variants
+                .iter()
+                .map(|variant| variant.quant.clone())
+                .collect();
+            body = body.push(keyboard_pick_list(
+                quants,
+                Some(preview.selected.clone()),
+                "",
+                Message::HfQuant,
+            ));
+            for variant in &preview.variants {
+                let size = variant
+                    .bytes
+                    .map_or_else(|| "size not declared".to_owned(), model_size);
+                let hash = if variant.sha256.is_some() {
+                    "SHA-256 declared"
+                } else {
+                    "SHA-256 missing"
+                };
+                body = body.push(text(format!("{} · {size} · {hash}", variant.quant)).size(12));
+            }
+            if !preview.warnings.is_empty() {
+                body = body.push(hint(preview.warnings.join(" ")));
+            }
+            body = body.push(
+                row![
+                    action(
+                        "Add model",
+                        Message::ConfirmAddHf,
+                        enabled && !preview.variants.is_empty()
+                    ),
+                    action("Cancel", Message::CancelHf, true),
+                ]
+                .spacing(8)
+                .wrap(),
+            );
+            content = content.push(card("Preview", body));
+        }
+        card("Add model from Hugging Face", content)
     }
 
     fn model_controls_enabled(&self) -> bool {

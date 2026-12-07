@@ -88,11 +88,19 @@ fn speaker_fixture(root: &Path) -> (EngineSelection, ModelArtifact) {
     let artifact = ModelArtifact {
         id: "fixture",
         name: "Fixture",
+        family: "fixture",
+        family_name: "Fixture",
+        quant: "q4_k",
         kind: ModelKind::Speaker,
         filename: "test.gguf",
         url: "",
+        repo_id: "fixture/repo",
+        revision: "0123456789abcdef0123456789abcdef01234567",
         bytes: 4,
         sha256: "b83633aa785344791618f2fddf131b010ea04912a60430760b070bad293f65bd",
+        license: "test",
+        ram_mib: 1,
+        ram_measured: false,
     };
     let selection = EngineSelection {
         executable,

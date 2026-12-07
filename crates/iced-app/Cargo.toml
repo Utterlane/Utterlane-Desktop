@@ -19,6 +19,14 @@ embed-resource = "=3.0.11"
 [dependencies]
 hud-core = { path = "../hud-core" }
 iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "x11", "wayland", "thread-pool", "svg", "image-without-codecs", "tokio", "advanced"] }
+# Official Hugging Face client, pinned. It supplies repository metadata, sibling
+# sizes/LFS SHA-256 values, license card data and downloads with progress. The
+# rest of the app talks only to `models::Hub`; no other module imports hf-hub.
+hf-hub = { version = "=1.0.0", features = ["blocking"] }
+# hf-hub 1.0.0 models the Hub's LFS `oid` field as `sha256` and loses it, so
+# `models::hf` supplements only the missing pin from the official
+# `?blobs=true` response. Downloads and repository metadata still use hf-hub.
+reqwest = { version = "=0.13.5", default-features = false, features = ["blocking", "json", "rustls"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.16"
 utterlane-controller = { package = "utterlane-app-controller-tests", path = "../app/headless", features = ["workspace-ui"] }
@@ -29,6 +37,9 @@ utterlane-audio-input = { path = "../audio-input" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+
+[dev-dependencies]
+sha2 = "0.10.9"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_System_Registry", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
