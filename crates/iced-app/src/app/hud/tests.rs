@@ -46,17 +46,18 @@ fn dot_and_transient_captions_share_the_compact_bar_center_on_a_negative_monitor
     let blank = state.frame(false, 1., 0., false);
     let caption = state.frame(false, 1., 48., false);
     let dot = state.frame(false, 1., 0., true);
+    // One control row only: the keyboard control shares the bar instead of a band below it.
     assert_eq!(
         blank.rect,
         Rectangle {
             x: -630.,
             y: 420.,
             width: 400.,
-            height: 70.
+            height: 40.
         }
     );
     assert_eq!(caption.rect.y, blank.rect.y);
-    assert_eq!(caption.rect.height, 118.);
+    assert_eq!(caption.rect.height, 88.);
     assert_eq!(
         dot.rect.center(),
         Point::new(blank.rect.center_x(), blank.rect.y + blank.bar / 2.),
@@ -83,7 +84,7 @@ fn tiny_work_area_clamps_the_zoom_and_preserves_independent_lecture_size() {
     s.area = None;
     assert_eq!(
         s.frame(true, 1., 0., false).rect.size(),
-        Size::new(620., 110.)
+        Size::new(620., 80.)
     );
     assert_eq!(s.frame(false, 1., 0., false).rect.width, 400.);
 }
@@ -354,6 +355,96 @@ fn dot_starts_green_and_the_first_recording_frame_is_red_in_both_themes() {
     }
 }
 
+/// The icon-only keyboard control shares the one bar with the other tools at the compact default
+/// and at the 260-point minimum. The glyph is measured against the Record dot's baseline, and the
+/// same frames are saved as QA evidence when `UTTERLANE_HUD_CAPTURE` names a directory.
+#[test]
+fn keyboard_control_shares_the_top_row_at_both_widths_and_themes() {
+    use iced::advanced::{Layout, layout, renderer, renderer::Headless, widget::Tree};
+    use iced::{Color, Font, Pixels, Renderer};
+
+    let blocked = tempfile::NamedTempFile::new().unwrap();
+    let (mut app, _unexecuted) = App::boot(&crate::launch::Options {
+        root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+    });
+    app.hud = Some(window::Id::unique());
+    app.hud_state.ready = true;
+    app.workspace.can_start = true;
+    let capture = std::env::var_os("UTTERLANE_HUD_CAPTURE").map(std::path::PathBuf::from);
+
+    for dark in [false, true] {
+        app.system_dark = dark;
+        for width in [400u32, 260] {
+            let size = Size::new(width as f32, 40.);
+            let mut element = view(&app);
+            let mut tree = Tree::new(element.as_widget());
+            let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+            let node =
+                element
+                    .as_widget_mut()
+                    .layout(&mut tree, &mut renderer, &layout::Limits::new(Size::ZERO, size));
+            element.as_widget().draw(
+                &tree,
+                &mut renderer,
+                &theme(dark),
+                &renderer::Style::default(),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &Rectangle::with_size(size),
+            );
+            let pixels = renderer.screenshot(Size::new(width, 40), 1., Color::BLACK);
+            let row = width as usize;
+            let at = |x: usize, y: usize| {
+                let index = (y * row + x) * 4;
+                [pixels[index], pixels[index + 1], pixels[index + 2]]
+            };
+            let tool = view::tool_width(size.width) as usize;
+            // The bar insets its row by 8, so the grip occupies the first slot and the keyboard the second.
+            let start = 8 + tool;
+            let end = start + tool;
+            let paper = at(start + 1, 3);
+            let mut ink = (usize::MAX, usize::MAX, 0usize, 0usize);
+            let mut red = (usize::MAX, usize::MAX, 0usize, 0usize);
+            // Stay inside the panel outline and the slot's own padding so only the glyph's ink counts.
+            for y in 2..38 {
+                for x in start + 1..end - 1 {
+                    let [r, g, b] = at(x, y);
+                    if (i32::from(r) - i32::from(paper[0])).abs() > 60
+                        || (i32::from(g) - i32::from(paper[1])).abs() > 60
+                        || (i32::from(b) - i32::from(paper[2])).abs() > 60
+                    {
+                        ink = (ink.0.min(x), ink.1.min(y), ink.2.max(x), ink.3.max(y));
+                    }
+                }
+                // The Record dot is one slot to the right and shares the same vertical centre.
+                for x in end..end + tool {
+                    let [r, g, b] = at(x, y);
+                    if r > g.saturating_add(40) && r > b.saturating_add(40) {
+                        red = (red.0.min(x), red.1.min(y), red.2.max(x), red.3.max(y));
+                    }
+                }
+            }
+            if let Some(directory) = &capture {
+                let name = format!("hud-{}-{width}.png", if dark { "dark" } else { "light" });
+                image::RgbaImage::from_raw(width, 40, pixels.clone())
+                    .unwrap()
+                    .save(directory.join(name))
+                    .unwrap();
+            }
+            assert!(ink.0 <= ink.2 && ink.1 <= ink.3, "no keyboard glyph at {width}");
+            assert!(red.0 <= red.2 && red.1 <= red.3, "no Record dot at {width}");
+            let drawn = (ink.2 - ink.0 + 1, ink.3 - ink.1 + 1);
+            // The 24-unit keycap plus its 1.65 stroke renders at the shared 16-unit box.
+            assert!((13..=16).contains(&drawn.0), "glyph width {drawn:?} at {width}");
+            assert!((9..=11).contains(&drawn.1), "glyph height {drawn:?} at {width}");
+            let glyph_centre = (ink.1 + ink.3) as f32 / 2.;
+            let dot_centre = (red.1 + red.3) as f32 / 2.;
+            assert!((glyph_centre - dot_centre).abs() <= 1., "baseline {glyph_centre} vs {dot_centre} at {width}");
+            assert!(glyph_centre >= 18. && glyph_centre <= 22., "bar centre {glyph_centre} at {width}");
+        }
+    }
+}
+
 #[test]
 fn real_hud_grip_and_stop_are_separate_tab_stops_and_caption_layout_measures_wrapped_lines() {
     use iced::advanced::{
@@ -466,6 +557,16 @@ fn real_hud_grip_and_stop_are_separate_tab_stops_and_caption_layout_measures_wra
             )
             .as_slice(),
             [Message::HudEvent(_, Event::Reveal)]
+        ));
+        // The icon-only keyboard control is the tab stop between the move grip and Record.
+        assert!(matches!(
+            send(
+                &enter,
+                Some(Box::new(operation::focusable::focus_next())),
+                mouse::Cursor::Unavailable
+            )
+            .as_slice(),
+            [Message::HudKeyboardControl(_)]
         ));
         assert!(matches!(
             send(

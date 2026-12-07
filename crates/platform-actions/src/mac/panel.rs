@@ -3,7 +3,7 @@ use super::{
     HudAction, HudCaptureState,
     hud_controls::{
         DOT, DotGesture, DotRelease, Edge, FrameClock, GAP, GRACE, HudGeometry, HudMeter, INSET,
-        LINGER, MIN_BAR, UTILITY_HEIGHT, UTILITY_WIDTHS, contains_pointer,
+        LINGER, MIN_BAR, UTILITY_HEIGHT, UTILITY_WIDTHS, contains_pointer, primary_row,
     },
     main_thread,
 };
@@ -58,9 +58,11 @@ pub struct MacHudProgress<'a> {
 const BUTTONS: [(HudAction, &str, &str, &str); 7] = [
     (HudAction::Record, "Record", "Record", "record"),
     (HudAction::Stop, "Stop", "Stop recording", "stop"),
+    // Icon-only in the top row: `utterlane_hud_keyboard_icon` supplies the drawn glyph, while the
+    // label below stays the accessible name and tooltip for the same button.
     (
         HudAction::KeyboardControl,
-        "Keyboard control",
+        "",
         "Keyboard control",
         "keyboard",
     ),
@@ -285,6 +287,9 @@ impl MacHudPanel {
                 button
             })
             .collect();
+        // Icon-only top-row control: draw the approved keyboard glyph at the shared 16-point
+        // optical size. The accessible name and tooltip remain "Keyboard control".
+        unsafe { utterlane_hud_keyboard_icon(&buttons[2]) };
         let mode_button = button(mtm, &body, &target, MODE_TAG, "", "Recording mode", "mode");
         let dot_button = button(
             mtm,
@@ -806,22 +811,25 @@ impl Panel {
         } = geometry;
         self.body.setFrameSize(NSSize::new(width, height));
         let primary = height - INSET - bar / 2. - 12.;
-        for (view, x, width) in [
-            (&**self.grip, INSET, 24.),
-            (&*self.buttons[0], 36., 55.),
-            (&*self.buttons[1], 36., 55.),
-            (&*self.mode_button, 94., 70.),
+        let row = primary_row(width);
+        for (view, [x, width]) in [
+            (&**self.grip, row.grip),
+            // Icon-only keyboard control, immediately left of Record and sharing the bar height.
+            (&*self.buttons[2], row.keyboard),
+            (&*self.buttons[0], row.record),
+            (&*self.buttons[1], row.record),
+            (&*self.mode_button, row.mode),
         ] {
             view.setFrame(rect([x, primary, width, 24.]));
         }
         self.labels[ELAPSED].setFrame(rect([width - INSET - 50., primary + 3., 50., 18.]));
         self.meter_view.setFrame(rect([
-            168.,
+            row.meter,
             primary + 2.,
-            (width - 168. - INSET - 54.).max(0.),
+            (width - row.meter - INSET - 54.).max(0.),
             20.,
         ]));
-        for ((button, [x, y]), width) in self.buttons[2..].iter().zip(utilities).zip(UTILITY_WIDTHS)
+        for ((button, [x, y]), width) in self.buttons[3..].iter().zip(utilities).zip(UTILITY_WIDTHS)
         {
             button.setFrame(rect([x, y + 1., width, UTILITY_HEIGHT - 2.]));
         }
@@ -1402,11 +1410,15 @@ impl Panel {
         }
     }
 
+    /// Tab order follows the bar: grip, the icon-only keyboard control, Record/Stop, the mode menu,
+    /// then the utility band. `RefusesFirstResponder` still keeps that order passive until an
+    /// explicit Keyboard control visit.
     fn controls(&self) -> impl Iterator<Item = &HudButton> {
         std::iter::once(&**self.grip)
+            .chain(std::iter::once(&*self.buttons[2]))
             .chain(self.buttons[..2].iter().map(|button| &**button))
             .chain(std::iter::once(&*self.mode_button))
-            .chain(self.buttons[2..].iter().map(|button| &**button))
+            .chain(self.buttons[3..].iter().map(|button| &**button))
     }
 
     fn leave_keyboard(&self, return_focus: bool, reshow: bool) {

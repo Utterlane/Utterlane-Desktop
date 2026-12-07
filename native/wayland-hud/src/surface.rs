@@ -28,12 +28,12 @@ const NAMESPACE: &str = "utterlane-hud";
 const DOT: f32 = 28.;
 const ROW: f32 = 40.;
 const MIN_WIDTH: f32 = 260.;
-const CONTROLS: [(&str, Command); 5] = [
+// The keyboard control is an icon beside Record, so the right-hand strip holds only these four.
+const CONTROLS: [(&str, Command); 4] = [
     ("Recents", Command::Recents),
     ("Settings", Command::Settings),
     ("Show", Command::Restore),
     ("Hide", Command::Hide),
-    ("Keyboard control", Command::KeyboardEnter),
 ];
 
 #[to_exwlshell_message]
@@ -76,6 +76,7 @@ struct Edges(i8, i8);
 enum Hit {
     Capture,
     Grip,
+    Keyboard,
     Edge(Edges),
     Action(usize),
     Scale(bool),
@@ -520,11 +521,14 @@ impl App {
         if point.y > self.full().height {
             return None;
         }
-        let (grip, capture, tools) = columns(width, zoom);
+        let (grip, keyboard, capture, tools) = columns(width, zoom);
         if point.x < grip {
             return Some(Hit::Grip);
         }
-        if point.x < grip + capture {
+        if point.x < grip + keyboard {
+            return Some(Hit::Keyboard);
+        }
+        if point.x < grip + keyboard + capture {
             return Some(Hit::Capture);
         }
         CONTROLS.iter().enumerate().find_map(|(index, _)| {
@@ -538,8 +542,8 @@ impl App {
             return 0;
         }
         let width = self.extent.width as f32;
-        let (grip, capture, tools) = columns(width, self.zoom());
-        (width - grip - capture - tools - 8. * self.zoom()).max(0.) as u32
+        let (grip, keyboard, capture, tools) = columns(width, self.zoom());
+        (width - grip - keyboard - capture - tools - 8. * self.zoom()).max(0.) as u32
     }
 
     fn pressed(&mut self, owner: Pointer, point: Point, now: Instant) {
@@ -629,6 +633,7 @@ impl App {
                     Command::Stop
                 }
             }
+            Hit::Keyboard => Command::KeyboardEnter,
             Hit::Action(index) => CONTROLS.get(index)?.1,
             Hit::Scale(increase) => Command::StepScale(increase),
             _ => return None,
@@ -649,7 +654,7 @@ impl App {
         if self.host.view(0).keyboard != Keyboard::Focused {
             return true;
         }
-        let count = if self.menu { 2 } else { CONTROLS.len() + 2 };
+        let count = if self.menu { 2 } else { CONTROLS.len() + 3 };
         match key.as_ref() {
             Key::Named(Named::Escape) if self.menu => {
                 self.menu = false;
@@ -673,8 +678,9 @@ impl App {
                 } else {
                     match self.focus {
                         0 => Hit::Grip,
-                        1 => Hit::Capture,
-                        index => Hit::Action(index - 2),
+                        1 => Hit::Keyboard,
+                        2 => Hit::Capture,
+                        index => Hit::Action(index - 3),
                     }
                 };
                 return self
@@ -719,14 +725,22 @@ impl App {
     }
 }
 
-fn columns(width: f32, scale: f32) -> (f32, f32, f32) {
-    (22. * scale, 53. * scale, (width * 0.60).min(275. * scale))
+/// Left-to-right columns: move grip, keyboard icon, Record/Stop, then the utility strip.
+fn columns(width: f32, scale: f32) -> (f32, f32, f32, f32) {
+    (
+        22. * scale,
+        24. * scale,
+        53. * scale,
+        // The four remaining labels share what the old five-slot strip reserved, so the keyboard
+        // icon costs no waveform width at the 260-point minimum.
+        (width * 0.48).min(220. * scale),
+    )
 }
 
+/// The utility controls share the strip evenly now that the keyboard control has left it.
 fn tool_box(width: f32, tools: f32, index: usize) -> (f32, f32) {
-    let small = tools * 0.15;
-    let x = width - tools + small * index as f32;
-    (x, if index < 4 { small } else { tools - 4. * small })
+    let slot = tools / CONTROLS.len() as f32;
+    (width - tools + slot * index as f32, slot)
 }
 
 fn adjust(rect: Rectangle, work: Size, minimum: Size, dx: f32, dy: f32, edge: Edges) -> Rectangle {
@@ -836,7 +850,7 @@ impl canvas::Program<Message> for App {
         let shape = Path::rounded_rectangle(Point::ORIGIN, bounds.size(), (14. * zoom).into());
         frame.fill(&shape, blend);
         if reveal > 0.45 {
-            let (grip, capture, tools) = columns(bounds.width, zoom);
+            let (grip, keyboard, capture, tools) = columns(bounds.width, zoom);
             let alpha = ((reveal - 0.45) / 0.55).clamp(0., 1.);
             let ink = Color { a: alpha, ..ink };
             let label = |frame: &mut canvas::Frame, value: &str, x: f32, y: f32, color| {
@@ -851,6 +865,14 @@ impl canvas::Program<Message> for App {
             let bar = self.full().height.min(bounds.height);
             let y = (bar / 2. - 7. * zoom).max(3.);
             label(&mut frame, "⠿", 6. * zoom, y, ink);
+            // The approved 24-unit, 1.65-stroke keyboard glyph at the shared 16-unit optical size.
+            draw_keyboard(
+                &mut frame,
+                grip + (keyboard - 16. * zoom) / 2.,
+                bar / 2. - 8. * zoom,
+                16. * zoom,
+                ink,
+            );
             label(
                 &mut frame,
                 if live {
@@ -860,11 +882,11 @@ impl canvas::Program<Message> for App {
                 } else {
                     "Record"
                 },
-                grip,
+                grip + keyboard,
                 y,
                 if live { red } else { blue },
             );
-            let meter_x = grip + capture;
+            let meter_x = grip + keyboard + capture;
             let meter_width = (bounds.width - meter_x - tools - 8. * zoom).max(0.);
             frame.with_clip(
                 Rectangle {
@@ -905,21 +927,15 @@ impl canvas::Program<Message> for App {
                         width,
                         height: bar,
                     },
-                    |frame| {
-                        if index == 4 && width < 93. * zoom {
-                            label(frame, "Keyboard", 2. * zoom, y - 6. * zoom, ink);
-                            label(frame, "control", 2. * zoom, y + 6. * zoom, ink);
-                        } else {
-                            label(frame, name, 2. * zoom, y, ink);
-                        }
-                    },
+                    |frame| label(frame, name, 2. * zoom, y, ink),
                 );
             }
             if self.host.view(0).keyboard == Keyboard::Focused {
                 let (x, width) = match self.focus {
                     0 => (4. * zoom, grip - 4. * zoom),
-                    1 => (grip, capture),
-                    index => tool_box(bounds.width, tools, index - 2),
+                    1 => (grip, keyboard),
+                    2 => (grip + keyboard, capture),
+                    index => tool_box(bounds.width, tools, index - 3),
                 };
                 let path = Path::rounded_rectangle(
                     Point::new(x, 4. * zoom),
@@ -993,6 +1009,42 @@ fn draw_wave(
             Color { a: 0.45, ..color },
         );
     }
+}
+
+/// Draw the approved keyboard glyph inside a `size` box at `(x, y)`, matching the 24-unit canvas
+/// and 1.65 stroke of the shared icon set.
+fn draw_keyboard(frame: &mut canvas::Frame, x: f32, y: f32, size: f32, ink: Color) {
+    let unit = size / 24.;
+    let cap = Path::rounded_rectangle(
+        Point::new(x + 2. * unit, y + 6. * unit),
+        Size::new(20. * unit, 13. * unit),
+        (2. * unit).into(),
+    );
+    frame.stroke(
+        &cap,
+        Stroke::default()
+            .with_width(1.65 * unit)
+            .with_color(ink)
+            .with_line_join(canvas::LineJoin::Round),
+    );
+    let keys = Path::new(|builder| {
+        for key in [5., 9., 13., 17., 21.] {
+            builder.move_to(Point::new(x + key * unit, y + 10. * unit));
+            builder.line_to(Point::new(x + (key + 1.) * unit, y + 10. * unit));
+        }
+        builder.move_to(Point::new(x + 6. * unit, y + 14. * unit));
+        builder.line_to(Point::new(x + 7. * unit, y + 14. * unit));
+        builder.move_to(Point::new(x + 10. * unit, y + 14. * unit));
+        builder.line_to(Point::new(x + 17. * unit, y + 14. * unit));
+    });
+    frame.stroke(
+        &keys,
+        Stroke::default()
+            .with_width(1.65 * unit)
+            .with_color(ink)
+            .with_line_cap(canvas::LineCap::Round)
+            .with_line_join(canvas::LineJoin::Round),
+    );
 }
 
 fn draw_progress(

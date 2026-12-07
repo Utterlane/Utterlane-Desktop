@@ -39,10 +39,11 @@ fn recording_clock_uses_two_units_and_supports_days() {
 mod tests;
 
 const GRIP: &str = "floating-controls-grip";
+/// The icon-only keyboard control keeps an explicit named tab stop between the grip and Record.
+const KEYBOARD: &str = "floating-controls-keyboard";
 const SCALE_UP: &str = "floating-controls-scale-up";
 const SCALE_DOWN: &str = "floating-controls-scale-down";
 const SCALE_MENU_HEIGHT: f32 = 68.;
-const KEYBOARD_ROW_HEIGHT: f32 = 30.;
 pub(super) const FOCUS_SCOPE: &str = "floating-controls-scope";
 pub(super) const SETTINGS_ID: &str = "floating-controls-settings";
 pub(super) const RECORD_ID: &str = "floating-controls-record";
@@ -193,7 +194,7 @@ impl State {
         now >= self.linger_until
     }
     fn frame(&self, lecture: bool, preferred: f32, output: f32, collapsed: bool) -> Frame {
-        let output = output + KEYBOARD_ROW_HEIGHT;
+        // The bar carries every top-row control, so only transient output adds height below it.
         let mut scale = preferred;
         let mut size = self.bars[usize::from(lecture)];
         if let Some(work) = self.area {

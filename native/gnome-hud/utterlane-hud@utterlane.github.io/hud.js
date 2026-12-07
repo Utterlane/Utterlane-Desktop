@@ -32,9 +32,11 @@ export class Hud {
         this.root.add_child(this.panel);
 
         this.grip = this.button(this.panel, '↕', 'Move floating controls', () => this.toggleScale());
-        this.record = this.button(this.panel, '●', 'Start recording', () => this.recordAction(this.state.epoch));
-        this.keyboardButton = this.button(this.panel, 'Keyboard control', 'Keyboard control',
+        // Icon-only keyboard control between the move grip and Record. Its accessible name stays
+        // textual; the glyph is drawn rather than shipped as a theme-dependent icon.
+        this.keyboardButton = this.iconButton(this.panel, 'Keyboard control',
             () => this.state.keyboardWanted ? this.requestKeyboardLeave() : this.send('KeyboardControl', {action: 'enter'}));
+        this.record = this.button(this.panel, '●', 'Start recording', () => this.recordAction(this.state.epoch));
         this.actions = [
             this.button(this.panel, '☷', 'Recent transcripts', () => this.send('Recents')),
             this.button(this.panel, '⚙', 'Settings', () => this.send('Settings')),
@@ -108,6 +110,59 @@ export class Hud {
         return button;
     }
 
+    // A labelled St.Button cannot also hold a painted child, so the icon-only control uses an empty
+    // button with a 16-unit drawing area and keeps its accessible name and tooltip textually.
+    iconButton(parent, name, action) {
+        const glyph = new St.DrawingArea({width: 16, height: 16});
+        glyph.connect('repaint', area => this.paintKeyboard(area));
+        const button = new St.Button({child: glyph, accessible_name: name, reactive: true, can_focus: true,
+            style_class: 'utterlane-button'});
+        button.connect('clicked', () => action());
+        parent.add_child(button);
+        return button;
+    }
+
+    // The approved 24-unit, 1.65-stroke keyboard glyph, drawn at the shared 16-unit optical size.
+    paintKeyboard(area) {
+        const [width, height] = area.get_surface_size();
+        const ctx = area.get_context();
+        try {
+            // The Cairo context persists between repaint signals, so restore its transform after drawing.
+            ctx.save();
+            const scale = Math.min(width, height) / 24;
+            ctx.translate((width - 24 * scale) / 2, (height - 24 * scale) / 2);
+            ctx.scale(scale, scale);
+            ctx.setLineWidth(1.65);
+            // Cairo's ROUND cap and join values, passed numerically so the extension imports no
+            // additional GI module inside the Shell process.
+            ctx.setLineCap(1);
+            ctx.setLineJoin(1);
+            ctx.setSourceRGBA(...(this.state?.theme === 'dark' ? [0.914, 0.937, 0.988, 1] : [0.082, 0.149, 0.247, 1]));
+            ctx.beginPath();
+            ctx.moveTo(4, 6);
+            ctx.lineTo(20, 6);
+            ctx.arc(20, 8, 2, -Math.PI / 2, 0);
+            ctx.lineTo(22, 17);
+            ctx.arc(20, 17, 2, 0, Math.PI / 2);
+            ctx.lineTo(4, 19);
+            ctx.arc(4, 17, 2, Math.PI / 2, Math.PI);
+            ctx.lineTo(2, 8);
+            ctx.arc(4, 8, 2, Math.PI, 1.5 * Math.PI);
+            for (const x of [5, 9, 13, 17, 21]) {
+                ctx.moveTo(x, 10);
+                ctx.lineTo(x + 1, 10);
+            }
+            ctx.moveTo(6, 14);
+            ctx.lineTo(7, 14);
+            ctx.moveTo(10, 14);
+            ctx.lineTo(17, 14);
+            ctx.stroke();
+            ctx.restore();
+        } finally {
+            ctx.$dispose();
+        }
+    }
+
     destroy() {
         this.present(null, null);
         for (const [actor, id] of this.signals)
@@ -161,6 +216,9 @@ export class Hud {
             this.layout();
         if (frame !== oldFrame || state !== old)
             this.meter.queue_repaint();
+        // The keyboard glyph is painted with the theme ink, so a theme change needs its own repaint.
+        if (state?.theme !== old?.theme)
+            this.keyboardButton.get_child()?.queue_repaint();
     }
 
     place(actor, x, y, w, h) {
@@ -224,13 +282,15 @@ export class Hud {
         this.panel.visible = expanded;
         this.place(this.panel, 0, 0, width, height);
         this.place(this.grip, 8, 7, 27, 26);
-        this.place(this.record, 37, 7, 28, 26);
+        this.place(this.keyboardButton, 37, 7, 27, 26);
+        this.place(this.record, 66, 7, 28, 26);
         const singleRow = width >= 400;
-        const keyboardX = width - 122 - (singleRow ? 4 * 28 : 0);
-        this.place(this.keyboardButton, keyboardX, 7, 114, 26);
-        const meterWidth = Math.max(1, Math.floor(keyboardX - 72));
-        this.place(this.meter, 68, 7, meterWidth, 26);
-        this.place(this.status, 73, 10, meterWidth - 10, 20);
+        // The keyboard control no longer reserves a labelled slot beside the waveform, so the meter
+        // runs from the capture controls to the utility icons, which share the bar only when wide.
+        const meterRight = singleRow ? width - 8 - 4 * 28 - 4 : width - 8;
+        const meterWidth = Math.max(1, Math.floor(meterRight - 98));
+        this.place(this.meter, 98, 7, meterWidth, 26);
+        this.place(this.status, 103, 10, meterWidth - 10, 20);
         this.actions.forEach((action, index) => this.place(action, width - 8 - (4 - index) * 28, singleRow ? 8 : row + 1, 26, 24));
         this.place(this.detail, 12, row + 2, width - (singleRow ? 24 : 131), 22);
         let next = row + 30;
@@ -496,7 +556,7 @@ export class Hud {
         const key = event.get_key_symbol();
         const shifting = Boolean(event.get_state() & Clutter.ModifierType.SHIFT_MASK);
         if (key === Clutter.KEY_Tab || key === Clutter.KEY_ISO_Left_Tab) {
-            const order = [this.grip, this.record, this.keyboardButton, ...this.actions]
+            const order = [this.grip, this.keyboardButton, this.record, ...this.actions]
                 .filter(actor => actor.reactive);
             if (this.scaleMenu.visible)
                 order.push(...this.scaleMenu.get_children());
