@@ -54,11 +54,13 @@ The 24-unit keycap plus its 1.65 stroke renders as a 14.4×9.8 px box inside the
 | `windows_iced_smoke.py <candidate> --hud-motion` | `PASS light-hud-motion`, `PASS dark-hud-motion`. Collapse/reveal intermediates 21/21 per theme; no capture journal or speech job. |
 | `windows_hud_keyboard_focus.py <candidate>` | The new locator found the icon in both themes from the Record dot at `(155.5, 39.5)`, one 56 px slot left to `(100, 40)` at 200% scaling. The run then returned **77 UNVERIFIED** at the same pre-existing blocker as 0.29.1: this private desktop does not give the external editor foreground focus, so entry, Escape and caret return were not witnessed. |
 | GDK/Qt syntax | `hud.js` parses as an ES module; the QML files have no local parser on this host. |
+| wlroots helper | `native/wayland-hud/src/surface.rs` parses under `rustfmt`; its Linux-only `wlroots-hud` dependencies cannot be built on this host. |
 
 ## Limits
 
 - macOS AppKit: the panel, layout, Tab order and drawn glyph were changed in source but not compiled or run here; this host is Windows. The pure column maths is covered by the new `platform-actions` test, which runs on Windows.
 - GNOME Shell and KDE Plasma: the extension and QML were changed in source and their non-native test suites passed, but neither surface was installed or rendered here.
+- wlroots layer-shell helper: the canvas layout and drawn glyph were changed in source but not compiled (Linux-only dependencies) or run on a sway session.
 - Native Keyboard control entry and Escape were not witnessed: the C9 preflight still cannot obtain foreground focus on a never-selected private desktop, and this change neither causes nor fixes that environment limit. Within the widget tree, the focused-tab test proves grip → keyboard → Record and the button's activation message.
 - The narrow frames come from the shared Iced view renderer at 1×, not from a resized native window. The native captures cover 400 logical width only.
 - The native candidate is a debug build; the captures are rendering and layout evidence, not a performance or release qualification.

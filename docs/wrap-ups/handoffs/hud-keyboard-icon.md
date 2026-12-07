@@ -6,7 +6,7 @@ Repository: `C:/git/Utterlane-Desktop`, worktree `.worktrees/hud-keyboard-icon`,
 
 Scope: the maintainer-approved HUD interface change that turns the labelled Keyboard control button into an icon-only top-row control between the move grip and Record, removes the band it occupied, and records the pattern in the design kit. No capture, recognition, retention, paste or shortcut behaviour changes.
 
-Verdict: source-complete for every HUD surface. Windows Iced is verified natively in both themes and at 400 logical width, plus deterministic renders at 260. The AppKit panel, GNOME Shell extension and KDE component were changed in source but not compiled or rendered on this Windows host. Native Keyboard control entry and Escape remain blocked by the pre-existing private-desktop foreground limit.
+Verdict: source-complete for every HUD surface: Iced, AppKit, GNOME, KDE and the wlroots layer-shell helper. Windows Iced is verified natively in both themes and at 400 logical width, plus deterministic renders at 260. The AppKit panel, GNOME Shell extension, KDE component and wlroots helper were changed in source but not compiled, built or rendered on this Windows host. Native Keyboard control entry and Escape remain blocked by the pre-existing private-desktop foreground limit.
 
 ## Journeys and failures
 
@@ -18,7 +18,8 @@ Verdict: source-complete for every HUD surface. Windows Iced is verified nativel
 | K4 | Windows native ordinary click keeps focus | Click any HUD control while an external editor is focused | Editor keeps focus; only explicit Keyboard control transfers it | Not re-observed; the nonactivating window path is unchanged and the C9 preflight still cannot give the editor foreground focus on a private desktop | [manifest limits](../../qa/hud-parity/evidence/windows/2026-12-07-keyboard-icon/manifest.md) | blocked (pre-existing) |
 | K5 | AppKit panel | Build → show the HUD at 260 and 400 in both schemes | Keyboard icon left of Record, one utility band, drawn glyph at 16 points, Tab order grip → keyboard → Record | Source and column maths only; no macOS host | `primary_row` test, `panel.rs`, `display_link.m` | not run |
 | K6 | GNOME Shell and KDE Plasma | Install → render → Tab through the row | Icon left of Record, accessible name "Keyboard control", no labelled slot | Source and non-native suites only | `protocol.test.js` 13 pass, `verify.cjs` 7 pass, `package.test.py` 2 pass | not run (native) |
-| K7 | Editable global shortcut | Settings → Hotkeys → rebind Keyboard control | Same command and conflict handling as before | Unchanged command path; 68 platform-action tests pass | `cargo test --manifest-path crates/platform-actions/Cargo.toml` | pass |
+| K7 | wlroots layer-shell helper | Build on Linux → reveal on sway → Tab and click | Icon left of Record, four utility labels sharing the strip, Enter activates `KeyboardEnter` | Source only; Linux-only dependencies | `native/wayland-hud/src/surface.rs` | not run |
+| K8 | Editable global shortcut | Settings → Hotkeys → rebind Keyboard control | Same command and conflict handling as before | Unchanged command path; 68 platform-action tests pass | `cargo test --manifest-path crates/platform-actions/Cargo.toml` | pass |
 
 ## Known defects
 
@@ -28,6 +29,7 @@ None identified. The Windows Keyboard control native entry/Escape witness is not
 
 - Native macOS panel compile, layout, drawn glyph and Tab order.
 - GNOME Shell and KDE Plasma rendering, hit testing and accessibility.
+- wlroots helper compile and sway rendering.
 - A resized native HUD at 260; the narrow evidence comes from the shared Iced view renderer.
 - Native Keyboard control entry, Escape return and editor caret restoration (C9).
 
