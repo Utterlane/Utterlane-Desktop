@@ -2,7 +2,7 @@
 
 ## Verdict
 
-Implemented on `ci/windows-release-workflow`, created from `origin/main` at `eb7dbbf`. The workflow and its documentation start at commit `86f8fb2`, with the Cargo cache path follow-up at `004a9dc`; this handoff adds the evidence record. The change adds `.github/workflows/desktop-release.yml` and documents it in `docs/release-packaging.md`; no product code changes. The workflow cannot execute on GitHub until the branch is pushed and a tag or manual dispatch selects it.
+Implemented on `ci/windows-release-workflow`, created from `origin/main` at `eb7dbbf`. The workflow and its documentation start at commit `86f8fb2`, with follow-ups for portable Cargo cache paths (`004a9dc`) and checkout normalization (`a80a1b7`); this handoff adds the evidence record. The change adds `.github/workflows/desktop-release.yml` and documents it in `docs/release-packaging.md`; no product code changes. The workflow cannot execute on GitHub until the branch is pushed and a tag or manual dispatch selects it.
 
 ## What it does
 
