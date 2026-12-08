@@ -45,7 +45,10 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     env:
-      CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+      # Keep Cargo output outside the checkout so the packager's dirty-tree
+      # gate sees only source changes. The job-level env avoids depending on
+      # runner.temp, which is a step-level context.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target
     outputs:
       version: ${{ steps.version.outputs.version }}
       zip_sha256: ${{ steps.package.outputs.zip_sha256 }}
