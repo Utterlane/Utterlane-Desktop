@@ -66,5 +66,17 @@ jobs:
       - name: Test desktop
         run: cargo test --locked --manifest-path crates/desktop/Cargo.toml
 
-      - name: Check iced-app
-        run: cargo check --locked --manifest-path crates/iced-app/Cargo.toml
+      - name: Test hud-core
+        run: cargo test --locked --manifest-path crates/hud-core/Cargo.toml
+
+      - name: Test local-asr
+        run: cargo test --locked --manifest-path crates/local-asr/Cargo.toml
+
+      - name: Test platform-actions
+        run: cargo test --locked --manifest-path crates/platform-actions/Cargo.toml
+
+      - name: Test build scratch and Windows packaging fixtures
+        run: python -B -m unittest tests.test_build_scratch tests.test_package_windows
+
+      - name: Test iced-app
+        run: cargo test --locked --manifest-path crates/iced-app/Cargo.toml

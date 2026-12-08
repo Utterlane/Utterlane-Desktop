@@ -1043,7 +1043,10 @@ mod tests {
     fn pcm_timing_is_optional_and_uses_the_plain_window_mode() {
         // Quiet final windows can be longer than the 12-second ownership ceiling.
         let mut bytes = header(208_000, 16_000, 1, 0, 8);
-        bytes.extend([0; 416_000]);
+        // Build the quiet window in the heap-owned Vec. A `[0; 416_000]` temporary
+        // overflows the default 2 MiB test-thread stack in debug builds even though
+        // the production read path itself allocates no such stack buffer.
+        bytes.resize(bytes.len() + 416_000, 0);
         assert!(read_request(&mut bytes.as_slice(), 5).is_err());
         bytes.extend_from_within(..);
         let mut output = Vec::new();

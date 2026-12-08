@@ -12,8 +12,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-
-import pytest
+import tempfile
+import unittest
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -95,11 +95,6 @@ class Artifacts:
         ]
 
 
-@pytest.fixture
-def artifacts(tmp_path: Path) -> Artifacts:
-    return Artifacts(tmp_path / "artifacts")
-
-
 def run(*arguments: str, program: Path = SCRIPT) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-B", str(program), *arguments],
@@ -113,137 +108,157 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def test_complete_tree_packages_and_verifies(artifacts: Artifacts, tmp_path: Path) -> None:
-    output = tmp_path / "release"
-    result = run(*artifacts.package_arguments(output), "--zip")
-    assert result.returncode == 0, result.stderr
+class PackageTests(unittest.TestCase):
+    """Drive the real packaging script against synthetic release inputs."""
 
-    package = output / FOLDER
-    assert package.is_dir()
-    manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == VERSION
-    assert manifest["source_commit"] == COMMIT
-    assert manifest["source_url"] == SOURCE_URL
-    assert manifest["package"] == FOLDER
+    def setUp(self) -> None:
+        workspace = tempfile.TemporaryDirectory(prefix="utterlane-package-fixture-")
+        self.addCleanup(workspace.cleanup)
+        self.tmp_path = Path(workspace.name).resolve()
+        self.artifacts = Artifacts(self.tmp_path / "artifacts")
 
-    expected = set(REQUIRED) | {"NOTICE", "README.txt"} | PACKAGE_NOTICE_SET
-    assert {entry["path"] for entry in manifest["files"]} == expected
-    for entry in manifest["files"]:
-        path = package / entry["path"]
-        assert path.is_file()
-        assert entry["bytes"] == path.stat().st_size
-        assert entry["sha256"] == digest(path)
+    def test_complete_tree_packages_and_verifies(self) -> None:
+        output = self.tmp_path / "release"
+        result = run(*self.artifacts.package_arguments(output), "--zip")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
-    assert (package / "LICENSE").read_bytes() == (REPOSITORY / "licenses" / "GPL-3.0-only.txt").read_bytes()
-    assert (package / "licenses" / "FFmpeg-LGPL-3.0.txt").read_bytes() == (REPOSITORY / "native" / "audio-codec" / "licenses" / "FFmpeg-LGPL-3.0.txt").read_bytes()
-    assert (package / "licenses" / "FFmpeg-THIRD-PARTY-NOTICES.txt").is_file()
-    source_record = (package / "licenses" / "FFmpeg-SOURCE.txt").read_text(encoding="utf-8")
-    assert "f20d214787c8032f8f5427e88363e4dec0eb9d41307f34c016a1c76ac466a8fe" in source_record
-    assert f"{PACKAGER.CODEC_EXE_NAME}: {artifacts.codec.stat().st_size} bytes, SHA-256 {digest(artifacts.codec)}" in source_record
-    assert "GPL-3.0-only" in (package / "NOTICE").read_text(encoding="utf-8")
-    assert "LGPL v3" in (package / "NOTICE").read_text(encoding="utf-8")
-    assert f"{SOURCE_URL}/tree/{COMMIT}" in (package / "README.txt").read_text(encoding="utf-8")
+        package = output / FOLDER
+        self.assertTrue(package.is_dir())
+        manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], VERSION)
+        self.assertEqual(manifest["source_commit"], COMMIT)
+        self.assertEqual(manifest["source_url"], SOURCE_URL)
+        self.assertEqual(manifest["package"], FOLDER)
 
-    archive = output / f"{FOLDER}.zip"
-    assert archive.is_file()
-    printed = [line.split("ZIP SHA-256:", 1)[1].strip() for line in result.stdout.splitlines() if "ZIP SHA-256:" in line]
-    assert printed == [digest(archive)]
+        expected = set(REQUIRED) | {"NOTICE", "README.txt"} | PACKAGE_NOTICE_SET
+        self.assertEqual({entry["path"] for entry in manifest["files"]}, expected)
+        for entry in manifest["files"]:
+            path = package / entry["path"]
+            self.assertTrue(path.is_file())
+            self.assertEqual(entry["bytes"], path.stat().st_size)
+            self.assertEqual(entry["sha256"], digest(path))
 
-    verified = run("--verify-only", str(package))
-    assert verified.returncode == 0, verified.stderr
-    assert "Verified" in verified.stdout
+        self.assertEqual(
+            (package / "LICENSE").read_bytes(),
+            (REPOSITORY / "licenses" / "GPL-3.0-only.txt").read_bytes(),
+        )
+        self.assertEqual(
+            (package / "licenses" / "FFmpeg-LGPL-3.0.txt").read_bytes(),
+            (REPOSITORY / "native" / "audio-codec" / "licenses" / "FFmpeg-LGPL-3.0.txt").read_bytes(),
+        )
+        self.assertTrue((package / "licenses" / "FFmpeg-THIRD-PARTY-NOTICES.txt").is_file())
+        source_record = (package / "licenses" / "FFmpeg-SOURCE.txt").read_text(encoding="utf-8")
+        self.assertIn("f20d214787c8032f8f5427e88363e4dec0eb9d41307f34c016a1c76ac466a8fe", source_record)
+        self.assertIn(
+            f"{PACKAGER.CODEC_EXE_NAME}: {self.artifacts.codec.stat().st_size} bytes, SHA-256 {digest(self.artifacts.codec)}",
+            source_record,
+        )
+        self.assertIn("GPL-3.0-only", (package / "NOTICE").read_text(encoding="utf-8"))
+        self.assertIn("LGPL v3", (package / "NOTICE").read_text(encoding="utf-8"))
+        self.assertIn(f"{SOURCE_URL}/tree/{COMMIT}", (package / "README.txt").read_text(encoding="utf-8"))
+
+        archive = output / f"{FOLDER}.zip"
+        self.assertTrue(archive.is_file())
+        printed = [line.split("ZIP SHA-256:", 1)[1].strip() for line in result.stdout.splitlines() if "ZIP SHA-256:" in line]
+        self.assertEqual(printed, [digest(archive)])
+
+        verified = run("--verify-only", str(package))
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        self.assertIn("Verified", verified.stdout)
+
+    def test_each_missing_required_file_refuses_without_package(self) -> None:
+        for index, relative in enumerate(sorted(REQUIRED)):
+            with self.subTest(relative=relative):
+                case = self.tmp_path / f"required-{index}"
+                artifacts = Artifacts(case / "artifacts")
+                artifacts.by_relative_path(relative).unlink()
+                output = case / "release"
+
+                result = run(*artifacts.package_arguments(output))
+
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(relative, result.stderr)
+                self.assertIn("Preflight failed; no package was written.", result.stderr)
+                self.assertFalse((output / FOLDER).exists())
+                self.assertFalse(output.exists())
+
+    def test_each_missing_repository_notice_or_source_file_refuses(self) -> None:
+        """Every GPL, FFmpeg licence, notice, source-record and inventory file is a required input."""
+        for index, relative in enumerate(sorted(relative for relative, _source, _destination in REPOSITORY_FILES)):
+            with self.subTest(relative=relative):
+                case = self.tmp_path / f"repository-{index}"
+                isolated = case / "isolated-repository"
+                (isolated / "scripts").mkdir(parents=True)
+                copied = isolated / "scripts" / "package_windows.py"
+                shutil.copy2(SCRIPT, copied)
+                destination = ""
+                for repository_relative, source, package_destination in REPOSITORY_FILES:
+                    if repository_relative == relative:
+                        destination = package_destination
+                        continue
+                    target = isolated / repository_relative
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, target)
+                artifacts = Artifacts(case / "artifacts")
+                output = case / "release"
+
+                result = run(*artifacts.package_arguments(output), program=copied)
+
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"{destination}: missing", result.stderr)
+                self.assertIn("Preflight failed; no package was written.", result.stderr)
+                self.assertFalse(output.exists())
+
+    def test_verify_only_reports_hash_mismatch(self) -> None:
+        output = self.tmp_path / "release"
+        self.assertEqual(run(*self.artifacts.package_arguments(output)).returncode, 0)
+        package = output / FOLDER
+
+        target = package / "crispasr" / "ggml.dll"
+        changed = bytearray(target.read_bytes())
+        changed[0] ^= 0xFF
+        target.write_bytes(changed)
+
+        result = run("--verify-only", str(package))
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("crispasr/ggml.dll", result.stderr)
+        self.assertIn("SHA-256 mismatch", result.stderr)
+
+    def test_verify_only_reports_size_mismatch(self) -> None:
+        output = self.tmp_path / "release"
+        self.assertEqual(run(*self.artifacts.package_arguments(output)).returncode, 0)
+        package = output / FOLDER
+
+        (package / "utterlane.exe").write_bytes(b"MZ")
+
+        result = run("--verify-only", str(package))
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("utterlane.exe: size mismatch", result.stderr)
+
+    def test_verify_only_rejects_unlisted_file(self) -> None:
+        output = self.tmp_path / "release"
+        self.assertEqual(run(*self.artifacts.package_arguments(output)).returncode, 0)
+        package = output / FOLDER
+
+        (package / "stray-debug.dll").write_bytes(b"not part of the release")
+
+        result = run("--verify-only", str(package))
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("stray-debug.dll: unexpected file", result.stderr)
+
+    def test_existing_package_is_never_overwritten(self) -> None:
+        output = self.tmp_path / "release"
+        arguments = self.artifacts.package_arguments(output)
+        self.assertEqual(run(*arguments).returncode, 0)
+
+        result = run(*arguments)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("already exists", result.stderr)
 
 
-@pytest.mark.parametrize("relative", sorted(REQUIRED))
-def test_each_missing_required_file_refuses_without_package(artifacts: Artifacts, tmp_path: Path, relative: str) -> None:
-    artifacts.by_relative_path(relative).unlink()
-    output = tmp_path / "release"
-
-    result = run(*artifacts.package_arguments(output))
-
-    assert result.returncode == 1
-    assert relative in result.stderr
-    assert "Preflight failed; no package was written." in result.stderr
-    assert not (output / FOLDER).exists()
-    assert not output.exists()
-
-
-@pytest.mark.parametrize("relative", sorted(relative for relative, _source, _destination in REPOSITORY_FILES))
-def test_each_missing_repository_notice_or_source_file_refuses(
-    artifacts: Artifacts, tmp_path: Path, relative: str
-) -> None:
-    """Every GPL, FFmpeg licence, notice, source-record and inventory file is a required input."""
-    isolated = tmp_path / "isolated-repository"
-    (isolated / "scripts").mkdir(parents=True)
-    copied = isolated / "scripts" / "package_windows.py"
-    shutil.copy2(SCRIPT, copied)
-    destination = ""
-    for repository_relative, source, package_destination in REPOSITORY_FILES:
-        if repository_relative == relative:
-            destination = package_destination
-            continue
-        target = isolated / repository_relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
-    output = tmp_path / "release"
-
-    result = run(*artifacts.package_arguments(output), program=copied)
-
-    assert result.returncode == 1
-    assert f"{destination}: missing" in result.stderr
-    assert "Preflight failed; no package was written." in result.stderr
-    assert not output.exists()
-
-
-def test_verify_only_reports_hash_mismatch(artifacts: Artifacts, tmp_path: Path) -> None:
-    output = tmp_path / "release"
-    assert run(*artifacts.package_arguments(output)).returncode == 0
-    package = output / FOLDER
-
-    target = package / "crispasr" / "ggml.dll"
-    changed = bytearray(target.read_bytes())
-    changed[0] ^= 0xFF
-    target.write_bytes(changed)
-
-    result = run("--verify-only", str(package))
-
-    assert result.returncode == 1
-    assert "crispasr/ggml.dll" in result.stderr
-    assert "SHA-256 mismatch" in result.stderr
-
-
-def test_verify_only_reports_size_mismatch(artifacts: Artifacts, tmp_path: Path) -> None:
-    output = tmp_path / "release"
-    assert run(*artifacts.package_arguments(output)).returncode == 0
-    package = output / FOLDER
-
-    (package / "utterlane.exe").write_bytes(b"MZ")
-
-    result = run("--verify-only", str(package))
-
-    assert result.returncode == 1
-    assert "utterlane.exe: size mismatch" in result.stderr
-
-
-def test_verify_only_rejects_unlisted_file(artifacts: Artifacts, tmp_path: Path) -> None:
-    output = tmp_path / "release"
-    assert run(*artifacts.package_arguments(output)).returncode == 0
-    package = output / FOLDER
-
-    (package / "stray-debug.dll").write_bytes(b"not part of the release")
-
-    result = run("--verify-only", str(package))
-
-    assert result.returncode == 1
-    assert "stray-debug.dll: unexpected file" in result.stderr
-
-
-def test_existing_package_is_never_overwritten(artifacts: Artifacts, tmp_path: Path) -> None:
-    output = tmp_path / "release"
-    arguments = artifacts.package_arguments(output)
-    assert run(*arguments).returncode == 0
-
-    result = run(*arguments)
-
-    assert result.returncode == 1
-    assert "already exists" in result.stderr
+if __name__ == "__main__":
+    unittest.main()
