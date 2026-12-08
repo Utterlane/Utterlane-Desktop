@@ -80,11 +80,42 @@ jobs:
 
       # Temporary diagnostic for the windows-latest access violation. The full
       # suite passes serially and each top-level module passes in parallel, but the
-      # combined parallel suite aborts. Disable output capture so the last-started
-      # tests are visible if the process aborts. The normal gate still runs below.
-      - name: Diagnose iced-app parallel
-        continue-on-error: true
-        run: cargo test --locked --manifest-path crates/iced-app/Cargo.toml -- --nocapture
+      # combined parallel suite aborts. Capture a WER dump from the exact failing
+      # gate; libtest names each test thread after its test, so the dump identifies
+      # the faulting test. The normal gate itself remains unchanged.
+      - name: Enable iced-app crash dumps
+        shell: pwsh
+        run: |
+          $dumpDir = Join-Path $env:RUNNER_TEMP "iced-dumps"
+          New-Item -ItemType Directory -Force $dumpDir | Out-Null
+          $key = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps"
+          try {
+            New-Item -Path $key -Force | Out-Null
+            Set-ItemProperty -Path $key -Name DumpFolder -Value $dumpDir
+            Set-ItemProperty -Path $key -Name DumpType -Value 2
+            Write-Host "WER dumps enabled at $dumpDir"
+          } catch {
+            Write-Host "Could not enable WER dumps: $_"
+          }
 
       - name: Test iced-app
         run: cargo test --locked --manifest-path crates/iced-app/Cargo.toml
+
+      - name: Report iced-app crash thread
+        if: always()
+        shell: pwsh
+        run: |
+          $dumpDir = Join-Path $env:RUNNER_TEMP "iced-dumps"
+          $deadline = (Get-Date).AddSeconds(30)
+          while ((Get-Date) -lt $deadline -and -not (Get-ChildItem $dumpDir -Filter *.dmp -ErrorAction SilentlyContinue)) {
+            Start-Sleep -Seconds 1
+          }
+          $dumps = @(Get-ChildItem $dumpDir -Filter *.dmp -ErrorAction SilentlyContinue)
+          if ($dumps.Count -eq 0) {
+            Write-Host "No WER dump was produced."
+            exit 0
+          }
+          foreach ($dump in $dumps) {
+            Write-Host "Found dump: $($dump.FullName) ($($dump.Length) bytes)"
+            python -B scripts/minidump_thread_names.py $dump.FullName
+          }
