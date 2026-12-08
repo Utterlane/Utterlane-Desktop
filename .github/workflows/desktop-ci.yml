@@ -78,5 +78,12 @@ jobs:
       - name: Test build scratch and Windows packaging fixtures
         run: python -B -m unittest tests.test_build_scratch tests.test_package_windows
 
+      # Temporary diagnostic for the windows-latest access violation. Running one
+      # test thread with output capture disabled makes the last-started test visible
+      # in the log if the process aborts. The normal parallel gate still runs below.
+      - name: Diagnose iced-app serial
+        continue-on-error: true
+        run: cargo test --locked --manifest-path crates/iced-app/Cargo.toml -- --test-threads=1 --nocapture
+
       - name: Test iced-app
         run: cargo test --locked --manifest-path crates/iced-app/Cargo.toml
