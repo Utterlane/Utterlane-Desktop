@@ -21,11 +21,11 @@ Publication is a separate opt-in gate. The `publish` job runs only when the ref 
 | ID / scope | Start to action | Expected | Observed | Status |
 | --- | --- | --- | --- | --- |
 | W1 YAML | Parse `.github/workflows/desktop-release.yml` with PyYAML 6.0.3 | Valid mapping, both triggers, two jobs | Parsed; `push.tags` is `v*`; `workflow_dispatch` present; `build` and `publish` present | pass |
-| W2 shell syntax | Parse all workflow `run` blocks | No shell syntax errors | 18 PowerShell blocks: 0 parser errors; 5 Bash blocks: 0 `bash -n` errors | pass |
+| W2 shell syntax | Parse all workflow `run` blocks | No shell syntax errors | 19 PowerShell blocks: 0 parser errors; 5 Bash blocks: 0 `bash -n` errors | pass |
 | W3 action pins | Inspect every `uses:` | Full 40-hex SHA, no floating tag | `actions/checkout@d23441a...`, `actions/cache@caa2961...`, `actions/upload-artifact@cf430e0...`, `actions/download-artifact@9000827...` | pass |
 | W4 version derivation | Run the exact version step for three cases | Tag match succeeds; mismatch fails; branch uses Cargo version | `v0.31.0` gives 0.31.0; `v0.30.0` fails against 0.31.0; branch gives 0.31.0 | pass |
 | W5 publish matrix | Evaluate the parsed publish condition | Publish only for tag plus exactly `true` | tag/false, tag/unset, branch/true and branch/unset are false; tag/true is true | pass |
-| W6 packaging suite | `python -m pytest -q tests/test_package_windows.py` | Existing packager tests pass | 32 passed in 9.97 s | pass |
+| W6 packaging suite | `python -m pytest -q tests/test_package_windows.py` | Existing packager tests pass | 32 passed in 8.71 s | pass |
 | W7 accepted package | `package_windows.py --verify-only` on the published 0.31.0 folder | All 29 manifest entries verify | Verified 29 files (176.7 MiB), version 0.31.0, source a5ef0af | pass |
 | W8 package reproduction | Repackage the accepted 0.31.0 inputs with the documented command | Same file set and content hashes as the 0.31.0 manifest | 29/29 entries, 0 size or SHA-256 mismatches; NOTICE, README.txt and licenses/FFmpeg-SOURCE.txt byte-identical; 30 ZIP entries with identical names; ZIP 77,046,261 bytes; SHA-256 `221dac5c9060050d863f5ea6dd4f3c90a4fadada40dc0eea16ee00e6a49a6f6b` | pass |
 | W9 ZIP round trip | Extract the reproduced ZIP and run `--verify-only` | Extracted folder verifies and has the same 30 files | Verified 29 manifest entries; 30 folder files and 30 ZIP files, identical lists | pass |
