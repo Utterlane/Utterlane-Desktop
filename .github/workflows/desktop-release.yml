@@ -70,9 +70,9 @@ jobs:
           # Registry download cache only. Do not restore target/ across commits:
           # a shared target can return stale artifacts (see COMMON_PITFALLS.md).
           path: |
-            ${{ env.USERPROFILE }}/.cargo/registry/index
-            ${{ env.USERPROFILE }}/.cargo/registry/cache
-            ${{ env.USERPROFILE }}/.cargo/git/db
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
           key: ${{ runner.os }}-cargo-1.100.1-${{ hashFiles('crates/**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-1.100.1-
