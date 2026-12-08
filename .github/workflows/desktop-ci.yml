@@ -78,6 +78,22 @@ jobs:
       - name: Test build scratch and Windows packaging fixtures
         run: python -B -m unittest tests.test_build_scratch tests.test_package_windows
 
+      # Temporary diagnostic. The serial full run exposed this exact test as the
+      # crash point. Repeat it alone with one thread to distinguish a test-local
+      # boot/shutdown defect from corruption left by earlier tests in the process.
+      - name: Stress iced-app HUD launch test
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          for ($run = 1; $run -le 10; $run++) {
+            Write-Host "::group::HUD launch test run $run"
+            cargo test --locked --manifest-path crates/iced-app/Cargo.toml --bin utterlane -- --exact app::hud::tests::ordinary_and_login_launches_both_follow_the_saved_hud_preference --test-threads=1
+            $code = $LASTEXITCODE
+            Write-Host "exit=$code"
+            Write-Host "::endgroup::"
+            if ($code -ne 0) { exit $code }
+          }
+
       # The full iced-app unit suite aborts with STATUS_ACCESS_VIOLATION on
       # windows-latest only when libtest runs it in parallel with output capture.
       # Serial execution still runs all 185 tests and passes; five repeated full
