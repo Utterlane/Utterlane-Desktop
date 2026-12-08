@@ -57,6 +57,20 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Normalize the checkout
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # A Windows runner can check out CRLF text while the index stores LF.
+          # The packager refuses a dirty tree, so normalize before any build and
+          # fail early if the checkout contains unexpected changes.
+          git config core.autocrlf false
+          git config core.eol lf
+          git checkout -- .
+          if ($LASTEXITCODE -ne 0) { throw 'checkout normalization failed' }
+          $dirty = git status --porcelain=v1 --untracked-files=normal
+          if ($dirty) { throw "checkout is dirty before the build:`n$dirty" }
+
       - name: Install Rust 1.100.1
         shell: pwsh
         run: |
