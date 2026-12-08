@@ -76,6 +76,26 @@ python scripts/package_windows.py --verify-only <release-output>/Utterlane-Deskt
 
 Verification checks every manifest entry for presence, byte size and SHA-256, and rejects files that are not listed in the manifest. It does not modify the folder. A release is not qualified merely because assembly succeeded: run this check on the exact folder or extracted ZIP that will be published.
 
+## Automated Windows release workflow
+
+[`.github/workflows/desktop-release.yml`](../.github/workflows/desktop-release.yml) automates the procedure above for a version tag and for a manual dispatch. It does not replace the licensing or acceptance gates; it runs the same packager and verifies the exact folder and ZIP.
+
+| Event | Ref | Build and package | Upload workflow artifact | Attach to a GitHub release |
+| --- | --- | --- | --- | --- |
+| Push of a `v*` tag | Tag | Yes | Yes | Only when `UTTERLANE_DESKTOP_RELEASE` is exactly `true` |
+| Manual dispatch | Tag | Yes | Yes | Only when `UTTERLANE_DESKTOP_RELEASE` is exactly `true` |
+| Manual dispatch | Branch | Yes | Yes | Never |
+
+The product release version comes from `crates/desktop/Cargo.toml`, not from `crates/iced-app/Cargo.toml`; the 0.31.0 release paired a 0.31.0 desktop product with a 0.34.0 UI crate. A tag run also requires the tag to be exactly `v` followed by that version, so a mismatched tag fails before anything is packaged. A manual dispatch from a branch uses the version in the checkout.
+
+The workflow runs the existing Windows CI gates before packaging: `capture-store`, `audio-input`, `desktop` and the `iced-app` check. It then builds the release `utterlane.exe`, the resident `utterlane-speech-worker.exe`, the pinned FFmpeg codec worker, the pinned CrispASR engine and the incremental speaker worker. The FFmpeg URL, byte size and four DLL hashes come from [`native/audio-codec/ffmpeg-windows-x64.toml`](../native/audio-codec/ffmpeg-windows-x64.toml). The CrispASR source and `ggml` revisions are the Desktop pins recorded in [`native/speaker-stream/README.md`](../native/speaker-stream/README.md); update the workflow, the README and this page together when the engine pin changes.
+
+Packaging uses the same `scripts/package_windows.py` invocation documented above, then runs `--verify-only` twice: once on the assembled folder and once on the folder extracted from the ZIP. The workflow records the manifest entry count, package bytes, ZIP bytes and ZIP SHA-256 in the run summary and uploads the ZIP as a workflow artifact with 30-day retention. The Cargo cache contains only the registry download cache, never a shared `target/` directory.
+
+The 0.31.0 ZIP had 29 entries in `manifest.json` and therefore 30 ZIP entries including `manifest.json` itself; the release note's "29 files" counts manifest entries. Use the manifest, not the prose count, when comparing a package.
+
+Publication is a separate opt-in gate. Create the release for the tag yourself (a draft release is valid), then set the repository variable `UTTERLANE_DESKTOP_RELEASE` to exactly `true` and run the workflow for that tag. The publish job confirms that the release exists, uploads the ZIP with `gh release upload --clobber`, and checks the asset size and API-reported SHA-256 digest. A rerun replaces the same-named asset on that release. It does not create or move tags, create a release, or change a draft or prerelease to published. It also does not sign binaries, qualify model-dependent recognition, run the speaker worker's model-dependent protocol test, or launch the package from a clean directory; those remain the manual release gates described above and in the handoff record. The codec worker's checked-in protocol and source-manifest tests do run in the build job before the worker enters the package.
+
 ## Failure reporting
 
 All missing or unusable inputs are reported together, for example:
