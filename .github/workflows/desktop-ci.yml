@@ -78,28 +78,31 @@ jobs:
       - name: Test build scratch and Windows packaging fixtures
         run: python -B -m unittest tests.test_build_scratch tests.test_package_windows
 
-      # Temporary diagnostic. The serial full run exposed this exact test as the
-      # crash point. Repeat it alone with one thread to distinguish a test-local
-      # boot/shutdown defect from corruption left by earlier tests in the process.
-      - name: Stress iced-app HUD launch test
-        continue-on-error: true
+      # The iced-app suite boots the real app runtime. On windows-latest a later
+      # App::boot in the same process can abort with STATUS_ACCESS_VIOLATION even
+      # when every test passes alone; the exact crash point,
+      # app::hud::tests::ordinary_and_login_launches_both_follow_the_saved_hud_preference,
+      # passed 10/10 alone. Run each test in its own process so all 185 tests still
+      # run without inheriting process-global runtime state. Remove this isolation
+      # once repeated App::boot in one process is proven safe on windows-latest;
+      # verify with the single-process suite and record the run.
+      - name: Test iced-app
         shell: pwsh
         run: |
-          for ($run = 1; $run -le 10; $run++) {
-            Write-Host "::group::HUD launch test run $run"
-            cargo test --locked --manifest-path crates/iced-app/Cargo.toml --bin utterlane -- --exact app::hud::tests::ordinary_and_login_launches_both_follow_the_saved_hud_preference --test-threads=1
-            $code = $LASTEXITCODE
-            Write-Host "exit=$code"
-            Write-Host "::endgroup::"
-            if ($code -ne 0) { exit $code }
+          $tests = @(
+            cargo test --locked --manifest-path crates/iced-app/Cargo.toml --bin utterlane -- --list 2>&1 |
+              ForEach-Object { if ($_ -match '^(.+): test$') { $Matches[1] } }
+          )
+          if ($tests.Count -eq 0) { throw "No iced-app tests were discovered." }
+          $failed = 0
+          foreach ($test in $tests) {
+            $output = cargo test --locked --manifest-path crates/iced-app/Cargo.toml --bin utterlane -- --exact $test --test-threads=1 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "FAILED: $test"
+              $output | Write-Host
+              $failed++
+              break
+            }
           }
-
-      # The full iced-app unit suite aborts with STATUS_ACCESS_VIOLATION on
-      # windows-latest only when libtest runs it in parallel with output capture.
-      # Serial execution still runs all 185 tests and passes; five repeated full
-      # parallel runs with --nocapture and every top-level module with capture also
-      # pass. Run serially until a test-level lock or upstream fix makes the full
-      # parallel captured suite pass on the runner. This is an environment gate,
-      # not a skip, and it does not change the other suites.
-      - name: Test iced-app
-        run: cargo test --locked --manifest-path crates/iced-app/Cargo.toml -- --test-threads=1
+          Write-Host "Ran $($tests.Count) iced-app test cases in separate processes; failures: $failed"
+          if ($failed -gt 0) { exit 1 }
