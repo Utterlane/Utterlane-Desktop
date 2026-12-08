@@ -111,3 +111,11 @@ Iced 0.14's keyed column can hand a newly inserted notice the tree state of the 
 **Prevent recurrence.** Never execute or redistribute a flagged binary. Identify it by exact path and SHA-256. Rebuild from source in a fresh target directory. Do not disable the antivirus. If a trusted build output is quarantined, ask the maintainer to add a narrow exclusion or restore it, and record the decision. Check quarantine and file locks before deleting a target or treating a missing artifact as a source failure. Keep build targets outside source and use the [batch wrapper](docs/build-scratch.md).
 
 **Verify.** Hash the artifact, confirm the same source build produces it, and confirm a fresh target build succeeds with the antivirus enabled.
+
+## The full iced-app unit suite can abort in parallel on Windows CI
+
+**Symptoms.** On `windows-latest`, `cargo test --locked --manifest-path crates/iced-app/Cargo.toml` exited 1 with `STATUS_ACCESS_VIOLATION` (`0xc0000005`) after 22 of 185 tests. The harness did not print the failing test. The same suite passed 184/0/1 locally, passed serially with `--test-threads=1`, passed five repeated full parallel runs with `--nocapture`, and passed each top-level module in parallel with output capture. Only the combined parallel captured suite aborted. A Windows Error Reporting local-dump configuration did not produce a dump on the runner.
+
+**Cause and limits.** The evidence points to a cross-module parallel interaction in the headless renderer/font stack or libtest's captured parallel runner, not to a named assertion. The exact test remains unidentified because the process aborts before libtest flushes the test name and no runner dump was available.
+
+**Prevent recurrence.** Keep the iced-app gate at `--test-threads=1` on Windows CI; all tests still run, and the suite takes only a few seconds. Do not add a test skip or relax the other suites. Remove the serial gate only after a test-level serialization lock or an upstream Iced/libtest fix makes the full parallel captured suite pass on `windows-latest`; verify that with the exact CI command and record the run. Do not use `--nocapture` as the permanent gate unless repeated CI runs confirm it; serial execution is the stronger isolation.
