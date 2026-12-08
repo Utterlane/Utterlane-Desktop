@@ -2,7 +2,7 @@
 
 ## Verdict
 
-Implemented on `ci/windows-release-workflow`, created from `origin/main` at `eb7dbbf`. The change adds `.github/workflows/desktop-release.yml` and documents it in `docs/release-packaging.md`; no product code changes. The workflow cannot execute on GitHub until the branch is pushed and a tag or manual dispatch selects it.
+Implemented on `ci/windows-release-workflow`, created from `origin/main` at `eb7dbbf`. The workflow and its documentation are in commit `86f8fb2`; this handoff adds the evidence record. The change adds `.github/workflows/desktop-release.yml` and documents it in `docs/release-packaging.md`; no product code changes. The workflow cannot execute on GitHub until the branch is pushed and a tag or manual dispatch selects it.
 
 ## What it does
 
