@@ -10,6 +10,14 @@ controller-test-fixtures = []
 speaker-cli-oracle = []
 workspace-ui = []
 
+# This file is included as a unit-test module from src/live/owned_live.rs so it can
+# drive the private owned-window scheduler. Declaring it here with `test = false`
+# prevents Cargo from also auto-discovering it as a separate integration-test crate.
+[[test]]
+name = "live_label_single_pass"
+path = "tests/live_label_single_pass.rs"
+test = false
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
