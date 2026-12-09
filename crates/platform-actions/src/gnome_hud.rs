@@ -207,6 +207,9 @@ pub struct Snapshot {
     pub eta: Option<u32>,
     pub keyboard_wanted: bool,
     pub keyboard_serial: u64,
+    /// Monotonic explicit-show counter. The GNOME Shell chrome actor raises itself
+    /// above its siblings whenever this changes; other renderers may ignore it.
+    pub raise: u64,
 }
 
 impl Default for Snapshot {
@@ -234,6 +237,7 @@ impl Default for Snapshot {
             eta: None,
             keyboard_wanted: false,
             keyboard_serial: 0,
+            raise: 0,
         }
     }
 }
@@ -498,6 +502,7 @@ impl Endpoint {
         state.instance.clone_from(&prior.instance);
         state.revision = prior.revision;
         state.generation = prior.generation;
+        state.raise = state.raise.max(prior.raise);
         if state.take != prior.take
             || state.finishing != prior.finishing
             || state.mode != prior.mode

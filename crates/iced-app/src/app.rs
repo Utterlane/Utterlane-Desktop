@@ -611,6 +611,7 @@ pub enum Message {
     #[cfg(any(windows, target_os = "linux"))]
     HudRecentsAnchor(window::Id, Option<PointerAnchor>),
     HudEvent(window::Id, hud::Event),
+    HudEnsure(window::Id, Result<platform_actions::HudEnsure, String>),
     HideHud,
     HudShown(window::Id, Result<(), String>),
     #[cfg(target_os = "linux")]
@@ -942,6 +943,9 @@ pub struct App {
     main_hidden: bool,
     hud: Option<window::Id>,
     hud_state: hud::State,
+    /// Set only after an explicit ensure fails. The next Closed event recreates
+    /// the HUD once with the same preserved state and live take.
+    hud_recreate: Option<window::Id>,
     capture_generation: Option<u32>,
     recording_started: Option<Instant>,
     discard_confirmation: discard::Confirmation,
@@ -1280,6 +1284,7 @@ impl App {
                 main_hidden: !options.show_workspace(options.tray),
                 hud: None,
                 hud_state: hud::State::default(),
+                hud_recreate: None,
                 capture_generation: None,
                 recording_started: None,
                 discard_confirmation: discard::Confirmation::default(),
@@ -1653,7 +1658,15 @@ impl App {
             );
         }
         let scale = self.prefs.hud_scale();
-        let (size,position) = self.hud_state.initial_window(self.workspace.mode == "Lecture",scale);
+        let mut output = if self.hud_has_output() {
+            self.hud_state.output.max(24.)
+        } else {
+            0.
+        };
+        if self.hud_state.scale_menu {
+            output += hud::SCALE_MENU_HEIGHT;
+        }
+        let (size,position) = self.hud_state.initial_window(self.workspace.mode == "Lecture",scale,output);
         self.hud_state.reopen();
         let (id, open) = window::open(window::Settings {
             size,
@@ -1670,7 +1683,7 @@ impl App {
         open.then(move |_| {
             window::run(id, |w| {
                 platform_actions::configure_hud(w)?;
-                platform_actions::show_hud(w)
+                platform_actions::ensure_hud_visible_on_top(w).map(|_| ())
             })
             .then(move |result| {
                 let ready = result.is_ok();
@@ -3616,6 +3629,14 @@ impl App {
                     #[cfg(windows)]
                     self.sync_discard_key();
                 }
+                if self.hud_recreate == Some(id) {
+                    self.hud_recreate = None;
+                    if !self.quitting {
+                        // Position, scale, mode size and expansion survive in
+                        // `hud_state`; live captions and the take stay in the app.
+                        return self.open_hud(false);
+                    }
+                }
                 if self
                     .after_close
                     .as_ref()
@@ -3794,6 +3815,18 @@ impl App {
                 }
             }
             Message::HudEvent(id,event) => return self.hud_event(id,event),
+            Message::HudEnsure(id, Err(reason)) if self.hud == Some(id) && !self.quitting => {
+                if self.hud_recreate.is_none() {
+                    // The platform could not raise the existing surface. Recreate
+                    // it with top-most set; the HUD state and take are preserved.
+                    self.hud_recreate = Some(id);
+                    return self.close(id);
+                }
+                self.workspace.notice = format!(
+                    "Floating controls could not be brought to the front: {reason}"
+                );
+            }
+            Message::HudEnsure(..) => {}
             Message::HideHud => {
                 if let Some(id) = self.hud {
                     return self.close(id);

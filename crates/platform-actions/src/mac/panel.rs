@@ -7,12 +7,13 @@ use super::{
     },
     main_thread,
 };
+use crate::HudEnsure;
 use hud_core::Reveal;
 use objc2::{DefinedClass, MainThreadMarker, msg_send, rc::Retained, sel};
 use objc2_app_kit::{
     NSApplication, NSBezierPath, NSButton, NSColor, NSEvent, NSEventModifierFlags,
     NSFloatingWindowLevel, NSMenu, NSMenuItem, NSPanel, NSScreen, NSTextField, NSView,
-    NSWindowStyleMask,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
 use std::{
@@ -22,7 +23,7 @@ use std::{
     ptr::NonNull,
     rc::{Rc, Weak},
     sync::mpsc::Sender,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 mod native;
@@ -197,6 +198,7 @@ struct Panel {
     painted: Cell<Option<f64>>,
     motion: RefCell<Motion>,
     stage: Cell<Option<&'static str>>,
+    top_most_check: Cell<Option<Instant>>,
 }
 
 /// One retained nonactivating panel. No window is ordered or made key during construction or snapshot delivery.
@@ -233,6 +235,12 @@ impl MacHudPanel {
         // The Rust owner closes the panel. Keep its nonactivating style for the entire lifetime.
         unsafe { window.setReleasedWhenClosed(false) };
         window.setLevel(NSFloatingWindowLevel);
+        // A floating utility belongs above normal windows while the user works in
+        // any space, including another application's full-screen space.
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
         window.setHidesOnDeactivate(false);
         window.setMovableByWindowBackground(false);
         window.setIgnoresMouseEvents(false);
@@ -364,6 +372,7 @@ impl MacHudPanel {
             painted: Cell::new(None),
             motion: RefCell::default(),
             stage: Cell::new(None),
+            top_most_check: Cell::new(None),
         });
         for owner in [
             panel.window.ivars(),
@@ -402,12 +411,56 @@ impl MacHudPanel {
         self.0.present(snapshot, now)
     }
 
+    /// `Missing` cannot occur for this owned panel; a created panel always has a
+    /// window. Report `Hidden` until the explicit show has ordered it front.
+    pub fn presence(&self) -> crate::HudPresence {
+        if !self.0.visible.get() || !self.0.window.isVisible() {
+            return crate::HudPresence::Hidden;
+        }
+        if self.0.window.level() >= NSFloatingWindowLevel {
+            crate::HudPresence::Visible(crate::HudTopMost::Asserted)
+        } else {
+            crate::HudPresence::Visible(crate::HudTopMost::NotAsserted)
+        }
+    }
+
+    /// Re-state the floating level, restore full-space participation, and order the
+    /// panel front without making it key or main. This is the macOS implementation
+    /// of the shared ensure operation.
+    pub fn ensure_visible_top_most(&mut self) -> io::Result<HudEnsure> {
+        if let crate::HudPresence::Hidden = self.presence() {
+            self.show(false)?;
+            return Ok(HudEnsure::Shown);
+        }
+        let panel = &self.0;
+        panel.window.setLevel(NSFloatingWindowLevel);
+        panel.window.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+        panel.window.orderFrontRegardless();
+        if !panel.window.isVisible() {
+            return Err(io::Error::other(
+                "AppKit did not keep the floating controls visible",
+            ));
+        }
+        Ok(HudEnsure::Reasserted)
+    }
+
     pub fn show(&self, reveal: bool) -> io::Result<()> {
         let panel = &self.0;
         if reveal {
             panel.motion.borrow_mut().linger = Some(Instant::now() + LINGER);
         }
         if self.visible() {
+            // An explicit Show is evidence that the caller could not see the HUD.
+            // Re-state the level and order it front; never take keyboard focus.
+            panel.window.setLevel(NSFloatingWindowLevel);
+            panel.window.setCollectionBehavior(
+                NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary,
+            );
+            panel.window.orderFrontRegardless();
             return panel.refresh(Instant::now(), false);
         }
         panel.visible.set(true);
@@ -686,6 +739,26 @@ impl Panel {
     fn refresh(&self, now: Instant, frame_tick: bool) -> io::Result<()> {
         if !self.visible.get() || self.updating_frame.get() {
             return Ok(());
+        }
+        // A bounded safety audit: AppKit keeps the level across ordinary use, but a
+        // display sleep, space transition or another utility can order the panel
+        // behind. Check the level at most every three seconds and write only when it
+        // is actually lost, so an idle HUD does no z-order work.
+        if self
+            .top_most_check
+            .get()
+            .is_none_or(|next| now >= next)
+        {
+            self.top_most_check
+                .set(Some(now + Duration::from_secs(3)));
+            if self.window.level() < NSFloatingWindowLevel || !self.window.isVisible() {
+                self.window.setLevel(NSFloatingWindowLevel);
+                self.window.setCollectionBehavior(
+                    NSWindowCollectionBehavior::CanJoinAllSpaces
+                        | NSWindowCollectionBehavior::FullScreenAuxiliary,
+                );
+                self.window.orderFrontRegardless();
+            }
         }
         let mut relayout = self.layout_dirty.get() && !self.resizing();
         if relayout || self.geometry.get().is_none() {

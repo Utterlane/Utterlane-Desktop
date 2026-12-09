@@ -141,6 +141,7 @@ fn gnome_wire_gio() {
     let caption = "literal 'quotes', \\, newline\nand 👋".to_string();
     let sample = Snapshot {
         caption: Some(caption.clone()),
+        raise: 9,
         ..Snapshot::default()
     };
     let encoded = format!("({}, {})", quote("token"), snapshot(&sample));
@@ -149,6 +150,7 @@ fn gnome_wire_gio() {
     let state = response.child(1).unwrap();
     assert_eq!(state.field(c"caption").unwrap().string().unwrap(), caption);
     assert_eq!(state.field(c"revision").unwrap().kind(), "t");
+    assert_eq!(state.field(c"raise").unwrap().kind(), "t");
     let encoded = format!(
         "({}, {})",
         empty(),

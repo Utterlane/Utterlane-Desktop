@@ -89,6 +89,20 @@ fn state() -> Snapshot {
 }
 
 #[test]
+fn an_explicit_raise_serial_never_moves_backwards() {
+    let mut endpoint = Endpoint::new("instance".into());
+    endpoint.update(Snapshot {
+        raise: 3,
+        ..state()
+    });
+    endpoint.update(Snapshot {
+        raise: 2,
+        ..state()
+    });
+    assert_eq!(endpoint.state.raise, 3);
+}
+
+#[test]
 fn wlroots_requires_its_own_capabilities_a_live_child_and_a_native_map() {
     let now = Instant::now();
     let mut endpoint = Endpoint::for_renderer("instance".into(), Renderer::Wlroots);

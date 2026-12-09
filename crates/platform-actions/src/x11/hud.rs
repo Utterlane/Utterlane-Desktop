@@ -1,10 +1,12 @@
+use crate::{HudEnsure, HudPresence, HudTopMost};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{io, sync::Arc};
 use x11rb::{
+    connection::Connection as _,
     properties::WmHints,
     protocol::xproto::{
-        Atom, AtomEnum, ConnectionExt as _, GetInputFocusReply, InputFocus, MapState, PropMode,
-        Window, WindowClass,
+        Atom, AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt as _, EventMask,
+        GetInputFocusReply, InputFocus, MapState, PropMode, Window, WindowClass,
     },
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
@@ -22,6 +24,7 @@ x11rb::atom_manager! {
         _NET_WM_STATE_ABOVE,
         _NET_WM_STATE_SKIP_TASKBAR,
         _NET_WM_STATE_SKIP_PAGER,
+        _NET_RESTACK_WINDOW,
         WM_PROTOCOLS,
         WM_TAKE_FOCUS,
     }
@@ -170,6 +173,190 @@ pub fn configure_hud(window: &(impl HasWindowHandle + ?Sized)) -> io::Result<()>
     input.check().map_err(io::Error::other)
 }
 
+/// Report whether the prepared HUD is hidden, viewable and in the EWMH above band.
+pub fn hud_presence(window: &(impl HasWindowHandle + ?Sized)) -> io::Result<HudPresence> {
+    let (conn, xid) = connect(window)?;
+    let attributes = conn
+        .get_window_attributes(xid)
+        .map_err(io::Error::other)?
+        .reply()
+        .map_err(io::Error::other)?;
+    if attributes.map_state != MapState::VIEWABLE {
+        return Ok(HudPresence::Hidden);
+    }
+    let atoms = HudAtoms::new(&conn)
+        .map_err(io::Error::other)?
+        .reply()
+        .map_err(io::Error::other)?;
+    let states = read_atoms(&conn, xid, atoms._NET_WM_STATE)?;
+    Ok(HudPresence::Visible(
+        if states.contains(&atoms._NET_WM_STATE_ABOVE) {
+            HudTopMost::Asserted
+        } else {
+            HudTopMost::NotAsserted
+        },
+    ))
+}
+
+struct X11Surface<'a> {
+    conn: &'a RustConnection,
+    root: Window,
+    xid: Window,
+    atoms: &'a HudAtoms,
+}
+
+impl hud_core::HudSurface for X11Surface<'_> {
+    type Error = io::Error;
+
+    fn presence(&mut self) -> Result<HudPresence, Self::Error> {
+        let attributes = self
+            .conn
+            .get_window_attributes(self.xid)
+            .map_err(io::Error::other)?
+            .reply()
+            .map_err(io::Error::other)?;
+        if attributes.map_state != MapState::VIEWABLE {
+            return Ok(HudPresence::Hidden);
+        }
+        let states = read_atoms(self.conn, self.xid, self.atoms._NET_WM_STATE)?;
+        Ok(HudPresence::Visible(
+            if states.contains(&self.atoms._NET_WM_STATE_ABOVE) {
+                HudTopMost::Asserted
+            } else {
+                HudTopMost::NotAsserted
+            },
+        ))
+    }
+
+    fn show_top_most(&mut self) -> Result<(), Self::Error> {
+        let attributes = self
+            .conn
+            .get_window_attributes(self.xid)
+            .map_err(io::Error::other)?
+            .reply()
+            .map_err(io::Error::other)?;
+        if attributes.map_state == MapState::VIEWABLE {
+            return self.reassert_top_most();
+        }
+        // The caller maps this through Iced after the prepared window validates;
+        // winit would unmap a window mapped behind its back.
+        check_prepared(self.conn, self.xid, self.atoms)
+    }
+
+    fn reassert_top_most(&mut self) -> Result<(), Self::Error> {
+        add_above(self.conn, self.root, self.xid, self.atoms)
+    }
+
+    fn recreate_top_most(&mut self) -> Result<(), Self::Error> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "The HUD owner must recreate this window",
+        ))
+    }
+}
+
+/// The one idempotent operation used by every show path. An unmapped window is
+/// validated for the caller's map; a viewable window is re-stated above and
+/// restacked to the front of its layer without activation.
+pub fn ensure_hud_visible_on_top(
+    window: &(impl HasWindowHandle + ?Sized),
+) -> io::Result<HudEnsure> {
+    let (conn, xid) = connect(window)?;
+    let atoms = HudAtoms::new(&conn)
+        .map_err(io::Error::other)?
+        .reply()
+        .map_err(io::Error::other)?;
+    let root = conn
+        .get_geometry(xid)
+        .map_err(io::Error::other)?
+        .reply()
+        .map_err(io::Error::other)?
+        .root;
+    let mut surface = X11Surface {
+        conn: &conn,
+        root,
+        xid,
+        atoms: &atoms,
+    };
+    hud_core::ensure_visible_on_top(&mut surface).map_err(|error| match error {
+        hud_core::EnsureError::Surface(error) => error,
+        other => io::Error::other(format!("HUD top-most fallback required: {other:?}")),
+    })
+}
+
+fn add_above(
+    conn: &RustConnection,
+    root: Window,
+    xid: Window,
+    atoms: &HudAtoms,
+) -> io::Result<()> {
+    // EWMH owns the state property, so request the change from the window manager
+    // as well as recording it for the next presence read.
+    let state = ClientMessageEvent::new(
+        32,
+        xid,
+        atoms._NET_WM_STATE,
+        ClientMessageData::from([1, atoms._NET_WM_STATE_ABOVE, 0, 1, 0]),
+    );
+    let restack = ClientMessageEvent::new(
+        32,
+        xid,
+        atoms._NET_RESTACK_WINDOW,
+        ClientMessageData::from([1, xid, 0, 0, 1]),
+    );
+    let masks = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+    conn.send_event(false, root, masks, state)
+        .map_err(io::Error::other)?
+        .check()
+        .map_err(io::Error::other)?;
+    conn.send_event(false, root, masks, restack)
+        .map_err(io::Error::other)?
+        .check()
+        .map_err(io::Error::other)?;
+    let mut states = read_atoms(conn, xid, atoms._NET_WM_STATE)?;
+    if !states.contains(&atoms._NET_WM_STATE_ABOVE) {
+        states.push(atoms._NET_WM_STATE_ABOVE);
+        conn.change_property32(
+            PropMode::REPLACE,
+            xid,
+            atoms._NET_WM_STATE,
+            AtomEnum::ATOM,
+            &states,
+        )
+        .map_err(io::Error::other)?
+        .check()
+        .map_err(io::Error::other)?;
+    }
+    conn.flush().map_err(io::Error::other)?;
+    Ok(())
+}
+
+fn check_prepared(conn: &RustConnection, xid: Window, atoms: &HudAtoms) -> io::Result<()> {
+    let types = read_atoms(conn, xid, atoms._NET_WM_WINDOW_TYPE)?;
+    let states = read_atoms(conn, xid, atoms._NET_WM_STATE)?;
+    let protocols = read_atoms(conn, xid, atoms.WM_PROTOCOLS)?;
+    if types != atoms.window_type()
+        || !atoms
+            .states()
+            .into_iter()
+            .all(|atom| states.contains(&atom))
+        || protocols.contains(&atoms.WM_TAKE_FOCUS)
+        || read_hints(conn, xid)?.input != Some(false)
+    {
+        return Err(io::Error::other(
+            "The X11 HUD has no nonactivation configuration",
+        ));
+    }
+    // PointerRoot delivers keys to the window under the pointer independently of ICCCM hints.
+    if input_focus(conn)?.focus == POINTER_ROOT {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "X11 PointerRoot focus cannot keep key input out of the floating controls",
+        ));
+    }
+    Ok(())
+}
+
 /// Authorize the one map of a prepared X11 HUD. The caller must map through Iced after success: winit would unmap a window mapped behind its back when it receives VisibilityNotify.
 pub fn show_hud(window: &(impl HasWindowHandle + ?Sized)) -> io::Result<()> {
     let (conn, xid) = connect(window)?;
@@ -178,29 +365,7 @@ pub fn show_hud(window: &(impl HasWindowHandle + ?Sized)) -> io::Result<()> {
         .map_err(io::Error::other)?
         .reply()
         .map_err(io::Error::other)?;
-    let types = read_atoms(&conn, xid, atoms._NET_WM_WINDOW_TYPE)?;
-    let states = read_atoms(&conn, xid, atoms._NET_WM_STATE)?;
-    let protocols = read_atoms(&conn, xid, atoms.WM_PROTOCOLS)?;
-    if types != atoms.window_type()
-        || !atoms
-            .states()
-            .into_iter()
-            .all(|atom| states.contains(&atom))
-        || protocols.contains(&atoms.WM_TAKE_FOCUS)
-        || read_hints(&conn, xid)?.input != Some(false)
-    {
-        return Err(io::Error::other(
-            "The X11 HUD has no nonactivation configuration",
-        ));
-    }
-    // PointerRoot delivers keys to the window under the pointer independently of ICCCM hints.
-    if input_focus(&conn)?.focus == POINTER_ROOT {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "X11 PointerRoot focus cannot keep key input out of the floating controls",
-        ));
-    }
-    Ok(())
+    check_prepared(&conn, xid, &atoms)
 }
 
 /// Focus to restore when explicitly leaving Keyboard control. Keep the same X connection so the saved XIDs cannot be applied to another display.

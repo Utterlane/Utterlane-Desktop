@@ -31,6 +31,7 @@ pub(super) struct Controller {
     attached: bool,
     keyboard_wanted: bool,
     keyboard_serial: u64,
+    raise_serial: u64,
     capture_generation: u32,
     capture: Capture,
     notice: Option<String>,
@@ -257,6 +258,7 @@ impl App {
                 eta: finishing.and_then(|take| take.eta_seconds()),
                 keyboard_wanted: native.keyboard_wanted,
                 keyboard_serial: native.keyboard_serial,
+                raise: native.raise_serial,
                 ..Snapshot::default()
             },
             Meter {
@@ -275,6 +277,12 @@ impl App {
             return Task::none();
         }
         self.gnome_hud.desired = true;
+        if explicit {
+            // The compositor decides stacking for a layer surface, but the GNOME
+            // chrome actor still has siblings. A new counter is the one raise
+            // request carried by the existing snapshot protocol.
+            self.gnome_hud.raise_serial = self.gnome_hud.raise_serial.wrapping_add(1);
+        }
         if self.gnome_hud.resolving_display {
             return Task::none();
         }
@@ -285,6 +293,7 @@ impl App {
                 .as_ref()
                 .filter(|worker| worker.running())
         {
+            self.sync_gnome_hud();
             if renderer.uses_helper() && explicit {
                 worker.probe_view();
             }
