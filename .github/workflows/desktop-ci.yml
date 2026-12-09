@@ -66,5 +66,43 @@ jobs:
       - name: Test desktop
         run: cargo test --locked --manifest-path crates/desktop/Cargo.toml
 
-      - name: Check iced-app
-        run: cargo check --locked --manifest-path crates/iced-app/Cargo.toml
+      - name: Test hud-core
+        run: cargo test --locked --manifest-path crates/hud-core/Cargo.toml
+
+      - name: Test local-asr
+        run: cargo test --locked --manifest-path crates/local-asr/Cargo.toml
+
+      - name: Test platform-actions
+        run: cargo test --locked --manifest-path crates/platform-actions/Cargo.toml
+
+      - name: Test build scratch and Windows packaging fixtures
+        run: python -B -m unittest tests.test_build_scratch tests.test_package_windows
+
+      # The iced-app suite boots the real app runtime. On windows-latest a later
+      # App::boot in the same process can abort with STATUS_ACCESS_VIOLATION even
+      # when every test passes alone; the exact crash point,
+      # app::hud::tests::ordinary_and_login_launches_both_follow_the_saved_hud_preference,
+      # passed 10/10 alone. Run each test in its own process so all 185 tests still
+      # run without inheriting process-global runtime state. Remove this isolation
+      # once repeated App::boot in one process is proven safe on windows-latest;
+      # verify with the single-process suite and record the run.
+      - name: Test iced-app
+        shell: pwsh
+        run: |
+          $tests = @(
+            cargo test --locked --manifest-path crates/iced-app/Cargo.toml --bin utterlane -- --list 2>&1 |
+              ForEach-Object { if ($_ -match '^(.+): test$') { $Matches[1] } }
+          )
+          if ($tests.Count -eq 0) { throw "No iced-app tests were discovered." }
+          $failed = 0
+          foreach ($test in $tests) {
+            $output = cargo test --locked --manifest-path crates/iced-app/Cargo.toml --bin utterlane -- --exact $test --test-threads=1 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "FAILED: $test"
+              $output | Write-Host
+              $failed++
+              break
+            }
+          }
+          Write-Host "Ran $($tests.Count) iced-app test cases in separate processes; failures: $failed"
+          if ($failed -gt 0) { exit 1 }

@@ -752,3 +752,10 @@ mod tests {
         assert!(result.is_err(), "do not combine existing timed checkpoints with an untimed suffix");
     }
 }
+
+// The deterministic single-decode witness lives under tests/ so it reads as a product test, but
+// it drives the private owned-window scheduler. Cargo.toml declares that file with `test = false`
+// and this module includes it as a unit test instead of building a second integration-test crate.
+#[cfg(test)]
+#[path = "../../tests/live_label_single_pass.rs"]
+mod live_label_single_pass;

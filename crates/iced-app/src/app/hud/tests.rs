@@ -715,30 +715,53 @@ fn selecting_a_hud_step_resizes_the_active_hud_and_saves_only_ui_preferences() {
 }
 
 #[cfg(windows)]
-#[test]
-fn ordinary_and_login_launches_both_follow_the_saved_hud_preference() {
-    for startup in [false, true] {
-        for open in [false, true] {
-            let directory = tempfile::tempdir().unwrap();
-            let root = directory.path();
-            let mut prefs = crate::preferences::Preferences::load(root).unwrap();
-            if !open {
-                prefs
-                    .update(crate::preferences::Message::OpenHudAtLaunch(false), root)
-                    .unwrap();
-            }
-            let options = crate::launch::Options {
-                root: Some(root.to_owned()),
-                tray: false,
-                shortcuts: false,
-                startup,
-                help: false,
-            };
-            let (mut app, _unexecuted) = App::boot(&options);
-            let _unexecuted = app.update(Message::MainOpened(options));
-            assert_eq!(app.hud.is_some(), open);
-        }
+fn hud_launch_preference_case(startup: bool, open: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut prefs = crate::preferences::Preferences::load(root).unwrap();
+    if !open {
+        prefs
+            .update(crate::preferences::Message::OpenHudAtLaunch(false), root)
+            .unwrap();
     }
+    let options = crate::launch::Options {
+        root: Some(root.to_owned()),
+        tray: false,
+        shortcuts: false,
+        startup,
+        help: false,
+    };
+    let (mut app, _unexecuted) = App::boot(&options);
+    let _unexecuted = app.update(Message::MainOpened(options));
+    assert_eq!(app.hud.is_some(), open);
+}
+
+// Keep one app boot per test case. Four boots in one function left the
+// windows-latest test binary intermittently aborting inside a later boot even
+// when the case ran alone. The per-test CI process isolation then gives each
+// case a fresh process as well; see COMMON_PITFALLS.md.
+#[cfg(windows)]
+#[test]
+fn ordinary_launch_follows_the_saved_hud_preference() {
+    hud_launch_preference_case(false, true);
+}
+
+#[cfg(windows)]
+#[test]
+fn ordinary_launch_honors_a_disabled_hud_preference() {
+    hud_launch_preference_case(false, false);
+}
+
+#[cfg(windows)]
+#[test]
+fn login_launch_follows_the_saved_hud_preference() {
+    hud_launch_preference_case(true, true);
+}
+
+#[cfg(windows)]
+#[test]
+fn login_launch_honors_a_disabled_hud_preference() {
+    hud_launch_preference_case(true, false);
 }
 
 #[cfg(windows)]
