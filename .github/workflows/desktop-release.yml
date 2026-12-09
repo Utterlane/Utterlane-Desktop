@@ -204,10 +204,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'CrispASR clone failed' }
           git -C $source checkout --detach $env:CRISPASR_REVISION
           if ($LASTEXITCODE -ne 0) { throw 'CrispASR checkout failed' }
-          # The engine and both workers need ggml; the optional c2pa-audio
-          # submodule is not part of the Windows runtime package.
-          git -C $source submodule update --init --recursive ggml
-          if ($LASTEXITCODE -ne 0) { throw 'CrispASR ggml submodule update failed' }
+          # The CLI's consent record requires the c2pa-audio submodule at
+          # configure time, and both workers need ggml. Initialize every
+          # submodule at the pinned revision; the prebuilt c2pa-rs signing
+          # library remains absent, so C2PA signing stays disabled.
+          git -C $source submodule update --init --recursive
+          if ($LASTEXITCODE -ne 0) { throw 'CrispASR submodule update failed' }
           $head = (git -C $source rev-parse HEAD).Trim()
           if ($head -ne $env:CRISPASR_REVISION) { throw "CrispASR revision mismatch: $head" }
           $ggml = (git -C (Join-Path $source 'ggml') rev-parse HEAD).Trim()
