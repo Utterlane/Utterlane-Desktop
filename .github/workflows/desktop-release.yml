@@ -138,6 +138,32 @@ jobs:
       - name: Test platform-actions
         run: cargo test --locked --manifest-path crates/platform-actions/Cargo.toml
 
+      # Keep the packaged binary behind the same app/headless gate as Desktop CI.
+      # A label-worker entry wait timed out once when the whole suite ran in
+      # parallel; the wait is now 15 s and each test runs in its own process so
+      # settings and child handles close between tests.
+      - name: Test app/headless
+        shell: pwsh
+        run: |
+          $tests = @(
+            cargo test --locked --manifest-path crates/app/headless/Cargo.toml --lib -- --list 2>&1 |
+              ForEach-Object { if ($_ -match '^(.+): test$') { $Matches[1] } }
+          )
+          if ($tests.Count -eq 0) { throw "No app/headless tests were discovered." }
+          $failed = 0
+          foreach ($test in $tests) {
+            $output = cargo test --locked --manifest-path crates/app/headless/Cargo.toml --lib -- --exact $test --test-threads=1 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "FAILED: $test"
+              $output | Write-Host
+              $failed++
+              break
+            }
+          }
+          Write-Host "Ran $($tests.Count) app/headless test cases in separate processes; failures: $failed"
+          if ($failed -gt 0) { exit 1 }
+          cargo test --locked --manifest-path crates/app/headless/Cargo.toml --test public_protocol
+
       - name: Test build scratch and Windows packaging fixtures
         run: python -B -m unittest tests.test_build_scratch tests.test_package_windows
 
