@@ -402,6 +402,13 @@ impl MacHudPanel {
         self.0.visible.get() && self.0.window.isVisible()
     }
 
+    /// The app intends the panel to be on screen, even if AppKit or a space
+    /// transition has temporarily ordered it out. The idle audit uses this so a
+    /// system hide can still be repaired.
+    pub fn intended_visible(&self) -> bool {
+        self.0.visible.get()
+    }
+
     pub fn set_scale_actions(&self, up: bool, down: bool) {
         self.0.scale_items[0].setEnabled(up);
         self.0.scale_items[1].setEnabled(down);

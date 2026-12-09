@@ -175,6 +175,9 @@ impl State {
             ..Self::default()
         };
     }
+    pub(super) fn keyboard_controlled(&self) -> bool {
+        self.keyboard || self.keyboard_visit.is_some()
+    }
     pub(super) fn catalog(&mut self, queue: &[super::Row]) {
         self.finishing = queue.iter().any(|(id, _, stage)| {
             id.starts_with("take-") && matches!(stage.as_str(), "Transcribing locally" | "Queued")
@@ -182,7 +185,9 @@ impl State {
     }
     pub(super) fn initial_window(&self, lecture: bool, scale: f32, output: f32) -> (Size, window::Position) {
         let f = self.frame(lecture, scale, output, false);
-        let position = if self.area.is_some() && self.anchor.is_some() {
+        // An anchor is already a user-chosen screen point. The work area is only
+        // needed for clamping, not for deciding whether a specific position exists.
+        let position = if self.anchor.is_some() {
             window::Position::Specific(f.rect.position())
         } else {
             window::Position::Default
@@ -308,6 +313,17 @@ impl App {
     }
 
     pub(super) fn hud_poll_period(&self) -> Option<Duration> {
+        #[cfg(target_os = "macos")]
+        if self
+            .mac_hud
+            .as_ref()
+            .is_some_and(super::mac_hud::FloatingPanel::intended_visible)
+        {
+            // The AppKit panel has no Iced window id and its snapshot is event
+            // driven. Keep one bounded tick so the panel's own level audit runs
+            // while an idle HUD is intended to be visible.
+            return Some(Duration::from_secs(3));
+        }
         if self.hud.is_none() || !self.hud_state.ready {
             return None;
         }
@@ -443,14 +459,17 @@ impl App {
                     // Audit the top-most band on the existing three-second monitor
                     // poll. A read is cheap and a write happens only after an actual
                     // loss; this catches resume, monitor hotplug and shell restarts
-                    // without a separate timer or a tight loop.
+                    // without a separate timer or a tight loop. A refusal is retried
+                    // on the next poll; two consecutive losses make the next
+                    // explicit Show recreate the surface.
                     let on_top = match platform_actions::hud_presence(w) {
                         Ok(platform_actions::HudPresence::Visible(platform_actions::HudTopMost::Asserted))
                         | Ok(platform_actions::HudPresence::Visible(platform_actions::HudTopMost::Unknown)) => true,
                         Ok(platform_actions::HudPresence::Hidden)
                         | Ok(platform_actions::HudPresence::Visible(_))
                         | Ok(platform_actions::HudPresence::Missing) => {
-                            platform_actions::ensure_hud_visible_on_top(w).is_ok()
+                            let _ = platform_actions::ensure_hud_visible_on_top(w);
+                            false
                         }
                         Err(_) => false,
                     };
@@ -568,12 +587,17 @@ impl App {
             Event::Area(area, on_top) => {
                 s.querying = false;
                 s.area = area;
-                if !on_top && !self.quitting && s.keyboard_visit.is_none() && !s.keyboard {
-                    // The native re-assert did not take. Keep the live surface
-                    // (and take) intact; an explicit Show now recreates it.
-                    self.platform_notice =
-                        "Floating controls could not stay on top. Select Show HUD to recreate them."
-                            .into();
+                if on_top {
+                    self.hud_top_most_failures = 0;
+                    self.hud_top_most_lost = false;
+                } else {
+                    self.hud_top_most_failures =
+                        self.hud_top_most_failures.saturating_add(1);
+                    if self.hud_top_most_failures >= 2 {
+                        // Keep the live surface and take for an explicit Show;
+                        // that click is the evidence needed to recreate it once.
+                        self.hud_top_most_lost = true;
+                    }
                 }
             }
             Event::Moved(pos) => {

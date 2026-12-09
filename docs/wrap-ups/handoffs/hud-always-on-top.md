@@ -65,9 +65,15 @@ The complete iced-app suite (189 tests) was not run locally: the HUD module's 24
 | H9 | X11 `_NET_WM_STATE_ABOVE` is re-asserted | Show HUD while viewable; WM raises another window | Add-above and restack messages; no focus steal | Source only; X11 tests are protocol contracts | source diff, atom test | not run |
 | H10 | GNOME/KDE/wlroots remain above normal windows | Show HUD from extension/helper | GNOME raises its chrome actor; layer-shell stays top; no duplicate surface | Source only | source diff, raise-serial test | not run |
 
+## Review follow-up (2026-12-10)
+
+An independent review found that the first X11 pass could not prove a raise: it wrote the window-manager-owned `_NET_WM_STATE` property after sending the request, so `hud_presence` reported the application's value instead of the compositor's. The property write is removed; the ensure call reports the band as unverified once and the next three-second audit reads the real property. The X11 raise now uses `_NET_WM_STATE_ADD` and a normal `ConfigureWindow` `Above` request, not the pager-only `_NET_RESTACK_WINDOW` message. A hidden existing X11 window now returns an error so the owner recreates it through Iced rather than pretending a window it cannot map is shown. `initial_window` now honors an anchor without a work area, so X11 recreation returns to the dragged position even though its work-area query is unavailable. Two consecutive failed audits mark the surface lost; the next explicit Show recreates it. A second `HudEnsure` error after `close` reports instead of looping. On macOS the existing three-second poll now follows the app's intent to show the panel, not `isVisible`, so a system or space hide can be repaired while a user Hide stops the tick.
+
+The full HUD module was rerun after the fixes: 24 passed, 0 failed, including the order that production uses for `initial_window` before `reopen`.
+
 ## Known defects and untested paths
 
-Known defects: none newly identified in the Windows repair path. The periodic audit cannot recreate by itself; it re-asserts and, on repeated failure, shows a notice that asks for Show HUD, which then recreates once. This is deliberate to avoid a recreation loop.
+Known defects: none newly identified in the Windows repair path. The periodic audit cannot recreate by itself; it re-asserts every three seconds and, after two consecutive failures, marks the surface as lost. The next explicit Show then recreates it once with top-most set at creation. A repeated refusal after recreation waits for another explicit Show, so the audit cannot enter a recreation loop.
 
 Untested paths: the exact first clearing event on a long Windows run, a real sleep/resume, a real monitor hotplug or DPI change, an Explorer or DWM restart, an exclusive full-screen app, the full Iced app test suite, a real Home or tray click, macOS AppKit, X11 under a window manager, GNOME 46/48/50, Plasma 6 and sway/wlroots. Native qualification remains for those targets.
 

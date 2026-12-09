@@ -5,8 +5,9 @@ use x11rb::{
     connection::Connection as _,
     properties::WmHints,
     protocol::xproto::{
-        Atom, AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt as _, EventMask,
-        GetInputFocusReply, InputFocus, MapState, PropMode, Window, WindowClass,
+        Atom, AtomEnum, ClientMessageData, ClientMessageEvent, ConfigureWindowAux,
+        ConnectionExt as _, EventMask, GetInputFocusReply, InputFocus, MapState, PropMode,
+        StackMode, Window, WindowClass,
     },
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
@@ -24,7 +25,6 @@ x11rb::atom_manager! {
         _NET_WM_STATE_ABOVE,
         _NET_WM_STATE_SKIP_TASKBAR,
         _NET_WM_STATE_SKIP_PAGER,
-        _NET_RESTACK_WINDOW,
         WM_PROTOCOLS,
         WM_TAKE_FOCUS,
     }
@@ -203,12 +203,17 @@ struct X11Surface<'a> {
     root: Window,
     xid: Window,
     atoms: &'a HudAtoms,
+    verify_next: bool,
 }
 
 impl hud_core::HudSurface for X11Surface<'_> {
     type Error = io::Error;
 
     fn presence(&mut self) -> Result<HudPresence, Self::Error> {
+        if self.verify_next {
+            self.verify_next = false;
+            return Ok(HudPresence::Visible(HudTopMost::Unknown));
+        }
         let attributes = self
             .conn
             .get_window_attributes(self.xid)
@@ -238,13 +243,22 @@ impl hud_core::HudSurface for X11Surface<'_> {
         if attributes.map_state == MapState::VIEWABLE {
             return self.reassert_top_most();
         }
-        // The caller maps this through Iced after the prepared window validates;
-        // winit would unmap a window mapped behind its back.
-        check_prepared(self.conn, self.xid, self.atoms)
+        // A hidden existing HUD cannot be mapped by this adapter: winit owns the
+        // map and a window mapped behind its back is unmapped again. The owner
+        // must recreate it from a freshly prepared hidden window.
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "The hidden X11 HUD must be recreated by its owner",
+        ))
     }
 
     fn reassert_top_most(&mut self) -> Result<(), Self::Error> {
-        add_above(self.conn, self.root, self.xid, self.atoms)
+        add_above(self.conn, self.root, self.xid, self.atoms)?;
+        // The window manager applies the request asynchronously. Report an
+        // unverified band only for this ensure call; the next three-second audit
+        // reads the WM-owned property again and detects a refusal.
+        self.verify_next = true;
+        Ok(())
     }
 
     fn recreate_top_most(&mut self) -> Result<(), Self::Error> {
@@ -277,6 +291,7 @@ pub fn ensure_hud_visible_on_top(
         root,
         xid,
         atoms: &atoms,
+        verify_next: false,
     };
     hud_core::ensure_visible_on_top(&mut surface).map_err(|error| match error {
         hud_core::EnsureError::Surface(error) => error,
@@ -290,43 +305,32 @@ fn add_above(
     xid: Window,
     atoms: &HudAtoms,
 ) -> io::Result<()> {
-    // EWMH owns the state property, so request the change from the window manager
-    // as well as recording it for the next presence read.
+    // EWMH owns the state property, so request the change from the window manager.
     let state = ClientMessageEvent::new(
         32,
         xid,
         atoms._NET_WM_STATE,
         ClientMessageData::from([1, atoms._NET_WM_STATE_ABOVE, 0, 1, 0]),
     );
-    let restack = ClientMessageEvent::new(
-        32,
-        xid,
-        atoms._NET_RESTACK_WINDOW,
-        ClientMessageData::from([1, xid, 0, 0, 1]),
-    );
     let masks = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
     conn.send_event(false, root, masks, state)
         .map_err(io::Error::other)?
         .check()
         .map_err(io::Error::other)?;
-    conn.send_event(false, root, masks, restack)
-        .map_err(io::Error::other)?
-        .check()
-        .map_err(io::Error::other)?;
-    let mut states = read_atoms(conn, xid, atoms._NET_WM_STATE)?;
-    if !states.contains(&atoms._NET_WM_STATE_ABOVE) {
-        states.push(atoms._NET_WM_STATE_ABOVE);
-        conn.change_property32(
-            PropMode::REPLACE,
-            xid,
-            atoms._NET_WM_STATE,
-            AtomEnum::ATOM,
-            &states,
-        )
-        .map_err(io::Error::other)?
-        .check()
-        .map_err(io::Error::other)?;
-    }
+    // A normal application raise uses the ConfigureRequest path. EWMH's
+    // `_NET_RESTACK_WINDOW` is only for pagers, so it is not sent. A manager may
+    // refuse this request; the next presence audit observes the WM-owned state
+    // and the app escalates to recreation after repeated refusal.
+    conn.configure_window(
+        xid,
+        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+    )
+    .map_err(io::Error::other)?
+    .check()
+    .map_err(io::Error::other)?;
+    // Do not write the WM-owned `_NET_WM_STATE` property here. A refusal must
+    // stay visible to the next presence audit instead of being masked by the
+    // application's own value.
     conn.flush().map_err(io::Error::other)?;
     Ok(())
 }
