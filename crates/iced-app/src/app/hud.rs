@@ -160,12 +160,14 @@ impl State {
         // in-flight finishing state across a window recreation. The live caption,
         // meter and take are projected by the app onto the new surface.
         let anchor = self.anchor;
+        let area = self.area;
         let bars = self.bars;
         let finishing = self.finishing;
         let force_expand = self.force_expand;
         let linger_until = self.linger_until;
         *self = Self {
             anchor,
+            area,
             bars,
             finishing,
             force_expand,
