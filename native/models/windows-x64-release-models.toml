@@ -1,0 +1,44 @@
+# Pinned model artifacts distributed inside the engine-bundled Windows x64 release.
+#
+# The packager copies each file to package_path, verifies the complete byte size and
+# SHA-256 against this file, and ships the matching license and model card. Update
+# this pin only with a newly verified artifact; never substitute a same-named file.
+# The URLs are Hugging Face revision-pinned resolve links, not floating `main` URLs.
+
+schema = 1
+
+[[models]]
+id = "parakeet-ultra-q8_0"
+role = "speech"
+name = "Moondream Parakeet Ultra Q8_0"
+upstream = "moondream/parakeet-ultra"
+filename = "parakeet-ultra-q8_0.gguf"
+package_path = "models/parakeet-ultra-q8_0.gguf"
+repo_id = "cstr/parakeet-ultra-GGUF"
+revision = "252cd632a21e98ba5edbdeb61c7274d01c54cb73"
+url = "https://huggingface.co/cstr/parakeet-ultra-GGUF/resolve/252cd632a21e98ba5edbdeb61c7274d01c54cb73/parakeet-ultra-q8_0.gguf"
+bytes = 674342400
+sha256 = "ebf1186c3dc7e77f71877a5380a73e39d5c0aaf5cb55e65e56b077b1b2aacef1"
+license = "CC-BY-4.0"
+license_file = "native/models/licenses/CC-BY-4.0.txt"
+license_destination = "licenses/CC-BY-4.0.txt"
+card_file = "native/models/licenses/Parakeet-Ultra-model-card.md"
+card_destination = "licenses/Parakeet-Ultra-model-card.md"
+
+[[models]]
+id = "nemotron-3-diarization-q8_0"
+role = "speaker"
+name = "NVIDIA Nemotron-3-Diarization Q8_0"
+upstream = "nvidia/Nemotron-3-Diarization"
+filename = "Nemotron-3-Diarization.q8_0.gguf"
+package_path = "models/Nemotron-3-Diarization.q8_0.gguf"
+repo_id = "nvidia/Nemotron-3-Diarization"
+revision = "52a432672732425e4c19765b9fec9b5810e6f4ba"
+url = "https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/52a432672732425e4c19765b9fec9b5810e6f4ba/Nemotron-3-Diarization.q8_0.gguf"
+bytes = 107012128
+sha256 = "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1"
+license = "OpenMDW-1.1"
+license_file = "native/models/licenses/OpenMDW-1.1.txt"
+license_destination = "licenses/OpenMDW-1.1.txt"
+card_file = "native/models/licenses/Nemotron-3-Diarization-model-card.md"
+card_destination = "licenses/Nemotron-3-Diarization-model-card.md"
