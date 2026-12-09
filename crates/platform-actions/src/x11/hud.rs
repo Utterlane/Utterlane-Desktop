@@ -1,12 +1,12 @@
-use super::*;
 use crate::{HudEnsure, HudPresence, HudTopMost};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{io, sync::Arc};
 use x11rb::{
+    connection::Connection as _,
     properties::WmHints,
     protocol::xproto::{
-        Atom, AtomEnum, ClientMessageData, ClientMessageEvent, EventMask, GetInputFocusReply,
-        InputFocus, MapState, PropMode, Window, WindowClass,
+        Atom, AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt as _, EventMask,
+        GetInputFocusReply, InputFocus, MapState, PropMode, Window, WindowClass,
     },
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
