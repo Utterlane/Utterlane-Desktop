@@ -2,7 +2,7 @@
 
 Utterlane Desktop is a public, local-first desktop transcription application. Its accepted interaction design covers Dictation, Markdown Notes, speaker-labelled Meetings, Lecture captions from computer audio and optional microphones, and a reserved Agentic mode that currently follows the Dictation path.
 
-Utterlane is cross-platform, but only Windows has been tested. Windows x64 is the published preview and the only platform with native validation. **macOS, Linux X11 and Linux Wayland are experimental**: their implementations are source-complete and build from this checkout, but native acceptance is still open. See [Platform support](#platform-support).
+Utterlane is cross-platform, but only Windows has been tested. Windows x64 is the published preview and the only platform with native validation. **macOS, Linux X11 and Linux Wayland are experimental**: their source implementations are complete, but they are not packaged and native acceptance is still open. See [Platform support](#platform-support).
 
 - [Run the native graphical workspace](#run-the-native-graphical-workspace) from an Iced source checkout, or use the separate [recorder CLI](#native-recorder-and-recovery-cli).
 - [Windows release packaging](docs/release-packaging.md). Assemble and verify the complete runtime folder before publishing a release.
