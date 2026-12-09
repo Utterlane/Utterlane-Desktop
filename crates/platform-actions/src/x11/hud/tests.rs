@@ -28,8 +28,9 @@ fn utility_state_has_the_required_ewmh_atoms() {
         _NET_WM_STATE_ABOVE: 84,
         _NET_WM_STATE_SKIP_TASKBAR: 85,
         _NET_WM_STATE_SKIP_PAGER: 86,
-        WM_PROTOCOLS: 87,
-        WM_TAKE_FOCUS: 88,
+        _NET_RESTACK_WINDOW: 87,
+        WM_PROTOCOLS: 88,
+        WM_TAKE_FOCUS: 89,
     };
     assert_eq!(atoms.window_type(), [82]);
     assert_eq!(atoms.states(), [84, 85, 86]);

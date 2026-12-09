@@ -1,4 +1,5 @@
 use super::*;
+use crate::{HudEnsure, HudPresence, HudTopMost};
 
 const HUD_SUBCLASS: usize = 1;
 const HUD_EXSTYLE: u32 = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
@@ -94,33 +95,123 @@ pub fn configure_hud(window: &(impl HasWindowHandle + ?Sized)) -> io::Result<()>
     }
 }
 
-/// Show only a successfully configured HUD. Use this instead of Iced's `set_mode(Windowed)` or `gain_focus`; hide by closing the HUD and opening a new hidden one next time.
-pub fn show_hud(window: &(impl HasWindowHandle + ?Sized)) -> io::Result<()> {
+/// Report the visible and top-most state without changing the window. A destroyed
+/// window returns `Missing` so its owner can create a new HUD.
+pub fn hud_presence(window: &(impl HasWindowHandle + ?Sized)) -> io::Result<HudPresence> {
     let hwnd = own_window(window)?;
+    Ok(win_presence(hwnd))
+}
+
+fn win_presence(hwnd: HWND) -> HudPresence {
     unsafe {
-        let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if !has_guard(hwnd) || style != hud_style(style) || GetActiveWindow() == hwnd {
-            return Err(io::Error::other(
-                "The floating window has no active nonactivation guard or already has focus",
+        if IsWindow(hwnd) == 0 {
+            return HudPresence::Missing;
+        }
+        if IsWindowVisible(hwnd) == 0 {
+            return HudPresence::Hidden;
+        }
+        let top_most = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+        HudPresence::Visible(if top_most {
+            HudTopMost::Asserted
+        } else {
+            HudTopMost::NotAsserted
+        })
+    }
+}
+
+struct WinSurface {
+    hwnd: HWND,
+}
+
+impl hud_core::HudSurface for WinSurface {
+    type Error = io::Error;
+
+    fn presence(&mut self) -> Result<HudPresence, Self::Error> {
+        Ok(win_presence(self.hwnd))
+    }
+
+    fn show_top_most(&mut self) -> Result<(), Self::Error> {
+        raise_top_most(self.hwnd, true)
+    }
+
+    fn reassert_top_most(&mut self) -> Result<(), Self::Error> {
+        raise_top_most(self.hwnd, false)
+    }
+
+    fn recreate_top_most(&mut self) -> Result<(), Self::Error> {
+        // The Iced window id and the preserved app state belong to the caller.
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "The HUD owner must recreate this window",
+        ))
+    }
+}
+
+fn raise_top_most(hwnd: HWND, show: bool) -> io::Result<()> {
+    unsafe {
+        if hwnd.is_null() || IsWindow(hwnd) == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "The floating controls no longer exist",
             ));
         }
-        if SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
-        ) == 0
-        {
+        if !has_guard(hwnd) {
+            return Err(io::Error::other(
+                "The floating window has no active nonactivation guard",
+            ));
+        }
+        let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if style != hud_style(style) {
+            return Err(io::Error::other(
+                "The floating window lost its nonactivating style",
+            ));
+        }
+        // Put the HUD at the front of the top-most band. ShowWindow is implied by
+        // SWP_SHOWWINDOW on the initial call and is harmless on a re-assert.
+        let mut flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+        if show {
+            flags |= SWP_SHOWWINDOW;
+        }
+        if SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags) == 0 {
             return Err(io::Error::last_os_error());
         }
         if IsWindowVisible(hwnd) == 0 {
             return Err(io::Error::other("The floating controls remain hidden"));
         }
+        if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0 {
+            return Err(io::Error::other(
+                "The floating controls did not enter the top-most band",
+            ));
+        }
         Ok(())
     }
+}
+
+/// The one idempotent operation used by every show path. It shows a hidden HUD,
+/// raises an already visible one, and reports when the owner must recreate the
+/// window because Windows would not restore the top-most band.
+pub fn ensure_hud_visible_on_top(
+    window: &(impl HasWindowHandle + ?Sized),
+) -> io::Result<HudEnsure> {
+    let hwnd = own_window(window)?;
+    let mut surface = WinSurface { hwnd };
+    hud_core::ensure_visible_on_top(&mut surface).map_err(|error| match error {
+        hud_core::EnsureError::Surface(error) => error,
+        other => io::Error::other(format!("HUD top-most fallback required: {other:?}")),
+    })
+}
+
+/// Show only a successfully configured HUD. Use this instead of Iced's `set_mode(Windowed)` or `gain_focus`; hide by closing the HUD and opening a new hidden one next time.
+pub fn show_hud(window: &(impl HasWindowHandle + ?Sized)) -> io::Result<()> {
+    let hwnd = own_window(window)?;
+    unsafe {
+        if !has_guard(hwnd) || GetActiveWindow() == hwnd {
+            return Err(io::Error::other(
+                "The floating window has no active nonactivation guard or already has focus",
+            ));
+        }
+    }
+    ensure_hud_visible_on_top(window).map(|_| ())
 }
 
 /// One explicit visit to the HUD. Window identities stay on the owning UI thread at use time.
@@ -344,6 +435,34 @@ mod tests {
             show_hud(&window).unwrap();
             show_hud(&window).unwrap();
             assert_ne!(IsWindowVisible(hwnd), 0);
+            assert_ne!(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST, 0);
+            assert_eq!(
+                hud_presence(&window).unwrap(),
+                HudPresence::Visible(HudTopMost::Asserted)
+            );
+            // A shell transition or another utility can clear the band without
+            // touching the nonactivation guard. The next ensure must restore it.
+            assert_ne!(
+                SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                ),
+                0
+            );
+            assert_eq!(
+                hud_presence(&window).unwrap(),
+                HudPresence::Visible(HudTopMost::NotAsserted)
+            );
+            assert_eq!(
+                ensure_hud_visible_on_top(&window).unwrap(),
+                HudEnsure::Reasserted
+            );
+            assert_ne!(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST, 0);
             assert_eq!(GetActiveWindow(), active);
             let focus = begin_hud_keyboard_control(&window).unwrap();
             assert_eq!(GetFocus(), hwnd);

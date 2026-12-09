@@ -7,6 +7,7 @@ mod bindings;
 mod pointer;
 pub mod reminders;
 pub use bindings::{Bindings, Chord};
+pub use hud_core::{Ensure as HudEnsure, Presence as HudPresence, TopMost as HudTopMost};
 pub use pointer::PointerAnchor;
 
 #[cfg(windows)]
@@ -14,7 +15,8 @@ mod win;
 #[cfg(windows)]
 pub use win::{
     HudKeyboardFocus, PlatformActions, activate_window, begin_hud_keyboard_control, configure_hud,
-    hud_picker_anchor, hud_work_area, place_picker, pointer_anchor, show_hud,
+    ensure_hud_visible_on_top, hud_picker_anchor, hud_presence, hud_work_area, place_picker,
+    pointer_anchor, show_hud,
 };
 #[cfg(windows)]
 use win as native;
@@ -46,8 +48,8 @@ mod x11;
 pub use linux::PlatformActions;
 #[cfg(target_os = "linux")]
 pub use x11::{
-    HudKeyboardFocus, activate_window, begin_hud_keyboard_control, configure_hud, hud_picker_anchor,
-    pointer_anchor, show_hud,
+    HudKeyboardFocus, activate_window, begin_hud_keyboard_control, configure_hud,
+    ensure_hud_visible_on_top, hud_picker_anchor, hud_presence, pointer_anchor, show_hud,
 };
 #[cfg(target_os = "linux")]
 use x11 as native;
@@ -333,6 +335,22 @@ pub fn configure_hud(_: &(impl raw_window_handle::HasWindowHandle + ?Sized)) -> 
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn show_hud(_: &(impl raw_window_handle::HasWindowHandle + ?Sized)) -> io::Result<()> {
+    Err(hud_unavailable())
+}
+
+/// The owned AppKit panel implements the same operation directly; an Iced window
+/// handle has no nonactivating HUD surface on macOS.
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn hud_presence(
+    _: &(impl raw_window_handle::HasWindowHandle + ?Sized),
+) -> io::Result<HudPresence> {
+    Err(hud_unavailable())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn ensure_hud_visible_on_top(
+    _: &(impl raw_window_handle::HasWindowHandle + ?Sized),
+) -> io::Result<HudEnsure> {
     Err(hud_unavailable())
 }
 
