@@ -1,0 +1,481 @@
+# Build, package and optionally publish the Windows x64 release.
+#
+# The package layout and licence gate live in scripts/package_windows.py and
+# docs/release-packaging.md. This workflow only orchestrates them:
+#   1. run the existing Windows CI gates;
+#   2. build the application, speech worker, codec worker and pinned CrispASR
+#      bundle from source;
+#   3. package and verify the exact bytes, including a ZIP round trip;
+#   4. upload the package as a workflow artifact;
+#   5. attach it to an existing GitHub release only when the repository
+#      variable UTTERLANE_DESKTOP_RELEASE is exactly "true" and the ref is a tag.
+#
+# It does not create or move tags, create releases, sign binaries, or qualify
+# model-dependent recognition. Those remain manual release gates.
+
+name: Desktop release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  PYTHONDONTWRITEBYTECODE: "1"
+  RUST_BACKTRACE: "1"
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  # Must match the Desktop CrispASR source pin in native/speaker-stream/README.md.
+  CRISPASR_REPOSITORY: https://github.com/lrq3000/CrispASR.git
+  CRISPASR_REVISION: 1e244ee905dcd9dd4153fc8d1078bcaf9f798ce2
+  CRISPASR_GGML_REVISION: 7c0a9284329b168cf29642b5c6b4b47abf6094b2
+
+jobs:
+  build:
+    name: Build and package Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      # Keep Cargo output outside the checkout so the packager's dirty-tree
+      # gate sees only source changes. The job-level env avoids depending on
+      # runner.temp, which is a step-level context.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      zip_sha256: ${{ steps.package.outputs.zip_sha256 }}
+      zip_bytes: ${{ steps.package.outputs.zip_bytes }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Normalize the checkout
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # A Windows runner can check out CRLF text while the index stores LF.
+          # The packager refuses a dirty tree, so normalize before any build and
+          # fail early if the checkout contains unexpected changes.
+          git config core.autocrlf false
+          git config core.eol lf
+          git checkout -- .
+          if ($LASTEXITCODE -ne 0) { throw 'checkout normalization failed' }
+          $dirty = git status --porcelain=v1 --untracked-files=normal
+          if ($dirty) { throw "checkout is dirty before the build:`n$dirty" }
+
+      - name: Install Rust 1.100.1
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          # Registry download cache only. Do not restore target/ across commits:
+          # a shared target can return stale artifacts (see COMMON_PITFALLS.md).
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-1.100.1-${{ hashFiles('crates/**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-1.100.1-
+
+      - name: Derive the release version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # The product release version lives in crates/desktop, not in the UI
+          # crate: 0.31.0 shipped an iced-app 0.34.0 binary.
+          $metadata = cargo metadata --locked --no-deps --format-version 1 --manifest-path crates/desktop/Cargo.toml | ConvertFrom-Json
+          $package = $metadata.packages | Where-Object { $_.name -eq 'utterlane-desktop' } | Select-Object -First 1
+          if (-not $package) { throw 'crates/desktop/Cargo.toml does not define the utterlane-desktop package' }
+          $version = [string]$package.version
+          if ($version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
+            throw "crates/desktop/Cargo.toml has a non-release version: $version"
+          }
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -notmatch '^v(.+)$') { throw "release tag must start with v: $env:GITHUB_REF_NAME" }
+            $tagVersion = $Matches[1]
+            if ($tagVersion -ne $version) {
+              throw "tag $env:GITHUB_REF_NAME does not match crates/desktop/Cargo.toml version $version"
+            }
+            $version = $tagVersion
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "package=Utterlane-Desktop-$version-windows-x64" >> $env:GITHUB_OUTPUT
+          Write-Output "Release version: $version"
+
+      - name: Test capture-store
+        run: cargo test --locked --manifest-path crates/capture-store/Cargo.toml
+
+      - name: Test audio-input
+        run: cargo test --locked --manifest-path crates/audio-input/Cargo.toml
+
+      - name: Test desktop
+        run: cargo test --locked --manifest-path crates/desktop/Cargo.toml
+
+      - name: Check iced-app
+        run: cargo check --locked --manifest-path crates/iced-app/Cargo.toml
+
+      - name: Build the release application
+        run: cargo build --release --locked --manifest-path crates/iced-app/Cargo.toml --bin utterlane
+
+      - name: Build the resident speech worker
+        run: cargo build --release --locked --manifest-path crates/local-asr/Cargo.toml --bin utterlane-speech-worker
+
+      - name: Fetch and verify the pinned FFmpeg SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pinJson = python -c "import json, tomllib; print(json.dumps(tomllib.load(open('native/audio-codec/ffmpeg-windows-x64.toml', 'rb'))))"
+          if ($LASTEXITCODE -ne 0) { throw 'cannot read native/audio-codec/ffmpeg-windows-x64.toml' }
+          $pin = $pinJson | ConvertFrom-Json
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg-sdk.zip'
+          curl.exe -L --fail --retry 3 --output $zip $pin.url
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg SDK download failed' }
+          $bytes = (Get-Item $zip).Length
+          if ($bytes -ne [long]$pin.archive_bytes) { throw "FFmpeg SDK size mismatch: $bytes" }
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $pin.archive_sha256) { throw "FFmpeg SDK SHA-256 mismatch: $hash" }
+          $root = Join-Path $env:RUNNER_TEMP 'ffmpeg-sdk'
+          Expand-Archive -Path $zip -DestinationPath $root -Force
+          $sdk = Get-ChildItem $root -Directory | Select-Object -First 1
+          if (-not $sdk) { throw 'FFmpeg SDK extraction produced no directory' }
+          $expected = @{}
+          foreach ($property in $pin.dll_sha256.PSObject.Properties) {
+            $expected[(Split-Path $property.Name -Leaf)] = $property.Value
+          }
+          foreach ($name in $expected.Keys) {
+            $path = Join-Path $sdk.FullName "bin\$name"
+            if (-not (Test-Path $path)) { throw "FFmpeg SDK is missing $name" }
+            $actual = (Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected[$name]) { throw "FFmpeg DLL hash mismatch: $name" }
+          }
+          "FFMPEG_SDK_ROOT=$($sdk.FullName)" >> $env:GITHUB_ENV
+
+      - name: Build the FFmpeg codec worker
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = Join-Path $env:RUNNER_TEMP 'codec-build'
+          $stage = Join-Path $env:RUNNER_TEMP 'codec-stage'
+          # Match the release-packaging prerequisites in docs/release-packaging.md,
+          # and run the worker's checked-in protocol and source-manifest tests
+          # before the binary enters the package.
+          cmake -S native/audio-codec -B $build -G 'Visual Studio 17 2022' -A x64 `
+            -DFFMPEG_ROOT="$env:FFMPEG_SDK_ROOT" -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { throw 'codec configure failed' }
+          cmake --build $build --config Release --target utterlane-audio-codec -j $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { throw 'codec build failed' }
+          ctest --test-dir $build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw 'codec protocol or source-manifest test failed' }
+          cmake --install $build --config Release --prefix $stage
+          if ($LASTEXITCODE -ne 0) { throw 'codec install failed' }
+          $exe = Join-Path $stage 'bin\utterlane-audio-codec.exe'
+          if (-not (Test-Path $exe)) { throw 'codec worker missing after install' }
+          foreach ($name in @('avcodec-62.dll','avformat-62.dll','avutil-60.dll','swresample-6.dll')) {
+            if (-not (Test-Path (Join-Path $stage "bin\$name"))) { throw "codec DLL missing after install: $name" }
+          }
+          "CODEC_STAGE=$stage" >> $env:GITHUB_ENV
+
+      - name: Fetch the pinned CrispASR source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = Join-Path $env:RUNNER_TEMP 'crispasr-source'
+          git clone --filter=blob:none $env:CRISPASR_REPOSITORY $source
+          if ($LASTEXITCODE -ne 0) { throw 'CrispASR clone failed' }
+          git -C $source checkout --detach $env:CRISPASR_REVISION
+          if ($LASTEXITCODE -ne 0) { throw 'CrispASR checkout failed' }
+          # The engine and both workers need ggml; the optional c2pa-audio
+          # submodule is not part of the Windows runtime package.
+          git -C $source submodule update --init --recursive ggml
+          if ($LASTEXITCODE -ne 0) { throw 'CrispASR ggml submodule update failed' }
+          $head = (git -C $source rev-parse HEAD).Trim()
+          if ($head -ne $env:CRISPASR_REVISION) { throw "CrispASR revision mismatch: $head" }
+          $ggml = (git -C (Join-Path $source 'ggml') rev-parse HEAD).Trim()
+          if ($ggml -ne $env:CRISPASR_GGML_REVISION) { throw "ggml revision mismatch: $ggml" }
+          "CRISPASR_SOURCE_ROOT=$source" >> $env:GITHUB_ENV
+
+      - name: Build the pinned CrispASR engine
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = Join-Path $env:RUNNER_TEMP 'crispasr-build'
+          # The bundled CLI keeps Utterlane's icon through the repository's
+          # approved CMake include (crates/iced-app/README.md).
+          cmake -S $env:CRISPASR_SOURCE_ROOT -B $build -G 'Visual Studio 17 2022' -A x64 `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_SHARED_LIBS=ON `
+            -DCRISPASR_BUILD_TESTS=OFF `
+            -DCRISPASR_BUILD_SERVER=OFF `
+            -DCMAKE_PROJECT_crispasr_INCLUDE="$env:GITHUB_WORKSPACE\native\crispasr-windows-icon.cmake"
+          if ($LASTEXITCODE -ne 0) { throw 'CrispASR configure failed' }
+          cmake --build $build --config Release --target crispasr-cli --target crispasr-lib -j $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { throw 'CrispASR build failed' }
+          $cli = Join-Path $build 'bin\Release\crispasr.exe'
+          if (-not (Test-Path $cli)) { throw 'CrispASR build did not produce crispasr.exe' }
+          & $cli --list-backends
+          if ($LASTEXITCODE -ne 0) { throw 'CrispASR CLI smoke test failed' }
+          "CRISPASR_BUILD_DIR=$build" >> $env:GITHUB_ENV
+
+      - name: Build the live speaker worker
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = Join-Path $env:RUNNER_TEMP 'speaker-build'
+          cmake -S native/speaker-stream -B $build -G 'Visual Studio 17 2022' -A x64 `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCRISPASR_SOURCE="$env:CRISPASR_SOURCE_ROOT"
+          if ($LASTEXITCODE -ne 0) { throw 'speaker worker configure failed' }
+          cmake --build $build --config Release --target utterlane-speaker-stream -j $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { throw 'speaker worker build failed' }
+          if (-not (Test-Path (Join-Path $build 'Release\utterlane-speaker-stream.exe'))) {
+            throw 'speaker worker build did not produce utterlane-speaker-stream.exe'
+          }
+          "SPEAKER_BUILD_DIR=$build" >> $env:GITHUB_ENV
+
+      - name: Stage the CrispASR bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'crispasr-stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $runtime = Join-Path $env:CRISPASR_BUILD_DIR 'bin\Release'
+          foreach ($name in @('crispasr.exe','crispasr.dll','ggml.dll','ggml-base.dll','ggml-cpu.dll')) {
+            $source = Join-Path $runtime $name
+            if (-not (Test-Path $source)) { throw "CrispASR build did not produce $name" }
+            Copy-Item $source (Join-Path $stage $name)
+          }
+          Copy-Item (Join-Path $env:CRISPASR_SOURCE_ROOT 'LICENSE') (Join-Path $stage 'LICENSE.txt')
+          Copy-Item (Join-Path $env:CRISPASR_SOURCE_ROOT 'THIRD_PARTY_NOTICES.txt') (Join-Path $stage 'THIRD_PARTY_NOTICES.txt')
+          # Copy the compiler runtime that the pinned shared engine links against.
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path $vswhere)) { throw 'vswhere not found' }
+          $vs = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
+          if (-not $vs) { throw 'Visual Studio C++ tools not found' }
+          $redist = Join-Path $vs 'VC\Redist\MSVC'
+          $versionDir = Get-ChildItem $redist -Directory |
+            Where-Object { $_.Name -match '^\d+(\.\d+)+$' } |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
+          if (-not $versionDir) { throw 'MSVC redistributable version directory not found' }
+          $crt = Get-ChildItem (Join-Path $versionDir.FullName 'x64') -Directory | Where-Object { $_.Name -like 'Microsoft.VC*.CRT' } | Select-Object -First 1
+          $omp = Get-ChildItem (Join-Path $versionDir.FullName 'x64') -Directory | Where-Object { $_.Name -like 'Microsoft.VC*.OpenMP' } | Select-Object -First 1
+          if (-not $crt -or -not $omp) { throw 'MSVC redistributable CRT or OpenMP directory not found' }
+          foreach ($name in @('msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll')) {
+            Copy-Item (Join-Path $crt.FullName $name) (Join-Path $stage $name)
+          }
+          Copy-Item (Join-Path $omp.FullName 'vcomp140.dll') (Join-Path $stage 'vcomp140.dll')
+          Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release\utterlane-speech-worker.exe') (Join-Path $stage 'utterlane-speech-worker.exe')
+          Copy-Item (Join-Path $env:SPEAKER_BUILD_DIR 'Release\utterlane-speaker-stream.exe') (Join-Path $stage 'utterlane-speaker-stream.exe')
+          $required = @('crispasr.dll','crispasr.exe','ggml.dll','ggml-base.dll','ggml-cpu.dll','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','vcomp140.dll','utterlane-speech-worker.exe','utterlane-speaker-stream.exe','LICENSE.txt','THIRD_PARTY_NOTICES.txt')
+          foreach ($name in $required) {
+            if (-not (Test-Path (Join-Path $stage $name))) { throw "staged CrispASR file missing: $name" }
+          }
+          "CRISPASR_STAGE=$stage" >> $env:GITHUB_ENV
+
+      - name: Package the Windows release
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.version.outputs.version }}'
+          $releaseOut = Join-Path $env:RUNNER_TEMP 'release-out'
+          $exe = Join-Path $env:CARGO_TARGET_DIR 'release\utterlane.exe'
+          $codec = Join-Path $env:CODEC_STAGE 'bin\utterlane-audio-codec.exe'
+          if (-not (Test-Path $exe)) { throw "release application missing: $exe" }
+          if (-not (Test-Path $codec)) { throw "codec worker missing: $codec" }
+          python scripts/package_windows.py `
+            --exe $exe `
+            --codec $codec `
+            --crispasr-dir $env:CRISPASR_STAGE `
+            --version $version `
+            --out $releaseOut `
+            --zip `
+            --source-commit $env:GITHUB_SHA `
+            --source-url "https://github.com/$env:GITHUB_REPOSITORY"
+          if ($LASTEXITCODE -ne 0) { throw 'package_windows.py failed' }
+          $packageDir = Join-Path $releaseOut "Utterlane-Desktop-$version-windows-x64"
+          $zip = "$packageDir.zip"
+          $manifest = Get-Content (Join-Path $packageDir 'manifest.json') -Raw | ConvertFrom-Json
+          if ($manifest.version -ne $version) { throw "manifest version mismatch: $($manifest.version)" }
+          if ($manifest.source_commit -ne $env:GITHUB_SHA) { throw "manifest source commit mismatch: $($manifest.source_commit)" }
+          if ($manifest.source_dirty) { throw 'package was built from a dirty checkout' }
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $bytes = (Get-Item $zip).Length
+          "zip_sha256=$hash" >> $env:GITHUB_OUTPUT
+          "zip_bytes=$bytes" >> $env:GITHUB_OUTPUT
+          "package_dir=$packageDir" >> $env:GITHUB_OUTPUT
+          "file_count=$($manifest.files.Count)" >> $env:GITHUB_OUTPUT
+          "package_bytes=$((Get-ChildItem $packageDir -Recurse -File | Measure-Object -Property Length -Sum).Sum)" >> $env:GITHUB_OUTPUT
+          Write-Output "Package: $packageDir"
+          Write-Output "Manifest entries: $($manifest.files.Count)"
+          Write-Output "ZIP bytes: $bytes"
+          Write-Output "ZIP SHA-256: $hash"
+
+      - name: Verify the assembled folder
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packageDir = '${{ steps.package.outputs.package_dir }}'
+          python scripts/package_windows.py --verify-only $packageDir
+          if ($LASTEXITCODE -ne 0) { throw 'package verification failed' }
+
+      - name: Verify the ZIP round trip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.version.outputs.version }}'
+          $packageDir = '${{ steps.package.outputs.package_dir }}'
+          $zip = "$packageDir.zip"
+          $extract = Join-Path $env:RUNNER_TEMP 'zip-verify'
+          if (Test-Path $extract) { Remove-Item $extract -Recurse -Force }
+          Expand-Archive -Path $zip -DestinationPath $extract
+          $extracted = Join-Path $extract "Utterlane-Desktop-$version-windows-x64"
+          python scripts/package_windows.py --verify-only $extracted
+          if ($LASTEXITCODE -ne 0) { throw 'extracted ZIP verification failed' }
+          $folderFiles = Get-ChildItem $packageDir -Recurse -File | ForEach-Object { $_.FullName.Substring($packageDir.Length + 1) } | Sort-Object
+          $zipFiles = Get-ChildItem $extracted -Recurse -File | ForEach-Object { $_.FullName.Substring($extracted.Length + 1) } | Sort-Object
+          if (Compare-Object $folderFiles $zipFiles) { throw 'ZIP file list differs from the assembled folder' }
+          Write-Output "ZIP round trip verified: $($zipFiles.Count) files"
+
+      - name: Record the release evidence
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.version.outputs.version }}'
+          $zip = '${{ steps.package.outputs.package_dir }}.zip'
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $lines = @(
+            "## Utterlane Desktop $version - Windows x64",
+            "",
+            "- Package: ``Utterlane-Desktop-$version-windows-x64.zip``",
+            "- Manifest entries: ${{ steps.package.outputs.file_count }}",
+            "- Package bytes including manifest.json: ${{ steps.package.outputs.package_bytes }}",
+            "- ZIP bytes: ${{ steps.package.outputs.zip_bytes }}",
+            "- ZIP SHA-256: ``$hash``",
+            "- Source commit: ``$env:GITHUB_SHA``",
+            "- CrispASR source: ``$env:CRISPASR_REVISION`` (ggml ``$env:CRISPASR_GGML_REVISION``).",
+            "- Publication gate: repository variable ``UTTERLANE_DESKTOP_RELEASE`` is exactly ``true`` and the ref is a tag.",
+            "- This job does not create tags or releases, sign binaries, or qualify model-dependent recognition."
+          )
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload the release package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Utterlane-Desktop-${{ steps.version.outputs.version }}-windows-x64
+          path: ${{ steps.package.outputs.package_dir }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Attach the package to the GitHub release
+    needs: build
+    if: ${{ github.ref_type == 'tag' && vars.UTTERLANE_DESKTOP_RELEASE == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.build.outputs.version }}
+      ZIP_SHA256: ${{ needs.build.outputs.zip_sha256 }}
+      ZIP_BYTES: ${{ needs.build.outputs.zip_bytes }}
+    steps:
+      - name: Download the verified package artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Utterlane-Desktop-${{ needs.build.outputs.version }}-windows-x64
+          path: ${{ runner.temp }}/artifact
+
+      - name: Verify the downloaded artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip=$(find "$RUNNER_TEMP/artifact" -type f -name "Utterlane-Desktop-${VERSION}-windows-x64.zip" -print -quit)
+          test -n "$zip"
+          test -f "$zip"
+          actual_sha=$(sha256sum "$zip" | awk '{print $1}')
+          test "$actual_sha" = "$ZIP_SHA256"
+          actual_bytes=$(stat -c %s "$zip")
+          test "$actual_bytes" = "$ZIP_BYTES"
+          echo "Downloaded artifact matches the build: $actual_bytes bytes, SHA-256 $actual_sha"
+
+      - name: Confirm the release exists
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The workflow attaches an asset; it never creates a release or a tag.
+          gh release view "$GITHUB_REF_NAME" --json tagName,isDraft,isPrerelease,url
+
+      - name: Attach the package
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip=$(find "$RUNNER_TEMP/artifact" -type f -name "Utterlane-Desktop-${VERSION}-windows-x64.zip" -print -quit)
+          test -n "$zip"
+          gh release upload "$GITHUB_REF_NAME" "$zip" --clobber
+
+      - name: Verify the uploaded asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          repository = os.environ["GITHUB_REPOSITORY"]
+          version = os.environ["VERSION"]
+          name = f"Utterlane-Desktop-{version}-windows-x64.zip"
+          expected_bytes = int(os.environ["ZIP_BYTES"])
+          expected_sha = os.environ["ZIP_SHA256"]
+          release = json.loads(
+              subprocess.check_output(
+                  ["gh", "api", f"repos/{repository}/releases/tags/{tag}"],
+                  text=True,
+              )
+          )
+          assets = {asset["name"]: asset for asset in release.get("assets", [])}
+          asset = assets.get(name)
+          if asset is None:
+              raise SystemExit(f"release {tag} has no asset {name}")
+          if asset["size"] != expected_bytes:
+              raise SystemExit(f"asset size mismatch: {asset['size']} != {expected_bytes}")
+          digest = asset.get("digest")
+          if digest and digest != f"sha256:{expected_sha}":
+              raise SystemExit(f"asset digest mismatch: {digest}")
+          print(f"Verified release asset {name}: {asset['size']} bytes; digest {digest or 'not reported'}")
+          PY
+
+      - name: Record the publication
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## Published Utterlane Desktop ${VERSION}
+          - Release: ${GITHUB_REF_NAME}
+          - Asset: Utterlane-Desktop-${VERSION}-windows-x64.zip
+          - Bytes: ${ZIP_BYTES}
+          - SHA-256: \`${ZIP_SHA256}\`
+          - The release's draft/prerelease state was not changed.
+          EOF
