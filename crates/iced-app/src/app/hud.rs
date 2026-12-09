@@ -311,10 +311,14 @@ impl App {
 
     pub(super) fn hud_poll_period(&self) -> Option<Duration> {
         #[cfg(target_os = "macos")]
-        if self.mac_hud_visible() {
+        if self
+            .mac_hud
+            .as_ref()
+            .is_some_and(mac_hud::FloatingPanel::intended_visible)
+        {
             // The AppKit panel has no Iced window id and its snapshot is event
             // driven. Keep one bounded tick so the panel's own level audit runs
-            // while an idle HUD is visible.
+            // while an idle HUD is intended to be visible.
             return Some(Duration::from_secs(3));
         }
         if self.hud.is_none() || !self.hud_state.ready {

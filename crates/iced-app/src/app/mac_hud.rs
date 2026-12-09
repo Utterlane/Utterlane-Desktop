@@ -28,6 +28,10 @@ impl FloatingPanel {
     pub(super) fn hide(&self) {
         self.panel.hide();
     }
+
+    pub(super) fn intended_visible(&self) -> bool {
+        self.panel.intended_visible()
+    }
 }
 
 impl App {
