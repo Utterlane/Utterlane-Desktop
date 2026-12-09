@@ -1,0 +1,105 @@
+{
+  "project": "C:\\git\\Utterlane-Desktop\\.git",
+  "inventory": [
+    {
+      "path": "C:\\git\\Utterlane-Desktop\\.worktrees\\hud-always-on-top",
+      "owner_project": "C:\\git\\Utterlane-Desktop\\.git",
+      "level": 1,
+      "disposition": "keep",
+      "mixed_footprint_bytes": 6359439,
+      "verified_evidence_bytes": 13603,
+      "content_class_bytes": {
+        "verified_evidence": 13603,
+        "source": 6345836
+      },
+      "count_in_headline": true,
+      "evidence_manifest": [
+        {
+          "path": "C:\\git\\Utterlane-Desktop\\.worktrees\\hud-always-on-top\\docs\\wrap-ups\\handoffs\\hud-always-on-top.md",
+          "bytes": 13603,
+          "sha256": "6a7af331cc46601043a54da3549d6147446ad8e38997449943afd774deff4f10",
+          "consumer": "Post-merge HUD handoff; includes the PR #5 review follow-up",
+          "surviving_store": "C:\\git\\Utterlane-Desktop\\.worktrees\\hud-always-on-top\\docs\\wrap-ups\\handoffs\\hud-always-on-top.md",
+          "in_footprint": true
+        }
+      ]
+    },
+    {
+      "path": "C:\\us\\lanes\\f13a834f0d8e27504d42ac87425e5ccd17b1fe7db8ae988127947e42b9d64c95\\f897ebe79af24e7e9152e408198b5731",
+      "owner_project": "C:\\git\\Utterlane-Desktop\\.git",
+      "level": 1,
+      "disposition": "removed",
+      "mixed_footprint_bytes": null,
+      "verified_evidence_bytes": 0,
+      "content_class_bytes": {},
+      "count_in_headline": false,
+      "evidence_manifest": [
+        {
+          "path": "C:\\us\\lanes\\f13a834f0d8e27504d42ac87425e5ccd17b1fe7db8ae988127947e42b9d64c95\\f897ebe79af24e7e9152e408198b5731.json",
+          "bytes": 2414,
+          "sha256": "0508e8149dda189efbd7562919513696ef98d74cf73058aaec87310052566a40",
+          "consumer": "Cargo batch record for the 24 HUD tests after the review fixes; closed clean; exact logical bytes were not measured before close",
+          "surviving_store": "C:\\us\\lanes\\f13a834f0d8e27504d42ac87425e5ccd17b1fe7db8ae988127947e42b9d64c95\\f897ebe79af24e7e9152e408198b5731.json",
+          "in_footprint": false
+        }
+      ]
+    },
+    {
+      "path": "C:\\us",
+      "owner_project": "C:\\git\\Utterlane-Desktop\\.git",
+      "level": 2,
+      "disposition": "keep",
+      "mixed_footprint_bytes": 9699,
+      "verified_evidence_bytes": 9547,
+      "content_class_bytes": {
+        "verified_evidence": 9547,
+        "documents": 152
+      },
+      "count_in_headline": true,
+      "evidence_manifest": [
+        {
+          "path": "C:\\us\\lanes\\668ed28d400992658375ec4a47c0d663b22184632c5fc9252fef4db94874dd35\\42f0d291df1c4efcbd271931ae66af5b.json",
+          "bytes": 2491,
+          "sha256": "bbd8eb7d6cc6a734f51a499952e777a87029fc1a7de0645cf2dfcde6e7da24ca",
+          "consumer": "HUD test build receipt",
+          "surviving_store": "C:\\us\\lanes\\668ed28d400992658375ec4a47c0d663b22184632c5fc9252fef4db94874dd35\\42f0d291df1c4efcbd271931ae66af5b.json",
+          "in_footprint": true
+        },
+        {
+          "path": "C:\\us\\lanes\\0c99c149b70d7bb13c19985e4966fae9b74daabf53292180ddafa0c3c37acf09\\2e5e4b87df6a4a9594d40be2f3406e62.json",
+          "bytes": 2322,
+          "sha256": "9e8cdfac4a52377322f92b8009131738fa52a47ec8b014a195d8a7beafc58f15",
+          "consumer": "HUD compile check receipt",
+          "surviving_store": "C:\\us\\lanes\\0c99c149b70d7bb13c19985e4966fae9b74daabf53292180ddafa0c3c37acf09\\2e5e4b87df6a4a9594d40be2f3406e62.json",
+          "in_footprint": true
+        },
+        {
+          "path": "C:\\us\\lanes\\0960606ccef35dd7804655df20e5b9073f6b3e524367a703bf04fcb5c3d06743\\5877fbd4a56142f7803f3c8bf5e0e547.json",
+          "bytes": 2320,
+          "sha256": "a0f4cbdc3a52b2a4ad47efd9c39cfc72d6943e74ccebaed42acc33557a87f67e",
+          "consumer": "Superseded first test build receipt",
+          "surviving_store": "C:\\us\\lanes\\0960606ccef35dd7804655df20e5b9073f6b3e524367a703bf04fcb5c3d06743\\5877fbd4a56142f7803f3c8bf5e0e547.json",
+          "in_footprint": true
+        },
+        {
+          "path": "C:\\us\\lanes\\f13a834f0d8e27504d42ac87425e5ccd17b1fe7db8ae988127947e42b9d64c95\\f897ebe79af24e7e9152e408198b5731.json",
+          "bytes": 2414,
+          "sha256": "0508e8149dda189efbd7562919513696ef98d74cf73058aaec87310052566a40",
+          "consumer": "Follow-up HUD test build receipt",
+          "surviving_store": "C:\\us\\lanes\\f13a834f0d8e27504d42ac87425e5ccd17b1fe7db8ae988127947e42b9d64c95\\f897ebe79af24e7e9152e408198b5731.json",
+          "in_footprint": true
+        }
+      ]
+    }
+  ],
+  "peer_referrals": [],
+  "content_class_table": {
+    "verified_evidence": 23150,
+    "build_output": 0,
+    "dependency_cache": 0,
+    "logs": 0,
+    "documents": 152,
+    "source": 6345836,
+    "unknown": 0
+  }
+}
