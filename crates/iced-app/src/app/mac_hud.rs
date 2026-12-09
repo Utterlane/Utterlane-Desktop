@@ -48,7 +48,8 @@ impl App {
                 Task::none()
             };
             self.present_mac_hud(true)?;
-            if let Some(hud) = &self.mac_hud {
+            if let Some(hud) = &mut self.mac_hud {
+                hud.panel.ensure_visible_top_most()?;
                 hud.panel.show(reveal)?;
             }
             Ok(events)
