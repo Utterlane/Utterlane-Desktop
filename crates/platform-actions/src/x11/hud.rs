@@ -305,8 +305,7 @@ fn add_above(
     xid: Window,
     atoms: &HudAtoms,
 ) -> io::Result<()> {
-    // EWMH owns the state property, so request the change from the window manager
-    // as well as recording it for the next presence read.
+    // EWMH owns the state property, so request the change from the window manager.
     let state = ClientMessageEvent::new(
         32,
         xid,
