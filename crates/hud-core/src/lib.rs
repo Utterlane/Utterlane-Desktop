@@ -1,5 +1,9 @@
-//! GUI-independent motion for the Utterlane Desktop HUD.
+//! GUI-independent motion and presence for the Utterlane Desktop HUD.
 
+mod presence;
+pub use presence::{
+    Ensure, EnsureError, HudSurface, Presence, TopMost, ensure_visible_on_top,
+};
 use std::time::{Duration, Instant};
 
 /// The meter publishes one RMS level per 25 ms of audio.
