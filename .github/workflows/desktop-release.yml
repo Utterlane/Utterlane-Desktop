@@ -176,8 +176,10 @@ jobs:
           $stage = Join-Path $env:RUNNER_TEMP 'codec-stage'
           # Match the release-packaging prerequisites in docs/release-packaging.md,
           # and run the worker's checked-in protocol and source-manifest tests
-          # before the binary enters the package.
-          cmake -S native/audio-codec -B $build -G 'Visual Studio 17 2022' -A x64 `
+          # before the binary enters the package. Omit -G: the windows-latest image
+          # moved from Visual Studio 17 to 18, so the default generator is the
+          # installed one. -A x64 keeps the target platform explicit.
+          cmake -S native/audio-codec -B $build -A x64 `
             -DFFMPEG_ROOT="$env:FFMPEG_SDK_ROOT" -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
           if ($LASTEXITCODE -ne 0) { throw 'codec configure failed' }
           cmake --build $build --config Release --target utterlane-audio-codec -j $env:NUMBER_OF_PROCESSORS
@@ -219,7 +221,7 @@ jobs:
           $build = Join-Path $env:RUNNER_TEMP 'crispasr-build'
           # The bundled CLI keeps Utterlane's icon through the repository's
           # approved CMake include (crates/iced-app/README.md).
-          cmake -S $env:CRISPASR_SOURCE_ROOT -B $build -G 'Visual Studio 17 2022' -A x64 `
+          cmake -S $env:CRISPASR_SOURCE_ROOT -B $build -A x64 `
             -DCMAKE_BUILD_TYPE=Release `
             -DBUILD_SHARED_LIBS=ON `
             -DCRISPASR_BUILD_TESTS=OFF `
@@ -239,7 +241,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $build = Join-Path $env:RUNNER_TEMP 'speaker-build'
-          cmake -S native/speaker-stream -B $build -G 'Visual Studio 17 2022' -A x64 `
+          cmake -S native/speaker-stream -B $build -A x64 `
             -DCMAKE_BUILD_TYPE=Release `
             -DCRISPASR_SOURCE="$env:CRISPASR_SOURCE_ROOT"
           if ($LASTEXITCODE -ne 0) { throw 'speaker worker configure failed' }
