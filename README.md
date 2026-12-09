@@ -1,13 +1,26 @@
 # Utterlane Desktop
 
-Utterlane is a local-first desktop transcription application under development. Its accepted interaction design covers Dictation, Markdown Notes, speaker-labelled Meetings, Lecture captions from computer audio and optional microphones, and a reserved Agentic mode that currently follows the Dictation path.
+Utterlane Desktop is a public, local-first desktop transcription application. Its accepted interaction design covers Dictation, Markdown Notes, speaker-labelled Meetings, Lecture captions from computer audio and optional microphones, and a reserved Agentic mode that currently follows the Dictation path.
+
+Utterlane is cross-platform, but only Windows has been tested. Windows x64 is the published preview and the only platform with native validation. **macOS, Linux X11 and Linux Wayland are experimental**: their implementations are source-complete and build from this checkout, but native acceptance is still open. See [Platform support](#platform-support).
 
 - [Run the native graphical workspace](#run-the-native-graphical-workspace) from an Iced source checkout, or use the separate [recorder CLI](#native-recorder-and-recovery-cli).
 - [Windows release packaging](docs/release-packaging.md). Assemble and verify the complete runtime folder before publishing a release.
 - [Run the approved desktop mockup](docs/mockup-design/README.md#run-the-mockup). Open `docs/mockup-design/index.html` locally to try the Blue Harmony workspace, floating controls and searchable transcript history. No build is required.
 - [Desktop design kit](docs/design-kit/README.md). Use this reference when building a screen, a dialog or an overlay.
 - [Core values](CORE_VALUES.md). These are requirements, including preserving recoverable audio and text after interruption.
-- [Utterlane for Android](https://github.com/lrq3000/Utterlane) is a separate implementation with shared product values. See [deliberate differences](deliberate-differences.md) for the behaviors that intentionally differ and why.
+- [Utterlane for Android](https://github.com/Utterlane/Utterlane) is a separate implementation with shared product values. See [deliberate differences](deliberate-differences.md) for the behaviors that intentionally differ and why.
+
+## Platform support
+
+| Platform | Status | What is verified |
+| --- | --- | --- |
+| Windows 10/11 x64 | **Preview, tested** | Packaged release, live recording, transcription, audio import and export, optional speaker labels, HUD, recovery and release packaging. Synthetic tests and process-death recovery run on this host. |
+| Linux X11 | **Experimental** | Source implementation and the Iced HUD coherent with X11 focus handling. Native X11 acceptance, including Xvfb/Openbox and a real session, is still open. |
+| Linux Wayland | **Experimental** | Source implementation of the wlroots layer-shell HUD, with separate GNOME Shell and KDE Plasma integrations. Native compositor acceptance is still open, and no universal Wayland overlay support is claimed. |
+| macOS | **Experimental** | Source implementation of the AppKit panel and its Keyboard control. A native macOS build and AppKit/Xcode checks have not been run, so no native claim is made. |
+
+Only the Windows build is published. On other platforms, build and run from this checkout; see [Run the native graphical workspace](#run-the-native-graphical-workspace) and [Verification and limits](#verification-and-limits). Report the exact distribution, display session and compositor when filing an issue for an experimental platform.
 
 The mockup is a design reference. Its recording, model, import, clipboard and operating-system interactions are demonstrations; they do not establish native capability or crash durability.
 
@@ -19,7 +32,7 @@ From the repository root, run:
 cargo run --locked --manifest-path crates/iced-app/Cargo.toml
 ```
 
-This starts the `utterlane` Iced application. Add `--offline` before Cargo's `--manifest-path` when the pinned dependencies are already cached. To use a separate workspace, append `-- --data-dir "PATH/TO/PRIVATE-DIR"`. The recorder CLI below is a different executable. The [M4 ledger](TODO.md#m4-native-workspace-source-and-validation) records what has been verified through the graphical entry point. This is a source milestone; no downloadable application binary or installer is provided.
+This starts the `utterlane` Iced application. Add `--offline` before Cargo's `--manifest-path` when the pinned dependencies are already cached. To use a separate workspace, append `-- --data-dir "PATH/TO/PRIVATE-DIR"`. The recorder CLI below is a different executable. The [M4 ledger](TODO.md#m4-native-workspace-source-and-validation) records what has been verified through the graphical entry point. A Windows x64 preview is published in [Releases](https://github.com/Utterlane/Utterlane-Desktop/releases); no installer, and no package for macOS or Linux, is provided yet.
 
 For compressed media imports, explicit M4A recovery exports, or optional M4A compression of live History, approved Windows release packages ship the pinned codec worker and its matching shared libraries with the LGPL notice set; a source checkout can [build the audio codec worker](native/audio-codec/README.md#build-and-exercise) and place it and its libraries beside the executable. In the graphical app on Windows, Linux and macOS, **Storage & privacy** offers compression for new live recordings when the local encode/decode check passes. WAV remains the default and the fallback. The application does not search for a system installation of FFmpeg.
 

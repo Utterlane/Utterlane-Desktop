@@ -2,7 +2,7 @@
 
 Utterlane turns speech into text people can use where they are already working. A writer can dictate into an editor, a note-taker can add to a Markdown notebook, and a listener can read captions without having to keep the recording. Someone with an existing audio file can start there, without setting up a microphone. All four journeys should work locally after model setup, without an account, subscription, per-minute charge or service quota.
 
-**Publication status:** The approved [Blue Harmony workspace](docs/mockup-design/index.html) runs in a browser; its [run instructions](docs/mockup-design/README.md#run-the-mockup) explain which interactions use sample data. The public headless controller and recorder CLI have separate [recovery evidence](TODO.md#production-headless-controller-checkpoint). The [M4 ledger](TODO.md#m4-native-workspace-source-and-validation) tracks the ordinary graphical entry point. Windows, Linux and macOS remain delivery targets; no installed application is qualified.
+**Publication status:** The approved [Blue Harmony workspace](docs/mockup-design/index.html) runs in a browser; its [run instructions](docs/mockup-design/README.md#run-the-mockup) explain which interactions use sample data. The public headless controller and recorder CLI have separate [recovery evidence](TODO.md#production-headless-controller-checkpoint). The [M4 ledger](TODO.md#m4-native-workspace-source-and-validation) tracks the ordinary graphical entry point. A Windows x64 preview is published in [Releases](https://github.com/Utterlane/Utterlane-Desktop/releases); Windows, Linux and macOS remain delivery targets, and macOS and Linux are experimental and not natively qualified.
 
 ## What must a user be able to do?
 
