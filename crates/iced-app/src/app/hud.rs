@@ -43,7 +43,7 @@ const GRIP: &str = "floating-controls-grip";
 const KEYBOARD: &str = "floating-controls-keyboard";
 const SCALE_UP: &str = "floating-controls-scale-up";
 const SCALE_DOWN: &str = "floating-controls-scale-down";
-const SCALE_MENU_HEIGHT: f32 = 68.;
+pub(super) const SCALE_MENU_HEIGHT: f32 = 68.;
 pub(super) const FOCUS_SCOPE: &str = "floating-controls-scope";
 pub(super) const SETTINGS_ID: &str = "floating-controls-settings";
 pub(super) const RECORD_ID: &str = "floating-controls-record";
@@ -77,7 +77,7 @@ pub(crate) enum Event {
     ToggleScaleMenu(bool),
     DismissScaleMenu,
     StepScale(bool),
-    Area(Option<Rectangle>),
+    Area(Option<Rectangle>, bool),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -116,9 +116,9 @@ pub(super) struct State {
     linger_until: Instant,
     next_area: Instant,
     querying: bool,
-    output: f32,
+    pub(super) output: f32,
     modes: bool,
-    scale_menu: bool,
+    pub(super) scale_menu: bool,
     finishing: bool,
 }
 
@@ -156,13 +156,20 @@ impl Default for State {
 
 impl State {
     pub(super) fn reopen(&mut self) {
-        // Retain only the user's placement and mode-specific sizes across window lifetimes.
-        let (anchor, bars, finishing) = (self.anchor, self.bars, self.finishing);
+        // Retain the user's placement, mode-specific sizes, expansion intent and
+        // in-flight finishing state across a window recreation. The live caption,
+        // meter and take are projected by the app onto the new surface.
+        let anchor = self.anchor;
+        let bars = self.bars;
+        let finishing = self.finishing;
+        let force_expand = self.force_expand;
+        let linger_until = self.linger_until;
         *self = Self {
             anchor,
             bars,
             finishing,
-            linger_until: Instant::now() + Duration::from_millis(1800),
+            force_expand,
+            linger_until: linger_until.max(Instant::now() + Duration::from_millis(1800)),
             ..Self::default()
         };
     }
@@ -171,8 +178,8 @@ impl State {
             id.starts_with("take-") && matches!(stage.as_str(), "Transcribing locally" | "Queued")
         });
     }
-    pub(super) fn initial_window(&self, lecture: bool, scale: f32) -> (Size, window::Position) {
-        let f = self.frame(lecture, scale, 0., false);
+    pub(super) fn initial_window(&self, lecture: bool, scale: f32, output: f32) -> (Size, window::Position) {
+        let f = self.frame(lecture, scale, output, false);
         let position = if self.area.is_some() && self.anchor.is_some() {
             window::Position::Specific(f.rect.position())
         } else {
@@ -337,7 +344,7 @@ impl App {
             .map_or_else(|| self.prefs.hud_scale(), |f| f.scale)
     }
 
-    fn hud_has_output(&self) -> bool {
+    pub(super) fn hud_has_output(&self) -> bool {
         self.workspace.discard_warning.is_some()
             || self.hud_caption().is_some()
             || (self.workspace.active && !self.caption_status.is_empty())
@@ -422,7 +429,7 @@ impl App {
             s.next_area = now + Duration::from_secs(3);
             tasks.push(
                 window::run(id, |w| {
-                    platform_actions::hud_work_area(w)
+                    let area = platform_actions::hud_work_area(w)
                         .ok()
                         .filter(|a| a.iter().all(|n| n.is_finite()) && a[2] > 0. && a[3] > 0.)
                         .map(|[x, y, width, height]| Rectangle {
@@ -430,9 +437,24 @@ impl App {
                             y,
                             width,
                             height,
-                        })
+                        });
+                    // Audit the top-most band on the existing three-second monitor
+                    // poll. A read is cheap and a write happens only after an actual
+                    // loss; this catches resume, monitor hotplug and shell restarts
+                    // without a separate timer or a tight loop.
+                    let on_top = match platform_actions::hud_presence(w) {
+                        Ok(platform_actions::HudPresence::Visible(platform_actions::HudTopMost::Asserted))
+                        | Ok(platform_actions::HudPresence::Visible(platform_actions::HudTopMost::Unknown)) => true,
+                        Ok(platform_actions::HudPresence::Hidden)
+                        | Ok(platform_actions::HudPresence::Visible(_))
+                        | Ok(platform_actions::HudPresence::Missing) => {
+                            platform_actions::ensure_hud_visible_on_top(w).is_ok()
+                        }
+                        Err(_) => false,
+                    };
+                    (area, on_top)
                 })
-                .map(move |area| Message::HudEvent(id, Event::Area(area))),
+                .map(move |(area, on_top)| Message::HudEvent(id, Event::Area(area, on_top))),
             );
         }
         // A monitor query can finish after the whole reveal. Advance an in-flight transition on the last known geometry and clamp again on reply.
@@ -541,9 +563,16 @@ impl App {
                 }
                 s.focus_grip_when_open = true;
             }
-            Event::Area(area) => {
+            Event::Area(area, on_top) => {
                 s.querying = false;
                 s.area = area;
+                if !on_top && !self.quitting && s.keyboard_visit.is_none() && !s.keyboard {
+                    // The native re-assert did not take. Keep the live surface
+                    // (and take) intact; an explicit Show now recreates it.
+                    self.platform_notice =
+                        "Floating controls could not stay on top. Select Show HUD to recreate them."
+                            .into();
+                }
             }
             Event::Moved(pos) => {
                 let actual = Point::new(pos.x * s.scale(), pos.y * s.scale());
@@ -693,7 +722,27 @@ impl App {
                 };
             }
         }
-        self.sync_hud()
+        let ensure = if matches!(
+            event,
+            Event::Show | Event::CaptureReveal | Event::Reveal
+        ) {
+            Self::ensure_hud_top_most(id)
+        } else {
+            Task::none()
+        };
+        self.sync_hud().chain(ensure)
+    }
+
+    /// Ask the desktop to put an existing HUD in front. The platform adapter
+    /// reports when it cannot re-assert and the app must recreate the window.
+    fn ensure_hud_top_most(id: window::Id) -> Task<Message> {
+        #[cfg(any(windows, target_os = "linux"))]
+        return window::run(id, |w| {
+            platform_actions::ensure_hud_visible_on_top(w).map_err(|error| error.to_string())
+        })
+        .map(move |result| Message::HudEnsure(id, result));
+        #[cfg(not(any(windows, target_os = "linux")))]
+        return Task::none();
     }
 
     pub(super) fn hud_resized(&mut self, size: Size) {

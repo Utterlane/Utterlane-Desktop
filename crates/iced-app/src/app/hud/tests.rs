@@ -34,6 +34,35 @@ fn keyboard_control_requires_a_shown_hud_and_escape_keeps_it_open() {
 }
 
 #[test]
+fn recreation_keeps_placement_scale_and_expansion_intent() {
+    let now = Instant::now();
+    let mut state = State::default();
+    state.area = Some(Rectangle {
+        x: 0.,
+        y: 0.,
+        width: 1280.,
+        height: 800.,
+    });
+    state.anchor = Some(Point::new(420., 540.));
+    state.bars = [Size::new(500., 52.), Size::new(610., 64.)];
+    state.finishing = true;
+    state.force_expand = true;
+    state.linger_until = now + Duration::from_secs(9);
+    let linger = state.linger_until;
+
+    state.reopen();
+
+    assert_eq!(state.anchor, Some(Point::new(420., 540.)));
+    assert_eq!(state.bars, [Size::new(500., 52.), Size::new(610., 64.)]);
+    assert!(state.finishing);
+    assert!(state.force_expand);
+    assert!(state.linger_until >= linger);
+    let (size, position) = state.initial_window(false, 1., 48.);
+    assert_eq!(size, Size::new(500., 100.));
+    assert!(matches!(position, window::Position::Specific(_)));
+}
+
+#[test]
 fn dot_and_transient_captions_share_the_compact_bar_center_on_a_negative_monitor() {
     let mut state = State::default();
     state.area = Some(Rectangle {
