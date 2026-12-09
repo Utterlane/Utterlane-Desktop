@@ -25,7 +25,6 @@ x11rb::atom_manager! {
         _NET_WM_STATE_ABOVE,
         _NET_WM_STATE_SKIP_TASKBAR,
         _NET_WM_STATE_SKIP_PAGER,
-        _NET_RESTACK_WINDOW,
         WM_PROTOCOLS,
         WM_TAKE_FOCUS,
     }
@@ -314,24 +313,15 @@ fn add_above(
         atoms._NET_WM_STATE,
         ClientMessageData::from([1, atoms._NET_WM_STATE_ABOVE, 0, 1, 0]),
     );
-    let restack = ClientMessageEvent::new(
-        32,
-        xid,
-        atoms._NET_RESTACK_WINDOW,
-        ClientMessageData::from([1, xid, 0, 0, 1]),
-    );
     let masks = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
     conn.send_event(false, root, masks, state)
         .map_err(io::Error::other)?
         .check()
         .map_err(io::Error::other)?;
-    conn.send_event(false, root, masks, restack)
-        .map_err(io::Error::other)?
-        .check()
-        .map_err(io::Error::other)?;
-    // Some window managers ignore the pager-style restack message. A direct
-    // configure request is the application path for its own window and is
-    // harmless when the manager already raised it.
+    // A normal application raise uses the ConfigureRequest path. EWMH's
+    // `_NET_RESTACK_WINDOW` is only for pagers, so it is not sent. A manager may
+    // refuse this request; the next presence audit observes the WM-owned state
+    // and the app escalates to recreation after repeated refusal.
     conn.configure_window(
         xid,
         &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),

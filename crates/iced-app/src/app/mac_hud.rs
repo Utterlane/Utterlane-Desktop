@@ -80,7 +80,7 @@ impl App {
         if self
             .mac_hud
             .as_ref()
-            .is_none_or(|hud| !include_hidden && !hud.panel.visible())
+            .is_none_or(|hud| !include_hidden && !hud.intended_visible())
         {
             return Ok(());
         }

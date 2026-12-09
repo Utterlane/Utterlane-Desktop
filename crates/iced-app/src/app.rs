@@ -946,6 +946,11 @@ pub struct App {
     /// Set only after an explicit ensure fails. The next Closed event recreates
     /// the HUD once with the same preserved state and live take.
     hud_recreate: Option<window::Id>,
+    /// Consecutive monitor audits that found the HUD outside its top-most band.
+    /// Two consecutive losses mark `hud_top_most_lost`, which makes the next
+    /// explicit Show recreate the surface instead of only retrying the request.
+    hud_top_most_failures: u8,
+    hud_top_most_lost: bool,
     capture_generation: Option<u32>,
     recording_started: Option<Instant>,
     discard_confirmation: discard::Confirmation,
@@ -1285,6 +1290,8 @@ impl App {
                 hud: None,
                 hud_state: hud::State::default(),
                 hud_recreate: None,
+                hud_top_most_failures: 0,
+                hud_top_most_lost: false,
                 capture_generation: None,
                 recording_started: None,
                 discard_confirmation: discard::Confirmation::default(),
@@ -1648,6 +1655,18 @@ impl App {
             return self.open_gnome_hud(renderer, !reveal);
         }
         if let Some(id) = self.hud {
+            if self.hud_top_most_lost
+                && !self.hud_state.keyboard_controlled()
+                && !self.quitting
+            {
+                // The monitor audit already saw the band lost more than once.
+                // This explicit Show is the user's evidence that the HUD is not
+                // visible, so recreate it with top-most set at creation.
+                self.hud_top_most_lost = false;
+                self.hud_top_most_failures = 0;
+                self.hud_recreate = Some(id);
+                return self.close(id);
+            }
             return self.hud_event(
                 id,
                 if reveal {
@@ -1657,6 +1676,8 @@ impl App {
                 },
             );
         }
+        self.hud_top_most_failures = 0;
+        self.hud_top_most_lost = false;
         let scale = self.prefs.hud_scale();
         let mut output = if self.hud_has_output() {
             self.hud_state.output.max(24.)

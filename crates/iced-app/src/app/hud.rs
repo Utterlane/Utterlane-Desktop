@@ -77,7 +77,7 @@ pub(crate) enum Event {
     ToggleScaleMenu(bool),
     DismissScaleMenu,
     StepScale(bool),
-    Area(Option<Rectangle>),
+    Area(Option<Rectangle>, bool),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -174,6 +174,9 @@ impl State {
             linger_until: linger_until.max(Instant::now() + Duration::from_millis(1800)),
             ..Self::default()
         };
+    }
+    pub(super) fn keyboard_controlled(&self) -> bool {
+        self.keyboard || self.keyboard_visit.is_some()
     }
     pub(super) fn catalog(&mut self, queue: &[super::Row]) {
         self.finishing = queue.iter().any(|(id, _, stage)| {
@@ -314,7 +317,7 @@ impl App {
         if self
             .mac_hud
             .as_ref()
-            .is_some_and(mac_hud::FloatingPanel::intended_visible)
+            .is_some_and(super::mac_hud::FloatingPanel::intended_visible)
         {
             // The AppKit panel has no Iced window id and its snapshot is event
             // driven. Keep one bounded tick so the panel's own level audit runs
@@ -457,20 +460,22 @@ impl App {
                     // poll. A read is cheap and a write happens only after an actual
                     // loss; this catches resume, monitor hotplug and shell restarts
                     // without a separate timer or a tight loop. A refusal is retried
-                    // on the next poll; an explicit Show may recreate the surface.
-                    match platform_actions::hud_presence(w) {
+                    // on the next poll; two consecutive losses make the next
+                    // explicit Show recreate the surface.
+                    let on_top = match platform_actions::hud_presence(w) {
                         Ok(platform_actions::HudPresence::Visible(platform_actions::HudTopMost::Asserted))
-                        | Ok(platform_actions::HudPresence::Visible(platform_actions::HudTopMost::Unknown)) => {}
+                        | Ok(platform_actions::HudPresence::Visible(platform_actions::HudTopMost::Unknown)) => true,
                         Ok(platform_actions::HudPresence::Hidden)
                         | Ok(platform_actions::HudPresence::Visible(_))
                         | Ok(platform_actions::HudPresence::Missing) => {
                             let _ = platform_actions::ensure_hud_visible_on_top(w);
+                            false
                         }
-                        Err(_) => {}
-                    }
-                    area
+                        Err(_) => false,
+                    };
+                    (area, on_top)
                 })
-                .map(move |area| Message::HudEvent(id, Event::Area(area))),
+                .map(move |(area, on_top)| Message::HudEvent(id, Event::Area(area, on_top))),
             );
         }
         // A monitor query can finish after the whole reveal. Advance an in-flight transition on the last known geometry and clamp again on reply.
@@ -579,9 +584,21 @@ impl App {
                 }
                 s.focus_grip_when_open = true;
             }
-            Event::Area(area) => {
+            Event::Area(area, on_top) => {
                 s.querying = false;
                 s.area = area;
+                if on_top {
+                    self.hud_top_most_failures = 0;
+                    self.hud_top_most_lost = false;
+                } else {
+                    self.hud_top_most_failures =
+                        self.hud_top_most_failures.saturating_add(1);
+                    if self.hud_top_most_failures >= 2 {
+                        // Keep the live surface and take for an explicit Show;
+                        // that click is the evidence needed to recreate it once.
+                        self.hud_top_most_lost = true;
+                    }
+                }
             }
             Event::Moved(pos) => {
                 let actual = Point::new(pos.x * s.scale(), pos.y * s.scale());

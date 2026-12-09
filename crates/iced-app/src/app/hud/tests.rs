@@ -65,6 +65,15 @@ fn recreation_keeps_placement_scale_and_expansion_intent() {
     let (size, position) = state.initial_window(false, 1., 48.);
     assert_eq!(size, Size::new(500., 100.));
     assert!(matches!(position, window::Position::Specific(_)));
+
+    // X11 has no work-area query. A preserved anchor alone must still place a
+    // recreated HUD at the user's screen position.
+    let mut anchor_only = State::default();
+    anchor_only.anchor = Some(Point::new(200., 300.));
+    assert!(matches!(
+        anchor_only.initial_window(false, 1., 0.).1,
+        window::Position::Specific(_)
+    ));
 }
 
 #[test]
