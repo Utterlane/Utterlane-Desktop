@@ -15,7 +15,7 @@ Utterlane is cross-platform, but only Windows has been tested. Windows x64 is th
 
 | Platform | Status | What is verified |
 | --- | --- | --- |
-| Windows 10/11 x64 | **Preview, tested** | Packaged release, live recording, transcription, audio import and export, optional speaker labels, HUD, recovery and release packaging. Synthetic tests and process-death recovery run on this host. |
+| Windows x64 | **Preview, tested** | Packaged release, live recording, transcription, audio import and export, optional speaker labels, HUD, recovery and release packaging. Synthetic tests and process-death recovery run on this host. |
 | Linux X11 | **Experimental** | Source implementation and the Iced HUD coherent with X11 focus handling. Native X11 acceptance, including Xvfb/Openbox and a real session, is still open. |
 | Linux Wayland | **Experimental** | Source implementation of the wlroots layer-shell HUD, with separate GNOME Shell and KDE Plasma integrations. Native compositor acceptance is still open, and no universal Wayland overlay support is claimed. |
 | macOS | **Experimental** | Source implementation of the AppKit panel and its Keyboard control. A native macOS build and AppKit/Xcode checks have not been run, so no native claim is made. |
