@@ -23,6 +23,8 @@ export class Hud {
         this.monitor = Main.layoutManager.primaryIndex;
         this.sizes = {compact: {w: 400, h: 40}, lecture: {w: 540, h: 40}};
         this.keyboard = 'inactive';
+        this.raiseSerial = 0;
+        this.raisePending = false;
         this.root = new St.Widget({visible: false, layout_manager: new Clutter.FixedLayout(), clip_to_allocation: true});
         this.dot = new St.Widget({layout_manager: new Clutter.FixedLayout(), reactive: true, accessible_name: 'Start recording'});
         this.dotGlyph = new St.Widget({style_class: 'utterlane-dot'});
@@ -188,8 +190,15 @@ export class Hud {
                     actor.set_text('');
                 this.attemptedSerial = null;
                 this.reveal = 0;
+                this.raiseSerial = 0;
+                this.raisePending = false;
             }
             return;
+        }
+        const raised = state.raise ?? 0;
+        if (raised > this.raiseSerial) {
+            this.raiseSerial = raised;
+            this.raisePending = true;
         }
         if (state !== old) {
             const recording = live(state);
@@ -252,6 +261,7 @@ export class Hud {
         }
         const area = Main.layoutManager.getWorkAreaForMonitor(this.monitor);
         this.area = area;
+        const wasVisible = this.root.visible;
         const size = this.sizes[this.state.mode === 'Lecture' ? 'lecture' : 'compact'];
         const outputRows = [[this.caption, this.state.caption, 40],
             [this.speaker, this.state.speaker, 22], [this.warning, this.state.warning, 35]];
@@ -313,6 +323,13 @@ export class Hud {
         this.place(this.scaleMenu, 8, row, Math.min(196, width - 16), 28);
         this.meterWidth = meterWidth;
         this.root.show();
+        // The HUD lives in the Shell's chrome group, but another chrome actor can
+        // still be above it. An explicit show, or returning from a hidden state
+        // after a full-screen or monitor transition, raises it above its siblings.
+        if (!wasVisible || this.raisePending) {
+            this.root.raise_top();
+            this.raisePending = false;
+        }
         this.enterKeyboard(expanded);
         this.report();
     }
