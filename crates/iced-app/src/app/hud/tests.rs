@@ -50,6 +50,11 @@ fn recreation_keeps_placement_scale_and_expansion_intent() {
     state.linger_until = now + Duration::from_secs(9);
     let linger = state.linger_until;
 
+    // Production computes the first window before reopening the state.
+    let (size, position) = state.initial_window(false, 1., 48.);
+    assert_eq!(size, Size::new(500., 100.));
+    assert!(matches!(position, window::Position::Specific(_)));
+
     state.reopen();
 
     assert_eq!(state.anchor, Some(Point::new(420., 540.)));

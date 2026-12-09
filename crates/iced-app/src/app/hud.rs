@@ -77,7 +77,7 @@ pub(crate) enum Event {
     ToggleScaleMenu(bool),
     DismissScaleMenu,
     StepScale(bool),
-    Area(Option<Rectangle>, bool),
+    Area(Option<Rectangle>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -182,7 +182,9 @@ impl State {
     }
     pub(super) fn initial_window(&self, lecture: bool, scale: f32, output: f32) -> (Size, window::Position) {
         let f = self.frame(lecture, scale, output, false);
-        let position = if self.area.is_some() && self.anchor.is_some() {
+        // An anchor is already a user-chosen screen point. The work area is only
+        // needed for clamping, not for deciding whether a specific position exists.
+        let position = if self.anchor.is_some() {
             window::Position::Specific(f.rect.position())
         } else {
             window::Position::Default
@@ -308,6 +310,13 @@ impl App {
     }
 
     pub(super) fn hud_poll_period(&self) -> Option<Duration> {
+        #[cfg(target_os = "macos")]
+        if self.mac_hud_visible() {
+            // The AppKit panel has no Iced window id and its snapshot is event
+            // driven. Keep one bounded tick so the panel's own level audit runs
+            // while an idle HUD is visible.
+            return Some(Duration::from_secs(3));
+        }
         if self.hud.is_none() || !self.hud_state.ready {
             return None;
         }
@@ -443,20 +452,21 @@ impl App {
                     // Audit the top-most band on the existing three-second monitor
                     // poll. A read is cheap and a write happens only after an actual
                     // loss; this catches resume, monitor hotplug and shell restarts
-                    // without a separate timer or a tight loop.
-                    let on_top = match platform_actions::hud_presence(w) {
+                    // without a separate timer or a tight loop. A refusal is retried
+                    // on the next poll; an explicit Show may recreate the surface.
+                    match platform_actions::hud_presence(w) {
                         Ok(platform_actions::HudPresence::Visible(platform_actions::HudTopMost::Asserted))
-                        | Ok(platform_actions::HudPresence::Visible(platform_actions::HudTopMost::Unknown)) => true,
+                        | Ok(platform_actions::HudPresence::Visible(platform_actions::HudTopMost::Unknown)) => {}
                         Ok(platform_actions::HudPresence::Hidden)
                         | Ok(platform_actions::HudPresence::Visible(_))
                         | Ok(platform_actions::HudPresence::Missing) => {
-                            platform_actions::ensure_hud_visible_on_top(w).is_ok()
+                            let _ = platform_actions::ensure_hud_visible_on_top(w);
                         }
-                        Err(_) => false,
-                    };
-                    (area, on_top)
+                        Err(_) => {}
+                    }
+                    area
                 })
-                .map(move |(area, on_top)| Message::HudEvent(id, Event::Area(area, on_top))),
+                .map(move |area| Message::HudEvent(id, Event::Area(area))),
             );
         }
         // A monitor query can finish after the whole reveal. Advance an in-flight transition on the last known geometry and clamp again on reply.
@@ -565,16 +575,9 @@ impl App {
                 }
                 s.focus_grip_when_open = true;
             }
-            Event::Area(area, on_top) => {
+            Event::Area(area) => {
                 s.querying = false;
                 s.area = area;
-                if !on_top && !self.quitting && s.keyboard_visit.is_none() && !s.keyboard {
-                    // The native re-assert did not take. Keep the live surface
-                    // (and take) intact; an explicit Show now recreates it.
-                    self.platform_notice =
-                        "Floating controls could not stay on top. Select Show HUD to recreate them."
-                            .into();
-                }
             }
             Event::Moved(pos) => {
                 let actual = Point::new(pos.x * s.scale(), pos.y * s.scale());

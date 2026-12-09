@@ -1683,7 +1683,7 @@ impl App {
         open.then(move |_| {
             window::run(id, |w| {
                 platform_actions::configure_hud(w)?;
-                platform_actions::ensure_hud_visible_on_top(w).map(|_| ())
+                platform_actions::show_hud(w)
             })
             .then(move |result| {
                 let ready = result.is_ok();
@@ -3822,6 +3822,13 @@ impl App {
                     self.hud_recreate = Some(id);
                     return self.close(id);
                 }
+                self.workspace.notice = format!(
+                    "Floating controls could not be brought to the front: {reason}"
+                );
+            }
+            Message::HudEnsure(id, Err(reason)) if self.hud_recreate == Some(id) => {
+                // A second failure can arrive after `close` cleared `self.hud`
+                // but before the new window exists. Report it instead of looping.
                 self.workspace.notice = format!(
                     "Floating controls could not be brought to the front: {reason}"
                 );

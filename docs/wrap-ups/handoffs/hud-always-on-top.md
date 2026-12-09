@@ -65,6 +65,12 @@ The complete iced-app suite (189 tests) was not run locally: the HUD module's 24
 | H9 | X11 `_NET_WM_STATE_ABOVE` is re-asserted | Show HUD while viewable; WM raises another window | Add-above and restack messages; no focus steal | Source only; X11 tests are protocol contracts | source diff, atom test | not run |
 | H10 | GNOME/KDE/wlroots remain above normal windows | Show HUD from extension/helper | GNOME raises its chrome actor; layer-shell stays top; no duplicate surface | Source only | source diff, raise-serial test | not run |
 
+## Review follow-up (2026-12-10)
+
+An independent review found that the first X11 pass could not prove a raise: it wrote the window-manager-owned `_NET_WM_STATE` property after sending the request, so `hud_presence` reported the application's value instead of the compositor's. The property write is removed; the ensure call reports the band as unverified once and the next three-second audit reads the real property. The X11 restack now also sends a `ConfigureWindow` `Above` request for managers that ignore `_NET_RESTACK_WINDOW`. A hidden existing X11 window now returns an error so the owner recreates it through Iced rather than pretending a window it cannot map is shown. `initial_window` now honors an anchor without a work area, so X11 recreation returns to the dragged position even though its work-area query is unavailable. A second `HudEnsure` error after `close` now reports instead of looping, and the sticky audit notice is gone. On macOS the existing three-second poll now runs while an idle panel is visible, so its level audit is not limited to recording ticks.
+
+The full HUD module was rerun after the fixes: 24 passed, 0 failed, including the order that production uses for `initial_window` before `reopen`.
+
 ## Known defects and untested paths
 
 Known defects: none newly identified in the Windows repair path. The periodic audit cannot recreate by itself; it re-asserts and, on repeated failure, shows a notice that asks for Show HUD, which then recreates once. This is deliberate to avoid a recreation loop.
