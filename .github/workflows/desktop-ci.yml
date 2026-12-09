@@ -1,9 +1,11 @@
 # Windows build/test check only. This is not native parity, packaging, signing,
 # model download, or release acceptance.
 #
-# crates/app/headless is not gated yet: one clean local cold run hit a transient
-# Windows access-denied failure while saving settings, so it is omitted until
-# that flake is root-caused.
+# crates/app/headless runs each test in its own process. A label-worker entry
+# wait exceeded its old 3 s bound once when the whole suite ran in parallel on a
+# loaded host; the wait is now 15 s and a fresh process closes any settings or
+# child handles between tests. Remove this isolation once a single-process suite
+# passes repeated windows-latest runs; record the run.
 
 name: Desktop CI
 
@@ -74,6 +76,34 @@ jobs:
 
       - name: Test platform-actions
         run: cargo test --locked --manifest-path crates/platform-actions/Cargo.toml
+
+      # The app/headless suite saves settings and spawns label children. A 3 s
+      # label-worker entry wait timed out once when the whole suite ran in
+      # parallel on a loaded host; the wait is now 15 s. Run each test in its
+      # own process so settings and child handles close between tests. Remove
+      # this isolation once a single-process suite passes repeated
+      # windows-latest runs; record the run.
+      - name: Test app/headless
+        shell: pwsh
+        run: |
+          $tests = @(
+            cargo test --locked --manifest-path crates/app/headless/Cargo.toml --lib -- --list 2>&1 |
+              ForEach-Object { if ($_ -match '^(.+): test$') { $Matches[1] } }
+          )
+          if ($tests.Count -eq 0) { throw "No app/headless tests were discovered." }
+          $failed = 0
+          foreach ($test in $tests) {
+            $output = cargo test --locked --manifest-path crates/app/headless/Cargo.toml --lib -- --exact $test --test-threads=1 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "FAILED: $test"
+              $output | Write-Host
+              $failed++
+              break
+            }
+          }
+          Write-Host "Ran $($tests.Count) app/headless test cases in separate processes; failures: $failed"
+          if ($failed -gt 0) { exit 1 }
+          cargo test --locked --manifest-path crates/app/headless/Cargo.toml --test public_protocol
 
       - name: Test build scratch and Windows packaging fixtures
         run: python -B -m unittest tests.test_build_scratch tests.test_package_windows

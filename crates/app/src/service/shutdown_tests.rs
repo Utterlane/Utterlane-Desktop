@@ -338,7 +338,11 @@ fn quitting_reaps_the_native_label_child_even_when_its_caller_cannot_unwind() {
         }))).unwrap();
         tx.send(Request::SpeakerModel(Some(selection.model.clone()))).unwrap();
         tx.send(Request::LabelSpeakers(job.id.clone())).unwrap();
-        entry.recv_timeout(Duration::from_secs(3)).unwrap();
+        // Opening the fixture speaker stream can take over two seconds on a
+        // loaded Windows host. The 3 s bound flaked once when the whole suite
+        // ran in parallel; fifteen seconds still fails if the worker never
+        // enters, so the reaping assertion is unchanged.
+        entry.recv_timeout(Duration::from_secs(15)).unwrap();
         let held = started_child(&selection.model, Some(events)).unwrap();
         tx.send(Request::Quit).unwrap();
         wait_for_workspace(events, "Quit without a live label child", |event| matches!(event, Update::Quit)).unwrap();
