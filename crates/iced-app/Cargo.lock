@@ -2514,7 +2514,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "local-asr"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "embed-resource",
  "libc",
@@ -5176,7 +5176,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "utterlane"
-version = "0.35.1"
+version = "0.35.2"
 dependencies = [
  "ashpd",
  "embed-resource",
@@ -5219,7 +5219,7 @@ dependencies = [
 
 [[package]]
 name = "utterlane-desktop"
-version = "0.31.2"
+version = "0.31.3"
 dependencies = [
  "capture-store",
  "chrono",
