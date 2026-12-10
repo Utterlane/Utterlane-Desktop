@@ -464,6 +464,11 @@ jobs:
             $exe = Join-Path $directory 'crispasr.exe'
             $output = (& $exe --no-prints --dry-run-resolve --model $env:SPEECH_MODEL 2>&1 | Out-String)
             $code = $LASTEXITCODE
+            # The probe's status is data here, not the step's result. A refusal
+            # from the AVX-512 tier on a CPU without AVX-512 is a recorded
+            # limitation, and PowerShell would otherwise end the step with that
+            # non-zero code even after the branch below handled it.
+            $LASTEXITCODE = 0
             if ($code -eq 0) {
               Write-Output "engine tier $($tier.Name): executes on this runner"
               continue
@@ -476,6 +481,9 @@ jobs:
             }
             throw "engine tier $($tier.Name) probe failed (exit $code): $output"
           }
+          # No probe's status survives the loop; the step's result comes from the
+          # throws above.
+          exit 0
 
       - name: Package the Windows release
         id: package
