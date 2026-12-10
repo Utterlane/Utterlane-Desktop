@@ -1,6 +1,6 @@
 use crate::{launch, models, preferences, surfaces, workspace};
 use iced::futures::channel::mpsc as async_mpsc;
-use iced::{Element, Size, Subscription, Task, Theme, keyboard, window};
+use iced::{Element, Point, Size, Subscription, Task, Theme, keyboard, window};
 use platform_actions::{Activation, Intent, PlatformActions, PlatformEvent, PointerAnchor, Shortcut};
 use std::{
     collections::{HashMap, HashSet},
@@ -587,6 +587,12 @@ pub enum Message {
     ShowHistory(HistoryFilter),
     SkippedImportPage(usize),
     CopyText(String),
+    /// Open the copy menu for one stable message name.
+    OpenMessageMenu(&'static str, Option<Point>),
+    CopyMessage(String),
+    DismissMessageMenu,
+    MessageCopied(String, u64, Result<(), String>),
+    MessageCopiedExpired(u64),
     Retry(String),
     CancelImport(String),
     RecoveryReview,
@@ -675,6 +681,42 @@ pub struct Recovery {
 pub(crate) struct RecoveryPicker {
     id: String,
     current: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuSurface {
+    Main,
+    Hud,
+}
+
+/// The single compact copy menu shared by Home and the HUD.
+///
+/// `id` names the presented message; its text is resolved when Copy runs so a
+/// live failure is copied in the form the user is looking at. `anchor` is a
+/// window-space pointer position for Home's popover; the HUD places its inline
+/// menu below the message area instead.
+#[derive(Clone, Debug)]
+pub(crate) struct MessageMenu {
+    pub id: String,
+    pub surface: MenuSurface,
+    pub anchor: Option<Point>,
+    pub busy: bool,
+    pub copied: bool,
+    pub error: Option<String>,
+    pub serial: u64,
+}
+
+fn presented_text(value: &str) -> Option<String> {
+    (!value.trim().is_empty()).then(|| value.to_owned())
+}
+
+/// Keep a Home popover inside the logical window, four units below the pointer.
+fn message_menu_position(anchor: Option<Point>, window: Size, panel: Size) -> Point {
+    let anchor = anchor.unwrap_or_else(|| Point::new(24., 96.));
+    Point::new(
+        (anchor.x + 4.).clamp(8., (window.width - panel.width - 8.).max(8.)),
+        (anchor.y + 4.).clamp(8., (window.height - panel.height - 8.).max(8.)),
+    )
 }
 
 impl Recovery {
@@ -997,6 +1039,9 @@ pub struct App {
     pub levels: Vec<u8>,
     meter_sequence: u64,
     pub warning: Option<String>,
+    pub(crate) message_menu: Option<MessageMenu>,
+    message_menu_serial: u64,
+    main_size: Size,
     pub reminder: Option<u64>,
     reminder_client: Option<platform_actions::reminders::Client>,
     pub platform_notice: String,
@@ -1116,6 +1161,189 @@ mod recent_picker_tests {
             assert_eq!(detail.text, transcript);
             assert!(app.update(Message::CopyDetail).units() > 0);
             assert!(app.update(Message::SaveDetail).units() > 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod message_menu {
+    #[cfg(test)]
+    mod tests {
+        use super::super::*;
+        use std::time::Instant;
+
+        fn app() -> App {
+            let blocked = tempfile::NamedTempFile::new().unwrap();
+            let (mut app, _) = App::boot(&launch::Options {
+                root: Some(blocked.path().to_owned()),
+                tray: false,
+                shortcuts: false,
+                startup: false,
+                help: false,
+            });
+            // A file used as the root makes boot report a settings error; the
+            // menu tests want a clean presented-message state.
+            app.workspace.notice.clear();
+            app
+        }
+
+        /// The HUD's payload is the whole presented message area: the complete
+        /// caption (not the two painted lines), every status line and every
+        /// newline of the failure diagnostic.
+        #[test]
+        fn hud_copy_payload_keeps_the_full_caption_and_multiline_error() {
+            let mut app = app();
+            app.workspace.active = true;
+            app.workspace.can_stop = true;
+            app.caption = format!("{} tail", "spoken words ".repeat(60));
+            app.caption_status = "Recognizing locally".into();
+            app.speaker_caption = Some("Speaking: Speaker 2".into());
+            let error = "CrispASR model probe failed with status 1.\nworker stdout:\n  model: missing metadata\nworker stderr:\n  path: C:\\Models\\broken.gguf";
+            app.warning = Some(error.into());
+            let expected = format!(
+                "{}\nRecognizing locally\nSpeaking: Speaker 2\n{}",
+                app.caption, error
+            );
+            let payload = app.message_text(hud::MESSAGE_ID).unwrap();
+            assert_eq!(payload, expected);
+            assert!(payload.len() > 512, "the painted tail is capped; the copy payload is not");
+        }
+
+        #[test]
+        fn home_notices_and_the_saved_take_message_are_copied_whole() {
+            let mut app = app();
+            let notice = "CrispASR model probe failed with status 1.\nstdout:\n  first line\n  second line\nstderr:\n  final line";
+            app.workspace.notice = notice.into();
+            assert_eq!(app.message_text(workspace::NOTICE_ID).as_deref(), Some(notice));
+            let shortcut = "Notes shortcut unavailable: Alt+Shift+F9 is already registered by another application.";
+            app.shortcut_notice = shortcut.into();
+            assert_eq!(
+                app.message_text(surfaces::SHORTCUT_NOTICE_ID).as_deref(),
+                Some(shortcut)
+            );
+            app.recovery.id = "take-42".into();
+            app.recovery.title = "Recording saved".into();
+            app.recovery.info = "CrispASR model probe failed with status 1.\nThe saved audio is available.".into();
+            app.recovery.export_outcome = Some(Err("Could not write the destination".into()));
+            let expected = "Recording saved\nCrispASR model probe failed with status 1.\nThe saved audio is available.\nCould not write the destination. The take is still available; choose a different destination or retry.";
+            assert_eq!(
+                app.message_text(surfaces::RECOVERY_MESSAGE_ID).as_deref(),
+                Some(expected)
+            );
+        }
+
+        #[test]
+        fn opening_requires_a_present_message_and_the_menu_closes_with_escape_or_click_away() {
+            let mut app = app();
+            assert_eq!(
+                app.update(Message::OpenMessageMenu(workspace::NOTICE_ID, None))
+                    .units(),
+                0
+            );
+            assert!(app.message_menu.is_none());
+            app.workspace.notice = "A presented error".into();
+            let _ = app.update(Message::OpenMessageMenu(
+                workspace::NOTICE_ID,
+                Some(Point::new(12., 24.)),
+            ));
+            let menu = app.message_menu.as_ref().unwrap();
+            assert_eq!(menu.id, workspace::NOTICE_ID);
+            assert_eq!(menu.anchor, Some(Point::new(12., 24.)));
+            assert!(app
+                .update(Message::Escape(app.main, Instant::now()))
+                .units()
+                > 0);
+            assert!(app.message_menu.is_none());
+            let _ = app.update(Message::OpenMessageMenu(workspace::NOTICE_ID, None));
+            assert_eq!(app.update(Message::DismissMessageMenu).units(), 0);
+            assert!(app.message_menu.is_none());
+        }
+
+        #[test]
+        fn a_message_that_disappears_closes_its_menu() {
+            let mut app = app();
+            app.workspace.notice = "A transient error".into();
+            let _ = app.update(Message::OpenMessageMenu(workspace::NOTICE_ID, None));
+            assert!(app.message_menu.is_some());
+            app.workspace.notice.clear();
+            let _ = app.update(Message::Idle);
+            assert!(app.message_menu.is_none());
+        }
+
+        #[test]
+        fn copy_marks_the_command_busy_and_only_the_matching_serial_expires_the_chip() {
+            let mut app = app();
+            app.workspace.notice = "A presented error".into();
+            let _ = app.update(Message::OpenMessageMenu(workspace::NOTICE_ID, None));
+            assert!(app
+                .update(Message::CopyMessage(workspace::NOTICE_ID.into()))
+                .units()
+                > 0);
+            assert!(app.message_menu.as_ref().unwrap().busy);
+            let serial = app.message_menu.as_ref().unwrap().serial;
+            app.message_menu.as_mut().unwrap().copied = true;
+            let _ = app.update(Message::MessageCopiedExpired(serial + 1));
+            assert!(app.message_menu.is_some());
+            let _ = app.update(Message::MessageCopiedExpired(serial));
+            assert!(app.message_menu.is_none());
+        }
+
+        /// Opt-in visual witness for the composited Home surface. CI runs this
+        /// as a no-op; a local run with UTTERLANE_COPY_MENU_EVIDENCE=<directory>
+        /// writes both schemes. The HUD witness lives in the HUD test module,
+        /// where its private window state is available.
+        #[test]
+        fn write_home_evidence_when_requested() {
+            let Ok(directory) = std::env::var("UTTERLANE_COPY_MENU_EVIDENCE") else {
+                return;
+            };
+            let directory = std::path::PathBuf::from(directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            let mut app = app();
+            app.workspace.notice = "CrispASR model probe failed with status 1.\nworker stderr:\n  model metadata is missing\n  path: C:\\Models\\broken.gguf".into();
+            app.warning = Some("The saved audio remains available in Recovery.\nChoose a compatible model to transcribe it again.".into());
+            let _ = app.update(Message::OpenMessageMenu(
+                workspace::NOTICE_ID,
+                Some(Point::new(420., 210.)),
+            ));
+            let size = iced::Size::new(1150., 760.);
+            for dark in [false, true] {
+                use iced::advanced::{Layout, layout, mouse, renderer::Headless, widget::Tree};
+                app.system_dark = dark;
+                let theme = crate::workspace::theme(dark);
+                let mut element = app.view(app.main);
+                let mut renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(15.));
+                let mut tree = Tree::new(element.as_widget());
+                let node = element.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(iced::Size::ZERO, size),
+                );
+                element.as_widget().draw(
+                    &tree,
+                    &mut renderer,
+                    &theme,
+                    &iced::advanced::renderer::Style {
+                        text_color: theme.palette().text,
+                    },
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &iced::Rectangle::with_size(size),
+                );
+                let pixels = renderer.screenshot(
+                    iced::Size::new(size.width as u32, size.height as u32),
+                    1.,
+                    theme.palette().background,
+                );
+                image::save_buffer(
+                    directory.join(if dark { "home-dark.png" } else { "home-light.png" }),
+                    &pixels,
+                    size.width as u32,
+                    size.height as u32,
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+            }
         }
     }
 }
@@ -1338,6 +1566,9 @@ impl App {
                 levels: vec![],
                 meter_sequence: 0,
                 warning: None,
+                message_menu: None,
+                message_menu_serial: 0,
+                main_size: Size::new(1150., 760.),
                 reminder: None,
                 reminder_client: None,
                 platform_notice: String::new(),
@@ -1453,10 +1684,24 @@ impl App {
             .then_some(Duration::from_millis(120))
             .or_else(|| self.hud_poll_period())
             .or_else(|| self.discard_confirmation.deadline().map(|_| Duration::from_millis(120)));
+        // Keep the copied acknowledgment transient without a blocking timer.
+        // The subscription exists only while the chip is visible and clears it
+        // once; the next rebuild drops the subscription.
+        let copied = self
+            .message_menu
+            .as_ref()
+            .filter(|menu| menu.copied)
+            .map(|menu| {
+                let serial = menu.serial;
+                iced::time::every(Duration::from_millis(1800))
+                    .with(serial)
+                    .map(|(serial, _)| Message::MessageCopiedExpired(serial))
+            });
         Subscription::batch([
             periodic.map_or_else(Subscription::none, |period| {
                 iced::time::every(period).map(|_| Message::Tick)
             }),
+            copied.map_or_else(Subscription::none, |copied| copied),
             self.hud.zip(self.hud_motion_period()).map_or_else(Subscription::none, |(id, period)| {
                 iced::time::every(period).with(id).map(|(id, _)| Message::HudEvent(id, hud::Event::Pulse))
             }),
@@ -1589,6 +1834,10 @@ impl App {
         } else {
             iced::widget::stack![body].into()
         };
+        // Keep this layer in every main-window frame. Its children are inert
+        // when the menu is closed, so opening one cannot reset the body's focus,
+        // caret or scroll state.
+        let body = self.message_menu_layer(body, id);
         surfaces::ordered_dialog(body, id, self.delete_confirmation.is_some(), false)
     }
     pub(crate) fn finishing_count(&self) -> usize {
@@ -3117,6 +3366,9 @@ impl App {
                 });
                 return self.open_settings(Some(self.workspace_invoker(invoker)));
             }
+            Action::OpenMessageMenu(id, pointer) => {
+                return self.open_message_menu(id, pointer);
+            }
             Action::CopyHome => {
                 if self.workspace.can_copy_home() {
                     // Session-only and appended transcripts may have no matching History record. Copy exactly the text offered by Home.
@@ -3158,6 +3410,246 @@ impl App {
         }
     }
 
+    /// Resolve one stable message name to the complete text currently presented.
+    ///
+    /// The HUD caption is deliberately taken from the full caption, not from the
+    /// two-line tail the floating surface paints, so "Copy message" never copies
+    /// a clipped diagnostic or drops a long transcription error.
+    fn message_text(&self, id: &str) -> Option<String> {
+        match id {
+            workspace::NOTICE_ID => presented_text(&self.workspace.notice),
+            workspace::DISCARD_WARNING_ID => self
+                .workspace
+                .discard_warning
+                .as_deref()
+                .and_then(presented_text),
+            surfaces::PLATFORM_NOTICE_ID => presented_text(&self.platform_notice),
+            surfaces::SHORTCUT_NOTICE_ID => presented_text(&self.shortcut_notice),
+            surfaces::WARNING_ID => self.warning.as_deref().and_then(presented_text),
+            surfaces::RECOVERY_MESSAGE_ID => surfaces::recovery_message(&self.recovery),
+            hud::MESSAGE_ID => self.hud_message_text(),
+            _ => None,
+        }
+    }
+
+    /// A cheap existence check, used to close a menu whose message disappeared.
+    fn message_target_exists(&self, id: &str) -> bool {
+        match id {
+            workspace::NOTICE_ID => !self.workspace.notice.trim().is_empty(),
+            workspace::DISCARD_WARNING_ID => self
+                .workspace
+                .discard_warning
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty()),
+            surfaces::PLATFORM_NOTICE_ID => !self.platform_notice.trim().is_empty(),
+            surfaces::SHORTCUT_NOTICE_ID => !self.shortcut_notice.trim().is_empty(),
+            surfaces::WARNING_ID => self
+                .warning
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty()),
+            surfaces::RECOVERY_MESSAGE_ID => {
+                !self.recovery.id.is_empty()
+                    && (!self.recovery.title.trim().is_empty()
+                        || !self.recovery.info.trim().is_empty()
+                        || self.recovery.export_outcome.is_some())
+            }
+            hud::MESSAGE_ID => {
+                self.workspace
+                    .discard_warning
+                    .as_deref()
+                    .is_some_and(|text| !text.trim().is_empty())
+                    || self.hud_caption().is_some()
+                    || (self.workspace.active && !self.caption_status.trim().is_empty())
+                    || (self.workspace.active
+                        && self
+                            .speaker_caption
+                            .as_deref()
+                            .is_some_and(|text| !text.trim().is_empty()))
+                    || self
+                        .warning
+                        .as_deref()
+                        .is_some_and(|text| !text.trim().is_empty())
+            }
+            _ => false,
+        }
+    }
+
+    /// The whole message area in presentation order, with line breaks intact.
+    fn hud_message_text(&self) -> Option<String> {
+        let mut lines: Vec<&str> = Vec::new();
+        if let Some(warning) = self.workspace.discard_warning.as_deref() {
+            lines.push(warning);
+        }
+        if let Some(caption) = self.hud_caption() {
+            lines.push(caption);
+        }
+        if self.workspace.active {
+            if !self.caption_status.trim().is_empty() {
+                lines.push(&self.caption_status);
+            }
+            if let Some(speaker) = self
+                .speaker_caption
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+            {
+                lines.push(speaker);
+            }
+        }
+        if let Some(warning) = self
+            .warning
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+        {
+            lines.push(warning);
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    fn open_message_menu(
+        &mut self,
+        id: &'static str,
+        pointer: Option<Point>,
+    ) -> Task<Message> {
+        if !self.message_target_exists(id) {
+            return Task::none();
+        }
+        let surface = if id == hud::MESSAGE_ID {
+            MenuSurface::Hud
+        } else {
+            MenuSurface::Main
+        };
+        self.message_menu_serial += 1;
+        self.message_menu = Some(MessageMenu {
+            id: id.to_owned(),
+            surface,
+            anchor: pointer,
+            busy: false,
+            copied: false,
+            error: None,
+            serial: self.message_menu_serial,
+        });
+        let focus = iced::widget::operation::focus(crate::message_menu::COPY_ID);
+        if surface == MenuSurface::Hud {
+            self.sync_hud().chain(focus)
+        } else {
+            focus
+        }
+    }
+
+    fn copy_message(&mut self, id: String) -> Task<Message> {
+        let Some(text) = self.message_text(&id) else {
+            self.message_menu = None;
+            return Task::none();
+        };
+        let Some(menu) = self.message_menu.as_mut().filter(|menu| menu.id == id) else {
+            return Task::none();
+        };
+        menu.busy = true;
+        menu.error = None;
+        let serial = menu.serial;
+        let surface = menu.surface;
+        let done_id = id;
+        let copy = Self::copy_to_clipboard(text, move |result| {
+            Message::MessageCopied(done_id.clone(), serial, result)
+        });
+        if surface == MenuSurface::Hud {
+            self.sync_hud().chain(copy)
+        } else {
+            copy
+        }
+    }
+
+    /// Close an open menu for the window that received Escape, returning focus
+    /// to the message that offered it. A different window leaves it untouched.
+    fn dismiss_message_menu(&mut self, window: window::Id) -> Option<Task<Message>> {
+        let menu = self.message_menu.as_ref()?;
+        let belongs = match menu.surface {
+            MenuSurface::Main => window == self.main,
+            MenuSurface::Hud => self.hud == Some(window),
+        };
+        if !belongs {
+            return None;
+        }
+        let target = menu.id.clone();
+        let surface = menu.surface;
+        self.message_menu = None;
+        Some(match surface {
+            MenuSurface::Main => workspace::focus_in(workspace::FOCUS_SCOPE, target),
+            MenuSurface::Hud => self
+                .sync_hud()
+                .chain(workspace::focus_in(hud::FOCUS_SCOPE, target)),
+        })
+    }
+
+    /// The one clipboard path for programmatic copies: the platform adapter
+    /// first, and the window clipboard only for an unsupported adapter (Wayland).
+    fn copy_to_clipboard<F>(text: String, on_done: F) -> Task<Message>
+    where
+        F: Fn(Result<(), String>) -> Message + Send + 'static,
+    {
+        Task::future(async move { (platform_actions::copy_text(&text), text) }).then(
+            move |(result, text)| {
+                if result
+                    .as_ref()
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::Unsupported)
+                {
+                    return iced::clipboard::write::<Message>(text)
+                        .chain(Task::done(on_done(Ok(()))));
+                }
+                Task::done(on_done(result.map_err(|error| error.to_string())))
+            },
+        )
+    }
+
+    /// Home's menu is a popover above the whole page so later content cannot
+    /// paint over it. The layer positions stay fixed whether the menu is open or
+    /// closed, which preserves the body's focus, caret and scroll state.
+    fn message_menu_layer<'a>(
+        &'a self,
+        body: Element<'a, Message>,
+        id: window::Id,
+    ) -> Element<'a, Message> {
+        let menu = self
+            .message_menu
+            .as_ref()
+            .filter(|menu| id == self.main && menu.surface == MenuSurface::Main);
+        let dismiss = menu.map(|_| Message::DismissMessageMenu);
+        let slot: Element<'a, Message> = if let Some(menu) = menu {
+            let copy =
+                (!menu.copied && !menu.busy).then(|| Message::CopyMessage(menu.id.clone()));
+            let panel = workspace::message_menu_panel(
+                copy,
+                menu.error.as_deref(),
+                menu.copied,
+                false,
+                self.dark(),
+            );
+            let size = Size::new(
+                if menu.copied { 150. } else { 220. },
+                if menu.copied {
+                    40.
+                } else if menu.error.is_some() {
+                    110.
+                } else {
+                    52.
+                },
+            );
+            iced::widget::pin(panel)
+                .position(message_menu_position(menu.anchor, self.main_size, size))
+                .into()
+        } else {
+            iced::widget::space().height(0).into()
+        };
+        iced::widget::stack![
+            body,
+            crate::message_menu::dismiss_on_press(dismiss),
+            slot
+        ]
+        .width(iced::Fill)
+        .height(iced::Fill)
+        .into()
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.update_message(message);
         #[cfg(target_os = "linux")]
@@ -3166,6 +3658,16 @@ impl App {
     }
 
     fn update_message(&mut self, message: Message) -> Task<Message> {
+        // A live notice, warning or saved-take message can disappear or be
+        // replaced. Never leave a menu pointing at text the surface no longer
+        // presents; the next presentation can open a fresh one.
+        if self
+            .message_menu
+            .as_ref()
+            .is_some_and(|menu| !self.message_target_exists(&menu.id))
+        {
+            self.message_menu = None;
+        }
         let prior_hud_scale = matches!(&message, Message::Preferences(_)).then(|| self.prefs.hud_scale());
         #[cfg(target_os = "macos")]
         let prior_dark = self.dark();
@@ -3246,6 +3748,7 @@ impl App {
                 if self.hud == Some(id) { self.hud_resized(size); }
                 if id == self.main {
                     self.workspace.width = size.width;
+                    self.main_size = size;
                 }
             }
             Message::Close(id) => return self.close(id),
@@ -3265,6 +3768,27 @@ impl App {
                 return self.open_settings(invoker);
             }
             Message::Key(id, key, mods, at) => {
+                // Menus close from the same keyboard commands that opened them.
+                // Home also closes on Tab; the HUD keeps its visit rules and
+                // only toggles on the explicit context-menu keys.
+                let tab = key == keyboard::Key::Named(keyboard::key::Named::Tab);
+                let context_menu = key == keyboard::Key::Named(keyboard::key::Named::ContextMenu);
+                let shift_f10 = key == keyboard::Key::Named(keyboard::key::Named::F10)
+                    && mods == keyboard::Modifiers::SHIFT;
+                if self.message_menu.is_some() {
+                    if tab
+                        && self
+                            .message_menu
+                            .as_ref()
+                            .is_some_and(|menu| menu.surface == MenuSurface::Main)
+                    {
+                        self.message_menu = None;
+                    } else if (context_menu || shift_f10)
+                        && let Some(task) = self.dismiss_message_menu(id)
+                    {
+                        return task;
+                    }
+                }
                 if self.picker == Some(id) && self.picker_focused && mods.is_empty() {
                     match key {
                         keyboard::Key::Named(keyboard::key::Named::ArrowUp | keyboard::key::Named::ArrowDown) => {
@@ -3338,6 +3862,9 @@ impl App {
                 }
             }
             Message::Escape(id, at) => {
+                if let Some(task) = self.dismiss_message_menu(id) {
+                    return task;
+                }
                 if let Some(task) = self.dismiss_hud_scale_menu(id) {
                     return task;
                 }
@@ -3643,6 +4170,9 @@ impl App {
                 self.open_result(id, false);
             }
             Message::Closed(id) => {
+                if id == self.main || self.hud == Some(id) {
+                    self.message_menu = None;
+                }
                 if self.hud == Some(id) {
                     self.clear_closed_hud_keyboard_visit();
                     self.hud = None;
@@ -3674,14 +4204,81 @@ impl App {
                 }
             }
             Message::CopyText(text) => {
-                return Task::future(async move { (platform_actions::copy_text(&text), text) })
-                    .then(|(result, text)| {
-                        // Keep the window's native clipboard for recovery on desktops without the platform adapter (e.g. Wayland).
-                        if result.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::Unsupported) {
-                            return iced::clipboard::write(text);
+                return Self::copy_to_clipboard(text, Message::TranscriptCopied);
+            }
+            Message::OpenMessageMenu(id, pointer) => {
+                return self.open_message_menu(id, pointer);
+            }
+            Message::CopyMessage(id) => return self.copy_message(id),
+            Message::DismissMessageMenu => {
+                let hud = self.hud_message_menu().is_some();
+                self.message_menu = None;
+                if hud {
+                    return self.sync_hud();
+                }
+            }
+            Message::MessageCopied(id, serial, result) => {
+                let matches = self
+                    .message_menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.id == id && menu.serial == serial);
+                if matches {
+                    let surface = self.message_menu.as_ref().map(|menu| menu.surface);
+                    let succeeded = result.is_ok();
+                    if let Some(menu) = self.message_menu.as_mut() {
+                        menu.busy = false;
+                        if succeeded {
+                            menu.copied = true;
+                            menu.error = None;
+                            self.message_menu_serial += 1;
+                            menu.serial = self.message_menu_serial;
+                        } else if let Err(reason) = &result {
+                            menu.error = Some(format!(
+                                "{}: {reason}",
+                                crate::message_menu::COPY_FAILED_LABEL
+                            ));
                         }
-                        Task::done(Message::TranscriptCopied(result.map_err(|e| e.to_string())))
-                    });
+                    }
+                    // A copied chip has no command left; return to the message.
+                    // A failed copy keeps the same command available to retry.
+                    let focus = match (surface, succeeded) {
+                        (Some(MenuSurface::Main), true) => {
+                            workspace::focus_in(workspace::FOCUS_SCOPE, id)
+                        }
+                        (Some(MenuSurface::Hud), true) => {
+                            workspace::focus_in(hud::FOCUS_SCOPE, id)
+                        }
+                        (Some(_), false) => {
+                            iced::widget::operation::focus(crate::message_menu::COPY_ID)
+                        }
+                        (None, _) => Task::none(),
+                    };
+                    let resize = if surface == Some(MenuSurface::Hud) {
+                        self.sync_hud()
+                    } else {
+                        Task::none()
+                    };
+                    return Task::batch([focus, resize]);
+                }
+                if let Err(reason) = result {
+                    self.workspace.notice = format!(
+                        "{}: {reason}",
+                        crate::message_menu::COPY_FAILED_LABEL
+                    );
+                }
+            }
+            Message::MessageCopiedExpired(serial) => {
+                let Some(menu) = self.message_menu.as_ref() else {
+                    return Task::none();
+                };
+                if menu.serial != serial {
+                    return Task::none();
+                }
+                let hud = menu.surface == MenuSurface::Hud;
+                self.message_menu = None;
+                if hud {
+                    return self.sync_hud();
+                }
             }
             Message::Retry(id) => self.send(Request::RetryJob(id)),
             Message::CancelImport(id) => self.send(Request::CancelImport(id)),

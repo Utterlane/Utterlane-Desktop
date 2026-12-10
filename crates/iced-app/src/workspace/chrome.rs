@@ -1,7 +1,10 @@
 use super::artwork::{self, Glyph};
 use super::controls::{activate, body, command, covered, heading, hinted_button, line, workspace_action_button};
 use super::style::{Colors, Look, semibold, surface};
-use super::{Action, CONTENT_SCOPE, DRAWER_SCOPE, Layout, Page, RAIL_BUTTON_ID, SKIP_BUTTON_ID, ViewState};
+use super::{
+    Action, CONTENT_SCOPE, DISCARD_WARNING_ID, DRAWER_SCOPE, Layout, NOTICE_ID, Page,
+    RAIL_BUTTON_ID, SKIP_BUTTON_ID, ViewState, message_area,
+};
 use iced::widget::{
     Column, button, column, container, mouse_area, opaque, responsive, row,
     scrollable, space, stack, text, themer, tooltip,
@@ -311,10 +314,15 @@ pub fn shell<'a, M: Clone + 'a>(
     let notice: Element<M> = if s.notice.is_empty() {
         space().height(0).into()
     } else {
-        let panel = container(text(&s.notice).size(14))
-            .width(Fill)
-            .padding([9, 13])
-            .style(surface(c.tint, c.on_tint, c.outline, 8., 1.));
+        let panel = message_area(
+            NOTICE_ID,
+            container(text(&s.notice).size(14))
+                .width(Fill)
+                .padding([9, 13])
+                .style(surface(c.tint, c.on_tint, c.outline, 8., 1.)),
+            |id, pointer| Action::OpenMessageMenu(id, pointer),
+        )
+        .map(map);
         let padding = if notice_after_body { Padding::ZERO.top(gap) } else { Padding::ZERO.bottom(gap) };
         container(panel).padding(padding).width(Fill).into()
     };
@@ -362,9 +370,18 @@ pub fn shell<'a, M: Clone + 'a>(
     } else {
         viewport.into()
     };
-    let warning = s.discard_warning.as_ref().map_or_else(
+    let warning: Element<M> = s.discard_warning.as_ref().map_or_else(
         || space().height(0).into(),
-        |warning| container(text(warning).size(14).color(c.warning)).width(Fill).padding([9, 13]).into(),
+        |warning| {
+            message_area(
+                DISCARD_WARNING_ID,
+                container(text(warning).size(14).color(c.warning))
+                    .width(Fill)
+                    .padding([9, 13]),
+                |id, pointer| Action::OpenMessageMenu(id, pointer),
+            )
+            .map(map)
+        },
     );
     let pane = Column::from_vec(vec![toolbar(s, l, c).map(map), warning, page])
         .width(Fill).height(Fill);

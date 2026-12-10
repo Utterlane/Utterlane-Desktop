@@ -8,7 +8,7 @@ use iced::advanced::{
     widget::{Operation, Tree, operation::Focusable, tree},
 };
 use iced::keyboard::{Key, key::Named};
-use iced::widget::{Button, Text, button, container, row, text, tooltip};
+use iced::widget::{Button, Column, Text, button, container, row, text, tooltip};
 use iced::{Center, Color, Element, Event, Fill, Length, Rectangle, Renderer, Size, Theme, Vector};
 use std::borrow::{Borrow, Cow};
 
@@ -254,6 +254,50 @@ pub(crate) fn standard_button<'a, M: Clone + 'a>(
     compact: bool,
 ) -> Element<'a, M> {
     action_button(standard_button_widget(label, look, compact), action)
+}
+
+/// The shared "Copy message" menu surface.
+///
+/// Home draws it as a popover near the clicked message; the HUD draws the same
+/// recipe inline below its message area. Both keep the complete payload in the
+/// host, so this builder only renders the command, an optional failure reason
+/// and the transient confirmation.
+pub(crate) fn message_menu_panel<'a, M: Clone + 'a>(
+    copy: Option<M>,
+    error: Option<&'a str>,
+    copied: bool,
+    compact: bool,
+    dark: bool,
+) -> Element<'a, M> {
+    let c = Colors::new(dark);
+    let mut body = Column::new().spacing(4);
+    if copied {
+        body = body.push(
+            container(
+                text(crate::message_menu::COPIED_LABEL)
+                    .size(if compact { 12 } else { 13 })
+                    .font(semibold())
+                    .color(c.local),
+            )
+            .padding([6, 8])
+            .width(Fill),
+        );
+    } else {
+        if let Some(error) = error {
+            body = body.push(text(error).size(12).color(c.warning));
+        }
+        body = body.push(named_action_button(
+            crate::message_menu::COPY_ID,
+            standard_button_widget(crate::message_menu::COPY_LABEL, Look::Command, compact)
+                .width(Fill),
+            copy,
+        ));
+    }
+    container(body)
+        .width(if compact { 170. } else { 210. })
+        .padding(4)
+        .style(surface(c.paper, c.ink, c.outline, 8., 1.))
+        .into()
 }
 
 /// Support explicit focus placement without implicitly activating the action.
