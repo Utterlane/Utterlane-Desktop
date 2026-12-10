@@ -52,6 +52,13 @@ fn describe_features(features: local_asr::CpuFeatures) -> String {
     }
 }
 
+/// Human-readable absolute path. `canonicalize` yields the `\\?\` verbatim prefix
+/// on Windows, which is correct for the system and noise in a support message.
+fn display_path(path: &std::path::Path) -> String {
+    let text = path.display().to_string();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+}
+
 fn list(root: &Path) -> io::Result<()> {
     let takes = recording::discover(root)?;
     if takes.is_empty() {
@@ -323,7 +330,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             println!("CPU instruction sets: {}", describe_features(features));
             match local_asr::bundled_engine_choice() {
                 Some(choice) => {
-                    println!("Bundled engine: {}", choice.executable.display());
+                    println!("Bundled engine: {}", display_path(&choice.executable));
                     println!("Engine CPU tier: {}", choice.tier.label());
                 }
                 None => println!("Bundled engine: none beside this executable"),
