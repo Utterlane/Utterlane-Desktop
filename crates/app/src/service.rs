@@ -474,6 +474,33 @@ fn problem(msg: impl Into<String>) -> io::Error {
     io::Error::other(msg.into())
 }
 
+/// What to tell the user after a transcription failure.
+///
+/// An instruction-set mismatch is a property of the machine and its engine
+/// build, so "choose a model or retry" would send the person in circles. That
+/// advice is kept only for failures a different model can actually fix; a CPU
+/// that cannot run the engine gets the accurate cause and the only real remedy.
+/// The recovery promise stays in both cases because the source audio is retained
+/// either way.
+fn transcription_failure_notice(id: &str, error: &str) -> String {
+    // The engine diagnostic usually ends with a period; one sentence break is enough.
+    let error = error.trim_end().trim_end_matches('.');
+    match local_asr::cpu_isa_refusal(error) {
+        Some(refusal) => {
+            let mismatch = match (refusal.required.as_deref(), refusal.missing.as_deref()) {
+                (Some(required), Some(missing)) => {
+                    format!("its engine was built for {required}, and this CPU lacks {missing}")
+                }
+                _ => "its engine needs instructions this CPU does not provide".to_owned(),
+            };
+            format!(
+                "{id}: {error}. Source retained. This machine cannot run the selected speech engine: {mismatch}. Changing the model or retrying cannot fix an instruction-set mismatch; use a Utterlane package whose engine is built for this CPU."
+            )
+        }
+        None => format!("{id}: {error}. Source retained; choose a model or retry."),
+    }
+}
+
 /// Save an explicit export without replacing an existing file.
 pub fn save_text_file(destination: &Path, text: &str) -> io::Result<()> {
     use std::io::Write;
@@ -3463,10 +3490,9 @@ impl Service {
                     }
                     self.job_speakers.remove(&id);
                     self.delivery.terminal(&id, false, &self.ui, self.copy);
-                    self.failures.insert(id.clone(), e.to_string());
-                    self.notice(format!(
-                        "{id}: {e}. Source retained; choose a model or retry."
-                    ));
+                    let error = e.to_string();
+                    self.notice(transcription_failure_notice(&id, &error));
+                    self.failures.insert(id.clone(), error);
                 }
             }
             self.publish_catalog();
@@ -4782,5 +4808,36 @@ impl Service {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod failure_notice_tests {
+    use super::transcription_failure_notice;
+
+    /// The exact stderr of the 0.31.2 Windows package on an i7-12700H.
+    const AVX512_REFUSAL: &str = "CrispASR model probe failed (exit code: 1): error: this build was compiled for AVX512F/AVX2/FMA/F16C/AVX, but this CPU lacks: AVX512F (host CPU is missing instructions this build emits).";
+
+    #[test]
+    fn an_instruction_set_mismatch_does_not_offer_a_model_change_or_retry() {
+        let notice = transcription_failure_notice("take-1", AVX512_REFUSAL);
+        assert!(notice.contains("Source retained"), "{notice}");
+        assert!(notice.contains("AVX512F"), "{notice}");
+        assert!(notice.contains("cannot fix an instruction-set mismatch"), "{notice}");
+        // The old advice must not survive anywhere in the message, with or
+        // without the source-retained clause before it.
+        assert!(!notice.contains("choose a model or retry"), "{notice}");
+        assert!(!notice.contains("Source retained; choose"), "{notice}");
+        assert!(!notice.contains(").."), "double sentence break: {notice}");
+    }
+
+    #[test]
+    fn an_ordinary_failure_keeps_the_model_and_retry_advice() {
+        let notice = transcription_failure_notice(
+            "file-2",
+            "CrispASR model probe failed (exit code: 1): error: failed to load model: invalid magic",
+        );
+        assert!(notice.contains("Source retained; choose a model or retry"), "{notice}");
+        assert!(!notice.contains("instruction-set mismatch"), "{notice}");
     }
 }

@@ -20,8 +20,13 @@ pub mod resident;
 mod speaker;
 pub mod speaker_stream;
 mod speech_protocol;
+mod cpu;
 pub use catalog::{
     MODEL_CATALOG, ModelArtifact, ModelKind, SpeakerPin, speaker_pin_for, verify_file_bytes,
+};
+pub use cpu::{
+    BundledEngine, CpuFeatures, CpuIsaRefusal, CpuTier, bundled_engine, bundled_engine_choice,
+    cpu_isa_refusal,
 };
 pub use gguf::architecture as gguf_architecture;
 pub use speaker::SpeakerSegment;
@@ -268,14 +273,14 @@ impl<'a> DecodeObserver<'a> {
 }
 
 /// A distribution may ship its own CrispASR in a private directory next to the host. Do not search PATH or an audio application's installation.
+///
+/// The release ships one complete engine per CPU tier (see [`CpuTier`]). This
+/// returns the most capable one the host can actually run, falling back to the
+/// generic baseline, so a package built on an AVX-512 machine still starts on a
+/// CPU without AVX-512. The resident decoder, the speaker worker and the CLI all
+/// derive their files from this path, so they always agree.
 pub fn bundled_executable() -> Option<PathBuf> {
-    let host = std::env::current_exe().ok()?.canonicalize().ok()?;
-    let expected = host
-        .with_file_name("crispasr")
-        .join(format!("crispasr{}", std::env::consts::EXE_SUFFIX));
-    let executable = local_selection(&expected).ok()?;
-    // A redirected executable is an external engine, even if its entry appears in the package's directory.
-    (executable == expected).then_some(executable)
+    bundled_engine_choice().map(|choice| choice.executable)
 }
 
 /// Validate an explicitly selected engine path without starting a process.
