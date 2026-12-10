@@ -26,7 +26,7 @@ pub use catalog::{
 };
 pub use cpu::{
     BundledEngine, CpuFeatures, CpuIsaRefusal, CpuTier, bundled_engine, bundled_engine_choice,
-    cpu_isa_refusal,
+    cpu_isa_refusal, fallback_engines,
 };
 pub use gguf::architecture as gguf_architecture;
 pub use speaker::SpeakerSegment;
@@ -354,28 +354,45 @@ impl CrispAsr {
         model: impl AsRef<Path>,
         cancellation: Cancellation,
     ) -> Result<Self, AsrError> {
-        let executable = validate_executable(executable.as_ref())?;
+        let selected = validate_executable(executable.as_ref())?;
         let model = local_selection(model.as_ref())?;
         let _selected_model = open_gguf(&model)?;
-        let mut command = command(&executable);
-        command
-            .args(["--no-prints", "--dry-run-resolve", "--model"])
-            .arg(&model);
-        let (_, diagnostic) = run(command, Input::None, "model probe", &cancellation)?;
-        let backend = speech_backend(&diagnostic, &model)?.to_owned();
-        let resident = resident::Lease::for_engine(&executable, &backend);
-        Ok(Self {
-            cancellation,
-            executable,
-            model,
-            backend,
-            language: None,
-            background_paused: None,
-            live: false,
-            threads: None,
-            processors: None,
-            resident,
-        })
+        // The package's own layout decides whether a lower tier can be tried. The
+        // engine's guard is the final authority on what this CPU executes, so a
+        // refusal from the selected tier continues on the next installed one
+        // instead of failing recognition outright.
+        let mut fallbacks = cpu::fallback_engines(&selected).into_iter();
+        let mut candidate = selected;
+        loop {
+            let error = match probe_backend(&candidate, &model, &cancellation) {
+                Ok(backend) => {
+                    let resident = resident::Lease::for_engine(&candidate, &backend);
+                    return Ok(Self {
+                        cancellation,
+                        executable: candidate,
+                        model,
+                        backend,
+                        language: None,
+                        background_paused: None,
+                        live: false,
+                        threads: None,
+                        processors: None,
+                        resident,
+                    });
+                }
+                Err(error) => error,
+            };
+            let refused = matches!(
+                &error,
+                AsrError::Engine { diagnostic, .. } if cpu::cpu_isa_refusal(diagnostic).is_some()
+            );
+            match (refused, fallbacks.next()) {
+                (true, Some(choice)) => candidate = choice.executable,
+                // No lower engine is installed: report the refusal itself so the
+                // application can explain the instruction-set mismatch.
+                _ => return Err(error),
+            }
+        }
     }
 
     /// Set a caller-selected spoken language (such as `en`, `fr`, or `auto`), without requesting translation. Some R2T2 quantizations return no text in automatic-language mode even for clear speech.
@@ -841,6 +858,22 @@ fn open_gguf(path: &Path) -> Result<File, AsrError> {
         ));
     }
     Ok(file)
+}
+
+/// Run the CLI's non-downloading resolver once and return the speech backend it
+/// reports. `Input::None` keeps this on the probe path, including its 15-second
+/// bound.
+fn probe_backend(
+    executable: &Path,
+    model: &Path,
+    cancellation: &Cancellation,
+) -> Result<String, AsrError> {
+    let mut probe = command(executable);
+    probe
+        .args(["--no-prints", "--dry-run-resolve", "--model"])
+        .arg(model);
+    let (_, diagnostic) = run(probe, Input::None, "model probe", cancellation)?;
+    Ok(speech_backend(&diagnostic, model)?.to_owned())
 }
 
 fn speech_backend<'a>(probe: &'a str, selected: &Path) -> Result<&'a str, AsrError> {

@@ -223,6 +223,57 @@ pub fn bundled_engine_choice() -> Option<BundledEngine> {
     bundled_engine(&host, CpuFeatures::detect())
 }
 
+/// Installed bundled engines below `failed` that this CPU supports, most capable
+/// first.
+///
+/// The capability check picks a tier, but the engine's own startup guard is the
+/// final authority on what it can execute. If the chosen engine refuses this CPU
+/// anyway, recognition continues on the next lower installed tier instead of
+/// failing outright. Only a path inside the package's own `crispasr/` tree
+/// qualifies, so an external engine the user selected is never replaced.
+pub fn fallback_engines(failed: &Path) -> Vec<BundledEngine> {
+    let Ok(failed) = failed.canonicalize() else {
+        return Vec::new();
+    };
+    let Some((root, failed_tier)) = bundled_tier(&failed) else {
+        return Vec::new();
+    };
+    let features = CpuFeatures::detect();
+    CpuTier::PREFERENCE
+        .iter()
+        .copied()
+        .filter(|tier| *tier < failed_tier && features.supports(*tier))
+        .filter_map(|tier| {
+            let directory = tier
+                .directory()
+                .map_or_else(|| root.clone(), |name| root.join(name));
+            let expected = directory.join(engine_file_name());
+            crate::local_selection(&expected)
+                .ok()
+                .filter(|executable| *executable == expected)
+                .map(|executable| BundledEngine { tier, executable })
+        })
+        .collect()
+}
+
+/// Where an executable sits in the package's engine layout, if it does at all.
+fn bundled_tier(executable: &Path) -> Option<(PathBuf, CpuTier)> {
+    if executable.file_name()?.to_str()? != engine_file_name() {
+        return None;
+    }
+    let parent = executable.parent()?;
+    let parent_name = parent.file_name()?.to_str()?;
+    if parent_name == "crispasr" {
+        return Some((parent.to_path_buf(), CpuTier::Baseline));
+    }
+    let tier = CpuTier::PREFERENCE
+        .iter()
+        .copied()
+        .find(|tier| tier.directory() == Some(parent_name))?;
+    let root = parent.parent()?;
+    (root.file_name()?.to_str()? == "crispasr").then(|| (root.to_path_buf(), tier))
+}
+
 fn engine_file_name() -> String {
     format!("crispasr{}", std::env::consts::EXE_SUFFIX)
 }
@@ -428,6 +479,34 @@ mod tests {
         let refusal = cpu_isa_refusal(diagnostic).expect("instruction-set refusal");
         assert_eq!(refusal.required, None);
         assert_eq!(refusal.missing, None);
+    }
+
+    #[test]
+    fn a_refusing_engine_falls_back_to_the_next_installed_lower_tier() {
+        let root = package(&[CpuTier::Baseline, CpuTier::Avx2, CpuTier::Avx512]);
+        let bundle = root.path().canonicalize().unwrap().join("crispasr");
+
+        let fallbacks = fallback_engines(&bundle.join("avx512").join(engine_file_name()));
+        assert_eq!(
+            fallbacks
+                .iter()
+                .map(|choice| choice.tier)
+                .collect::<Vec<_>>(),
+            vec![CpuTier::Avx2, CpuTier::Baseline]
+        );
+
+        let fallbacks = fallback_engines(&bundle.join("avx2").join(engine_file_name()));
+        assert_eq!(
+            fallbacks
+                .iter()
+                .map(|choice| choice.tier)
+                .collect::<Vec<_>>(),
+            vec![CpuTier::Baseline]
+        );
+
+        // The baseline is the floor, and nothing outside the bundle is replaced.
+        assert!(fallback_engines(&bundle.join(engine_file_name())).is_empty());
+        assert!(fallback_engines(&root.path().join("external-crispasr.exe")).is_empty());
     }
 
     #[test]
