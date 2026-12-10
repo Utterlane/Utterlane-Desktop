@@ -5176,7 +5176,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "utterlane"
-version = "0.35.0"
+version = "0.35.1"
 dependencies = [
  "ashpd",
  "embed-resource",
@@ -5219,7 +5219,7 @@ dependencies = [
 
 [[package]]
 name = "utterlane-desktop"
-version = "0.31.1"
+version = "0.31.2"
 dependencies = [
  "capture-store",
  "chrono",
