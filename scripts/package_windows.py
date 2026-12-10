@@ -5,6 +5,8 @@ The application and the bundled speech engine discover their helpers by exact fi
 
 The four FFmpeg DLLs are required because the pinned Windows FFmpeg SDK is a shared build: utterlane-audio-codec.exe cannot start without its matching avcodec, avformat, avutil and swresample libraries beside it. Shipping the worker alone would make codec features appear available and then fail at the first import or M4A export. Qualification against the pinned SDK hashes remains the job of native/audio-codec/README.md and its pin file.
 
+The CrispASR bundle is three complete engines, one per CPU instruction-set tier. The application launches the most capable engine the host CPU supports and falls back to the generic x86-64 one, so a package built on an AVX-512 runner still starts on a CPU without AVX-512. Each tier is a full copy because the executables import ggml-cpu.dll by name from their own directory; the packager refuses a package whose tiers share one binary.
+
 An engine-bundled release also carries the pinned speech and speaker GGUF models. The caller passes each file and the packager verifies its complete size and SHA-256 against native/models/windows-x64-release-models.toml before copying it under models/, together with the matching license text and model card. The models are not loaded automatically; the recipient selects them in Settings.
 
 Python 3.11 or later is required for tomllib.
@@ -38,8 +40,10 @@ FFMPEG_RUNTIME_DLLS = (
     "avutil-60.dll",
     "swresample-6.dll",
 )
-# The complete working CrispASR bundle. crates/local-asr/src/lib.rs resolves crispasr/crispasr.exe, resident.rs resolves utterlane-speech-worker.exe and speaker_stream.rs resolves utterlane-speaker-stream.exe beside it. The remaining files are the engine's own runtime and notices.
-CRISPASR_REQUIRED = (
+# Every file of one complete bundled engine. A tier is a full copy because the
+# executables import ggml-cpu.dll by name and Windows resolves that name beside
+# the executable; only the instruction set compiled into the build differs.
+CRISPASR_ENGINE_FILES = (
     "crispasr.dll",
     "crispasr.exe",
     "ggml.dll",
@@ -51,6 +55,19 @@ CRISPASR_REQUIRED = (
     "vcomp140.dll",
     "utterlane-speech-worker.exe",
     "utterlane-speaker-stream.exe",
+)
+# Optimized engine tiers, by package subdirectory under crispasr/. The generic
+# x86-64 baseline stays directly in crispasr/, which is also the layout older
+# packages used. Keep in step with crates/local-asr/src/cpu.rs (CpuTier), the
+# native/tiers/*.cmake tier files and the release workflow.
+CRISPASR_TIERS = ("avx2", "avx512")
+# The complete working CrispASR bundle. crates/local-asr/src/lib.rs resolves
+# crispasr/crispasr.exe (or one tier deeper), resident.rs resolves
+# utterlane-speech-worker.exe and speaker_stream.rs resolves
+# utterlane-speaker-stream.exe beside the chosen engine. The remaining files are
+# the engine's own runtime and notices.
+CRISPASR_REQUIRED = (
+    *CRISPASR_ENGINE_FILES,
     "LICENSE.txt",
     "THIRD_PARTY_NOTICES.txt",
 )
@@ -317,6 +334,15 @@ def required_sources(spec: PackageSpec) -> list[SourceFile]:
         SourceFile(spec.crispasr_dir / name, f"crispasr/{name}", "bundled CrispASR runtime file")
         for name in CRISPASR_REQUIRED
     )
+    for tier in CRISPASR_TIERS:
+        sources.extend(
+            SourceFile(
+                spec.crispasr_dir / tier / name,
+                f"crispasr/{tier}/{name}",
+                f"bundled CrispASR {tier} engine, selected at startup when this CPU supports it",
+            )
+            for name in CRISPASR_ENGINE_FILES
+        )
     sources.append(SourceFile(GPL_LICENSE_SOURCE, "LICENSE", "GPL-3.0-only license text"))
     sources.extend(
         SourceFile(FFMPEG_NOTICE_DIR / name, destination, role)
@@ -374,6 +400,21 @@ def preflight(spec: PackageSpec, sources: list[SourceFile]) -> None:
         if actual != pin.sha256:
             problems.append(f"{pin.package_path}: SHA-256 mismatch (pin {pin.sha256}, file {actual}: {path})")
 
+    # The tiers must be three different builds. A loop or copy-paste mistake that
+    # reuses one ggml-cpu.dll would ship the AVX-512 engine in the baseline
+    # directory and reproduce the very regression this package layout prevents,
+    # while every file-existence and archive check still passed.
+    distinct: dict[str, str] = {}
+    for tier in ("", *CRISPASR_TIERS):
+        module = spec.crispasr_dir / tier / "ggml-cpu.dll" if tier else spec.crispasr_dir / "ggml-cpu.dll"
+        if module.is_file():
+            distinct[f"crispasr/{tier + '/' if tier else ''}ggml-cpu.dll"] = sha256_file(module)
+    if len(set(distinct.values())) != len(distinct):
+        problems.append(
+            "the three engine tiers must ship three different ggml-cpu.dll builds: "
+            + ", ".join(sorted(distinct))
+        )
+
     if spec.package_dir.exists():
         problems.append(f"{spec.package_dir}: output package already exists; choose another --out or remove it explicitly")
     if spec.make_zip and spec.zip_path.exists():
@@ -418,6 +459,10 @@ Corresponding source for this build
 
 Bundled components
   - CrispASR engine and helpers: MIT. See crispasr/LICENSE.txt and crispasr/THIRD_PARTY_NOTICES.txt.
+    The package carries three complete engines, and the application launches the most capable one
+    this CPU supports: crispasr/ (generic x86-64 baseline), crispasr/avx2/ (AVX2, FMA, F16C, BMI2)
+    and crispasr/avx512/ (AVX-512F). A machine that supports neither optimized tier still runs the
+    baseline engine, so no package requires AVX2 or AVX-512.
   - utterlane-audio-codec.exe: original Apache-2.0 source in native/audio-codec.
   - FFmpeg shared libraries ({", ".join(FFMPEG_RUNTIME_DLLS)}): LGPL v3 build. The complete LGPL text is in licenses/FFmpeg-LGPL-3.0.txt. The build configuration, third-party notices, upstream source index and exact SDK checksum are in licenses/FFmpeg-build.txt, licenses/FFmpeg-THIRD-PARTY-NOTICES.txt, licenses/FFmpeg-SOURCE-INVENTORY.json and licenses/FFmpeg-SOURCE.txt.
 
@@ -451,7 +496,11 @@ Contents
   utterlane-audio-codec.exe      FFmpeg worker for compressed imports and M4A export.
   avcodec/avformat/avutil/swresample DLLs
                                  Shared libraries the codec worker loads at startup.
-  crispasr/                      Bundled CrispASR engine, speech worker, speaker worker and notices.
+  crispasr/                      Generic x86-64 CrispASR engine, speech worker, speaker worker and notices.
+  crispasr/avx2/, crispasr/avx512/
+                                 The same engine built for newer CPUs. The application launches the
+                                 best one this CPU can run and falls back to the generic engine, so
+                                 no AVX2 or AVX-512 support is required.
   licenses/                      Model and FFmpeg licenses, model cards, build configuration,
                                  third-party notices, source record and source inventory.
   LICENSE                        GPL-3.0-only license text.
@@ -636,7 +685,7 @@ def parser() -> argparse.ArgumentParser:
     )
     result.add_argument("--exe", type=Path, help="release utterlane.exe to package")
     result.add_argument("--codec", type=Path, help="utterlane-audio-codec.exe built from native/audio-codec; its four FFmpeg DLLs must be beside it")
-    result.add_argument("--crispasr-dir", type=Path, help="working CrispASR bundle containing crispasr.dll and the workers")
+    result.add_argument("--crispasr-dir", type=Path, help="working CrispASR bundle: the generic engine beside its avx2/ and avx512/ engine directories")
     result.add_argument("--version", help="release version, for example 0.30.0")
     result.add_argument("--out", type=Path, help="directory that receives Utterlane-Desktop-<version>-windows-x64")
     result.add_argument("--zip", action="store_true", help="also write and hash the release ZIP")
