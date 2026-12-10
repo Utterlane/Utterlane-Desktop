@@ -11,6 +11,9 @@ pub(crate) const HOME_RECORD_ID: &str = "home-record";
 pub(crate) const QUIT_BUTTON_ID: &str = "workspace-quit";
 pub(crate) const SETTINGS_BUTTON_ID: &str = "workspace-settings";
 pub(crate) const HOME_ROUTES_ID: &str = "home-recording-routes";
+/// Stable names for messages that offer the right-click copy menu.
+pub(crate) const NOTICE_ID: &str = "workspace-notice";
+pub(crate) const DISCARD_WARNING_ID: &str = "workspace-discard-warning";
 pub(crate) const FOCUS_SCOPE: &str = "workspace-focus";
 pub(crate) const CONTENT_SCOPE: &str = "workspace-content";
 pub(crate) const DRAWER_SCOPE: &str = "workspace-drawer";
@@ -27,8 +30,10 @@ pub(crate) use transcript::LIVE_SCROLL;
 pub use chrome::shell;
 pub(crate) use controls::{
     action_button, covered, focusable_tooltip, keyboard_choice, keyboard_pick_list,
-    keyboard_toggle, named_action_button, standard_button, standard_button_widget,
+    keyboard_toggle, message_menu_panel, named_action_button, standard_button,
+    standard_button_widget,
 };
+pub(crate) use crate::message_menu::message_area;
 pub(crate) use focus::{cycle_focus, focus_first_in, focus_in, focus_target_exists, reveal_focus};
 #[cfg(test)]
 pub(crate) use focus::{cycle_operation, reveal_operation};
@@ -113,6 +118,8 @@ pub enum Action {
     HomeRoutes(String),
     RecordingPreference(crate::preferences::Message),
     CopyHome,
+    /// Open the compact copy menu for one presented message.
+    OpenMessageMenu(&'static str, Option<iced::Point>),
     HomeScroll(bool),
     ResizeHome(f32),
     GuideTo(usize),

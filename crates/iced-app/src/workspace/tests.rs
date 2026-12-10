@@ -270,3 +270,76 @@ fn blue_harmony_primary_pairs_include_the_dark_on_primary_color() {
         iced::Color::WHITE
     );
 }
+
+mod message_menu {
+    #[cfg(test)]
+    mod tests {
+        use iced::advanced::{
+            Layout, layout, mouse,
+            renderer::{Headless, Style},
+            widget::Tree,
+        };
+        use iced::{Color, Element, Font, Pixels, Rectangle, Renderer, Size};
+
+        /// Both menu states must use the Blue Harmony paper, ink and accent in
+        /// both schemes; an invisible popover or chip would fail these reads.
+        fn at(pixels: &[u8], x: usize, y: usize) -> &[u8] {
+            let start = (y * 240 + x) * 4;
+            &pixels[start..start + 3]
+        }
+
+        #[test]
+        fn the_message_menu_and_copied_chip_paint_in_both_themes() {
+            let paint = |dark: bool, copied: bool| {
+                let theme = crate::workspace::theme(dark);
+                let mut element: Element<'_, u8> = crate::workspace::message_menu_panel(
+                    (!copied).then_some(1u8),
+                    None,
+                    copied,
+                    false,
+                    dark,
+                );
+                let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+                let mut tree = Tree::new(element.as_widget());
+                let size = Size::new(240., 120.);
+                let node = element.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, size),
+                );
+                element.as_widget().draw(
+                    &tree,
+                    &mut renderer,
+                    &theme,
+                    &Style {
+                        text_color: theme.palette().text,
+                    },
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &Rectangle::with_size(size),
+                );
+                renderer.screenshot(Size::new(240, 120), 1., Color::BLACK)
+            };
+            for dark in [false, true] {
+                let colors = crate::workspace::style::Colors::new(dark);
+                let menu = paint(dark, false);
+                let chip = paint(dark, true);
+                let rgb = |color: Color| {
+                    [color.r, color.g, color.b].map(|value| (value * 255.).round() as u8)
+                };
+                let paper = rgb(colors.paper);
+                assert_eq!(at(&menu, 5, 5), &paper, "menu paper, dark = {dark}");
+                assert_eq!(at(&chip, 5, 5), &paper, "chip paper, dark = {dark}");
+                assert!(
+                    (0..120).any(|y| (0..240).any(|x| at(&menu, x, y) != &paper)),
+                    "menu command ink, dark = {dark}"
+                );
+                let success = rgb(colors.local);
+                assert!(
+                    (0..120).any(|y| (0..240).any(|x| at(&chip, x, y) == &success)),
+                    "copied accent, dark = {dark}"
+                );
+            }
+        }
+    }
+}

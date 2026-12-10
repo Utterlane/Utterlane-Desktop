@@ -584,10 +584,30 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
                 output=output.push(choices.wrap());
             }
             if let Some((earlier,later))=app.overlaps.first(){output=output.push(crate::surfaces::overlap_choice(earlier,later));}
-            let measured=sensor(output.push(space().height(6))).on_show(move |s|event(Event::Output(s.height)))
+            let output = crate::message_menu::message_area(
+                MESSAGE_ID,
+                output,
+                |id, pointer| Message::OpenMessageMenu(id, pointer),
+            );
+            let measured=sensor(column![output, space().height(6)]).on_show(move |s|event(Event::Output(s.height)))
                 .on_resize(move |s|event(Event::Output(s.height)));
             // Fill would pass the current window's remaining height to the sensor as a minimum and prevent shrinking after a caption becomes shorter.
             body=body.push(scrollable(measured).height(Length::Shrink));
+            if let Some(menu) = app.hud_message_menu() {
+                let panel = crate::workspace::message_menu_panel(
+                    (!menu.copied && !menu.busy).then(|| Message::CopyMessage(menu.id.clone())),
+                    menu.error.as_deref(),
+                    menu.copied,
+                    true,
+                    app.dark(),
+                );
+                body = body.push(
+                    container(panel)
+                        .width(Fill)
+                        .height(app.hud_message_menu_height())
+                        .padding([0, 8]),
+                );
+            }
         }
         let radius = motion::mix(DOT_RADIUS, 18., reveal);
         let inset = (DOT_SIDE / 2. - DOT_RADIUS) * (1. - reveal);
@@ -603,8 +623,8 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             return container(paper).width(Fill).height(Fill).padding(inset).clip(true).into();
         }
         let mut paper = mouse_area(paper);
-        if state.scale_menu {
-            paper = paper.on_press(event(Event::DismissScaleMenu));
+        if state.scale_menu || app.hud_message_menu().is_some() {
+            paper = paper.on_press(event(Event::DismissMenus));
         }
         let mut layers=stack![paper];
         for (dir,rect,cursor) in edges(size) {

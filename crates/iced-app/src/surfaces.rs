@@ -18,9 +18,60 @@ pub(crate) use keyboard_tests::{
 
 pub(crate) const RECOVERY_KEEP_ID: &str = "recovery-keep-take";
 pub(crate) const RECOVERY_SETTINGS_ID: &str = "recovery-settings";
+/// Stable names for Home messages that offer the right-click copy menu.
+pub(crate) const PLATFORM_NOTICE_ID: &str = "home-platform-notice";
+pub(crate) const SHORTCUT_NOTICE_ID: &str = "home-shortcut-notice";
+pub(crate) const WARNING_ID: &str = "home-warning";
+pub(crate) const RECOVERY_MESSAGE_ID: &str = "home-recovery";
 
 fn command<'a>(label: impl Into<Cow<'a, str>>, action: impl Into<Option<Message>>) -> Element<'a, Message> {
     standard_button(label, action.into(), Look::Command, false)
+}
+
+/// Wrap one presented message in the shared right-click and Menu-key target.
+fn copyable<'a>(
+    id: &'static str,
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    crate::message_menu::message_area(id, content, |id, pointer| {
+        Message::OpenMessageMenu(id, pointer)
+    })
+}
+
+/// Right-click only, for a card whose existing keyboard actions come first.
+fn copyable_pointer_only<'a>(
+    id: &'static str,
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    crate::message_menu::message_area_pointer_only(id, content, |id, pointer| {
+        Message::OpenMessageMenu(id, pointer)
+    })
+}
+
+/// The complete saved-take message, including the failure diagnostic and the
+/// exact export outcome line the card presents. Kept separate from the card so
+/// the copy payload is resolved when the command runs, not when the menu opens.
+pub(crate) fn recovery_message(r: &Recovery) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    if !r.title.trim().is_empty() {
+        lines.push(r.title.clone());
+    }
+    if !r.info.trim().is_empty() {
+        lines.push(r.info.clone());
+    }
+    if let Some(outcome) = &r.export_outcome {
+        lines.push(recovery_outcome_text(outcome));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn recovery_outcome_text(outcome: &Result<String, String>) -> String {
+    match outcome {
+        Ok(message) => message.clone(),
+        Err(message) => {
+            format!("{message}. The take is still available; choose a different destination or retry.")
+        }
+    }
 }
 
 pub(crate) fn recording_setup_action(setup: RecordingSetup) -> (&'static str, crate::preferences::Section) {
@@ -36,10 +87,10 @@ pub(crate) fn recording_setup_action(setup: RecordingSetup) -> (&'static str, cr
 pub fn main_body<'a>(app: &'a App, body: Element<'a,Message>) -> Element<'a,Message> {
     let mut top = column![].spacing(6);
     if !app.platform_notice.is_empty() {
-        top = top.push(text(&app.platform_notice).size(12));
+        top = top.push(copyable(PLATFORM_NOTICE_ID, text(&app.platform_notice).size(12)));
     }
     if !app.shortcut_notice.is_empty() {
-        top = top.push(text(&app.shortcut_notice).size(12));
+        top = top.push(copyable(SHORTCUT_NOTICE_ID, text(&app.shortcut_notice).size(12)));
     }
     for (earlier,later) in &app.overlaps {
         top=top.push(overlap_choice(earlier,later));
@@ -62,7 +113,7 @@ pub fn main_body<'a>(app: &'a App, body: Element<'a,Message>) -> Element<'a,Mess
     if let Some((fraction, measurement)) = &finishing_progress {
         top = top.push(finishing_progress_card(*fraction, measurement.clone()));
     }
-    if let Some(warning)=&app.warning {top=top.push(text(warning).size(13));}
+    if let Some(warning)=&app.warning {top=top.push(copyable(WARNING_ID, text(warning).size(13)));}
     let r = &app.recovery;
     if !r.id.is_empty() {
         top = top.push(recovery_panel(r));
@@ -117,19 +168,27 @@ fn finishing_progress_card(fraction: f64, measurement: String) -> Element<'stati
     .into()
 }
 
+fn recovery_header(r: &Recovery) -> Element<'_, Message> {
+    let mut lines = column![].spacing(2);
+    if !r.title.is_empty() {
+        lines = lines.push(text(&r.title).size(18));
+    }
+    if !r.info.is_empty() {
+        lines = lines.push(text(&r.info).size(14));
+    }
+    if let Some(outcome) = &r.export_outcome {
+        lines = lines.push(text(recovery_outcome_text(outcome)).size(14));
+    }
+    copyable_pointer_only(RECOVERY_MESSAGE_ID, lines)
+}
+
 fn recovery_panel(r: &Recovery) -> Element<'_, Message> {
-    let mut panel = column![text(&r.title).size(18),text(&r.info).size(14)].spacing(6);
+    let mut panel = column![recovery_header(r)].spacing(6);
     let copy = || command("Copy committed text", Message::CopyText(r.text.clone()));
     let confirming = r.confirming.as_ref() == Some(&r.id);
     let actionable = r.actionable(&r.id);
     if r.busy {
         panel = panel.push(text("Recovery work in progress…").size(14));
-    }
-    if let Some(outcome) = &r.export_outcome {
-        panel = panel.push(text(match outcome {
-            Ok(message) => message.clone(),
-            Err(message) => format!("{message}. The take is still available; choose a different destination or retry."),
-        }).size(14));
     }
     if !r.text.is_empty() {
         panel = panel.push(recovery_transcript(&r.text));
