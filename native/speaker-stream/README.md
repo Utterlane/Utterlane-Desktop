@@ -13,9 +13,11 @@ The worker runs the same Sortformer `low_latency` stream as [Utterlane Mobile](h
 Use the [Desktop CrispASR source pin `1e244ee`](https://github.com/lrq3000/CrispASR/tree/1e244ee905dcd9dd4153fc8d1078bcaf9f798ce2) with the `ggml` submodule at `7c0a9284329b168cf29642b5c6b4b47abf6094b2`. Preserve CrispASR's and ggml's license and attribution notices when distributing the worker. From the Desktop repository, with the existing C/C++ toolchain and Python:
 
 ```shell
-cmake -S native/speaker-stream -B <build-directory> -DCMAKE_BUILD_TYPE=Release -DCRISPASR_SOURCE=<crispasr-source>
+cmake -S native/speaker-stream -B <build-directory> -A x64 -DCMAKE_BUILD_TYPE=Release -DCRISPASR_SOURCE=<crispasr-source> -DUTTERLANE_CPU_TIER=baseline
 cmake --build <build-directory> --config Release --target utterlane-speaker-stream
 ```
+
+On Windows, `-DUTTERLANE_CPU_TIER` is required and selects the same instruction-set tier as the engine it will sit beside: `baseline` (generic x86-64), `avx2` (AVX2/FMA/F16C/BMI2) or `avx512` (AVX-512F). The definition lives once in [`native/crispasr-windows-tier.cmake`](../crispasr-windows-tier.cmake), so the worker and the engine cannot drift apart. A release stages three workers, one per `crispasr/`, `crispasr/avx2/` and `crispasr/avx512/` directory. Other platforms keep the historical fixed build and do not accept this option.
 
 In the app bundle, stage `utterlane-speaker-stream` (`utterlane-speaker-stream.exe` on Windows) beside `crispasr`. No model weights are embedded.
 
