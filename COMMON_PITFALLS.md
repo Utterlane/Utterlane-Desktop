@@ -98,6 +98,20 @@ The [Windows W4 check](TODO.md#w4--linux-x11-hud-adapter) initially returned the
 
 On Windows, the default scratch root can put intermediate MSVC link inputs past 260 characters, even when the file exists. Batch 4 reproduced `LNK1104` on existing paths of 265 and 283 characters. Retry with the wrapper's `--scratch` option and a short local root outside the checkout; keep admission, lane isolation, and `--locked --offline`. Verify the original invocation links and runs in the shorter lane.
 
+## A native engine built on a CI runner only runs on that runner's CPU
+
+**Symptoms.** On Windows, every transcription failed at the model probe with `CrispASR model probe failed (exit code: 1): error: this build was compiled for AVX512F/AVX2/FMA/F16C/AVX, but this CPU lacks: AVX512F ...` on an Intel i7-12700H, which has AVX2/FMA/F16C and no AVX-512. The 0.30.0 app-only ZIP worked; the 0.31.0-0.31.2 engine-bundled ZIPs did not. The application then added "choose a model or retry", advice that cannot fix a missing instruction set.
+
+**Cause.** ggml bakes the *build host* instruction set into `ggml-cpu`. `GGML_NATIVE` defaults to `ON` (`ggml/CMakeLists.txt`), and with MSVC `ggml/src/ggml-cpu/CMakeLists.txt` includes `FindSIMD.cmake`, which compiles and runs small probes and then forces `/arch:AVX2` or `/arch:AVX512`. The release workflow passed no instruction-set option at all, so the `windows-latest` runner's AVX-512 became the floor of the shipped engine. CrispASR's own guard (`src/crispasr_cpu_isa.cpp`) refuses to start instead of dying with an illegal instruction later, which is why the failure appeared at the probe.
+
+**Prevent recurrence.**
+- Build every distributed engine with `-C native/tiers/<tier>.cmake` and ship a complete engine per tier (`crispasr/`, `crispasr/avx2/`, `crispasr/avx512/`). The definitions live only in [`native/crispasr-windows-tier.cmake`](native/crispasr-windows-tier.cmake); the speaker worker includes the same file so it cannot drift from its engine.
+- Never select the tier with `-DUTTERLANE_CPU_TIER=<tier>` next to `-C`; CMake applies `-C` before `-D`, which leaves one tier's compiler switches in place under another tier's name. This was observed with CMake 4.4 and is why `native/tiers/avx2.cmake` exists.
+- Do not trust `CMakeCache.txt` alone as proof of the compiler switch: with `GGML_NATIVE=ON` ggml overrides the same names as ordinary variables, so the cache reads `GGML_AVX512=OFF` while `/arch:AVX512` is compiled. Assert the switch in the generated `ggml-cpu.vcxproj`, and assert the three packaged `ggml-cpu.dll` files are three distinct builds.
+- Keep the application's failure text accurate: an instruction-set refusal must not suggest changing the model or retrying. `local_asr::cpu_isa_refusal` recognises both the named-features and the dynamic-backend forms.
+
+**Verify.** `utterlane-desktop engine` prints the detected instruction sets and the engine actually chosen. Run each tier's `crispasr.exe --no-prints --dry-run-resolve --model <speech.gguf>`: the generic and AVX2 tiers must exit 0 on any modern x64 host, and the AVX-512 tier must exit 1 with `this CPU lacks: AVX512F` on a host without AVX-512. Transcribe a known clip through the packaged path and compare the text. AVX-512 execution cannot be verified on a host without AVX-512: record that limit instead of claiming coverage.
+
 ## Inserting an Iced notice can invalidate the next widget's state
 
 Iced 0.14's keyed column can hand a newly inserted notice the tree state of the following workspace body. This can panic during text layout or lose the user's focus. Give the notice a fixed slot with a zero-height placeholder when absent, and reset the document scroll explicitly on navigation. Verify by inserting a notice into a laid-out, focused Guide, reconciling the same widget tree and confirming that its heading is still focused.

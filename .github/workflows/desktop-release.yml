@@ -4,7 +4,8 @@
 # docs/release-packaging.md. This workflow only orchestrates them:
 #   1. run the existing Windows CI gates;
 #   2. build the application, speech worker, codec worker and pinned CrispASR
-#      bundle from source;
+#      bundle from source, once per CPU instruction-set tier, and stage one
+#      complete engine for each (generic x86-64, AVX2, AVX-512);
 #   3. package and verify the exact bytes, including a ZIP round trip;
 #   4. upload the package as a workflow artifact;
 #   5. attach it to an existing GitHub release only when the repository
@@ -12,6 +13,11 @@
 #
 # It does not create or move tags, create releases, sign binaries, or qualify
 # model-dependent recognition. Those remain manual release gates.
+#
+# The per-tier engines exist because ggml otherwise compiles for the build
+# machine: GGML_NATIVE defaults ON and MSVC probes the host, so a runner with
+# AVX-512 produced an AVX-512-only engine and every other CPU was refused. The
+# application picks the best tier the user's CPU supports at startup.
 
 name: Desktop release
 
@@ -43,7 +49,9 @@ jobs:
   build:
     name: Build and package Windows x64
     runs-on: windows-latest
-    timeout-minutes: 90
+    # Three complete engines and their speaker workers are built from the pinned
+    # source before the package is assembled.
+    timeout-minutes: 150
     env:
       # Keep Cargo output outside the checkout so the packager's dirty-tree
       # gate sees only source changes. The job-level env avoids depending on
@@ -280,56 +288,103 @@ jobs:
           if ($ggml -ne $env:CRISPASR_GGML_REVISION) { throw "ggml revision mismatch: $ggml" }
           "CRISPASR_SOURCE_ROOT=$source" >> $env:GITHUB_ENV
 
-      - name: Build the pinned CrispASR engine
+      - name: Build the pinned CrispASR engines
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $build = Join-Path $env:RUNNER_TEMP 'crispasr-build'
-          # The bundled CLI keeps Utterlane's icon through the repository's
-          # approved CMake include (crates/iced-app/README.md).
-          cmake -S $env:CRISPASR_SOURCE_ROOT -B $build -A x64 `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DBUILD_SHARED_LIBS=ON `
-            -DCRISPASR_BUILD_TESTS=OFF `
-            -DCRISPASR_BUILD_SERVER=OFF `
-            -DCMAKE_PROJECT_crispasr_INCLUDE="$env:GITHUB_WORKSPACE\native\crispasr-windows-icon.cmake"
-          if ($LASTEXITCODE -ne 0) { throw 'CrispASR configure failed' }
-          cmake --build $build --config Release --target crispasr-cli --target crispasr-lib -j $env:NUMBER_OF_PROCESSORS
-          if ($LASTEXITCODE -ne 0) { throw 'CrispASR build failed' }
-          $cli = Join-Path $build 'bin\Release\crispasr.exe'
-          if (-not (Test-Path $cli)) { throw 'CrispASR build did not produce crispasr.exe' }
-          & $cli --list-backends
-          if ($LASTEXITCODE -ne 0) { throw 'CrispASR CLI smoke test failed' }
-          "CRISPASR_BUILD_DIR=$build" >> $env:GITHUB_ENV
-
-      - name: Build the live speaker worker
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $build = Join-Path $env:RUNNER_TEMP 'speaker-build'
-          cmake -S native/speaker-stream -B $build -A x64 `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DCRISPASR_SOURCE="$env:CRISPASR_SOURCE_ROOT"
-          if ($LASTEXITCODE -ne 0) { throw 'speaker worker configure failed' }
-          cmake --build $build --config Release --target utterlane-speaker-stream -j $env:NUMBER_OF_PROCESSORS
-          if ($LASTEXITCODE -ne 0) { throw 'speaker worker build failed' }
-          if (-not (Test-Path (Join-Path $build 'Release\utterlane-speaker-stream.exe'))) {
-            throw 'speaker worker build did not produce utterlane-speaker-stream.exe'
+          # One complete engine per CPU tier. Without native/tiers/<tier>.cmake,
+          # ggml compiles for this runner (GGML_NATIVE defaults ON and MSVC runs
+          # FindSIMD), which is how 0.31.2 shipped an AVX-512-only engine.
+          $tiers = @(
+            @{ Name = 'baseline'; Directory = '';       Switch = $null },
+            @{ Name = 'avx2';     Directory = 'avx2';   Switch = 'AdvancedVectorExtensions2' },
+            @{ Name = 'avx512';   Directory = 'avx512'; Switch = 'AdvancedVectorExtensions512' }
+          )
+          $stage = Join-Path $env:RUNNER_TEMP 'crispasr-stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $hashes = @{}
+          foreach ($tier in $tiers) {
+            $build = Join-Path $env:RUNNER_TEMP "crispasr-build-$($tier.Name)"
+            $directory = if ($tier.Directory) { Join-Path $stage $tier.Directory } else { $stage }
+            New-Item -ItemType Directory -Force -Path $directory | Out-Null
+            Write-Output "=== CrispASR engine tier: $($tier.Name) ==="
+            # The bundled CLI keeps Utterlane's icon through the repository's
+            # approved CMake include (crates/iced-app/README.md).
+            cmake -C "$env:GITHUB_WORKSPACE\native\tiers\$($tier.Name).cmake" -S $env:CRISPASR_SOURCE_ROOT -B $build -A x64 `
+              -DCMAKE_BUILD_TYPE=Release `
+              -DBUILD_SHARED_LIBS=ON `
+              -DCRISPASR_BUILD_TESTS=OFF `
+              -DCRISPASR_BUILD_SERVER=OFF `
+              -DCMAKE_PROJECT_crispasr_INCLUDE="$env:GITHUB_WORKSPACE\native\crispasr-windows-icon.cmake"
+            if ($LASTEXITCODE -ne 0) { throw "CrispASR $($tier.Name) configure failed" }
+            # The cache proves the tier file was applied. It is not sufficient on
+            # its own: with GGML_NATIVE=ON ggml sets the same switches as ordinary
+            # variables, so the cache reads OFF while /arch:AVX512 is compiled.
+            # The project file below is the compiler switch actually used.
+            Get-Content (Join-Path $build 'CMakeCache.txt') |
+              Where-Object { $_ -match '^(UTTERLANE_CPU_TIER|GGML_NATIVE|GGML_(SSE42|AVX|AVX2|BMI2|AVX512)):' } |
+              ForEach-Object { Write-Output "  $_" }
+            $project = Get-ChildItem $build -Recurse -Filter 'ggml-cpu.vcxproj' | Select-Object -First 1
+            if (-not $project) { throw "CrispASR $($tier.Name) produced no ggml-cpu project file" }
+            $projectText = Get-Content $project.FullName -Raw
+            if ($tier.Switch) {
+              if ($projectText -notmatch ">$($tier.Switch)<") {
+                throw "ggml-cpu for $($tier.Name) does not enable $($tier.Switch)"
+              }
+            } elseif ($projectText -match '>AdvancedVectorExtensions') {
+              throw 'the baseline engine enables an enhanced instruction set'
+            }
+            Write-Output "  ggml-cpu compile switch: $(if ($tier.Switch) { $tier.Switch } else { 'default x64 (SSE2)' })"
+            cmake --build $build --config Release --target crispasr-cli --target crispasr-lib -j $env:NUMBER_OF_PROCESSORS
+            if ($LASTEXITCODE -ne 0) { throw "CrispASR $($tier.Name) build failed" }
+            $runtime = Join-Path $build 'bin\Release'
+            foreach ($name in @('crispasr.exe','crispasr.dll','ggml.dll','ggml-base.dll','ggml-cpu.dll')) {
+              $source = Join-Path $runtime $name
+              if (-not (Test-Path $source)) { throw "CrispASR $($tier.Name) did not produce $name" }
+              Copy-Item $source (Join-Path $directory $name) -Force
+            }
+            $hash = (Get-FileHash (Join-Path $directory 'ggml-cpu.dll') -Algorithm SHA256).Hash.ToLowerInvariant()
+            $hashes[$tier.Name] = $hash
+            Write-Output "  ggml-cpu.dll SHA-256: $hash"
+            & (Join-Path $directory 'crispasr.exe') --version
+            if ($LASTEXITCODE -ne 0) { throw "CrispASR $($tier.Name) CLI smoke test failed" }
           }
-          "SPEAKER_BUILD_DIR=$build" >> $env:GITHUB_ENV
+          # Three tiers that share one binary would silently ship the AVX-512
+          # engine everywhere; the packager refuses this too.
+          if (@($hashes.Values | Sort-Object -Unique).Count -ne $tiers.Count) {
+            throw "the engine tiers are not three distinct builds: $($hashes | ConvertTo-Json -Compress)"
+          }
+          "CRISPASR_STAGE=$stage" >> $env:GITHUB_ENV
+
+      - name: Build the live speaker workers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # The speaker worker links its own copy of ggml, so each tier needs its
+          # own worker; a baseline directory holding an AVX2 worker would crash
+          # speaker labels on exactly the machines the baseline exists for.
+          foreach ($tier in @(@{ Name = 'baseline'; Directory = '' }, @{ Name = 'avx2'; Directory = 'avx2' }, @{ Name = 'avx512'; Directory = 'avx512' })) {
+            $build = Join-Path $env:RUNNER_TEMP "speaker-build-$($tier.Name)"
+            cmake -S native/speaker-stream -B $build -A x64 `
+              -DCMAKE_BUILD_TYPE=Release `
+              "-DCRISPASR_SOURCE=$env:CRISPASR_SOURCE_ROOT" `
+              "-DUTTERLANE_CPU_TIER=$($tier.Name)"
+            if ($LASTEXITCODE -ne 0) { throw "speaker worker $($tier.Name) configure failed" }
+            cmake --build $build --config Release --target utterlane-speaker-stream -j $env:NUMBER_OF_PROCESSORS
+            if ($LASTEXITCODE -ne 0) { throw "speaker worker $($tier.Name) build failed" }
+            $exe = Join-Path $build 'Release\utterlane-speaker-stream.exe'
+            if (-not (Test-Path $exe)) { throw "speaker worker $($tier.Name) was not produced" }
+            $directory = if ($tier.Directory) { Join-Path $env:CRISPASR_STAGE $tier.Directory } else { $env:CRISPASR_STAGE }
+            Copy-Item $exe (Join-Path $directory 'utterlane-speaker-stream.exe') -Force
+          }
 
       - name: Stage the CrispASR bundle
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $stage = Join-Path $env:RUNNER_TEMP 'crispasr-stage'
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          $runtime = Join-Path $env:CRISPASR_BUILD_DIR 'bin\Release'
-          foreach ($name in @('crispasr.exe','crispasr.dll','ggml.dll','ggml-base.dll','ggml-cpu.dll')) {
-            $source = Join-Path $runtime $name
-            if (-not (Test-Path $source)) { throw "CrispASR build did not produce $name" }
-            Copy-Item $source (Join-Path $stage $name)
-          }
+          $stage = $env:CRISPASR_STAGE
+          # The generic engine, its worker and the notices live in the root; each
+          # optimized tier is a complete engine of its own.
           Copy-Item (Join-Path $env:CRISPASR_SOURCE_ROOT 'LICENSE') (Join-Path $stage 'LICENSE.txt')
           Copy-Item (Join-Path $env:CRISPASR_SOURCE_ROOT 'THIRD_PARTY_NOTICES.txt') (Join-Path $stage 'THIRD_PARTY_NOTICES.txt')
           # Copy the compiler runtime that the pinned shared engine links against.
@@ -346,15 +401,24 @@ jobs:
           $crt = Get-ChildItem (Join-Path $versionDir.FullName 'x64') -Directory | Where-Object { $_.Name -like 'Microsoft.VC*.CRT' } | Select-Object -First 1
           $omp = Get-ChildItem (Join-Path $versionDir.FullName 'x64') -Directory | Where-Object { $_.Name -like 'Microsoft.VC*.OpenMP' } | Select-Object -First 1
           if (-not $crt -or -not $omp) { throw 'MSVC redistributable CRT or OpenMP directory not found' }
-          foreach ($name in @('msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll')) {
-            Copy-Item (Join-Path $crt.FullName $name) (Join-Path $stage $name)
+          $speechWorker = Join-Path $env:CARGO_TARGET_DIR 'release\utterlane-speech-worker.exe'
+          $engineFiles = @(
+            'crispasr.dll','crispasr.exe','ggml.dll','ggml-base.dll','ggml-cpu.dll',
+            'msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','vcomp140.dll',
+            'utterlane-speech-worker.exe','utterlane-speaker-stream.exe')
+          foreach ($directory in @($stage, (Join-Path $stage 'avx2'), (Join-Path $stage 'avx512'))) {
+            New-Item -ItemType Directory -Force -Path $directory | Out-Null
+            foreach ($name in @('msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll')) {
+              Copy-Item (Join-Path $crt.FullName $name) (Join-Path $directory $name) -Force
+            }
+            Copy-Item (Join-Path $omp.FullName 'vcomp140.dll') (Join-Path $directory 'vcomp140.dll') -Force
+            Copy-Item $speechWorker (Join-Path $directory 'utterlane-speech-worker.exe') -Force
+            foreach ($name in $engineFiles) {
+              if (-not (Test-Path (Join-Path $directory $name))) { throw "staged CrispASR file missing: $([IO.Path]::GetRelativePath($stage, (Join-Path $directory $name)))" }
+            }
           }
-          Copy-Item (Join-Path $omp.FullName 'vcomp140.dll') (Join-Path $stage 'vcomp140.dll')
-          Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release\utterlane-speech-worker.exe') (Join-Path $stage 'utterlane-speech-worker.exe')
-          Copy-Item (Join-Path $env:SPEAKER_BUILD_DIR 'Release\utterlane-speaker-stream.exe') (Join-Path $stage 'utterlane-speaker-stream.exe')
-          $required = @('crispasr.dll','crispasr.exe','ggml.dll','ggml-base.dll','ggml-cpu.dll','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','vcomp140.dll','utterlane-speech-worker.exe','utterlane-speaker-stream.exe','LICENSE.txt','THIRD_PARTY_NOTICES.txt')
-          foreach ($name in $required) {
-            if (-not (Test-Path (Join-Path $stage $name))) { throw "staged CrispASR file missing: $name" }
+          foreach ($name in @('LICENSE.txt','THIRD_PARTY_NOTICES.txt')) {
+            if (-not (Test-Path (Join-Path $stage $name))) { throw "staged CrispASR notice missing: $name" }
           }
           "CRISPASR_STAGE=$stage" >> $env:GITHUB_ENV
 
@@ -384,6 +448,42 @@ jobs:
           if (-not $speech -or -not $speaker) { throw 'both the speech and speaker models are required' }
           "SPEECH_MODEL=$speech" >> $env:GITHUB_ENV
           "SPEAKER_MODEL=$speaker" >> $env:GITHUB_ENV
+
+      - name: Verify each engine tier against this runner's CPU
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # --dry-run-resolve reaches CrispASR's instruction-set guard, the check
+          # that refused every CPU without AVX-512 in the 0.31.2 package. It runs
+          # before any model work, so this cheaply proves which tiers can execute
+          # on this runner. A runner without AVX-512 cannot execute the AVX-512
+          # tier: that is reported and skipped, never hidden, and the compile
+          # switch check in the engine build step still covers it.
+          foreach ($tier in @(@{ Name = 'baseline'; Directory = '' }, @{ Name = 'avx2'; Directory = 'avx2' }, @{ Name = 'avx512'; Directory = 'avx512' })) {
+            $directory = if ($tier.Directory) { Join-Path $env:CRISPASR_STAGE $tier.Directory } else { $env:CRISPASR_STAGE }
+            $exe = Join-Path $directory 'crispasr.exe'
+            $output = (& $exe --no-prints --dry-run-resolve --model $env:SPEECH_MODEL 2>&1 | Out-String)
+            $code = $LASTEXITCODE
+            # The probe's status is data here, not the step's result. A refusal
+            # from the AVX-512 tier on a CPU without AVX-512 is a recorded
+            # limitation, and PowerShell would otherwise end the step with that
+            # non-zero code even after the branch below handled it.
+            $LASTEXITCODE = 0
+            if ($code -eq 0) {
+              Write-Output "engine tier $($tier.Name): executes on this runner"
+              continue
+            }
+            if ($output -match 'but this CPU lacks') {
+              if ($tier.Name -ne 'avx512') { throw "the $($tier.Name) engine cannot execute on this runner: $output" }
+              Write-Output "engine tier avx512: this runner's CPU lacks AVX-512, so this tier cannot be executed here; its compile switch was verified when it was built."
+              Write-Output "  engine said: $($output.Trim())"
+              continue
+            }
+            throw "engine tier $($tier.Name) probe failed (exit $code): $output"
+          }
+          # No probe's status survives the loop; the step's result comes from the
+          # throws above.
+          exit 0
 
       - name: Package the Windows release
         id: package
@@ -424,6 +524,15 @@ jobs:
             if (-not $entry) { throw "manifest is missing $($pin.package_path)" }
             if ($entry.bytes -ne [long]$pin.bytes) { throw "manifest size mismatch for $($pin.package_path)" }
             if ($entry.sha256 -ne $pin.sha256) { throw "manifest SHA-256 mismatch for $($pin.package_path)" }
+          }
+          # The adaptive engine is the point of this package: every tier's engine
+          # and CPU module must be in the manifest, not only the generic one.
+          foreach ($tier in @('avx2', 'avx512')) {
+            foreach ($name in @('crispasr.exe', 'crispasr.dll', 'ggml-cpu.dll', 'utterlane-speech-worker.exe', 'utterlane-speaker-stream.exe')) {
+              if (-not ($manifest.files | Where-Object { $_.path -eq "crispasr/$tier/$name" })) {
+                throw "manifest is missing crispasr/$tier/$name"
+              }
+            }
           }
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           $bytes = (Get-Item $zip).Length
@@ -480,6 +589,22 @@ jobs:
             $archive.Dispose()
           }
           $prefix = "Utterlane-Desktop-$version-windows-x64"
+          # Every file of each complete engine. The root copy is the generic
+          # x86-64 fallback; avx2/ and avx512/ are selected at startup on CPUs
+          # that support them.
+          $engineFiles = @(
+            'crispasr.exe',
+            'crispasr.dll',
+            'ggml.dll',
+            'ggml-base.dll',
+            'ggml-cpu.dll',
+            'msvcp140.dll',
+            'vcruntime140.dll',
+            'vcruntime140_1.dll',
+            'vcomp140.dll',
+            'utterlane-speech-worker.exe',
+            'utterlane-speaker-stream.exe'
+          )
           $required = @(
             "$prefix/utterlane.exe",
             "$prefix/utterlane-audio-codec.exe",
@@ -487,16 +612,13 @@ jobs:
             "$prefix/avformat-62.dll",
             "$prefix/avutil-60.dll",
             "$prefix/swresample-6.dll",
-            "$prefix/crispasr/crispasr.exe",
-            "$prefix/crispasr/crispasr.dll",
-            "$prefix/crispasr/ggml.dll",
-            "$prefix/crispasr/ggml-base.dll",
-            "$prefix/crispasr/ggml-cpu.dll",
-            "$prefix/crispasr/utterlane-speech-worker.exe",
-            "$prefix/crispasr/utterlane-speaker-stream.exe",
             "$prefix/crispasr/LICENSE.txt",
             "$prefix/crispasr/THIRD_PARTY_NOTICES.txt"
           )
+          foreach ($name in $engineFiles) { $required += "$prefix/crispasr/$name" }
+          foreach ($tier in @('avx2', 'avx512')) {
+            foreach ($name in $engineFiles) { $required += "$prefix/crispasr/$tier/$name" }
+          }
           $pinJson = python -c "import json, tomllib; print(json.dumps(tomllib.load(open('native/models/windows-x64-release-models.toml', 'rb'))))"
           if ($LASTEXITCODE -ne 0) { throw 'cannot read the model pin for the ZIP listing' }
           $pins = $pinJson | ConvertFrom-Json
@@ -511,7 +633,7 @@ jobs:
           foreach ($entry in ($entries | Sort-Object Name)) {
             Write-Output ("{0}`t{1}" -f $entry.Name, $entry.Bytes)
           }
-          Write-Output "ZIP contains the application, FFmpeg codec, CrispASR engine helpers, both pinned models and their licenses."
+          Write-Output "ZIP contains the application, FFmpeg codec, three complete CrispASR engine tiers (generic x86-64, avx2, avx512), both pinned models and their licenses."
 
       - name: Record the release evidence
         shell: pwsh
@@ -530,6 +652,7 @@ jobs:
             "- ZIP SHA-256: ``$hash``",
             "- Source commit: ``$env:GITHUB_SHA``",
             "- CrispASR source: ``$env:CRISPASR_REVISION`` (ggml ``$env:CRISPASR_GGML_REVISION``).",
+            "- Bundled engine tiers: ``crispasr/`` (generic x86-64), ``crispasr/avx2/`` and ``crispasr/avx512/``. The application launches the most capable tier the CPU supports and falls back to the generic engine.",
             "- Publication gate: repository variable ``UTTERLANE_DESKTOP_RELEASE`` is exactly ``true`` and the ref is a tag.",
             "- This job does not create tags or releases, sign binaries, or qualify model-dependent recognition."
           )

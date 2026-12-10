@@ -40,6 +40,11 @@ REQUIRED = {
     "utterlane-audio-codec.exe": None,
     **{name: None for name in PACKAGER.FFMPEG_RUNTIME_DLLS},
     **{f"crispasr/{name}": None for name in PACKAGER.CRISPASR_REQUIRED},
+    **{
+        f"crispasr/{tier}/{name}": None
+        for tier in PACKAGER.CRISPASR_TIERS
+        for name in PACKAGER.CRISPASR_ENGINE_FILES
+    },
 }
 # Repository-side licence, notice and source-record inputs. Each tuple is (checkout-relative path, source, package destination).
 REPOSITORY_FILES = [
@@ -73,6 +78,11 @@ class Artifacts:
             fill(root / name, name)
         for name in PACKAGER.CRISPASR_REQUIRED:
             fill(self.crispasr / name, name)
+        # A tier must be a different build in every directory, as the packager
+        # now refuses a package whose tiers share one ggml-cpu.dll.
+        for tier in PACKAGER.CRISPASR_TIERS:
+            for name in PACKAGER.CRISPASR_ENGINE_FILES:
+                fill(self.crispasr / tier / name, f"{tier}-{name}")
 
     def by_relative_path(self, relative: str) -> Path:
         if relative == "utterlane.exe":
@@ -280,6 +290,41 @@ class PackageTests(unittest.TestCase):
                 self.assertIn(f"{destination}: missing", result.stderr)
                 self.assertIn("Preflight failed; no package was written.", result.stderr)
                 self.assertFalse(output.exists())
+
+    def test_tiers_are_packaged_as_distinct_builds(self) -> None:
+        output = self.tmp_path / "release"
+        result = run(*self.artifacts.package_arguments(output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        package = output / FOLDER
+
+        baseline = (package / "crispasr" / "ggml-cpu.dll").read_bytes()
+        tiers = {
+            tier: (package / "crispasr" / tier / "ggml-cpu.dll").read_bytes()
+            for tier in PACKAGER.CRISPASR_TIERS
+        }
+        self.assertEqual(len({baseline, *tiers.values()}), 3, "each tier must be its own build")
+        for tier in PACKAGER.CRISPASR_TIERS:
+            self.assertTrue((package / "crispasr" / tier / "utterlane-speech-worker.exe").is_file())
+            self.assertTrue((package / "crispasr" / tier / "utterlane-speaker-stream.exe").is_file())
+        notice = (package / "NOTICE").read_text(encoding="utf-8")
+        self.assertIn("crispasr/avx2/", notice)
+        self.assertIn("crispasr/avx512/", notice)
+
+    def test_identical_tier_modules_are_refused(self) -> None:
+        """A staging loop that reuses one engine must not produce a package."""
+        for name in PACKAGER.CRISPASR_ENGINE_FILES:
+            shutil.copy2(
+                self.artifacts.crispasr / name,
+                self.artifacts.crispasr / PACKAGER.CRISPASR_TIERS[-1] / name,
+            )
+        output = self.tmp_path / "release"
+
+        result = run(*self.artifacts.package_arguments(output))
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("three different ggml-cpu.dll builds", result.stderr)
+        self.assertIn("Preflight failed; no package was written.", result.stderr)
+        self.assertFalse(output.exists())
 
     def test_verify_only_reports_hash_mismatch(self) -> None:
         output = self.tmp_path / "release"

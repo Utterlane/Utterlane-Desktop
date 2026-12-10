@@ -23,6 +23,7 @@ Usage: utterlane-desktop [--data-dir DIR] [COMMAND]
 
   (no command), list       Inspect takes and pending jobs. Never starts the microphone or a model.
   microphones             List available recording devices.
+  engine                  Show which bundled speech engine this CPU will run.
   record [MICROPHONE]      Record from the default or named microphone until Enter.
   configure ENGINE MODEL   Choose a local CrispASR executable and compatible GGUF.
   transcribe TAKE_ID [--keep-text-one-hour]  Print the transcript. For a legacy take with no job or retention receipt, text is session-only unless this first submission explicitly keeps it for one hour (for result retrieval or Notes delivery). Audio is not archived.
@@ -40,6 +41,23 @@ Usage: utterlane-desktop [--data-dir DIR] [COMMAND]
   notes text TAKE_ID       Print staged text while delivery is unconfirmed. Confirmed text lives in Markdown.
   notes skip TAKE_ID --confirm  Release notebook order; keep staged text for manual recovery.
   notes discard TAKE_ID --confirm  Release notebook order and delete private retry copies. Leaves Markdown untouched.";
+
+/// Name the instruction sets this CPU provides, for the `engine` diagnostic.
+fn describe_features(features: local_asr::CpuFeatures) -> String {
+    let present = features.present();
+    if present.is_empty() {
+        "baseline x86-64 only".to_owned()
+    } else {
+        present.join(", ")
+    }
+}
+
+/// Human-readable absolute path. `canonicalize` yields the `\\?\` verbatim prefix
+/// on Windows, which is correct for the system and noise in a support message.
+fn display_path(path: &std::path::Path) -> String {
+    let text = path.display().to_string();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+}
 
 fn list(root: &Path) -> io::Result<()> {
     let takes = recording::discover(root)?;
@@ -303,6 +321,21 @@ fn run() -> Result<(), Box<dyn Error>> {
         })?,
         ("export", [id, dest]) => recording::export_audio(root, id, Path::new(dest))?,
         ("discard", [id, confirm]) if confirm == "--confirm" => recording::discard(root, id)?,
+        ("engine", []) => {
+            // Support and QA entry point: name the engine this exact CPU will
+            // launch, without starting it. `bundled_executable` makes the same
+            // decision for real transcription, the resident decoder and speaker
+            // labels, so this output is the truth for those paths too.
+            let features = local_asr::CpuFeatures::detect();
+            println!("CPU instruction sets: {}", describe_features(features));
+            match local_asr::bundled_engine_choice() {
+                Some(choice) => {
+                    println!("Bundled engine: {}", display_path(&choice.executable));
+                    println!("Engine CPU tier: {}", choice.tier.label());
+                }
+                None => println!("Bundled engine: none beside this executable"),
+            }
+        }
         ("configure", [binary, model]) => {
             let (binary, model) = (
                 Path::new(binary).canonicalize()?,
