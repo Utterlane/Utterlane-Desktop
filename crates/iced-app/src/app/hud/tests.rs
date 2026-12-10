@@ -969,3 +969,192 @@ fn a_full_pass_restarts_progress_with_live_timing_and_streams_only_the_current_t
     assert_eq!(finishing.visible(false).unwrap().caption, "New decoded words");
     assert!(finishing.visible(true).is_none());
 }
+
+mod message_menu {
+    #[cfg(test)]
+    mod tests {
+        use crate::app::hud::{MESSAGE_ID, MESSAGE_MENU_HEIGHT};
+        use crate::app::{App, Message};
+        use std::time::Instant;
+
+        fn app_with_hud() -> (App, iced::window::Id) {
+            let blocked = tempfile::NamedTempFile::new().unwrap();
+            let (mut app, _) = App::boot(&crate::launch::Options {
+                root: Some(blocked.path().to_owned()),
+                tray: false,
+                shortcuts: false,
+                startup: false,
+                help: false,
+            });
+            let id = iced::window::Id::unique();
+            app.hud = Some(id);
+            app.hud_state.ready = true;
+            app.hud_state.next_area = Instant::now() + std::time::Duration::from_secs(5);
+            app.workspace.active = true;
+            app.workspace.can_stop = true;
+            app.caption = "A live caption".into();
+            app.warning = Some("CrispASR model probe failed.\nThe saved audio remains.".into());
+            // A real HUD has already measured its message area before a user can
+            // right-click it; seed that measurement so the menu is laid out in
+            // the same sized window a live surface would have.
+            let _ = app.update(Message::HudEvent(id, crate::app::hud::Event::Output(80.)));
+            let _ = app.sync_hud();
+            (app, id)
+        }
+
+        /// Opening or closing the message menu may add the inline panel to the
+        /// window, but it must not move the HUD, change its scale, reverse its
+        /// expansion or disturb the active take.
+        #[test]
+        fn opening_and_escaping_preserve_placement_scale_expansion_and_the_take() {
+            let (mut app, id) = app_with_hud();
+            let before = app.hud_state.current.expect("the HUD has a measured frame");
+            let anchor = app.hud_state.anchor;
+            let bars = app.hud_state.bars;
+            let caption = app.caption.clone();
+            let _ = app.update(Message::OpenMessageMenu(
+                MESSAGE_ID,
+                Some(iced::Point::new(80., 30.)),
+            ));
+            let open = app.hud_state.current.expect("the HUD still has a frame");
+            assert_eq!(app.hud_state.anchor, anchor);
+            assert_eq!(app.hud_state.bars, bars);
+            assert_eq!(open.scale, before.scale);
+            assert_eq!(open.reveal, before.reveal);
+            assert_eq!(open.collapsed, before.collapsed);
+            assert!(open.rect.height >= before.rect.height);
+            assert!(app.workspace.active && app.workspace.can_stop);
+            assert_eq!(app.caption, caption);
+            assert_eq!(app.hud_message_menu_height(), MESSAGE_MENU_HEIGHT);
+            assert!(app.update(Message::Escape(id, Instant::now())).units() > 0);
+            assert!(app.message_menu.is_none());
+            assert_eq!(app.hud, Some(id));
+            let closed = app.hud_state.current.expect("the HUD remains");
+            assert_eq!(closed.scale, before.scale);
+            assert_eq!(app.hud_state.anchor, anchor);
+        }
+
+        /// The HUD's menu must not copy a two-line tail when the caption is long.
+        #[test]
+        fn the_menu_payload_is_the_complete_message_area() {
+            let (mut app, _) = app_with_hud();
+            app.caption = format!("{} last", "words ".repeat(200));
+            app.caption_status = "Recognizing locally".into();
+            let payload = app.message_text(MESSAGE_ID).unwrap();
+            assert!(payload.starts_with(&app.caption));
+            assert!(payload.ends_with("CrispASR model probe failed.\nThe saved audio remains."));
+            assert!(payload.len() > 1_000);
+        }
+
+        /// Opt-in HUD visual witness; a no-op in CI.
+        #[test]
+        fn write_hud_evidence_when_requested() {
+            let Ok(directory) = std::env::var("UTTERLANE_COPY_MENU_EVIDENCE") else {
+                return;
+            };
+            let directory = std::path::PathBuf::from(directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            let (mut app, _) = app_with_hud();
+            app.caption = "The model could not be probed. The committed caption remains here.".into();
+            let _ = app.update(Message::OpenMessageMenu(
+                MESSAGE_ID,
+                Some(iced::Point::new(80., 30.)),
+            ));
+            let frame = app.hud_state.current.expect("the HUD has a frame");
+            let size = iced::Size::new(
+                frame.rect.width / frame.scale,
+                frame.rect.height / frame.scale,
+            );
+            for dark in [false, true] {
+                use iced::advanced::{Layout, layout, mouse, renderer::Headless, widget::Tree};
+                app.system_dark = dark;
+                let theme = crate::workspace::theme(dark);
+                let mut element = crate::app::hud::view(&app);
+                let mut renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(15.));
+                let mut tree = Tree::new(element.as_widget());
+                let node = element.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(iced::Size::ZERO, size),
+                );
+                element.as_widget().draw(
+                    &tree,
+                    &mut renderer,
+                    &theme,
+                    &iced::advanced::renderer::Style {
+                        text_color: theme.palette().text,
+                    },
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &iced::Rectangle::with_size(size),
+                );
+                let pixels = renderer.screenshot(
+                    iced::Size::new(size.width as u32, size.height as u32),
+                    1.,
+                    theme.palette().background,
+                );
+                image::save_buffer(
+                    directory.join(if dark { "hud-dark.png" } else { "hud-light.png" }),
+                    &pixels,
+                    size.width as u32,
+                    size.height as u32,
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+            }
+        }
+
+        struct FindCopy(Option<iced::Rectangle>);
+        impl iced::advanced::widget::Operation for FindCopy {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+                visit(self);
+            }
+            fn text(
+                &mut self,
+                _: Option<&iced::advanced::widget::Id>,
+                bounds: iced::Rectangle,
+                content: &str,
+            ) {
+                if content == crate::message_menu::COPY_LABEL {
+                    self.0 = Some(bounds);
+                }
+            }
+        }
+
+        /// The HUD grows by a fixed seed when the inline menu opens. Verify the
+        /// actual command is inside that height rather than clipped at the edge.
+        #[test]
+        fn the_inline_copy_command_fits_the_reserved_window_height() {
+            let (mut app, _) = app_with_hud();
+            let _ = app.update(Message::OpenMessageMenu(
+                MESSAGE_ID,
+                Some(iced::Point::new(80., 30.)),
+            ));
+            let frame = app.hud_state.current.expect("the HUD has a frame");
+            let size = iced::Size::new(
+                frame.rect.width / frame.scale,
+                frame.rect.height / frame.scale,
+            );
+            let mut ui = crate::app::hud::view(&app);
+            let mut tree = iced::advanced::widget::Tree::new(ui.as_widget());
+            let renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(15.));
+            let node = ui.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &iced::advanced::layout::Limits::new(iced::Size::ZERO, size),
+            );
+            let mut find = FindCopy(None);
+            ui.as_widget_mut().operate(
+                &mut tree,
+                iced::advanced::Layout::new(&node),
+                &renderer,
+                &mut find,
+            );
+            let command = find.0.expect("the Copy message command is laid out");
+            assert!(
+                command.y + command.height <= size.height,
+                "command {command:?} must fit the seeded HUD height {size:?}"
+            );
+        }
+    }
+}

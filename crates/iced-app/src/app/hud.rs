@@ -43,7 +43,12 @@ const GRIP: &str = "floating-controls-grip";
 const KEYBOARD: &str = "floating-controls-keyboard";
 const SCALE_UP: &str = "floating-controls-scale-up";
 const SCALE_DOWN: &str = "floating-controls-scale-down";
+pub(super) const MESSAGE_ID: &str = "floating-controls-message";
 pub(super) const SCALE_MENU_HEIGHT: f32 = 68.;
+/// Seed heights for the inline message menu; its measured output refines them.
+pub(super) const MESSAGE_MENU_HEIGHT: f32 = 56.;
+pub(super) const MESSAGE_MENU_ERROR_HEIGHT: f32 = 96.;
+pub(super) const MESSAGE_MENU_COPIED_HEIGHT: f32 = 40.;
 pub(super) const FOCUS_SCOPE: &str = "floating-controls-scope";
 pub(super) const SETTINGS_ID: &str = "floating-controls-settings";
 pub(super) const RECORD_ID: &str = "floating-controls-record";
@@ -76,6 +81,8 @@ pub(crate) enum Event {
     Mode(&'static str),
     ToggleScaleMenu(bool),
     DismissScaleMenu,
+    /// Close both HUD menus without disturbing capture or placement.
+    DismissMenus,
     StepScale(bool),
     Area(Option<Rectangle>, bool),
 }
@@ -371,9 +378,28 @@ impl App {
             || self.reminder.is_some()
             || !self.overlaps.is_empty()
             || self.hud_state.modes
+            || self.hud_message_menu().is_some()
     }
 
-    fn hud_caption(&self) -> Option<&str> {
+    pub(super) fn hud_message_menu(&self) -> Option<&super::MessageMenu> {
+        self.message_menu
+            .as_ref()
+            .filter(|menu| menu.surface == super::MenuSurface::Hud)
+    }
+
+    pub(super) fn hud_message_menu_height(&self) -> f32 {
+        self.hud_message_menu().map_or(0., |menu| {
+            if menu.copied {
+                MESSAGE_MENU_COPIED_HEIGHT
+            } else if menu.error.is_some() {
+                MESSAGE_MENU_ERROR_HEIGHT
+            } else {
+                MESSAGE_MENU_HEIGHT
+            }
+        })
+    }
+
+    pub(super) fn hud_caption(&self) -> Option<&str> {
         let caption = match self.hud_finishing.visible(self.workspace.can_stop) {
             Some(take) => take.caption.as_str(),
             None if self.workspace.active => self.caption.as_str(),
@@ -404,6 +430,7 @@ impl App {
         if self.hud_state.scale_menu {
             output += SCALE_MENU_HEIGHT;
         }
+        output += self.hud_message_menu_height();
         let pref = self.prefs.hud_scale();
         if self.workspace.can_stop {
             self.hud_state.modes = false;
@@ -414,7 +441,8 @@ impl App {
             || self.reminder.is_some()
             || !self.overlaps.is_empty()
             || self.hud_state.modes
-            || self.hud_state.scale_menu;
+            || self.hud_state.scale_menu
+            || self.hud_message_menu().is_some();
         let s = &mut self.hud_state;
         let mut tasks = Vec::new();
         #[cfg(windows)]
@@ -561,6 +589,9 @@ impl App {
                         s.linger_until = s.linger_until.max(now + GRACE);
                     }
                     s.scale_menu = false;
+                    if self.message_menu.as_ref().is_some_and(|menu| menu.surface == super::MenuSurface::Hud) {
+                        self.message_menu = None;
+                    }
                 }
             }
             Event::Keyboard(focused) => {
@@ -678,6 +709,9 @@ impl App {
             Event::StartMove | Event::StartResize(_) => {
                 s.keyboard = false;
                 s.scale_menu = false;
+                if self.message_menu.as_ref().is_some_and(|menu| menu.surface == super::MenuSurface::Hud) {
+                    self.message_menu = None;
+                }
                 s.gesture_last = now;
                 if let Event::StartResize(dir) = event {
                     s.gesture = Some(Gesture::Resize);
@@ -705,12 +739,18 @@ impl App {
             }
             Event::ToggleModes => {
                 s.scale_menu = false;
+                if self.message_menu.as_ref().is_some_and(|menu| menu.surface == super::MenuSurface::Hud) {
+                    self.message_menu = None;
+                }
                 if !self.workspace.can_stop {
                     s.modes = !s.modes;
                 }
             }
             Event::Mode(mode) => {
                 s.modes = false;
+                if self.message_menu.as_ref().is_some_and(|menu| menu.surface == super::MenuSurface::Hud) {
+                    self.message_menu = None;
+                }
                 if !self.workspace.can_stop {
                     return self.workspace_action(super::Action::Mode(mode.into()));
                 }
@@ -718,6 +758,9 @@ impl App {
             Event::ToggleScaleMenu(keyboard) => {
                 s.scale_menu = !s.scale_menu;
                 s.modes = false;
+                if self.message_menu.as_ref().is_some_and(|menu| menu.surface == super::MenuSurface::Hud) {
+                    self.message_menu = None;
+                }
                 if keyboard {
                     let target = if !s.scale_menu {
                         GRIP
@@ -731,6 +774,12 @@ impl App {
             }
             Event::DismissScaleMenu => {
                 s.scale_menu = false;
+            }
+            Event::DismissMenus => {
+                s.scale_menu = false;
+                if self.message_menu.as_ref().is_some_and(|menu| menu.surface == super::MenuSurface::Hud) {
+                    self.message_menu = None;
+                }
             }
             Event::StepScale(increase) => {
                 if !s.scale_menu {
