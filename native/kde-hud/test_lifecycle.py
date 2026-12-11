@@ -138,6 +138,23 @@ class LifecycleTest(unittest.TestCase):
         self.cli("reload", umask=0o002)
         self.assertEqual(stat.S_IMODE((component / "enabled").stat().st_mode), 0o600)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file modes")
+    def test_installed_payload_is_not_writable_by_others(self):
+        source_modes = {"Surface.qml": 0o664, "utterlane-kde-hud": 0o775}
+        for name, mode in source_modes.items():
+            (self.package / name).chmod(mode)
+        digest = hashlib.sha256(b"synthetic component bytes").hexdigest()
+        self.cli("install", str(self.package), "--host-sha256", digest, umask=0o002)
+        self.cli("enable", umask=0o002)
+        installed = self.status()
+        self.assertEqual(installed["state"], "enabled")
+        component = Path(installed["host"]).parent
+        self.assertEqual(stat.S_IMODE((component / "Surface.qml").stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((component / "utterlane-kde-hud").stat().st_mode), 0o700)
+        for name, mode in source_modes.items():
+            self.assertEqual(stat.S_IMODE((self.package / name).stat().st_mode), mode)
+            self.assertEqual((component / name).read_bytes(), (self.package / name).read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()

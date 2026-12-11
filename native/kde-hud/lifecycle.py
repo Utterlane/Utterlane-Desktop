@@ -105,6 +105,10 @@ def install(source, component, host_pin):
             shutil.copy2(source / name, staged / name, follow_symlinks=False)
         if hashes(staged) != expected:
             raise ValueError("Staged package changed during installation")
+        if os.name == "posix":
+            # Normalize private copies before publication; an extraction umask must not defeat launcher admission.
+            for name in FILES:
+                (staged / name).chmod(0o700 if name == HOST else 0o600)
         write_control_file(staged / RECEIPT, json.dumps(expected), "utf-8")
         if host_pin is not None:
             write_control_file(staged / HOST_PIN, host_pin, "ascii")
