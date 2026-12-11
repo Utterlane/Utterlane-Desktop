@@ -323,11 +323,12 @@ export class Hud {
         this.place(this.scaleMenu, 8, row, Math.min(196, width - 16), 28);
         this.meterWidth = meterWidth;
         this.root.show();
-        // The HUD lives in the Shell's chrome group, but another chrome actor can
-        // still be above it. An explicit show, or returning from a hidden state
-        // after a full-screen or monitor transition, raises it above its siblings.
+        // Match addChrome's popup boundary when raising above other ordinary chrome.
         if (!wasVisible || this.raisePending) {
-            this.root.raise_top();
+            const parent = this.root.get_parent();
+            const popups = global.top_window_group;
+            if (parent && popups?.get_parent() === parent)
+                parent.set_child_below_sibling(this.root, popups);
             this.raisePending = false;
         }
         this.enterKeyboard(expanded);

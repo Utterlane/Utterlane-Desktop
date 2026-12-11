@@ -214,21 +214,61 @@ assert.deepEqual(busCalls.at(-1), ['Close', ':1.30', ['fixture-token']],
 peer.destroy();
 assert.equal(busCalls.filter(([method]) => method === 'Close').length, 1);
 
-const actor = () => ({hide() {}, show() {}, set_scale() {}, set_position() {}, set_size() {}});
+const actor = () => ({
+    visible: false,
+    hide() { this.visible = false; },
+    show() { this.visible = true; },
+    set_scale() {}, set_position() {}, set_size() {}, set_text() {}, set_label() {},
+    queue_repaint() {}, get_child() { return null; },
+});
+const hudRoot = actor();
+const otherChrome = actor();
+const popupGroup = actor();
+const modalGroup = actor();
+const chromeChildren = [hudRoot, otherChrome, popupGroup, modalGroup];
+function reorder(child, sibling, offset) {
+    const index = chromeChildren.indexOf(child);
+    assert.notEqual(index, -1, 'reorder an existing child');
+    chromeChildren.splice(index, 1);
+    const destination = sibling === null ? chromeChildren.length : chromeChildren.indexOf(sibling) + offset;
+    chromeChildren.splice(destination, 0, child);
+}
+const chrome = {
+    set_child_above_sibling: (child, sibling) => reorder(child, sibling, 1),
+    set_child_below_sibling: (child, sibling) => reorder(child, sibling, 0),
+};
+hudRoot.get_parent = () => chrome;
+popupGroup.get_parent = () => chrome;
 const layout = Object.assign(Object.create(Hud.prototype), {
-    state: {visible: true, mode: 'Dictation', scale: 300, theme: 'dark', caption: 'caption', speaker: 'speaker', warning: 'warning'},
-    reveal: 1, monitor: 0,
+    state: null,
+    reveal: 1, monitor: 0, raiseSerial: 0, raisePending: false,
     sizes: {compact: {w: 400, h: 40}, lecture: {w: 540, h: 40}},
-    root: actor(), panel: actor(), dot: actor(), dotGlyph: actor(), grip: actor(), record: actor(),
+    root: hudRoot, panel: actor(), dot: actor(), dotGlyph: actor(), grip: actor(), record: actor(),
     keyboardButton: actor(), meter: actor(), status: actor(), actions: Array.from({length: 4}, actor),
     detail: actor(), caption: actor(), speaker: actor(), warning: actor(), scaleMenu: actor(), edges: new Map(),
-    enterKeyboard() {}, report() {},
+    ownsFocus: () => false, report() {},
 });
 globalThis.display = {get_monitor_in_fullscreen: () => false};
-layout.layout();
+globalThis.top_window_group = popupGroup;
+layout.present({visible: true, mode: 'Dictation', scale: 300, theme: 'dark', caption: 'caption', speaker: 'speaker', warning: 'warning'}, null);
+assert.equal(hudRoot.visible, true);
+assert.deepEqual(chromeChildren, [otherChrome, hudRoot, popupGroup, modalGroup],
+    'first show raises the same actor without covering popups or modal dialogs');
 assert.ok(layout.box.x >= -400 && layout.box.x + layout.box.w <= 0);
 assert.ok(layout.box.y >= 0 && layout.box.y + layout.box.h <= 190.0001);
 assert.deepEqual(layout.sizes.compact, {w: 400, h: 40}, 'fitting the work area must not overwrite preferred dimensions');
+chrome.set_child_below_sibling(otherChrome, popupGroup);
+layout.present({...layout.state, status: 'Ready'}, null);
+assert.deepEqual(chromeChildren, [hudRoot, otherChrome, popupGroup, modalGroup], 'ordinary updates do not restack the HUD');
+layout.present({...layout.state, raise: 1}, null);
+assert.deepEqual(chromeChildren, [otherChrome, hudRoot, popupGroup, modalGroup], 'explicit Show raises within ordinary chrome');
+chrome.set_child_below_sibling(otherChrome, popupGroup);
+layout.present({...layout.state, status: 'Updated'}, null);
+assert.deepEqual(chromeChildren, [hudRoot, otherChrome, popupGroup, modalGroup], 'one raise request is consumed once');
+popupGroup.get_parent = () => null;
+layout.present({...layout.state, raise: 2}, null);
+assert.deepEqual(chromeChildren, [hudRoot, otherChrome, popupGroup, modalGroup], 'without a shared popup boundary, keep the current order');
+delete globalThis.top_window_group;
 delete globalThis.display;
 hooks.deregister();
 console.log('Packaged lifecycle, 115 ms hover versus one-second hold, constrained layout, and publisher name-loss cleanup passed.');
