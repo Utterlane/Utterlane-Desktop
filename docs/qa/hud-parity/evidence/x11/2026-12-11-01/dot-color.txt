@@ -1,0 +1,3 @@
+dot_center=srgb(35,135,99)
+command=DISPLAY=:0 XAUTHORITY=/home/hud/.Xauthority convert ~/qa/evidence/x11/hud.png -format '%[pixel:p{22,22}]' info:
+

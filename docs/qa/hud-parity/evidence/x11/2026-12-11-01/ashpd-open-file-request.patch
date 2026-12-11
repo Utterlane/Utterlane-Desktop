@@ -1,0 +1,13 @@
+--- /home/hud/qa/evidence/build/original.rs.orig	2026-12-11 00:34:38.705333239 +0000
++++ crates/iced-app/src/app/original.rs	2026-12-11 00:34:38.708280614 +0000
+@@ -74,8 +74,8 @@
+     let launched = open_windows(url.as_ref());
+     #[cfg(target_os = "linux")]
+     let launched = {
+-        use ashpd::desktop::open_uri::OpenUriRequest;
+-        OpenUriRequest::default()
++        use ashpd::desktop::open_uri::OpenFileRequest;
++        OpenFileRequest::default()
+             .send_uri(&url.parse().map_err(|_| "Invalid project link.")?)
+             .await
+             .and_then(|request| request.response())

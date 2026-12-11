@@ -1,0 +1,2 @@
+revision=archive-without-git
+7d003875f779215ab1a611f430c137329f70561f148104b4a8187a5f5ba189f9  /home/hud/qa/utterlane-26fd7ca.tar.gz

@@ -1,0 +1,7 @@
+--- /home/hud/qa/evidence/build/x11.rs.orig	2026-12-11 00:33:34.841376266 +0000
++++ crates/platform-actions/src/x11.rs	2026-12-11 00:33:34.844633486 +0000
+@@ -1,3 +1,4 @@
++use crate::Activation;
+ use super::PointerAnchor;
+ use std::io;
+ use x11rb::{

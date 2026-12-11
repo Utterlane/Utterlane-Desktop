@@ -1,0 +1,7 @@
+--- a/crates/platform-actions/src/x11.rs
++++ b/crates/platform-actions/src/x11.rs
+@@ -1,3 +1,4 @@
++use crate::Activation;
+ use super::PointerAnchor;
+ use std::io;
+ use x11rb::{

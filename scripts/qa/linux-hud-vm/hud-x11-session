@@ -1,0 +1,9 @@
+#!/bin/sh
+# Keep the virtual console awake for HUD screenshots and pointer tests.
+xset s off -dpms s noblank 2>/dev/null || true
+# A compositor is required for the HUD's transparent background on X11.
+if command -v picom >/dev/null 2>&1; then
+  pgrep -x picom >/dev/null 2>&1 || picom --backend xrender --daemon
+fi
+xsetroot -solid '#1b2230' 2>/dev/null || true
+exec openbox-session

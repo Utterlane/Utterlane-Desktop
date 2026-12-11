@@ -1,0 +1,76 @@
+{
+  "schema": "utterlane.hud-candidate/1",
+  "target": "linux-x11",
+  "run": "2026-12-11-01",
+  "candidate": {
+    "source_revision": "26fd7ca",
+    "source_archive_sha256": "7d003875f779215ab1a611f430c137329f70561f148104b4a8187a5f5ba189f9",
+    "app_version": "0.35.2",
+    "platform_actions_version": "0.7.0",
+    "test_patches": [
+      {
+        "file": "crates/platform-actions/src/x11.rs",
+        "patch": "x11-activation-import.patch",
+        "unpatched_sha256": "fd417278c9e3ec001d06d6ed0ca2ffc2c0583f29fc9f0787b8415fc0c25da750",
+        "patched_sha256": "6b1bb737d2c9ee4975b40267f6cf737e16577d31c84e1f8d2895aaebf14cf6b7",
+        "reason": "activate_window returns crate::Activation but x11.rs did not import it; Linux-only E0425/E0433."
+      },
+      {
+        "file": "crates/iced-app/src/app/original.rs",
+        "patch": "ashpd-open-file-request.patch",
+        "unpatched_sha256": "98becd94db8de0d0a91188c42e21616f01a5749e8e845ce203987b57319259ee",
+        "patched_sha256": "d1679406a86056d88a097e73d7669a21b15f50bd375b59980e1ebbf4badc47d3",
+        "reason": "ashpd 0.11.1 renamed OpenUriRequest to OpenFileRequest; the existing send_uri/response shape is unchanged."
+      }
+    ],
+    "binary_path": "/home/hud/bin-utterlane-26fd7ca",
+    "binary_sha256": "509001b0a62a4af49e70951e17f11d5d7c8ee842db425d48d15487bdb656e1ff",
+    "binary_bytes": 122042736,
+    "build_command": "cargo fetch --locked --manifest-path crates/iced-app/Cargo.toml && cargo build --locked --offline --manifest-path crates/iced-app/Cargo.toml",
+    "cargo_target_dir": "/home/hud/build/utterlane-target",
+    "build_target_size": "1.7G",
+    "build_target_removed": true,
+    "toolchain": {
+      "rustc": "1.100.1 (20ddd0171 2026-11-25)",
+      "cargo": "1.100.1 (3acc79c0c 2026-11-05)"
+    }
+  },
+  "environment": {
+    "hypervisor": "Hyper-V, Generation 2, UEFI, Secure Boot off",
+    "vm_name": "Utterlane-Linux-HUD",
+    "vm_config": "%LOCALAPPDATA%\\UtterlaneHudVm\\HyperV\\Utterlane-Linux-HUD",
+    "disk": "%LOCALAPPDATA%\\UtterlaneHudVm\\HyperV\\utterlane-system.vhdx",
+    "cpu_ram": "10 vCPU, 16 GiB static",
+    "os": "Ubuntu 26.04.1 LTS (Resolute Raccoon)",
+    "kernel": "7.0.0-44-generic",
+    "display": "X11 :0, 1920x1080, 96 dpi",
+    "xorg": "21.1.22",
+    "window_manager": "Openbox 3.6.1",
+    "compositor": "picom 12.5, xrender backend",
+    "tools": {
+      "xdotool": "3.20160805.1",
+      "imagemagick": "7.1.2-18"
+    },
+    "drm": "hyperv_drm on card1, simpledrm on card0, no /dev/dri/renderD*",
+    "audio": "no ALSA card in the VM",
+    "speech_model": "not configured; HUD launched without ASR"
+  },
+  "first_milestone": {
+    "app_launch": "setsid env -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY /home/hud/bin-utterlane-26fd7ca --data-dir /home/hud/qa/workspace --no-tray --no-shortcuts",
+    "hud_title": "Utterlane · Floating controls",
+    "idle_size": "44x44",
+    "idle_origin": "760,60",
+    "idle_fill": "srgb(35,135,99) = #238763",
+    "expanded_size": "400x40",
+    "collapsed_size": "44x44",
+    "ewmh": [
+      "_NET_WM_WINDOW_TYPE_UTILITY",
+      "_NET_WM_STATE_ABOVE",
+      "_NET_WM_STATE_SKIP_TASKBAR",
+      "_NET_WM_STATE_SKIP_PAGER",
+      "WM_HINTS input=False"
+    ],
+    "workspace": "Utterlane · Guide (first-run), 1150x760 at 386,180",
+    "hud_error": "none in app.log; ALSA card errors only"
+  }
+}

@@ -1,0 +1,141 @@
+#cloud-config
+# Reusable example for the Utterlane Linux HUD VM. Replace __PASSWORD__ before
+# building the CIDATA seed. The actual first run used owner: hud:hud here and
+# failed because cloud-init runs write_files before users_groups; this example
+# writes the files as root and repairs ownership in runcmd instead.
+hostname: utterlane-hud
+fqdn: utterlane-hud.local
+manage_etc_hosts: true
+timezone: UTC
+locale: C.UTF-8
+ssh_pwauth: false
+disable_root: true
+
+users:
+  - name: hud
+    gecos: Utterlane HUD QA
+    groups: [adm, sudo]
+    shell: /bin/bash
+    lock_passwd: false
+    plain_text_passwd: __PASSWORD__
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGFt5iN0rhNoSUK8VqreRl/DvOHYLPqi7T2PEJ5s8WP7 utterlane-hud-vm
+
+package_update: true
+package_upgrade: false
+
+write_files:
+  - path: /etc/apt/apt.conf.d/99-utterlane-no-recommends
+    permissions: '0644'
+    content: |
+      APT::Install-Recommends "false";
+      APT::Install-Suggests "false";
+  - path: /etc/systemd/system/getty@tty1.service.d/autologin.conf
+    permissions: '0644'
+    content: |
+      [Service]
+      ExecStart=
+      ExecStart=-/sbin/agetty --autologin hud --noclear %I $TERM
+      Type=idle
+  - path: /etc/X11/Xwrapper.config
+    permissions: '0644'
+    content: |
+      allowed_users=anybody
+      needs_root_rights=yes
+  - path: /etc/default/grub.d/99-utterlane.cfg
+    permissions: '0644'
+    content: |
+      GRUB_TIMEOUT=1
+      GRUB_TIMEOUT_STYLE=hidden
+      GRUB_RECORDFAIL_TIMEOUT=1
+  - path: /home/hud/.local/bin/hud-x11-session
+    owner: root:root
+    permissions: '0755'
+    content: |
+      #!/bin/sh
+      # Keep the virtual console awake for HUD screenshots and pointer tests.
+      xset s off -dpms s noblank 2>/dev/null || true
+      # A compositor is required for the HUD's transparent background on X11.
+      if command -v picom >/dev/null 2>&1; then
+        pgrep -x picom >/dev/null 2>&1 || picom --backend xrender --daemon
+      fi
+      xsetroot -solid '#1b2230' 2>/dev/null || true
+      exec openbox-session
+  - path: /home/hud/.bash_profile
+    owner: root:root
+    permissions: '0644'
+    content: |
+      # Start the X11 QA session on tty1 after cloud-init has installed X11.
+      if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
+        i=0
+        while [ ! -e /var/lib/utterlane-x11-ready ] && [ "$i" -lt 600 ]; do
+          sleep 1
+          i=$((i+1))
+        done
+        export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+        if ! pgrep -x Xorg >/dev/null 2>&1; then
+          exec startx /home/hud/.local/bin/hud-x11-session -- -nolisten tcp
+        fi
+      fi
+
+packages:
+  - git
+  - rsync
+  - curl
+  - ca-certificates
+  - build-essential
+  - pkg-config
+  - libasound2-dev
+  - libwayland-dev
+  - libxkbcommon-dev
+  - libxkbcommon-x11-dev
+  - libx11-dev
+  - libxcb1-dev
+  - xserver-xorg-core
+  - xserver-xorg-video-fbdev
+  - xserver-xorg-input-libinput
+  - xinit
+  - xauth
+  - openbox
+  - picom
+  - xterm
+  - x11-utils
+  - x11-xserver-utils
+  - xdotool
+  - imagemagick
+  - scrot
+  - fonts-dejavu-core
+  - dbus-x11
+  - psmisc
+
+runcmd:
+  - [bash, -c, 'chown -R hud:hud /home/hud']
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, getty@tty1.service]
+  - [bash, -c, 'update-grub 2>/dev/null || true']
+  - [bash, -c, 'mkdir -p /home/hud/qa && chown -R hud:hud /home/hud/qa']
+  - [bash, -c, 'apt-get clean']
+  - [bash, -c, 'touch /var/lib/utterlane-x11-ready']
+  - |
+    set -u
+    dev="$(blkid -t LABEL=CIDATA -o device 2>/dev/null | head -n1 || true)"
+    if [ -n "$dev" ]; then
+      mp="$(findmnt -n -o TARGET "$dev" 2>/dev/null | head -n1 || true)"
+      if [ -z "$mp" ]; then
+        mkdir -p /mnt/cidata
+        mount -o rw "$dev" /mnt/cidata 2>/dev/null || true
+        mp=/mnt/cidata
+      fi
+      mount -o remount,rw "$mp" 2>/dev/null || true
+      {
+        date -u
+        echo "kernel=$(uname -r)"
+        ip -4 addr
+        ip route
+        echo "cloud-init=$(cloud-init status --short 2>/dev/null || true)"
+        echo "CLOUD_INIT_DONE"
+      } > "$mp/status.txt" 2>/dev/null || true
+      sync
+      umount "$mp" 2>/dev/null || true
+    fi

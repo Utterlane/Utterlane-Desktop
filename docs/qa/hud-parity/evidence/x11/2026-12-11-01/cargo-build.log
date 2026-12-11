@@ -1,0 +1,487 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling libc v0.2.191
+   Compiling cfg-if v1.0.5
+   Compiling bitflags v2.13.2
+   Compiling once_cell v1.21.4
+   Compiling memchr v2.8.3
+   Compiling log v0.4.35
+   Compiling smallvec v1.16.6
+   Compiling pkg-config v0.3.34
+   Compiling pin-project-lite v0.2.18
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.16
+   Compiling rustix v1.1.6
+   Compiling linux-raw-sys v0.12.1
+   Compiling futures-core v0.3.34
+   Compiling slab v0.4.12
+   Compiling futures-io v0.3.34
+   Compiling autocfg v1.5.1
+   Compiling libloading v0.8.9
+   Compiling serde v1.0.229
+   Compiling tracing-core v0.1.36
+   Compiling version_check v0.9.5
+   Compiling bytes v1.12.2
+   Compiling serde_core v1.0.229
+   Compiling futures-sink v0.3.34
+   Compiling wayland-sys v0.31.11
+   Compiling futures-channel v0.3.34
+   Compiling dlib v0.5.3
+   Compiling futures-task v0.3.34
+   Compiling stable_deref_trait v1.2.1
+   Compiling num-traits v0.2.19
+   Compiling thiserror v2.0.21
+   Compiling syn v3.0.10
+   Compiling syn v2.0.119
+   Compiling downcast-rs v1.2.1
+   Compiling scoped-tls v1.0.1
+   Compiling quick-xml v0.41.0
+   Compiling percent-encoding v2.3.2
+   Compiling wayland-client v0.31.15
+   Compiling fastrand v2.5.0
+   Compiling hashbrown v0.17.2
+   Compiling jobserver v0.1.35
+   Compiling mio v1.2.5
+   Compiling cc v1.12.0
+   Compiling socket2 v0.6.5
+   Compiling equivalent v1.0.3
+   Compiling indexmap v2.14.2
+   Compiling itoa v1.0.19
+   Compiling winnow v1.0.5
+   Compiling wayland-scanner v0.31.11
+   Compiling libm v0.2.16
+   Compiling rand_core v0.10.1
+   Compiling getrandom v0.4.3
+   Compiling crc32fast v1.5.6
+   Compiling crossbeam-utils v0.8.23
+   Compiling writeable v0.6.4
+   Compiling utf_types v1.0.0
+   Compiling litemap v0.8.3
+   Compiling toml_datetime v1.1.3+spec-1.1.0
+   Compiling utf8_iter v1.1.0
+   Compiling toml_parser v1.1.7+spec-1.1.0
+   Compiling icu_normalizer_data v2.4.0
+   Compiling icu_properties_data v2.4.0
+   Compiling cmake v0.1.58
+   Compiling memmap2 v0.9.12
+   Compiling core_maths v0.1.1
+   Compiling dunce v1.0.5
+   Compiling simd-adler32 v0.3.10
+   Compiling wayland-backend v0.3.17
+   Compiling atomic-waker v1.1.2
+   Compiling arrayvec v0.7.9
+   Compiling fs_extra v1.3.0
+   Compiling adler2 v2.0.1
+   Compiling typenum v1.20.1
+   Compiling zerocopy v0.8.66
+   Compiling rustversion v1.0.23
+   Compiling miniz_oxide v0.9.1
+   Compiling ttf-parser v0.25.1
+   Compiling form_urlencoded v1.2.3
+   Compiling aws-lc-sys v0.47.0
+   Compiling aho-corasick v1.1.5
+   Compiling zeroize v1.9.2
+   Compiling regex-syntax v0.8.12
+   Compiling aws-lc-rs v1.19.0
+   Compiling parking v2.2.1
+   Compiling zmij v1.0.23
+   Compiling flate2 v1.1.11
+   Compiling http v1.6.0
+   Compiling synstructure v0.14.0
+   Compiling raw-window-handle v0.6.2
+   Compiling serde_json v1.0.154
+   Compiling rustls-pki-types v1.16.0
+   Compiling miniz_oxide v0.8.9
+   Compiling fdeflate v0.3.7
+   Compiling tracing-attributes v0.1.31
+   Compiling polling v3.11.0
+   Compiling zerocopy-derive v0.8.66
+   Compiling regex-automata v0.4.19
+   Compiling generic-array v0.14.7
+   Compiling as-raw-xcb-connection v1.0.1
+   Compiling scopeguard v1.2.0
+   Compiling gethostname v1.1.0
+   Compiling serde_derive v1.0.229
+   Compiling bytemuck_derive v1.12.1
+   Compiling tokio-macros v2.7.2
+   Compiling zerofrom-derive v0.1.8
+   Compiling tracing v0.1.44
+   Compiling tokio v1.54.1
+   Compiling yoke-derive v0.8.4
+   Compiling futures-macro v0.3.34
+   Compiling zerovec-derive v0.11.7
+   Compiling bytemuck v1.25.2
+   Compiling zerofrom v0.1.8
+   Compiling thiserror-impl v2.0.21
+   Compiling futures-util v0.3.34
+   Compiling displaydoc v0.2.7
+   Compiling yoke v0.8.4
+   Compiling zerotrie v0.2.5
+   Compiling zerovec v0.11.9
+   Compiling http-body v1.1.0
+   Compiling slotmap v1.1.1
+   Compiling x11rb-protocol v0.13.2
+   Compiling tinystr v0.8.5
+   Compiling potential_utf v0.1.6
+   Compiling icu_locale_core v2.4.0
+   Compiling icu_collections v2.4.0
+   Compiling wayland-protocols v0.32.13
+   Compiling rustls v0.23.48
+   Compiling untrusted v0.9.0
+   Compiling httparse v1.10.1
+   Compiling smol_str v0.2.2
+   Compiling icu_provider v2.4.0
+   Compiling icu_normalizer v2.4.0
+   Compiling icu_properties v2.4.0
+   Compiling futures-executor v0.3.34
+   Compiling tower-service v0.3.3
+   Compiling futures v0.3.34
+   Compiling roxmltree v0.20.0
+   Compiling fnv v1.0.7
+   Compiling subtle v2.6.1
+   Compiling float-cmp v0.9.0
+   Compiling web-time v1.1.0
+   Compiling try-lock v0.2.5
+   Compiling strict-num v0.1.1
+   Compiling want v0.3.2
+   Compiling lilt v0.8.2
+   Compiling fontconfig-parser v0.5.8
+   Compiling idna_adapter v1.2.2
+   Compiling idna v1.1.0
+   Compiling tokio-util v0.7.20
+   Compiling font-types v0.12.7
+   Compiling font-types v0.10.1
+   Compiling url v2.5.9
+   Compiling event-listener v5.4.2
+   Compiling h2 v0.4.21
+   Compiling concurrent-queue v2.5.0
+   Compiling unicode-script v0.5.9
+   Compiling arrayref v0.3.9
+   Compiling glam v0.25.0
+   Compiling unicase v2.10.0
+   Compiling cpufeatures v0.3.1
+   Compiling tinyvec v1.13.3
+   Compiling base64 v0.22.1
+   Compiling rustc-hash v2.1.3
+   Compiling mime_guess v2.0.5
+   Compiling fontdb v0.23.0
+   Compiling tiny-skia-path v0.11.4
+   Compiling event-listener-strategy v0.5.4
+   Compiling read-fonts v0.35.0
+   Compiling read-fonts v0.41.0
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling async-trait v0.1.92
+   Compiling enumflags2_derive v0.7.12
+   Compiling encoding_rs v0.8.44
+   Compiling futures-lite v2.6.1
+   Compiling toml_edit v0.25.21+spec-1.1.0
+   Compiling sync_wrapper v1.0.3
+   Compiling unicode-bidi v0.3.18
+   Compiling ipnet v2.12.3
+   Compiling byteorder-lite v0.1.0
+   Compiling xkeysym v0.2.1
+   Compiling iced_core v0.14.0
+   Compiling xcursor v0.3.11
+   Compiling bitflags v1.3.2
+   Compiling base64 v0.23.1
+   Compiling openssl-probe v0.2.2
+   Compiling tower-layer v0.3.3
+   Compiling cursor-icon v1.2.0
+   Compiling wayland-csd-frame v0.3.0
+   Compiling tower v0.5.3
+   Compiling rustls-native-certs v0.8.5
+   Compiling wayland-protocols-wlr v0.3.12
+   Compiling wayland-cursor v0.31.14
+   Compiling png v0.17.16
+   Compiling proc-macro-crate v3.5.0
+   Compiling iced_futures v0.14.0
+   Compiling digest v0.10.7
+   Compiling zvariant_utils v4.2.0
+   Compiling serde_spanned v1.1.1
+   Compiling option-ext v0.2.0
+   Compiling hyper v1.13.0
+   Compiling semver v1.0.28
+   Compiling iana-time-zone v0.1.65
+   Compiling lazy_static v1.5.1
+   Compiling mime v0.3.18
+   Compiling rustix v0.38.44
+   Compiling zeno v0.3.3
+   Compiling toml_writer v1.1.2+spec-1.1.0
+   Compiling thiserror v1.0.69
+   Compiling core_detect v1.0.0
+   Compiling multiversion_no_op v1.0.0
+   Compiling yazi v0.2.2
+   Compiling ryu v1.0.23
+   Compiling simdutf8 v0.1.5
+   Compiling pxfm v0.1.30
+   Compiling hyper-util v0.1.21
+   Compiling serde_urlencoded v0.7.1
+   Compiling toml v1.1.4+spec-1.1.0
+   Compiling zvariant_derive v5.15.1
+   Compiling sharded-slab v0.1.7
+   Compiling chrono v0.4.45
+   Compiling skrifa v0.37.0
+   Compiling harfrust v0.3.2
+   Compiling rustc_version v0.4.1
+   Compiling tiny-skia v0.11.4
+   Compiling skrifa v0.44.0
+   Compiling dirs-sys v0.5.0
+   Compiling moxcms v0.8.1
+   Compiling x11rb v0.13.2
+   Compiling tower-http v0.6.11
+   Compiling chacha20 v0.10.2
+   Compiling tracing-serde v0.2.0
+   Compiling matchers v0.2.0
+   Compiling bstr v1.14.0
+   Compiling http-body-util v0.1.5
+   Compiling png v0.18.1
+   Compiling thiserror-impl v1.0.69
+   Compiling swash v0.2.10
+   Compiling constant_time_eq v0.6.2
+   Compiling uuid v1.29.3
+   Compiling tracing-log v0.2.0
+   Compiling async-io v2.6.0
+   Compiling thread_local v1.1.10
+   Compiling endi v1.1.1
+   Compiling mutate_once v0.1.2
+   Compiling unicode-linebreak v0.1.5
+   Compiling nu-ansi-term v0.50.3
+   Compiling num-conv v0.2.2
+   Compiling unicode-segmentation v1.13.3
+   Compiling powerfmt v0.2.1
+   Compiling sys-locale v0.3.2
+   Compiling linux-raw-sys v0.4.15
+   Compiling time-core v0.1.9
+   Compiling linebender_resource_handle v0.1.1
+   Compiling rangemap v1.9.0
+   Compiling deranged v0.5.9
+   Compiling rustc-hash v1.1.0
+   Compiling self_cell v1.3.0
+   Compiling typewit v1.15.2
+   Compiling async-task v4.7.1
+   Compiling image v0.25.10
+   Compiling tracing-subscriber v0.3.23
+   Compiling kamadak-exif v0.6.2
+   Compiling const_panic v0.2.17
+   Compiling rand v0.10.4
+   Compiling time v0.3.55
+   Compiling dirs v6.0.0
+   Compiling embed-resource v3.0.11
+   Compiling cosmic-text v0.15.0
+   Compiling async-channel v2.5.0
+   Compiling half v2.7.1
+   Compiling regex v1.13.2
+   Compiling calloop v0.14.5
+   Compiling serde_repr v0.1.21
+   Compiling pin-project-internal v1.2.0
+   Compiling git-version-macro v0.3.9
+   Compiling tempfile v3.27.0
+   Compiling hybrid-array v0.4.15
+   Compiling kurbo v0.11.3
+   Compiling blake3 v1.8.9
+   Compiling crossbeam-channel v0.5.17
+   Compiling alsa-sys v0.3.1
+   Compiling tiny-xlib v0.2.5
+   Compiling os_str_bytes v6.6.1
+   Compiling getrandom v0.3.4
+   Compiling anyhow v1.0.105
+   Compiling symlink v0.1.0
+   Compiling unicode-properties v0.1.5
+   Compiling konst_proc_macros v0.4.1
+   Compiling smithay-client-toolkit v0.20.0
+   Compiling unicode-bidi-mirroring v0.4.0
+   Compiling unicode-ccc v0.4.0
+   Compiling siphasher v1.0.4
+   Compiling shellexpand v3.1.2
+   Compiling rustybuzz v0.20.1
+   Compiling tracing-appender v0.2.5
+   Compiling pin-project v1.2.0
+   Compiling git-version v0.3.9
+   Compiling calloop v0.13.0
+   Compiling calloop-wayland-source v0.4.1
+   Compiling iced_graphics v0.14.0
+   Compiling svgtypes v0.15.3
+   Compiling konst v0.4.3
+   Compiling wayland-protocols-misc v0.3.12
+   Compiling wayland-protocols-experimental v20250721.0.1
+   Compiling enumflags2 v0.7.12
+   Compiling zcheapstr v1.4.0
+   Compiling piper v0.2.5
+   Compiling sysinfo v0.39.6
+   Compiling whoami v2.1.3
+   Compiling errno v0.3.15
+   Compiling simplecss v0.2.2
+   Compiling xmlwriter v0.1.0
+   Compiling quick-error v2.0.1
+   Compiling color_quant v1.1.0
+   Compiling imagesize v0.13.0
+   Compiling humantime v2.4.0
+   Compiling oneshot v0.1.13
+   Compiling const-str v1.1.0
+   Compiling more-asserts v0.3.1
+   Compiling strsim v0.11.1
+   Compiling data-url v0.3.2
+   Compiling colored v3.1.1
+   Compiling zune-core v0.4.12
+   Compiling pico-args v0.5.0
+   Compiling redb v3.1.3
+   Compiling either v1.19.0
+   Compiling twox-hash v2.1.5
+   Compiling ident_case v1.0.1
+   Compiling smithay-client-toolkit v0.19.2
+   Compiling weezl v0.1.12
+   Compiling ctor v0.10.1
+   Compiling parking_lot_core v0.9.12
+   Compiling unicode-vo v0.1.0
+   Compiling darling_core v0.24.1
+   Compiling lz4_flex v0.13.2
+   Compiling itertools v0.14.0
+   Compiling zune-jpeg v0.4.21
+   Compiling gif v0.13.3
+   Compiling usvg v0.45.1
+   Compiling image-webp v0.2.4
+   Compiling signal-hook-registry v1.4.8
+   Compiling blocking v1.7.0
+   Compiling zvariant v5.15.1
+   Compiling calloop-wayland-source v0.3.0
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling iced_debug v0.14.0
+   Compiling async-lock v3.5.0
+   Compiling rgb v0.8.53
+   Compiling owned_ttf_parser v0.25.1
+   Compiling approx v0.5.1
+   Compiling ahash v0.8.15
+   Compiling x11-dl v2.21.0
+   Compiling countio v0.3.0
+   Compiling prettyplease v0.3.0
+   Compiling heapify v0.2.0
+   Compiling spin v0.10.1
+   Compiling safe-transmute v0.11.3
+   Compiling urlencoding v2.1.3
+   Compiling const-oid v0.10.3
+   Compiling ab_glyph_rasterizer v0.1.10
+   Compiling cpal v0.16.0
+   Compiling static_assertions v1.1.0
+   Compiling cfg_aliases v0.2.2
+   Compiling digest v0.11.3
+   Compiling winit v0.30.13
+   Compiling ab_glyph v0.2.32
+   Compiling crc-fast v1.10.0
+   Compiling resvg v0.45.1
+   Compiling statrs v0.18.0
+   Compiling zbus_names v4.3.5
+   Compiling smithay-clipboard v0.7.3
+   Compiling rand_core v0.9.5
+   Compiling darling_macro v0.24.1
+   Compiling alsa v0.9.1
+   Compiling async-signal v0.2.14
+   Compiling softbuffer v0.4.8
+   Compiling tokio-retry v0.3.2
+   Compiling local-asr v0.18.0 (/home/hud/src/utterlane-26fd7ca/crates/local-asr)
+   Compiling ppv-lite86 v0.2.21
+   Compiling lock_api v0.4.14
+   Compiling kurbo v0.10.4
+   Compiling serde_with v3.25.0
+   Compiling cpufeatures v0.2.17
+   Compiling dasp_sample v0.11.0
+   Compiling sha2 v0.10.9
+   Compiling rand_chacha v0.9.0
+   Compiling sctk-adwaita v0.10.1
+   Compiling parking_lot v0.12.5
+   Compiling iced_tiny_skia v0.14.1 (/home/hud/src/utterlane-26fd7ca/crates/iced-app/vendor/iced_tiny_skia)
+   Compiling async-process v2.5.0
+   Compiling zbus_macros v5.19.0
+   Compiling clipboard_wayland v0.2.2
+   Compiling darling v0.24.1
+   Compiling sha2 v0.11.3
+   Compiling async-executor v1.14.1
+   Compiling clipboard_x11 v0.4.3
+   Compiling iced_runtime v0.14.0
+   Compiling xkbcommon-dl v0.4.2
+   Compiling wayland-protocols-plasma v0.3.12
+   Compiling async-broadcast v0.7.2
+   Compiling async-recursion v1.2.0
+   Compiling ordered-stream v0.2.0
+   Compiling dpi v0.1.2
+   Compiling gearhash v0.1.4
+   Compiling platform-actions v0.7.0 (/home/hud/src/utterlane-26fd7ca/crates/platform-actions)
+   Compiling hex v0.4.3
+   Compiling bon-macros v3.10.3
+   Compiling iced_program v0.14.0
+   Compiling window_clipboard v0.5.1
+   Compiling iced_renderer v0.14.0
+   Compiling arboard v3.6.1
+   Compiling utterlane-audio-input v0.4.1 (/home/hud/src/utterlane-26fd7ca/crates/audio-input)
+   Compiling rand v0.9.5
+   Compiling async-fs v2.2.0
+   Compiling async-net v2.0.0
+   Compiling rfd v0.16.1
+   Compiling zbus v5.19.0
+   Compiling hud-core v0.1.0 (/home/hud/src/utterlane-26fd7ca/crates/hud-core)
+   Compiling capture-store v0.3.0 (/home/hud/src/utterlane-26fd7ca/crates/capture-store)
+   Compiling iced_widget v0.14.2
+error[E0425]: cannot find type `Activation` in this scope
+   --> /home/hud/src/utterlane-26fd7ca/crates/platform-actions/src/x11.rs:171:17
+    |
+171 | ) -> io::Result<Activation> {
+    |                 ^^^^^^^^^^ not found in this scope
+    |
+help: consider importing this enum
+    |
+  1 + use crate::Activation;
+    |
+
+error[E0433]: cannot find type `Activation` in this scope
+   --> /home/hud/src/utterlane-26fd7ca/crates/platform-actions/src/x11.rs:181:19
+    |
+181 |         return Ok(Activation::Unavailable);
+    |                   ^^^^^^^^^^ use of undeclared type `Activation`
+    |
+help: consider importing this enum
+    |
+  1 + use crate::Activation;
+    |
+
+error[E0433]: cannot find type `Activation` in this scope
+   --> /home/hud/src/utterlane-26fd7ca/crates/platform-actions/src/x11.rs:188:23
+    |
+188 |             return Ok(Activation::Unavailable);
+    |                       ^^^^^^^^^^ use of undeclared type `Activation`
+    |
+help: consider importing this enum
+    |
+  1 + use crate::Activation;
+    |
+
+error[E0433]: cannot find type `Activation` in this scope
+   --> /home/hud/src/utterlane-26fd7ca/crates/platform-actions/src/x11.rs:207:19
+    |
+207 |         return Ok(Activation::Unavailable);
+    |                   ^^^^^^^^^^ use of undeclared type `Activation`
+    |
+help: consider importing this enum
+    |
+  1 + use crate::Activation;
+    |
+
+error[E0433]: cannot find type `Activation` in this scope
+   --> /home/hud/src/utterlane-26fd7ca/crates/platform-actions/src/x11.rs:223:8
+    |
+223 |     Ok(Activation::Requested)
+    |        ^^^^^^^^^^ use of undeclared type `Activation`
+    |
+help: consider importing this enum
+    |
+  1 + use crate::Activation;
+    |
+
+   Compiling utterlane-desktop v0.31.3 (/home/hud/src/utterlane-26fd7ca/crates/desktop)
+   Compiling utterlane v0.35.2 (/home/hud/src/utterlane-26fd7ca/crates/iced-app)
+   Compiling globset v0.4.22
+Some errors have detailed explanations: E0425, E0433.
+For more information about an error, try `rustc --explain E0425`.
+error: could not compile `platform-actions` (lib) due to 5 previous errors
+warning: build failed, waiting for other jobs to finish...

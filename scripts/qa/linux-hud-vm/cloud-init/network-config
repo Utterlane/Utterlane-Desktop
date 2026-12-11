@@ -1,0 +1,14 @@
+version: 2
+ethernets:
+  hvnic:
+    match:
+      macaddress: 00:15:5d:3a:7b:10
+    dhcp4: false
+    dhcp6: false
+    addresses:
+      - 172.17.176.10/20
+    routes:
+      - to: default
+        via: 172.17.176.1
+    nameservers:
+      addresses: [172.17.176.1, 1.1.1.1, 8.8.8.8]

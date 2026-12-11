@@ -1,0 +1,24 @@
+   Compiling utterlane v0.35.2 (/home/hud/src/utterlane-26fd7ca/crates/iced-app)
+warning: variants `CapturedChord` and `Microphone` are never constructed
+   --> src/preferences/mod.rs:96:5
+    |
+ 75 | pub enum Message {
+    |          ------- variants in this enum
+...
+ 96 |     CapturedChord(Chord),
+    |     ^^^^^^^^^^^^^
+...
+126 |     Microphone(Option<String>),
+    |     ^^^^^^^^^^
+    |
+    = note: `Message` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `view` is never used
+   --> src/workspace/mod.rs:326:8
+    |
+326 | pub fn view<'a>(
+    |        ^^^^
+
+warning: `utterlane` (bin "utterlane") generated 2 warnings
+    Finished `dev` profile [unoptimized] target(s) in 4.50s

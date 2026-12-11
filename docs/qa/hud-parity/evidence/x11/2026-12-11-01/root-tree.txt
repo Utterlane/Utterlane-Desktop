@@ -1,0 +1,203 @@
+
+xwininfo: Window id: 0x23a (the root window) (has no name)
+
+  Root window id: 0x23a (the root window) (has no name)
+  Parent window id: 0x0 (none)
+     15 children:
+     0xa00000 (has no name): ()  1x1+0+0  +0+0
+     0x600000 (has no name): ()  1x1+0+0  +0+0
+     0x40000e "Openbox": ("" (none))  1x1+-100+-100  +-100+-100
+     0x400062 (has no name): ()  1x1+0+0  +0+0
+        1 child:
+        0x400063 (has no name): ()  1x1+0+0  +1+1
+     0x400060 (has no name): ()  1x1+0+0  +0+0
+        1 child:
+        0x400061 (has no name): ()  1x1+0+0  +1+1
+     0x40005d (has no name): ()  1x1+0+0  +0+0
+        1 child:
+        0x40005e (has no name): ()  1x1+0+0  +1+1
+     0x400059 (has no name): ("OPENBOX_FOCUS_CYCLE_POPUP" "OPENBOX_FOCUS_CYCLE_POPUP")  1x1+0+0  +0+0
+        3 children:
+        0x40005c (has no name): ()  1x1+0+0  +1+1
+        0x40005b (has no name): ()  1x1+0+0  +1+1
+        0x40005a (has no name): ()  1x1+0+0  +1+1
+     0x400056 (has no name): ()  1x1+0+0  +0+0
+        2 children:
+        0x400058 (has no name): ()  1x1+0+0  +1+1
+        0x400057 (has no name): ()  1x1+0+0  +1+1
+     0x400055 (has no name): ()  1x1+0+0  +0+0
+     0x400054 (has no name): ()  1x1+0+0  +0+0
+     0x400053 (has no name): ()  1x1+0+0  +0+0
+     0x400052 (has no name): ()  1x1+0+0  +0+0
+     0x4000e7 (has no name): ()  44x44+760+60  +760+60
+        56 children:
+        0x800008 "Utterlane · Floating controls": ("" "")  44x44+0+0  +760+60
+        0x400133 (has no name): ()  1x1+0+0  +760+60
+        0x400132 (has no name): ()  1x1+0+0  +760+60
+        0x400131 (has no name): ()  1x1+0+0  +760+60
+        0x400130 (has no name): ()  1x1+0+0  +760+60
+        0x40012f (has no name): ()  1x1+0+0  +760+60
+        0x40012e (has no name): ()  1x1+0+0  +760+60
+        0x40012d (has no name): ()  1x1+0+0  +760+60
+        0x40012c (has no name): ()  1x1+0+0  +760+60
+        0x40012b (has no name): ()  1x1+0+0  +760+60
+        0x40012a (has no name): ()  1x1+0+0  +760+60
+        0x400129 (has no name): ()  1x1+0+0  +760+60
+        0x400128 (has no name): ()  1x1+0+0  +760+60
+        0x400127 (has no name): ()  1x1+0+0  +760+60
+        0x400126 (has no name): ()  1x1+0+0  +760+60
+        0x400125 (has no name): ()  1x1+0+0  +760+60
+        0x400124 (has no name): ()  1x1+0+0  +760+60
+        0x400123 (has no name): ()  1x1+0+0  +760+60
+        0x400122 (has no name): ()  1x1+0+0  +760+60
+        0x400121 (has no name): ()  1x1+0+0  +760+60
+        0x400120 (has no name): ()  1x1+0+0  +760+60
+        0x40011f (has no name): ()  1x1+0+0  +760+60
+        0x40011e (has no name): ()  1x1+0+0  +760+60
+        0x40011d (has no name): ()  1x1+0+0  +760+60
+        0x40011c (has no name): ()  1x1+0+0  +760+60
+        0x40011b (has no name): ()  1x1+0+0  +760+60
+        0x40011a (has no name): ()  1x1+0+0  +760+60
+        0x400119 (has no name): ()  1x1+0+0  +760+60
+        0x400118 (has no name): ()  1x1+0+0  +760+60
+        0x400117 (has no name): ()  1x1+0+0  +760+60
+        0x400116 (has no name): ()  1x1+0+0  +760+60
+        0x400115 (has no name): ()  1x1+0+0  +760+60
+        0x400114 (has no name): ()  1x1+0+0  +760+60
+        0x400113 (has no name): ()  1x1+0+0  +760+60
+        0x400112 (has no name): ()  1x1+0+0  +760+60
+        0x400111 (has no name): ()  1x1+0+0  +760+60
+        0x400110 (has no name): ()  1x1+0+0  +760+60
+        0x40010f (has no name): ()  1x1+0+0  +760+60
+        0x40010e (has no name): ()  1x1+0+0  +760+60
+        0x40010d (has no name): ()  1x1+0+0  +760+60
+        0x40010c (has no name): ()  1x1+0+0  +760+60
+        0x400107 (has no name): ()  1x1+0+0  +760+60
+           4 children:
+           0x40010b (has no name): ()  1x1+0+0  +760+60
+           0x40010a (has no name): ()  1x1+0+0  +760+60
+           0x400109 (has no name): ()  1x1+0+0  +760+60
+           0x400108 (has no name): ()  1x1+0+0  +760+60
+        0x4000ff (has no name): ()  1x1+0+0  +760+60
+        0x4000fe (has no name): ()  1x1+0+0  +760+60
+        0x4000f8 (has no name): ()  1x1+0+0  +760+60
+        0x4000f7 (has no name): ()  1x1+0+0  +760+60
+        0x4000f6 (has no name): ()  1x1+0+0  +760+60
+        0x4000f5 (has no name): ()  1x1+0+0  +760+60
+        0x4000f4 (has no name): ()  1x1+0+0  +760+60
+        0x4000f3 (has no name): ()  1x1+0+0  +760+60
+        0x4000f2 (has no name): ()  1x1+0+0  +760+60
+           12 children:
+           0x400106 (has no name): ()  12x12+0+0  +760+60
+           0x400105 (has no name): ()  14x14+0+0  +760+60
+           0x400104 (has no name): ()  12x12+0+0  +760+60
+           0x400103 (has no name): ()  12x12+0+0  +760+60
+           0x400102 (has no name): ()  12x12+0+0  +760+60
+           0x400101 (has no name): ()  12x12+0+0  +760+60
+           0x400100 (has no name): ()  1x1+0+0  +760+60
+           0x4000fd (has no name): ()  4x18+0+0  +760+60
+           0x4000fc (has no name): ()  25x3+0+0  +760+60
+           0x4000fb (has no name): ()  4x18+0+0  +760+60
+           0x4000fa (has no name): ()  25x3+0+0  +760+60
+           0x4000f9 (has no name): ()  1x1+0+0  +760+60
+        0x4000ed (has no name): ()  1x1+0+0  +760+60
+           2 children:
+           0x4000ef (has no name): ()  1x1+0+0  +760+60
+           0x4000ee (has no name): ()  1x1+0+0  +760+60
+        0x4000ec (has no name): ()  1x1+0+0  +760+60
+           1 child:
+           0x4000f1 (has no name): ()  1x1+0+0  +760+60
+        0x4000eb (has no name): ()  1x1+0+0  +760+60
+        0x4000ea (has no name): ()  1x1+0+0  +760+60
+           1 child:
+           0x4000f0 (has no name): ()  1x1+0+0  +760+60
+        0x4000e8 (has no name): ()  44x44+0+0  +760+60
+           1 child:
+           0x4000e9 (has no name): ()  44x44+0+0  +760+60
+     0x40005f (has no name): ()  1x1+0+0  +0+0
+     0x400064 (has no name): ()  1152x785+385+160  +385+160
+        56 children:
+        0x800002 "Utterlane · Guide": ("" "")  1150x760+1+20  +386+180
+        0x4000b0 (has no name): ()  1x1+0+0  +385+160
+        0x4000af (has no name): ()  1x1+0+0  +385+160
+        0x4000ae (has no name): ()  1x1+0+0  +385+160
+        0x4000ad (has no name): ()  1x1+0+0  +385+160
+        0x4000ac (has no name): ()  1x1+0+0  +385+160
+        0x4000ab (has no name): ()  1x1+0+0  +385+160
+        0x4000aa (has no name): ()  1x1+0+0  +385+160
+        0x4000a9 (has no name): ()  1x1+0+0  +385+160
+        0x4000a8 (has no name): ()  1x1+0+0  +385+160
+        0x4000a7 (has no name): ()  1x1+0+0  +385+160
+        0x4000a6 (has no name): ()  1x1+0+0  +385+160
+        0x4000a5 (has no name): ()  1x1+0+0  +385+160
+        0x4000a4 (has no name): ()  1x1+0+0  +385+160
+        0x4000a3 (has no name): ()  1x1+0+0  +385+160
+        0x4000a2 (has no name): ()  1x1+0+0  +385+160
+        0x4000a1 (has no name): ()  1x1+0+0  +385+160
+        0x4000a0 (has no name): ()  1x1+0+0  +385+160
+        0x40009f (has no name): ()  1x1+0+0  +385+160
+        0x40009e (has no name): ()  1x1+0+0  +385+160
+        0x40009d (has no name): ()  1x1+0+0  +385+160
+        0x40009c (has no name): ()  1x1+0+0  +385+160
+        0x40009b (has no name): ()  1x1+0+0  +385+160
+        0x40009a (has no name): ()  1x1+0+0  +385+160
+        0x400099 (has no name): ()  1x1+0+0  +385+160
+        0x400098 (has no name): ()  1x1+0+0  +385+160
+        0x400097 (has no name): ()  1x1+0+0  +385+160
+        0x400096 (has no name): ()  1x1+0+0  +385+160
+        0x400095 (has no name): ()  1x1+0+0  +385+160
+        0x400094 (has no name): ()  1x1+0+0  +385+160
+        0x400093 (has no name): ()  1x1+0+0  +385+160
+        0x400092 (has no name): ()  1x1+0+0  +385+160
+        0x400091 (has no name): ()  1x1+0+0  +385+160
+        0x400090 (has no name): ()  26x1+1125+784  +1510+944
+        0x40008f (has no name): ()  26x1+1125+780  +1510+940
+        0x40008e (has no name): ()  1x25+1151+760  +1536+920
+        0x40008d (has no name): ()  26x1+1+784  +386+944
+        0x40008c (has no name): ()  26x1+1+780  +386+940
+        0x40008b (has no name): ()  1x25+0+760  +385+920
+        0x40008a (has no name): ()  1098x1+27+784  +412+944
+        0x400089 (has no name): ()  1098x1+27+780  +412+940
+        0x400084 (has no name): ()  1150x3+1+781  +386+941
+           4 children:
+           0x400088 (has no name): ()  1x3+1124+0  +1510+941
+           0x400087 (has no name): ()  1x3+25+0  +411+941
+           0x400086 (has no name): ()  25x3+1125+0  +1511+941
+           0x400085 (has no name): ()  25x3+0+0  +386+941
+        0x40007c (has no name): ()  1x735+1151+26  +1536+186
+        0x40007b (has no name): ()  1x735+0+26  +385+186
+        0x400075 (has no name): ()  1150x1+1+19  +386+179
+        0x400074 (has no name): ()  1x25+1151+1  +1536+161
+        0x400073 (has no name): ()  26x1+1126+0  +1511+160
+        0x400072 (has no name): ()  26x1+0+0  +385+160
+        0x400071 (has no name): ()  1100x1+26+0  +411+160
+        0x400070 (has no name): ()  1x25+0+1  +385+161
+        0x40006f (has no name): ()  1150x18+1+1  +386+161
+           12 children:
+           0x400083 (has no name): ()  12x12+1102+3  +1488+164
+           0x400082 (has no name): ()  14x14+4+2  +390+163
+           0x400081 (has no name): ()  12x12+0+0  +386+161
+           0x400080 (has no name): ()  12x12+0+0  +386+161
+           0x40007f (has no name): ()  12x12+1134+3  +1520+164
+           0x40007e (has no name): ()  12x12+1118+3  +1504+164
+           0x40007d (has no name): ()  1046x14+52+2  +438+163
+           0x40007a (has no name): ()  4x18+1146+0  +1532+161
+           0x400079 (has no name): ()  25x3+1125+0  +1511+161
+           0x400078 (has no name): ()  4x18+0+0  +386+161
+           0x400077 (has no name): ()  25x3+0+0  +386+161
+           0x400076 (has no name): ()  1100x3+25+0  +411+161
+        0x40006a (has no name): ()  1x1+0+0  +385+160
+           2 children:
+           0x40006c (has no name): ()  1x1+0+0  +385+160
+           0x40006b (has no name): ()  1x1+0+0  +385+160
+        0x400069 (has no name): ()  1x1+0+0  +385+160
+           1 child:
+           0x40006e (has no name): ()  1x1+0+0  +385+160
+        0x400068 (has no name): ()  1x1+0+0  +385+160
+        0x400067 (has no name): ()  1x1+0+0  +385+160
+           1 child:
+           0x40006d (has no name): ()  1x1+0+0  +385+160
+        0x400065 (has no name): ()  1150x760+1+20  +386+180
+           1 child:
+           0x400066 (has no name): ()  1150x760+0+0  +386+180
+
