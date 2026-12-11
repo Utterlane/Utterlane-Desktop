@@ -47,7 +47,10 @@ globalThis.gnomeHudTest = {
         }
     },
     extensionProfile() { return profile; },
-    Clutter: {EVENT_PROPAGATE: false, KEY_Left: 1, KEY_Right: 2, KEY_Up: 3, KEY_Down: 4},
+    Clutter: {
+        EVENT_PROPAGATE: false, EVENT_STOP: true, KEY_Left: 1, KEY_Right: 2, KEY_Up: 3, KEY_Down: 4,
+        EventType: {BUTTON_RELEASE: 1, MOTION: 2, TOUCH_UPDATE: 3, TOUCH_END: 4, TOUCH_CANCEL: 5},
+    },
     GLib: {
         PRIORITY_DEFAULT: 0,
         SOURCE_REMOVE: false,
@@ -157,6 +160,17 @@ extension.disable();
 assert.deepEqual(trace.splice(0), []);
 
 const {Hud} = await import(hudEntry);
+const paths = [];
+const cairoContext = {
+    save() {}, translate() {}, scale() {}, setLineWidth() {}, setLineCap() {}, setLineJoin() {},
+    setSourceRGBA() {}, newPath() {}, moveTo() {}, lineTo() {}, arc() {}, restore() {}, $dispose() {},
+    stroke() { paths.push('keyboard outline and keys'); },
+};
+Hud.prototype.paintKeyboard.call({state: {theme: 'dark'}}, {
+    get_surface_size: () => [16, 16],
+    get_context: () => cairoContext,
+});
+assert.deepEqual(paths, ['keyboard outline and keys'], 'the Shell Cairo context can paint the keyboard glyph');
 const target = Object.assign(Object.create(Hud.prototype),
     {panel: {visible: false}, root: {visible: true}, scaleMenu: {hide() {}}, report() {}});
 const hover = Hud.prototype.hover.bind(target);
@@ -174,6 +188,8 @@ advance(114);
 assert.equal(target.hovered, false);
 advance(115);
 assert.equal(target.hovered, true);
+hover(true);
+assert.equal(target.hovered, true, 'another picked actor cannot restart the 115 ms delay during reveal');
 hover(false);
 hover(true);
 advance(229);
@@ -189,7 +205,7 @@ const pressTarget = Object.assign(Object.create(Hud.prototype), target, {
 globalThis.stage = {connect: () => 1, disconnect() {}};
 pressTarget.hover(true);
 advance(300);
-pressTarget.beginPress('dot', {get_coords: () => [22, 22], get_device: () => 'mouse'}, false);
+pressTarget.beginPress('dot', {get_coords: () => [22, 22], get_source_device: () => 'mouse'}, false);
 advance(345);
 assert.equal(pressTarget.hovered, false, 'an active press must cancel the pending hover reveal');
 pressTarget.hover(true);
@@ -199,7 +215,16 @@ advance(1299);
 assert.equal(pressTarget.press.held, false);
 advance(1300);
 assert.equal(pressTarget.press.held, true);
-pressTarget.cancelPress();
+const release = {
+    type: () => globalThis.gnomeHudTest.Clutter.EventType.BUTTON_RELEASE,
+    get_coords: () => [22, 22],
+    get_button: () => 1,
+    get_source_device: () => 'mouse',
+};
+assert.equal(pressTarget.gesture({...release, get_source_device: () => 'other mouse'}), false);
+assert.ok(pressTarget.press, 'another physical pointer cannot finish the held gesture');
+assert.equal(pressTarget.gesture(release), true);
+assert.equal(pressTarget.press, null, 'the initiating pointer completes the hold without recording');
 delete globalThis.stage;
 
 const {Peer} = await import(peerEntry);
