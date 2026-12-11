@@ -9,8 +9,8 @@ use iced::{
 };
 use iced_exwlshell::{
     reexport::{Anchor, KeyboardInteractivity, Layer},
-    settings::{LayerShellSettings, Settings},
-    to_exwlshell_message,
+    settings::{LayerShellSettings, LayerSize, Margin},
+    to_layer_message,
 };
 use platform_actions::gnome_hud::{
     Capture, Client, Command, CompositorPeer, Frame, Keyboard, Parent, Snapshot, View,
@@ -36,7 +36,7 @@ const CONTROLS: [(&str, Command); 4] = [
     ("Hide", Command::Hide),
 ];
 
-#[to_exwlshell_message]
+#[to_layer_message]
 #[derive(Debug, Clone)]
 enum Message {
     Peer,
@@ -56,11 +56,14 @@ impl Hash for Wake {
     }
 }
 
-fn updates(wake: &Wake) -> impl iced::futures::Stream<Item = Message> {
-    iced::futures::stream::unfold(wake.0.clone(), |mut rx| async move {
-        rx.changed().await.ok()?;
-        Some((Message::Peer, rx))
-    })
+fn updates(wake: &Wake) -> iced::futures::stream::BoxStream<'static, Message> {
+    Box::pin(iced::futures::stream::unfold(
+        wake.0.clone(),
+        |mut rx| async move {
+            rx.changed().await.ok()?;
+            Some((Message::Peer, rx))
+        },
+    ))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -125,7 +128,7 @@ struct App {
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let parent = Parent::from_launcher()?;
-    let (version, work) = wayland::prepare(&parent)?;
+    let (version, work, connection) = wayland::prepare(&parent)?;
     let compositor = parent.compositor();
     let (tx, rx) = watch::channel(0_u64);
     let (ready, initial) = mpsc::sync_channel(1);
@@ -176,23 +179,25 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     app.extent.height = 1;
     let start = app.extent;
     let boot = Arc::new(Mutex::new(Some(app)));
-    iced_exwlshell::application(
+    iced_exwlshell::layershell::application(
         move || boot.lock().unwrap().take().expect("single HUD process"),
         NAMESPACE,
         App::update,
         App::view,
     )
-    .settings(Settings {
-        layer_settings: LayerShellSettings {
-            size: Some((start.width, start.height)),
-            anchor: Anchor::Top | Anchor::Left,
-            layer: Layer::Top,
-            margin: (start.y, 0, 0, start.x),
-            exclusive_zone: 0,
-            keyboard_interactivity: KeyboardInteractivity::None,
-            ..LayerShellSettings::default()
+    .with_connection(connection)
+    .layer_settings(LayerShellSettings {
+        size: LayerSize::px(start.width, start.height),
+        anchor: Anchor::Top | Anchor::Left,
+        layer: Layer::Top,
+        margin: Margin {
+            top: start.y,
+            left: start.x,
+            ..Margin::default()
         },
-        ..Settings::default()
+        exclusive_zone: 0,
+        keyboard_interactivity: KeyboardInteractivity::None,
+        ..LayerShellSettings::default()
     })
     .style(|_, _| iced::theme::Style {
         background_color: Color::TRANSPARENT,
@@ -369,15 +374,17 @@ impl App {
             let prior = self.extent;
             self.extent = extent;
             if (prior.width, prior.height) != (extent.width, extent.height) {
-                tasks.push(Task::done(Message::SizeChange((
-                    extent.width,
-                    extent.height,
-                ))));
+                tasks.push(Task::done(Message::LayoutChange {
+                    anchor: Anchor::Top | Anchor::Left,
+                    size: LayerSize::px(extent.width, extent.height),
+                }));
             }
             if (prior.x, prior.y) != (extent.x, extent.y) {
-                tasks.push(Task::done(Message::MarginChange((
-                    extent.y, 0, 0, extent.x,
-                ))));
+                tasks.push(Task::done(Message::MarginChange(Margin {
+                    top: extent.y,
+                    left: extent.x,
+                    ..Margin::default()
+                })));
             }
         }
         let keyboard = self.host.interactivity();

@@ -4,11 +4,7 @@ use iced::{
     window::raw_window_handle::{RawDisplayHandle, RawWindowHandle},
 };
 use platform_actions::gnome_hud::Parent;
-use std::{
-    io,
-    os::{fd::IntoRawFd, unix::net::UnixStream},
-    path::PathBuf,
-};
+use std::{io, os::unix::net::UnixStream, path::PathBuf};
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle,
@@ -110,7 +106,7 @@ fn socket_path() -> io::Result<PathBuf> {
 }
 
 /// Before the shell event loop starts, bind its connection to the same compositor peer the publisher attested.
-pub fn prepare(parent: &Parent) -> Result<(u32, Size), Box<dyn std::error::Error>> {
+pub fn prepare(parent: &Parent) -> Result<(u32, Size, Connection), Box<dyn std::error::Error>> {
     let path = socket_path()?;
     let probe = UnixStream::connect(&path)?;
     parent.verify_display(&probe)?;
@@ -161,9 +157,8 @@ pub fn prepare(parent: &Parent) -> Result<(u32, Size), Box<dyn std::error::Error
         .ok_or_else(|| io::Error::other("The compositor has no usable HUD output"))?;
     let socket = UnixStream::connect(path)?;
     parent.verify_display(&socket)?;
-    // Called at process entry before the transport worker, Iced or any executor threads exist. The Wayland event loop takes ownership of this FD.
-    unsafe { std::env::set_var("WAYLAND_SOCKET", socket.into_raw_fd().to_string()) };
-    Ok((version, limit))
+    // Pass the checked socket to the runtime explicitly; it must not reopen an unverified display.
+    Ok((version, limit, Connection::from_socket(socket)?))
 }
 
 wayland_client::delegate_noop!(Outputs: ignore WlCompositor);
