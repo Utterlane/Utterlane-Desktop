@@ -719,6 +719,15 @@ fn settings_lists_about_in_its_navigation() {
     assert!(words.iter().any(|label| label == "About"));
 }
 
+#[test]
+fn settings_about_shows_desktop_product_version() {
+    let mut prefs = Preferences::default();
+    prefs.show(Section::About);
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    let versions: Vec<_> = words.iter().filter_map(|word| word.strip_prefix("Version ")).collect();
+    assert_eq!(versions, [utterlane_desktop::PRODUCT_VERSION]);
+}
+
 /// Advanced is a catch-all destination, so it stays below the named sections even when new
 /// screens are added. About is not a terminal marker for that ordering.
 #[test]

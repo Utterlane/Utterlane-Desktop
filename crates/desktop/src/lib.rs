@@ -1,3 +1,6 @@
+/// The Desktop product version used for release tags and packages.
+pub const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod app_data;
 pub mod finalization;
 pub mod live;
