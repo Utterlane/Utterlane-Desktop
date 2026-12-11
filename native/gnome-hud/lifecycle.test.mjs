@@ -49,7 +49,9 @@ globalThis.gnomeHudTest = {
     extensionProfile() { return profile; },
     Clutter: {
         EVENT_PROPAGATE: false, EVENT_STOP: true, KEY_Left: 1, KEY_Right: 2, KEY_Up: 3, KEY_Down: 4,
-        EventType: {BUTTON_RELEASE: 1, MOTION: 2, TOUCH_UPDATE: 3, TOUCH_END: 4, TOUCH_CANCEL: 5},
+        KEY_Tab: 5, KEY_ISO_Left_Tab: 6, KEY_Escape: 7, ModifierType: {SHIFT_MASK: 1},
+        EventType: {BUTTON_RELEASE: 1, MOTION: 2, TOUCH_UPDATE: 3, TOUCH_END: 4, TOUCH_CANCEL: 5, KEY_PRESS: 6},
+        FixedLayout: class {},
     },
     GLib: {
         PRIORITY_DEFAULT: 0,
@@ -226,6 +228,63 @@ assert.ok(pressTarget.press, 'another physical pointer cannot finish the held ge
 assert.equal(pressTarget.gesture(release), true);
 assert.equal(pressTarget.press, null, 'the initiating pointer completes the hold without recording');
 delete globalThis.stage;
+
+{
+    const {Clutter, Main, Stub} = globalThis.gnomeHudTest;
+    class Actor {
+        constructor(properties = {}) {
+            Object.assign(this, {reactive: false, visible: true}, properties);
+            this.handlers = new Map();
+            this.clutter_text = {set_line_wrap() {}, set_ellipsize() {}};
+        }
+        add_child(child) { child.parent = this; }
+        connect(signal, callback) { this.handlers.set(signal, callback); }
+        contains(actor) { return actor === this || Boolean(actor?.parent && this.contains(actor.parent)); }
+        grab_key_focus() { global.stage.set_key_focus(this); }
+        hide() { this.visible = false; }
+        set_clip_to_allocation() {}
+    }
+    for (const type of ['Widget', 'Button', 'DrawingArea', 'Label', 'BoxLayout'])
+        Stub[type] = Actor;
+    Stub.EllipsizeMode = {NONE: 0};
+    for (const source of [Main.layoutManager, Main.sessionMode, Main.overview])
+        source.connect = () => 1;
+    Main.layoutManager.addChrome = () => {};
+    globalThis.display = {connect() {}};
+    let focus = null;
+    globalThis.stage = {connect() {}, get_key_focus: () => focus, set_key_focus: actor => { focus = actor; }};
+    const hud = new Hud();
+    const commands = [];
+    hud.state = {epoch: 11, keyboardWanted: true, keyboardSerial: 23, visible: true};
+    hud.peer = {report() {}, async command(...call) { commands.push(call); }};
+    const dispatch = (key, modifiers = 0, type = Clutter.EventType.KEY_PRESS) => {
+        const event = {type: () => type, get_key_symbol: () => key, get_state: () => modifiers};
+        const chain = [];
+        for (let actor = focus; actor; actor = actor.parent) {
+            // The installed Clutter dispatcher omits nonreactive ancestors.
+            if (actor.reactive)
+                chain.push(actor);
+        }
+        return chain.slice().reverse().some(actor => actor.handlers.get('captured-event')?.(actor, event)) ||
+            chain.some(actor => actor.handlers.get('key-press-event')?.(actor, event));
+    };
+    hud.keyboardButton.grab_key_focus();
+    assert.equal(dispatch(Clutter.KEY_Tab), false, 'passive keys propagate');
+    hud.enterKeyboard(true);
+    assert.equal(dispatch(Clutter.KEY_Tab, 0, Clutter.EventType.MOTION), false, 'pointer events bypass keyboard handling');
+    assert.equal(dispatch(Clutter.KEY_Tab), true, 'Tab traverses from the focused keyboard button on the live actor chain');
+    assert.equal(focus, hud.record);
+    assert.equal(dispatch(Clutter.KEY_ISO_Left_Tab), true);
+    assert.equal(focus, hud.keyboardButton);
+    assert.equal(dispatch(Clutter.KEY_Tab, Clutter.ModifierType.SHIFT_MASK), true);
+    assert.equal(focus, hud.grip);
+    assert.equal(dispatch(Clutter.KEY_Escape), true, 'Escape leaves an explicit keyboard visit from another control');
+    assert.equal(focus, null);
+    assert.equal(hud.keyboard, 'inactive');
+    assert.deepEqual(commands, [[11, 'KeyboardControl', {action: 'leave', serial: 23}]]);
+    delete globalThis.stage;
+    delete globalThis.display;
+}
 
 const {Peer} = await import(peerEntry);
 const views = [];

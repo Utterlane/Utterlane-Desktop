@@ -85,7 +85,9 @@ export class Hud {
             actor.connect('enter-event', (_, event) => this.hover(true, event));
             actor.connect('leave-event', (_, event) => this.hover(false, event));
         }
-        this.root.connect('key-press-event', (_, event) => this.key(event));
+        // The nonreactive root is omitted from Clutter's event chain. Route deliberate keyboard presses through the reactive panel before button handlers.
+        this.panel.connect('captured-event', (_, event) => event.type() === Clutter.EventType.KEY_PRESS ?
+            this.key(event) : Clutter.EVENT_PROPAGATE);
         this.signals = [];
         const listeners = [
             [Main.layoutManager, 'monitors-changed', () => this.monitorChanged()],
