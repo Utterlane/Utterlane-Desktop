@@ -93,9 +93,20 @@ card_destination = "licenses/{role}.md"
             "platform": platform, "source_commit": SOURCE, "runner": "fixture",
             "inputs": {
                 "desktop": {"revision": SOURCE, "source": "https://example.invalid/desktop"},
-                "crispasr": {"revision": "3" * 40, "source": "https://example.invalid/crispasr"},
-                "ggml": {"revision": "4" * 40, "source": "https://example.invalid/ggml"},
-                "ffmpeg": {"revision": "5" * 40, "source": "https://example.invalid/ffmpeg"},
+                "crispasr": {"revision": "1e244ee905dcd9dd4153fc8d1078bcaf9f798ce2",
+                             "source": "https://github.com/lrq3000/CrispASR.git"},
+                "ggml": {"revision": "7c0a9284329b168cf29642b5c6b4b47abf6094b2",
+                         "source": "https://github.com/CrispStrobe/ggml.git"},
+                "ffmpeg": {"revision": "8524289d26289716f667e3386378a02c69272332",
+                           "tree": "6b5e1ed4f7e98e6a6d017fb28be968fb7d06e682",
+                           "source": "https://github.com/FFmpeg/FFmpeg.git"},
+                "c2pa_audio": {"revision": "6" * 40, "source": "https://github.com/CrispStrobe/c2pa-audio"},
+                "opencore_amr": {
+                    "version": "0.1.6", "bytes": 939179,
+                    "url": "https://deb.debian.org/debian/pool/main/o/opencore-amr/opencore-amr_0.1.6.orig.tar.gz",
+                    "sha256": "483eb4061088e2b34b358e47540b5d495a96cd468e361050fae615b1809dc4a1",
+                },
+                "rust_dependencies": {"archive": "cargo-vendor.tar.gz", "bytes": 17, "sha256": "7" * 64},
             },
         }).encode())
 
@@ -168,6 +179,23 @@ card_destination = "licenses/{role}.md"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("v7.4.2", result.stderr)
         self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_incomplete_or_substituted_source_record_refuses_output(self):
+        platform = "macos-arm64"
+        for component, field in (("c2pa_audio", None), ("opencore_amr", "sha256"), ("rust_dependencies", None)):
+            with self.subTest(component=component):
+                self.stage(platform)
+                path = self.payload / "licenses/native-build.json"
+                record = json.loads(path.read_bytes())
+                if field:
+                    record["inputs"][component][field] = "8" * 64
+                else:
+                    del record["inputs"][component]
+                path.write_text(json.dumps(record), encoding="utf-8")
+                result = self.assemble(platform)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(component, result.stderr)
+                self.assertEqual(list(self.output.iterdir()), [])
 
     def test_verifier_refuses_tampered_bytes_and_extra_members(self):
         platform = "macos-arm64"

@@ -20,16 +20,12 @@ import package_unix as package
 from package_windows import MODEL_PIN, REPOSITORY_ROOT as ROOT, load_model_pins, sha256_file
 
 
-CRISPASR_REPOSITORY = "https://github.com/lrq3000/CrispASR.git"
-CRISPASR_REVISION = "1e244ee905dcd9dd4153fc8d1078bcaf9f798ce2"
-GGML_REVISION = "7c0a9284329b168cf29642b5c6b4b47abf6094b2"
 PUBLIC_DESKTOP = "https://github.com/Utterlane/Utterlane-Desktop"
-CODEC_PIN = ROOT / "native/audio-codec/ffmpeg-unix.toml"
 SWAY_LOCK = ROOT / "native/wayland-hud/Cargo.lock"
 LINUX_DEPS = (
     "libasound2-dev", "libwayland-dev", "libx11-dev", "libxcb1-dev", "libxkbcommon-dev",
     "libxkbcommon-x11-dev", "pkg-config", "patchelf", "qt6-base-dev", "qt6-declarative-dev",
-    "qt6-wayland", "liblayershellqtinterface-dev", "qml6-module-qtquick",
+    "qt6-wayland", "liblayershellqtinterface-dev", "layer-shell-qt", "qml6-module-qtquick",
     "qml6-module-qtquick-controls", "qml6-module-qtquick-templates",
     "qml6-module-qtquick-layouts", "qml6-module-qtqml-workerscript",
 )
@@ -185,10 +181,10 @@ def build_codec(pin, platform, work, payload, env, jobs):
 
 def build_engine(work, payload, platform, env, jobs):
     source = work / "crispasr"
-    checkout(CRISPASR_REPOSITORY, CRISPASR_REVISION, source)
+    checkout(package.CRISPASR_REPOSITORY, package.CRISPASR_REVISION, source)
     run("git", "-C", source, "submodule", "update", "--init", "--depth=1",
         "--", "ggml", "third_party/c2pa-audio")
-    if git(source / "ggml", "rev-parse", "HEAD") != GGML_REVISION:
+    if git(source / "ggml", "rev-parse", "HEAD") != package.GGML_REVISION:
         raise ValueError("ggml source does not match the release pin")
     origin = "$ORIGIN" if package.linux(platform) else "@loader_path"
     # Do not let the runner's AVX level or extra packages become required on a
@@ -230,20 +226,63 @@ def build_engine(work, payload, platform, env, jobs):
 def build_rust_and_hud(payload, work, env, platform, jobs):
     target = work / "cargo-target"
     env = {**env, "CARGO_TARGET_DIR": str(target)}
+    manifest = ROOT / "crates/iced-app/Cargo.toml"
+    worker = ROOT / "crates/local-asr/Cargo.toml"
+    vendor = work / "vendor"
+    sync = ["--sync", worker]
+    if package.linux(platform):
+        sync.extend(("--sync", SWAY_LOCK.with_name("Cargo.toml")))
+    generated = run("cargo", "vendor", "--locked", "--versioned-dirs",
+                    "--manifest-path", manifest, *sync, vendor, capture=True, env=env)
+    config = work / "cargo-vendor.toml"
+    config.write_text(generated, encoding="utf-8")
+    vendor_config = tomllib.loads(generated)
+    vendor_source = vendor_config["source"]["vendored-sources"]
+    if Path(vendor_source["directory"]).resolve() != vendor or not vendor.is_dir():
+        raise ValueError("Cargo did not produce the expected exact vendored source tree")
+
+    license_index = []
+    for crate in sorted(vendor.iterdir()):
+        with (crate / "Cargo.toml").open("rb") as stream:
+            metadata = tomllib.load(stream)["package"]
+        license_file = metadata.get("license-file")
+        if not metadata.get("license") and not license_file:
+            raise ValueError(f"{crate.name}: vendored package has no license record")
+        if license_file and (not (crate / license_file).resolve().is_relative_to(crate)
+                             or not (crate / license_file).is_file()):
+            raise ValueError(f"{crate.name}: declared vendored license file is missing")
+        license_index.append({
+            "directory": crate.name, "name": metadata["name"], "version": metadata["version"],
+            "license": metadata.get("license"), "license_file": license_file,
+            "notices": sorted(p.name for p in crate.iterdir() if p.is_file()
+                              and p.name.upper().startswith(("LICENSE", "COPYING", "NOTICE"))),
+        })
+    index = work / "cargo-license-index.json"
+    index.write_text(json.dumps(license_index, indent=2) + "\n", encoding="utf-8")
+    portable = work / "cargo-source-config.toml"
+    portable.write_text(re.sub(r'^directory = .+$', 'directory = "vendor"', generated, flags=re.MULTILINE),
+                        encoding="utf-8")
+    cargo_sources = work / "cargo-vendor.tar.gz"
+    with tarfile.open(cargo_sources, "x:gz", compresslevel=1) as archive:
+        archive.add(vendor, arcname="vendor")
+        archive.add(portable, arcname=".cargo/config.toml")
+        archive.add(index, arcname=index.name)
+
     for manifest, binary in (
-        ("crates/iced-app/Cargo.toml", "utterlane"),
-        ("crates/local-asr/Cargo.toml", "utterlane-speech-worker"),
+        (manifest, "utterlane"),
+        (worker, "utterlane-speech-worker"),
     ):
         feature = ["--features", "wlroots-hud"] if package.linux(platform) and binary == "utterlane" else []
-        run("cargo", "build", "--release", "--locked", "--manifest-path", manifest,
+        run("cargo", "--config", config, "build", "--release", "--locked", "--offline", "--manifest-path", manifest,
             "--bin", binary, *feature, env=env)
     copy(target / "release/utterlane", payload / "utterlane")
     copy(target / "release/utterlane-speech-worker", payload / "crispasr/utterlane-speech-worker")
     if not package.linux(platform):
-        return
+        return cargo_sources
 
     sway = payload / "native/wayland-hud"
-    run("cargo", "build", "--release", "--locked", "--manifest-path", SWAY_LOCK.with_name("Cargo.toml"),
+    run("cargo", "--config", config, "build", "--release", "--locked", "--offline",
+        "--manifest-path", SWAY_LOCK.with_name("Cargo.toml"),
         "--features", "wlroots-hud", env=env)
     copy(target / "release/utterlane-wlroots-hud", sway / "utterlane-wlroots-hud")
     for name in ("manifest.json", "stage.py"):
@@ -262,18 +301,19 @@ def build_rust_and_hud(payload, work, env, platform, jobs):
     for name in ("manifest.json", "lifecycle.py", "Surface.qml", "HudView.qml", "view-state.js"):
         copy(kde_source / name, kde_payload / name)
     copy(ROOT / "crates/LICENSE-APACHE", kde_payload / "LICENSE-APACHE")
+    return cargo_sources
 
 
-def record_sources(output, payload, work, crispasr, ffmpeg, amr_archive, identity, platform, env):
+def record_sources(output, payload, work, crispasr, ffmpeg, amr_archive, cargo_sources, identity, platform, env):
     version, commit = identity
     source_dir = work / "source-bundles"
     source_dir.mkdir()
     inputs = {}
     for name, location, url in (
         ("desktop", ROOT, PUBLIC_DESKTOP),
-        ("crispasr", crispasr, CRISPASR_REPOSITORY),
-        ("ggml", crispasr / "ggml", "https://github.com/CrispStrobe/ggml.git"),
-        ("c2pa_audio", crispasr / "third_party/c2pa-audio", "https://github.com/CrispStrobe/c2pa-audio"),
+        ("crispasr", crispasr, package.CRISPASR_REPOSITORY),
+        ("ggml", crispasr / "ggml", package.GGML_REPOSITORY),
+        ("c2pa_audio", crispasr / "third_party/c2pa-audio", package.C2PA_REPOSITORY),
         ("ffmpeg", ffmpeg, "https://github.com/FFmpeg/FFmpeg.git"),
     ):
         revision = git(location, "rev-parse", "HEAD")
@@ -285,9 +325,13 @@ def record_sources(output, payload, work, crispasr, ffmpeg, amr_archive, identit
             "archive": archive.name, "bytes": archive.stat().st_size, "sha256": sha256_file(archive),
         }
     copy(amr_archive, source_dir / amr_archive.name)
-    with CODEC_PIN.open("rb") as stream:
+    with package.CODEC_PIN.open("rb") as stream:
         amr = tomllib.load(stream)["opencore_amr"]
     inputs["opencore_amr"] = {**amr, "archive": amr_archive.name}
+    inputs["rust_dependencies"] = {
+        "archive": cargo_sources.name, "bytes": cargo_sources.stat().st_size,
+        "sha256": sha256_file(cargo_sources),
+    }
     for role, pin in load_model_pins(MODEL_PIN).items():
         inputs[f"{role}_model"] = {
             "revision": pin.revision, "source": pin.url, "license": pin.license,
@@ -313,6 +357,7 @@ def record_sources(output, payload, work, crispasr, ffmpeg, amr_archive, identit
     with tarfile.open(output / filename, "x:gz", compresslevel=1) as archive:
         for path in sorted(source_dir.iterdir()):
             archive.add(path, arcname=path.name, recursive=False)
+        archive.add(cargo_sources, arcname=cargo_sources.name, recursive=False)
 
 
 def build(args, pin):
@@ -335,14 +380,14 @@ def build(args, pin):
     payload.mkdir()
     jobs = min(8, os.cpu_count() or 1)
 
-    build_rust_and_hud(payload, work, env, args.platform, jobs)
+    cargo_sources = build_rust_and_hud(payload, work, env, args.platform, jobs)
     crispasr = build_engine(work, payload, args.platform, env, jobs)
     ffmpeg, amr_archive = build_codec(pin, args.platform, work, payload, env, jobs)
     for model in load_model_pins(MODEL_PIN).values():
         path = payload / model.package_path
         path.parent.mkdir(exist_ok=True)
         download(model.url, path, model.bytes, model.sha256)
-    record_sources(args.output, payload, work, crispasr, ffmpeg, amr_archive,
+    record_sources(args.output, payload, work, crispasr, ffmpeg, amr_archive, cargo_sources,
                    (version, commit), args.platform, env)
     print(package.assemble(argparse.Namespace(
         platform=args.platform, payload=payload, output=args.output, model_pin=MODEL_PIN,
@@ -357,7 +402,7 @@ def main():
     parser.add_argument("--scratch", type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    with CODEC_PIN.open("rb") as stream:
+    with package.CODEC_PIN.open("rb") as stream:
         pin = tomllib.load(stream)
     try:
         if args.command == "plan":

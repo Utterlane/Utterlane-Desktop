@@ -24,6 +24,12 @@ from package_windows import (
 PLATFORMS = ("linux-x64", "macos-arm64", "macos-x64")
 PREFIX = "Utterlane-Desktop"
 MACOS_DEPLOYMENT_TARGET = "15.0"
+CRISPASR_REPOSITORY = "https://github.com/lrq3000/CrispASR.git"
+CRISPASR_REVISION = "1e244ee905dcd9dd4153fc8d1078bcaf9f798ce2"
+GGML_REPOSITORY = "https://github.com/CrispStrobe/ggml.git"
+GGML_REVISION = "7c0a9284329b168cf29642b5c6b4b47abf6094b2"
+C2PA_REPOSITORY = "https://github.com/CrispStrobe/c2pa-audio"
+CODEC_PIN = REPOSITORY_ROOT / "native/audio-codec/ffmpeg-unix.toml"
 EXECUTABLES = {
     "utterlane", "utterlane-audio-codec", "crispasr/crispasr",
     "crispasr/utterlane-speech-worker", "crispasr/utterlane-speaker-stream",
@@ -102,12 +108,29 @@ def read_native_record(data, platform, commit):
     record = json.loads(data)
     if (record["platform"], record["source_commit"]) != (platform, commit) or not record["runner"]:
         raise PackagerError("native build record does not match package identity")
-    for component in ("desktop", "crispasr", "ggml", "ffmpeg"):
+    with CODEC_PIN.open("rb") as stream:
+        codec = tomllib.load(stream)
+    known_git = {
+        "desktop": (commit, None),
+        "crispasr": (CRISPASR_REVISION, CRISPASR_REPOSITORY),
+        "ggml": (GGML_REVISION, GGML_REPOSITORY),
+        "c2pa_audio": (None, C2PA_REPOSITORY),
+        "ffmpeg": (codec["ffmpeg"]["revision"], codec["ffmpeg"]["repository"]),
+    }
+    for component, (revision, url) in known_git.items():
         source = record["inputs"][component]
-        if not re.fullmatch(r"[a-f0-9]{40}", source["revision"]) or not source["source"].startswith("https://"):
+        if (not re.fullmatch(r"[a-f0-9]{40}", source["revision"]) or not source["source"].startswith("https://")
+                or (revision and source["revision"] != revision) or (url and source["source"] != url)):
             raise PackagerError(f"invalid corresponding-source record for {component}")
-    if record["inputs"]["desktop"]["revision"] != commit:
-        raise PackagerError("Desktop corresponding-source revision does not match package")
+    if record["inputs"]["ffmpeg"]["tree"] != codec["ffmpeg"]["tree"]:
+        raise PackagerError("corresponding-source tree differs for ffmpeg")
+    amr = record["inputs"]["opencore_amr"]
+    if any(amr.get(key) != codec["opencore_amr"][key] for key in ("version", "url", "bytes", "sha256")):
+        raise PackagerError("corresponding-source record differs for opencore_amr")
+    rust = record["inputs"]["rust_dependencies"]
+    if (rust["archive"] != "cargo-vendor.tar.gz" or rust["bytes"] <= 0
+            or not re.fullmatch(r"[a-f0-9]{64}", rust["sha256"])):
+        raise PackagerError("invalid corresponding-source record for rust_dependencies")
     return record
 
 

@@ -34,6 +34,9 @@ def inspect(command, env):
 
 
 def elf_runpaths(output):
+    needed = re.findall(r"\(NEEDED\).*?\[([^]]*)\]", output)
+    if any("/" in dependency for dependency in needed):
+        raise ValueError(f"absolute or private-path ELF dependency: {needed}")
     paths = []
     for path in re.findall(r"\((?:RPATH|RUNPATH)\).*?\[([^]]*)\]", output):
         paths.extend(path.split(":"))
@@ -157,6 +160,31 @@ def verify_sources(path, expected_record):
         raise ValueError("corresponding-source archive is incomplete")
 
 
+def speech_request(path):
+    with wave.open(str(path), "rb") as source:
+        frames = source.getnframes()
+        rate = source.getframerate()
+        channels = source.getnchannels()
+        if (rate, channels, source.getsampwidth()) != (16000, 1, 2):
+            raise ValueError("invalid format for the resident speech fixture")
+        # Header mirrors the 12-byte read_request header in the Rust worker.
+        return struct.pack("<IIHBB", frames * channels, rate, channels, 2, 1) + b"en" + source.readframes(frames)
+
+
+def speech_text(output):
+    ready, _, remaining = output.partition(b"\n")
+    if re.fullmatch(rb"READY [0-9]+", ready):
+        while remaining:
+            line, _, remaining = remaining.partition(b"\n")
+            if re.fullmatch(rb"PROGRESS \d+ \d+", line):
+                continue
+            length = re.fullmatch(rb"TEXT ([0-9]+)", line)
+            if length and len(remaining) == int(length[1]):
+                return remaining
+            break
+    raise ValueError("invalid terminal TEXT frame from resident speech worker")
+
+
 def witness(executable, resources, relocated, platform, env):
     work = executable.parent
     engine = work / "crispasr"
@@ -181,19 +209,12 @@ def witness(executable, resources, relocated, platform, env):
          str(engine / "utterlane-speaker-stream"), str(speaker), env["UTTERLANE_SPEAKER_SMOKE_WAV"]],
         cwd=relocated, env=env, timeout=240, check=True,
     )
-    with wave.open(str(SPEECH_FIXTURE), "rb") as source:
-        frames = source.getnframes()
-        if (source.getframerate(), source.getnchannels(), source.getsampwidth()) != (16000, 1, 2):
-            raise ValueError("invalid format for the resident speech fixture")
-        request = struct.pack("<IHBB", frames, 2, 2, 1) + b"en" + source.readframes(frames)
     library = "libcrispasr.so" if package.linux(platform) else "libcrispasr.dylib"
     result = subprocess.run(
         list(map(str, (engine / "utterlane-speech-worker", engine / library, speech, "parakeet", 4))),
-        input=request, cwd=relocated, env=env, check=True, timeout=180, capture_output=True,
+        input=speech_request(SPEECH_FIXTURE), cwd=relocated, env=env, check=True, timeout=180, capture_output=True,
     )
-    if not result.stdout.startswith(b"READY ") or not re.search(
-        rb"ask what you can do for your country", result.stdout, re.IGNORECASE,
-    ):
+    if not re.search(rb"ask what you can do for your country", speech_text(result.stdout), re.IGNORECASE):
         raise ValueError("relocated speech worker did not transcribe the known local clip")
 
 
@@ -210,6 +231,13 @@ def verify_runtime(args):
     executable = root / package.target_path(args.platform, "utterlane")
     env = native_environment(args.platform)
     dependencies = {}
+    plasma_plugin = None
+    if package.linux(args.platform):
+        package_files = inspect(["dpkg-query", "-L", "layer-shell-qt"], env).splitlines()
+        plasma_plugin = next((name for name in package_files if "/wayland-shell-integration/" in name
+                              and name.endswith(".so") and Path(name).is_file()), None)
+        if not plasma_plugin:
+            raise ValueError("the Plasma Wayland layer-shell plugin is missing")
     for name, info in manifest["files"].items():
         if info["mode"] != 0o755 and not re.search(r"\.so(?:\.\d+)*$|\.dylib$", name):
             continue
@@ -225,6 +253,7 @@ def verify_runtime(args):
         "source_commit": args.source_commit, "runner": record["runner"], "runner_image": record["runner_image"],
         "files": {args.archive.name: asset(args.archive), args.sources.name: asset(args.sources)},
         "native_linkage": dependencies,
+        "plasma_host_plugin_on_runner": plasma_plugin,
         "witnesses": ["app command help", "CrispASR model probe", "resident clip recognition",
                       "speaker worker protocol", "codec worker protocol without optional generator"],
     }

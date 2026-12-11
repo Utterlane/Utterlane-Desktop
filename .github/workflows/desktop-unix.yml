@@ -74,12 +74,12 @@ jobs:
           lane="$UTTERLANE_RELEASE_LANE"
           prefix="$lane/artifacts/Utterlane-Desktop-$version-$PLATFORM"
           export UTTERLANE_SPEAKER_SMOKE_WAV="$lane/work/crispasr/samples/multispeaker.wav"
-          tag=()
-          if [ "$GITHUB_REF_TYPE" = tag ]; then tag=(--tag "$GITHUB_REF_NAME"); fi
-          python3 -B scripts/verify_unix_runtime.py --platform "$PLATFORM" \
-            --archive "$prefix.tar.gz" --sources "$prefix-sources.tar.gz" \
-            --receipt "$prefix-release-manifest.json" --relocate "$lane/relocated package" \
-            --source-commit "$GITHUB_SHA" "${tag[@]}"
+          args=(--platform "$PLATFORM"
+            --archive "$prefix.tar.gz" --sources "$prefix-sources.tar.gz"
+            --receipt "$prefix-release-manifest.json" --relocate "$lane/relocated package"
+            --source-commit "$GITHUB_SHA")
+          if [ "$GITHUB_REF_TYPE" = tag ]; then args+=(--tag "$GITHUB_REF_NAME"); fi
+          python3 -B scripts/verify_unix_runtime.py "${args[@]}"
 
       - name: Stage verified Unix outputs as workflow artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -13,6 +13,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "release_asset_set.py"
+sys.path.insert(0, str(SCRIPT.parent))
 VERSION = "7.4.2"
 COMMIT = "a" * 40
 WINDOWS = b"Windows fixture"
@@ -66,6 +67,19 @@ class ReleaseAssetSetTests(unittest.TestCase):
         result = self.check()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("sha-256 mismatch", result.stderr.lower())
+
+    def test_attachment_uses_only_the_exact_repository_and_numeric_release_id(self):
+        from release_asset_set import draft_id
+
+        valid = "https://uploads.github.com/repos/owner/project/releases/123/assets{?name,label}"
+        self.assertEqual(draft_id("owner/project", valid), "123")
+        for invalid in (
+            valid.replace("owner/project", "owner/other"),
+            valid.replace("uploads.github.com", "example.invalid"),
+            valid.replace("/123/", "/not-an-id/"),
+        ):
+            with self.assertRaisesRegex(ValueError, "upload URL"):
+                draft_id("owner/project", invalid)
 
 
 if __name__ == "__main__":

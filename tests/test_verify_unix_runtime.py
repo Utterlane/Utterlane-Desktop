@@ -3,6 +3,7 @@
 
 import importlib.util
 from pathlib import Path
+import struct
 import sys
 import unittest
 
@@ -26,6 +27,18 @@ class RuntimeAuditTests(unittest.TestCase):
         self.assertEqual(check.elf_runpaths(dynamic), ["$ORIGIN"])
         with self.assertRaisesRegex(ValueError, "non-relocatable"):
             check.elf_runpaths(dynamic.replace("$ORIGIN", "$ORIGIN:/runner/work/build"))
+        with self.assertRaisesRegex(ValueError, "absolute or private-path ELF dependency"):
+            check.elf_runpaths(dynamic + " (NEEDED) Shared library: [/runner/work/libavcodec.so.62]\n")
+
+    def test_speech_witness_uses_the_resident_worker_frame_layout(self):
+        check = self.audit()
+        request = check.speech_request(check.SPEECH_FIXTURE)
+        self.assertEqual(struct.unpack("<IIHBB", request[:12]), (48000, 16000, 1, 2, 1))
+        self.assertEqual(request[12:14], b"en")
+        self.assertEqual(len(request[14:]), 96000)
+        self.assertEqual(check.speech_text(b"READY 1\nPROGRESS 10 100\nTEXT 5\nhello"), b"hello")
+        with self.assertRaisesRegex(ValueError, "invalid"):
+            check.speech_text(b"READY 1\nTEXT 8\nhello\n")
 
     def test_macho_minimum_and_rpath_are_checked_for_each_binary(self):
         output = """

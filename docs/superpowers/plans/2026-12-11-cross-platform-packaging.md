@@ -10,9 +10,11 @@
 
 ## Tasks
 
-- [ ] Add failing archive tests: independently check the relocated Linux and macOS layouts, Cargo-derived version, model digest refusal, incomplete payload refusal, archive tampering and executable modes.
-- [ ] Implement `scripts/package_unix.py`: accept only the defined payload and license/record paths, verify both pinned models, derive package version from the Desktop Cargo manifest, and refuse a wrong tag or incomplete archive.
-- [ ] Document and wire the native jobs: use the existing source pins, qualify the Unix codec by exact source and configure flags, measure target linkage, smoke the relocated binaries and emit source/runtime manifests. Keep branch previews read-only with respect to the Release API; preserve the Windows tests, tier staging and validation.
-- [ ] Run the local package fixtures and workflow contract checks; obtain one independent whole-range review. Commit only verified milestones. Record pending acquisition and native qualification separately.
+- [x] Add failing archive tests: independently check the relocated Linux and macOS layouts, Cargo-derived version, model digest refusal, incomplete payload refusal, archive tampering and executable modes.
+- [x] Implement `scripts/package_unix.py`: accept only the defined payload and license/record paths, verify both pinned models, derive package version from the Desktop Cargo manifest, and refuse a wrong tag or incomplete archive.
+- [x] Document and wire the candidate native jobs: use exact source pins and configure flags, require target linkage and relocated smoke checks, and emit source/runtime manifests. Keep branch previews read-only with respect to the Release API; preserve the Windows tests, tier staging and validation.
+- [x] Run the local package fixtures and workflow contract checks; obtain one independent whole-range review and verify the resulting corrections. Keep native-build and acquisition approval separate.
 
 **Review focus:** Declared target but wrong binary architecture; a helper or runtime built for the runner rather than the release CPU/OS floor; an archive that worked only in its build tree; a recursive library dependency that went unrecorded; a failed matrix job or manual rehearsal reaching release attachment.
+
+**Checkpoint evidence:** 41 local project fixtures and eight existing FFmpeg source-manifest tests passed. Static workflow checks confirmed the unchanged Windows build job, the four-target gate, Bash syntax and both branch/tag verifier argument paths. Independent review of `a4f025edd4edd7b11194728109c37b36681a4369` found the resident worker frame and macOS manual-preview defects and gaps in source/loader verification and draft binding. The follow-up fixes those locally; no native package, ABI floor or hosted release run is claimed. [Native input admission and remaining release gates](../../release-packaging-unix.md#native-input-admission) remain open.
