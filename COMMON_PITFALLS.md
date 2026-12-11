@@ -159,6 +159,10 @@ Iced 0.14's keyed column can hand a newly inserted notice the tree state of the 
 
 ## KDE HUD can be enabled in the installer and still be refused by Desktop
 
-With umask `0002`, the KDE lifecycle CLI can create `installed.json`, `trusted-host.sha256` and `enabled` at `0664`. CLI status checks receipt contents and reports `enabled`; the Desktop launcher also checks file ownership and mode and correctly rejects group- or world-writable files before spawning the helper. Until the installer sets safe permissions itself, run both install and enable in a private shell with `umask 077`. Keep the launcher guard and check the modes of staged package files as well.
+The original KDE lifecycle CLI created `installed.json`, `trusted-host.sha256` and `enabled` at `0664` under umask `0002`. Copying package file modes also let group-writable payloads survive installation. CLI status could report `enabled` while the Desktop launcher correctly refused them. The installer now writes control files privately and normalizes verified copies inside its private stage before publishing. Keep the launcher guard and the independent host digest; the installer must not rewrite the source package or require a special umask.
 
 Verify with a fresh workspace and a pinned helper on direct Plasma Wayland. Check file mode and ownership, then use workspace **Show HUD** and require a verified child and mapped view. CLI status by itself is insufficient. See the [native Linux HUD handoff](docs/wrap-ups/handoffs/linux-native-hud.md).
+
+## Wayland layer-shell keyboard mode and seat focus are separate
+
+Changing the interactivity enum is a double-buffered request. On direct Plasma 6.6.7 an idle Qt Quick HUD sent `OnDemand` without a surface commit until it timed out. Scheduling a view update exposed the commit and actual `wl_keyboard.enter`. On the same build, committing `None` after Escape still held seat focus; unmapping and showing the passive surface returned the original editor caret. On sway 1.11, a committed `OnDemand` request did not produce `wl_keyboard.enter` in the tested gesture. Verify the protocol request and commit, actual enter and leave, and an editor marker typed without refocusing. Do not equate any interactivity request or timeout with focus, and keep passive HUD commands independent of explicit keyboard entry.
