@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::wayland;
 use iced::{
-    Color, Element, Event, Length, Pixels, Point, Rectangle, Size, Subscription, Task,
+    Color, Element, Event, Length, Pixels, Point, Rectangle, Size, Subscription, Task, Vector,
     keyboard::{self, Key, key::Named},
     mouse, touch,
     widget::canvas::{self, Canvas, Path, Stroke},
@@ -28,6 +28,7 @@ const NAMESPACE: &str = "utterlane-hud";
 const DOT: f32 = 28.;
 const ROW: f32 = 40.;
 const MIN_WIDTH: f32 = 260.;
+const CONTROLS_REVEAL: f32 = 0.45;
 // The keyboard control is an icon beside Record, so the right-hand strip holds only these four.
 const CONTROLS: [(&str, Command); 4] = [
     ("Recents", Command::Recents),
@@ -41,6 +42,7 @@ const CONTROLS: [(&str, Command); 4] = [
 enum Message {
     Peer,
     Native(Event, window::Id),
+    PointerEntered(Point),
     FirstFrame(Instant),
     Mapped(bool),
     InputRegion(bool),
@@ -75,7 +77,7 @@ enum Pointer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Edges(i8, i8);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
     Capture,
     Grip,
@@ -102,6 +104,67 @@ struct Extent {
     width: u32,
     height: u32,
     radius: u32,
+}
+
+impl Extent {
+    fn contains(self, point: Point) -> bool {
+        Rectangle::with_size(Size::new(self.width as f32, self.height as f32)).contains(point)
+    }
+
+    fn hit(self, point: Point, bar_height: f32, zoom: f32, reveal: f32, menu: bool) -> Option<Hit> {
+        if !self.contains(point) {
+            return None;
+        }
+        let (width, height) = (self.width as f32, self.height as f32);
+        if reveal <= CONTROLS_REVEAL {
+            // The animated background can already be wider than the original capture dot.
+            let bar_height = bar_height.min(height);
+            let dot = (DOT * zoom).min(width).min(bar_height);
+            return Rectangle::new(
+                Point::new((width - dot) / 2., (bar_height - dot) / 2.),
+                Size::new(dot, dot),
+            )
+            .contains(point)
+            .then_some(Hit::Capture);
+        }
+        if menu && point.y >= height - ROW * zoom {
+            return Some(Hit::Scale(point.x < width / 2.));
+        }
+        let edge = |position, end| {
+            if position < 5. * zoom {
+                -1
+            } else if position >= end - 5. * zoom {
+                1
+            } else {
+                0
+            }
+        };
+        let edges = Edges(edge(point.x, width), edge(point.y, height));
+        if edges != Edges(0, 0) {
+            return Some(Hit::Edge(edges));
+        }
+        if point.y > bar_height {
+            return None;
+        }
+        let (grip, keyboard, capture, tools) = columns(width, zoom);
+        // The utility strip is painted after Record and can overlap its column during reveal.
+        if point.x >= width - tools {
+            return CONTROLS.iter().enumerate().find_map(|(index, _)| {
+                let (left, size) = tool_box(width, tools, index);
+                (point.x >= left && point.x < left + size).then_some(Hit::Action(index))
+            });
+        }
+        if point.x < grip {
+            return Some(Hit::Grip);
+        }
+        if point.x < grip + keyboard {
+            return Some(Hit::Keyboard);
+        }
+        if point.x < grip + keyboard + capture {
+            return Some(Hit::Capture);
+        }
+        None
+    }
 }
 
 struct App {
@@ -244,6 +307,10 @@ impl App {
                 Ok(None) => {}
                 Err(_) => return self.exit(),
             },
+            Message::PointerEntered(position) => {
+                self.pointer = Some(position);
+                self.host.pointer_hover(self.inside(position), now);
+            }
             Message::Native(event, id) => match event {
                 Event::Window(window::Event::Opened { .. }) => {
                     self.id = Some(id);
@@ -493,55 +560,17 @@ impl App {
     }
 
     fn inside(&self, point: Point) -> bool {
-        Rectangle::with_size(Size::new(
-            self.extent.width as f32,
-            self.extent.height as f32,
-        ))
-        .contains(point)
+        self.extent.contains(point)
     }
 
     fn hit(&self, point: Point) -> Option<Hit> {
-        if !self.inside(point) {
-            return None;
-        }
-        let (width, height) = (self.extent.width as f32, self.extent.height as f32);
-        if self.reveal() < 0.8 {
-            return Some(Hit::Capture);
-        }
-        let zoom = self.zoom();
-        if self.menu && point.y >= height - ROW * zoom {
-            return Some(Hit::Scale(point.x < width / 2.));
-        }
-        let edge = |position, end| {
-            if position < 5. * zoom {
-                -1
-            } else if position >= end - 5. * zoom {
-                1
-            } else {
-                0
-            }
-        };
-        let edges = Edges(edge(point.x, width), edge(point.y, height));
-        if edges != Edges(0, 0) {
-            return Some(Hit::Edge(edges));
-        }
-        if point.y > self.full().height {
-            return None;
-        }
-        let (grip, keyboard, capture, tools) = columns(width, zoom);
-        if point.x < grip {
-            return Some(Hit::Grip);
-        }
-        if point.x < grip + keyboard {
-            return Some(Hit::Keyboard);
-        }
-        if point.x < grip + keyboard + capture {
-            return Some(Hit::Capture);
-        }
-        CONTROLS.iter().enumerate().find_map(|(index, _)| {
-            let (left, size) = tool_box(width, tools, index);
-            (point.x >= left && point.x < left + size).then_some(Hit::Action(index))
-        })
+        self.extent.hit(
+            point,
+            self.full().height,
+            self.zoom(),
+            self.reveal(),
+            self.menu,
+        )
     }
 
     fn meter_width(&self) -> u32 {
@@ -560,7 +589,7 @@ impl App {
         let Some(hit) = self.hit(point) else {
             return;
         };
-        let dot = self.reveal() < 0.8
+        let dot = self.reveal() <= CONTROLS_REVEAL
             && self
                 .host
                 .presentation()
@@ -808,6 +837,22 @@ fn adjust(rect: Rectangle, work: Size, minimum: Size, dx: f32, dy: f32, edge: Ed
 impl canvas::Program<Message> for App {
     type State = ();
 
+    fn update(
+        &self,
+        _: &mut (),
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        // The runtime has the Wayland enter position, but its public CursorEntered event has no coordinates.
+        if matches!(event, Event::Mouse(mouse::Event::CursorEntered)) {
+            return cursor
+                .position_in(bounds)
+                .map(|position| canvas::Action::publish(Message::PointerEntered(position)));
+        }
+        None
+    }
+
     fn draw(
         &self,
         _: &(),
@@ -856,9 +901,9 @@ impl canvas::Program<Message> for App {
         };
         let shape = Path::rounded_rectangle(Point::ORIGIN, bounds.size(), (14. * zoom).into());
         frame.fill(&shape, blend);
-        if reveal > 0.45 {
+        if reveal > CONTROLS_REVEAL {
             let (grip, keyboard, capture, tools) = columns(bounds.width, zoom);
-            let alpha = ((reveal - 0.45) / 0.55).clamp(0., 1.);
+            let alpha = ((reveal - CONTROLS_REVEAL) / (1. - CONTROLS_REVEAL)).clamp(0., 1.);
             let ink = Color { a: alpha, ..ink };
             let label = |frame: &mut canvas::Frame, value: &str, x: f32, y: f32, color| {
                 frame.fill_text(canvas::Text {
@@ -903,6 +948,7 @@ impl canvas::Program<Message> for App {
                     height: bar,
                 },
                 |frame| {
+                    frame.translate(Vector::new(meter_x, 0.));
                     if state.finishing {
                         draw_progress(frame, state, shared, 0., meter_width, bar, blue, zoom);
                         let status = match (state.fraction, state.eta) {
@@ -934,7 +980,10 @@ impl canvas::Program<Message> for App {
                         width,
                         height: bar,
                     },
-                    |frame| label(frame, name, 2. * zoom, y, ink),
+                    |frame| {
+                        frame.translate(Vector::new(x, 0.));
+                        label(frame, name, 2. * zoom, y, ink);
+                    },
                 );
             }
             if self.host.view(0).keyboard == Keyboard::Focused {
@@ -967,6 +1016,7 @@ impl canvas::Program<Message> for App {
                         height: 19. * zoom,
                     },
                     |frame| {
+                        frame.translate(Vector::new(7. * zoom, line));
                         label(
                             frame,
                             &text.lines().collect::<Vec<_>>().join(" "),
@@ -1102,6 +1152,45 @@ fn elapsed(seconds: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_visible_hide_control_is_not_the_capture_dot_during_reveal() {
+        let extent = Extent {
+            x: 0,
+            y: 0,
+            width: 251,
+            height: 35,
+            radius: 14,
+        };
+        assert_eq!(
+            extent.hit(Point::new(238., 18.), 40., 1., 0.6, false),
+            Some(Hit::Action(3)),
+        );
+        let compact = Extent {
+            width: 140,
+            ..extent
+        };
+        assert_eq!(
+            compact.hit(Point::new(80., 18.), 40., 1., 0.48, false),
+            Some(Hit::Action(0)),
+        );
+    }
+
+    #[test]
+    fn an_expanding_background_outside_the_dot_cannot_start_capture() {
+        let extent = Extent {
+            x: 0,
+            y: 0,
+            width: 140,
+            height: 32,
+            radius: 14,
+        };
+        assert_eq!(extent.hit(Point::new(125., 16.), 40., 1., 0.3, false), None);
+        assert_eq!(
+            extent.hit(Point::new(70., 16.), 40., 1., 0.3, false),
+            Some(Hit::Capture),
+        );
+    }
 
     #[test]
     fn north_west_resize_cannot_move_the_opposite_edges_or_leave_the_output() {
