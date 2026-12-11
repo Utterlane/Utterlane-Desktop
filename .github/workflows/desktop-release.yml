@@ -1,4 +1,4 @@
-# Build, package and optionally publish the Windows x64 release.
+# Build native Desktop packages and optionally attach the complete set to a draft.
 #
 # The package layout and licence gate live in scripts/package_windows.py and
 # docs/release-packaging.md. This workflow only orchestrates them:
@@ -8,8 +8,8 @@
 #      complete engine for each (generic x86-64, AVX2, AVX-512);
 #   3. package and verify the exact bytes, including a ZIP round trip;
 #   4. upload the package as a workflow artifact;
-#   5. attach it to an existing GitHub release only when the repository
-#      variable UTTERLANE_DESKTOP_RELEASE is exactly "true" and the ref is a tag.
+#   5. verify all Windows and Unix outputs before attaching them to a draft,
+#      only on a tag push and with UTTERLANE_DESKTOP_RELEASE exactly "true".
 #
 # It does not create or move tags, create releases, sign binaries, or qualify
 # model-dependent recognition. Those remain manual release gates.
@@ -26,6 +26,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      unix_preview:
+        description: Build native Unix workflow artifacts (never attach to a release)
+        default: false
+        type: boolean
 
 concurrency:
   group: desktop-release-${{ github.workflow }}-${{ github.ref }}
@@ -674,99 +679,56 @@ jobs:
           # The package is already a compressed ZIP; store it as-is instead of deflating it again.
           compression-level: 0
 
+  build-unix:
+    name: Build and verify native Unix packages
+    if: ${{ github.event_name == 'push' || inputs.unix_preview }}
+    uses: ./.github/workflows/desktop-unix.yml
+
   publish:
-    name: Attach the package to the GitHub release
-    needs: build
-    if: ${{ github.ref_type == 'tag' && vars.UTTERLANE_DESKTOP_RELEASE == 'true' }}
+    name: Attach the complete package set to an existing draft
+    needs: [build, build-unix]
+    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' && vars.UTTERLANE_DESKTOP_RELEASE == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
       VERSION: ${{ needs.build.outputs.version }}
       ZIP_SHA256: ${{ needs.build.outputs.zip_sha256 }}
       ZIP_BYTES: ${{ needs.build.outputs.zip_bytes }}
     steps:
-      - name: Download the verified package artifact
+      - name: Check out the release verifier
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Download the verified Windows archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: Utterlane-Desktop-${{ needs.build.outputs.version }}-windows-x64
           path: ${{ runner.temp }}/artifact
 
-      - name: Verify the downloaded artifact
+      - name: Download the verified Unix archives and receipts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: Utterlane-Desktop-native-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/artifact
+
+      - name: Verify the complete set, attach to the draft, and check readback
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          zip=$(find "$RUNNER_TEMP/artifact" -type f -name "Utterlane-Desktop-${VERSION}-windows-x64.zip" -print -quit)
-          test -n "$zip"
-          test -f "$zip"
-          actual_sha=$(sha256sum "$zip" | awk '{print $1}')
-          test "$actual_sha" = "$ZIP_SHA256"
-          actual_bytes=$(stat -c %s "$zip")
-          test "$actual_bytes" = "$ZIP_BYTES"
-          echo "Downloaded artifact matches the build: $actual_bytes bytes, SHA-256 $actual_sha"
-
-      - name: Confirm the release exists
-        shell: bash
-        run: |
-          set -euo pipefail
-          # The workflow attaches an asset; it never creates a release or a tag.
-          gh release view "$GITHUB_REF_NAME" --json tagName,isDraft,isPrerelease,url
-
-      - name: Attach the package
-        shell: bash
-        run: |
-          set -euo pipefail
-          zip=$(find "$RUNNER_TEMP/artifact" -type f -name "Utterlane-Desktop-${VERSION}-windows-x64.zip" -print -quit)
-          test -n "$zip"
-          gh release upload "$GITHUB_REF_NAME" "$zip" --clobber
-
-      - name: Verify the uploaded asset
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json
-          import os
-          import subprocess
-
-          tag = os.environ["GITHUB_REF_NAME"]
-          repository = os.environ["GITHUB_REPOSITORY"]
-          version = os.environ["VERSION"]
-          name = f"Utterlane-Desktop-{version}-windows-x64.zip"
-          expected_bytes = int(os.environ["ZIP_BYTES"])
-          expected_sha = os.environ["ZIP_SHA256"]
-          # The /releases/tags/ endpoint returns 404 for a draft release, so read
-          # the release through gh, which also resolves drafts.
-          release = json.loads(
-              subprocess.check_output(
-                  ["gh", "release", "view", tag, "--json", "assets"],
-                  text=True,
-              )
-          )
-          assets = {asset["name"]: asset for asset in release.get("assets", [])}
-          asset = assets.get(name)
-          if asset is None:
-              raise SystemExit(f"release {tag} has no asset {name}")
-          if asset["size"] != expected_bytes:
-              raise SystemExit(f"asset size mismatch: {asset['size']} != {expected_bytes}")
-          digest = asset.get("digest")
-          if digest and digest != f"sha256:{expected_sha}":
-              raise SystemExit(f"asset digest mismatch: {digest}")
-          print(f"Verified release asset {name}: {asset['size']} bytes; digest {digest or 'not reported'}")
-          PY
-
-      - name: Record the publication
-        shell: bash
-        run: |
-          set -euo pipefail
-          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
-          ## Published Utterlane Desktop ${VERSION}
-          - Release: ${GITHUB_REF_NAME}
-          - Asset: Utterlane-Desktop-${VERSION}-windows-x64.zip
-          - Bytes: ${ZIP_BYTES}
-          - SHA-256: \`${ZIP_SHA256}\`
-          - The release's draft/prerelease state was not changed.
-          EOF
+          python3 -B scripts/release_asset_set.py attach --staged "$RUNNER_TEMP/artifact" \
+            --version "$VERSION" --source-commit "$GITHUB_SHA" --tag "$GITHUB_REF_NAME" \
+            --windows-sha256 "$ZIP_SHA256" --windows-bytes "$ZIP_BYTES" \
+            > "$RUNNER_TEMP/verified-draft-attachments.json"
+          {
+            echo "## Verified draft attachments for $GITHUB_REF_NAME"
+            echo '```json'
+            cat "$RUNNER_TEMP/verified-draft-attachments.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

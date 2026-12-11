@@ -1,0 +1,91 @@
+name: Desktop native Unix packages
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.platform }} native package
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Qt 6.8+ and LayerShellQt 6 are needed only by the optional Plasma
+          # helper. This runner selects a candidate build environment, not an ABI promise.
+          - platform: linux-x64
+            runner: ubuntu-26.04
+          - platform: macos-arm64
+            runner: macos-15
+          - platform: macos-x64
+            runner: macos-15-intel
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      PYTHONDONTWRITEBYTECODE: "1"
+      RUSTUP_TOOLCHAIN: "1.100.1"
+    steps:
+      - name: Check out the exact candidate
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Admit native build inputs
+        run: |
+          python3 -B scripts/build_unix_release.py admit --platform "$PLATFORM"
+          python3 -B -c 'import sys; assert sys.version_info >= (3, 12)'
+
+      - name: Install Linux build dependencies
+        if: ${{ runner.os == 'Linux' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/build_unix_release.py plan --platform "$PLATFORM" \
+            | python3 -B -c 'import json, sys; print("\n".join(json.load(sys.stdin)["linux_build_dependencies"]))' \
+            > "$RUNNER_TEMP/utterlane-linux-build-dependencies"
+          mapfile -t packages < "$RUNNER_TEMP/utterlane-linux-build-dependencies"
+          test "${#packages[@]}" -gt 0
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version
+
+      - name: Build runtime and corresponding-source archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          lane=$(mktemp -d "$RUNNER_TEMP/utterlane-${PLATFORM}-XXXXXX")
+          echo "UTTERLANE_RELEASE_LANE=$lane" >> "$GITHUB_ENV"
+          df -h "$lane"
+          python3 -B scripts/build_unix_release.py build --platform "$PLATFORM" \
+            --scratch "$lane/work" --output "$lane/artifacts"
+
+      - name: Verify the relocated runtime and record the asset digests
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(python3 -B -c 'import sys; sys.path.insert(0, "scripts"); import package_unix as p; print(p.release_version(p.REPOSITORY_ROOT / "crates/desktop/Cargo.toml"))')
+          lane="$UTTERLANE_RELEASE_LANE"
+          prefix="$lane/artifacts/Utterlane-Desktop-$version-$PLATFORM"
+          export UTTERLANE_SPEAKER_SMOKE_WAV="$lane/work/crispasr/samples/multispeaker.wav"
+          args=(--platform "$PLATFORM"
+            --archive "$prefix.tar.gz" --sources "$prefix-sources.tar.gz"
+            --receipt "$prefix-release-manifest.json" --relocate "$lane/relocated package"
+            --source-commit "$GITHUB_SHA")
+          if [ "$GITHUB_REF_TYPE" = tag ]; then args+=(--tag "$GITHUB_REF_NAME"); fi
+          python3 -B scripts/verify_unix_runtime.py "${args[@]}"
+
+      - name: Stage verified Unix outputs as workflow artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Utterlane-Desktop-native-${{ matrix.platform }}
+          path: ${{ env.UTTERLANE_RELEASE_LANE }}/artifacts/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
