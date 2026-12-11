@@ -1,5 +1,4 @@
 use super::PointerAnchor;
-use crate::Activation;
 use std::io;
 use x11rb::{
     connection::Connection,
