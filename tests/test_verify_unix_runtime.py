@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Verify how the native dependency audit handles target metadata."""
+
+import importlib.util
+from pathlib import Path
+import sys
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+
+class RuntimeAuditTests(unittest.TestCase):
+    def audit(self):
+        source = ROOT / "scripts" / "verify_unix_runtime.py"
+        self.assertTrue(source.is_file(), "native dependency verifier is missing")
+        spec = importlib.util.spec_from_file_location("verify_unix_runtime", source)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_elf_runpath_refuses_build_tree_but_accepts_origin(self):
+        dynamic = " 0x000000000000001d (RUNPATH)            Library runpath: [$ORIGIN]\n"
+        check = self.audit()
+        self.assertEqual(check.elf_runpaths(dynamic), ["$ORIGIN"])
+        with self.assertRaisesRegex(ValueError, "non-relocatable"):
+            check.elf_runpaths(dynamic.replace("$ORIGIN", "$ORIGIN:/runner/work/build"))
+
+    def test_macho_minimum_and_rpath_are_checked_for_each_binary(self):
+        output = """
+Load command 14
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 15.0
+      sdk 15.5
+    ntools 1
+      tool LD
+   version 1115.7
+Load command 15
+      cmd LC_RPATH
+  cmdsize 32
+     path @loader_path (offset 12)
+"""
+        check = self.audit()
+        self.assertEqual(check.macho_metadata(output, "15.0"), ("15.0", ["@loader_path"]))
+        with self.assertRaisesRegex(ValueError, "deployment target"):
+            check.macho_metadata(output.replace("minos 15.0", "minos 15.2"), "15.0")
+        with self.assertRaisesRegex(ValueError, "non-relocatable"):
+            check.macho_metadata(output.replace("@loader_path", "/opt/homebrew/lib"), "15.0")
+
+
+if __name__ == "__main__":
+    unittest.main()

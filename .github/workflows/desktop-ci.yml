@@ -108,6 +108,9 @@ jobs:
       - name: Test build scratch and Windows packaging fixtures
         run: python -B -m unittest tests.test_build_scratch tests.test_package_windows
 
+      - name: Test Unix packaging and release asset fixtures without native inputs
+        run: python -B -m unittest tests.test_package_unix tests.test_unix_build_recipe tests.test_verify_unix_runtime tests.test_release_asset_set
+
       # The iced-app suite boots the real app runtime. On windows-latest a later
       # App::boot in the same process can abort with STATUS_ACCESS_VIOLATION even
       # when every test passes alone; the exact crash point,
