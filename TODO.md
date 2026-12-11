@@ -20,6 +20,8 @@ Use this ledger to decide what may ship. [PRD](PRD.md) defines why each journey 
 
 ### Paused - cross-platform HUD parity
 
+**2026-12-11 native Linux follow-up:** See [the verified subset and return gates](docs/wrap-ups/handoffs/linux-native-hud.md). X11 with picom has a retained witness; GNOME 50.1 and Plasma 6.6.7 have partial direct Wayland results; sway 1.11 has a direct workspace fallback witness and still needs the pinned standalone helper. The entry below records the earlier pause and source milestone.
+
 - **State:** All platform implementations are source-complete and published through Desktop 0.29.5 (`d4191d8`): Windows Iced HUD, X11 adapter, Keyboard control, GNOME extension and publisher, KDE component and publisher/launcher, macOS AppKit panel and the wlroots layer-shell helper. This is not native parity; no target is natively qualified.
 - **Why paused:** Native validation needs hosts this Windows machine does not have: a Linux guest for X11, GNOME, KDE and sway, a Mac for AppKit, and a foreground-capable Windows input desktop for C9. The user deferred those checks and is returning to other tasks.
 - **Resume base:** `main` at `d4191d8`. The authoritative queue, per-workstream gates and evidence are in [Cross-platform HUD parity program](#cross-platform-hud-parity-program). Do not resume from the `feat/hud-parity` lead worktree: it is far behind main and its six local commits are historical W1/W4/W8 candidates already represented by the published line.

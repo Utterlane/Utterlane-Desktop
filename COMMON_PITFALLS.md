@@ -156,3 +156,9 @@ Iced 0.14's keyed column can hand a newly inserted notice the tree state of the 
 - Recreate only from an explicit show. A periodic audit that keeps failing records a visible notice instead of looping through window recreation.
 
 **Verify.** `hud-core` unit tests cover missing, hidden, visible, visible-but-not-top-most and recreation with preserved payload. The ignored Windows private-desktop test creates a real window, clears the band with `HWND_NOTOPMOST`, calls `ensure_hud_visible_on_top`, and asserts `WS_EX_TOPMOST` returns without activation. On a normal desktop, open the HUD, clear its top-most flag with a test harness, then select Show HUD from Home and from the tray and observe it above a normal window. Repeat after a monitor or DPI change and after resume. Linux, macOS, GNOME and KDE still need their native witnesses.
+
+## KDE HUD can be enabled in the installer and still be refused by Desktop
+
+With umask `0002`, the KDE lifecycle CLI can create `installed.json`, `trusted-host.sha256` and `enabled` at `0664`. CLI status checks receipt contents and reports `enabled`; the Desktop launcher also checks file ownership and mode and correctly rejects group- or world-writable files before spawning the helper. Until the installer sets safe permissions itself, run both install and enable in a private shell with `umask 077`. Keep the launcher guard and check the modes of staged package files as well.
+
+Verify with a fresh workspace and a pinned helper on direct Plasma Wayland. Check file mode and ownership, then use workspace **Show HUD** and require a verified child and mapped view. CLI status by itself is insufficient. See the [native Linux HUD handoff](docs/wrap-ups/handoffs/linux-native-hud.md).
