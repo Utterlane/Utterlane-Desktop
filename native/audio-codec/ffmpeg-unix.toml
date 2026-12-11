@@ -1,6 +1,6 @@
 # This is a proposed native build input, not a grant. Keeping approval here
 # prevents a workflow dispatch or tag from admitting a different codec build.
-redistribution_approved = false
+redistribution_approved = true
 platforms = ["linux-x64", "macos-arm64", "macos-x64"]
 
 [ffmpeg]
