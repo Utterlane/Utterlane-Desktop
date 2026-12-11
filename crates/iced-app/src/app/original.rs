@@ -74,8 +74,11 @@ pub(super) async fn open_about_link(link: crate::preferences::AboutLink) -> Resu
     let launched = open_windows(url.as_ref());
     #[cfg(target_os = "linux")]
     let launched = {
-        use ashpd::desktop::open_uri::OpenUriRequest;
-        OpenUriRequest::default()
+        // ashpd 0.11 renamed OpenUriRequest to OpenFileRequest. Its send_uri
+        // request is still the portal's OpenURI method; the return shape is
+        // unchanged, so the link is opened by the same desktop portal.
+        use ashpd::desktop::open_uri::OpenFileRequest;
+        OpenFileRequest::default()
             .send_uri(&url.parse().map_err(|_| "Invalid project link.")?)
             .await
             .and_then(|request| request.response())
