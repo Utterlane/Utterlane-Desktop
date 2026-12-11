@@ -28,6 +28,12 @@ def regular(path):
     return path.is_file() and not path.is_symlink()
 
 
+def write_control_file(path, value, encoding):
+    # The publisher rejects writable-by-others admission files, even in a private directory.
+    with open(path, "x", encoding=encoding, opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
+        stream.write(value)
+
+
 def generation(marker):
     if not regular(marker) or marker.stat().st_size != 32:
         raise ValueError("Invalid enable marker")
@@ -99,9 +105,13 @@ def install(source, component, host_pin):
             shutil.copy2(source / name, staged / name, follow_symlinks=False)
         if hashes(staged) != expected:
             raise ValueError("Staged package changed during installation")
-        (staged / RECEIPT).write_text(json.dumps(expected), encoding="utf-8")
+        if os.name == "posix":
+            # Normalize private copies before publication; an extraction umask must not defeat launcher admission.
+            for name in FILES:
+                (staged / name).chmod(0o700 if name == HOST else 0o600)
+        write_control_file(staged / RECEIPT, json.dumps(expected), "utf-8")
         if host_pin is not None:
-            (staged / HOST_PIN).write_text(host_pin, encoding="ascii")
+            write_control_file(staged / HOST_PIN, host_pin, "ascii")
         staged.rename(component)
 
 
@@ -142,7 +152,7 @@ def change(root, action, source, host_pin):
                 raise ValueError("Enable the component before reloading")
             with tempfile.TemporaryDirectory(prefix=".enable-", dir=root) as scratch:
                 staged = Path(scratch) / ENABLED
-                staged.write_text(uuid.uuid4().hex, encoding="ascii")
+                write_control_file(staged, uuid.uuid4().hex, "ascii")
                 staged.replace(marker)
         elif action == "uninstall":
             known = {*FILES, RECEIPT, ENABLED, HOST_PIN}

@@ -29,7 +29,7 @@ export class Hud {
         this.dot = new St.Widget({layout_manager: new Clutter.FixedLayout(), reactive: true, accessible_name: 'Start recording'});
         this.dotGlyph = new St.Widget({style_class: 'utterlane-dot'});
         this.dot.add_child(this.dotGlyph);
-        this.panel = new St.Widget({layout_manager: new Clutter.FixedLayout()});
+        this.panel = new St.Widget({layout_manager: new Clutter.FixedLayout(), reactive: true});
         this.root.add_child(this.dot);
         this.root.add_child(this.panel);
 
@@ -80,9 +80,14 @@ export class Hud {
             this.toggleScale();
             return Clutter.EVENT_STOP;
         });
-        this.root.connect('enter-event', (_, event) => this.hover(true, event));
-        this.root.connect('leave-event', (_, event) => this.hover(false, event));
-        this.root.connect('key-press-event', (_, event) => this.key(event));
+        // Mutter delivers crossings to reactive actors; the outer layout is not a pointer target.
+        for (const actor of [this.dot, this.panel]) {
+            actor.connect('enter-event', (_, event) => this.hover(true, event));
+            actor.connect('leave-event', (_, event) => this.hover(false, event));
+        }
+        // The nonreactive root is omitted from Clutter's event chain. Route deliberate keyboard presses through the reactive panel before button handlers.
+        this.panel.connect('captured-event', (_, event) => event.type() === Clutter.EventType.KEY_PRESS ?
+            this.key(event) : Clutter.EVENT_PROPAGATE);
         this.signals = [];
         const listeners = [
             [Main.layoutManager, 'monitors-changed', () => this.monitorChanged()],
@@ -140,7 +145,7 @@ export class Hud {
             ctx.setLineCap(1);
             ctx.setLineJoin(1);
             ctx.setSourceRGBA(...(this.state?.theme === 'dark' ? [0.914, 0.937, 0.988, 1] : [0.082, 0.149, 0.247, 1]));
-            ctx.beginPath();
+            ctx.newPath();
             ctx.moveTo(4, 6);
             ctx.lineTo(20, 6);
             ctx.arc(20, 8, 2, -Math.PI / 2, 0);
@@ -323,11 +328,12 @@ export class Hud {
         this.place(this.scaleMenu, 8, row, Math.min(196, width - 16), 28);
         this.meterWidth = meterWidth;
         this.root.show();
-        // The HUD lives in the Shell's chrome group, but another chrome actor can
-        // still be above it. An explicit show, or returning from a hidden state
-        // after a full-screen or monitor transition, raises it above its siblings.
+        // Match addChrome's popup boundary when raising above other ordinary chrome.
         if (!wasVisible || this.raisePending) {
-            this.root.raise_top();
+            const parent = this.root.get_parent();
+            const popups = global.top_window_group;
+            if (parent && popups?.get_parent() === parent)
+                parent.set_child_below_sibling(this.root, popups);
             this.raisePending = false;
         }
         this.enterKeyboard(expanded);
@@ -403,6 +409,8 @@ export class Hud {
         const related = event?.get_related();
         if (!inside && related && this.root.contains(related))
             return Clutter.EVENT_PROPAGATE;
+        if (inside && (this.hovered || this.hoverTimer))
+            return Clutter.EVENT_PROPAGATE;
         this.cancelHoverTimer();
         this.hovered = inside && this.panel.visible;
         if (inside && !this.hovered && this.root.visible && !this.press) {
@@ -435,7 +443,7 @@ export class Hud {
         const [left, top] = hit.get_transformed_position();
         const [w, h] = hit.get_transformed_size();
         this.press = {
-            target, touch, device: event.get_device(), sequence: touch ? event.get_event_sequence() : null,
+            target, touch, device: event.get_source_device(), sequence: touch ? event.get_event_sequence() : null,
             x, y, since: clock(), epoch: this.state.epoch, opcode: live(this.state) ? 'Stop' : 'Record',
             start: {...this.box}, content: this.outputHeight, hit: {x: left, y: top, w, h},
             moved: false, held: target !== 'dot',
@@ -459,7 +467,7 @@ export class Hud {
             return Clutter.EVENT_PROPAGATE;
         const t = event.type();
         const touch = [Clutter.EventType.TOUCH_UPDATE, Clutter.EventType.TOUCH_END, Clutter.EventType.TOUCH_CANCEL].includes(t);
-        if (touch !== press.touch || event.get_device() !== press.device ||
+        if (touch !== press.touch || event.get_source_device() !== press.device ||
             (touch && event.get_event_sequence() !== press.sequence))
             return Clutter.EVENT_PROPAGATE;
         const [x, y] = event.get_coords();
@@ -583,9 +591,13 @@ export class Hud {
             return Clutter.EVENT_STOP;
         }
         if (key === Clutter.KEY_Escape) {
-            if (this.scaleMenu.visible)
+            if (this.scaleMenu.visible) {
+                const focus = global.stage.get_key_focus();
+                // Unmapping a focused menu child clears stage focus and would end the keyboard visit.
+                if (focus && this.scaleMenu.contains(focus))
+                    this.grip.grab_key_focus();
                 this.toggleScale();
-            else {
+            } else {
                 this.leaveKeyboard();
                 this.report();
                 this.requestKeyboardLeave();

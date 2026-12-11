@@ -156,3 +156,33 @@ Iced 0.14's keyed column can hand a newly inserted notice the tree state of the 
 - Recreate only from an explicit show. A periodic audit that keeps failing records a visible notice instead of looping through window recreation.
 
 **Verify.** `hud-core` unit tests cover missing, hidden, visible, visible-but-not-top-most and recreation with preserved payload. The ignored Windows private-desktop test creates a real window, clears the band with `HWND_NOTOPMOST`, calls `ensure_hud_visible_on_top`, and asserts `WS_EX_TOPMOST` returns without activation. On a normal desktop, open the HUD, clear its top-most flag with a test harness, then select Show HUD from Home and from the tray and observe it above a normal window. Repeat after a monitor or DPI change and after resume. Linux, macOS, GNOME and KDE still need their native witnesses.
+
+## KDE HUD can be enabled in the installer and still be refused by Desktop
+
+The original KDE lifecycle CLI created `installed.json`, `trusted-host.sha256` and `enabled` at `0664` under umask `0002`. Copying package file modes also let group-writable payloads survive installation. CLI status could report `enabled` while the Desktop launcher correctly refused them. The installer now writes control files privately and normalizes verified copies inside its private stage before publishing. Keep the launcher guard and the independent host digest; the installer must not rewrite the source package or require a special umask.
+
+Verify with a fresh workspace and a pinned helper on direct Plasma Wayland. Check file mode and ownership, then use workspace **Show HUD** and require a verified child and mapped view. CLI status by itself is insufficient. See the [native Linux HUD handoff](docs/wrap-ups/handoffs/linux-native-hud.md).
+
+## Wayland layer-shell keyboard mode and seat focus are separate
+
+Changing the interactivity enum is a double-buffered request. On direct Plasma 6.6.7 an idle Qt Quick HUD sent `OnDemand` without a surface commit until it timed out. Scheduling a view update exposed the commit and actual `wl_keyboard.enter`. On the same build, committing `None` after Escape still held seat focus; unmapping and showing the passive surface returned the original editor caret. The initial single-click sway 1.11 trace had a committed `OnDemand` request without `wl_keyboard.enter`. Verify the protocol request and commit, actual enter and leave, and an editor marker typed without refocusing. Do not equate any interactivity request or timeout with focus, and keep passive HUD commands independent of explicit keyboard entry.
+
+On the final sway helper, deliberately moving over the HUD meter and clicking after the `OnDemand` commit did yield actual entry, followed by leave on Escape and a saved caret marker. Entry preceded the second button press; do not attribute focus to that click or infer that motion alone is sufficient from the combined gesture. Keep the pointer events in the same trace as the commit and focus events.
+
+A rejected Plasma workspace action can leave the HUD in that same retained-focus state while it reports `inactive`. Correlate the actual command and terminal reply before attributing caret loss to compositor entry or a transport timeout. Reuse the passive remap for the still-active visit on rejection, protecting newer focus requests and rechecking component admission. An accepted workspace action can acquire its own focus; verify that separately with the real publisher. The [native rejection regression](native/kde-hud/TEST_MATRIX.md#rejected-workspace-handoff-regression) uses the existing synthetic publisher for a repeatable rejected reply.
+
+## GNOME stage capture can miss the end of a HUD grip drag
+
+On GNOME Shell 50.1, the HUD's stage handler received an inside release from the same mouse that pressed the grip. During an outside drag it stopped receiving motion and never saw button-up, although the guest mouse device recorded it. The HUD kept reporting held after the pointer moved away. A stage-wide `grab()` restored the pointer events in a synthetic fixture, but the editor missed text typed while the grab was active. A post-release marker alone would have missed that regression.
+
+Check the native button-up, the owning device's stage/actor delivery, the reported held and hover flags, settled collapse and reopen, and editor text typed both during and after the drag. Keep passive gestures free of keyboard grabs, and test the grip separately from the idle dot's hold. See the [native Linux HUD handoff](docs/wrap-ups/handoffs/linux-native-hud.md).
+
+On the same Shell, a grip-local `Clutter.PanGesture` recognized the press and one inside motion, then canceled about 1.8 seconds before physical button-up. The editor's saved marker preceded button-up but followed cancellation. Correlate gesture ownership, native button state, and the saved editor marker: typing during a physical hold does not establish keyboard delivery throughout an active drag. Treat `cancel` as termination and check the settled hover/collapse state separately.
+
+On GNOME 50.1, `global.get_pointer()` returns default-seat coordinates and modifiers without a physical input device or sequence. Even when `BUTTON1_MASK` is available, a seat snapshot is not the owning mouse's release event. Do not treat a transient hover change as lost ownership or replace a missing release with a guessed timeout.
+
+## GNOME focus styling does not prove HUD keyboard traversal
+
+The GNOME 50.1 HUD could report focused and paint the Keyboard button's focus ring while Tab and Escape went unhandled. The button handled Return itself, but Clutter excluded the nonreactive layout root from its event chain, so the HUD's root-level key handler never received those presses. Keep the root nonreactive and route deliberate key presses through the reactive panel's capture phase. Check forward and reverse traversal, a harmless grip action, an Escape leave, and a saved editor marker without refocusing. Check that the ordinary hover and editor typing still work before entering the visit.
+
+On GNOME 50.1, hiding a submenu while one of its controls owns stage focus can trigger the HUD's genuine focus-loss handler. That ended the entire keyboard visit on the first Escape from the focused scale control. Give focus back to the grip before hiding the submenu; retain genuine loss handling elsewhere. To check the order, move focus into the menu before pressing Escape, prove continuing HUD keys with an arrow on the grip, then press Escape again and save a marker at the original editor caret.
