@@ -1,4 +1,4 @@
-# Windows build/test check only. This is not native parity, packaging, signing,
+# Desktop build/test checks only. This is not native parity, packaging, signing,
 # model download, or release acceptance.
 #
 # crates/app/headless runs each test in its own process. A label-worker entry
@@ -141,7 +141,7 @@ jobs:
   # catches those build breaks without replacing or weakening the Windows gates.
   linux-build-check:
     name: Linux compile check
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: "0"
