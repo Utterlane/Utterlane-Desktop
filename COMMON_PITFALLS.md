@@ -180,3 +180,7 @@ Check the native button-up, the owning device's stage/actor delivery, the report
 On the same Shell, a grip-local `Clutter.PanGesture` recognized the press and one inside motion, then canceled about 1.8 seconds before physical button-up. The editor's saved marker preceded button-up but followed cancellation. Correlate gesture ownership, native button state, and the saved editor marker: typing during a physical hold does not establish keyboard delivery throughout an active drag. Treat `cancel` as termination and check the settled hover/collapse state separately.
 
 On GNOME 50.1, `global.get_pointer()` returns default-seat coordinates and modifiers without a physical input device or sequence. Even when `BUTTON1_MASK` is available, a seat snapshot is not the owning mouse's release event. Do not treat a transient hover change as lost ownership or replace a missing release with a guessed timeout.
+
+## GNOME focus styling does not prove HUD keyboard traversal
+
+The GNOME 50.1 HUD could report focused and paint the Keyboard button's focus ring while Tab and Escape went unhandled. The button handled Return itself, but Clutter excluded the nonreactive layout root from its event chain, so the HUD's root-level key handler never received those presses. Keep the root nonreactive and route deliberate key presses through the reactive panel's capture phase. Check forward and reverse traversal, a harmless grip action, an Escape leave, and a saved editor marker without refocusing. Check that the ordinary hover and editor typing still work before entering the visit.
