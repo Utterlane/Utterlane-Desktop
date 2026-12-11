@@ -591,9 +591,13 @@ export class Hud {
             return Clutter.EVENT_STOP;
         }
         if (key === Clutter.KEY_Escape) {
-            if (this.scaleMenu.visible)
+            if (this.scaleMenu.visible) {
+                const focus = global.stage.get_key_focus();
+                // Unmapping a focused menu child clears stage focus and would end the keyboard visit.
+                if (focus && this.scaleMenu.contains(focus))
+                    this.grip.grab_key_focus();
                 this.toggleScale();
-            else {
+            } else {
                 this.leaveKeyboard();
                 this.report();
                 this.requestKeyboardLeave();

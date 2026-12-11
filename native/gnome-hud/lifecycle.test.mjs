@@ -49,7 +49,7 @@ globalThis.gnomeHudTest = {
     extensionProfile() { return profile; },
     Clutter: {
         EVENT_PROPAGATE: false, EVENT_STOP: true, KEY_Left: 1, KEY_Right: 2, KEY_Up: 3, KEY_Down: 4,
-        KEY_Tab: 5, KEY_ISO_Left_Tab: 6, KEY_Escape: 7, ModifierType: {SHIFT_MASK: 1},
+        KEY_Tab: 5, KEY_ISO_Left_Tab: 6, KEY_Escape: 7, KEY_F10: 8, KEY_Menu: 9, ModifierType: {SHIFT_MASK: 1},
         EventType: {BUTTON_RELEASE: 1, MOTION: 2, TOUCH_UPDATE: 3, TOUCH_END: 4, TOUCH_CANCEL: 5, KEY_PRESS: 6},
         FixedLayout: class {},
     },
@@ -235,9 +235,18 @@ delete globalThis.stage;
         constructor(properties = {}) {
             Object.assign(this, {reactive: false, visible: true}, properties);
             this.handlers = new Map();
+            this.children = [];
             this.clutter_text = {set_line_wrap() {}, set_ellipsize() {}};
         }
-        add_child(child) { child.parent = this; }
+        add_child(child) { this.children.push(child); child.parent = this; }
+        get_children() { return this.children; }
+        get visible() { return this.shown; }
+        set visible(value) {
+            this.shown = value;
+            // Clutter clears stage focus when its actor is unmapped with the menu.
+            if (!value && this.contains(global.stage.get_key_focus()))
+                global.stage.set_key_focus(null);
+        }
         connect(signal, callback) { this.handlers.set(signal, callback); }
         contains(actor) { return actor === this || Boolean(actor?.parent && this.contains(actor.parent)); }
         grab_key_focus() { global.stage.set_key_focus(this); }
@@ -252,7 +261,18 @@ delete globalThis.stage;
     Main.layoutManager.addChrome = () => {};
     globalThis.display = {connect() {}};
     let focus = null;
-    globalThis.stage = {connect() {}, get_key_focus: () => focus, set_key_focus: actor => { focus = actor; }};
+    let focusChanged;
+    globalThis.stage = {
+        connect(signal, callback) {
+            if (signal === 'notify::key-focus')
+                focusChanged = callback;
+        },
+        get_key_focus: () => focus,
+        set_key_focus(actor) {
+            focus = actor;
+            focusChanged?.();
+        },
+    };
     const hud = new Hud();
     const commands = [];
     hud.state = {epoch: 11, keyboardWanted: true, keyboardSerial: 23, visible: true};
@@ -278,6 +298,17 @@ delete globalThis.stage;
     assert.equal(focus, hud.keyboardButton);
     assert.equal(dispatch(Clutter.KEY_Tab, Clutter.ModifierType.SHIFT_MASK), true);
     assert.equal(focus, hud.grip);
+    assert.equal(dispatch(Clutter.KEY_F10, Clutter.ModifierType.SHIFT_MASK), true);
+    assert.equal(hud.scaleMenu.visible, true);
+    assert.equal(dispatch(Clutter.KEY_ISO_Left_Tab), true);
+    assert.equal(focus.accessible_name, 'Increase HUD scale');
+    assert.equal(dispatch(Clutter.KEY_Escape), true, 'the first Escape dismisses the scale menu');
+    assert.equal(hud.scaleMenu.visible, false);
+    assert.equal(hud.keyboard, 'focused', 'dismissing a focused scale menu keeps the keyboard visit active');
+    assert.equal(focus, hud.grip);
+    assert.deepEqual(commands, []);
+    assert.equal(dispatch(Clutter.KEY_Tab), true, 'navigation still reaches ordinary HUD controls after dismissal');
+    assert.equal(focus, hud.keyboardButton);
     assert.equal(dispatch(Clutter.KEY_Escape), true, 'Escape leaves an explicit keyboard visit from another control');
     assert.equal(focus, null);
     assert.equal(hud.keyboard, 'inactive');
