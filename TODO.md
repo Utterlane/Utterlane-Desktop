@@ -222,7 +222,7 @@ Next gate: on the user's authorized GNOME Wayland VMs, verify the Shell-owned ex
 
 ### W7 · KDE Plasma HUD component
 
-**State:** Source released in 0.29.3; partial direct Plasma 6.6.7 qualification on the [local follow-up](docs/wrap-ups/handoffs/linux-native-hud.md). Fresh install/enable/Show under `0002` and explicit button entry → Escape → original editor caret passed. Rejected handoff while focused, alternative versions, global shortcut and HUD-relative Recents remain open.
+**State:** Source released in 0.29.3; partial direct Plasma 6.6.7 qualification on the [local follow-up](docs/wrap-ups/handoffs/linux-native-hud.md). Fresh install/enable/Show under `0002`, explicit button entry → Escape → original editor caret, and native focus return following a synthetic Settings rejection passed. A real accepted Settings handoff still opened and focused its own surface. Real-publisher stale and transport-error permutations, alternative versions, global shortcut and HUD-relative Recents remain open.
 
 - [x] Select a Qt Quick QML component with a proposed separate Qt/KDE host. Document the shared W5 state/frame/command endpoint, focus and shortcut boundaries and lifecycle/fallback. Add a QML synthetic rehearsal and a portable test for its presentation and gesture guards. No Desktop integration or dependency changes.
 - [x] Add standalone Qt/LayerShellQt host, W6-compatible state/frame/command client, synthetic native publisher, versioned staged payload and explicit-root lifecycle manager. Keep the synthetic QML tests and verify portable install, enable, reload, disable and uninstall with inert bytes. Apply 115 ms hover; retain the distinct one-second press-and-hold.
