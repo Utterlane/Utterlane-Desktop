@@ -212,8 +212,9 @@ public:
         if (!layer_)
             return 1;
         layer_->setLayer(LayerShellQt::Window::LayerTop);
-        layer_->setAnchors(LayerShellQt::Window::AnchorTop | LayerShellQt::Window::AnchorBottom |
-                           LayerShellQt::Window::AnchorLeft | LayerShellQt::Window::AnchorRight);
+        const auto anchors = LayerShellQt::Window::Anchors{LayerShellQt::Window::AnchorTop}
+            | LayerShellQt::Window::AnchorBottom | LayerShellQt::Window::AnchorLeft | LayerShellQt::Window::AnchorRight;
+        layer_->setAnchors(anchors);
         layer_->setExclusiveZone(0);
         layer_->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
         view_.setInitialProperties({{"host", QVariant::fromValue(static_cast<QObject *>(this))}});
