@@ -301,7 +301,7 @@ public:
             if (action != "enter" && action != "leave")
                 return;
             if (action == "leave")
-                releaseKeyboard("inactive");
+                releaseKeyboard("inactive", true);
             typed = {{"action", action}};
             if (action == "leave")
                 typed.insert("serial", serial_);
@@ -470,12 +470,12 @@ private:
             serial_ = serial;
             keyboardWanted_ = wanted;
             if (!visible || !wanted || newKeyboardRequest)
-                releaseKeyboard("inactive");
+                releaseKeyboard("inactive", visible && !wanted);
             current = *decoded;
             if (visible && wanted && newKeyboardRequest) {
                 if (onDemand_) {
                     keyboard_ = "pending";
-                    layer_->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityOnDemand);
+                    setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityOnDemand);
                     focusTimeout_.start();
                 } else {
                     keyboard_ = "unavailable";
@@ -559,13 +559,26 @@ private:
         }
     }
 
-    void releaseKeyboard(const QString &state) {
+    void setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivity interactivity) {
+        if (!layer_ || layer_->keyboardInteractivity() == interactivity)
+            return;
+        layer_->setKeyboardInteractivity(interactivity);
+        // Layer-shell applies keyboard interactivity at the next surface commit, even while the HUD is idle.
+        view_.update();
+    }
+
+    void releaseKeyboard(const QString &state, bool keepVisible = false) {
         const bool wasFocused = keyboardFocused();
-        const bool changed = keyboard_ != state;
+        const bool remap = keepVisible && wasFocused && view_.isActive();
         keyboard_ = state;
         focusTimeout_.stop();
-        if (layer_ && changed)
-            layer_->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
+        setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
+        if (remap) {
+            // Some compositors retain seat focus after a commit with None. Unmap before showing the passive surface again.
+            view_.hide();
+            view_.show();
+            mapTimeout_.start();
+        }
         if (wasFocused)
             emit keyboardFocusChanged();
         queueReport();
