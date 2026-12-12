@@ -1,0 +1,289 @@
+{
+  "project": "C:\\git\\Utterlane-Desktop\\.git",
+  "inventory": [
+    {
+      "path": "C:\\git\\Utterlane-Desktop\\.worktrees\\hud-always-on-top",
+      "owner_project": "C:\\git\\Utterlane-Desktop\\.git",
+      "level": 1,
+      "disposition": "keep",
+      "mixed_footprint_bytes": 6340272,
+      "verified_evidence_bytes": 12118,
+      "content_class_bytes": {
+        "verified_evidence": 12118,
+        "source": 6328154
+      },
+      "count_in_headline": true,
+      "evidence_manifest": [
+        {
+          "path": "C:\\git\\Utterlane-Desktop\\.worktrees\\hud-always-on-top\\docs\\wrap-ups\\handoffs\\hud-always-on-top.md",
+          "bytes": 12118,
+          "sha256": "c54edbd3f19222b0cf908a862ffc872709384eccf8c3dda9dc73805fe4b3aa2a",
+          "consumer": "Post-merge HUD handoff and test record; merged through PR #4",
+          "surviving_store": "C:\\git\\Utterlane-Desktop\\.worktrees\\hud-always-on-top\\docs\\wrap-ups\\handoffs\\hud-always-on-top.md",
+          "in_footprint": true
+        }
+      ]
+    },
+    {
+      "path": "C:\\git\\Utterlane-Desktop\\.worktrees\\hud-always-on-top\\crates\\platform-actions\\target",
+      "owner_project": "C:\\git\\Utterlane-Desktop\\.git",
+      "level": 1,
+      "disposition": "removed",
+      "mixed_footprint_bytes": 232065126,
+      "verified_evidence_bytes": 0,
+      "content_class_bytes": {
+        "build_output": 232065126
+      },
+      "count_in_headline": false,
+      "evidence_manifest": [
+        {
+          "path": "C:\\git\\Utterlane-Desktop\\.worktrees\\hud-always-on-top\\docs\\wrap-ups\\handoffs\\hud-always-on-top.md",
+          "bytes": 12118,
+          "sha256": "c54edbd3f19222b0cf908a862ffc872709384eccf8c3dda9dc73805fe4b3aa2a",
+          "consumer": "Record of the platform-actions tests that used this target",
+          "surviving_store": "C:\\git\\Utterlane-Desktop\\.worktrees\\hud-always-on-top\\docs\\wrap-ups\\handoffs\\hud-always-on-top.md",
+          "in_footprint": false
+        }
+      ]
+    },
+    {
+      "path": "C:\\git\\Utterlane-Desktop\\.worktrees\\hud-always-on-top\\crates\\hud-core\\target",
+      "owner_project": "C:\\git\\Utterlane-Desktop\\.git",
+      "level": 1,
+      "disposition": "removed",
+      "mixed_footprint_bytes": null,
+      "verified_evidence_bytes": 0,
+      "content_class_bytes": {},
+      "count_in_headline": false,
+      "evidence_manifest": [
+        {
+          "path": "C:\\git\\Utterlane-Desktop\\.worktrees\\hud-always-on-top\\docs\\wrap-ups\\handoffs\\hud-always-on-top.md",
+          "bytes": 12118,
+          "sha256": "c54edbd3f19222b0cf908a862ffc872709384eccf8c3dda9dc73805fe4b3aa2a",
+          "consumer": "Record of the hud-core tests that used this target",
+          "surviving_store": "C:\\git\\Utterlane-Desktop\\.worktrees\\hud-always-on-top\\docs\\wrap-ups\\handoffs\\hud-always-on-top.md",
+          "in_footprint": false
+        }
+      ]
+    },
+    {
+      "path": "C:\\us\\lanes\\668ed28d400992658375ec4a47c0d663b22184632c5fc9252fef4db94874dd35\\42f0d291df1c4efcbd271931ae66af5b",
+      "owner_project": "C:\\git\\Utterlane-Desktop\\.git",
+      "level": 1,
+      "disposition": "removed",
+      "mixed_footprint_bytes": 1863094584,
+      "verified_evidence_bytes": 0,
+      "content_class_bytes": {
+        "build_output": 1863094584
+      },
+      "count_in_headline": true,
+      "evidence_manifest": [
+        {
+          "path": "C:\\us\\lanes\\668ed28d400992658375ec4a47c0d663b22184632c5fc9252fef4db94874dd35\\42f0d291df1c4efcbd271931ae66af5b.json",
+          "bytes": 2491,
+          "sha256": "bbd8eb7d6cc6a734f51a499952e777a87029fc1a7de0645cf2dfcde6e7da24ca",
+          "consumer": "Cargo batch record for the iced-app HUD test build; closed clean",
+          "surviving_store": "C:\\us\\lanes\\668ed28d400992658375ec4a47c0d663b22184632c5fc9252fef4db94874dd35\\42f0d291df1c4efcbd271931ae66af5b.json",
+          "in_footprint": false
+        },
+        {
+          "path": "C:\\git\\Utterlane-Desktop\\.worktrees\\hud-always-on-top\\docs\\wrap-ups\\handoffs\\hud-always-on-top.md",
+          "bytes": 12118,
+          "sha256": "c54edbd3f19222b0cf908a862ffc872709384eccf8c3dda9dc73805fe4b3aa2a",
+          "consumer": "Passing HUD test record after the work-area fix",
+          "surviving_store": "C:\\git\\Utterlane-Desktop\\.worktrees\\hud-always-on-top\\docs\\wrap-ups\\handoffs\\hud-always-on-top.md",
+          "in_footprint": false
+        }
+      ]
+    },
+    {
+      "path": "C:\\us\\lanes\\0c99c149b70d7bb13c19985e4966fae9b74daabf53292180ddafa0c3c37acf09\\2e5e4b87df6a4a9594d40be2f3406e62",
+      "owner_project": "C:\\git\\Utterlane-Desktop\\.git",
+      "level": 1,
+      "disposition": "removed",
+      "mixed_footprint_bytes": null,
+      "verified_evidence_bytes": 0,
+      "content_class_bytes": {},
+      "count_in_headline": false,
+      "evidence_manifest": [
+        {
+          "path": "C:\\us\\lanes\\0c99c149b70d7bb13c19985e4966fae9b74daabf53292180ddafa0c3c37acf09\\2e5e4b87df6a4a9594d40be2f3406e62.json",
+          "bytes": 2322,
+          "sha256": "9e8cdfac4a52377322f92b8009131738fa52a47ec8b014a195d8a7beafc58f15",
+          "consumer": "Cargo check batch record; exit 0; exact logical target bytes were not recorded before close",
+          "surviving_store": "C:\\us\\lanes\\0c99c149b70d7bb13c19985e4966fae9b74daabf53292180ddafa0c3c37acf09\\2e5e4b87df6a4a9594d40be2f3406e62.json",
+          "in_footprint": false
+        }
+      ]
+    },
+    {
+      "path": "C:\\us\\lanes\\0960606ccef35dd7804655df20e5b9073f6b3e524367a703bf04fcb5c3d06743\\5877fbd4a56142f7803f3c8bf5e0e547",
+      "owner_project": "C:\\git\\Utterlane-Desktop\\.git",
+      "level": 1,
+      "disposition": "removed",
+      "mixed_footprint_bytes": null,
+      "verified_evidence_bytes": 0,
+      "content_class_bytes": {},
+      "count_in_headline": false,
+      "evidence_manifest": [
+        {
+          "path": "C:\\us\\lanes\\0960606ccef35dd7804655df20e5b9073f6b3e524367a703bf04fcb5c3d06743\\5877fbd4a56142f7803f3c8bf5e0e547.json",
+          "bytes": 2320,
+          "sha256": "a0f4cbdc3a52b2a4ad47efd9c39cfc72d6943e74ccebaed42acc33557a87f67e",
+          "consumer": "Failed first app test build record; superseded by 42f0 after the work-area fix",
+          "surviving_store": "C:\\us\\lanes\\0960606ccef35dd7804655df20e5b9073f6b3e524367a703bf04fcb5c3d06743\\5877fbd4a56142f7803f3c8bf5e0e547.json",
+          "in_footprint": false
+        }
+      ]
+    },
+    {
+      "path": "C:\\us",
+      "owner_project": "C:\\git\\Utterlane-Desktop\\.git",
+      "level": 2,
+      "disposition": "keep",
+      "mixed_footprint_bytes": 7247,
+      "verified_evidence_bytes": 7133,
+      "content_class_bytes": {
+        "verified_evidence": 7133,
+        "documents": 114
+      },
+      "count_in_headline": true,
+      "evidence_manifest": [
+        {
+          "path": "C:\\us\\lanes\\668ed28d400992658375ec4a47c0d663b22184632c5fc9252fef4db94874dd35\\42f0d291df1c4efcbd271931ae66af5b.json",
+          "bytes": 2491,
+          "sha256": "bbd8eb7d6cc6a734f51a499952e777a87029fc1a7de0645cf2dfcde6e7da24ca",
+          "consumer": "HUD test build receipt",
+          "surviving_store": "C:\\us\\lanes\\668ed28d400992658375ec4a47c0d663b22184632c5fc9252fef4db94874dd35\\42f0d291df1c4efcbd271931ae66af5b.json",
+          "in_footprint": true
+        },
+        {
+          "path": "C:\\us\\lanes\\0c99c149b70d7bb13c19985e4966fae9b74daabf53292180ddafa0c3c37acf09\\2e5e4b87df6a4a9594d40be2f3406e62.json",
+          "bytes": 2322,
+          "sha256": "9e8cdfac4a52377322f92b8009131738fa52a47ec8b014a195d8a7beafc58f15",
+          "consumer": "HUD compile check receipt",
+          "surviving_store": "C:\\us\\lanes\\0c99c149b70d7bb13c19985e4966fae9b74daabf53292180ddafa0c3c37acf09\\2e5e4b87df6a4a9594d40be2f3406e62.json",
+          "in_footprint": true
+        },
+        {
+          "path": "C:\\us\\lanes\\0960606ccef35dd7804655df20e5b9073f6b3e524367a703bf04fcb5c3d06743\\5877fbd4a56142f7803f3c8bf5e0e547.json",
+          "bytes": 2320,
+          "sha256": "a0f4cbdc3a52b2a4ad47efd9c39cfc72d6943e74ccebaed42acc33557a87f67e",
+          "consumer": "Superseded first test build receipt",
+          "surviving_store": "C:\\us\\lanes\\0960606ccef35dd7804655df20e5b9073f6b3e524367a703bf04fcb5c3d06743\\5877fbd4a56142f7803f3c8bf5e0e547.json",
+          "in_footprint": true
+        }
+      ]
+    },
+    {
+      "path": "C:\\utl-scratch",
+      "owner_project": "C:\\git\\Utterlane-Desktop\\.git",
+      "level": 2,
+      "disposition": "conditional",
+      "mixed_footprint_bytes": 6308290480,
+      "verified_evidence_bytes": 14370,
+      "content_class_bytes": {
+        "build_output": 6308276110,
+        "verified_evidence": 14370
+      },
+      "count_in_headline": true,
+      "evidence_manifest": [
+        {
+          "path": "C:\\utl-scratch\\lanes\\05cf318e3fcda56ca0f36f6b53018c69a58221e1a54838360355ca08babf21be\\214e7eb543dd466d87e01f399a3bc998.json",
+          "bytes": 2417,
+          "sha256": "c94fac743028010955e7656cdcacdc2b4019db98220318be2b35cd1be9d39805",
+          "consumer": "Closed batch record, no target",
+          "surviving_store": "C:\\utl-scratch\\lanes\\05cf318e3fcda56ca0f36f6b53018c69a58221e1a54838360355ca08babf21be\\214e7eb543dd466d87e01f399a3bc998.json",
+          "in_footprint": true
+        },
+        {
+          "path": "C:\\utl-scratch\\lanes\\50e3525d0477124e6c75908b3f86cbd0d9404aee08aeafa28c4fa73eba391808\\24ec8247f45b4c7c88a2c13d81075118.json",
+          "bytes": 2407,
+          "sha256": "12a5b069a2f582a90cfc683d6725ede428641ffa694c0c214964f40226a732e3",
+          "consumer": "Open batch owned by the core-test-gating task; do not retire from this merge",
+          "surviving_store": "C:\\utl-scratch\\lanes\\50e3525d0477124e6c75908b3f86cbd0d9404aee08aeafa28c4fa73eba391808\\24ec8247f45b4c7c88a2c13d81075118.json",
+          "in_footprint": true
+        },
+        {
+          "path": "C:\\utl-scratch\\lanes\\54c799b7aca1a41fc2761563d3dfe2ea00b758cb9c05ab353b584fe4e155821a\\f3554f4fa4364e4d8c82274d660f7ad4.json",
+          "bytes": 2352,
+          "sha256": "044417bef917d64fc8eb90fa1e27c05e04a29de3e83ae52165e356a6010115d5",
+          "consumer": "Retained app/headless verification target; owner maintainer; review 2026-12-16",
+          "surviving_store": "C:\\utl-scratch\\lanes\\54c799b7aca1a41fc2761563d3dfe2ea00b758cb9c05ab353b584fe4e155821a\\f3554f4fa4364e4d8c82274d660f7ad4.json",
+          "in_footprint": true
+        },
+        {
+          "path": "C:\\utl-scratch\\lanes\\6071290535d7c16e45c475398feeea5af92aec58ea20d2b37deec488a1aff4ba\\ed9ac592e87e4d7f8e79440d42e07f17.json",
+          "bytes": 2408,
+          "sha256": "8cb710a141a3b86d69fef2f50d995f0ac740cf8296446567d635b5f2d45c033d",
+          "consumer": "Closed batch record, no target",
+          "surviving_store": "C:\\utl-scratch\\lanes\\6071290535d7c16e45c475398feeea5af92aec58ea20d2b37deec488a1aff4ba\\ed9ac592e87e4d7f8e79440d42e07f17.json",
+          "in_footprint": true
+        },
+        {
+          "path": "C:\\utl-scratch\\lanes\\6e996b6a317e1d992fe17fb3c2a55b8c774da544ac3d653b13c5bcdfd95e5440\\123ca145bc134454b20291ee9966d5bf.json",
+          "bytes": 2380,
+          "sha256": "ac7550cd8908cee2f6b159266d169566e763314cdaf1df32881571a0e1a5b1ef",
+          "consumer": "Retained app/headless test-list target; owner maintainer; review 2026-12-16",
+          "surviving_store": "C:\\utl-scratch\\lanes\\6e996b6a317e1d992fe17fb3c2a55b8c774da544ac3d653b13c5bcdfd95e5440\\123ca145bc134454b20291ee9966d5bf.json",
+          "in_footprint": true
+        },
+        {
+          "path": "C:\\utl-scratch\\lanes\\ef51fc007f4408a93166575e3558c1939b258aa7e2ec83efd07f83e89917bd5d\\b9fba02361c74a759a07c8010e538338.json",
+          "bytes": 2406,
+          "sha256": "3046534c9ab02a897e16850d472c1f0ea90be796b11335b088ca247166120403",
+          "consumer": "Open batch owned by the core-test-gating task; do not retire from this merge",
+          "surviving_store": "C:\\utl-scratch\\lanes\\ef51fc007f4408a93166575e3558c1939b258aa7e2ec83efd07f83e89917bd5d\\b9fba02361c74a759a07c8010e538338.json",
+          "in_footprint": true
+        }
+      ]
+    }
+  ],
+  "peer_referrals": [
+    {
+      "owner_project": "unknown",
+      "path": "C:\\uci",
+      "approximate_size": "6.51 GiB",
+      "obvious_type": "scratch/store root, owner not verified"
+    },
+    {
+      "owner_project": "unknown",
+      "path": "C:\\local",
+      "approximate_size": "1.70 GiB",
+      "obvious_type": "local scratch tree, owner not verified"
+    },
+    {
+      "owner_project": "unknown",
+      "path": "C:\\ub",
+      "approximate_size": "1.51 GiB",
+      "obvious_type": "build scratch, owner not verified"
+    },
+    {
+      "owner_project": "unknown",
+      "path": "C:\\Users\\33632\\AppData\\Local\\Temp\\opencode\\joli-mrt2-aap-step3-01",
+      "approximate_size": "13.98 GiB",
+      "obvious_type": "Joli project test workspace"
+    },
+    {
+      "owner_project": "unknown",
+      "path": "C:\\Users\\33632\\AppData\\Local\\Temp\\opencode\\mrt2-n52-return",
+      "approximate_size": "4.91 GiB",
+      "obvious_type": "Joli/MRT test workspace"
+    },
+    {
+      "owner_project": "unknown",
+      "path": "C:\\Users\\33632\\AppData\\Local\\Temp\\opencode\\neural-geometry-t08-04",
+      "approximate_size": "1.95 GiB",
+      "obvious_type": "neural geometry test workspace"
+    }
+  ],
+  "content_class_table": {
+    "verified_evidence": 33621,
+    "build_output": 8171370694,
+    "dependency_cache": 0,
+    "logs": 0,
+    "documents": 114,
+    "source": 6328154,
+    "unknown": 0
+  }
+}

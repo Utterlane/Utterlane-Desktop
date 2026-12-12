@@ -18,7 +18,7 @@ Implemented on `feat/ffmpeg-lgpl-release`, created from Desktop `main` at `dec33
 | P6 real package | Accepted 0.30.0 exe, worker, DLLs, witness CrispASR | Manifest, ZIP and verify-only | 29 files, 176.8 MiB; ZIP 77,067,143 bytes; SHA-256 `bc1f792d49fc42425da179c7c490af45e6ac09d088e7b2774db00f98a1e6a256`; verify-only passed | pass |
 | P7 GUI release | Launch, sign, install, upload | Signed release | Not run; separate release gates | not run |
 
-Package: `C:\Users\33632\AppData\Local\Temp\opencode\utterlane-release-0.30.0-lgpl-20261207\Utterlane-Desktop-0.30.0-windows-x64` (volatile temp; move to an authorized release store before cleanup).
+Package: `%LOCALAPPDATA%\Temp\opencode\utterlane-release-0.30.0-lgpl-20261207\Utterlane-Desktop-0.30.0-windows-x64` (volatile temp; move to an authorized release store before cleanup).
 
 The packaged application hash matches the accepted receipt: 27,802,624 bytes, SHA-256 `aecd007be46962ce56bd905123e373e06e29610eba8c92bcd508661c70c1b606`. The manifest records `source_commit 53a8710`, `version 0.30.0` and `source_dirty false`.
 

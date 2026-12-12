@@ -1,4 +1,5 @@
 use super::PointerAnchor;
+use crate::Activation;
 use std::io;
 use x11rb::{
     connection::Connection,
@@ -12,7 +13,10 @@ type Rect = (i32, i32, i32, i32);
 
 mod hud;
 #[cfg(target_os = "linux")]
-pub use hud::{HudKeyboardFocus, begin_hud_keyboard_control, configure_hud, show_hud};
+pub use hud::{
+    HudKeyboardFocus, begin_hud_keyboard_control, configure_hud, ensure_hud_visible_on_top,
+    hud_presence, show_hud,
+};
 mod shortcuts;
 #[cfg(target_os = "linux")]
 pub use shortcuts::PlatformActions;

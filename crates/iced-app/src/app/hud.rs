@@ -43,7 +43,12 @@ const GRIP: &str = "floating-controls-grip";
 const KEYBOARD: &str = "floating-controls-keyboard";
 const SCALE_UP: &str = "floating-controls-scale-up";
 const SCALE_DOWN: &str = "floating-controls-scale-down";
-const SCALE_MENU_HEIGHT: f32 = 68.;
+pub(super) const MESSAGE_ID: &str = "floating-controls-message";
+pub(super) const SCALE_MENU_HEIGHT: f32 = 68.;
+/// Seed heights for the inline message menu; its measured output refines them.
+pub(super) const MESSAGE_MENU_HEIGHT: f32 = 56.;
+pub(super) const MESSAGE_MENU_ERROR_HEIGHT: f32 = 96.;
+pub(super) const MESSAGE_MENU_COPIED_HEIGHT: f32 = 40.;
 pub(super) const FOCUS_SCOPE: &str = "floating-controls-scope";
 pub(super) const SETTINGS_ID: &str = "floating-controls-settings";
 pub(super) const RECORD_ID: &str = "floating-controls-record";
@@ -76,8 +81,10 @@ pub(crate) enum Event {
     Mode(&'static str),
     ToggleScaleMenu(bool),
     DismissScaleMenu,
+    /// Close both HUD menus without disturbing capture or placement.
+    DismissMenus,
     StepScale(bool),
-    Area(Option<Rectangle>),
+    Area(Option<Rectangle>, bool),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -116,9 +123,9 @@ pub(super) struct State {
     linger_until: Instant,
     next_area: Instant,
     querying: bool,
-    output: f32,
+    pub(super) output: f32,
     modes: bool,
-    scale_menu: bool,
+    pub(super) scale_menu: bool,
     finishing: bool,
 }
 
@@ -156,24 +163,38 @@ impl Default for State {
 
 impl State {
     pub(super) fn reopen(&mut self) {
-        // Retain only the user's placement and mode-specific sizes across window lifetimes.
-        let (anchor, bars, finishing) = (self.anchor, self.bars, self.finishing);
+        // Retain the user's placement, mode-specific sizes, expansion intent and
+        // in-flight finishing state across a window recreation. The live caption,
+        // meter and take are projected by the app onto the new surface.
+        let anchor = self.anchor;
+        let area = self.area;
+        let bars = self.bars;
+        let finishing = self.finishing;
+        let force_expand = self.force_expand;
+        let linger_until = self.linger_until;
         *self = Self {
             anchor,
+            area,
             bars,
             finishing,
-            linger_until: Instant::now() + Duration::from_millis(1800),
+            force_expand,
+            linger_until: linger_until.max(Instant::now() + Duration::from_millis(1800)),
             ..Self::default()
         };
+    }
+    pub(super) fn keyboard_controlled(&self) -> bool {
+        self.keyboard || self.keyboard_visit.is_some()
     }
     pub(super) fn catalog(&mut self, queue: &[super::Row]) {
         self.finishing = queue.iter().any(|(id, _, stage)| {
             id.starts_with("take-") && matches!(stage.as_str(), "Transcribing locally" | "Queued")
         });
     }
-    pub(super) fn initial_window(&self, lecture: bool, scale: f32) -> (Size, window::Position) {
-        let f = self.frame(lecture, scale, 0., false);
-        let position = if self.area.is_some() && self.anchor.is_some() {
+    pub(super) fn initial_window(&self, lecture: bool, scale: f32, output: f32) -> (Size, window::Position) {
+        let f = self.frame(lecture, scale, output, false);
+        // An anchor is already a user-chosen screen point. The work area is only
+        // needed for clamping, not for deciding whether a specific position exists.
+        let position = if self.anchor.is_some() {
             window::Position::Specific(f.rect.position())
         } else {
             window::Position::Default
@@ -299,6 +320,17 @@ impl App {
     }
 
     pub(super) fn hud_poll_period(&self) -> Option<Duration> {
+        #[cfg(target_os = "macos")]
+        if self
+            .mac_hud
+            .as_ref()
+            .is_some_and(super::mac_hud::FloatingPanel::intended_visible)
+        {
+            // The AppKit panel has no Iced window id and its snapshot is event
+            // driven. Keep one bounded tick so the panel's own level audit runs
+            // while an idle HUD is intended to be visible.
+            return Some(Duration::from_secs(3));
+        }
         if self.hud.is_none() || !self.hud_state.ready {
             return None;
         }
@@ -337,7 +369,7 @@ impl App {
             .map_or_else(|| self.prefs.hud_scale(), |f| f.scale)
     }
 
-    fn hud_has_output(&self) -> bool {
+    pub(super) fn hud_has_output(&self) -> bool {
         self.workspace.discard_warning.is_some()
             || self.hud_caption().is_some()
             || (self.workspace.active && !self.caption_status.is_empty())
@@ -346,9 +378,28 @@ impl App {
             || self.reminder.is_some()
             || !self.overlaps.is_empty()
             || self.hud_state.modes
+            || self.hud_message_menu().is_some()
     }
 
-    fn hud_caption(&self) -> Option<&str> {
+    pub(super) fn hud_message_menu(&self) -> Option<&super::MessageMenu> {
+        self.message_menu
+            .as_ref()
+            .filter(|menu| menu.surface == super::MenuSurface::Hud)
+    }
+
+    pub(super) fn hud_message_menu_height(&self) -> f32 {
+        self.hud_message_menu().map_or(0., |menu| {
+            if menu.copied {
+                MESSAGE_MENU_COPIED_HEIGHT
+            } else if menu.error.is_some() {
+                MESSAGE_MENU_ERROR_HEIGHT
+            } else {
+                MESSAGE_MENU_HEIGHT
+            }
+        })
+    }
+
+    pub(super) fn hud_caption(&self) -> Option<&str> {
         let caption = match self.hud_finishing.visible(self.workspace.can_stop) {
             Some(take) => take.caption.as_str(),
             None if self.workspace.active => self.caption.as_str(),
@@ -379,6 +430,7 @@ impl App {
         if self.hud_state.scale_menu {
             output += SCALE_MENU_HEIGHT;
         }
+        output += self.hud_message_menu_height();
         let pref = self.prefs.hud_scale();
         if self.workspace.can_stop {
             self.hud_state.modes = false;
@@ -389,7 +441,8 @@ impl App {
             || self.reminder.is_some()
             || !self.overlaps.is_empty()
             || self.hud_state.modes
-            || self.hud_state.scale_menu;
+            || self.hud_state.scale_menu
+            || self.hud_message_menu().is_some();
         let s = &mut self.hud_state;
         let mut tasks = Vec::new();
         #[cfg(windows)]
@@ -422,7 +475,7 @@ impl App {
             s.next_area = now + Duration::from_secs(3);
             tasks.push(
                 window::run(id, |w| {
-                    platform_actions::hud_work_area(w)
+                    let area = platform_actions::hud_work_area(w)
                         .ok()
                         .filter(|a| a.iter().all(|n| n.is_finite()) && a[2] > 0. && a[3] > 0.)
                         .map(|[x, y, width, height]| Rectangle {
@@ -430,9 +483,27 @@ impl App {
                             y,
                             width,
                             height,
-                        })
+                        });
+                    // Audit the top-most band on the existing three-second monitor
+                    // poll. A read is cheap and a write happens only after an actual
+                    // loss; this catches resume, monitor hotplug and shell restarts
+                    // without a separate timer or a tight loop. A refusal is retried
+                    // on the next poll; two consecutive losses make the next
+                    // explicit Show recreate the surface.
+                    let on_top = match platform_actions::hud_presence(w) {
+                        Ok(platform_actions::HudPresence::Visible(platform_actions::HudTopMost::Asserted))
+                        | Ok(platform_actions::HudPresence::Visible(platform_actions::HudTopMost::Unknown)) => true,
+                        Ok(platform_actions::HudPresence::Hidden)
+                        | Ok(platform_actions::HudPresence::Visible(_))
+                        | Ok(platform_actions::HudPresence::Missing) => {
+                            let _ = platform_actions::ensure_hud_visible_on_top(w);
+                            false
+                        }
+                        Err(_) => false,
+                    };
+                    (area, on_top)
                 })
-                .map(move |area| Message::HudEvent(id, Event::Area(area))),
+                .map(move |(area, on_top)| Message::HudEvent(id, Event::Area(area, on_top))),
             );
         }
         // A monitor query can finish after the whole reveal. Advance an in-flight transition on the last known geometry and clamp again on reply.
@@ -518,6 +589,9 @@ impl App {
                         s.linger_until = s.linger_until.max(now + GRACE);
                     }
                     s.scale_menu = false;
+                    if self.message_menu.as_ref().is_some_and(|menu| menu.surface == super::MenuSurface::Hud) {
+                        self.message_menu = None;
+                    }
                 }
             }
             Event::Keyboard(focused) => {
@@ -541,9 +615,21 @@ impl App {
                 }
                 s.focus_grip_when_open = true;
             }
-            Event::Area(area) => {
+            Event::Area(area, on_top) => {
                 s.querying = false;
                 s.area = area;
+                if on_top {
+                    self.hud_top_most_failures = 0;
+                    self.hud_top_most_lost = false;
+                } else {
+                    self.hud_top_most_failures =
+                        self.hud_top_most_failures.saturating_add(1);
+                    if self.hud_top_most_failures >= 2 {
+                        // Keep the live surface and take for an explicit Show;
+                        // that click is the evidence needed to recreate it once.
+                        self.hud_top_most_lost = true;
+                    }
+                }
             }
             Event::Moved(pos) => {
                 let actual = Point::new(pos.x * s.scale(), pos.y * s.scale());
@@ -623,6 +709,9 @@ impl App {
             Event::StartMove | Event::StartResize(_) => {
                 s.keyboard = false;
                 s.scale_menu = false;
+                if self.message_menu.as_ref().is_some_and(|menu| menu.surface == super::MenuSurface::Hud) {
+                    self.message_menu = None;
+                }
                 s.gesture_last = now;
                 if let Event::StartResize(dir) = event {
                     s.gesture = Some(Gesture::Resize);
@@ -650,12 +739,18 @@ impl App {
             }
             Event::ToggleModes => {
                 s.scale_menu = false;
+                if self.message_menu.as_ref().is_some_and(|menu| menu.surface == super::MenuSurface::Hud) {
+                    self.message_menu = None;
+                }
                 if !self.workspace.can_stop {
                     s.modes = !s.modes;
                 }
             }
             Event::Mode(mode) => {
                 s.modes = false;
+                if self.message_menu.as_ref().is_some_and(|menu| menu.surface == super::MenuSurface::Hud) {
+                    self.message_menu = None;
+                }
                 if !self.workspace.can_stop {
                     return self.workspace_action(super::Action::Mode(mode.into()));
                 }
@@ -663,6 +758,9 @@ impl App {
             Event::ToggleScaleMenu(keyboard) => {
                 s.scale_menu = !s.scale_menu;
                 s.modes = false;
+                if self.message_menu.as_ref().is_some_and(|menu| menu.surface == super::MenuSurface::Hud) {
+                    self.message_menu = None;
+                }
                 if keyboard {
                     let target = if !s.scale_menu {
                         GRIP
@@ -676,6 +774,12 @@ impl App {
             }
             Event::DismissScaleMenu => {
                 s.scale_menu = false;
+            }
+            Event::DismissMenus => {
+                s.scale_menu = false;
+                if self.message_menu.as_ref().is_some_and(|menu| menu.surface == super::MenuSurface::Hud) {
+                    self.message_menu = None;
+                }
             }
             Event::StepScale(increase) => {
                 if !s.scale_menu {
@@ -693,7 +797,27 @@ impl App {
                 };
             }
         }
-        self.sync_hud()
+        let ensure = if matches!(
+            event,
+            Event::Show | Event::CaptureReveal | Event::Reveal
+        ) {
+            Self::ensure_hud_top_most(id)
+        } else {
+            Task::none()
+        };
+        self.sync_hud().chain(ensure)
+    }
+
+    /// Ask the desktop to put an existing HUD in front. The platform adapter
+    /// reports when it cannot re-assert and the app must recreate the window.
+    fn ensure_hud_top_most(id: window::Id) -> Task<Message> {
+        #[cfg(any(windows, target_os = "linux"))]
+        return window::run(id, |w| {
+            platform_actions::ensure_hud_visible_on_top(w).map_err(|error| error.to_string())
+        })
+        .map(move |result| Message::HudEnsure(id, result));
+        #[cfg(not(any(windows, target_os = "linux")))]
+        return Task::none();
     }
 
     pub(super) fn hud_resized(&mut self, size: Size) {

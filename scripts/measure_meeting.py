@@ -155,12 +155,19 @@ def main():
     mode.add_argument("--quiet-watch", type=Path, help="existing Phase 1 runner that provides HostWatch and gate")
     parser.add_argument("--threads", type=int, choices=(2, 4, 6, 8), default=4)
     parser.add_argument("--pairs", type=int, default=1)
+    # A package carries one complete engine per CPU tier. Measurements must name
+    # the tier they describe: the generic baseline in crispasr/ is deliberately
+    # the slowest, and a receipt that does not say which engine ran is misleading.
+    parser.add_argument("--engine-tier", choices=("baseline", "avx2", "avx512"), default="baseline",
+                        help="engine directory to measure (default: the generic baseline in crispasr/)")
     args = parser.parse_args()
     if args.pairs < 1 or (args.smoke and args.pairs != 1):
         parser.error("use a positive pair count, exactly one for smoke")
     exe, fixture, speech, speakers = (path.resolve(strict=True) for path in
                                      (args.exe, args.fixture, args.speech_model, args.speaker_model))
     bundle = exe.parent / "crispasr"
+    if args.engine_tier != "baseline":
+        bundle = bundle / args.engine_tier
     command = [str(exe), "--ignored", "--exact", "measure_live_meeting_pair", "--test-threads=1", "--nocapture"]
     hashes = {str(path): sha256(path) for path in (exe, fixture, speech, speakers, *sorted(bundle.iterdir()))
               if path.is_file()}
@@ -178,6 +185,7 @@ def main():
         "cpu": platform.processor(), "logical_cpus": psutil.cpu_count(),
         "ram_bytes": psutil.virtual_memory().total,
         "python": platform.python_version(), "psutil": psutil.__version__,
+        "engine_tier": args.engine_tier,
         "sha256": hashes, "command": command, "trials": [], "host_events": [],
     }
     common = {key: value for key, value in os.environ.items()

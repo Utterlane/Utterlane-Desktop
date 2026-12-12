@@ -25,7 +25,7 @@ export const STATE_TYPES = {
     instance: 's', revision: 't', epoch: 't', take: 't', generation: 't', mode: 's',
     visible: 'b', collapse: 'b', theme: 's', scale: 'u', capture: 's', status: 's',
     elapsed: 'u', caption: 's', speaker: 's', warning: 's', recognition: 's', progressKind: 's',
-    fraction: 'd', eta: 'u', keyboardWanted: 'b', keyboardSerial: 't',
+    fraction: 'd', eta: 'u', keyboardWanted: 'b', keyboardSerial: 't', raise: 't',
 };
 export const FRAME_TYPES = {
     generation: 't', sequence: 't', meterSequence: 't', levels: 'ad', reveal: 'd', stripePhase: 'd',
@@ -54,6 +54,7 @@ export class Presentation {
             !['unavailable', 'estimating', 'measured', 'finishing'].includes(next.progressKind) ||
             !['light', 'dark'].includes(next.theme) || !SCALES.includes(next.scale) ||
             ![next.visible, next.collapse, next.keyboardWanted].every(value => typeof value === 'boolean') ||
+            (next.raise !== undefined && !isCounter(next.raise)) ||
             !text(next.mode, 32) || !text(next.status, 160) ||
             (next.recognition !== undefined && !text(next.recognition, 32)) ||
             !['caption', 'speaker', 'warning'].every(key => next[key] === undefined || text(next[key], 512)) ||
@@ -63,7 +64,7 @@ export class Presentation {
         const current = this.state;
         if (current && (next.instance !== current.instance || next.revision <= current.revision ||
             next.epoch < current.epoch || next.generation < current.generation ||
-            next.keyboardSerial < current.keyboardSerial))
+            next.keyboardSerial < current.keyboardSerial || (next.raise ?? 0) < (current.raise ?? 0)))
             return false;
         if (next.generation !== current?.generation || !next.visible)
             this.frame = null;

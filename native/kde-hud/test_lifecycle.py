@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -30,10 +31,10 @@ class LifecycleTest(unittest.TestCase):
             (self.package / "utterlane-kde-hud").chmod(0o700)
         shutil.copyfile(HERE / "manifest.json", self.package / "manifest.json")
 
-    def cli(self, *args, success=True):
+    def cli(self, *args, success=True, umask=-1):
         result = subprocess.run(
             [sys.executable, "-B", str(HERE / "lifecycle.py"), "--root", str(self.root), *args],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, umask=umask,
         )
         self.assertEqual(result.returncode, 0 if success else 1, result.stderr)
         return result.stdout.strip()
@@ -125,6 +126,34 @@ class LifecycleTest(unittest.TestCase):
         self.cli("disable")
         self.cli("uninstall")
         self.assertEqual(self.status()["state"], "absent")
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file modes")
+    def test_paired_control_files_are_private_under_permissive_umask(self):
+        digest = hashlib.sha256(b"synthetic component bytes").hexdigest()
+        self.cli("install", str(self.package), "--host-sha256", digest, umask=0o002)
+        component = Path(self.status()["host"]).parent
+        self.cli("enable", umask=0o002)
+        for name in ("installed.json", "trusted-host.sha256", "enabled"):
+            self.assertEqual(stat.S_IMODE((component / name).stat().st_mode), 0o600, name)
+        self.cli("reload", umask=0o002)
+        self.assertEqual(stat.S_IMODE((component / "enabled").stat().st_mode), 0o600)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file modes")
+    def test_installed_payload_is_not_writable_by_others(self):
+        source_modes = {"Surface.qml": 0o664, "utterlane-kde-hud": 0o775}
+        for name, mode in source_modes.items():
+            (self.package / name).chmod(mode)
+        digest = hashlib.sha256(b"synthetic component bytes").hexdigest()
+        self.cli("install", str(self.package), "--host-sha256", digest, umask=0o002)
+        self.cli("enable", umask=0o002)
+        installed = self.status()
+        self.assertEqual(installed["state"], "enabled")
+        component = Path(installed["host"]).parent
+        self.assertEqual(stat.S_IMODE((component / "Surface.qml").stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((component / "utterlane-kde-hud").stat().st_mode), 0o700)
+        for name, mode in source_modes.items():
+            self.assertEqual(stat.S_IMODE((self.package / name).stat().st_mode), mode)
+            self.assertEqual((component / name).read_bytes(), (self.package / name).read_bytes())
 
 
 if __name__ == "__main__":

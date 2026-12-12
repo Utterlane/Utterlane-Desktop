@@ -4,6 +4,12 @@
 The application and the bundled speech engine discover their helpers by exact filename beside the executable, not through PATH or an installer registry. A release folder is therefore only useful when every one of those files exists at the exact relative path the code expects. This script refuses to write a package until the complete input set is present, records byte sizes and SHA-256 digests in manifest.json, optionally writes a ZIP archive, and can verify an assembled folder without modifying it.
 
 The four FFmpeg DLLs are required because the pinned Windows FFmpeg SDK is a shared build: utterlane-audio-codec.exe cannot start without its matching avcodec, avformat, avutil and swresample libraries beside it. Shipping the worker alone would make codec features appear available and then fail at the first import or M4A export. Qualification against the pinned SDK hashes remains the job of native/audio-codec/README.md and its pin file.
+
+The CrispASR bundle is three complete engines, one per CPU instruction-set tier. The application launches the most capable engine the host CPU supports and falls back to the generic x86-64 one, so a package built on an AVX-512 runner still starts on a CPU without AVX-512. Each tier is a full copy because the executables import ggml-cpu.dll by name from their own directory; the packager refuses a package whose tiers share one binary.
+
+An engine-bundled release also carries the pinned speech and speaker GGUF models. The caller passes each file and the packager verifies its complete size and SHA-256 against native/models/windows-x64-release-models.toml before copying it under models/, together with the matching license text and model card. The models are not loaded automatically; the recipient selects them in Settings.
+
+Python 3.11 or later is required for tomllib.
 """
 from __future__ import annotations
 
@@ -18,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 import uuid
 import zipfile
 
@@ -33,8 +40,10 @@ FFMPEG_RUNTIME_DLLS = (
     "avutil-60.dll",
     "swresample-6.dll",
 )
-# The complete working CrispASR bundle. crates/local-asr/src/lib.rs resolves crispasr/crispasr.exe, resident.rs resolves utterlane-speech-worker.exe and speaker_stream.rs resolves utterlane-speaker-stream.exe beside it. The remaining files are the engine's own runtime and notices.
-CRISPASR_REQUIRED = (
+# Every file of one complete bundled engine. A tier is a full copy because the
+# executables import ggml-cpu.dll by name and Windows resolves that name beside
+# the executable; only the instruction set compiled into the build differs.
+CRISPASR_ENGINE_FILES = (
     "crispasr.dll",
     "crispasr.exe",
     "ggml.dll",
@@ -46,6 +55,19 @@ CRISPASR_REQUIRED = (
     "vcomp140.dll",
     "utterlane-speech-worker.exe",
     "utterlane-speaker-stream.exe",
+)
+# Optimized engine tiers, by package subdirectory under crispasr/. The generic
+# x86-64 baseline stays directly in crispasr/, which is also the layout older
+# packages used. Keep in step with crates/local-asr/src/cpu.rs (CpuTier), the
+# native/tiers/*.cmake tier files and the release workflow.
+CRISPASR_TIERS = ("avx2", "avx512")
+# The complete working CrispASR bundle. crates/local-asr/src/lib.rs resolves
+# crispasr/crispasr.exe (or one tier deeper), resident.rs resolves
+# utterlane-speech-worker.exe and speaker_stream.rs resolves
+# utterlane-speaker-stream.exe beside the chosen engine. The remaining files are
+# the engine's own runtime and notices.
+CRISPASR_REQUIRED = (
+    *CRISPASR_ENGINE_FILES,
     "LICENSE.txt",
     "THIRD_PARTY_NOTICES.txt",
 )
@@ -65,6 +87,10 @@ FFMPEG_NOTICE_FILES = (
     ("FFmpeg-THIRD-PARTY-NOTICES.txt", "licenses/FFmpeg-THIRD-PARTY-NOTICES.txt", "third-party component notices"),
     ("FFmpeg-Builds-MIT.txt", "licenses/FFmpeg-Builds-MIT.txt", "FFmpeg-Builds build-tooling license"),
 )
+# Default model pin for the engine-bundled Windows release. Tests and alternative release
+# trains may pass --model-pin with a matching schema.
+MODEL_PIN = REPOSITORY_ROOT / "native" / "models" / "windows-x64-release-models.toml"
+MODEL_ROLES = ("speech", "speaker")
 VERSION_PATTERN = re.compile(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 COMMIT_PATTERN = re.compile(r"[0-9a-f]{7,40}")
 HASH_CHUNK = 1024 * 1024
@@ -96,6 +122,28 @@ class SourceFile:
 
 
 @dataclass(frozen=True)
+class ModelPin:
+    """One pinned GGUF artifact, its license and its model card."""
+
+    id: str
+    role: str
+    name: str
+    upstream: str
+    filename: str
+    package_path: str
+    repo_id: str
+    revision: str
+    url: str
+    bytes: int
+    sha256: str
+    license: str
+    license_source: Path
+    license_destination: str
+    card_source: Path
+    card_destination: str
+
+
+@dataclass(frozen=True)
 class PackageSpec:
     version: str
     exe: Path
@@ -106,6 +154,9 @@ class PackageSpec:
     source_url: str
     source_dirty: bool
     make_zip: bool
+    model_pins: dict[str, ModelPin]
+    speech_model: Path | None = None
+    speaker_model: Path | None = None
 
     @property
     def folder_name(self) -> str:
@@ -146,6 +197,73 @@ def human_bytes(count: int) -> str:
             return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
         value /= 1024
     raise AssertionError("unreachable")
+
+
+def load_model_pins(path: Path) -> dict[str, ModelPin]:
+    """Read and validate the model pin file, keyed by speech/speaker role."""
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise PackagerError(f"--model-pin {path}: cannot be read ({error})") from error
+    entries = data.get("models")
+    if not isinstance(entries, list) or not entries:
+        raise PackagerError(f"--model-pin {path}: models must be a non-empty list")
+
+    def pinned_path(value: str) -> Path:
+        """Resolve a repository-relative pin path; tests may use absolute paths."""
+        candidate = Path(value)
+        return candidate if candidate.is_absolute() else REPOSITORY_ROOT / candidate
+
+    pins: dict[str, ModelPin] = {}
+    required_text = ("id", "role", "name", "upstream", "filename", "package_path", "repo_id", "revision", "url", "sha256", "license", "license_file", "license_destination", "card_file", "card_destination")
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise PackagerError(f"--model-pin {path}: each model must be a table")
+        missing = [key for key in required_text if not isinstance(entry.get(key), str) or not entry[key]]
+        if missing:
+            raise PackagerError(f"--model-pin {path}: model is missing text field(s): {', '.join(missing)}")
+        if not isinstance(entry.get("bytes"), int) or entry["bytes"] <= 0:
+            raise PackagerError(f"--model-pin {path}: {entry['id']} needs a positive integer bytes value")
+        if entry["role"] not in MODEL_ROLES:
+            raise PackagerError(f"--model-pin {path}: {entry['id']} has unsupported role {entry['role']!r}")
+        if entry["role"] in pins:
+            raise PackagerError(f"--model-pin {path}: duplicate role {entry['role']!r}")
+        if not is_safe_relative(entry["package_path"]):
+            raise PackagerError(f"--model-pin {path}: {entry['id']} has an unsafe package_path")
+        if not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]):
+            raise PackagerError(f"--model-pin {path}: {entry['id']} needs a lowercase SHA-256")
+        pins[entry["role"]] = ModelPin(
+            id=entry["id"],
+            role=entry["role"],
+            name=entry["name"],
+            upstream=entry["upstream"],
+            filename=entry["filename"],
+            package_path=entry["package_path"],
+            repo_id=entry["repo_id"],
+            revision=entry["revision"],
+            url=entry["url"],
+            bytes=entry["bytes"],
+            sha256=entry["sha256"],
+            license=entry["license"],
+            license_source=pinned_path(entry["license_file"]),
+            license_destination=entry["license_destination"],
+            card_source=pinned_path(entry["card_file"]),
+            card_destination=entry["card_destination"],
+        )
+    return pins
+
+
+def requested_models(spec: PackageSpec) -> list[tuple[ModelPin, Path]]:
+    """Return the included models in speech-then-speaker order."""
+    result: list[tuple[ModelPin, Path]] = []
+    for role, path in (("speech", spec.speech_model), ("speaker", spec.speaker_model)):
+        if path is None:
+            continue
+        pin = spec.model_pins.get(role)
+        if pin is None:
+            raise PackagerError(f"--{role}-model was supplied but the model pin has no {role} entry")
+        result.append((pin, path))
+    return result
 
 
 def write_utf8(path: Path, text: str) -> None:
@@ -216,6 +334,15 @@ def required_sources(spec: PackageSpec) -> list[SourceFile]:
         SourceFile(spec.crispasr_dir / name, f"crispasr/{name}", "bundled CrispASR runtime file")
         for name in CRISPASR_REQUIRED
     )
+    for tier in CRISPASR_TIERS:
+        sources.extend(
+            SourceFile(
+                spec.crispasr_dir / tier / name,
+                f"crispasr/{tier}/{name}",
+                f"bundled CrispASR {tier} engine, selected at startup when this CPU supports it",
+            )
+            for name in CRISPASR_ENGINE_FILES
+        )
     sources.append(SourceFile(GPL_LICENSE_SOURCE, "LICENSE", "GPL-3.0-only license text"))
     sources.extend(
         SourceFile(FFMPEG_NOTICE_DIR / name, destination, role)
@@ -225,6 +352,13 @@ def required_sources(spec: PackageSpec) -> list[SourceFile]:
     sources.append(
         SourceFile(FFMPEG_SOURCE_INVENTORY, "licenses/FFmpeg-SOURCE-INVENTORY.json", "FFmpeg source inventory")
     )
+    for pin, path in requested_models(spec):
+        kind = "speech recognition" if pin.role == "speech" else "speaker labeling"
+        sources.append(SourceFile(path, pin.package_path, f"bundled {kind} model ({pin.license})"))
+        sources.append(
+            SourceFile(pin.license_source, pin.license_destination, f"{pin.license} license text for {pin.name}")
+        )
+        sources.append(SourceFile(pin.card_source, pin.card_destination, f"{pin.name} model card and attribution"))
     return sources
 
 
@@ -252,6 +386,35 @@ def preflight(spec: PackageSpec, sources: list[SourceFile]) -> None:
             problems.append(f"{item.destination}: duplicate destination in the manifest")
         destinations.add(item.destination)
 
+    # A model is only bundled when its complete bytes match the reviewed pin. Checking
+    # here, before anything is written, keeps a same-named but different GGUF out of a
+    # release package.
+    for pin, path in requested_models(spec):
+        if not path.exists() or not path.is_file():
+            continue
+        size = path.stat().st_size
+        if size != pin.bytes:
+            problems.append(f"{pin.package_path}: size mismatch (pin {pin.bytes}, file {size}: {path})")
+            continue
+        actual = sha256_file(path)
+        if actual != pin.sha256:
+            problems.append(f"{pin.package_path}: SHA-256 mismatch (pin {pin.sha256}, file {actual}: {path})")
+
+    # The tiers must be three different builds. A loop or copy-paste mistake that
+    # reuses one ggml-cpu.dll would ship the AVX-512 engine in the baseline
+    # directory and reproduce the very regression this package layout prevents,
+    # while every file-existence and archive check still passed.
+    distinct: dict[str, str] = {}
+    for tier in ("", *CRISPASR_TIERS):
+        module = spec.crispasr_dir / tier / "ggml-cpu.dll" if tier else spec.crispasr_dir / "ggml-cpu.dll"
+        if module.is_file():
+            distinct[f"crispasr/{tier + '/' if tier else ''}ggml-cpu.dll"] = sha256_file(module)
+    if len(set(distinct.values())) != len(distinct):
+        problems.append(
+            "the three engine tiers must ship three different ggml-cpu.dll builds: "
+            + ", ".join(sorted(distinct))
+        )
+
     if spec.package_dir.exists():
         problems.append(f"{spec.package_dir}: output package already exists; choose another --out or remove it explicitly")
     if spec.make_zip and spec.zip_path.exists():
@@ -259,6 +422,24 @@ def preflight(spec: PackageSpec, sources: list[SourceFile]) -> None:
 
     if problems:
         raise PreflightError(problems)
+
+
+def model_notice_text(spec: PackageSpec) -> str:
+    """Describe the bundled models, their exact provenance and their terms."""
+    models = requested_models(spec)
+    if not models:
+        return "No speech or speaker model is included. Models and any separately obtained components retain their own terms."
+    lines = ["Bundled models"]
+    for pin, _path in models:
+        kind = "speech recognition" if pin.role == "speech" else "speaker labeling"
+        lines.append(
+            f"  - {pin.name} ({kind}): {pin.license}. Bundled as {pin.package_path}.\n"
+            f"    Source: {pin.url}\n"
+            f"    Repository {pin.repo_id}, revision {pin.revision}; {pin.bytes} bytes, SHA-256 {pin.sha256}.\n"
+            f"    License text: {pin.license_destination}. Model card and attribution: {pin.card_destination}."
+        )
+    lines.append("  The models are not loaded automatically. Select them in Settings after launch.")
+    return "\n".join(lines)
 
 
 def notice_text(spec: PackageSpec) -> str:
@@ -278,11 +459,29 @@ Corresponding source for this build
 
 Bundled components
   - CrispASR engine and helpers: MIT. See crispasr/LICENSE.txt and crispasr/THIRD_PARTY_NOTICES.txt.
+    The package carries three complete engines, and the application launches the most capable one
+    this CPU supports: crispasr/ (generic x86-64 baseline), crispasr/avx2/ (AVX2, FMA, F16C, BMI2)
+    and crispasr/avx512/ (AVX-512F). A machine that supports neither optimized tier still runs the
+    baseline engine, so no package requires AVX2 or AVX-512.
   - utterlane-audio-codec.exe: original Apache-2.0 source in native/audio-codec.
   - FFmpeg shared libraries ({", ".join(FFMPEG_RUNTIME_DLLS)}): LGPL v3 build. The complete LGPL text is in licenses/FFmpeg-LGPL-3.0.txt. The build configuration, third-party notices, upstream source index and exact SDK checksum are in licenses/FFmpeg-build.txt, licenses/FFmpeg-THIRD-PARTY-NOTICES.txt, licenses/FFmpeg-SOURCE-INVENTORY.json and licenses/FFmpeg-SOURCE.txt.
 
-No speech model is included. Models and any separately obtained components retain their own terms.
+{model_notice_text(spec)}
 """
+
+
+def model_readme_text(spec: PackageSpec) -> str:
+    models = requested_models(spec)
+    if not models:
+        return "A compatible speech model is not included. Select a local model in the application."
+    lines = ["Bundled models", "  models/                        Compressed GGUF models; select them in Settings."]
+    for pin, _path in models:
+        kind = "speech model" if pin.role == "speech" else "speaker model"
+        lines.append(f"    {pin.filename}  {kind}, {human_bytes(pin.bytes)}, {pin.license}.")
+    lines.append("")
+    lines.append("  The models are not loaded automatically. In Settings, choose the speech model and, for")
+    lines.append("  speaker labeling, the speaker model from this models/ folder.")
+    return "\n".join(lines)
 
 
 def readme_text(spec: PackageSpec) -> str:
@@ -297,14 +496,18 @@ Contents
   utterlane-audio-codec.exe      FFmpeg worker for compressed imports and M4A export.
   avcodec/avformat/avutil/swresample DLLs
                                  Shared libraries the codec worker loads at startup.
-  crispasr/                      Bundled CrispASR engine, speech worker, speaker worker and notices.
-  licenses/                      FFmpeg LGPL text, build configuration, third-party notices,
-                                 source record and source inventory.
+  crispasr/                      Generic x86-64 CrispASR engine, speech worker, speaker worker and notices.
+  crispasr/avx2/, crispasr/avx512/
+                                 The same engine built for newer CPUs. The application launches the
+                                 best one this CPU can run and falls back to the generic engine, so
+                                 no AVX2 or AVX-512 support is required.
+  licenses/                      Model and FFmpeg licenses, model cards, build configuration,
+                                 third-party notices, source record and source inventory.
   LICENSE                        GPL-3.0-only license text.
-  NOTICE                         Distribution terms and corresponding-source pointer.
+  NOTICE                         Distribution terms, bundled-model provenance and corresponding-source pointer.
   manifest.json                  Byte size and SHA-256 for every packaged file.
 
-A compatible speech model is not included. Select a local model in the application.
+{model_readme_text(spec)}
 
 License and source
   utterlane.exe is GPL-3.0-only because it links crates/platform-actions. The corresponding source for this build is:
@@ -482,12 +685,20 @@ def parser() -> argparse.ArgumentParser:
     )
     result.add_argument("--exe", type=Path, help="release utterlane.exe to package")
     result.add_argument("--codec", type=Path, help="utterlane-audio-codec.exe built from native/audio-codec; its four FFmpeg DLLs must be beside it")
-    result.add_argument("--crispasr-dir", type=Path, help="working CrispASR bundle containing crispasr.dll and the workers")
+    result.add_argument("--crispasr-dir", type=Path, help="working CrispASR bundle: the generic engine beside its avx2/ and avx512/ engine directories")
     result.add_argument("--version", help="release version, for example 0.30.0")
     result.add_argument("--out", type=Path, help="directory that receives Utterlane-Desktop-<version>-windows-x64")
     result.add_argument("--zip", action="store_true", help="also write and hash the release ZIP")
     result.add_argument("--source-commit", help="source commit for the binaries; defaults to Git HEAD")
     result.add_argument("--source-url", help="repository URL used in NOTICE and README; defaults to origin")
+    result.add_argument("--speech-model", type=Path, help="pinned speech GGUF to bundle under models/")
+    result.add_argument("--speaker-model", type=Path, help="pinned speaker GGUF to bundle under models/")
+    result.add_argument(
+        "--model-pin",
+        type=Path,
+        default=MODEL_PIN,
+        help="model pin TOML for the bundled GGUF files (default: native/models/windows-x64-release-models.toml)",
+    )
     result.add_argument("--verify-only", type=Path, metavar="DIR", help="verify an assembled folder against its manifest.json without modifying it")
     return result
 
@@ -516,6 +727,14 @@ def resolve_spec(arguments: argparse.Namespace) -> PackageSpec:
     if not url.startswith(("https://", "http://")):
         raise PackagerError("cannot determine the source URL; pass --source-url with an http(s) repository URL")
 
+    model_pin_path = arguments.model_pin.expanduser().resolve()
+    model_pins: dict[str, ModelPin] = {}
+    if arguments.speech_model is not None or arguments.speaker_model is not None:
+        model_pins = load_model_pins(model_pin_path)
+        for role, value in (("speech", arguments.speech_model), ("speaker", arguments.speaker_model)):
+            if value is not None and role not in model_pins:
+                raise PackagerError(f"--{role}-model needs a {role} entry in {model_pin_path}")
+
     return PackageSpec(
         version=arguments.version,
         exe=arguments.exe.expanduser().resolve(),
@@ -527,6 +746,9 @@ def resolve_spec(arguments: argparse.Namespace) -> PackageSpec:
         # An explicit --source-commit names the binaries' source, but it must not hide packaging from a dirty worktree.
         source_dirty=source_is_dirty(),
         make_zip=arguments.zip,
+        model_pins=model_pins,
+        speech_model=arguments.speech_model.expanduser().resolve() if arguments.speech_model else None,
+        speaker_model=arguments.speaker_model.expanduser().resolve() if arguments.speaker_model else None,
     )
 
 
@@ -548,7 +770,15 @@ def main(argv: list[str] | None = None) -> int:
     arguments = parser().parse_args(argv)
 
     if arguments.verify_only is not None:
-        packaging_arguments = [arguments.exe, arguments.codec, arguments.crispasr_dir, arguments.version, arguments.out]
+        packaging_arguments = [
+            arguments.exe,
+            arguments.codec,
+            arguments.crispasr_dir,
+            arguments.version,
+            arguments.out,
+            arguments.speech_model,
+            arguments.speaker_model,
+        ]
         if any(value is not None for value in packaging_arguments) or arguments.zip:
             parser().error("--verify-only cannot be combined with packaging inputs")
         try:

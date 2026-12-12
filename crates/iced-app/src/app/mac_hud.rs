@@ -28,6 +28,10 @@ impl FloatingPanel {
     pub(super) fn hide(&self) {
         self.panel.hide();
     }
+
+    pub(super) fn intended_visible(&self) -> bool {
+        self.panel.intended_visible()
+    }
 }
 
 impl App {
@@ -48,7 +52,8 @@ impl App {
                 Task::none()
             };
             self.present_mac_hud(true)?;
-            if let Some(hud) = &self.mac_hud {
+            if let Some(hud) = &mut self.mac_hud {
+                hud.panel.ensure_visible_top_most()?;
                 hud.panel.show(reveal)?;
             }
             Ok(events)
@@ -75,7 +80,7 @@ impl App {
         if self
             .mac_hud
             .as_ref()
-            .is_none_or(|hud| !include_hidden && !hud.panel.visible())
+            .is_none_or(|hud| !include_hidden && !hud.intended_visible())
         {
             return Ok(());
         }

@@ -57,7 +57,7 @@ The accepted 0.31.0 ZIP is 77,046,261 bytes with SHA-256 `2ab0472b985bde2dd9beec
 
 ## Local verification artifacts
 
-The speech-worker build batch is `7e1d1b67c29b465591bb28eb91d3f133`; its receipt is `C:\Users\33632\AppData\Local\UtterlaneDesktop\build-scratch\lanes\5e03e10b8cdc9ed48362935d8e516c5e3dde35fee19c588aaf2dcca22484e8c4\7e1d1b67c29b465591bb28eb91d3f133.json`. It is retained intentionally (owner: maintainer; review 2026-12-15) and was not deleted. The packaging and codec verification roots remain under `%TEMP%` (`utterlane-release-0.31.0.zip`, `utterlane-release-0.31.0-extract`, `utterlane-repro-0.31.0`, `utterlane-repro-clean-0.31.0`, `utterlane-repro-clean-0.31.0-extract`, `utterlane-codec-verify`) for manual cleanup; the committed workflow does not depend on them, and the durable hashes are recorded above.
+The speech-worker build batch is `7e1d1b67c29b465591bb28eb91d3f133`; its receipt is `%LOCALAPPDATA%\UtterlaneDesktop\build-scratch\lanes\5e03e10b8cdc9ed48362935d8e516c5e3dde35fee19c588aaf2dcca22484e8c4\7e1d1b67c29b465591bb28eb91d3f133.json`. It is retained intentionally (owner: maintainer; review 2026-12-15) and was not deleted. The packaging and codec verification roots remain under `%TEMP%` (`utterlane-release-0.31.0.zip`, `utterlane-release-0.31.0-extract`, `utterlane-repro-0.31.0`, `utterlane-repro-clean-0.31.0`, `utterlane-repro-clean-0.31.0-extract`, `utterlane-codec-verify`) for manual cleanup; the committed workflow does not depend on them, and the durable hashes are recorded above.
 
 ## Next observation
 

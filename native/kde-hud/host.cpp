@@ -212,8 +212,9 @@ public:
         if (!layer_)
             return 1;
         layer_->setLayer(LayerShellQt::Window::LayerTop);
-        layer_->setAnchors(LayerShellQt::Window::AnchorTop | LayerShellQt::Window::AnchorBottom |
-                           LayerShellQt::Window::AnchorLeft | LayerShellQt::Window::AnchorRight);
+        const auto anchors = LayerShellQt::Window::Anchors{LayerShellQt::Window::AnchorTop}
+            | LayerShellQt::Window::AnchorBottom | LayerShellQt::Window::AnchorLeft | LayerShellQt::Window::AnchorRight;
+        layer_->setAnchors(anchors);
         layer_->setExclusiveZone(0);
         layer_->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
         view_.setInitialProperties({{"host", QVariant::fromValue(static_cast<QObject *>(this))}});
@@ -300,7 +301,7 @@ public:
             if (action != "enter" && action != "leave")
                 return;
             if (action == "leave")
-                releaseKeyboard("inactive");
+                releaseKeyboard("inactive", true);
             typed = {{"action", action}};
             if (action == "leave")
                 typed.insert("serial", serial_);
@@ -312,17 +313,21 @@ public:
         } else if (!QStringList{"Record", "Stop", "Recents", "Settings", "Restore", "Hide"}.contains(opcode)) {
             return;
         }
-        if (opcode == "Recents" || opcode == "Settings" || opcode == "Restore" || opcode == "Hide") {
+        const bool handoff = opcode == "Recents" || opcode == "Settings" || opcode == "Restore" || opcode == "Hide";
+        const auto returnFocusForVisit = handoff && keyboardFocused() && view_.isActive()
+            ? std::optional{focusedSerial_} : std::nullopt;
+        if (handoff) {
             releaseKeyboard("inactive");
             // A capture change may reject the handoff's epoch. Leaving the current keyboard serial must still succeed.
             if (keyboardWanted_ && !sendCommand("KeyboardControl", epoch, {{"action", "leave"}, {"serial", serial_}}))
                 return;
         }
-        sendCommand(opcode, epoch, typed);
+        sendCommand(opcode, epoch, typed, returnFocusForVisit);
     }
 
 private:
-    bool sendCommand(const QString &opcode, qulonglong epoch, const QVariantMap &typed) {
+    bool sendCommand(const QString &opcode, qulonglong epoch, const QVariantMap &typed,
+                     std::optional<qulonglong> returnFocusForVisit = std::nullopt) {
         // Avoid unbounded calls on a dead or stalled app. If delivery is uncertain never replay a command.
         if (outstanding_ >= 16) {
             shutdown(1);
@@ -331,12 +336,21 @@ private:
         ++outstanding_;
         auto *watch = new QDBusPendingCallWatcher(bus_.asyncCall(
             request("Command", {token_, ++requestId_, epoch, opcode, typed}), busTimeoutMs), this);
-        connect(watch, &QDBusPendingCallWatcher::finished, this, [this, watch] {
+        connect(watch, &QDBusPendingCallWatcher::finished, this, [this, watch, returnFocusForVisit] {
             const QDBusPendingReply<QString> reply = *watch;
             watch->deleteLater();
             --outstanding_;
-            if (reply.isError() || !QStringList{"accepted", "stale", "unavailable"}.contains(reply.value()))
+            if (closing_)
+                return;
+            if (reply.isError() || !QStringList{"accepted", "stale", "unavailable"}.contains(reply.value())) {
                 shutdown(1);
+            } else if (returnFocusForVisit == focusedSerial_ && reply.value() != "accepted" &&
+                       keyboard_ == "inactive" && view_.isVisible() && view_.isActive()) {
+                // A late reply cannot release a newer keyboard visit. None alone may leave this visit active.
+                checkAdmission();
+                if (!closing_)
+                    remapPassiveSurface();
+            }
         });
         return true;
     }
@@ -469,12 +483,12 @@ private:
             serial_ = serial;
             keyboardWanted_ = wanted;
             if (!visible || !wanted || newKeyboardRequest)
-                releaseKeyboard("inactive");
+                releaseKeyboard("inactive", visible && !wanted);
             current = *decoded;
             if (visible && wanted && newKeyboardRequest) {
                 if (onDemand_) {
                     keyboard_ = "pending";
-                    layer_->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityOnDemand);
+                    setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityOnDemand);
                     focusTimeout_.start();
                 } else {
                     keyboard_ = "unavailable";
@@ -547,6 +561,7 @@ private:
     void focusChanged() {
         if (keyboard_ == "pending" && view_.isActive() && view_.isExposed()) {
             focusTimeout_.stop();
+            focusedSerial_ = serial_;
             keyboard_ = "focused";
             emit keyboardFocusChanged();
             queueReport();
@@ -558,16 +573,32 @@ private:
         }
     }
 
-    void releaseKeyboard(const QString &state) {
+    void setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivity interactivity) {
+        if (!layer_ || layer_->keyboardInteractivity() == interactivity)
+            return;
+        layer_->setKeyboardInteractivity(interactivity);
+        // Layer-shell applies keyboard interactivity at the next surface commit, even while the HUD is idle.
+        view_.update();
+    }
+
+    void releaseKeyboard(const QString &state, bool keepVisible = false) {
         const bool wasFocused = keyboardFocused();
-        const bool changed = keyboard_ != state;
+        const bool remap = keepVisible && wasFocused && view_.isActive();
         keyboard_ = state;
         focusTimeout_.stop();
-        if (layer_ && changed)
-            layer_->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
+        setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
+        if (remap)
+            remapPassiveSurface();
         if (wasFocused)
             emit keyboardFocusChanged();
         queueReport();
+    }
+
+    void remapPassiveSurface() {
+        // Some compositors retain seat focus after a commit with None. Unmap before showing the passive surface again.
+        view_.hide();
+        view_.show();
+        mapTimeout_.start();
     }
 
     void shutdown(int code) {
@@ -600,7 +631,8 @@ private:
     QRect area_;
     QString token_, instance_, keyboard_ = "inactive";
     QVariantList lastReport_;
-    qulonglong revision_ = 0, generation_ = 0, epoch_ = 0, serial_ = 0, frameSequence_ = 0, requestId_ = 0;
+    qulonglong revision_ = 0, generation_ = 0, epoch_ = 0, serial_ = 0, focusedSerial_ = 0;
+    qulonglong frameSequence_ = 0, requestId_ = 0;
     uint width_ = 0, outstanding_ = 0, reportRetries_ = 0;
     bool hover_ = false, hold_ = false, keyboardWanted_ = false, closing_ = false, queryNeeded_ = false;
     bool reading_ = false, reporting_ = false, reportScheduled_ = false, reportNeedsRead_ = false;

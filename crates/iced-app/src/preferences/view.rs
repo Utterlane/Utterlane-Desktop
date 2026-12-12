@@ -367,7 +367,7 @@ impl Preferences {
         let link = |label, link| action(label, Message::OpenAboutLink(link), true);
         column![
             card("Utterlane Desktop", column![
-                hint(concat!("Version ", env!("CARGO_PKG_VERSION"))),
+                hint(format!("Version {}", utterlane_desktop::PRODUCT_VERSION)),
                 hint("Created by Stephen Karl Larroque and Utterlane contributors."),
                 row![
                     link("GitHub repository", AboutLink::Repository),

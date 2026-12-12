@@ -556,6 +556,11 @@ fn decode_snapshot(value: &Variant<'_>) -> io::Result<Snapshot> {
             .transpose()?,
         keyboard_wanted: wire::boolean(&field(c"keyboardWanted")?)?,
         keyboard_serial: counter(&field(c"keyboardSerial")?)?,
+        raise: field(c"raise")
+            .ok()
+            .map(|value| counter(&value))
+            .transpose()?
+            .unwrap_or(0),
     })
 }
 

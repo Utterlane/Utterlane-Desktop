@@ -98,6 +98,20 @@ The [Windows W4 check](TODO.md#w4--linux-x11-hud-adapter) initially returned the
 
 On Windows, the default scratch root can put intermediate MSVC link inputs past 260 characters, even when the file exists. Batch 4 reproduced `LNK1104` on existing paths of 265 and 283 characters. Retry with the wrapper's `--scratch` option and a short local root outside the checkout; keep admission, lane isolation, and `--locked --offline`. Verify the original invocation links and runs in the shorter lane.
 
+## A native engine built on a CI runner only runs on that runner's CPU
+
+**Symptoms.** On Windows, every transcription failed at the model probe with `CrispASR model probe failed (exit code: 1): error: this build was compiled for AVX512F/AVX2/FMA/F16C/AVX, but this CPU lacks: AVX512F ...` on an Intel i7-12700H, which has AVX2/FMA/F16C and no AVX-512. The 0.30.0 app-only ZIP worked; the 0.31.0-0.31.2 engine-bundled ZIPs did not. The application then added "choose a model or retry", advice that cannot fix a missing instruction set.
+
+**Cause.** ggml bakes the *build host* instruction set into `ggml-cpu`. `GGML_NATIVE` defaults to `ON` (`ggml/CMakeLists.txt`), and with MSVC `ggml/src/ggml-cpu/CMakeLists.txt` includes `FindSIMD.cmake`, which compiles and runs small probes and then forces `/arch:AVX2` or `/arch:AVX512`. The release workflow passed no instruction-set option at all, so the `windows-latest` runner's AVX-512 became the floor of the shipped engine. CrispASR's own guard (`src/crispasr_cpu_isa.cpp`) refuses to start instead of dying with an illegal instruction later, which is why the failure appeared at the probe.
+
+**Prevent recurrence.**
+- Build every distributed engine with `-C native/tiers/<tier>.cmake` and ship a complete engine per tier (`crispasr/`, `crispasr/avx2/`, `crispasr/avx512/`). The definitions live only in [`native/crispasr-windows-tier.cmake`](native/crispasr-windows-tier.cmake); the speaker worker includes the same file so it cannot drift from its engine.
+- Never select the tier with `-DUTTERLANE_CPU_TIER=<tier>` next to `-C`; CMake applies `-C` before `-D`, which leaves one tier's compiler switches in place under another tier's name. This was observed with CMake 4.4 and is why `native/tiers/avx2.cmake` exists.
+- Do not trust `CMakeCache.txt` alone as proof of the compiler switch: with `GGML_NATIVE=ON` ggml overrides the same names as ordinary variables, so the cache reads `GGML_AVX512=OFF` while `/arch:AVX512` is compiled. Assert the switch in the generated `ggml-cpu.vcxproj`, and assert the three packaged `ggml-cpu.dll` files are three distinct builds.
+- Keep the application's failure text accurate: an instruction-set refusal must not suggest changing the model or retrying. `local_asr::cpu_isa_refusal` recognises both the named-features and the dynamic-backend forms.
+
+**Verify.** `utterlane-desktop engine` prints the detected instruction sets and the engine actually chosen. Run each tier's `crispasr.exe --no-prints --dry-run-resolve --model <speech.gguf>`: the generic and AVX2 tiers must exit 0 on any modern x64 host, and the AVX-512 tier must exit 1 with `this CPU lacks: AVX512F` on a host without AVX-512. Transcribe a known clip through the packaged path and compare the text. AVX-512 execution cannot be verified on a host without AVX-512: record that limit instead of claiming coverage.
+
 ## Inserting an Iced notice can invalidate the next widget's state
 
 Iced 0.14's keyed column can hand a newly inserted notice the tree state of the following workspace body. This can panic during text layout or lose the user's focus. Give the notice a fixed slot with a zero-height placeholder when absent, and reset the document scroll explicitly on navigation. Verify by inserting a notice into a laid-out, focused Guide, reconciling the same widget tree and confirming that its heading is still focused.
@@ -119,3 +133,56 @@ Iced 0.14's keyed column can hand a newly inserted notice the tree state of the 
 **Cause and limits.** The evidence points to process-global state left by an earlier `App::boot` runtime, not to an assertion in the named test. The exact underlying service, window-task or runtime state is not yet attributed. A single-process suite must not be treated as parallel-safe or serial-safe on `windows-latest` until that state is isolated.
 
 **Prevent recurrence.** Keep one app boot per test case: the launch-preference test is split into four one-boot tests. Run each iced-app test case in its own process in the Windows workflow; all listed cases still run, including the existing ignored network test, and none is skipped. Do not add an `#[ignore]` or relax the other suites. Remove this isolation only after repeated `App::boot` calls in one process pass the full suite on `windows-latest`; verify with the single-process command and record the run. The four one-boot launch tests remain the first stress cases for that return condition.
+
+## A label-worker setup wait is load-sensitive in app/headless
+
+**Symptoms.** The full `app/headless` suite failed once in `service::shutdown_tests::quitting_reaps_the_native_label_child_even_when_its_caller_cannot_unwind` at `shutdown_tests.rs:341` with `Timeout` from a 3 s `recv_timeout`. The same test passed 20/20 alone with a 2.37 s maximum; the full suite passed serially (121 passed, 8 ignored) in 65 s.
+
+**Cause and limits.** The suite runs 129 lib tests in parallel. The fixture speaker stream opens and pushes before signalling entry; under parallel CPU and process load, the 3 s setup bound is too tight. This is not a failure of the reaping assertion. The original `app/headless` omission was a separate settings-save access-denied flake that has not reproduced; per-test process isolation also closes settings and child handles between tests, but that specific flake is not root-caused.
+
+**Prevent recurrence.** Run each `app/headless` lib test in its own process in the Windows workflows, keep the 15 s entry bound (the reaping assertion is unchanged), and run the `public_protocol` integration test once. Update `crates/app/headless/Cargo.lock` whenever the desktop package version changes; the 0.31.1 bump initially left it at 0.31.0, so `--locked` failed before any test. Return to a single-process suite only after repeated clean `windows-latest` runs; record the run.
+
+## A one-shot top-most hint is not always on top
+
+**Symptoms.** After Utterlane stays open for a long time, the floating controls go behind other applications even though the preference and window were never changed. Selecting Show HUD, on Home or in the tray, does not bring them back.
+
+**Cause measured in Utterlane.** The platforms applied their top-most hint only while creating the HUD window. An already visible HUD took the Show HUD early return in `App::open_hud` and only restarted its linger; no platform call ran. On Windows a real HUD sampled with `WS_EX_TOPMOST` set stayed in that state after launch, and after an external `SetWindowPos(HWND_NOTOPMOST)` its style remained without `WS_EX_TOPMOST` for at least eight seconds while the app ran. The app's three-second HUD poll re-clamped the monitor work area but never re-asserted the band. The event that clears top-most varies with the shell, another top-most utility, a full-screen or display transition or resume; a permanent loss needs no such event once the app never repairs it. The same one-call pattern existed in the X11 `_NET_WM_STATE_ABOVE` setup, the AppKit panel level and the GNOME chrome actor, where an explicit show only refreshed content.
+
+**Prevent recurrence.**
+
+- Route every show and raise through the shared `hud_core::ensure_visible_on_top` operation, then through one platform adapter each: Windows `HWND_TOPMOST` plus `WS_EX_TOPMOST` verification, X11 `_NET_WM_STATE_ADD` for `_NET_WM_STATE_ABOVE` plus `_NET_RESTACK_WINDOW`, AppKit floating level plus `orderFrontRegardless` and all-space collection behavior, and the GNOME raise counter.
+- Keep the platform audit on the existing three-second HUD poll. Read the band each time; write only after an actual loss. This catches resume, monitor hotplug and shell or compositor restarts without adding a timer or a tight loop.
+- When a platform cannot re-assert, close and recreate once from the owner, preserving anchor, bar sizes, scale, expansion intent and the live take. Never create a second HUD or let display recovery touch capture.
+- Recreate only from an explicit show. A periodic audit that keeps failing records a visible notice instead of looping through window recreation.
+
+**Verify.** `hud-core` unit tests cover missing, hidden, visible, visible-but-not-top-most and recreation with preserved payload. The ignored Windows private-desktop test creates a real window, clears the band with `HWND_NOTOPMOST`, calls `ensure_hud_visible_on_top`, and asserts `WS_EX_TOPMOST` returns without activation. On a normal desktop, open the HUD, clear its top-most flag with a test harness, then select Show HUD from Home and from the tray and observe it above a normal window. Repeat after a monitor or DPI change and after resume. Linux, macOS, GNOME and KDE still need their native witnesses.
+
+## KDE HUD can be enabled in the installer and still be refused by Desktop
+
+The original KDE lifecycle CLI created `installed.json`, `trusted-host.sha256` and `enabled` at `0664` under umask `0002`. Copying package file modes also let group-writable payloads survive installation. CLI status could report `enabled` while the Desktop launcher correctly refused them. The installer now writes control files privately and normalizes verified copies inside its private stage before publishing. Keep the launcher guard and the independent host digest; the installer must not rewrite the source package or require a special umask.
+
+Verify with a fresh workspace and a pinned helper on direct Plasma Wayland. Check file mode and ownership, then use workspace **Show HUD** and require a verified child and mapped view. CLI status by itself is insufficient. See the [native Linux HUD handoff](docs/wrap-ups/handoffs/linux-native-hud.md).
+
+## Wayland layer-shell keyboard mode and seat focus are separate
+
+Changing the interactivity enum is a double-buffered request. On direct Plasma 6.6.7 an idle Qt Quick HUD sent `OnDemand` without a surface commit until it timed out. Scheduling a view update exposed the commit and actual `wl_keyboard.enter`. On the same build, committing `None` after Escape still held seat focus; unmapping and showing the passive surface returned the original editor caret. The initial single-click sway 1.11 trace had a committed `OnDemand` request without `wl_keyboard.enter`. Verify the protocol request and commit, actual enter and leave, and an editor marker typed without refocusing. Do not equate any interactivity request or timeout with focus, and keep passive HUD commands independent of explicit keyboard entry.
+
+On the final sway helper, deliberately moving over the HUD meter and clicking after the `OnDemand` commit did yield actual entry, followed by leave on Escape and a saved caret marker. Entry preceded the second button press; do not attribute focus to that click or infer that motion alone is sufficient from the combined gesture. Keep the pointer events in the same trace as the commit and focus events.
+
+A rejected Plasma workspace action can leave the HUD in that same retained-focus state while it reports `inactive`. Correlate the actual command and terminal reply before attributing caret loss to compositor entry or a transport timeout. Reuse the passive remap for the still-active visit on rejection, protecting newer focus requests and rechecking component admission. An accepted workspace action can acquire its own focus; verify that separately with the real publisher. The [native rejection regression](native/kde-hud/TEST_MATRIX.md#rejected-workspace-handoff-regression) uses the existing synthetic publisher for a repeatable rejected reply.
+
+## GNOME stage capture can miss the end of a HUD grip drag
+
+On GNOME Shell 50.1, the HUD's stage handler received an inside release from the same mouse that pressed the grip. During an outside drag it stopped receiving motion and never saw button-up, although the guest mouse device recorded it. The HUD kept reporting held after the pointer moved away. A stage-wide `grab()` restored the pointer events in a synthetic fixture, but the editor missed text typed while the grab was active. A post-release marker alone would have missed that regression.
+
+Check the native button-up, the owning device's stage/actor delivery, the reported held and hover flags, settled collapse and reopen, and editor text typed both during and after the drag. Keep passive gestures free of keyboard grabs, and test the grip separately from the idle dot's hold. See the [native Linux HUD handoff](docs/wrap-ups/handoffs/linux-native-hud.md).
+
+On the same Shell, a grip-local `Clutter.PanGesture` recognized the press and one inside motion, then canceled about 1.8 seconds before physical button-up. The editor's saved marker preceded button-up but followed cancellation. Correlate gesture ownership, native button state, and the saved editor marker: typing during a physical hold does not establish keyboard delivery throughout an active drag. Treat `cancel` as termination and check the settled hover/collapse state separately.
+
+On GNOME 50.1, `global.get_pointer()` returns default-seat coordinates and modifiers without a physical input device or sequence. Even when `BUTTON1_MASK` is available, a seat snapshot is not the owning mouse's release event. Do not treat a transient hover change as lost ownership or replace a missing release with a guessed timeout.
+
+## GNOME focus styling does not prove HUD keyboard traversal
+
+The GNOME 50.1 HUD could report focused and paint the Keyboard button's focus ring while Tab and Escape went unhandled. The button handled Return itself, but Clutter excluded the nonreactive layout root from its event chain, so the HUD's root-level key handler never received those presses. Keep the root nonreactive and route deliberate key presses through the reactive panel's capture phase. Check forward and reverse traversal, a harmless grip action, an Escape leave, and a saved editor marker without refocusing. Check that the ordinary hover and editor typing still work before entering the visit.
+
+On GNOME 50.1, hiding a submenu while one of its controls owns stage focus can trigger the HUD's genuine focus-loss handler. That ended the entire keyboard visit on the first Escape from the focused scale control. Give focus back to the grip before hiding the submenu; retain genuine loss handling elsewhere. To check the order, move focus into the menu before pressing Escape, prove continuing HUD keys with an arrow on the grip, then press Escape again and save a marker at the original editor caret.

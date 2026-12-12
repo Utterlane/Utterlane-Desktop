@@ -21,7 +21,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
 mod hud;
-pub use hud::{HudKeyboardFocus, begin_hud_keyboard_control, configure_hud, show_hud};
+pub use hud::{
+    HudKeyboardFocus, begin_hud_keyboard_control, configure_hud, ensure_hud_visible_on_top,
+    hud_presence, show_hud,
+};
 
 /// [left, top, width, height] in the same window-scaled logical desktop units that Iced uses for get_position and move_to. Query afresh after a DPI/display change.
 pub fn hud_work_area(window: &(impl HasWindowHandle + ?Sized)) -> io::Result<[f32; 4]> {

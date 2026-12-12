@@ -1,0 +1,37 @@
+# This is a proposed native build input, not a grant. Keeping approval here
+# prevents a workflow dispatch or tag from admitting a different codec build.
+redistribution_approved = true
+platforms = ["linux-x64", "macos-arm64", "macos-x64"]
+
+[ffmpeg]
+repository = "https://github.com/FFmpeg/FFmpeg.git"
+revision = "8524289d26289716f667e3386378a02c69272332"
+tree = "6b5e1ed4f7e98e6a6d017fb28be968fb7d06e682"
+license = "LGPL-3.0-or-later"
+configure = [
+    "--disable-autodetect",
+    "--disable-network",
+    "--disable-gpl",
+    "--disable-nonfree",
+    "--enable-version3",
+    "--disable-doc",
+    "--disable-programs",
+    "--disable-avdevice",
+    "--disable-avfilter",
+    "--disable-swscale",
+    "--disable-x86asm",
+    "--disable-encoders",
+    "--enable-encoder=aac",
+    "--disable-static",
+    "--enable-shared",
+    "--enable-libopencore-amrnb",
+    "--enable-libopencore-amrwb",
+]
+
+[opencore_amr]
+version = "0.1.6"
+url = "https://deb.debian.org/debian/pool/main/o/opencore-amr/opencore-amr_0.1.6.orig.tar.gz"
+checksum_record = "https://deb.debian.org/debian/pool/main/o/opencore-amr/opencore-amr_0.1.6-1.dsc"
+bytes = 939179
+sha256 = "483eb4061088e2b34b358e47540b5d495a96cd468e361050fae615b1809dc4a1"
+license = "Apache-2.0"
