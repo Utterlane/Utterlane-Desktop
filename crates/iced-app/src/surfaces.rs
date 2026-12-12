@@ -6,7 +6,7 @@ use utterlane_controller::service::{HistoryFilter, RecordingSetup};
 mod library;
 mod dialog_events;
 pub(crate) use dialog_events::ordered_dialog;
-pub use library::{advance_recents, delete_confirmation, detail, imports, note_detail, reveal_recent, search, session_results};
+pub use library::{advance_recents, delete_confirmation, detail, history, imports, note_detail, reveal_recent, search, session_results};
 pub(crate) use library::{DELETE_INVOKER, DELETE_KEEP, DELETE_SCOPE, HISTORY_RESULTS, IMPORT_JOBS, RECENTS_PANE};
 
 #[cfg(test)]

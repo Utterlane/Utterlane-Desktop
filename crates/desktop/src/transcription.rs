@@ -76,6 +76,8 @@ impl JobSource {
 mod import_path;
 mod import_attempt;
 pub use import_attempt::ImportAttempt;
+mod import_progress;
+pub use import_progress::{ImportAudioProgress, import_queue_eta};
 mod relabel;
 pub use relabel::SpeakerIntent;
 use relabel::RelabelAudio;
@@ -119,6 +121,8 @@ pub struct Job {
     pub retention: Option<RetentionPolicy>,
     /// Duration of the verified primary journal prefix used for recognition. Absent for imports and older jobs without timing evidence.
     pub recorded_duration: Option<std::time::Duration>,
+    /// Validated source duration, separate from the live-recording archive clock.
+    pub import_duration: Option<Duration>,
     pub one_speaker: bool,
 }
 
@@ -142,6 +146,8 @@ struct Manifest {
     /// Old manifests have no file identity. Do not assume an external pathname still names the audio originally submitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     import_version: Option<ImportVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    import_duration: Option<Duration>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     import_cancelled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -307,20 +313,38 @@ impl SpeechInputs {
 }
 
 /// The displayed pathname is historical metadata. Authority to read it comes from a separate, verified submission-time stamp.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 pub struct ImportReference {
     path: PathBuf,
     version: Option<ImportVersion>,
+    duration: Option<Duration>,
+}
+
+// Duration is optional metadata, not part of the identity used to reselect a previously queued file.
+impl PartialEq for ImportReference {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.version == other.version
+    }
+}
+
+impl Eq for ImportReference {}
+
+impl std::hash::Hash for ImportReference {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&(&self.path, &self.version), state);
+    }
 }
 
 impl ImportReference {
     fn inspect(path: PathBuf) -> io::Result<Self> {
         let mut file = open_import(&path)?;
+        let version = ImportVersion::imported(&file)?;
+        let duration = inspect_import(&path, &mut file)?;
         let original = Self {
-            version: Some(ImportVersion::imported(&file)?),
+            version: Some(version),
             path,
+            duration,
         };
-        inspect_import(&original.path, &mut file)?;
         original.verify(&file)?;
         Ok(original)
     }
@@ -371,6 +395,7 @@ impl Manifest {
             JobSource::File(path) => Some(ImportReference {
                 path: path.clone(),
                 version: self.import_version.clone(),
+                duration: self.import_duration,
             }),
             JobSource::Take(_) | JobSource::RecoveredTake(_) => None,
         }
@@ -562,17 +587,20 @@ fn is_riff_wave(file: &mut File) -> io::Result<bool> {
     }
 }
 
-fn inspect_import(path: &Path, file: &mut File) -> io::Result<()> {
+fn inspect_import(path: &Path, file: &mut File) -> io::Result<Option<Duration>> {
     let worker = local_asr::media::worker_available()?;
-    if is_riff_wave(file)? || (!worker && is_wav(path)) {
+    let wav = is_riff_wave(file)? || (!worker && is_wav(path));
+    let duration = if wav {
         // Keep the strict integrity checks, including rejection of a truncated WAV even if the decoder tolerates it.
-        inspect_wav(file)?;
-        if !worker {
-            return Ok(());
-        }
+        inspect_wav(file)?.map(|wav| wav.duration())
+    } else {
+        None
+    };
+    if worker || !wav {
+        file.rewind()?;
+        local_asr::media::probe_file(file.try_clone()?)?;
     }
-    file.rewind()?;
-    local_asr::media::probe_file(file.try_clone()?)
+    Ok(duration)
 }
 
 fn open_import(path: &Path) -> io::Result<File> {
@@ -594,6 +622,12 @@ struct WavPcm16 {
     format: capture_store::PcmFormat,
     start: u64,
     frames: u64,
+}
+
+impl WavPcm16 {
+    fn duration(&self) -> Duration {
+        Duration::from_secs_f64(self.frames as f64 / f64::from(self.format.sample_rate))
+    }
 }
 
 fn inspect_wav(file: &mut File) -> io::Result<Option<WavPcm16>> {
@@ -814,6 +848,7 @@ impl JobStore {
                 one_speaker: false,
                 live_coverage: None,
                 import_version: original.version,
+                import_duration: original.duration,
                 import_cancelled: false,
                 relabel_speaker_model: None,
                 speaker_intent: None,
@@ -932,6 +967,7 @@ impl JobStore {
             selection,
             retention,
             import_version: None,
+            import_duration: None,
             import_cancelled: false,
             relabel_speaker_model: None,
             speaker_intent: None,
@@ -1054,6 +1090,7 @@ impl JobStore {
                 import_cancelled: status != JobStatus::Completed && manifest.import_cancelled,
                 retention: manifest.retention,
                 recorded_duration: manifest.primary_timing.and_then(|t| t.duration()),
+                import_duration: manifest.import_duration,
                 one_speaker: manifest.one_speaker,
             },
             result,
@@ -1282,6 +1319,9 @@ impl JobStore {
                 } else {
                     transcribe(&manifest.import_reference().expect("file source"))?
                 };
+                if let Some(attempt) = &self.import_attempt {
+                    attempt.finish_audio();
+                }
                 import_timing = recognized.timing;
                 (recognized.text, None)
             }

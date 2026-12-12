@@ -446,9 +446,15 @@ pub(super) fn transcribe(
             }
             file.rewind()?;
             clear(dir)?;
+            if let Some(attempt) = &store.import_attempt {
+                attempt.reset_audio();
+            }
             // Only admit a short bounded whole-file request to the shared decoder. Long continuous WAVs use the independent CLI.
             file.rewind()?;
             let wav = inspect_wav(&mut file)?;
+            if let (Some(attempt), Some(wav)) = (&store.import_attempt, &wav) {
+                attempt.set_audio_total(wav.duration());
+            }
             let bounded = wav.as_ref().is_some_and(|wav| wav.frames <= 18 * u64::from(wav.format.sample_rate));
             let engine = store.engine(&manifest.selection, bounded)?;
             if retention.is_some() && engine.has_resident_session()
@@ -505,7 +511,7 @@ pub(super) fn transcribe(
                     binding.verify(original, &file)?;
                     prefix.commit(checkpoint, words, timing, media::PLAYBACK_PCM_RATE)?;
                     recognized_suffix = true;
-                    report_progress(progress, checkpoint.frames, media::PLAYBACK_PCM_RATE);
+                    report_progress(store, progress, checkpoint.frames, media::PLAYBACK_PCM_RATE);
                     Ok(())
                 });
             let fallback = matches!(&outcome, Err(AsrError::Io("Use resident import decoder", error)) if error.kind() == io::ErrorKind::Unsupported);
@@ -517,7 +523,7 @@ pub(super) fn transcribe(
             if !fallback && outcome.map_err(io::Error::other)? == MediaResumeOutcome::Completed && (eligible || resume.is_none()) {
                 if let Some(resume) = resume.filter(|_| !recognized_suffix) {
                     // This includes retries with no suffix; completeness still required a successful codec exit.
-                    report_progress(progress, resume.frames, media::PLAYBACK_PCM_RATE);
+                    report_progress(store, progress, resume.frames, media::PLAYBACK_PCM_RATE);
                 }
                 return if prefix.raw.is_empty() {
                     prefix.forget()?;
@@ -527,12 +533,14 @@ pub(super) fn transcribe(
                 };
             }
             file.rewind()?;
+            if let Some(attempt) = &store.import_attempt {
+                attempt.reset_audio();
+            }
         }
-        match progress {
-            Some(observe) => engine.transcribe_media_file_with_progress(file, &|time| {
-                observe(JobProgress::MediaProcessed(time))
-            }),
-            None => engine.transcribe_media_file(file),
+        if progress.is_some() || store.import_attempt.is_some() {
+            engine.transcribe_media_file_with_progress(file, &|time| report_duration(store, progress, time))
+        } else {
+            engine.transcribe_media_file(file)
         }
         .map(Recognition::plain).map_err(io::Error::other)
     })
@@ -588,6 +596,9 @@ fn transcribe_wav_prefix(
     windows: &[u64],
     progress: Option<&ProgressObserver>,
 ) -> io::Result<Option<Recognition>> {
+    if let Some(attempt) = &store.import_attempt {
+        attempt.set_audio_total(wav.duration());
+    }
     let max_frames = windows.iter().copied().zip(std::iter::once(0).chain(windows.iter().copied()))
         .map(|(end, start)| end - start).max().expect("nonempty WAV plan");
     let Some(mut prefix) = open_checkpoint(dir, &binding, retention, max_frames, engine.has_resident_session(), &store.cancellation)? else {
@@ -637,7 +648,7 @@ fn transcribe_wav_prefix(
         store.cancellation.check()?;
         binding.verify(original, file)?;
         prefix.commit(checkpoint, &words, timing, format.sample_rate)?;
-        report_progress(progress, end, format.sample_rate);
+        report_progress(store, progress, end, format.sample_rate);
     }
     binding.verify(original, file)?;
     if resume.is_some() && !prefix.eligible()? {
@@ -645,7 +656,7 @@ fn transcribe_wav_prefix(
         return Ok(None);
     }
     if resume.is_some_and(|checkpoint| checkpoint.frames == wav.frames) {
-        report_progress(progress, wav.frames, format.sample_rate);
+        report_progress(store, progress, wav.frames, format.sample_rate);
     }
     if prefix.raw.is_empty() {
         prefix.forget()?;
@@ -654,11 +665,16 @@ fn transcribe_wav_prefix(
     Ok(Some(prefix.result(ImportClock::Wav { rate: format.sample_rate })))
 }
 
-fn report_progress(progress: Option<&ProgressObserver>, frames: u64, rate: u32) {
+fn report_progress(store: &JobStore, progress: Option<&ProgressObserver>, frames: u64, rate: u32) {
+    report_duration(store, progress, Duration::from_secs_f64(frames as f64 / f64::from(rate)));
+}
+
+fn report_duration(store: &JobStore, progress: Option<&ProgressObserver>, duration: Duration) {
+    if let Some(attempt) = &store.import_attempt {
+        attempt.report_audio(duration);
+    }
     if let Some(observe) = progress {
-        observe(JobProgress::MediaProcessed(Duration::from_millis(
-            frames.saturating_mul(1000) / u64::from(rate),
-        )));
+        observe(JobProgress::MediaProcessed(duration));
     }
 }
 

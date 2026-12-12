@@ -3,15 +3,15 @@ use iced::futures::channel::mpsc as async_mpsc;
 use iced::{Element, Point, Size, Subscription, Task, Theme, keyboard, window};
 use platform_actions::{Activation, Intent, PlatformActions, PlatformEvent, PointerAnchor, Shortcut};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     io,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use utterlane_controller::service::{self, CaptureOrigin, HistoryFilter, NoteResult, RecordingSetup, Request, Row, Update};
-use utterlane_desktop::{app_data::AppData, notes::Destination, transcription::JobProgress};
+use utterlane_controller::service::{self, CaptureOrigin, HistoryFilter, ImportQueue, ImportStage, NoteResult, RecordingSetup, Request, Row, Update};
+use utterlane_desktop::{app_data::AppData, notes::Destination};
 use workspace::{Action, Page};
 mod discard;
 
@@ -1025,7 +1025,7 @@ pub struct App {
     pub recovery: Recovery,
     pub detail: Option<Detail>,
     pub queue: Vec<Row>,
-    pub import_progress: HashMap<String, JobProgress>,
+    pub import_queue: ImportQueue,
     pub skipped_imports: Vec<String>,
     pub skipped_import_page: usize,
     pub session_results: Vec<(String, String)>,
@@ -1370,26 +1370,23 @@ mod home_preview_tests {
             help: false,
         });
         let jobs = [
-            ("file-queued", "Queued"),
-            ("file-active", "Transcribing locally"),
-            ("file-retry", "Pending retry · interrupted"),
-            ("file-done", "Completed"),
-            ("take-live", "Queued"),
+            pending_import("file-queued", ImportStage::Queued),
+            pending_import("file-active", ImportStage::Decoding),
+            pending_import("file-cancelling", ImportStage::Cancelling),
         ];
-        let rows = |jobs: &[(&str, &str)]| {
-            jobs.iter()
-                .map(|(id, stage)| (id.to_string(), "Synthetic audio".into(), stage.to_string()))
-                .collect()
-        };
-        let _ = app.service_event(Update::Catalog { completed: vec![], queue: rows(&jobs) });
+        let _ = app.service_event(Update::ImportQueue(ImportQueue { jobs: jobs.to_vec(), eta: None }));
         assert_eq!(app.workspace.imports_remaining, 2);
 
-        let _ = app.service_event(Update::Catalog { completed: vec![], queue: rows(&jobs[2..]) });
+        let _ = app.service_event(Update::ImportQueue(ImportQueue::default()));
         assert_eq!(app.workspace.imports_remaining, 0);
     }
 
+    fn pending_import(id: &str, stage: ImportStage) -> service::ActiveImport {
+        service::ActiveImport { id: id.into(), title: id.into(), stage, audio: Default::default() }
+    }
+
     #[test]
-    fn import_progress_follows_the_file_and_clears_when_it_leaves_the_queue() {
+    fn imports_and_history_share_progress_until_the_file_leaves_the_queue() {
         let blocked = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
             root: Some(blocked.path().to_owned()),
@@ -1398,24 +1395,23 @@ mod home_preview_tests {
             startup: false,
             help: false,
         });
-        let catalog = |stage: &str| Update::Catalog {
-            completed: vec![],
-            queue: vec![
-                ("first".into(), "First file".into(), stage.into()),
-                ("second".into(), "Second file".into(), "Transcribing locally".into()),
-            ],
-        };
-        let first = JobProgress::MediaProcessed(Duration::from_secs(12));
-        let second = JobProgress::Decoder(local_asr::DecodeProgress { completed: 1, total: 4 });
-        let _ = app.service_event(catalog("Transcribing locally"));
-        let _ = app.service_event(Update::ImportProgress { id: "first".into(), progress: first.clone() });
-        let _ = app.service_event(Update::ImportProgress { id: "second".into(), progress: second.clone() });
-        assert_eq!(app.import_progress.get("first"), Some(&first));
-        assert_eq!(app.import_progress.get("second"), Some(&second));
-        let _ = app.service_event(catalog("Completed"));
-        let _ = app.service_event(Update::ImportProgress { id: "first".into(), progress: first });
-        assert!(!app.import_progress.contains_key("first"));
-        assert_eq!(app.import_progress.get("second"), Some(&second));
+        let mut first = pending_import("file-first", ImportStage::Yielding);
+        first.audio.processed = Some(Duration::from_secs(12));
+        first.audio.total = Some(Duration::from_secs(48));
+        let second = pending_import("file-second", ImportStage::AwaitingLive);
+        let _ = app.service_event(Update::ImportQueue(ImportQueue { jobs: vec![first, second.clone()], eta: None }));
+        for words in [
+            surfaces::surface_words(surfaces::imports(&app)),
+            surfaces::surface_words(surfaces::history(&app.history, &app.import_queue)),
+        ] {
+            for label in ["file-first", "file-second", "0:12 / 0:48 decoded · 25%", "Yielding to live transcription"] {
+                assert!(words.iter().any(|value| value == label), "missing {label}");
+            }
+        }
+        let _ = app.service_event(Update::ImportQueue(ImportQueue { jobs: vec![second], eta: None }));
+        let words = surfaces::surface_words(surfaces::history(&app.history, &app.import_queue));
+        assert!(words.iter().any(|value| value == "file-second"));
+        assert!(words.iter().all(|value| value != "file-first"));
     }
 
     #[test]
@@ -1449,11 +1445,6 @@ mod home_preview_tests {
         assert!(app.workspace.home_text.is_empty());
         assert!(!app.workspace.home_finished);
     }
-}
-
-fn import_is_pending(id: &str, stage: &str) -> bool {
-    !id.starts_with("take-")
-        && matches!(stage, "Queued" | "Transcribing locally" | "Yielding to live transcription" | "Saving result…")
 }
 
 impl App {
@@ -1552,7 +1543,7 @@ impl App {
                 recovery: Recovery::default(),
                 detail: None,
                 queue: vec![],
-                import_progress: HashMap::new(),
+                import_queue: ImportQueue::default(),
                 skipped_imports: vec![],
                 skipped_import_page: 0,
                 session_results: vec![],
@@ -1824,7 +1815,7 @@ impl App {
                     Some(&self.prefs),
                     self.dark(),
                 ).map(Message::Workspace),
-                Page::History => surfaces::search(&self.history, None),
+                Page::History => surfaces::history(&self.history, &self.import_queue),
                 Page::Imports => surfaces::imports(self),
                 _ => workspace::page(&self.workspace, self.dark()).map(Message::Workspace),
             }
@@ -2358,22 +2349,10 @@ impl App {
                 self.finishing_takes.remove(&id);
                 self.hud_finishing.finish(&id);
             }
-            Update::ImportProgress { id, progress } => {
-                if self.import_progress.contains_key(&id)
-                    || self.queue.iter().any(|(job, _, stage)| job == &id && import_is_pending(job, stage))
-                {
-                    match progress {
-                        JobProgress::Decoder(sample) if sample == local_asr::DecodeProgress::RESET => {
-                            self.import_progress.remove(&id);
-                        }
-                        JobProgress::Decoder(sample)
-                            if sample.total == 0 || sample.completed > sample.total => {}
-                        JobProgress::Caption(_) => {}
-                        _ => {
-                            self.import_progress.insert(id, progress);
-                        }
-                    }
-                }
+            Update::ImportQueue(queue) => {
+                self.workspace.imports_remaining = queue.jobs.iter()
+                    .filter(|file| file.stage != ImportStage::Cancelling).count();
+                self.import_queue = queue;
             }
             Update::HomeFinal { id, text, copied } => {
                 self.home_result = Some(id);
@@ -2504,18 +2483,6 @@ impl App {
             }
             Update::Catalog { completed, queue } => {
                 self.hud_state.catalog(&queue);
-                let mut progress = HashMap::with_capacity(self.import_progress.len());
-                let mut remaining = 0;
-                for (id, _, stage) in &queue {
-                    if import_is_pending(id, stage) {
-                        remaining += 1;
-                        if let Some(sample) = self.import_progress.remove(id) {
-                            progress.insert(id.clone(), sample);
-                        }
-                    }
-                }
-                self.workspace.imports_remaining = remaining;
-                self.import_progress = progress;
                 if self.workspace.page == Page::Statistics {
                     self.send(Request::Statistics);
                 }
@@ -2883,7 +2850,7 @@ impl App {
             self.finishing_takes.clear();
             self.hud_state.catalog(&[]);
             self.workspace.imports_remaining = 0;
-            self.import_progress.clear();
+            self.import_queue = ImportQueue::default();
             self.workspace.notice =
                 "Workspace service stopped. Reopen to inspect saved audio.".into();
             self.prefs.service_stopped();

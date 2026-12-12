@@ -5,6 +5,8 @@ mod delivery;
 mod stream_text;
 mod overlap;
 mod queue;
+#[cfg(any(test, feature = "workspace-ui"))]
+pub use queue::{ActiveImport, ImportQueue, ImportStage};
 #[cfg(test)]
 pub(crate) mod shutdown_tests;
 use crate::{
@@ -307,7 +309,7 @@ pub enum Update {
     #[cfg(any(test, feature = "workspace-ui"))]
     HudFinished(String),
     #[cfg(any(test, feature = "workspace-ui"))]
-    ImportProgress { id: String, progress: transcription::JobProgress },
+    ImportQueue(ImportQueue),
     Meter {
         levels: Vec<u8>,
         #[cfg(any(test, feature = "workspace-ui"))]
@@ -2487,6 +2489,42 @@ impl Service {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "workspace-ui"))]
+    fn publish_import_queue(&self) {
+        let paused = self.background_paused.load(Ordering::Acquire);
+        let mut jobs = Vec::new();
+        let mut running = Vec::new();
+        let mut finishing = false;
+        for (id, run) in &self.import_runs {
+            let Some(job) = self.catalog.get(id) else { continue };
+            // Clear the notification before reading. A later worker sample then remains pending for the next controller tick.
+            run.take_progress_changed();
+            let audio = run.audio_progress();
+            let stage = ImportStage::running(run.cancelled(), run.publishing(), audio.decoded, paused);
+            finishing |= stage != ImportStage::Decoding;
+            running.push(audio);
+            jobs.push(ActiveImport { id: id.clone(), title: source_title(job), stage, audio });
+        }
+        let waiting = self.waiting.iter().filter_map(|id| self.catalog.get(id))
+            .filter(|job| job.source.is_import());
+        let mut queued = Vec::new();
+        for job in waiting {
+            let mut audio = transcription::ImportAudioProgress::default();
+            audio.total = job.import_duration;
+            queued.push(audio.total);
+            jobs.push(ActiveImport {
+                id: job.id.clone(), title: source_title(job), audio,
+                stage: if paused { ImportStage::AwaitingLive } else { ImportStage::Queued },
+            });
+        }
+        let eta = if paused || finishing {
+            None
+        } else {
+            transcription::import_queue_eta(&running, queued)
+        };
+        self.send(Update::ImportQueue(ImportQueue { jobs, eta }));
+    }
+
     fn publish_catalog(&self) {
         let mut completed = vec![];
         let mut queue = vec![];
@@ -2562,6 +2600,7 @@ impl Service {
         {
             self.send(Update::SessionResults(session));
             self.publish_notes_results();
+            self.publish_import_queue();
         }
         self.send(Update::Catalog { completed, queue });
     }
@@ -3249,6 +3288,9 @@ impl Service {
     fn refresh_background_pause(&self) -> bool {
         let pause = self.capture.is_some() || self.finalizing > 0 || !self.live_jobs.is_empty();
         if self.background_paused.swap(pause, Ordering::AcqRel) != pause {
+            for attempt in self.import_runs.values() {
+                attempt.pause_progress(pause);
+            }
             self.publish_catalog();
         }
         pause
@@ -3446,7 +3488,13 @@ impl Service {
         }
         while let Some(id) = self.running.iter().find_map(|(id, worker)| worker.is_finished().then(|| id.clone())) {
             let w = self.running.remove(&id).expect("finished worker");
-            let cancelled_import = self.import_runs.remove(&id).is_some_and(|run| run.cancelled());
+            let import = self.import_runs.remove(&id);
+            if import.is_some() {
+                for attempt in self.import_runs.values() {
+                    attempt.reset_rate();
+                }
+            }
+            let cancelled_import = import.is_some_and(|run| run.cancelled());
             let live = self.live_jobs.remove(&id);
             if live {
                 self.history_entries = None;
@@ -3513,7 +3561,7 @@ impl Service {
         ) {
             let retry_policy = self.retry_policies.remove(&id);
             let import = self.catalog.get(&id).filter(|job| job.source.is_import())
-                .map(|_| transcription::ImportAttempt::default());
+                .map(|job| transcription::ImportAttempt::new(job.import_duration));
             let started = Vocabulary::new(&self.settings.vocabulary)
                 .map_err(io::Error::other)
                 .and_then(|v| {
@@ -3552,14 +3600,6 @@ impl Service {
                             let _ = ui.send(update);
                         });
                     }
-                    #[cfg(any(test, feature = "workspace-ui"))]
-                    if !id.starts_with("take-") {
-                        let ui = self.ui.clone();
-                        let file = id.clone();
-                        return store.spawn_with_job_progress(&id, v, retry_policy, move |progress| {
-                            let _ = ui.send(Update::ImportProgress { id: file.clone(), progress });
-                        });
-                    }
                     match retry_policy {
                         Some(policy) => store.spawn_with_retention(&id, v, policy),
                         None => store.spawn(&id, v),
@@ -3568,6 +3608,9 @@ impl Service {
             match started {
                 Ok(worker) => {
                     if let Some(import) = import {
+                        for attempt in self.import_runs.values() {
+                            attempt.reset_rate();
+                        }
                         self.import_runs.insert(id.clone(), import);
                     }
                     self.running.insert(id, worker);
@@ -3585,6 +3628,10 @@ impl Service {
             }
             self.publish_catalog();
             self.publish_recovery();
+        }
+        #[cfg(any(test, feature = "workspace-ui"))]
+        if self.import_runs.values().any(|attempt| attempt.take_progress_changed()) {
+            self.publish_import_queue();
         }
         // Resolve terminal capture and recognition events before submitting any queued words.
         #[cfg(any(test, feature = "workspace-ui"))]
