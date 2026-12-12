@@ -12,7 +12,7 @@ use std::{
     thread,
     time::{Instant, SystemTime},
 };
-use utterlane_audio_input::{InputSession, start_source};
+use utterlane_audio_input::{InputSession, group_status, start_source};
 
 const MAX_CAPTION_BYTES: usize = 8192;
 
@@ -102,6 +102,7 @@ impl Primary {
     }
 }
 
+#[cfg(test)]
 fn unavailable() -> InputStatus {
     InputStatus::Failed(InputError::Input(
         "Selected lecture source unavailable.".into(),
@@ -123,22 +124,6 @@ fn route_status(route: &Result<InputSession, InputError>) -> InputStatus {
             other => other,
         },
         Err(error) => InputStatus::Failed(error.clone()),
-    }
-}
-
-fn group_status(statuses: impl IntoIterator<Item = InputStatus>) -> InputStatus {
-    let mut starting = false;
-    for status in statuses {
-        match status {
-            InputStatus::Ready => return InputStatus::Ready,
-            InputStatus::Starting => starting = true,
-            InputStatus::Failed(_) => (),
-        }
-    }
-    if starting {
-        InputStatus::Starting
-    } else {
-        unavailable()
     }
 }
 
@@ -251,7 +236,23 @@ impl TransientLecture {
     }
 
     pub fn status(&self) -> InputStatus {
-        group_status(self.routes.iter().map(route_status))
+        let opened = self.routes.iter().filter_map(|route| route.as_ref().ok()).map(|input| {
+            match input.status() {
+                InputStatus::Failed(error) => InputStatus::Failed(private_error(error)),
+                status => status,
+            }
+        });
+        let unopened = self.routes.iter().filter_map(|route| route.as_ref().err())
+            .map(|error| InputStatus::Failed(error.clone()));
+        group_status(opened.chain(unopened))
+    }
+
+    pub fn has_failed_route(&self) -> bool {
+        self.routes.iter().any(|route| matches!(route_status(route), InputStatus::Failed(_)))
+    }
+
+    pub fn has_accepted_audio(&self) -> bool {
+        self.routes.iter().flatten().any(|input| input.accepted_frames() > 0)
     }
 
     pub fn statuses(&self) -> Vec<TransientRouteStatus> {
