@@ -1329,23 +1329,36 @@ impl JobStore {
                     (State::Interrupted, _) => Some("Transcribed an interrupted take up to its last saved frame.".into()),
                     _ => None,
                 };
-                let mut verified = manifest
+                let live_proof = manifest
                     .live_coverage
                     .as_ref()
                     .filter(|proof| proof.matches(&self.root, take_id, &manifest.selection))
-                    .and_then(|proof| proof.verified_live(&mut recovered).ok().flatten());
+                    // This path does not merge an old speaker stream with a separately decoded timed clock. Preserve the existing label-capable full replay for that case.
+                    .filter(|proof| !proof.is_timed_prefix() || (speaker_proof.is_none() && manifest.speaker_intent.is_none()));
+                let mut verified = live_proof.and_then(|proof| proof.verified_live(&mut recovered).ok().flatten());
                 if let Some(prefix) = verified.as_mut().filter(|prefix| !prefix.tail.is_empty()) {
                     let decoder = self.engine(&manifest.selection, false)?;
-                    let decoded = match progress {
-                        Some(observe) => decoder.transcribe_pcm16_with_events(
-                            &prefix.tail, summary.format.sample_rate, summary.format.channels,
-                            &|event| match event {
-                                local_asr::DecodeEvent::Progress(sample) if sample != DecodeProgress::RESET => observe(JobProgress::Decoder(sample)),
-                                local_asr::DecodeEvent::Caption(caption) => observe(JobProgress::Caption(caption)),
-                                _ => (),
-                            },
-                        ),
-                        None => decoder.transcribe_pcm16(&prefix.tail, summary.format.sample_rate, summary.format.channels),
+                    let decoded = if let Some(proof) = live_proof.filter(|proof| proof.is_timed_prefix()) {
+                        prefix.decode_timed_tail(summary.format.sample_rate, |pcm| {
+                            let words = decoder.transcribe_timed_pcm16(pcm, summary.format.sample_rate, summary.format.channels)
+                                .map_err(io::Error::other)?;
+                            if !proof.matches(&self.root, take_id, &manifest.selection) {
+                                return Err(invalid("The timed recognition inputs changed while decoding the suffix."));
+                            }
+                            Ok(words)
+                        })
+                    } else {
+                        match progress {
+                            Some(observe) => decoder.transcribe_pcm16_with_events(
+                                &prefix.tail, summary.format.sample_rate, summary.format.channels,
+                                &|event| match event {
+                                    local_asr::DecodeEvent::Progress(sample) if sample != DecodeProgress::RESET => observe(JobProgress::Decoder(sample)),
+                                    local_asr::DecodeEvent::Caption(caption) => observe(JobProgress::Caption(caption)),
+                                    _ => (),
+                                },
+                            ),
+                            None => decoder.transcribe_pcm16(&prefix.tail, summary.format.sample_rate, summary.format.channels),
+                        }.map_err(io::Error::other)
                     };
                     match decoded {
                         Ok(tail) => {
@@ -1364,7 +1377,7 @@ impl JobStore {
                     }
                 }
                 let raw = if let Some(prefix) = verified {
-                    used_timed_words = manifest.live_coverage.as_ref().is_some_and(|proof| proof.is_timed());
+                    used_timed_words = live_proof.is_some_and(|proof| proof.is_timed() && !proof.is_timed_prefix());
                     if let Some(observe) = progress {
                         observe(JobProgress::Decoder(DecodeProgress { completed: 1, total: 1 }));
                     }

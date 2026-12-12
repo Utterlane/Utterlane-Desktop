@@ -68,6 +68,7 @@ fn final_decode_requires_ordered_commits_and_checks_the_real_stereo_tail() {
             checked_joins: true,
             quiet_join_ms: DEFAULT_QUIET_JOIN_MS,
             timestamp_owned: false,
+            independent_timed_boundary: false,
             timed_inputs: None,
         };
         let verified = proof.verified_live(&mut take).unwrap();
