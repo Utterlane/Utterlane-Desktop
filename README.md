@@ -2,7 +2,7 @@
 
 Utterlane Desktop is a public, local-first desktop transcription application. Its accepted interaction design covers Dictation, Markdown Notes, speaker-labelled Meetings, Lecture captions from computer audio and optional microphones, and a reserved Agentic mode that currently follows the Dictation path.
 
-Utterlane is cross-platform, but only Windows has been tested. Windows x64 is the published preview and the only platform with native validation. **macOS, Linux X11 and Linux Wayland are experimental**: their source implementations are complete, but they are not packaged and native acceptance is still open. See [Platform support](#platform-support).
+Download the latest packages for Windows, Linux and macOS from [GitHub Releases](https://github.com/Utterlane/Utterlane-Desktop/releases/latest). Windows has the broadest testing. Linux X11, Linux Wayland and macOS remain experimental, with the limits below.
 
 - [Run the native graphical workspace](#run-the-native-graphical-workspace) from an Iced source checkout, or use the separate [recorder CLI](#native-recorder-and-recovery-cli).
 - [Windows release packaging](docs/release-packaging.md). Assemble and verify the complete runtime folder before publishing a release.
@@ -15,12 +15,12 @@ Utterlane is cross-platform, but only Windows has been tested. Windows x64 is th
 
 | Platform | Status | What is verified |
 | --- | --- | --- |
-| Windows x64 | **Preview, tested** | Packaged release, live recording, transcription, audio import and export, optional speaker labels, HUD, recovery and release packaging. Synthetic tests and process-death recovery run on this host. |
-| Linux X11 | **Experimental** | Source implementation and the Iced HUD coherent with X11 focus handling. Native X11 acceptance, including Xvfb/Openbox and a real session, is still open. |
-| Linux Wayland | **Experimental** | Source implementation of the wlroots layer-shell HUD, with separate GNOME Shell and KDE Plasma integrations. Native compositor acceptance is still open, and no universal Wayland overlay support is claimed. |
-| macOS | **Experimental** | Source implementation of the AppKit panel and its Keyboard control. A native macOS build and AppKit/Xcode checks have not been run, so no native claim is made. |
+| Windows x64 | **Packaged, tested** | Windows testing covers capture, transcription and recovery. The 0.32.0 release also records package-level media import and export checks. |
+| Linux X11 | **Experimental, packaged** | Linux x86-64 packages were verified on Ubuntu 26.04 (glibc 2.43 required for 0.32.0). The built-in HUD was exercised with picom; a compositor is required for transparency. |
+| Linux Wayland | **Experimental, packaged** | The same Linux archive includes optional GNOME Shell, KDE Plasma and wlroots helpers. Selected HUD interactions passed on GNOME, Plasma and sway; full desktop integration and live capture are still being verified. |
+| macOS 15+ | **Experimental, packaged** | Apple Silicon and Intel builds passed native command-line runtime checks. The apps are unsigned and not notarized. Interactive launch, microphone access and HUD behavior remain unverified. |
 
-Only the Windows build is published. On other platforms, build and run from this checkout; see [Run the native graphical workspace](#run-the-native-graphical-workspace) and [Verification and limits](#verification-and-limits). Report the exact distribution, display session and compositor when filing an issue for an experimental platform.
+See the [0.32.0 release notes](https://github.com/Utterlane/Utterlane-Desktop/releases/tag/v0.32.0) for package verification, the [native Linux HUD handoff](docs/wrap-ups/handoffs/linux-native-hud.md) for what was tested on each desktop environment, and the [Unix installation notes](docs/release-packaging-unix.md#artifacts-and-activation) for setup. Include the OS version and, on Linux, the display session and compositor when filing an issue.
 
 The mockup is a design reference. Its recording, model, import, clipboard and operating-system interactions are demonstrations; they do not establish native capability or crash durability.
 
@@ -32,7 +32,7 @@ From the repository root, run:
 cargo run --locked --manifest-path crates/iced-app/Cargo.toml
 ```
 
-This starts the `utterlane` Iced application. Add `--offline` before Cargo's `--manifest-path` when the pinned dependencies are already cached. To use a separate workspace, append `-- --data-dir "PATH/TO/PRIVATE-DIR"`. The recorder CLI below is a different executable. The [M4 ledger](TODO.md#m4-native-workspace-source-and-validation) records what has been verified through the graphical entry point. A Windows x64 preview is published in [Releases](https://github.com/Utterlane/Utterlane-Desktop/releases); no installer, and no package for macOS or Linux, is provided yet.
+This starts the `utterlane` Iced application. Add `--offline` before Cargo's `--manifest-path` when the pinned dependencies are already cached. To use a separate workspace, append `-- --data-dir "PATH/TO/PRIVATE-DIR"`. The recorder CLI below is a different executable. The [M4 ledger](TODO.md#m4-native-workspace-source-and-validation) records what has been verified through the graphical entry point.
 
 For compressed media imports, explicit M4A recovery exports, or optional M4A compression of live History, approved Windows release packages ship the pinned codec worker and its matching shared libraries with the LGPL notice set; a source checkout can [build the audio codec worker](native/audio-codec/README.md#build-and-exercise) and place it and its libraries beside the executable. In the graphical app on Windows, Linux and macOS, **Storage & privacy** offers compression for new live recordings when the local encode/decode check passes. WAV remains the default and the fallback. The application does not search for a system installation of FFmpeg.
 
