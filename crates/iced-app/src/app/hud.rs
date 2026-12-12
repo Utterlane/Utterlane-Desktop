@@ -9,6 +9,7 @@ pub(crate) use keyboard_control::KeyboardVisit;
 mod motion;
 use motion::{DOT_SIDE, Morph, Pointer, Press};
 pub(super) use finishing::Finishing;
+pub(crate) use finishing::{FinishingDisplay, percentage};
 mod progress_bar;
 mod view;
 mod waveform;
@@ -371,6 +372,7 @@ impl App {
 
     pub(super) fn hud_has_output(&self) -> bool {
         self.workspace.discard_warning.is_some()
+            || self.hud_finishing.visible(self.workspace.can_stop).and_then(|take| take.reason()).is_some()
             || self.hud_caption().is_some()
             || (self.workspace.active && !self.caption_status.is_empty())
             || (self.workspace.active && self.speaker_caption.is_some())

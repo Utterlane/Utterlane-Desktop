@@ -107,16 +107,28 @@ impl App {
         let eta = finishing.map(|take| {
             (
                 take.fraction(),
+                if take.reason().is_some() {
+                    format!("{}%", super::hud::percentage(take.fraction().unwrap_or(0.0)))
+                } else {
+                    take.title().into()
+                },
                 take.measurement(false),
                 take.measurement(true),
+                take.reason(),
+                take.replay(),
+                take.reason().unwrap_or(take.title()),
             )
         });
         let progress = eta
             .as_ref()
-            .map(|(fraction, normal, compact)| MacHudProgress {
+            .map(|(fraction, title, normal, compact, reason, replay, announcement)| MacHudProgress {
                 fraction: *fraction,
+                title,
                 normal_eta: normal,
                 compact_eta: compact,
+                reason: *reason,
+                replay: *replay,
+                announcement: *announcement,
             });
         let mode = self.workspace.mode.as_str();
         let snapshot = MacHudPresentation {

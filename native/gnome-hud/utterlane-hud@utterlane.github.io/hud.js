@@ -50,13 +50,16 @@ export class Hud {
         this.panel.add_child(this.meter);
         this.status = new St.Label({style_class: 'utterlane-status utterlane-meter-label'});
         this.detail = new St.Label({style_class: 'utterlane-status'});
+        this.progressReason = new St.Label({style_class: 'utterlane-status'});
+        this.progressReason.clutter_text.set_line_wrap(true);
+        this.progressReason.clutter_text.set_ellipsize(Pango.EllipsizeMode.NONE);
         this.caption = new St.Label({style_class: 'utterlane-caption'});
         this.caption.clutter_text.set_line_wrap(true);
         this.caption.clutter_text.set_ellipsize(Pango.EllipsizeMode.NONE);
         this.caption.set_clip_to_allocation(true);
         this.speaker = new St.Label({style_class: 'utterlane-caption'});
         this.warning = new St.Label({style_class: 'utterlane-warning'});
-        for (const actor of [this.status, this.detail, this.caption, this.speaker, this.warning])
+        for (const actor of [this.status, this.detail, this.progressReason, this.caption, this.speaker, this.warning])
             this.panel.add_child(actor);
 
         this.edges = new Map();
@@ -191,7 +194,7 @@ export class Hud {
             this.root.hide();
             this.report();
             if (!state) {
-                for (const actor of [this.caption, this.speaker, this.warning, this.status, this.detail])
+                for (const actor of [this.caption, this.speaker, this.warning, this.status, this.detail, this.progressReason])
                     actor.set_text('');
                 this.attemptedSerial = null;
                 this.reveal = 0;
@@ -213,9 +216,14 @@ export class Hud {
             this.record.set_label(recording ? '■' : '●');
             this.record.accessible_name = recording ? 'Stop recording' : 'Start recording';
             this.record.reactive = recording || state.capture === 'idle';
-            this.status.set_text(finishing ? 'Transcribing' : `${state.mode}${recording ? ` · ${elapsed}` : ''}`);
-            this.detail.set_text(({finishing: 'Finishing…', estimating: 'Estimating…',
-                measured: state.eta === undefined ? 'Time unavailable' : `≈ ${state.eta}s left`})[state.progressKind] ?? state.status);
+            const percent = state.fraction === undefined ? '' :
+                `${state.fraction === 1 ? 100 : Math.min(99, Math.round(100 * state.fraction))}%`;
+            this.status.set_text(finishing ? (state.progressTitle ?? 'Transcribing') :
+                `${state.mode}${recording ? ` · ${elapsed}` : ''}`);
+            const eta = ({finishing: 'Finishing…', estimating: 'Estimating…',
+                measured: state.eta === undefined ? 'Time unavailable' : `≈ ${state.eta}s left`})[state.progressKind];
+            this.detail.set_text(finishing ? [percent, eta].filter(Boolean).join(' · ') : state.status);
+            this.progressReason.set_text(state.progressReason ?? '');
             this.caption.set_text(state.caption ?? '');
             this.speaker.set_text(state.speaker ?? '');
             this.warning.set_text(state.warning ?? '');
@@ -268,7 +276,7 @@ export class Hud {
         this.area = area;
         const wasVisible = this.root.visible;
         const size = this.sizes[this.state.mode === 'Lecture' ? 'lecture' : 'compact'];
-        const outputRows = [[this.caption, this.state.caption, 40],
+        const outputRows = [[this.progressReason, this.state.progressReason, 38], [this.caption, this.state.caption, 40],
             [this.speaker, this.state.speaker, 22], [this.warning, this.state.warning, 35]];
         this.outputHeight = outputRows.reduce((total, [, value, height]) => total + (value ? height : 0), 30);
         const scale = Math.min(this.state.scale / 100, area.width / 260, area.height / (40 + this.outputHeight));
@@ -305,7 +313,7 @@ export class Hud {
         const meterRight = singleRow ? width - 8 - 4 * 28 - 4 : width - 8;
         const meterWidth = Math.max(1, Math.floor(meterRight - 98));
         this.place(this.meter, 98, 7, meterWidth, 26);
-        this.place(this.status, 103, 10, meterWidth - 10, 20);
+        this.place(this.status, 103, this.state.progressReason ? 7 : 10, meterWidth - 10, 20);
         this.actions.forEach((action, index) => this.place(action, width - 8 - (4 - index) * 28, singleRow ? 8 : row + 1, 26, 24));
         this.place(this.detail, 12, row + 2, width - (singleRow ? 24 : 131), 22);
         let next = row + 30;
@@ -349,11 +357,17 @@ export class Hud {
                 return;
             const fraction = this.state.fraction;
             if (fraction !== undefined) {
-                ctx.setSourceRGBA(0.24, 0.58, 0.98, 0.70);
-                ctx.rectangle(0, 0, width * fraction, height);
+                const top = this.state.progressReason ? height - 6 : 0;
+                if (this.state.replay) {
+                    const violet = this.state.theme === 'dark' ? [208, 183, 255] : [119, 80, 188];
+                    ctx.setSourceRGBA(...violet.map(channel => channel / 255), 1);
+                } else {
+                    ctx.setSourceRGBA(0.24, 0.58, 0.98, 0.70);
+                }
+                ctx.rectangle(0, top, width * fraction, height - top);
                 ctx.fill();
                 if (fraction > 0 && fraction < 1) {
-                    ctx.rectangle(0, 0, width * fraction, height);
+                    ctx.rectangle(0, top, width * fraction, height - top);
                     ctx.clip();
                     ctx.setSourceRGBA(1, 1, 1, 0.22);
                     ctx.setLineWidth(4);

@@ -67,6 +67,8 @@ inline std::optional<QVariantMap> snapshot(const QVariantMap &map) {
         !has<uint>(map, "elapsed") || !has<uint>(map, "scale") || !scales.contains(scale) ||
         !text(map, "mode", 32) || !text(map, "status", 160) || !text(map, "recognition", 32, true) ||
         !text(map, "caption", 512, true) || !text(map, "speaker", 512, true) || !text(map, "warning", 512, true) ||
+        !text(map, "progressTitle", 32, true) || !text(map, "progressReason", 160, true) ||
+        (map.contains("replay") && !has<bool>(map, "replay")) ||
         (map.contains("take") && !has<qulonglong>(map, "take")) ||
         (map.contains("eta") && !has<uint>(map, "eta")) ||
         (map.contains("fraction") && (!has<double>(map, "fraction") || !normalized(progress))) ||
@@ -86,6 +88,11 @@ inline std::optional<QVariantMap> snapshot(const QVariantMap &map) {
         result.insert("elapsedLabel", time(elapsed));
     if (kind != "unavailable" || map.value("recognition").toString() == "transcribing") {
         QVariantMap bar;
+        if (map.contains("progressTitle"))
+            bar.insert("title", map.value("progressTitle"));
+        if (map.contains("progressReason"))
+            bar.insert("reason", map.value("progressReason"));
+        bar.insert("replay", map.value("replay").toBool());
         if (kind == "finishing") {
             bar.insert("fraction", 1.0);
             bar.insert("etaLabel", QObject::tr("Finishing…"));

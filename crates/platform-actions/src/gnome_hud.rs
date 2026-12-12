@@ -203,6 +203,9 @@ pub struct Snapshot {
     pub warning: Option<String>,
     pub recognition: Option<String>,
     pub finishing: bool,
+    pub progress_title: Option<String>,
+    pub progress_reason: Option<String>,
+    pub replay: bool,
     pub fraction: Option<f64>,
     pub eta: Option<u32>,
     pub keyboard_wanted: bool,
@@ -233,6 +236,9 @@ impl Default for Snapshot {
             warning: None,
             recognition: None,
             finishing: false,
+            progress_title: None,
+            progress_reason: None,
+            replay: false,
             fraction: None,
             eta: None,
             keyboard_wanted: false,
@@ -484,6 +490,12 @@ impl Endpoint {
         bound(&mut state.status, 160);
         if let Some(text) = &mut state.recognition {
             bound(text, 32);
+        }
+        if let Some(text) = &mut state.progress_title {
+            bound(text, 32);
+        }
+        if let Some(text) = &mut state.progress_reason {
+            bound(text, 160);
         }
         for text in [&mut state.caption, &mut state.speaker, &mut state.warning]
             .into_iter()

@@ -201,6 +201,22 @@ impl LiveMonitor {
         })
     }
 
+    pub fn speech_context(&self, requested_full_decode: bool) -> crate::finalization::LiveSpeechContext {
+        let status = self.state();
+        let seconds_per_frame = status.decode_seconds_per_frame.or_else(|| {
+            *self.0.draft_seconds_per_frame.lock().unwrap_or_else(|e| e.into_inner())
+        });
+        let measured_audio_per_wall = seconds_per_frame
+            .filter(|cost| cost.is_finite() && *cost > 0.0 && status.sample_rate > 0)
+            .map(|cost| 1.0 / (cost * f64::from(status.sample_rate)));
+        crate::finalization::LiveSpeechContext {
+            requested_full_decode,
+            had_live_result: status.latest.is_some() || status.tentative.is_some(),
+            unsafe_join: self.0.unsafe_join.load(Ordering::Relaxed),
+            measured_audio_per_wall,
+        }
+    }
+
     fn reusable_frames(&self, status: &LiveStatus) -> Option<u64> {
         let completed = status.committed_frames;
         let total = status.captured_frames;

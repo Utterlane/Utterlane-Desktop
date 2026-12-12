@@ -45,7 +45,7 @@ pub(crate) fn snapshot(state: &Snapshot) -> String {
     let progress = match (state.finishing, state.fraction, state.eta) {
         (false, _, _) => "unavailable",
         (true, Some(1.0), _) => "finishing",
-        (true, Some(_), None) => "estimating",
+        (true, Some(fraction), None) if fraction > 0.0 => "estimating",
         // The W6 renderer's measured view displays “Time unavailable” when there is no ETA, including before the first measurement.
         (true, _, _) => "measured",
     };
@@ -78,11 +78,16 @@ pub(crate) fn snapshot(state: &Snapshot) -> String {
     if let Some(eta) = state.eta {
         let _ = write!(rows, ", 'eta': <uint32 {eta}>");
     }
+    if state.replay {
+        rows.push_str(", 'replay': <true>");
+    }
     for (key, value) in [
         ("caption", &state.caption),
         ("speaker", &state.speaker),
         ("warning", &state.warning),
         ("recognition", &state.recognition),
+        ("progressTitle", &state.progress_title),
+        ("progressReason", &state.progress_reason),
     ] {
         if let Some(text) = value {
             let _ = write!(rows, ", '{key}': <{}>", quote(text));

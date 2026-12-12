@@ -15,6 +15,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "finalization/speech_pass.rs"]
+mod speech_pass;
+pub use speech_pass::{
+    LiveSpeechContext, SavedSpeechPass, SpeechPassEvent, SpeechPassKind, SpeechPassProgress,
+    SpeechPassProjection, SpeechPassUpdate,
+};
+
 /// Conservative speech throughput until a real window is measured (audio seconds per wall second).
 pub const ASR_AUDIO_PER_WALL_SEED: f64 = 1.0;
 /// Conservative speaker throughput until a real window is measured. The recorded Meeting

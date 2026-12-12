@@ -320,10 +320,11 @@ fn recognize_windows(
         cancellation.check()?;
         monitor.stage(LivePhase::Recognizing);
         let started = Instant::now();
+        let submitted = pcm.iter().any(|&sample| sample != 0);
         let decoded = {
             let _priority = speakers.as_ref().map(SpeakerWords::prioritize_speech);
             let prepared = preprocessing.prepare(first, pcm, eof, cancellation)?;
-            if pcm.iter().all(|&sample| sample == 0) {
+            if !submitted {
                 Vec::new()
             } else {
                 let Some(mut words) = decode(prepared.pcm, prepared.format)? else {
@@ -334,7 +335,9 @@ fn recognize_windows(
                 words
             }
         };
-        monitor.measure_decode(owned.end - owned.start, started.elapsed());
+        if submitted {
+            monitor.measure_decode((pcm.len() / channels) as u64, started.elapsed());
+        }
         let seam = owned.start;
         let mut next = WindowText::new(first, owned, decoded);
         if let Some(prior) = previous.take() {
