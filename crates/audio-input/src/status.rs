@@ -1,5 +1,6 @@
 use std::fmt;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputError {
@@ -37,22 +38,27 @@ pub enum InputStatus {
 
 #[derive(Default)]
 pub(super) struct CaptureErrors {
-    first: OnceLock<InputError>,
+    first: OnceLock<(InputError, Instant)>,
     consumer: OnceLock<InputError>,
 }
 
 impl CaptureErrors {
     pub(super) fn record(&self, error: InputError) {
+        let at = Instant::now();
         if matches!(&error, InputError::Consumer(_)) {
-            let _ = self.first.set(error.clone());
+            let _ = self.first.set((error.clone(), at));
             let _ = self.consumer.set(error);
         } else {
-            let _ = self.first.set(error);
+            let _ = self.first.set((error, at));
         }
     }
 
     pub(super) fn first(&self) -> Option<&InputError> {
-        self.first.get()
+        self.failure().map(|(error, _)| error)
+    }
+
+    pub(super) fn failure(&self) -> Option<(&InputError, Instant)> {
+        self.first.get().map(|(error, at)| (error, *at))
     }
 
     pub(super) fn drain_error(&self) -> Option<&InputError> {
@@ -61,16 +67,18 @@ impl CaptureErrors {
     }
 }
 
-/// Keep recording while any selected route can deliver. When none can, keep a concrete cause in caller-supplied route priority order.
-pub fn group_status(statuses: impl IntoIterator<Item = InputStatus>) -> InputStatus {
+/// Keep recording while any selected route can deliver. If every route fails, use the triggering error of the last route to fail. Opening errors have no live timestamp.
+pub fn group_status(statuses: impl IntoIterator<Item = (InputStatus, Option<Instant>)>) -> InputStatus {
     let mut starting = false;
-    let mut failure = None;
-    for status in statuses {
+    let mut failure: Option<(InputError, Option<Instant>)> = None;
+    for (status, failed_at) in statuses {
         match status {
             InputStatus::Ready => return InputStatus::Ready,
             InputStatus::Starting => starting = true,
             InputStatus::Failed(error) => {
-                failure.get_or_insert(error);
+                if failure.as_ref().is_none_or(|(_, previous)| failed_at > *previous) {
+                    failure = Some((error, failed_at));
+                }
             }
         }
     }
@@ -78,7 +86,7 @@ pub fn group_status(statuses: impl IntoIterator<Item = InputStatus>) -> InputSta
         InputStatus::Starting
     } else {
         InputStatus::Failed(
-            failure.unwrap_or_else(|| InputError::Input("No selected source is available.".into())),
+            failure.map(|(error, _)| error).unwrap_or_else(|| InputError::Input("No selected source is available.".into())),
         )
     }
 }

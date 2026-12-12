@@ -236,14 +236,16 @@ impl TransientLecture {
     }
 
     pub fn status(&self) -> InputStatus {
-        let opened = self.routes.iter().filter_map(|route| route.as_ref().ok()).map(|input| {
-            match input.status() {
+        let opened = self.routes.iter().flatten().map(|input| {
+            let (status, failed_at) = input.status_and_failure_time();
+            let private_status = match status {
                 InputStatus::Failed(error) => InputStatus::Failed(private_error(error)),
                 status => status,
-            }
+            };
+            (private_status, failed_at)
         });
         let unopened = self.routes.iter().filter_map(|route| route.as_ref().err())
-            .map(|error| InputStatus::Failed(error.clone()));
+            .map(|error| (InputStatus::Failed(error.clone()), None));
         group_status(opened.chain(unopened))
     }
 
@@ -358,15 +360,15 @@ mod tests {
     #[test]
     fn one_failed_route_does_not_end_another_confirmed_stream() {
         assert_eq!(
-            group_status([unavailable(), InputStatus::Ready]),
+            group_status([(unavailable(), None), (InputStatus::Ready, None)]),
             InputStatus::Ready
         );
         assert_eq!(
-            group_status([unavailable(), InputStatus::Starting]),
+            group_status([(unavailable(), None), (InputStatus::Starting, None)]),
             InputStatus::Starting
         );
         assert!(matches!(
-            group_status([unavailable(), unavailable()]),
+            group_status([(unavailable(), None), (unavailable(), None)]),
             InputStatus::Failed(_)
         ));
     }

@@ -883,10 +883,10 @@ impl MultiTrackTake {
 
     pub fn status(&self) -> InputStatus {
         // A live route failing is more relevant than another route that never opened.
-        let opened = self.handles.iter().filter_map(|track| track.as_ref().ok().map(RunningTake::status));
+        let opened = self.handles.iter().flatten().map(RunningTake::status_and_failure_time);
         let unopened = self.handles.iter().filter_map(|track| track.as_ref().err()).map(|error| {
-            InputStatus::Failed(error.get_ref().and_then(|cause| cause.downcast_ref::<InputError>())
-                .cloned().unwrap_or_else(|| InputError::Input(error.to_string())))
+            (InputStatus::Failed(error.get_ref().and_then(|cause| cause.downcast_ref::<InputError>())
+                .cloned().unwrap_or_else(|| InputError::Input(error.to_string()))), None)
         });
         utterlane_audio_input::group_status(opened.chain(unopened))
     }

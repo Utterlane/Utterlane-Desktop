@@ -81,12 +81,16 @@ pub struct InputSession {
 impl InputSession {
     /// Nonblocking snapshot. `Ready` requires at least one successful nonempty consumer call; terminal errors take precedence.
     pub fn status(&self) -> InputStatus {
-        if let Some(error) = self.state.error() {
-            InputStatus::Failed(error.clone())
+        self.status_and_failure_time().0
+    }
+
+    pub fn status_and_failure_time(&self) -> (InputStatus, Option<Instant>) {
+        if let Some((error, at)) = self.state.errors.failure() {
+            (InputStatus::Failed(error.clone()), Some(at))
         } else if self.accepted_frames() > 0 {
-            InputStatus::Ready
+            (InputStatus::Ready, None)
         } else {
-            InputStatus::Starting
+            (InputStatus::Starting, None)
         }
     }
 

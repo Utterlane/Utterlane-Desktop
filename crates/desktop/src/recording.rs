@@ -701,6 +701,10 @@ impl RunningTake {
     pub fn status(&self) -> InputStatus {
         self.input.status()
     }
+
+    pub(super) fn status_and_failure_time(&self) -> (InputStatus, Option<Instant>) {
+        self.input.status_and_failure_time()
+    }
     pub fn accepted_frames(&self) -> u64 {
         self.input.accepted_frames()
     }

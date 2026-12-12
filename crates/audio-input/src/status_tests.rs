@@ -1,4 +1,5 @@
 use super::{CaptureErrors, InputError, InputStatus, group_status};
+use std::time::{Duration, Instant};
 
 #[test]
 fn terminal_routes_keep_the_first_concrete_failure() {
@@ -12,7 +13,7 @@ fn terminal_routes_keep_the_first_concrete_failure() {
             InputStatus::Failed(initial.clone()),
             InputStatus::Failed(causes[(index + 1) % causes.len()].clone()),
         ];
-        assert_eq!(group_status(routes), InputStatus::Failed(initial.clone()));
+        assert_eq!(group_status(routes.map(|status| (status, None))), InputStatus::Failed(initial.clone()));
     }
 }
 
@@ -20,10 +21,23 @@ fn terminal_routes_keep_the_first_concrete_failure() {
 fn route_failure_does_not_end_another_selected_input() {
     let lost = InputStatus::Failed(InputError::Overrun);
     assert_eq!(
-        group_status([lost.clone(), InputStatus::Starting]),
+        group_status([(lost.clone(), None), (InputStatus::Starting, None)]),
         InputStatus::Starting
     );
-    assert_eq!(group_status([lost, InputStatus::Ready]), InputStatus::Ready);
+    assert_eq!(group_status([(lost, None), (InputStatus::Ready, None)]), InputStatus::Ready);
+}
+
+#[test]
+fn terminal_cause_is_the_failure_of_the_last_surviving_route() {
+    let first = Instant::now();
+    let last = first + Duration::from_secs(30);
+    let cause = InputError::Input("fallback disconnected".into());
+    let routes = [
+        (InputStatus::Failed(InputError::Overrun), Some(first)),
+        (InputStatus::Failed(InputError::Consumer("route could not open".into())), None),
+        (InputStatus::Failed(cause.clone()), Some(last)),
+    ];
+    assert_eq!(group_status(routes), InputStatus::Failed(cause));
 }
 
 #[test]
