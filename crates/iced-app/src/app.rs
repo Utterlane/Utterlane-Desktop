@@ -937,6 +937,13 @@ pub struct Detail {
     pub delivery_fallback: bool,
 }
 
+fn transcript_save_name(original: Option<&Path>) -> String {
+    original
+        .and_then(Path::file_name)
+        .and_then(|name| Path::new(name).with_extension("txt").into_os_string().into_string().ok())
+        .unwrap_or_else(|| "transcript.txt".into())
+}
+
 enum ModelAction {
     Activate(preferences::CatalogEntry, Option<window::Id>),
     Download(preferences::CatalogEntry),
@@ -957,7 +964,7 @@ enum Pick {
     NotesFolder,
     Files,
     ImportFolder,
-    Text { id: String, queued: bool },
+    Text { id: String, queued: bool, file_name: String },
     Note(String),
     Track(String, u16, utterlane_desktop::retention::AudioFormat),
 }
@@ -3008,9 +3015,9 @@ impl App {
                             .path()
                             .into(),
                     },
-                    Pick::Text { id, queued } => {
+                    Pick::Text { id, queued, file_name } => {
                         let path = dialog
-                            .set_file_name("transcript.txt")
+                            .set_file_name(file_name)
                             .save_file()
                             .await?
                             .path()
@@ -4576,11 +4583,12 @@ impl App {
             }
             Message::SaveDetail => {
                 if let Some(d) = &self.detail {
+                    let file_name = transcript_save_name(d.original.as_ref().map(|source| source.reference.path()));
                     if d.delivery_fallback {
                         let text = d.text.clone();
-                        return window::run(self.main, |parent| rfd::AsyncFileDialog::new()
+                        return window::run(self.main, move |parent| rfd::AsyncFileDialog::new()
                             .set_parent(parent)
-                            .set_file_name("transcript.txt"))
+                            .set_file_name(file_name))
                             .then(move |dialog| {
                                 let text = text.clone();
                                 Task::perform(async move {
@@ -4592,6 +4600,7 @@ impl App {
                     return self.pick(Pick::Text {
                         id: d.id.clone(),
                         queued: d.queued,
+                        file_name,
                     });
                 }
             }
