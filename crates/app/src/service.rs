@@ -821,6 +821,7 @@ pub(crate) fn run_with_platform(
         completed_rx,
         searches: BTreeMap::new(),
         waiting: VecDeque::new(),
+        pending_imports: queue::PendingImports::default(),
         running: BTreeMap::new(),
         import_runs: BTreeMap::new(),
         live_jobs: BTreeSet::new(),
@@ -1062,6 +1063,7 @@ struct Service {
     completed_rx: Receiver<WorkerCompletion>,
     searches: BTreeMap<u64, Weak<AtomicBool>>,
     waiting: VecDeque<String>,
+    pending_imports: queue::PendingImports,
     running: BTreeMap<String, JoinHandle<io::Result<transcription::JobResult>>>,
     import_runs: BTreeMap<String, transcription::ImportAttempt>,
     live_jobs: BTreeSet<String>,
@@ -2946,6 +2948,9 @@ impl Service {
                 job = self.store()?.set_import_cancelled(&job.id, false)?;
             }
             if job.status != JobStatus::Completed {
+                if job.source.is_import() {
+                    self.pending_imports.enqueue(job.id.clone(), job.import_duration, job.import_speaker_model.clone());
+                }
                 self.waiting.push_back(job.id.clone());
             }
         }
@@ -2986,6 +2991,7 @@ impl Service {
             }
         } else if let Some(index) = self.waiting.iter().position(|waiting| waiting == id) {
             self.waiting.remove(index);
+            self.pending_imports.cancel(id);
             self.finish_import_cancellation(id);
             self.publish_catalog();
         }
@@ -3560,8 +3566,7 @@ impl Service {
             |id| self.live_jobs.contains(id),
         ) {
             let retry_policy = self.retry_policies.remove(&id);
-            let import = self.catalog.get(&id).filter(|job| job.source.is_import())
-                .map(|job| transcription::ImportAttempt::new(job.import_duration));
+            let import = self.pending_imports.start(&id);
             let started = Vocabulary::new(&self.settings.vocabulary)
                 .map_err(io::Error::other)
                 .and_then(|v| {
@@ -3573,7 +3578,7 @@ impl Service {
                         store = store.with_live_speaker_proof(speaker.proof());
                     }
                     if !self.live_jobs.contains(&id) {
-                        let label_import = import.is_some() && store.import_relabel_model(&id)?.is_some();
+                        let label_import = import.as_ref().and_then(|attempt| attempt.meeting_model()).is_some();
                         let reuse_resident = self.settings.background_jobs() == 1 || label_import;
                         store = store.with_background_gate(self.background_paused.clone(), reuse_resident);
                     }

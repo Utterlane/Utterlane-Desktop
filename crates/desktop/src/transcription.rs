@@ -123,6 +123,8 @@ pub struct Job {
     pub recorded_duration: Option<std::time::Duration>,
     /// Validated source duration, separate from the live-recording archive clock.
     pub import_duration: Option<Duration>,
+    /// Existing persisted intent for a fresh recognition requested by the relabel action.
+    pub import_speaker_model: Option<PathBuf>,
     pub one_speaker: bool,
 }
 
@@ -1091,6 +1093,7 @@ impl JobStore {
                 retention: manifest.retention,
                 recorded_duration: manifest.primary_timing.and_then(|t| t.duration()),
                 import_duration: manifest.import_duration,
+                import_speaker_model: manifest.relabel_speaker_model,
                 one_speaker: manifest.one_speaker,
             },
             result,

@@ -359,6 +359,34 @@ impl ImportTiming {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn timed_file(words: Vec<StoredWord>) -> ImportTiming {
+        ImportTiming {
+            clock: ImportClock::Wav { rate: 16_000 },
+            frames: 32_000,
+            pcm_sha256: [0; 32],
+            words,
+        }
+    }
+
+    #[test]
+    fn import_word_clock_covers_already_accepted_words_as_well_as_the_suffix() {
+        let earlier = (1_600, Some(3_200), "earlier".to_owned());
+        let later = (20_000, Some(21_200), " later".to_owned());
+        let mut complete = timed_file(vec![earlier, later.clone()]);
+        let words = complete.checked_words("earlier later").unwrap();
+        assert_eq!(words[0].start_frame, 1_600);
+        assert_eq!(words[1].start_frame, 20_000);
+        assert_eq!(words.into_iter().map(|word| word.text).collect::<String>(), "earlier later");
+
+        let mut suffix_only = timed_file(vec![later]);
+        assert!(suffix_only.checked_words("earlier later").is_err());
+    }
+}
+
 fn push_words(raw: &mut String, words: &str) {
     if !words.is_empty() {
         if !raw.is_empty() {

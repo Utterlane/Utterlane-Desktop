@@ -28,6 +28,7 @@ fn both_take_id_generations_use_actual_start_even_when_job_directory_is_newer() 
             retention: None,
             recorded_duration: None,
             import_duration: None,
+            import_speaker_model: None,
             one_speaker: false,
         };
         fs::create_dir_all(directory.path().join("transcription-jobs").join(&job.id)).unwrap();

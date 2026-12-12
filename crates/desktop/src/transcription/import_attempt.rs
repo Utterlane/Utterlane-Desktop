@@ -2,18 +2,29 @@ use super::import_progress::{ImportAudioProgress, ImportMeter};
 use local_asr::Cancellation;
 use std::{
     io,
-    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8, Ordering}},
+    path::PathBuf,
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 
-const RECOGNIZING: u8 = 0;
-const CANCELLED: u8 = 1;
-const PUBLISHING: u8 = 2;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Recognizing,
+    Cancelled,
+    Publishing,
+}
+
+#[derive(Debug, Default)]
+struct ImportControl {
+    phase: Phase,
+    meeting_model: Option<PathBuf>,
+}
 
 /// One import's cancellation and publication share a decision point before any result is written.
 #[derive(Clone, Debug, Default)]
 pub struct ImportAttempt {
-    phase: Arc<AtomicU8>,
+    control: Arc<Mutex<ImportControl>>,
     audio: Arc<Mutex<ImportMeter>>,
     changed: Arc<AtomicBool>,
     pub(super) recognition: Cancellation,
@@ -30,6 +41,20 @@ impl ImportAttempt {
 
     pub fn audio_progress(&self) -> ImportAudioProgress {
         self.audio.lock().expect("import meter").snapshot()
+    }
+
+    /// The attempt owns the choice before and during recognition. A late request cannot revive a cancelled import or alter one already saving.
+    pub fn set_meeting_model(&self, model: Option<PathBuf>) -> bool {
+        let mut control = self.control.lock().expect("import controls");
+        if control.phase != Phase::Recognizing {
+            return false;
+        }
+        control.meeting_model = model;
+        true
+    }
+
+    pub fn meeting_model(&self) -> Option<PathBuf> {
+        self.control.lock().expect("import controls").meeting_model.clone()
     }
 
     pub fn take_progress_changed(&self) -> bool {
@@ -70,17 +95,22 @@ impl ImportAttempt {
     }
 
     pub fn cancel(&self) {
-        if self.phase.compare_exchange(RECOGNIZING, CANCELLED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            self.recognition.cancel();
+        {
+            let mut control = self.control.lock().expect("import controls");
+            if control.phase != Phase::Recognizing {
+                return;
+            }
+            control.phase = Phase::Cancelled;
         }
+        self.recognition.cancel();
     }
 
     pub fn cancelled(&self) -> bool {
-        self.phase.load(Ordering::Acquire) == CANCELLED
+        self.control.lock().expect("import controls").phase == Phase::Cancelled
     }
 
     pub fn publishing(&self) -> bool {
-        self.phase.load(Ordering::Acquire) == PUBLISHING
+        self.control.lock().expect("import controls").phase == Phase::Publishing
     }
 
     pub fn shutdown(&self) {
@@ -88,15 +118,20 @@ impl ImportAttempt {
     }
 
     pub(super) fn begin_publication(&self) -> io::Result<()> {
-        self.phase.compare_exchange(RECOGNIZING, PUBLISHING, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| self.changed.store(true, Ordering::Release))
-            .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "This import was cancelled before saving its result."))
+        let mut control = self.control.lock().expect("import controls");
+        if control.phase != Phase::Recognizing {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "This import was cancelled before saving its result."));
+        }
+        control.phase = Phase::Publishing;
+        self.changed.store(true, Ordering::Release);
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn import_cancel_and_publication_have_one_winner() {
@@ -112,5 +147,21 @@ mod tests {
         assert!(saving.publishing());
         assert!(!saving.cancelled());
         assert!(saving.recognition.check().is_ok());
+    }
+
+    #[test]
+    fn meeting_changes_leave_recognition_running_and_cannot_cross_the_result_boundary() {
+        let run = ImportAttempt::default();
+        assert!(run.set_meeting_model(Some(Path::new("speaker.gguf").to_owned())));
+        assert!(run.set_meeting_model(None));
+        assert!(run.recognition.check().is_ok());
+        assert_eq!(run.meeting_model(), None);
+        run.begin_publication().unwrap();
+        assert!(!run.set_meeting_model(Some(Path::new("late.gguf").to_owned())));
+        assert_eq!(run.meeting_model(), None);
+
+        let cancelled = ImportAttempt::default();
+        cancelled.cancel();
+        assert!(!cancelled.set_meeting_model(Some(Path::new("speaker.gguf").to_owned())));
     }
 }

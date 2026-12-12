@@ -1,8 +1,31 @@
-use std::collections::VecDeque;
-#[cfg(any(test, feature = "workspace-ui"))]
-use std::time::Duration;
+use std::{collections::{BTreeMap, VecDeque}, path::PathBuf, time::Duration};
+use utterlane_desktop::transcription::ImportAttempt;
 #[cfg(any(test, feature = "workspace-ui"))]
 use utterlane_desktop::transcription::ImportAudioProgress;
+
+/// The controller owns per-file choices before any worker is admitted. Starting recognition transfers that same attempt.
+#[derive(Default)]
+pub(super) struct PendingImports(BTreeMap<String, ImportAttempt>);
+
+impl PendingImports {
+    pub(super) fn enqueue(&mut self, id: String, audio_duration: Option<Duration>, meeting_model: Option<PathBuf>) {
+        self.0.entry(id).or_insert_with(|| {
+            let attempt = ImportAttempt::new(audio_duration);
+            attempt.set_meeting_model(meeting_model);
+            attempt
+        });
+    }
+
+    pub(super) fn start(&mut self, id: &str) -> Option<ImportAttempt> {
+        self.0.remove(id)
+    }
+
+    pub(super) fn cancel(&mut self, id: &str) {
+        if let Some(attempt) = self.0.remove(id) {
+            attempt.cancel();
+        }
+    }
+}
 
 #[cfg(any(test, feature = "workspace-ui"))]
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -97,5 +120,29 @@ mod tests {
         let cancelling = ImportStage::running(true, false, true, false);
         assert_eq!(cancelling, ImportStage::Cancelling);
         assert!(!cancelling.can_cancel());
+    }
+
+    #[test]
+    fn meeting_choice_follows_only_its_file_from_queue_admission_into_the_worker() {
+        let mut waiting = VecDeque::from(["first".into(), "second".into(), "elsewhere".into()]);
+        let mut pending = PendingImports::default();
+        pending.enqueue("first".into(), Some(Duration::from_secs(30)), Some("speaker.gguf".into()));
+        pending.enqueue("second".into(), None, None);
+        pending.enqueue("elsewhere".into(), None, Some("another.gguf".into()));
+        let first = next_job(&mut waiting, false, 1, 0, false, |_| false).unwrap();
+        let running = pending.start(&first).unwrap();
+        assert_eq!(running.meeting_model(), Some("speaker.gguf".into()));
+        let controller = running.clone();
+        assert!(controller.set_meeting_model(None));
+        assert_eq!(running.meeting_model(), None);
+        assert_eq!(running.audio_progress().total, Some(Duration::from_secs(30)));
+        pending.cancel("elsewhere");
+        assert!(pending.start("elsewhere").is_none());
+        let second = pending.start("second").unwrap();
+        assert_eq!(second.meeting_model(), None);
+        assert!(second.set_meeting_model(Some("second.gguf".into())));
+        assert_eq!(second.meeting_model(), Some("second.gguf".into()));
+        assert_eq!(running.meeting_model(), None);
+        assert!(!second.cancelled());
     }
 }
