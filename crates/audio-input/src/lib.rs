@@ -171,6 +171,13 @@ impl Producer {
     where
         i16: FromSample<T>,
     {
+        self.push_at(format, samples, Instant::now());
+    }
+
+    fn push_at<T: Sample>(&mut self, format: InputFormat, samples: &[T], captured: Instant)
+    where
+        i16: FromSample<T>,
+    {
         if samples.is_empty() || self.state.error().is_some() {
             return;
         }
@@ -183,7 +190,6 @@ impl Producer {
         let complete = samples.len() - samples.len() % channels;
         // A callback may exceed one block. Never split a frame or wait on the storage worker from the device callback.
         let limit = BLOCK_SAMPLES - BLOCK_SAMPLES % channels;
-        let captured = Instant::now();
         for part in samples[..complete].chunks(limit) {
             let mut pcm = match self.free.try_recv() {
                 Ok(buffer) => buffer,

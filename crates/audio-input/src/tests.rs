@@ -372,6 +372,32 @@ fn stream_setup_error_and_zero_frames_are_distinct() {
 }
 
 #[test]
+fn ordinary_native_delivery_is_ready_after_seventy_five_seconds_of_input() {
+    let format = InputFormat { sample_rate: 16_000, channels: 1 };
+    let (observed, ack) = mpsc::sync_channel(0);
+    let session = launch(
+        move |mut input| {
+            let epoch = Instant::now();
+            let mut pcm = [0i16; 4000];
+            for block in 0..300 {
+                pcm.fill(block);
+                input.push_at(format, &pcm, epoch + Duration::from_millis(block as u64 * 250));
+                assert_eq!(ack.recv_timeout(Duration::from_secs(3)).unwrap(), block);
+            }
+            Ok(input)
+        },
+        move |actual, pcm| {
+            assert_eq!(actual, format);
+            assert_eq!(pcm.len(), 4000);
+            observed.send(pcm[0]).unwrap();
+            Ok(())
+        },
+    ).unwrap();
+    assert_eq!(session.status(), InputStatus::Ready);
+    assert_eq!(session.stop().unwrap(), 1_200_000);
+}
+
+#[test]
 fn ready_counts_only_accepted_frames_and_does_not_hide_a_later_storage_failure() {
     let (entered, writing) = mpsc::channel();
     let (release, blocked) = mpsc::channel();
