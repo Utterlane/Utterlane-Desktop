@@ -151,7 +151,8 @@ pub fn main_body<'a>(app: &'a App, body: Element<'a,Message>) -> Element<'a,Mess
 fn finishing_progress_card(display: crate::app::hud::FinishingDisplay) -> Element<'static, Message> {
     let mut labels = row![text(display.title).size(13)].spacing(8).align_y(iced::Center);
     if let Some(fraction) = display.fraction {
-        labels = labels.push(text(format!("{}%", crate::app::hud::percentage(fraction))).size(13));
+        let percent = text(format!("{}%", crate::app::hud::percentage(fraction))).size(13);
+        labels = labels.push(percent);
     }
     labels = labels.push(text(display.measurement).size(13).width(Fill).align_x(iced::alignment::Horizontal::Right));
     let mut card = column![labels.wrap()].spacing(7);

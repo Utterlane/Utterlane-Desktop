@@ -3638,10 +3638,12 @@ impl Service {
                     let ui = self.ui.clone();
                     let job = id.clone();
                     let callback: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(move |completed, _| {
-                        let _ = ui.send(Update::HudLiveSpeaker {
+                        // This callback is the final stage waiting for the same live stream, rather than a background capture snapshot.
+                        let _ = ui.send(Update::HudSpeakerProgress {
                             id: job.clone(),
                             completed,
                             total: 0,
+                            at: Instant::now(),
                         });
                     });
                     callback

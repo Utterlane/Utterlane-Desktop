@@ -12,6 +12,38 @@ mod tests {
     };
 
     #[test]
+    fn completely_reused_speech_keeps_the_live_speaker_drain_measurement() {
+        use utterlane_desktop::finalization::StagePlan;
+
+        let mut finishing = Finishing::default();
+        finishing.begin(
+            "meeting".into(),
+            "whole live result".into(),
+            Some(
+                FinishingPlan::new(16_000, StagePlan::from_seconds(20.0, 20.0, 4.0))
+                    .with_live_speakers(Some(StagePlan::from_seconds(20.0, 5.0, 2.0))),
+            ),
+        );
+        let now = Instant::now();
+        finishing.speech(
+            "meeting",
+            SpeechPassEvent {
+                attempt: 0,
+                update: SpeechPassUpdate::Reused,
+            },
+            now,
+        );
+        finishing.speaker_started("meeting");
+        finishing.speaker_progress("meeting", 160_000, 0, now);
+        let take = finishing.visible(false).unwrap();
+        assert_eq!(take.title(), "Labeling speakers");
+        assert_eq!(take.fraction(), Some(0.5));
+        assert_eq!(take.measurement(false), "≈ 5s left");
+        finishing.live_speaker("meeting", 80_000);
+        assert_eq!(finishing.visible(false).unwrap().fraction(), Some(0.5));
+    }
+
+    #[test]
     fn take_and_attempt_boundaries_reset_the_visible_pass_atomically() {
         let mut finishing = Finishing::default();
         let now = Instant::now();
@@ -99,6 +131,7 @@ pub(in crate::app) struct Take {
     fallback: Fallback,
     speech: Option<(u32, SpeechPassProgress)>,
     speaker: Option<Fallback>,
+    speaker_uses_live: bool,
     fully_reused: bool,
 }
 
@@ -121,6 +154,7 @@ impl Finishing {
             fallback: Fallback::default(),
             speech: None,
             speaker: None,
+            speaker_uses_live: false,
             fully_reused: false,
         });
     }
@@ -196,17 +230,26 @@ impl Finishing {
         total: u64,
         at: Instant,
     ) {
-        if total == 0 || completed > total {
+        if total > 0 && completed > total {
             return;
         }
         self.speaker_started(id);
-        if let Some(speaker) = self
-            .0
-            .as_mut()
-            .filter(|take| take.id == id)
-            .and_then(|take| take.speaker.as_mut())
+        if let Some(take) = self.0.as_mut().filter(|take| take.id == id)
+            && let Some(speaker) = &mut take.speaker
         {
-            speaker.progress(local_asr::DecodeProgress { completed, total }, at);
+            if total == 0 {
+                if speaker.total == 0
+                    && let Some(progress) = &mut take.progress
+                {
+                    take.speaker_uses_live = true;
+                    progress.observe_live_speakers(Duration::from_secs_f64(
+                        completed as f64 / 16_000.0,
+                    ));
+                }
+            } else {
+                take.speaker_uses_live = false;
+                speaker.progress(local_asr::DecodeProgress { completed, total }, at);
+            }
         }
     }
 
@@ -292,6 +335,13 @@ impl Fallback {
 }
 
 impl Take {
+    fn speaker_projection(&self) -> Option<utterlane_desktop::finalization::FinishingProjection> {
+        self.progress
+            .as_ref()
+            .filter(|_| self.speaker_uses_live)?
+            .live_speaker_projection()
+    }
+
     fn kind(&self) -> Option<SpeechPassKind> {
         self.speech.as_ref().map(|(_, pass)| pass.projection().kind)
     }
@@ -324,7 +374,9 @@ impl Take {
 
     fn remaining(&self) -> Option<Duration> {
         if let Some(speaker) = &self.speaker {
-            speaker.remaining
+            self.speaker_projection()
+                .map(|progress| progress.remaining)
+                .or(speaker.remaining)
         } else if let Some((_, speech)) = &self.speech {
             speech.projection().remaining
         } else if self.fully_reused {
@@ -346,7 +398,9 @@ impl Take {
 
     pub(in crate::app) fn fraction(&self) -> Option<f64> {
         if let Some(speaker) = &self.speaker {
-            speaker.fraction()
+            self.speaker_projection()
+                .map(|progress| progress.fraction)
+                .or_else(|| speaker.fraction())
         } else if let Some((_, speech)) = &self.speech {
             Some(speech.projection().fraction)
         } else if self.fully_reused {

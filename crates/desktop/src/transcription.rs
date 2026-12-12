@@ -1337,11 +1337,14 @@ impl JobStore {
                     .live_coverage
                     .as_ref()
                     .filter(|proof| proof.matches(&self.root, take_id, &manifest.selection));
-                // This path does not merge an old speaker stream with a separately decoded timed clock. Preserve the existing label-capable full replay for that case.
-                let speakers_need_full_pass = matched_proof.is_some_and(|proof| proof.is_timed_prefix())
-                    && (speaker_proof.is_some() || manifest.speaker_intent.is_some());
-                let live_proof = matched_proof.filter(|_| !speakers_need_full_pass);
-                let mut verified = live_proof.and_then(|proof| proof.verified_live(&mut recovered).ok().flatten());
+                let mut verified = matched_proof.and_then(|proof| proof.verified_live(&mut recovered).ok().flatten());
+                // Only bypass an otherwise valid prefix if the existing label path can receive the replacement clock. A persisted intent by itself cannot consume that clock.
+                let speakers_need_full_pass = verified.is_some()
+                    && matched_proof.is_some_and(|proof| proof.is_timed_prefix())
+                    && source.is_some();
+                if speakers_need_full_pass {
+                    verified = None;
+                }
                 let format = summary.format;
                 let mut failed_remainder = false;
                 if let Some(prefix) = verified.as_mut().filter(|prefix| !prefix.tail.is_empty()) {
@@ -1350,7 +1353,7 @@ impl JobStore {
                         live.start(SpeechPassKind::Remainder, frames, format.sample_rate);
                     }
                     let decoder = self.engine(&manifest.selection, false)?;
-                    let decoded = if let Some(proof) = live_proof.filter(|proof| proof.is_timed_prefix()) {
+                    let decoded = if let Some(proof) = matched_proof.filter(|proof| proof.is_timed_prefix()) {
                         prefix.decode_timed_tail(summary.format.sample_rate, |pcm| {
                             let words = decoder.transcribe_timed_pcm16(pcm, summary.format.sample_rate, summary.format.channels)
                                 .map_err(io::Error::other)?;
@@ -1399,7 +1402,7 @@ impl JobStore {
                     }
                 }
                 let raw = if let Some(prefix) = verified {
-                    used_timed_words = live_proof.is_some_and(|proof| proof.is_timed() && !proof.is_timed_prefix());
+                    used_timed_words = matched_proof.is_some_and(|proof| proof.is_timed() && !proof.is_timed_prefix());
                     if let Some(live) = live_progress {
                         live.finish_reuse();
                     }

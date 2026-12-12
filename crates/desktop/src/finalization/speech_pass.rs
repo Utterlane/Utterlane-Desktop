@@ -38,12 +38,12 @@ impl LiveSpeechContext {
             } else {
                 SpeechPassKind::Initial { requested: true }
             }
+        } else if !self.had_live_result {
+            SpeechPassKind::Initial { requested: false }
         } else if self.unsafe_join && !rejected_proof {
             SpeechPassKind::UnsafeJoin
-        } else if self.had_live_result {
-            SpeechPassKind::MissingProof
         } else {
-            SpeechPassKind::Initial { requested: false }
+            SpeechPassKind::MissingProof
         }
     }
 }
@@ -293,6 +293,14 @@ mod tests {
         );
         assert_eq!(
             LiveSpeechContext::default().full_pass_kind(false, false),
+            SpeechPassKind::Initial { requested: false }
+        );
+        assert_eq!(
+            LiveSpeechContext {
+                unsafe_join: true,
+                ..Default::default()
+            }
+            .full_pass_kind(false, false),
             SpeechPassKind::Initial { requested: false }
         );
     }
