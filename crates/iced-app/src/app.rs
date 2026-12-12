@@ -5,7 +5,7 @@ use platform_actions::{Activation, Intent, PlatformActions, PlatformEvent, Point
 use std::{
     collections::{HashMap, HashSet},
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
