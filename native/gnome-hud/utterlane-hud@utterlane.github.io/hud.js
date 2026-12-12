@@ -8,6 +8,8 @@ import {dotRelease, HOLD_DELAY_MS, HOVER_DELAY_MS} from './protocol.js';
 
 const dotSize = 44;
 const edgeWidth = 6;
+const placementSampleMs = 16;
+const placementControls = {x: 8, y: 7, placeWidth: 54, cancelWidth: 62, height: 26};
 const arrows = new Map([
     [Clutter.KEY_Left, [-12, 0]], [Clutter.KEY_Right, [12, 0]],
     [Clutter.KEY_Up, [0, -12]], [Clutter.KEY_Down, [0, 12]],
@@ -16,6 +18,13 @@ const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
 const clock = () => GLib.get_monotonic_time() / 1000;
 const live = state => ['recording', 'stop_tail'].includes(state.capture);
 const within = (box, x, y) => x >= box.x && x <= box.x + box.w && y >= box.y && y <= box.y + box.h;
+
+// St emits the same clicked button number for pointer and keyboard activation. Its
+// input-driven click is synchronous; direct activation has no current Clutter event.
+function nonPointerClick() {
+    const event = Clutter.get_current_event();
+    return !event || event.type() === Clutter.EventType.KEY_RELEASE;
+}
 
 export class Hud {
     constructor() {
@@ -33,7 +42,14 @@ export class Hud {
         this.root.add_child(this.dot);
         this.root.add_child(this.panel);
 
-        this.grip = this.button(this.panel, '↕', 'Move floating controls', () => this.toggleScale());
+        this.grip = this.button(this.panel, '↕', 'Move floating controls', () => {
+            if (!this.root.visible || !this.panel.visible || !this.grip.reactive || !nonPointerClick())
+                return;
+            if (this.placement)
+                this.commitPlacement();
+            else
+                this.toggleScale();
+        });
         // Icon-only keyboard control between the move grip and Record. Its accessible name stays
         // textual; the glyph is drawn rather than shipped as a theme-dependent icon.
         this.keyboardButton = this.iconButton(this.panel, 'Keyboard control',
@@ -43,7 +59,10 @@ export class Hud {
             this.button(this.panel, '☷', 'Recent transcripts', () => this.send('Recents')),
             this.button(this.panel, '⚙', 'Settings', () => this.send('Settings')),
             this.button(this.panel, '□', 'Show main window', () => this.send('Restore')),
-            this.button(this.panel, '×', 'Hide controls', () => this.send('Hide')),
+            this.button(this.panel, '×', 'Hide controls', () => {
+                this.cancelPlacement();
+                this.send('Hide');
+            }),
         ];
         this.meter = new St.DrawingArea({style_class: 'utterlane-meter'});
         this.meter.connect('repaint', area => this.paintMeter(area));
@@ -70,14 +89,32 @@ export class Hud {
         this.panel.add_child(this.scaleMenu);
         this.button(this.scaleMenu, '− font size', 'Decrease HUD scale', () => this.send('StepScale', {step: -1}));
         this.button(this.scaleMenu, '+ font size', 'Increase HUD scale', () => this.send('StepScale', {step: 1}));
+        this.placementCancel = this.button(this.panel, 'Cancel', 'Cancel moving floating controls', () => {
+            if (this.placementCancel.visible && this.placementCancel.reactive && nonPointerClick())
+                this.cancelPlacement();
+        });
+        this.placementCancel.hide();
 
         this.bindPress(this.dot, 'dot');
-        this.bindPress(this.grip, 'move');
         this.bindPress(this.record, 'record');
-        this.grip.connect('button-press-event', (_actor, event) => {
-            if (event.get_button() !== 3)
+        // Consume a fresh primary down on these two actors. St.Button's release-based click is
+        // unsuitable here: Mutter can discard the physical owner's release before Clutter sees it.
+        this.grip.connect('button-press-event', (actor, event) => {
+            const button = event.get_button();
+            if (button !== 1 && button !== 3)
                 return Clutter.EVENT_PROPAGATE;
+            if (!this.isPicked(actor, event))
+                return Clutter.EVENT_STOP;
+            if (button === 1)
+                return this.pressGrip(event);
             this.toggleScale();
+            return Clutter.EVENT_STOP;
+        });
+        this.placementCancel.connect('button-press-event', (actor, event) => {
+            if (event.get_button() !== 1)
+                return Clutter.EVENT_PROPAGATE;
+            if (this.placement && this.isPicked(actor, event))
+                this.cancelPlacement();
             return Clutter.EVENT_STOP;
         });
         // Mutter delivers crossings to reactive actors; the outer layout is not a pointer target.
@@ -184,6 +221,7 @@ export class Hud {
         this.state = state;
         this.frame = frame;
         if (!state?.visible) {
+            this.cancelPlacement(false);
             this.scaleMenu.hide();
             this.hover(false);
             this.cancelPress();
@@ -241,6 +279,7 @@ export class Hud {
     }
 
     monitorChanged() {
+        this.cancelPlacement(false);
         this.cancelPress();
         this.monitor = Main.layoutManager.primaryIndex;
         this.anchor = null;
@@ -250,8 +289,17 @@ export class Hud {
     layout() {
         if (!this.state?.visible)
             return;
-        if (Main.sessionMode.isLocked || Main.overview.visible || !Main.layoutManager.monitors[this.monitor] ||
-            global.display.get_monitor_in_fullscreen(this.monitor)) {
+        let monitor = this.placement?.monitor ?? this.monitor;
+        if (monitor !== this.monitor && (!Main.layoutManager.monitors[monitor] ||
+            global.display.get_monitor_in_fullscreen(monitor))) {
+            // An unavailable preview destination must not unmap the committed HUD.
+            this.cancelPlacement(false);
+            this.hover(false);
+            monitor = this.monitor;
+        }
+        if (Main.sessionMode.isLocked || Main.overview.visible || !Main.layoutManager.monitors[monitor] ||
+            global.display.get_monitor_in_fullscreen(monitor)) {
+            this.cancelPlacement(false);
             this.root.hide();
             this.scaleMenu.hide();
             this.hover(false);
@@ -264,7 +312,7 @@ export class Hud {
             this.report();
             return;
         }
-        const area = Main.layoutManager.getWorkAreaForMonitor(this.monitor);
+        const area = Main.layoutManager.getWorkAreaForMonitor(monitor);
         this.area = area;
         const wasVisible = this.root.visible;
         const size = this.sizes[this.state.mode === 'Lecture' ? 'lecture' : 'compact'];
@@ -276,37 +324,59 @@ export class Hud {
         const wide = Math.min(size.w, area.width / scale);
         const row = Math.min(size.h, area.height / scale - this.outputHeight);
         const panelHeight = row + this.outputHeight;
-        const width = dotSize + (wide - dotSize) * this.reveal;
-        const height = dotSize + (panelHeight - dotSize) * this.reveal;
-        const anchor = this.anchor ?? {x: area.x + area.width / 2, y: area.y + area.height - 96};
-        const centerInset = dotSize / 2 + (row / 2 - dotSize / 2) * this.reveal;
+        const placing = Boolean(this.placement);
+        // An already-sent collapse frame can arrive before the publisher sees the hold or
+        // keyboard report. Ending placement must not unmap controls in a focused visit.
+        const reveal = placing || this.keyboard === 'focused' ? 1 : this.reveal;
+        const width = dotSize + (wide - dotSize) * reveal;
+        const height = dotSize + (panelHeight - dotSize) * reveal;
+        const anchor = this.placement?.anchor ?? this.anchor ?? {x: area.x + area.width / 2, y: area.y + area.height - 96};
+        const centerInset = dotSize / 2 + (row / 2 - dotSize / 2) * reveal;
         const displayedWidth = Math.min(area.width, width * scale);
         const displayedHeight = Math.min(area.height, height * scale);
         const x = clamp(anchor.x - displayedWidth / 2, area.x, area.x + area.width - displayedWidth);
         const y = clamp(anchor.y - centerInset * scale, area.y, area.y + area.height - displayedHeight);
         this.box = {x, y, w: displayedWidth, h: displayedHeight, centerY: y + centerInset * scale};
-        const collapsed = this.reveal === 0;
+        const collapsed = reveal === 0;
         this.root.style_class = `utterlane-hud utterlane-${this.state.theme}${collapsed ? ' utterlane-collapsed' : ''}`;
         this.root.set_scale(scale, scale);
         this.place(this.root, x, y, width, height);
-        const expanded = this.reveal >= 1;
+        const expanded = reveal >= 1;
         this.dot.visible = !expanded;
         const target = Math.min(dotSize, width, height);
         this.place(this.dot, (width - target) / 2, centerInset - target / 2, target, target);
         this.place(this.dotGlyph, (target - 16) / 2, (target - 16) / 2, 16, 16);
         this.panel.visible = expanded;
         this.place(this.panel, 0, 0, width, height);
-        this.place(this.grip, 8, 7, 27, 26);
-        this.place(this.keyboardButton, 37, 7, 27, 26);
-        this.place(this.record, 66, 7, 28, 26);
+        const {x: gripX, y: gripY, placeWidth, cancelWidth, height: gripHeight} = placementControls;
+        const controlsShift = placing ? placeWidth + cancelWidth - 27 : 0;
+        this.place(this.grip, gripX, gripY, placing ? placeWidth : 27, gripHeight);
+        if (placing)
+            this.place(this.placementCancel, gripX + placeWidth, gripY, cancelWidth, gripHeight);
+        this.place(this.keyboardButton, 37 + controlsShift, 7, 27, 26);
+        this.place(this.record, 66 + controlsShift, 7, 28, 26);
         const singleRow = width >= 400;
         // The keyboard control no longer reserves a labelled slot beside the waveform, so the meter
         // runs from the capture controls to the utility icons, which share the bar only when wide.
         const meterRight = singleRow ? width - 8 - 4 * 28 - 4 : width - 8;
-        const meterWidth = Math.max(1, Math.floor(meterRight - 98));
-        this.place(this.meter, 98, 7, meterWidth, 26);
-        this.place(this.status, 103, 10, meterWidth - 10, 20);
-        this.actions.forEach((action, index) => this.place(action, width - 8 - (4 - index) * 28, singleRow ? 8 : row + 1, 26, 24));
+        const meterWidth = Math.max(1, Math.floor(meterRight - 98 - controlsShift));
+        this.place(this.meter, 98 + controlsShift, 7, meterWidth, 26);
+        this.place(this.status, 103 + controlsShift, 10, meterWidth - 10, 20);
+        const utilityLeft = width - 8 - this.actions.length * 28;
+        const utilityTop = singleRow ? 8 : row + 1;
+        this.actions.forEach((action, index) => this.place(action, utilityLeft + index * 28, utilityTop, 26, 24));
+        if (placing) {
+            // Park across the control row and, on narrow panels, down to the utility
+            // buttons. Otherwise the preview would chase the pointer away from Hide.
+            const parkY = y + gripY * scale;
+            this.placement.parking = [
+                {x: x + gripX * scale, y: parkY, w: displayedWidth - gripX * scale, h: gripHeight * scale},
+            ];
+            if (!singleRow) {
+                this.placement.parking.push({x: x + utilityLeft * scale, y: parkY,
+                    w: displayedWidth - utilityLeft * scale, h: (utilityTop + 24 - gripY) * scale});
+            }
+        }
         this.place(this.detail, 12, row + 2, width - (singleRow ? 24 : 131), 22);
         let next = row + 30;
         for (const [actor, value, h] of outputRows) {
@@ -381,7 +451,7 @@ export class Hud {
     report() {
         const mapped = this.root.visible && Boolean(this.state?.visible);
         this.peer?.report(mapped, mapped && this.panel.visible ? this.meterWidth : 0,
-            this.hovered === true, this.press?.held === true || this.scaleMenu.visible,
+            this.hovered === true, this.press?.held === true || this.scaleMenu.visible || Boolean(this.placement),
             this.keyboard, this.state?.keyboardSerial ?? 0);
     }
 
@@ -435,7 +505,7 @@ export class Hud {
     }
 
     beginPress(target, event, touch) {
-        if (this.press || !this.state || !this.root.visible)
+        if (this.press || !this.state || !this.root.visible || (this.placement && target !== 'record'))
             return Clutter.EVENT_PROPAGATE;
         this.cancelHoverTimer();
         const [x, y] = event.get_coords();
@@ -505,15 +575,97 @@ export class Hud {
         this.report();
     }
 
+    isPicked(actor, event) {
+        // A second held button can retain the original event target. Only accept this
+        // action if its actor is still under the press, including Shell popup stacking.
+        const picked = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, ...event.get_coords());
+        return picked !== null && actor.contains(picked);
+    }
+
+    pressGrip(event) {
+        if (!this.state?.visible || !this.root.visible || !this.panel.visible || this.press)
+            return Clutter.EVENT_STOP;
+        if (this.placement) {
+            this.commitPlacement();
+            return Clutter.EVENT_STOP;
+        }
+        this.cancelHoverTimer();
+        this.scaleMenu.hide();
+        const [x, y] = event.get_coords();
+        this.placement = {start: this.box, x, y, lastX: x, lastY: y, monitor: this.monitor, anchor: this.anchor};
+        this.grip.set_label('Place');
+        this.grip.accessible_name = 'Place floating controls';
+        this.placementCancel.show();
+        // Wayland motion over other clients need not reach Clutter's stage. Sample only during
+        // this explicit preview and use coordinates only, never aggregate button state.
+        this.placementSource = GLib.timeout_add(GLib.PRIORITY_DEFAULT, placementSampleMs, () => {
+            this.previewPointer();
+            return this.placement ? GLib.SOURCE_CONTINUE : GLib.SOURCE_REMOVE;
+        });
+        this.layout();
+        return Clutter.EVENT_STOP;
+    }
+
+    commitPlacement() {
+        if (this.press)
+            return;
+        // Save what the user sees, including the clamp, rather than an off-screen pointer target.
+        this.monitor = this.placement.monitor;
+        this.anchor = {x: this.box.x + this.box.w / 2, y: this.box.centerY};
+        this.cancelPlacement();
+    }
+
+    previewPointer() {
+        if (this.press)
+            return;
+        const preview = this.placement;
+        const [x, y] = global.get_pointer();
+        if (x === preview.lastX && y === preview.lastY)
+            return;
+        preview.lastX = x;
+        preview.lastY = y;
+        if (preview.parking.some(box => within(box, x, y)))
+            return;
+        preview.monitor = this.monitorAt(x, y, preview.monitor);
+        preview.anchor = this.moveAnchor(preview.start, x - preview.x, y - preview.y);
+        this.layout();
+    }
+
+    cancelPlacement(relayout = true) {
+        if (!this.placement)
+            return;
+        GLib.Source.remove(this.placementSource);
+        this.placement = null;
+        this.placementSource = 0;
+        this.grip.set_label('↕');
+        this.grip.accessible_name = 'Move floating controls';
+        if (this.keyboard === 'focused')
+            this.focusGripBeforeHiding(this.placementCancel);
+        this.placementCancel.hide();
+        if (relayout) {
+            this.layout();
+            const [x, y] = global.get_pointer();
+            if (!within(this.box, x, y))
+                this.hover(false);
+        }
+    }
+
+    monitorAt(x, y, fallback) {
+        const monitor = Main.layoutManager.monitors.findIndex(m =>
+            within({x: m.x, y: m.y, w: m.width, h: m.height}, x, y));
+        return monitor >= 0 ? monitor : fallback;
+    }
+
+    moveAnchor(start, dx, dy) {
+        return {x: start.x + start.w / 2 + dx, y: start.centerY + dy};
+    }
+
     adjust(start, edge, dx, dy, x, y) {
         const size = this.sizes[this.state.mode === 'Lecture' ? 'lecture' : 'compact'];
         const s = this.scale;
         if (edge === 'move' || edge === 'dot') {
-            const monitor = Main.layoutManager.monitors.findIndex(m =>
-                within({x: m.x, y: m.y, w: m.width, h: m.height}, x, y));
-            if (monitor >= 0)
-                this.monitor = monitor;
-            this.anchor = {x: start.x + start.w / 2 + dx, y: start.centerY + dy};
+            this.monitor = this.monitorAt(x, y, this.monitor);
+            this.anchor = this.moveAnchor(start, dx, dy);
         } else {
             const west = edge.includes('w');
             const north = edge.includes('n');
@@ -541,6 +693,13 @@ export class Hud {
     ownsFocus() {
         const focus = global.stage.get_key_focus();
         return focus !== null && this.panel.contains(focus);
+    }
+
+    focusGripBeforeHiding(actor) {
+        const focus = global.stage.get_key_focus();
+        // Unmapping the focused control would otherwise end the entire keyboard visit.
+        if (focus && actor.contains(focus))
+            this.grip.grab_key_focus();
     }
 
     enterKeyboard(expanded) {
@@ -581,22 +740,23 @@ export class Hud {
         const key = event.get_key_symbol();
         const shifting = Boolean(event.get_state() & Clutter.ModifierType.SHIFT_MASK);
         if (key === Clutter.KEY_Tab || key === Clutter.KEY_ISO_Left_Tab) {
-            const order = [this.grip, this.keyboardButton, this.record, ...this.actions]
-                .filter(actor => actor.reactive);
+            const controls = [this.grip, this.placementCancel, this.keyboardButton, this.record, ...this.actions];
             if (this.scaleMenu.visible)
-                order.push(...this.scaleMenu.get_children());
+                controls.push(...this.scaleMenu.get_children());
+            const order = controls.filter(actor => actor.visible && actor.reactive && actor.can_focus);
             const index = order.indexOf(global.stage.get_key_focus());
             const direction = shifting || key === Clutter.KEY_ISO_Left_Tab ? -1 : 1;
-            order[(index + direction + order.length) % order.length].grab_key_focus();
+            const next = index === -1 ? (direction === 1 ? 0 : order.length - 1) :
+                (index + direction + order.length) % order.length;
+            order[next]?.grab_key_focus();
             return Clutter.EVENT_STOP;
         }
         if (key === Clutter.KEY_Escape) {
             if (this.scaleMenu.visible) {
-                const focus = global.stage.get_key_focus();
-                // Unmapping a focused menu child clears stage focus and would end the keyboard visit.
-                if (focus && this.scaleMenu.contains(focus))
-                    this.grip.grab_key_focus();
+                this.focusGripBeforeHiding(this.scaleMenu);
                 this.toggleScale();
+            } else if (this.placement) {
+                this.cancelPlacement();
             } else {
                 this.leaveKeyboard();
                 this.report();
@@ -612,6 +772,7 @@ export class Hud {
         }
         if (arrows.has(key)) {
             const [dx, dy] = arrows.get(key);
+            this.cancelPlacement();
             this.adjust(this.box, shifting ? (dx ? 'e' : 's') : 'move', dx, dy, NaN, NaN);
             return Clutter.EVENT_STOP;
         }
