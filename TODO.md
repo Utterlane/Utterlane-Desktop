@@ -48,6 +48,12 @@ The approved mockup and design kit are the visual and interaction reference. Pre
 - **Batches:** (1) durable Start, ordinary relaunch and actionable recovery; per-route source/storage loss. (2) Notes delivery retry, shared Quit confirmation, external paste and Recents keyboard. (3) typed History filters, import cancellation, finishing summary, result metadata and original-path fallback. (4) contextual Settings and vocabulary editing, honest model and diagnostic states, accessibility and visual fidelity. (5) native qualification on the named hosts.
 - **Status:** batch 1 in progress on `openchamber/gui-durable-start`; no version bump yet.
 
+### Model acquisition follow-up (2026-12-13)
+
+- **Decision:** no Desktop release package carries model weights. The Windows and Unix packagers refuse a `.gguf`, and the application acquires a model only when the user asks: `crates/iced-app/src/models.rs` pins the repository, revision, byte size and SHA-256 from `crates/local-asr/src/catalog.rs`, and the UI confirms the size and source first. The 0.32.3 release is the first model-less package in this line; `native/models/windows-x64-release-models.toml` was deleted, while `native/models/licenses/` and the model cards remain the attribution record.
+- **Resume interrupted downloads:** `crates/iced-app/src/models/hf.rs` uses `hf-hub` 1.0.0 with `local_dir`, which writes the destination with `File::create` and truncates a partial file, and `models.rs` downloads into a per-attempt private staging directory. A failed 674 MB speech-model or 107 MB speaker-model transfer therefore restarts from zero. This is accepted for 0.32.3 because the pinned revision and complete SHA-256 check make the restarted transfer correct, if slow on a poor link.
+- **Return condition:** replace the transfer with a `reqwest` streaming download to a stable `.part` file named after the pin, validate `Range` and `Content-Range`, map 401/403/404/429/5xx to clear errors, and test resume, hash mismatch and an ignored range against a local HTTP fixture. The `Hub` trait already isolates the adapter, so the catalog, UI and persistence need no change.
+
 ## Cross-platform HUD parity program
 
 **Pause, 2026-12-04.** All platform implementations are source-complete at 0.29.5. The program is paused for native validation; resume from the [Short-term roadmap](#short-term-roadmap). No native target is qualified.
