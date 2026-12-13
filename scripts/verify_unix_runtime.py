@@ -6,23 +6,27 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
-import struct
 import subprocess
 import sys
 import tarfile
-import wave
 
 from build_unix_release import native_environment
 import package_unix as package
-from package_windows import MODEL_PIN, REPOSITORY_ROOT as ROOT, load_model_pins, sha256_file
+from package_windows import REPOSITORY_ROOT as ROOT, sha256_file
 
 
 HOST_LIBRARY_PREFIXES = ("/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/")
 MACOS_SYSTEM_PREFIXES = ("/usr/lib/", "/System/Library/")
-SPEECH_FIXTURE = ROOT / "crates/desktop/tests/fixtures/jfk-inaugural-1961-ask-what.wav"
+# Probes that need model weights are not part of release verification any more:
+# no release archive carries weights. The operator repeats them after the app has
+# downloaded a model, and the receipt records that they remain manual gates.
+MANUAL_MODEL_GATES = [
+    "CrispASR model probe on a host-selected model",
+    "resident clip recognition with a host-selected model",
+    "speaker worker protocol with a host-selected speaker model",
+]
 
 
 def inspect(command, env):
@@ -139,8 +143,9 @@ def asset(path):
 
 def verify_sources(path, expected_record):
     seen = set()
-    expected = {data["archive"]: data for name, data in expected_record["inputs"].items()
-                if not name.endswith("_model")}
+    if claimed := sorted(name for name in expected_record["inputs"] if name.endswith("_model")):
+        raise ValueError(f"native record must not claim model inputs: {', '.join(claimed)}")
+    expected = {data["archive"]: data for name, data in expected_record["inputs"].items()}
     with tarfile.open(path, "r|gz") as archive:
         for member in archive:
             if (not member.isreg() or member.name in seen
@@ -160,34 +165,8 @@ def verify_sources(path, expected_record):
         raise ValueError("corresponding-source archive is incomplete")
 
 
-def speech_request(path):
-    with wave.open(str(path), "rb") as source:
-        frames = source.getnframes()
-        rate = source.getframerate()
-        channels = source.getnchannels()
-        if (rate, channels, source.getsampwidth()) != (16000, 1, 2):
-            raise ValueError("invalid format for the resident speech fixture")
-        # Header mirrors the 12-byte read_request header in the Rust worker.
-        return struct.pack("<IIHBB", frames * channels, rate, channels, 2, 1) + b"en" + source.readframes(frames)
-
-
-def speech_text(output):
-    ready, _, remaining = output.partition(b"\n")
-    if re.fullmatch(rb"READY [0-9]+", ready):
-        while remaining:
-            line, _, remaining = remaining.partition(b"\n")
-            if re.fullmatch(rb"PROGRESS \d+ \d+", line):
-                continue
-            length = re.fullmatch(rb"TEXT ([0-9]+)", line)
-            if length and len(remaining) == int(length[1]):
-                return remaining
-            break
-    raise ValueError("invalid terminal TEXT frame from resident speech worker")
-
-
-def witness(executable, resources, relocated, platform, env):
+def witness(executable, relocated, env):
     work = executable.parent
-    engine = work / "crispasr"
     codec = work / "utterlane-audio-codec"
     def programs(*command):
         return subprocess.run(
@@ -196,30 +175,14 @@ def witness(executable, resources, relocated, platform, env):
 
     if b"utterlane [--data-dir" not in programs(executable, "--help").stdout:
         raise ValueError("relocated app did not return the expected command help")
-    models = load_model_pins(MODEL_PIN)
-    speech = resources / models["speech"].package_path
-    speaker = resources / models["speaker"].package_path
-    programs(engine / "crispasr", "--no-prints", "--dry-run-resolve", "--model", speech)
     subprocess.run(
         [sys.executable, "-B", str(ROOT / "native/audio-codec/tests/protocol.py"), str(codec), "-v"],
         cwd=relocated, env=env, timeout=240, check=True,
     )
-    subprocess.run(
-        [sys.executable, "-B", str(ROOT / "native/speaker-stream/tests/protocol.py"),
-         str(engine / "utterlane-speaker-stream"), str(speaker), env["UTTERLANE_SPEAKER_SMOKE_WAV"]],
-        cwd=relocated, env=env, timeout=240, check=True,
-    )
-    library = "libcrispasr.so" if package.linux(platform) else "libcrispasr.dylib"
-    result = subprocess.run(
-        list(map(str, (engine / "utterlane-speech-worker", engine / library, speech, "parakeet", 4))),
-        input=speech_request(SPEECH_FIXTURE), cwd=relocated, env=env, check=True, timeout=180, capture_output=True,
-    )
-    if not re.search(rb"ask what you can do for your country", speech_text(result.stdout), re.IGNORECASE):
-        raise ValueError("relocated speech worker did not transcribe the known local clip")
 
 
 def verify_runtime(args):
-    manifest = package.verify(args.archive, args.platform, args.source_commit, args.tag, MODEL_PIN)
+    manifest = package.verify(args.archive, args.platform, args.source_commit, args.tag)
     root = args.relocate / f"{package.PREFIX}-{manifest['version']}-{args.platform}"
     args.relocate.mkdir()
     root = root.resolve()
@@ -247,15 +210,15 @@ def verify_runtime(args):
         else:
             architecture = "arm64" if args.platform == "macos-arm64" else "x86_64"
             dependencies[name] = audit_macho(binary, root, executable, architecture, env)
-    witness(executable, native_record_path.parent.parent, root, args.platform, env)
+    witness(executable, root, env)
     receipt = {
         "schema": 1, "version": manifest["version"], "platform": args.platform,
         "source_commit": args.source_commit, "runner": record["runner"], "runner_image": record["runner_image"],
         "files": {args.archive.name: asset(args.archive), args.sources.name: asset(args.sources)},
         "native_linkage": dependencies,
         "plasma_host_plugin_on_runner": plasma_plugin,
-        "witnesses": ["app command help", "CrispASR model probe", "resident clip recognition",
-                      "speaker worker protocol", "codec worker protocol without optional generator"],
+        "witnesses": ["app command help", "codec worker protocol without optional generator"],
+        "manual_gates": MANUAL_MODEL_GATES,
     }
     with args.receipt.open("x", encoding="utf-8") as stream:
         json.dump(receipt, stream, indent=2, sort_keys=True)

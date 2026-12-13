@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fixture tests for scripts/package_windows.py.
 
-No real application binary, model, FFmpeg SDK or network access is used. Each test builds its own small artifact tree, then drives the script exactly as a release operator would.
+No real application binary, model weight, FFmpeg SDK or network access is used. Each test builds its own small artifact tree, then drives the script exactly as a release operator would.
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -116,78 +117,6 @@ def run(*arguments: str, program: Path = SCRIPT) -> subprocess.CompletedProcess[
 
 def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def model_pin_text(speech: Path, speaker: Path, license_path: Path, card: Path) -> str:
-    """A fixture pin with the same schema as the release pin, using fixture bytes."""
-    return f"""schema = 1
-
-[[models]]
-id = "parakeet-ultra-q8_0"
-role = "speech"
-name = "Moondream Parakeet Ultra Q8_0"
-upstream = "moondream/parakeet-ultra"
-filename = "parakeet-ultra-q8_0.gguf"
-package_path = "models/parakeet-ultra-q8_0.gguf"
-repo_id = "cstr/parakeet-ultra-GGUF"
-revision = "252cd632a21e98ba5edbdeb61c7274d01c54cb73"
-url = "https://example.invalid/parakeet-ultra-q8_0.gguf"
-bytes = {speech.stat().st_size}
-sha256 = "{digest(speech)}"
-license = "CC-BY-4.0"
-license_file = "{license_path.as_posix()}"
-license_destination = "licenses/CC-BY-4.0.txt"
-card_file = "{card.as_posix()}"
-card_destination = "licenses/Parakeet-Ultra-model-card.md"
-
-[[models]]
-id = "nemotron-3-diarization-q8_0"
-role = "speaker"
-name = "NVIDIA Nemotron-3-Diarization Q8_0"
-upstream = "nvidia/Nemotron-3-Diarization"
-filename = "Nemotron-3-Diarization.q8_0.gguf"
-package_path = "models/Nemotron-3-Diarization.q8_0.gguf"
-repo_id = "nvidia/Nemotron-3-Diarization"
-revision = "52a432672732425e4c19765b9fec9b5810e6f4ba"
-url = "https://example.invalid/Nemotron-3-Diarization.q8_0.gguf"
-bytes = {speaker.stat().st_size}
-sha256 = "{digest(speaker)}"
-license = "OpenMDW-1.1"
-license_file = "{license_path.as_posix()}"
-license_destination = "licenses/OpenMDW-1.1.txt"
-card_file = "{card.as_posix()}"
-card_destination = "licenses/Nemotron-3-Diarization-model-card.md"
-"""
-
-
-class Models:
-    """One synthetic engine-bundled model set and its pin."""
-
-    def __init__(self, root: Path):
-        self.root = root
-        self.speech = root / "parakeet-ultra-q8_0.gguf"
-        self.speaker = root / "Nemotron-3-Diarization.q8_0.gguf"
-        self.license = root / "model-license.txt"
-        self.card = root / "model-card.md"
-        fill(self.speech, "speech-model")
-        fill(self.speaker, "speaker-model")
-        fill(self.license, "model-license")
-        fill(self.card, "model-card")
-        self.pin = root / "windows-x64-release-models.toml"
-        self.write_pin()
-
-    def write_pin(self) -> None:
-        self.pin.write_text(
-            model_pin_text(self.speech, self.speaker, self.license, self.card),
-            encoding="utf-8",
-        )
-
-    def arguments(self) -> list[str]:
-        return [
-            "--speech-model", str(self.speech),
-            "--speaker-model", str(self.speaker),
-            "--model-pin", str(self.pin),
-        ]
 
 
 class PackageTests(unittest.TestCase):
@@ -376,100 +305,86 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("already exists", result.stderr)
 
-    def test_engine_bundled_models_package_and_verify(self) -> None:
-        models = Models(self.tmp_path / "models")
+    def test_package_contains_no_model_weights(self) -> None:
+        """A release folder and ZIP must never carry speech or speaker weights."""
         output = self.tmp_path / "release"
-
-        result = run(*self.artifacts.package_arguments(output), *models.arguments(), "--zip")
-
+        result = run(*self.artifacts.package_arguments(output), "--zip")
         self.assertEqual(result.returncode, 0, result.stderr)
+
         package = output / FOLDER
         manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
-        entries = {entry["path"]: entry for entry in manifest["files"]}
-        self.assertEqual(entries["models/parakeet-ultra-q8_0.gguf"]["bytes"], models.speech.stat().st_size)
-        self.assertEqual(entries["models/parakeet-ultra-q8_0.gguf"]["sha256"], digest(models.speech))
-        self.assertEqual(
-            entries["models/Nemotron-3-Diarization.q8_0.gguf"]["bytes"],
-            models.speaker.stat().st_size,
-        )
-        self.assertEqual(
-            entries["models/Nemotron-3-Diarization.q8_0.gguf"]["sha256"],
-            digest(models.speaker),
-        )
-        self.assertEqual((package / "licenses" / "CC-BY-4.0.txt").read_bytes(), models.license.read_bytes())
-        self.assertEqual((package / "licenses" / "OpenMDW-1.1.txt").read_bytes(), models.license.read_bytes())
-        self.assertEqual(
-            (package / "licenses" / "Parakeet-Ultra-model-card.md").read_bytes(),
-            models.card.read_bytes(),
-        )
+        packaged = {entry["path"] for entry in manifest["files"]}
+        present = {
+            path.relative_to(package).as_posix()
+            for path in package.rglob("*")
+            if path.is_file()
+        }
+        with zipfile.ZipFile(output / f"{FOLDER}.zip") as archive:
+            archived = set(archive.namelist())
+
+        for names in (packaged, present, archived):
+            weights = sorted(name for name in names if name.lower().endswith(".gguf"))
+            self.assertEqual(weights, [], f"model weights in package: {weights}")
+
         notice = (package / "NOTICE").read_text(encoding="utf-8")
-        self.assertIn("Moondream Parakeet Ultra Q8_0", notice)
-        self.assertIn("NVIDIA Nemotron-3-Diarization Q8_0", notice)
-        self.assertIn("CC-BY-4.0", notice)
-        self.assertIn("OpenMDW-1.1", notice)
-        self.assertIn(digest(models.speech), notice)
-        self.assertIn(digest(models.speaker), notice)
+        self.assertIn("No speech or speaker model is included", notice)
         readme = (package / "README.txt").read_text(encoding="utf-8")
-        self.assertIn("models/", readme)
-        self.assertIn("parakeet-ultra-q8_0.gguf", readme)
-        self.assertIn("Nemotron-3-Diarization.q8_0.gguf", readme)
+        self.assertIn("No model weights are included", readme)
 
-        verified = run("--verify-only", str(package))
-        self.assertEqual(verified.returncode, 0, verified.stderr)
-
-    def test_model_size_mismatch_refuses_without_package(self) -> None:
-        models = Models(self.tmp_path / "models")
-        models.speech.write_bytes(models.speech.read_bytes() + b"x")
+    def test_packager_no_longer_accepts_model_arguments(self) -> None:
+        """The bundled mode is gone: the CLI refuses the old arguments outright."""
         output = self.tmp_path / "release"
+        weight = self.tmp_path / "x.gguf"
+        weight.write_bytes(b"weights")
 
-        result = run(*self.artifacts.package_arguments(output), *models.arguments())
+        for arguments in (
+            ("--speech-model", str(weight)),
+            ("--speaker-model", str(weight)),
+            ("--model-pin", str(weight)),
+        ):
+            with self.subTest(argument=arguments[0]):
+                result = run(*self.artifacts.package_arguments(output), *arguments)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(arguments[0], result.stderr)
+                self.assertFalse(output.exists())
 
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("models/parakeet-ultra-q8_0.gguf: size mismatch", result.stderr)
-        self.assertIn("Preflight failed; no package was written.", result.stderr)
-        self.assertFalse(output.exists())
+    def test_preflight_refuses_a_weight_destination(self) -> None:
+        """Defence in depth: a source mapped to a .gguf destination can never ship."""
+        source = self.tmp_path / "speech-model.bin"
+        source.write_bytes(b"weights")
+        spec = PACKAGER.resolve_spec(PACKAGER.parser().parse_args(
+            self.artifacts.package_arguments(self.tmp_path / "release")
+        ))
+        sources = PACKAGER.required_sources(spec) + [PACKAGER.SourceFile(source, "models/x.gguf", "model")]
 
-    def test_model_hash_mismatch_refuses_without_package(self) -> None:
-        models = Models(self.tmp_path / "models")
-        changed = bytearray(models.speech.read_bytes())
-        changed[0] ^= 0xFF
-        models.speech.write_bytes(changed)
+        with self.assertRaises(PACKAGER.PreflightError) as raised:
+            PACKAGER.preflight(spec, sources)
+        self.assertIn("model weights are never packaged", "\n".join(raised.exception.problems))
+        self.assertTrue(PACKAGER.is_model_weight("models/X.GGUF"))
+        self.assertFalse(PACKAGER.is_model_weight("models/README.txt"))
+
+    def test_verify_only_refuses_a_planted_weight(self) -> None:
+        """A weight listed in the manifest with a matching hash is still refused."""
         output = self.tmp_path / "release"
-
-        result = run(*self.artifacts.package_arguments(output), *models.arguments())
-
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("models/parakeet-ultra-q8_0.gguf: SHA-256 mismatch", result.stderr)
-        self.assertFalse(output.exists())
-
-    def test_missing_model_license_refuses_without_package(self) -> None:
-        models = Models(self.tmp_path / "models")
-        models.license.unlink()
-        output = self.tmp_path / "release"
-
-        result = run(*self.artifacts.package_arguments(output), *models.arguments())
-
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("licenses/CC-BY-4.0.txt: missing", result.stderr)
-        self.assertFalse(output.exists())
-
-    def test_verify_only_catches_packaged_model_tamper(self) -> None:
-        models = Models(self.tmp_path / "models")
-        output = self.tmp_path / "release"
-        self.assertEqual(
-            run(*self.artifacts.package_arguments(output), *models.arguments()).returncode,
-            0,
-        )
+        self.assertEqual(run(*self.artifacts.package_arguments(output)).returncode, 0)
         package = output / FOLDER
-        target = package / "models" / "Nemotron-3-Diarization.q8_0.gguf"
-        changed = bytearray(target.read_bytes())
-        changed[len(changed) // 2] ^= 0xFF
-        target.write_bytes(changed)
+        planted = package / "models" / "sneaky.gguf"
+        planted.parent.mkdir(parents=True)
+        planted.write_bytes(b"planted model weights")
+
+        manifest_path = package / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["files"].append({
+            "path": "models/sneaky.gguf",
+            "bytes": planted.stat().st_size,
+            "sha256": digest(planted),
+        })
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
         result = run("--verify-only", str(package))
 
         self.assertEqual(result.returncode, 1)
-        self.assertIn("models/Nemotron-3-Diarization.q8_0.gguf: SHA-256 mismatch", result.stderr)
+        self.assertIn("models/sneaky.gguf: model weights are never packaged", result.stderr)
 
 
 if __name__ == "__main__":

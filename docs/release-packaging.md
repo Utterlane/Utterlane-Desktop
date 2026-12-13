@@ -21,10 +21,6 @@ The release folder `Utterlane-Desktop-<version>-windows-x64/` contains:
 | `crispasr/ggml.dll`, `ggml-base.dll`, `ggml-cpu.dll` | `--crispasr-dir` | CrispASR's inference runtime. `ggml-cpu.dll` carries the tier's instruction set, so the three copies must be three different builds; the packager refuses a package where they are not. |
 | `crispasr/msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`, `vcomp140.dll` | `--crispasr-dir` | The engine's MSVC and OpenMP runtime. Each tier directory carries its own copies because Windows resolves a DLL beside the executable that loads it, not beside the package root. |
 | `crispasr/LICENSE.txt`, `crispasr/THIRD_PARTY_NOTICES.txt` | `--crispasr-dir` | CrispASR and bundled third-party notices. |
-| `models/parakeet-ultra-q8_0.gguf` | `--speech-model` | Pinned Parakeet Ultra Q8_0 speech model. Select it in Settings; it is not loaded automatically. |
-| `models/Nemotron-3-Diarization.q8_0.gguf` | `--speaker-model` | Pinned Nemotron-3-Diarization Q8_0 speaker model for optional speaker labels. |
-| `licenses/CC-BY-4.0.txt`, `licenses/Parakeet-Ultra-model-card.md` | `native/models/licenses/` | Parakeet Ultra license and attribution. |
-| `licenses/OpenMDW-1.1.txt`, `licenses/Nemotron-3-Diarization-model-card.md` | `native/models/licenses/` | Nemotron-3-Diarization license and attribution. |
 | `licenses/FFmpeg-LGPL-3.0.txt` | `native/audio-codec/licenses/` | LGPL v3 text from the pinned SDK. |
 | `licenses/FFmpeg-LICENSE.md` | `native/audio-codec/licenses/` | FFmpeg's licensing explanation at the pinned revision. |
 | `licenses/FFmpeg-build.txt` | `native/audio-codec/licenses/` | Captured SDK build configuration. |
@@ -39,7 +35,13 @@ The release folder `Utterlane-Desktop-<version>-windows-x64/` contains:
 
 The four FFmpeg names follow the current pin in `native/audio-codec/ffmpeg-windows-x64.toml`. Update `FFMPEG_RUNTIME_DLLS` in the script when that pin changes. The script checks that each library is present and hashes it; qualification against the pinned upstream archive remains the job of the native codec build.
 
-The two model files, their URLs, revisions, byte sizes and SHA-256 values are pinned in [`native/models/windows-x64-release-models.toml`](../native/models/windows-x64-release-models.toml). The packager hashes each supplied model before writing anything and refuses a size or hash mismatch. Model terms are separate from the application license: Parakeet Ultra is CC-BY-4.0, Nemotron-3-Diarization is OpenMDW-1.1, and each package carries the matching license text and model card.
+## Models are never packaged
+
+A release package carries **no model weights**. The script refuses any source whose package path or file name ends in `.gguf`, refuses a `.gguf` found in the assembled tree, and refuses a manifest or folder entry that names one. The release workflow makes the same check twice more, on the manifest and on the actual ZIP entries.
+
+This is a product rule, not a size preference. From 0.31.1 through 0.32.2 the Windows ZIP was about 811 MB and the Linux tarball about 847 MB, of which 781,354,528 bytes (96.35% and 92.25%) were two GGUFs. The package did not make first run work either: `models_directory` in `crates/iced-app/src/models.rs` resolves `<app data>/models`, never a folder beside the executable, so the recipient still had to select the shipped files in Settings. The runtime download path already satisfies the need: `catalog()` pins each model's Hugging Face repository, revision, byte size and SHA-256, `download_model()` verifies the complete transfer, and the UI asks for explicit confirmation with the size and source before it starts.
+
+A build that carries weights is refused rather than warned about, because the failure mode is expensive and silent: the archive grows by 781 MB, every download and every artifact copy pays for it, and nothing in the app uses the bundled copy automatically. `python -B -m unittest tests.test_package_windows` proves the rule for the folder, the ZIP, the verifier and the removed command-line arguments.
 
 ## Engine instruction-set tiers
 
@@ -85,7 +87,7 @@ cmake --build <speaker-avx2> --config Release --target utterlane-speaker-stream
 
 Repeat with `native/tiers/baseline.cmake` / `-DUTTERLANE_CPU_TIER=baseline` for the folder root and `native/tiers/avx512.cmake` / `-DUTTERLANE_CPU_TIER=avx512` for the third tier. Copy the five CrispASR runtime files (`crispasr.exe`, `crispasr.dll`, `ggml.dll`, `ggml-base.dll`, `ggml-cpu.dll`) of each tier from `<build>/bin/Release` into its directory, then add the four runtime DLLs, the resident speech worker and that tier's speaker worker beside them, as the workflow's staging step does.
 
-Download the two model files from the revision-pinned URLs in `native/models/windows-x64-release-models.toml` and verify their complete byte sizes and SHA-256 values before packaging. The packager rechecks them, but the operator should not rely on a same-named file from an unrelated download.
+No model file is an input. Do not download weights for a release and do not add a `models/` directory: the packager and the workflow refuse a `.gguf` anywhere in the folder, manifest or ZIP. Confirm the archive is in the tens of megabytes rather than hundreds; a package near 800 MB carried weights even when it launched. The operator still exercises recognition and live speaker labels after the app has downloaded a model of their choice.
 
 Do not use a codec worker copied from an ad hoc test staging directory. Rebuild and install the worker for the release from the pinned SDK, and record the source commit used for the binaries. Two local builds can share a filename but differ in bytes; `manifest.json` records what was shipped, but it cannot prove that the worker was qualified.
 
@@ -98,14 +100,12 @@ python scripts/package_windows.py `
   --exe <release>/utterlane.exe `
   --codec <codec-staging>/bin/utterlane-audio-codec.exe `
   --crispasr-dir <crispasr-bundle> `
-  --speech-model <models>/parakeet-ultra-q8_0.gguf `
-  --speaker-model <models>/Nemotron-3-Diarization.q8_0.gguf `
   --version 0.31.1 `
   --out <release-output> `
   --zip
 ```
 
-Omit `--speech-model` and `--speaker-model` only for a package that intentionally carries no models; the generated `NOTICE` and `README.txt` then say that no model is included. The release workflow always supplies both and fails if the manifest lacks either `models/` entry.
+There is no model argument. `--speech-model`, `--speaker-model` and `--model-pin` were removed with the bundled mode, and passing one is an argument error rather than a quietly ignored option.
 
 The script prints the package path, file count, total bytes and the ZIP SHA-256 when `--zip` is used. It records the source commit from Git `HEAD`; pass `--source-commit` when packaging binaries built from a different commit. It derives the repository URL from `origin`; pass `--source-url` when the checkout has no remote.
 
@@ -131,13 +131,13 @@ Verification checks every manifest entry for presence, byte size and SHA-256, an
 
 The product release version comes from `crates/desktop/Cargo.toml`, not from `crates/iced-app/Cargo.toml`; the 0.31.0 release paired a 0.31.0 desktop product with a 0.34.0 UI crate. A tag run also requires the tag to be exactly `v` followed by that version, so a mismatched tag fails before anything is packaged. A manual dispatch from a branch uses the version in the checkout.
 
-The workflow runs the existing Windows CI gates before packaging: `capture-store`, `audio-input`, `desktop` and the `iced-app` check. It then builds the release `utterlane.exe`, the resident `utterlane-speech-worker.exe`, the pinned FFmpeg codec worker, the pinned CrispASR engine **once per CPU tier** with its speaker worker, and stages one complete engine under `crispasr/`, `crispasr/avx2/` and `crispasr/avx512/`. Before packaging it runs each staged engine's `--dry-run-resolve` against the pinned speech model, which reaches CrispASR's instruction-set guard; a tier the runner cannot execute is reported, and only the AVX-512 tier may be skipped that way. It downloads and verifies the two pinned model GGUFs from `native/models/windows-x64-release-models.toml`, then packages them under `models/` with their license texts and model cards. The FFmpeg URL, byte size and four DLL hashes come from [`native/audio-codec/ffmpeg-windows-x64.toml`](../native/audio-codec/ffmpeg-windows-x64.toml). The CrispASR source and `ggml` revisions are the Desktop pins recorded in [`native/speaker-stream/README.md`](../native/speaker-stream/README.md); update the workflow, the README and this page together when the engine pin changes.
+The workflow runs the existing Windows CI gates before packaging: `capture-store`, `audio-input`, `desktop` and the `iced-app` check. It then builds the release `utterlane.exe`, the resident `utterlane-speech-worker.exe`, the pinned FFmpeg codec worker, the pinned CrispASR engine **once per CPU tier** with its speaker worker, and stages one complete engine under `crispasr/`, `crispasr/avx2/` and `crispasr/avx512/`. The per-tier compile switch stays asserted in the engine build step, and the packager still refuses three tiers that share one `ggml-cpu.dll`; executing the AVX-512 tier needs a host with AVX-512 and remains a manual hardware gate. The FFmpeg URL, byte size and four DLL hashes come from [`native/audio-codec/ffmpeg-windows-x64.toml`](../native/audio-codec/ffmpeg-windows-x64.toml). The CrispASR source and `ggml` revisions are the Desktop pins recorded in [`native/speaker-stream/README.md`](../native/speaker-stream/README.md); update the workflow, the README and this page together when the engine pin changes. The workflow downloads no model and refuses a manifest or ZIP entry ending in `.gguf`.
 
 Packaging uses the same `scripts/package_windows.py` invocation documented above, then runs `--verify-only` twice: once on the assembled folder and once on the folder extracted from the ZIP. The workflow records the manifest entry count, package bytes, ZIP bytes and ZIP SHA-256 in the run summary and uploads the ZIP as a workflow artifact with 30-day retention. The Cargo cache contains only the registry download cache, never a shared `target/` directory.
 
-The 0.31.0 ZIP had 29 entries in `manifest.json` and therefore 30 ZIP entries including `manifest.json` itself; the release note's "29 files" counts manifest entries. Use the manifest, not the prose count, when comparing a package. The engine-bundled 0.31.1 package adds the two `models/` GGUFs and four model license/model-card files, so its manifest entry count is higher; the model files dominate the package size and are largely incompressible.
+The 0.31.0 ZIP had 29 entries in `manifest.json` and therefore 30 ZIP entries including `manifest.json` itself; the release note's "29 files" counts manifest entries. Use the manifest, not the prose count, when comparing a package. A model-less package is back near that entry count and weighs tens of megabytes: the 0.32.3 candidate is expected around the 0.31.0 figure rather than the 0.31.1-0.32.2 sizes, which included 781,354,528 bytes of weights.
 
-Publication is a separate opt-in gate. The original Windows package job and its verification remain in place. The complete release-set job also requires the three [native Unix package jobs](release-packaging-unix.md) to pass. It runs only on a tag push and with the repository variable `UTTERLANE_DESKTOP_RELEASE` exactly `true`. It verifies version, source, size and digest for all staged assets before attaching any asset to the exact tag's existing draft. Previously attached bytes are reused only when the release reports the same size and digest. The job does not overwrite mismatched assets or publish the draft. Windows package signing and the ordinary app journey in a clean location, including recognition and live speaker labels, remain manual gates; the Windows build job continues to exercise the codec protocol and source manifest before packaging.
+Publication is a separate opt-in gate. The original Windows package job and its verification remain in place. The complete release-set job also requires the three [native Unix package jobs](release-packaging-unix.md) to pass. It runs only on a tag push and with the repository variable `UTTERLANE_DESKTOP_RELEASE` exactly `true`. It verifies version, source, size and digest for all staged assets before attaching any asset to the exact tag's existing draft, and refuses a staged `.gguf`. Previously attached bytes are reused only when the release reports the same size and digest. The job does not overwrite mismatched assets or publish the draft. Windows package signing and the ordinary app journey in a clean location remain manual gates; the operator must let the app download a model (or select a local one) and then check recognition and live speaker labels. The Windows build job continues to exercise the codec protocol and source manifest before packaging.
 
 ## Failure reporting
 
@@ -157,7 +157,7 @@ Exit status is zero on success and one on a preflight or verification refusal. T
 
 `utterlane.exe` links `crates/platform-actions` and is distributed under GPL-3.0-only. `NOTICE` and `README.txt` name that obligation and point to the source tree and source archive for the exact commit. Original Utterlane source outside `crates/platform-actions` retains Apache-2.0. The CrispASR bundle is MIT.
 
-The bundled models retain their own terms and are not relicensed by Utterlane. Moondream Parakeet Ultra Q8_0 is CC-BY-4.0; NVIDIA Nemotron-3-Diarization Q8_0 is OpenMDW-1.1. `NOTICE` records each model's source URL, revision, byte size and SHA-256, and the package carries the complete license text and model card for each. The OpenMDW-1.1 terms require retaining the agreement and the notices of origin when the model is distributed.
+No model is redistributed, so a package carries no model licence obligation. The models the catalog offers keep their own terms: Moondream Parakeet Ultra Q8_0 is CC-BY-4.0 and NVIDIA Nemotron-3-Diarization Q8_0 is OpenMDW-1.1. Keep [`native/models/licenses/`](../native/models/licenses) as the repository record of those licenses and model cards for the model a user downloads; it is not a package input. A downloaded model remains the user's copy under the upstream terms, and the application shows the licence before the download starts.
 
 The maintainer approved shipping the pinned FFmpeg codec worker and its four shared libraries. A package carries the SDK's LGPL v3 text, FFmpeg's licensing explanation at the pinned revision, the captured build configuration, the third-party component notices, the source record and the source inventory. The source record names the exact SDK URL, byte size and SHA-256, the upstream revisions and the worker build recipe; it also records the packaged worker and DLL hashes. The script refuses a package when any licence, notice, source-record or inventory file is missing.
 
