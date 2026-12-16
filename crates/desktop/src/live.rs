@@ -714,6 +714,58 @@ mod tests {
     }
 
     #[test]
+    fn first_replay_eta_normalizes_live_decode_throughput_by_sample_rate() {
+        use crate::finalization::{SavedSpeechPass, SpeechPassKind, SpeechPassProgress};
+        for (sample_rate, frames) in [(16_000u32, 16_000u64), (48_000u32, 48_000u64)] {
+            let (sender, _windows) = mpsc::sync_channel(1);
+            let (_reply, results) = mpsc::sync_channel(2);
+            let monitor = LiveMonitor::new(None);
+            let mut live = Live {
+                monitor: monitor.clone(),
+                sender: Some(sender),
+                results: Some(results),
+                cancellation: Cancellation::default(),
+                worker: None,
+                partial: Vec::new(),
+                quiet_frames: 0,
+                has_signal: false,
+                draft: Arc::new(Mutex::new(None)),
+                preview_pending: false,
+                previewed_frames: 0,
+                submitted_end: 0,
+            };
+            // Exercise the production capture format handoff, then record one real-time second
+            // of decoder input (all frames included) completing in 0.5 s of wall time.
+            live.offer(InputFormat { sample_rate, channels: 1 }, 1, &[1_000]);
+            monitor.measure_decode(frames, Duration::from_millis(500));
+            let context = monitor.speech_context(false);
+            let measured = context
+                .measured_audio_per_wall
+                .expect("a measured live decode supplies the replay ETA seed");
+            assert!(
+                (measured - 2.0).abs() < 1e-9,
+                "sample_rate {sample_rate} produced {measured} audio-seconds per wall-second"
+            );
+            let pass = SpeechPassProgress::new(SavedSpeechPass {
+                kind: SpeechPassKind::UnsafeJoin,
+                frames,
+                sample_rate,
+                measured_audio_per_wall: Some(measured),
+            });
+            let projection = pass.projection();
+            assert_eq!(projection.kind, SpeechPassKind::UnsafeJoin);
+            assert_eq!(projection.fraction, 0.0);
+            let remaining = projection
+                .remaining
+                .expect("the first replay pass has a measured ETA before its first sample");
+            assert!(
+                (remaining.as_secs_f64() - 0.5).abs() < 1e-9,
+                "sample_rate {sample_rate} expected 0.5 s remaining, got {remaining:?}"
+            );
+        }
+    }
+
+    #[test]
     fn fallback_drafts_do_not_commit_or_replace_the_original_pcm_window() {
         let (tx, windows) = mpsc::sync_channel(1);
         let (reply, results) = mpsc::sync_channel(2);
