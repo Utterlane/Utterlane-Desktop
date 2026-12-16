@@ -76,6 +76,8 @@ impl JobSource {
 mod import_path;
 mod import_attempt;
 pub use import_attempt::ImportAttempt;
+mod import_progress;
+pub use import_progress::{ImportAudioProgress, import_queue_eta};
 mod relabel;
 pub use relabel::SpeakerIntent;
 use relabel::RelabelAudio;
@@ -119,6 +121,10 @@ pub struct Job {
     pub retention: Option<RetentionPolicy>,
     /// Duration of the verified primary journal prefix used for recognition. Absent for imports and older jobs without timing evidence.
     pub recorded_duration: Option<std::time::Duration>,
+    /// Validated source duration, separate from the live-recording archive clock.
+    pub import_duration: Option<Duration>,
+    /// Existing persisted intent for a fresh recognition requested by the relabel action.
+    pub import_speaker_model: Option<PathBuf>,
     pub one_speaker: bool,
 }
 
@@ -127,6 +133,14 @@ pub struct JobResult {
     pub raw: String,
     pub corrected: String,
     pub recovery_warning: Option<String>,
+}
+
+/// Optional import speaker labels and, only when a fresh timed pass was required, the raw transcript they describe.
+pub struct ImportSpeakerLabels {
+    pub segments: Vec<SpeakerSegment>,
+    pub fresh_raw: Option<String>,
+    /// True when labels were published to retained storage; false keeps session-only labels in controller memory.
+    pub persisted: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -142,6 +156,8 @@ struct Manifest {
     /// Old manifests have no file identity. Do not assume an external pathname still names the audio originally submitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     import_version: Option<ImportVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    import_duration: Option<Duration>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     import_cancelled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -307,20 +323,38 @@ impl SpeechInputs {
 }
 
 /// The displayed pathname is historical metadata. Authority to read it comes from a separate, verified submission-time stamp.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 pub struct ImportReference {
     path: PathBuf,
     version: Option<ImportVersion>,
+    duration: Option<Duration>,
+}
+
+// Duration is optional metadata, not part of the identity used to reselect a previously queued file.
+impl PartialEq for ImportReference {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.version == other.version
+    }
+}
+
+impl Eq for ImportReference {}
+
+impl std::hash::Hash for ImportReference {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&(&self.path, &self.version), state);
+    }
 }
 
 impl ImportReference {
     fn inspect(path: PathBuf) -> io::Result<Self> {
         let mut file = open_import(&path)?;
+        let version = ImportVersion::imported(&file)?;
+        let duration = inspect_import(&path, &mut file)?;
         let original = Self {
-            version: Some(ImportVersion::imported(&file)?),
+            version: Some(version),
             path,
+            duration,
         };
-        inspect_import(&original.path, &mut file)?;
         original.verify(&file)?;
         Ok(original)
     }
@@ -371,6 +405,7 @@ impl Manifest {
             JobSource::File(path) => Some(ImportReference {
                 path: path.clone(),
                 version: self.import_version.clone(),
+                duration: self.import_duration,
             }),
             JobSource::Take(_) | JobSource::RecoveredTake(_) => None,
         }
@@ -562,17 +597,20 @@ fn is_riff_wave(file: &mut File) -> io::Result<bool> {
     }
 }
 
-fn inspect_import(path: &Path, file: &mut File) -> io::Result<()> {
+fn inspect_import(path: &Path, file: &mut File) -> io::Result<Option<Duration>> {
     let worker = local_asr::media::worker_available()?;
-    if is_riff_wave(file)? || (!worker && is_wav(path)) {
+    let wav = is_riff_wave(file)? || (!worker && is_wav(path));
+    let duration = if wav {
         // Keep the strict integrity checks, including rejection of a truncated WAV even if the decoder tolerates it.
-        inspect_wav(file)?;
-        if !worker {
-            return Ok(());
-        }
+        inspect_wav(file)?.map(|wav| wav.duration())
+    } else {
+        None
+    };
+    if worker || !wav {
+        file.rewind()?;
+        local_asr::media::probe_file(file.try_clone()?)?;
     }
-    file.rewind()?;
-    local_asr::media::probe_file(file.try_clone()?)
+    Ok(duration)
 }
 
 fn open_import(path: &Path) -> io::Result<File> {
@@ -594,6 +632,12 @@ struct WavPcm16 {
     format: capture_store::PcmFormat,
     start: u64,
     frames: u64,
+}
+
+impl WavPcm16 {
+    fn duration(&self) -> Duration {
+        Duration::from_secs_f64(self.frames as f64 / f64::from(self.format.sample_rate))
+    }
 }
 
 fn inspect_wav(file: &mut File) -> io::Result<Option<WavPcm16>> {
@@ -814,6 +858,7 @@ impl JobStore {
                 one_speaker: false,
                 live_coverage: None,
                 import_version: original.version,
+                import_duration: original.duration,
                 import_cancelled: false,
                 relabel_speaker_model: None,
                 speaker_intent: None,
@@ -932,6 +977,7 @@ impl JobStore {
             selection,
             retention,
             import_version: None,
+            import_duration: None,
             import_cancelled: false,
             relabel_speaker_model: None,
             speaker_intent: None,
@@ -1054,6 +1100,8 @@ impl JobStore {
                 import_cancelled: status != JobStatus::Completed && manifest.import_cancelled,
                 retention: manifest.retention,
                 recorded_duration: manifest.primary_timing.and_then(|t| t.duration()),
+                import_duration: manifest.import_duration,
+                import_speaker_model: manifest.relabel_speaker_model,
                 one_speaker: manifest.one_speaker,
             },
             result,
@@ -1282,6 +1330,10 @@ impl JobStore {
                 } else {
                     transcribe(&manifest.import_reference().expect("file source"))?
                 };
+                if let Some(attempt) = &self.import_attempt {
+                    attempt.finish_audio();
+                    attempt.store_timing(recognized.timing.clone());
+                }
                 import_timing = recognized.timing;
                 (recognized.text, None)
             }
@@ -1621,6 +1673,78 @@ impl JobStore {
         thread::Builder::new()
             .name("utterlane-transcription".into())
             .spawn(move || store.run_inner(&id, &vocabulary, policy, None, progress.as_deref()))
+    }
+
+    /// Label a whole imported file from its accepted in-memory word clock. A stale or missing clock starts one fresh timed pass over the verified original; a text-off result remains in memory and never writes labels or timing to disk.
+    pub fn run_import_speaker_labels(
+        &self,
+        id: &str,
+        speaker_model: &Path,
+        plain: &JobResult,
+        attempt: &ImportAttempt,
+        generation: u64,
+    ) -> io::Result<ImportSpeakerLabels> {
+        self.cancellation.check()?;
+        if !attempt.labels_current(speaker_model, generation) {
+            return Err(invalid("Speaker labels were turned off or superseded before they started."));
+        }
+        if plain.raw.trim().is_empty() {
+            return Err(invalid("Speaker labels require a non-empty accepted transcript."));
+        }
+        let dir = self.directory(id)?;
+        let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+        let original = manifest.import_reference().ok_or_else(|| invalid("Speaker labels require a verified file import."))?;
+        let retained = self.result(id)?;
+        if let Some(existing) = &retained
+            && existing.raw != plain.raw
+        {
+            return Err(invalid("The retained transcript changed before speaker labeling."));
+        }
+        // Session-only labels have no durable annotation to serialize; skip the durable worker lock file as well.
+        let _lock = retained.as_ref().map(|_| lock_worker(&dir, "speaker.lock")).transpose()?;
+        let persist = retained.is_some();
+        let (label_text, timing, fresh_raw) = match attempt.timing().filter(|timing| timing.binds(&plain.raw)) {
+            Some(timing) => (plain.raw.clone(), timing, None),
+            None => {
+                let mut fresh = import_recovery::transcribe_fresh_timed(self, &manifest, &original)?;
+                let timing = fresh
+                    .timing
+                    .take()
+                    .ok_or_else(|| invalid("Fresh timed transcript has no complete word clock."))?;
+                if persist && fresh.text != plain.raw {
+                    return Err(invalid(
+                        "Fresh timed transcription differs from the saved transcript; the plain transcript is unchanged.",
+                    ));
+                }
+                let fresh_raw = (fresh.text != plain.raw).then_some(fresh.text.clone());
+                (fresh.text, timing, fresh_raw)
+            }
+        };
+        let mut segments = timing.label(&original, &label_text, speaker_model, &self.cancellation)?;
+        if !segments.iter().any(|span| span.speaker.is_some()) {
+            // No speaker evidence: leave the already accepted plain transcript as the visible result.
+            return Ok(ImportSpeakerLabels { segments: Vec::new(), fresh_raw: None, persisted: persist });
+        }
+        for segment in &mut segments {
+            segment.text = segment.text.trim().to_owned();
+        }
+        let receipt = SpeakerReceipt::from_segments(id, &segments);
+        if receipt.restore(id, &label_text)? != segments {
+            return Err(invalid("The timed speaker evidence does not match the transcript."));
+        }
+        if persist {
+            let published = attempt
+                .publish_import_labels(speaker_model, generation, || {
+                    self.publish_speaker_segments(id, plain, &dir, receipt, segments.clone())
+                })?
+                .ok_or_else(|| invalid("Speaker labels were turned off or superseded before publication."))?;
+            return Ok(ImportSpeakerLabels { segments: published, fresh_raw: None, persisted: true });
+        }
+        attempt
+            .publish_import_labels(speaker_model, generation, || Ok(()))?
+            .ok_or_else(|| invalid("Speaker labels were turned off or superseded before publication."))?;
+        // With text retention off, neither labels nor the word clock are written to disk; they live only with the session result.
+        Ok(ImportSpeakerLabels { segments, fresh_raw, persisted: false })
     }
 
     /// Read optional labels for this job's retained raw result, without scanning, repairing, or starting a worker. An error here does not invalidate the separately readable plain result.

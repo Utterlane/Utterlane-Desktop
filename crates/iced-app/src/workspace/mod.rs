@@ -11,6 +11,8 @@ pub(crate) const HOME_RECORD_ID: &str = "home-record";
 pub(crate) const QUIT_BUTTON_ID: &str = "workspace-quit";
 pub(crate) const SETTINGS_BUTTON_ID: &str = "workspace-settings";
 pub(crate) const HOME_ROUTES_ID: &str = "home-recording-routes";
+pub(crate) const IMPORT_FILES_ID: &str = "import-files-invoker";
+pub(crate) const IMPORT_FOLDER_ID: &str = "import-folder-invoker";
 /// Stable names for messages that offer the right-click copy menu.
 pub(crate) const NOTICE_ID: &str = "workspace-notice";
 pub(crate) const DISCARD_WARNING_ID: &str = "workspace-discard-warning";
@@ -30,8 +32,8 @@ pub(crate) use transcript::LIVE_SCROLL;
 pub use chrome::shell;
 pub(crate) use controls::{
     action_button, covered, focusable_tooltip, keyboard_choice, keyboard_pick_list,
-    keyboard_toggle, message_menu_panel, named_action_button, standard_button,
-    standard_button_widget,
+    keyboard_toggle, message_menu_panel, named_action_button, named_keyboard_choice,
+    standard_button, standard_button_widget,
 };
 pub(crate) use crate::message_menu::message_area;
 pub(crate) use focus::{cycle_focus, focus_first_in, focus_in, focus_target_exists, reveal_focus};
