@@ -219,6 +219,7 @@ fn capture_interruption_renders_both_surfaces_and_routes_review_to_the_recovered
         startup: false, help: false,
     });
     app.workspace.notice.clear();
+    app.hud = Some(window::Id::unique());
     let (tx, requests) = mpsc::channel();
     let (_, updates) = mpsc::channel();
     let (_, intents) = mpsc::channel();
