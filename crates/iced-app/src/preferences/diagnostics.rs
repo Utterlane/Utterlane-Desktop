@@ -167,6 +167,12 @@ impl SessionLog {
                 }
             }
             Update::DiagnosticTake(id) => self.capture_subject = self.job_subject(id),
+            Update::CaptureInterrupted(alert) => {
+                self.push("ERROR", "Capture", self.recording_id(), alert.cause.diagnostic());
+            }
+            Update::CaptureRouteLost => {
+                self.push("WARN", "Capture", self.recording_id(), "One audio source stopped; another selected source is still recording");
+            }
             Update::Capture { active, .. } if *active != self.recording => {
                 if *active {
                     if self.capture_subject.is_none() {

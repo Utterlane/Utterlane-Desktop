@@ -583,6 +583,8 @@ pub enum Message {
     Recent(Option<window::Id>, String),
     Closed(window::Id),
     DismissReminder,
+    DismissCaptureInterruption(u32),
+    ReviewCaptureInterruption { generation: u32, from_hud: bool },
     StopReminder,
     ShowHistory(HistoryFilter),
     SkippedImportPage(usize),
@@ -1016,6 +1018,8 @@ pub struct App {
     pub workspace: workspace::ViewState,
     prefs: preferences::Preferences,
     pub recovery: Recovery,
+    capture_interruptions: Vec<service::CaptureInterruption>,
+    capture_route_lost: bool,
     pub detail: Option<Detail>,
     pub queue: Vec<Row>,
     pub import_progress: HashMap<String, JobProgress>,
@@ -1543,6 +1547,8 @@ impl App {
                 workspace,
                 prefs,
                 recovery: Recovery::default(),
+                capture_interruptions: Vec::new(),
+                capture_route_lost: false,
                 detail: None,
                 queue: vec![],
                 import_progress: HashMap::new(),
@@ -2400,6 +2406,22 @@ impl App {
                 }
             }
             Update::Notice(text) => self.workspace.notice = text,
+            Update::CaptureInterrupted(alert) => self.capture_interruptions.push(alert),
+            Update::CaptureRouteLost => self.capture_route_lost = true,
+            Update::CapturePreservationChecked(generation, preservation) => {
+                if let Some(alert) = self.capture_interruptions.iter_mut().find(|alert| alert.generation == generation) {
+                    if alert.preservation == service::CapturePreservation::Checking {
+                        alert.preservation = preservation;
+                    }
+                }
+            }
+            Update::CaptureRecoveryUnavailable(id) => {
+                for alert in &mut self.capture_interruptions {
+                    if alert.preservation.recovery_id() == Some(id.as_str()) {
+                        alert.preservation = service::CapturePreservation::Unavailable;
+                    }
+                }
+            }
             Update::RecordingSetupRequired { setup, origin } => return self.show_recording_setup(setup, origin),
             Update::SkippedImports(reasons) => {
                 self.skipped_imports = reasons;
@@ -2457,6 +2479,9 @@ impl App {
             } => {
                 if !active && self.workspace.active {
                     self.clear_reminder();
+                }
+                if !active {
+                    self.capture_route_lost = false;
                 }
                 if active {
                     self.recording_started.get_or_insert_with(Instant::now);
@@ -3454,11 +3479,13 @@ impl App {
                         || self.recovery.export_outcome.is_some())
             }
             hud::MESSAGE_ID => {
-                self.workspace
+                self.capture_interruption().is_some()
+                    || self.workspace
                     .discard_warning
                     .as_deref()
                     .is_some_and(|text| !text.trim().is_empty())
                     || self.hud_caption().is_some()
+                    || self.capture_route_warning().is_some()
                     || (self.workspace.active && !self.caption_status.trim().is_empty())
                     || (self.workspace.active
                         && self
@@ -3477,6 +3504,13 @@ impl App {
     /// The whole message area in presentation order, with line breaks intact.
     fn hud_message_text(&self) -> Option<String> {
         let mut lines: Vec<&str> = Vec::new();
+        let interruption = self.capture_interruption_text();
+        if let Some(message) = interruption.as_deref() {
+            lines.push(message);
+        }
+        if let Some(message) = self.capture_route_warning() {
+            lines.push(message);
+        }
         if let Some(warning) = self.workspace.discard_warning.as_deref() {
             lines.push(warning);
         }
@@ -3503,6 +3537,22 @@ impl App {
             lines.push(warning);
         }
         (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    pub(crate) fn capture_interruption_text(&self) -> Option<String> {
+        self.capture_interruption().map(|alert| {
+            let newer = self.workspace.active && self.capture_generation != Some(alert.generation);
+            alert.message(newer)
+        })
+    }
+
+    pub(crate) fn capture_interruption(&self) -> Option<&service::CaptureInterruption> {
+        self.capture_interruptions.last()
+    }
+
+    pub(crate) fn capture_route_warning(&self) -> Option<&'static str> {
+        (self.workspace.active && self.capture_route_lost)
+            .then_some("One audio source stopped. Recording continues on another selected source.")
     }
 
     fn open_message_menu(
@@ -4158,6 +4208,25 @@ impl App {
                 );
             }
             Message::DismissReminder => self.clear_reminder(),
+            Message::DismissCaptureInterruption(generation) => {
+                if self.capture_interruption().is_some_and(|alert| alert.generation == generation) {
+                    self.capture_interruptions.pop();
+                    #[cfg(target_os = "macos")]
+                    self.sync_mac_hud_presentation(false);
+                    return self.sync_hud();
+                }
+            }
+            Message::ReviewCaptureInterruption { generation, from_hud } => {
+                if let Some(id) = self.capture_interruption()
+                    .filter(|alert| alert.generation == generation)
+                    .and_then(|alert| alert.preservation.recovery_id())
+                {
+                    self.send(Request::ReviewInterrupted(id.to_owned()));
+                    if from_hud {
+                        return self.restore();
+                    }
+                }
+            }
             Message::StopReminder => {
                 if self.reminder.is_some() && self.workspace.active { self.send(Request::Stop); }
             }

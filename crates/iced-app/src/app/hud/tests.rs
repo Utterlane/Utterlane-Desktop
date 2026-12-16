@@ -158,6 +158,57 @@ fn collapse_waits_for_hover_focus_and_gestures_and_never_hides_an_active_take() 
 }
 
 #[test]
+fn unexpected_stop_keeps_the_hud_open_until_acknowledged_even_after_linger() {
+    use utterlane_controller::service::{CaptureFailure, CaptureInterruption, CapturePreservation};
+    let blocked = tempfile::NamedTempFile::new().unwrap();
+    let (mut app, _unexecuted) = App::boot(&crate::launch::Options {
+        root: Some(blocked.path().to_owned()), tray: false, shortcuts: false,
+        startup: false, help: false,
+    });
+    let now = Instant::now();
+    app.hud = Some(window::Id::unique());
+    app.hud_state.ready = true;
+    app.hud_state.next_area = now + Duration::from_secs(20);
+    app.hud_state.linger_until = now;
+    app.hud_state.current = Some(app.hud_state.frame(false, 1., 0., true));
+    let _ = app.service_event(crate::app::Update::CaptureInterrupted(CaptureInterruption {
+        generation: 42, cause: CaptureFailure::Input, preservation: CapturePreservation::Checking,
+        started: true,
+    }));
+    let _ = app.sync_hud_at(now + Duration::from_secs(10));
+    assert!(app.hud_state.current.is_some_and(|frame| !frame.collapsed));
+    assert!(!app.hud_state.keyboard, "the interruption must not start keyboard control");
+    let _ = app.update_message(Message::DismissCaptureInterruption(41));
+    assert!(app.capture_interruption().is_some(), "a stale action must not dismiss a new fault");
+    let _ = app.update_message(Message::DismissCaptureInterruption(42));
+    let _ = app.service_event(crate::app::Update::CapturePreservationChecked(42, CapturePreservation::Unverified));
+    assert!(app.capture_interruption().is_none(), "late verification must not resurrect the notification");
+}
+
+#[test]
+fn another_interruption_keeps_the_older_alert_and_updates_its_recovery_status() {
+    use utterlane_controller::service::{CaptureFailure, CaptureInterruption, CapturePreservation};
+    let blocked = tempfile::NamedTempFile::new().unwrap();
+    let (mut app, _unexecuted) = App::boot(&crate::launch::Options {
+        root: Some(blocked.path().to_owned()), tray: false, shortcuts: false,
+        startup: false, help: false,
+    });
+    for generation in 41..=42 {
+        let _ = app.service_event(crate::app::Update::CaptureInterrupted(CaptureInterruption {
+            generation, cause: CaptureFailure::Input, preservation: CapturePreservation::Checking,
+            started: generation == 41,
+        }));
+    }
+    let _ = app.service_event(crate::app::Update::CapturePreservationChecked(41, CapturePreservation::Audio {
+        id: "fixture".into(), duration: "0:25.000".into(),
+    }));
+    let _ = app.update_message(Message::DismissCaptureInterruption(42));
+    assert_eq!(app.capture_interruption().unwrap().preservation.recovery_id(), Some("fixture"));
+    let _ = app.service_event(crate::app::Update::CaptureRecoveryUnavailable("fixture".into()));
+    assert_eq!(app.capture_interruption().unwrap().preservation, CapturePreservation::Unavailable);
+}
+
+#[test]
 fn legacy_animation_preference_cannot_disable_the_hud_morph() {
     let data = tempfile::tempdir().unwrap();
     std::fs::write(

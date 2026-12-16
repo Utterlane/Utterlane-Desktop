@@ -19,7 +19,11 @@ use utterlane_desktop::settings::{DecodeResources, DiscardKey};
 pub const MODES: [&str; 5] = ["Dictation", "Notes", "Meeting", "Lecture", "Agentic"];
 
 #[cfg(any(test, feature = "workspace-ui"))]
-pub use utterlane_audio_input::cue::Kind as CueKind;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CueKind {
+    Started,
+    Completed,
+}
 
 #[derive(Clone, Debug)]
 pub enum CapturePreference {

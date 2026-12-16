@@ -20,6 +20,168 @@ struct Session {
 const SYNTHETIC_ROUTE: &str = "Utterlane controller QA input 84ad8f9b";
 
 #[test]
+fn involuntary_stop_reports_the_cause_and_only_plays_after_input_release() {
+    use service::{CaptureFailure, CapturePreservation};
+    use utterlane_audio_input::{InputError, InputStatus, cue::Kind};
+    let root = tempfile::tempdir().unwrap();
+    Settings { microphone: Some(SYNTHETIC_ROUTE.into()), ..Default::default() }.save(root.path()).unwrap();
+    let format = InputFormat { channels: 1, sample_rate: 16_000 };
+    let mut neighbor = PcmSink::new(root.path(), "aaa-neighbor").unwrap();
+    neighbor.accept(format, &[900, -900]).unwrap();
+    drop(neighbor);
+    let session = Session::with_inputs(root.path(), || Ok(vec![SYNTHETIC_ROUTE.into()]), |_| panic!("unexpected clipboard"));
+    session.until(|event| matches!(event, Update::Ready));
+    let routes = Arc::new(std::sync::Mutex::new(vec![InputStatus::Starting]));
+    let (release_entered, release) = mpsc::channel();
+    let (allow_release, gate) = mpsc::channel();
+    session.tx.send(Request::FixtureFaultRoute(release_entered, gate, routes.clone())).unwrap();
+    session.tx.send(Request::Start).unwrap();
+    let mut take = String::new();
+    session.until(|event| match event {
+        Update::FixtureCaptureOpened(id) => { take = id; true }
+        _ => false,
+    });
+    // The test replaces the physical input only. These acknowledged frames are on the real recovery path.
+    let mut sink = PcmSink::new(root.path(), &take).unwrap();
+    let pcm = [130i16, -220, 310, -400];
+    sink.accept(format, &pcm).unwrap();
+    drop(sink);
+    *routes.lock().unwrap() = vec![InputStatus::Ready];
+    session.until(|event| matches!(event, Update::Capture { active: true, .. }));
+    *routes.lock().unwrap() = vec![InputStatus::Failed(InputError::Overrun)];
+    release.recv_timeout(Duration::from_secs(3)).unwrap();
+    session.until(|event| match event {
+        Update::CaptureInterrupted(alert) => {
+            assert_eq!(alert.cause, CaptureFailure::CaptureOverrun);
+            assert_eq!(alert.preservation, CapturePreservation::Checking);
+            true
+        }
+        Update::FixtureCue(Kind::CaptureError) => panic!("error cue preceded confirmed device release"),
+        _ => false,
+    });
+    assert!(!session.events.try_iter().any(|event| matches!(event, Update::FixtureCue(Kind::CaptureError))));
+    allow_release.send(()).unwrap();
+    let mut alert_sounds = 0;
+    session.until(|event| match event {
+        Update::FixtureCue(Kind::CaptureError) => { alert_sounds += 1; false }
+        Update::CapturePreservationChecked(_, CapturePreservation::Audio { id, duration }) => {
+            assert_eq!(id, take);
+            assert_eq!(duration, "<1 ms");
+            true
+        }
+        _ => false,
+    });
+    let export = root.path().join("incident-prefix.wav");
+    recording::export_wav(root.path(), &take, &export).unwrap();
+    assert_eq!(&fs::read(export).unwrap()[44..], &pcm.into_iter().flat_map(i16::to_le_bytes).collect::<Vec<_>>());
+    session.tx.send(Request::ReviewInterrupted(take.clone())).unwrap();
+    session.until(|event| matches!(event, Update::Recovery { id, can_export: true, .. } if id == take));
+    assert!(recording::inspect(root.path(), "aaa-neighbor").unwrap().can_export());
+    session.tx.send(Request::Quit).unwrap();
+    while let Ok(event) = session.events.recv_timeout(Duration::from_secs(3)) {
+        if matches!(event, Update::FixtureCue(Kind::CaptureError)) {
+            alert_sounds += 1;
+        }
+    }
+    assert_eq!(alert_sounds, 1);
+    drop(session);
+    let reopen = Session::open(root.path());
+    reopen.until(|event| match event {
+        Update::CaptureInterrupted(_) | Update::FixtureCue(Kind::CaptureError) => panic!("a recovery receipt is not a new capture failure"),
+        Update::Recovery { id, can_export: true, .. } if id == "aaa-neighbor" => true,
+        _ => false,
+    });
+}
+
+#[test]
+fn remaining_route_and_decoder_failure_keep_capture_active_without_an_error_cue() {
+    use utterlane_audio_input::{InputError, InputStatus, cue::Kind};
+    let root = tempfile::tempdir().unwrap();
+    Settings { microphone: Some(SYNTHETIC_ROUTE.into()), ..Default::default() }.save(root.path()).unwrap();
+    let session = Session::with_inputs(root.path(), || Ok(vec![SYNTHETIC_ROUTE.into()]), |_| panic!("unexpected clipboard"));
+    session.until(|event| matches!(event, Update::Ready));
+    let routes = Arc::new(std::sync::Mutex::new(vec![InputStatus::Ready, InputStatus::Ready]));
+    let (release_entered, release) = mpsc::channel();
+    let (allow_release, gate) = mpsc::channel();
+    session.tx.send(Request::FixtureFaultRoute(release_entered, gate, routes.clone())).unwrap();
+    session.tx.send(Request::Start).unwrap();
+    session.until(|event| matches!(event, Update::Capture { active: true, .. }));
+    routes.lock().unwrap()[0] = InputStatus::Failed(InputError::Input("disconnected".into()));
+    session.until(|event| match event {
+        Update::CaptureRouteLost => true,
+        Update::CaptureInterrupted(_) | Update::FixtureCue(Kind::CaptureError) => panic!("a healthy route still records"),
+        _ => false,
+    });
+    session.tx.send(Request::FixtureFailedStream).unwrap();
+    session.until(|event| match event {
+        Update::Notice(message) if message.contains("Fixture recognition failed.") => true,
+        Update::CaptureInterrupted(_) | Update::FixtureCue(Kind::CaptureError) => panic!("decoder failure must not stop audio"),
+        _ => false,
+    });
+    assert!(matches!(release.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    session.tx.send(Request::Stop).unwrap();
+    session.until(|event| matches!(event, Update::Capture { active: true, status, .. } if status == "Recording · finishing capture…"));
+    release.recv_timeout(Duration::from_secs(3)).unwrap();
+    allow_release.send(()).unwrap();
+    session.until(|event| matches!(event, Update::CaptureGeneration(None)));
+    session.tx.send(Request::Quit).unwrap();
+    while let Ok(event) = session.events.recv_timeout(Duration::from_secs(3)) {
+        assert!(!matches!(event, Update::CaptureInterrupted(_) | Update::FixtureCue(Kind::CaptureError)));
+    }
+}
+
+#[test]
+fn quitting_an_active_capture_does_not_dispatch_an_error_cue() {
+    check_explicit_capture_abort(false);
+}
+
+#[test]
+fn discarding_an_active_capture_does_not_dispatch_an_error_cue() {
+    check_explicit_capture_abort(true);
+}
+
+fn check_explicit_capture_abort(discard: bool) {
+    use utterlane_audio_input::cue::Kind;
+    use utterlane_desktop::settings::DiscardKey;
+    let root = tempfile::tempdir().unwrap();
+    Settings { microphone: Some(SYNTHETIC_ROUTE.into()), discard_key: DiscardKey::Escape, ..Default::default() }
+        .save(root.path()).unwrap();
+    let session = Session::with_inputs(root.path(), || Ok(vec![SYNTHETIC_ROUTE.into()]), |_| panic!("unexpected clipboard"));
+    session.until(|event| matches!(event, Update::Ready));
+    let (release_entered, release) = mpsc::channel();
+    let (allow_release, gate) = mpsc::channel();
+    let routes = Arc::new(std::sync::Mutex::new(vec![utterlane_audio_input::InputStatus::Ready]));
+    session.tx.send(Request::FixtureFaultRoute(release_entered, gate, routes)).unwrap();
+    session.tx.send(Request::Start).unwrap();
+    let mut generation = None;
+    session.until(|event| match event {
+        Update::CaptureGeneration(Some(current)) => { generation = Some(current); false }
+        Update::Capture { active: true, .. } => true,
+        _ => false,
+    });
+    if discard {
+        session.tx.send(Request::DiscardActive {
+            generation: generation.unwrap(), key: DiscardKey::Escape, at: Instant::now(),
+        }).unwrap();
+    } else {
+        session.tx.send(Request::Quit).unwrap();
+    }
+    release.recv_timeout(Duration::from_secs(3)).unwrap();
+    allow_release.send(()).unwrap();
+    if discard {
+        session.until(|event| match event {
+            Update::CaptureInterrupted(_) | Update::FixtureCue(Kind::CaptureError) => panic!("Discard is not a capture fault"),
+            Update::CaptureGeneration(None) => true,
+            _ => false,
+        });
+        session.tx.send(Request::Quit).unwrap();
+    }
+    while let Ok(event) = session.events.recv_timeout(Duration::from_secs(3)) {
+        assert!(!matches!(event, Update::CaptureInterrupted(_) | Update::FixtureCue(Kind::CaptureError)));
+    }
+}
+
+#[test]
 fn failed_stream_drops_queued_words_before_typing() {
     let root = tempfile::tempdir().unwrap();
     let workspace = utterlane_desktop::app_data::AppData::open(root.path()).unwrap();
