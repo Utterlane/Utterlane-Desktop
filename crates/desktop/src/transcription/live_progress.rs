@@ -5,7 +5,7 @@ use local_asr::DecodeProgress;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Sole writer: the saved-audio finalizer and the ordered decoder callbacks it is waiting on.
-pub(super) struct LiveProgress {
+pub(crate) struct LiveProgress {
     pub(super) context: LiveSpeechContext,
     observe: Box<dyn Fn(SpeechPassEvent) + Send + Sync>,
     attempt: AtomicU32,
@@ -13,7 +13,7 @@ pub(super) struct LiveProgress {
 }
 
 impl LiveProgress {
-    pub(super) fn new(
+    pub(crate) fn new(
         context: LiveSpeechContext,
         observe: impl Fn(SpeechPassEvent) + Send + Sync + 'static,
     ) -> Self {
@@ -25,7 +25,7 @@ impl LiveProgress {
         }
     }
 
-    pub(super) fn start(&self, kind: SpeechPassKind, frames: u64, sample_rate: u32) {
+    pub(crate) fn start(&self, kind: SpeechPassKind, frames: u64, sample_rate: u32) {
         let attempt = self.attempt.fetch_add(1, Ordering::Relaxed) + 1;
         self.measured.store(false, Ordering::Relaxed);
         (self.observe)(SpeechPassEvent {
@@ -39,13 +39,13 @@ impl LiveProgress {
         });
     }
 
-    pub(super) fn restart_if_measured(&self, kind: SpeechPassKind, frames: u64, sample_rate: u32) {
+    pub(crate) fn restart_if_measured(&self, kind: SpeechPassKind, frames: u64, sample_rate: u32) {
         if self.measured.load(Ordering::Relaxed) {
             self.start(kind, frames, sample_rate);
         }
     }
 
-    pub(super) fn advance(&self, sample: DecodeProgress) {
+    pub(crate) fn advance(&self, sample: DecodeProgress) {
         let attempt = self.attempt.load(Ordering::Relaxed);
         if attempt != 0 && sample.completed > 0 && sample.completed <= sample.total {
             self.measured.store(true, Ordering::Relaxed);
@@ -59,7 +59,7 @@ impl LiveProgress {
         }
     }
 
-    pub(super) fn finish_reuse(&self) {
+    pub(crate) fn finish_reuse(&self) {
         if self.attempt.load(Ordering::Relaxed) == 0 {
             (self.observe)(SpeechPassEvent {
                 attempt: 0,
@@ -70,6 +70,35 @@ impl LiveProgress {
                 completed: 1,
                 total: 1,
             });
+        }
+    }
+}
+
+/// Forward events from a timed suffix decode without changing its word ownership or PCM coverage.
+pub(crate) fn forward_timed_event(
+    event: local_asr::DecodeEvent,
+    live_progress: Option<&LiveProgress>,
+    progress: Option<&(dyn Fn(super::JobProgress) + Send + Sync)>,
+    frames: u64,
+    sample_rate: u32,
+) {
+    match event {
+        local_asr::DecodeEvent::Progress(sample) => {
+            if let Some(live) = live_progress {
+                if sample == DecodeProgress::RESET {
+                    live.restart_if_measured(SpeechPassKind::Remainder, frames, sample_rate);
+                } else {
+                    live.advance(sample);
+                }
+            }
+            if let Some(observe) = progress {
+                observe(super::JobProgress::Decoder(sample));
+            }
+        }
+        local_asr::DecodeEvent::Caption(caption) => {
+            if let Some(observe) = progress {
+                observe(super::JobProgress::Caption(caption));
+            }
         }
     }
 }

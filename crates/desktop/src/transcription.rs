@@ -27,7 +27,7 @@ use std::{
 #[path = "../tests/speaker/worker.rs"]
 mod speaker_tests;
 mod import_recovery;
-mod live_progress;
+pub(crate) mod live_progress;
 use live_progress::LiveProgress;
 pub(crate) use import_recovery::ImportTiming;
 #[cfg(feature = "controller-test-fixtures")]
@@ -1407,8 +1407,22 @@ impl JobStore {
                     let decoder = self.engine(&manifest.selection, false)?;
                     let decoded = if let Some(proof) = matched_proof.filter(|proof| proof.is_timed_prefix()) {
                         prefix.decode_timed_tail(summary.format.sample_rate, |pcm| {
-                            let words = decoder.transcribe_timed_pcm16(pcm, summary.format.sample_rate, summary.format.channels)
-                                .map_err(io::Error::other)?;
+                            let observe_timed = |event| {
+                                live_progress::forward_timed_event(
+                                    event,
+                                    live_progress,
+                                    progress,
+                                    frames,
+                                    format.sample_rate,
+                                )
+                            };
+                            let words = decoder.transcribe_timed_pcm16_with_events(
+                                pcm,
+                                summary.format.sample_rate,
+                                summary.format.channels,
+                                &observe_timed,
+                            )
+                            .map_err(io::Error::other)?;
                             if !proof.matches(&self.root, take_id, &manifest.selection) {
                                 return Err(invalid("The timed recognition inputs changed while decoding the suffix."));
                             }
