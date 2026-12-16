@@ -13,6 +13,32 @@ const STEREO: PcmFormat = PcmFormat {
 };
 
 #[test]
+fn ordinary_capture_passes_thirty_seconds_and_first_part_rotation() {
+    let root = Sandbox::new();
+    let store = Store::open(&root.0).unwrap();
+    let format = PcmFormat { sample_rate: 48_000, channels: 2 };
+    let mut capture = store.start("long", format).unwrap();
+    let mut block = vec![0i16; 48_000];
+    for half_second in 0..150 {
+        block.fill(half_second);
+        assert_eq!(capture.append_pcm(&block).unwrap(), (half_second as u64 + 1) * 24_000);
+    }
+    capture.finish().unwrap();
+    let mut saved = store.recover("long").unwrap();
+    assert_eq!((saved.summary().frames, saved.summary().state), (3_600_000, State::Completed));
+    let mut blocks = 0i16;
+    saved.visit(|record| {
+        if let Record::Pcm(bytes) = record {
+            assert_eq!(bytes.len(), 96_000);
+            assert!(bytes.chunks_exact(2).all(|pcm| pcm == blocks.to_le_bytes()));
+            blocks += 1;
+        }
+        Ok(())
+    }).unwrap();
+    assert_eq!(blocks, 150);
+}
+
+#[test]
 fn new_store_opens_in_existing_private_directory() {
     let root = Sandbox::new();
     Store::open(root.0.as_path()).unwrap();

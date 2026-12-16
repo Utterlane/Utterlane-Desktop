@@ -221,6 +221,12 @@ impl App {
             Capture::StopTail if recognition == "Transcription unavailable" => "Finishing capture · transcription unavailable",
             Capture::StopTail => "Recording · finishing capture…",
         };
+        let interruption = self.capture_interruption();
+        let status = if live {
+            status
+        } else {
+            interruption.map_or(status, |alert| alert.native_title())
+        };
         let caption = finishing
             .map(|take| take.caption.as_str())
             .or_else(|| live.then_some(self.caption.as_str()))
@@ -233,7 +239,9 @@ impl App {
             .as_ref()
             .or(self.warning.as_ref())
             .filter(|_| live)
-            .cloned();
+            .cloned()
+            .or_else(|| self.capture_route_warning().map(str::to_owned))
+            .or_else(|| interruption.map(|alert| alert.native_detail()));
         let take = native
             .has_take()
             .then_some(u64::from(native.capture_generation));

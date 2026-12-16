@@ -4,12 +4,14 @@ pub mod cue;
 pub mod output;
 mod meter;
 mod native;
+mod status;
 pub use native::{
     list_input_devices, list_playback_devices, start_input, start_source, start_source_timed,
 };
+pub use status::{InputError, InputStatus, group_status};
+use status::CaptureErrors;
 
 use cpal::{FromSample, Sample};
-use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -34,46 +36,11 @@ pub enum CaptureSource {
     Playback(Option<String>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InputError {
-    /// Discovery, device configuration, native stream, or thread startup failed.
-    Input(String),
-    /// The storage/consumer callback rejected a block; its message is preserved.
-    Consumer(String),
-    /// The consumer could not keep up. Capture stopped at the first missing block.
-    Overrun,
-    /// Stop completed without a single nonempty accepted block.
-    NoFrames,
-}
-
-impl fmt::Display for InputError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Input(message) => write!(f, "Audio input: {message}"),
-            Self::Consumer(message) => write!(f, "Audio consumer: {message}"),
-            Self::Overrun => f.write_str(
-                "Capture stopped: the audio consumer fell behind and the input buffer filled",
-            ),
-            Self::NoFrames => f.write_str("Capture stopped before any frames were accepted"),
-        }
-    }
-}
-
-impl std::error::Error for InputError {}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InputStatus {
-    Starting,
-    Ready,
-    Failed(InputError),
-}
-
 struct State {
     accepted: AtomicU64,
     endpoint_name: OnceLock<String>,
     levels: Mutex<meter::History>,
-    source_error: OnceLock<InputError>,
-    consumer_error: OnceLock<InputError>,
+    errors: CaptureErrors,
     shutdown: SyncSender<Shutdown>,
 }
 
@@ -84,23 +51,16 @@ enum Shutdown {
 
 impl State {
     fn error(&self) -> Option<&InputError> {
-        // A storage failure while draining an interrupted stream must still reach the caller.
-        self.consumer_error
-            .get()
-            .or_else(|| self.source_error.get())
+        self.errors.first()
     }
 
     fn fail(&self, error: InputError) {
-        let slot = match &error {
-            InputError::Consumer(_) => &self.consumer_error,
-            _ => &self.source_error,
-        };
-        let _ = slot.set(error);
+        self.errors.record(error);
         let _ = self.shutdown.try_send(Shutdown::Requested);
     }
 
     fn result(&self) -> Result<u64, InputError> {
-        if let Some(error) = self.error() {
+        if let Some(error) = self.errors.drain_error() {
             return Err(error.clone());
         }
         match self.accepted.load(Ordering::Acquire) {
@@ -121,12 +81,16 @@ pub struct InputSession {
 impl InputSession {
     /// Nonblocking snapshot. `Ready` requires at least one successful nonempty consumer call; terminal errors take precedence.
     pub fn status(&self) -> InputStatus {
-        if let Some(error) = self.state.error() {
-            InputStatus::Failed(error.clone())
+        self.status_and_failure_time().0
+    }
+
+    pub fn status_and_failure_time(&self) -> (InputStatus, Option<Instant>) {
+        if let Some((error, at)) = self.state.errors.failure() {
+            (InputStatus::Failed(error.clone()), Some(at))
         } else if self.accepted_frames() > 0 {
-            InputStatus::Ready
+            (InputStatus::Ready, None)
         } else {
-            InputStatus::Starting
+            (InputStatus::Starting, None)
         }
     }
 
@@ -211,6 +175,13 @@ impl Producer {
     where
         i16: FromSample<T>,
     {
+        self.push_at(format, samples, Instant::now());
+    }
+
+    fn push_at<T: Sample>(&mut self, format: InputFormat, samples: &[T], captured: Instant)
+    where
+        i16: FromSample<T>,
+    {
         if samples.is_empty() || self.state.error().is_some() {
             return;
         }
@@ -223,7 +194,6 @@ impl Producer {
         let complete = samples.len() - samples.len() % channels;
         // A callback may exceed one block. Never split a frame or wait on the storage worker from the device callback.
         let limit = BLOCK_SAMPLES - BLOCK_SAMPLES % channels;
-        let captured = Instant::now();
         for part in samples[..complete].chunks(limit) {
             let mut pcm = match self.free.try_recv() {
                 Ok(buffer) => buffer,
@@ -330,8 +300,7 @@ where
         accepted: AtomicU64::new(0),
         endpoint_name: OnceLock::new(),
         levels: Mutex::new(meter::History::default()),
-        source_error: OnceLock::new(),
-        consumer_error: OnceLock::new(),
+        errors: CaptureErrors::default(),
         shutdown,
     });
     let (started, startup) = mpsc::channel();

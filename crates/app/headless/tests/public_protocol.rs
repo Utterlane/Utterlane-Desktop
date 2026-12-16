@@ -44,6 +44,10 @@ fn standalone_hosts_can_still_match_the_public_protocol_exhaustively() {
             | Update::Recovery {
                 id: _, title: _, info: _, text: _, loss: _, can_transcribe: _, busy: _, deferred: _,
             }
+            | Update::CaptureInterrupted(_)
+            | Update::CapturePreservationChecked(..)
+            | Update::CaptureRecoveryUnavailable(_)
+            | Update::CaptureRouteLost
             | Update::Quit => false,
         }
     }

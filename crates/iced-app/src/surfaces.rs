@@ -91,6 +91,9 @@ pub(crate) fn recording_setup_action(setup: RecordingSetup) -> (&'static str, cr
 
 pub fn main_body<'a>(app: &'a App, body: Element<'a,Message>) -> Element<'a,Message> {
     let mut top = column![].spacing(6);
+    if let Some(message) = app.capture_route_warning() {
+        top = top.push(text(message).size(13));
+    }
     if !app.platform_notice.is_empty() {
         top = top.push(copyable(PLATFORM_NOTICE_ID, text(&app.platform_notice).size(12)));
     }
@@ -147,7 +150,31 @@ pub fn main_body<'a>(app: &'a App, body: Element<'a,Message>) -> Element<'a,Mess
         top = top.push(command(format!("Session results ({})", other + app.notes_results.len()), Message::SessionResults(true)));
     }
     // Keep the page's widget state when a transient banner appears or disappears before it.
-    iced::widget::keyed_column([(0, top.into()), (1, body)]).spacing(6).into()
+    let interruption = capture_interruption(app, false);
+    iced::widget::keyed_column([(0, column![interruption, top].into()), (1, body)]).spacing(6).into()
+}
+
+pub(crate) fn capture_interruption(app: &App, from_hud: bool) -> Element<'_, Message> {
+    let Some(alert) = app.capture_interruption() else {
+        return iced::widget::space().height(0).into();
+    };
+    let message = app.capture_interruption_text().unwrap_or_default();
+    let generation = alert.generation;
+    let mut actions = row![].spacing(8);
+    if alert.preservation.recovery_id().is_some() {
+        actions = actions.push(command("Review recording", Message::ReviewCaptureInterruption { generation, from_hud }));
+    }
+    actions = actions.push(command("Dismiss", Message::DismissCaptureInterruption(generation)));
+    container(
+        column![
+            text(message).size(14).color(crate::workspace::theme(app.dark()).palette().warning),
+            actions.wrap(),
+        ].spacing(4),
+    )
+    .padding([6, 8])
+    .width(Fill)
+    .style(container::rounded_box)
+    .into()
 }
 
 /// The workspace mirror of the HUD finalization track. The percentage and remaining time come

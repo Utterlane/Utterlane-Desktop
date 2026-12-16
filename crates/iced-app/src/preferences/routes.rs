@@ -186,16 +186,22 @@ impl Preferences {
         let writable = self.writable == Some(true) && current.is_some();
         let label = match kind {
             CueKind::Started => "Play a cue when recording starts",
-            CueKind::Completed => "Play a cue when the transcript is ready",
+            CueKind::Completed => "Play transcript-ready and recording-error cues",
+        };
+        let sound = custom.and_then(|path| path.file_name()).map_or_else(
+            || "Built-in cue".into(), |name| name.to_string_lossy().into_owned(),
+        );
+        let sound = if kind == CueKind::Completed {
+            format!("{sound} · Recording errors always use a separate built-in cue.")
+        } else {
+            sound
         };
         column![
             keyboard_toggle(
                 current.is_none_or(|(enabled, _)| *enabled), label, writable,
                 move |enabled| change(CapturePreference::CueEnabled(kind, enabled)),
             ),
-            hint(custom.and_then(|path| path.file_name()).map_or_else(
-                || "Built-in cue".into(), |name| name.to_string_lossy().into_owned(),
-            )),
+            hint(sound),
             iced::widget::row![
                 action("Choose WAV…", Message::PickCue(kind), writable),
                 action("Use built-in", change(CapturePreference::CueFile(kind, None)), writable && custom.is_some()),

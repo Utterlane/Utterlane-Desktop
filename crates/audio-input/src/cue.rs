@@ -14,6 +14,7 @@ const MAX_WAV_BYTES: usize = 1024 * 1024;
 const MAX_SAMPLE_RATE: u32 = 384_000;
 const MAX_START_DELAY: Duration = Duration::from_millis(300);
 const MAX_READY_DELAY: Duration = Duration::from_millis(900);
+const MAX_ERROR_SLOT_WAIT: Duration = Duration::from_secs(3);
 const DEVICE_OPEN_BUDGET: Duration = Duration::from_millis(900);
 const OUTPUT_WAIT: Duration = Duration::from_millis(500);
 
@@ -21,6 +22,7 @@ const OUTPUT_WAIT: Duration = Duration::from_millis(500);
 pub enum Kind {
     Started,
     Completed,
+    CaptureError,
 }
 
 /// Check a regular RIFF/WAVE file of at most 1 MiB containing less than 200 ms of mono or stereo integer PCM (8, 16, 24 or 32 bits, up to 384 kHz).
@@ -56,17 +58,24 @@ pub fn try_play_cancellable(
     kind: Kind, custom: Option<&Path>, requested: Instant, cancellation: CueCancellation,
 ) -> bool {
     let epoch = OUTPUT_EPOCH.load(Ordering::Acquire);
-    let max_delay = match kind {
+    let slot_wait = match kind {
         Kind::Started => MAX_START_DELAY,
         Kind::Completed => MAX_READY_DELAY,
+        Kind::CaptureError => MAX_ERROR_SLOT_WAIT,
     };
-    if requested.elapsed() >= max_delay || !cancellation.allows(epoch) {
+    if requested.elapsed() >= slot_wait || !cancellation.allows(epoch) {
         return true;
     }
     let Some(slot) = PlaybackSlot::claim() else {
         return false;
     };
-    let custom = custom.map(Path::to_owned);
+    // Error playback gets its own deadline after a cancelled ready cue releases the slot.
+    let (requested, max_delay) = if kind == Kind::CaptureError {
+        (Instant::now(), MAX_READY_DELAY)
+    } else {
+        (requested, slot_wait)
+    };
+    let custom = custom.filter(|_| kind != Kind::CaptureError).map(Path::to_owned);
     let _ = thread::Builder::new()
         .name("audio-cue".into())
         .spawn(move || {
@@ -268,6 +277,7 @@ impl Clip {
         let duration_ms = match kind {
             Kind::Started => 90,
             Kind::Completed => 135,
+            Kind::CaptureError => 185,
         };
         let frames = (0..RATE * duration_ms / 1000)
             .map(|frame| {
@@ -275,6 +285,9 @@ impl Clip {
                 let sample = match kind {
                     Kind::Started => tone(time, 660.0, 0.090),
                     Kind::Completed => tone(time, 784.0, 0.064) + tone(time - 0.055, 1047.0, 0.080),
+                    Kind::CaptureError => tone(time, 520.0, 0.073)
+                        + tone(time - 0.086, 286.0, 0.099)
+                        + 0.35 * tone(time - 0.086, 572.0, 0.099),
                 };
                 [sample; 2]
             })
@@ -596,6 +609,8 @@ mod tests {
         assert!(try_play(Kind::Started, None, now - MAX_START_DELAY));
         assert!(!try_play(Kind::Completed, None, now - MAX_START_DELAY));
         assert!(try_play(Kind::Completed, None, now - MAX_READY_DELAY));
+        assert!(!try_play(Kind::CaptureError, None, now - MAX_READY_DELAY));
+        assert!(try_play(Kind::CaptureError, None, now - MAX_ERROR_SLOT_WAIT));
         let cancelled = CueCancellation::default();
         let worker = cancelled.clone();
         cancelled.cancel();
@@ -609,7 +624,8 @@ mod tests {
         let completed = Clip::builtin(Kind::Completed);
         let started = started.at_rate(48_000);
         let completed = completed.at_rate(48_000);
-        for frames in [&started, &completed] {
+        let failed = Clip::builtin(Kind::CaptureError).at_rate(48_000);
+        for frames in [&started, &completed, &failed] {
             assert!(!frames.is_empty() && frames.len() < 9600);
             assert_eq!(frames.first(), Some(&[0.0, 0.0]));
             assert!(frames.last().unwrap()[0].abs() < 0.001);
@@ -620,5 +636,7 @@ mod tests {
             assert!((0.08..0.20).contains(&peak));
         }
         assert_ne!(started, completed);
+        assert_ne!(failed, completed);
+        assert_ne!(failed, started);
     }
 }
