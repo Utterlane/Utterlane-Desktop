@@ -16,8 +16,8 @@ import tarfile
 import tomllib
 
 from package_windows import (
-    MODEL_PIN, MODEL_ROLES, REPOSITORY_ROOT, VERSION_PATTERN, PackagerError,
-    is_safe_relative, load_model_pins, sha256_file,
+    REPOSITORY_ROOT, VERSION_PATTERN, PackagerError,
+    is_model_weight, is_safe_relative,
 )
 
 
@@ -64,7 +64,7 @@ def linux(platform):
 def target_path(platform, path):
     if linux(platform) or path == "manifest.json":
         return path
-    directory = "Resources" if path.startswith(("models/", "licenses/")) else "MacOS"
+    directory = "Resources" if path.startswith("licenses/") else "MacOS"
     return f"Utterlane.app/Contents/{directory}/{path}"
 
 
@@ -108,6 +108,11 @@ def read_native_record(data, platform, commit):
     record = json.loads(data)
     if (record["platform"], record["source_commit"]) != (platform, commit) or not record["runner"]:
         raise PackagerError("native build record does not match package identity")
+    # Model weights are acquired by the application at run time. A native record
+    # that claims a model input describes a package this rule forbids, so refuse
+    # it instead of letting the receipt attest to bundled weights.
+    if claimed := sorted(name for name in record["inputs"] if name.endswith("_model")):
+        raise PackagerError(f"native build record must not claim model inputs: {', '.join(claimed)}")
     with CODEC_PIN.open("rb") as stream:
         codec = tomllib.load(stream)
     known_git = {
@@ -148,21 +153,11 @@ def app_plist(version):
     })
 
 
-def package_files(platform, payload, model_pin):
+def package_files(platform, payload):
     if payload.is_symlink() or not payload.is_dir():
         raise PackagerError("expected a regular payload directory")
     required = required_payload(platform)
     files = {}
-    models = load_model_pins(model_pin)
-    for role in MODEL_ROLES:
-        pin = models[role]
-        path = payload / pin.package_path
-        if (path.is_symlink() or not path.is_file() or path.stat().st_size != pin.bytes
-                or sha256_file(path) != pin.sha256):
-            raise PackagerError(f"{pin.package_path}: model differs from its pin")
-        required.add(pin.package_path)
-        files[pin.license_destination] = pin.license_source
-        files[pin.card_destination] = pin.card_source
 
     staged = set()
     for path in payload.rglob("*"):
@@ -171,6 +166,11 @@ def package_files(platform, payload, model_pin):
             raise PackagerError(f"{name}: links are not portable payload entries")
         if path.is_dir():
             continue
+        # The payload is prepared by the build recipe, so a weight here means a
+        # staging mistake. Name the rule explicitly instead of reporting only an
+        # unexpected file.
+        if is_model_weight(name):
+            raise PackagerError(f"{name}: model weights are never packaged")
         if not path.is_file() or (name not in required and not versioned_library(platform, name)):
             raise PackagerError(f"{name}: unexpected payload file")
         staged.add(name)
@@ -197,7 +197,7 @@ def assemble(args):
     platform = args.platform
     version = release_version(args.cargo_manifest)
     check_identity(platform, version, args.source_commit, args.tag)
-    files = package_files(platform, args.payload, args.model_pin)
+    files = package_files(platform, args.payload)
     read_native_record(files[NATIVE_RECORD].read_bytes(), platform, args.source_commit)
     root = f"{PREFIX}-{version}-{platform}"
     output = args.output / f"{root}.tar.gz"
@@ -228,13 +228,13 @@ def assemble(args):
                 "mode": 0o644, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
             }
         write_bytes(archive, f"{root}/manifest.json", json.dumps(manifest, indent=2, sort_keys=True).encode())
-    verify(pending, platform, args.source_commit, args.tag, args.model_pin)
+    verify(pending, platform, args.source_commit, args.tag)
     os.link(pending, output)  # Write once; never replace a concurrent or existing package.
     pending.unlink()
     return output
 
 
-def verify(path, platform, source_commit, tag, model_pin):
+def verify(path, platform, source_commit, tag):
     seen = {}
     manifest = None
     native_record = None
@@ -245,6 +245,10 @@ def verify(path, platform, source_commit, tag, model_pin):
             _, separator, relative = item.name.partition("/")
             if not separator or item.name in seen:
                 raise PackagerError(f"duplicate or rootless archive member: {item.name}")
+            # Checked before the manifest comparison so a weight entry is named as
+            # the rule it breaks, not as a generic digest difference.
+            if is_model_weight(relative):
+                raise PackagerError(f"{relative}: model weights are never packaged")
             with archive.extractfile(item) as stream:
                 if relative in ("manifest.json", target_path(platform, NATIVE_RECORD)):
                     if item.size > 1024 * 1024:
@@ -276,13 +280,6 @@ def verify(path, platform, source_commit, tag, model_pin):
     required = required_payload(platform) | PROJECT_NOTICES.keys()
     if linux(platform):
         required.add(WLROOTS_APACHE_NOTICE)
-    models = load_model_pins(model_pin)
-    for role in MODEL_ROLES:
-        pin = models[role]
-        required.update((pin.package_path, pin.license_destination, pin.card_destination))
-        info = expected.get(target_path(platform, pin.package_path), {})
-        if info.get("sha256") != pin.sha256 or info.get("bytes") != pin.bytes:
-            raise PackagerError(f"{pin.package_path}: archive model differs from its pin")
     layout = {
         target_path(platform, name): 0o755 if name in EXECUTABLES else 0o644
         for name in required
@@ -313,13 +310,12 @@ def main():
         command.add_argument("--platform", choices=PLATFORMS, required=True)
         command.add_argument("--source-commit", required=True)
         command.add_argument("--tag")
-        command.add_argument("--model-pin", type=Path, default=MODEL_PIN)
     args = parser.parse_args()
     try:
         if args.command == "assemble":
             print(assemble(args))
         else:
-            print(json.dumps(verify(args.archive, args.platform, args.source_commit, args.tag, args.model_pin)))
+            print(json.dumps(verify(args.archive, args.platform, args.source_commit, args.tag)))
     except (OSError, EOFError, ValueError, KeyError, TypeError, tarfile.TarError, PackagerError) as error:
         parser.exit(1, f"Unix package refused: {error}\n")
 

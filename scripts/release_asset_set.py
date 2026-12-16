@@ -23,6 +23,11 @@ def verify_asset(path, expected):
 
 def verify_set(args):
     check_identity("linux-x64", args.version, args.source_commit, args.tag)
+    # A release never carries model weights, and no workflow step may stage one
+    # for attachment. Refuse by name before any asset is hashed or uploaded.
+    for staged in args.staged.iterdir():
+        if staged.name.lower().endswith(".gguf"):
+            raise ValueError(f"{staged.name}: model weights are never attached to a release")
     assets = {
         f"{PREFIX}-{args.version}-windows-x64.zip": {
             "bytes": args.windows_bytes, "sha256": args.windows_sha256,
