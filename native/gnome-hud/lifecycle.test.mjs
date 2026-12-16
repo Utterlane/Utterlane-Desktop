@@ -49,17 +49,21 @@ globalThis.gnomeHudTest = {
     extensionProfile() { return profile; },
     Clutter: {
         EVENT_PROPAGATE: false, EVENT_STOP: true, KEY_Left: 1, KEY_Right: 2, KEY_Up: 3, KEY_Down: 4,
-        KEY_Tab: 5, KEY_ISO_Left_Tab: 6, KEY_Escape: 7, KEY_F10: 8, KEY_Menu: 9, ModifierType: {SHIFT_MASK: 1},
-        EventType: {BUTTON_RELEASE: 1, MOTION: 2, TOUCH_UPDATE: 3, TOUCH_END: 4, TOUCH_CANCEL: 5, KEY_PRESS: 6},
+        KEY_Tab: 5, KEY_ISO_Left_Tab: 6, KEY_Escape: 7, KEY_F10: 8, KEY_Menu: 9, KEY_Return: 10, KEY_space: 11,
+        ModifierType: {SHIFT_MASK: 1},
+        EventType: {BUTTON_RELEASE: 1, MOTION: 2, TOUCH_UPDATE: 3, TOUCH_END: 4, TOUCH_CANCEL: 5, KEY_PRESS: 6,
+            BUTTON_PRESS: 7, KEY_RELEASE: 8},
+        PickMode: {REACTIVE: 1},
         FixedLayout: class {},
     },
     GLib: {
         PRIORITY_DEFAULT: 0,
         SOURCE_REMOVE: false,
+        SOURCE_CONTINUE: true,
         get_monotonic_time: () => elapsed * 1000,
         Variant: class { constructor(_signature, value) { this.value = value; } },
         timeout_add(_priority, delay, callback) {
-            timers.set(++nextTimer, {at: elapsed + delay, callback});
+            timers.set(++nextTimer, {at: elapsed + delay, delay, callback});
             return nextTimer;
         },
         Source: {remove: id => timers.delete(id)},
@@ -178,10 +182,12 @@ const target = Object.assign(Object.create(Hud.prototype),
 const hover = Hud.prototype.hover.bind(target);
 function advance(time) {
     elapsed = time;
-    for (const [id, timer] of timers) {
+    for (const [id, timer] of [...timers]) {
         if (timer.at <= elapsed) {
-            timers.delete(id);
-            timer.callback();
+            if (timer.callback() === true && timers.has(id))
+                timer.at = elapsed + timer.delay;
+            else
+                timers.delete(id);
         }
     }
 }
@@ -248,25 +254,55 @@ delete globalThis.stage;
                 global.stage.set_key_focus(null);
         }
         connect(signal, callback) { this.handlers.set(signal, callback); }
+        disconnect() {}
         contains(actor) { return actor === this || Boolean(actor?.parent && this.contains(actor.parent)); }
-        grab_key_focus() { global.stage.set_key_focus(this); }
+        grab_key_focus() {
+            assert.ok(this.visible && this.reactive && this.can_focus, 'keyboard traversal must not target an inert or hidden control');
+            global.stage.set_key_focus(this);
+        }
         hide() { this.visible = false; }
+        show() { this.visible = true; }
+        destroy() { this.hide(); }
+        get_parent() { return this.parent; }
+        get_child() { return this.child; }
+        set_label(label) { this.label = label; }
+        set_scale(x, y) { this.scaleX = x; this.scaleY = y; }
+        set_position(x, y) { this.x = x; this.y = y; }
+        set_size(w, h) { this.width = w; this.height = h; }
+        get_transformed_position() {
+            if (!this.parent)
+                return [this.x, this.y];
+            const [x, y] = this.parent.get_transformed_position();
+            return [x + this.x, y + this.y];
+        }
+        get_transformed_size() { return [this.width, this.height]; }
+        set_text(text) { this.text = text; }
+        queue_repaint() {}
         set_clip_to_allocation() {}
     }
     for (const type of ['Widget', 'Button', 'DrawingArea', 'Label', 'BoxLayout'])
         Stub[type] = Actor;
     Stub.EllipsizeMode = {NONE: 0};
-    for (const source of [Main.layoutManager, Main.sessionMode, Main.overview])
+    for (const source of [Main.layoutManager, Main.sessionMode, Main.overview]) {
         source.connect = () => 1;
+        source.disconnect = () => {};
+    }
     Main.layoutManager.addChrome = () => {};
-    globalThis.display = {connect() {}};
+    Main.layoutManager.removeChrome = () => {};
+    Main.layoutManager.primaryIndex = 0;
+    globalThis.display = {connect() {}, disconnect() {}, get_monitor_in_fullscreen: () => false};
     let focus = null;
     let focusChanged;
+    let captured = null;
     globalThis.stage = {
         connect(signal, callback) {
             if (signal === 'notify::key-focus')
                 focusChanged = callback;
+            if (signal === 'captured-event')
+                captured = callback;
+            return signal;
         },
+        disconnect(signal) { if (signal === 'captured-event') captured = null; },
         get_key_focus: () => focus,
         set_key_focus(actor) {
             focus = actor;
@@ -277,6 +313,20 @@ delete globalThis.stage;
     const commands = [];
     hud.state = {epoch: 11, keyboardWanted: true, keyboardSerial: 23, visible: true};
     hud.peer = {report() {}, async command(...call) { commands.push(call); }};
+    let currentEvent = null;
+    Clutter.get_current_event = () => currentEvent;
+    const withEvent = (event, action) => {
+        const previous = currentEvent;
+        currentEvent = event;
+        try {
+            return action();
+        } finally {
+            currentEvent = previous;
+        }
+    };
+    const stockClick = (actor, event = null) =>
+        withEvent(event, () => actor.handlers.get('clicked')?.(actor, 1));
+    let pressedKey = null;
     const dispatch = (key, modifiers = 0, type = Clutter.EventType.KEY_PRESS) => {
         const event = {type: () => type, get_key_symbol: () => key, get_state: () => modifiers};
         const chain = [];
@@ -285,8 +335,21 @@ delete globalThis.stage;
             if (actor.reactive)
                 chain.push(actor);
         }
-        return chain.slice().reverse().some(actor => actor.handlers.get('captured-event')?.(actor, event)) ||
-            chain.some(actor => actor.handlers.get('key-press-event')?.(actor, event));
+        return withEvent(event, () => {
+            if (chain.slice().reverse().some(actor => actor.handlers.get('captured-event')?.(actor, event)))
+                return true;
+            // St.Button activates on a matching Return/Space release while it still owns focus.
+            if ([Clutter.KEY_Return, Clutter.KEY_space].includes(key) && focus?.handlers.has('clicked')) {
+                if (type === Clutter.EventType.KEY_PRESS)
+                    pressedKey = {actor: focus, key};
+                else if (type === Clutter.EventType.KEY_RELEASE && pressedKey?.actor === focus && pressedKey.key === key) {
+                    pressedKey = null;
+                    stockClick(focus, event);
+                }
+                return true;
+            }
+            return chain.some(actor => actor.handlers.get('key-press-event')?.(actor, event));
+        });
     };
     hud.keyboardButton.grab_key_focus();
     assert.equal(dispatch(Clutter.KEY_Tab), false, 'passive keys propagate');
@@ -313,6 +376,293 @@ delete globalThis.stage;
     assert.equal(focus, null);
     assert.equal(hud.keyboard, 'inactive');
     assert.deepEqual(commands, [[11, 'KeyboardControl', {action: 'leave', serial: 23}]]);
+
+    // The installed renderer handles the real grip signals; only the Shell actors, clock and publisher are substituted.
+    const originalMonitors = Main.layoutManager.monitors;
+    Main.layoutManager.monitors = [{x: -400, y: 0, width: 1000, height: 700}];
+    const moving = new Hud();
+    const reports = [];
+    commands.length = 0;
+    moving.peer = {
+        report(...args) { reports.push(args); },
+        async command(...call) { commands.push(call); },
+    };
+    const state = {visible: true, mode: 'Dictation', scale: 100, theme: 'light', capture: 'idle',
+        elapsed: 0, epoch: 12, status: 'Ready', progressKind: 'unavailable', keyboardWanted: false};
+    moving.present(state, {reveal: 1});
+    const editor = new Actor();
+    global.stage.set_key_focus(editor);
+    const center = actor => {
+        const [x, y] = actor.get_transformed_position();
+        return [x + actor.width / 2, y + actor.height / 2];
+    };
+    let pickedHud = moving;
+    global.stage.get_actor_at_pos = (_mode, x, y) => pickedHud.panel.children.find(actor => {
+        if (!actor.visible || !actor.reactive)
+            return false;
+        const [left, top] = actor.get_transformed_position();
+        return x >= left && x < left + actor.width && y >= top && y < top + actor.height;
+    }) ?? null;
+    let pointer = center(moving.grip);
+    let pointerQueries = 0;
+    globalThis.get_pointer = () => { pointerQueries++; return [...pointer, 0]; };
+    const deliver = (actor, type, button = 1, device = 'mouse A') => {
+        const event = {type: () => type, get_button: () => button, get_source_device: () => device,
+            get_coords: () => pointer};
+        return captured?.(global.stage, event) ||
+            actor.handlers.get(type === Clutter.EventType.BUTTON_PRESS ? 'button-press-event' : 'button-release-event')?.(actor, event);
+    };
+    const down = (actor, button, device) => deliver(actor, Clutter.EventType.BUTTON_PRESS, button, device);
+    const up = (actor, button, device) => deliver(actor, Clutter.EventType.BUTTON_RELEASE, button, device);
+    const tick = () => advance(elapsed + 40);
+    const original = {...moving.box};
+    down(moving.grip);
+    const cancel = moving.panel.children.find(actor => actor.label === 'Cancel');
+    assert.equal(cancel?.visible, true, 'primary grip press exposes a visible Cancel action without waiting for release');
+    assert.equal(reports.at(-1)[3], true, 'preview holds the expanded panel through the existing publisher report');
+    assert.deepEqual(moving.box, original);
+    assert.equal(moving.anchor, undefined, 'pickup does not commit an anchor');
+    assert.equal(captured, null, 'placement does not install an owning stage gesture');
+    moving.present(state, {reveal: 0.8});
+    assert.equal(moving.panel.visible, true, 'an in-flight collapse frame cannot hide Place or Cancel');
+    assert.deepEqual(moving.box, original);
+    moving.present(state, {reveal: 1});
+    for (const order of [['mouse A', 'mouse B'], ['mouse B', 'mouse A']]) {
+        // A second physical button transition may be suppressed by Mutter. Start each
+        // order with a new pickup, and give the renderer only the modeled deliveries.
+        for (const device of order)
+            up(moving.grip, 1, device);
+        assert.equal(cancel.visible, true, 'no delivered release order places or cancels the preview');
+        assert.equal(moving.anchor, undefined);
+        pointer = center(cancel);
+        down(moving.grip);
+        assert.equal(cancel.visible, true, 'a press physically over Cancel must not Place when delivery stays on the grip');
+        assert.equal(moving.anchor, undefined, 'implicit targeting cannot commit a preview');
+        pointer = center(moving.grip);
+        down(cancel);
+        assert.equal(cancel.visible, true, 'Cancel ignores press delivery retained from another position');
+        pointer = center(cancel);
+        down(cancel);
+        assert.equal(cancel.visible, false);
+        pointer = center(moving.grip);
+        down(moving.grip);
+    }
+    up(moving.grip, 3);
+    pointer = [590, 1];
+    tick();
+    assert.equal(moving.box.x, 200, 'preview follows outside the grip and clamps to the right edge');
+    assert.equal(moving.box.y, 0, 'preview clamps to the upper work-area edge');
+    assert.equal(moving.anchor, undefined, 'motion does not save the preview');
+    assert.equal(focus, editor, 'pointer placement leaves an external focus owner alone');
+    const preview = {...moving.box};
+    pointer = center(cancel);
+    tick();
+    assert.deepEqual(moving.box, preview, 'Cancel is reachable without the clamped panel moving away');
+    down(cancel);
+    assert.deepEqual(moving.box, original, 'Cancel restores the original position');
+    assert.equal(cancel.visible, false);
+    assert.equal(reports.at(-1)[3], false, 'Cancel clears the publisher hold');
+    const afterCancel = pointerQueries;
+    tick();
+    assert.equal(pointerQueries, afterCancel, 'Cancel stops sampling');
+    assert.equal(reports.at(-1)[2], false, 'restoring the HUD away from the pointer leaves it eligible for collapse');
+    moving.present(state, {reveal: 0});
+    const crossing = {get_related: () => null};
+    moving.dot.handlers.get('enter-event')(moving.dot, crossing);
+    const entered = elapsed;
+    advance(entered + 114);
+    assert.equal(reports.at(-1)[2], false);
+    advance(entered + 115);
+    assert.equal(reports.at(-1)[2], true, 'hover reopens after placement with the original 115 ms delay');
+    assert.deepEqual(commands, [], 'hover does not Record');
+    moving.present(state, {reveal: 1});
+
+    pointer = center(moving.grip);
+    down(moving.grip);
+    pointer = [590, 1];
+    tick();
+    pointer = center(moving.grip);
+    tick();
+    assert.deepEqual(moving.box, preview, 'Place stays under a reachable hit target at the clamp');
+    up(moving.grip, 1, 'mouse B');
+    assert.equal(moving.anchor, undefined, 'a lone release on Place cannot commit');
+    down(moving.grip, 1, 'mouse B');
+    assert.equal(cancel.visible, false);
+    assert.deepEqual(moving.anchor, {x: 400, y: 20}, 'fresh Place commits the displayed clamped anchor');
+    up(moving.grip, 1, 'mouse A');
+    up(moving.grip, 1, 'mouse B');
+    assert.deepEqual(moving.box, preview);
+    assert.equal(reports.at(-1)[3], false);
+    assert.deepEqual(commands, [], 'pick up, place and cancel are local geometry and never Record');
+    assert.equal(timers.size, 0, 'placing leaves no pointer sampler running');
+
+    const prepareInterruption = () => {
+        const committed = {...moving.box};
+        pointer = center(moving.grip);
+        down(moving.grip);
+        pointer = [-399, 680];
+        tick();
+        assert.notDeepEqual(moving.box, committed);
+        assert.equal(cancel.visible, true);
+    };
+    for (const hidden of [{...state, visible: false}, null]) {
+        prepareInterruption();
+        moving.present(hidden, null);
+        up(moving.grip);
+        assert.equal(moving.root.visible, false);
+        assert.equal(cancel.visible, false);
+        assert.equal(timers.size, 0);
+        moving.present(state, {reveal: 1});
+        assert.deepEqual(moving.box, preview, 'Hide or detach discards only the speculative move');
+    }
+    moving.sizes.compact.w = 260;
+    moving.present({...state}, {reveal: 1});
+    const narrowCommitted = {...moving.box};
+    pointer = center(moving.grip);
+    down(moving.grip);
+    pointer = [0, 300];
+    tick();
+    const narrowPreview = {...moving.box};
+    const hide = moving.actions.at(-1);
+    const [hideX, hideY] = center(hide);
+    for (let y = narrowPreview.y + 20; y <= hideY; y++) {
+        pointer = [hideX, y];
+        tick();
+        assert.deepEqual(moving.box, narrowPreview, 'the narrow HUD must park on approach to its lower Hide control');
+    }
+    hide.handlers.get('clicked')();
+    assert.deepEqual(moving.box, narrowCommitted, 'the visible Hide action cancels without waiting for publisher reply');
+    assert.deepEqual(commands, [[12, 'Hide', {}]]);
+    moving.sizes.compact.w = 400;
+    moving.present(state, {reveal: 1});
+    Main.layoutManager.monitors.push({x: 600, y: 0, width: 900, height: 700});
+    globalThis.display.get_monitor_in_fullscreen = index => index === 1;
+    pointer = center(moving.grip);
+    down(moving.grip);
+    pointer = [800, 300];
+    tick();
+    moving.present(state, {reveal: 1});
+    assert.equal(moving.root.visible, true, 'a fullscreen preview target cannot hide the HUD on its ordinary committed monitor');
+    assert.deepEqual(moving.box, preview);
+    assert.equal(cancel.visible, false);
+    assert.equal(timers.size, 0);
+    globalThis.display.get_monitor_in_fullscreen = () => false;
+
+    moving.present({...state, capture: 'recording', epoch: 13}, {reveal: 1});
+    pointer = center(moving.grip);
+    down(moving.grip);
+    pointer = center(moving.record);
+    tick();
+    assert.deepEqual(commands, [[12, 'Hide', {}]], 'placement leaves an active take alone');
+    down(moving.record);
+    up(moving.record);
+    assert.deepEqual(commands, [[12, 'Hide', {}], [13, 'Stop', {}]], 'the separate Stop command still works during placement');
+    pointer = center(cancel);
+    down(cancel);
+    moving.present(state, {reveal: 1});
+    const east = moving.edges.get('e');
+    pointer = center(east);
+    down(east);
+    pointer = [pointer[0] - 60, pointer[1]];
+    captured(global.stage, {type: () => Clutter.EventType.MOTION,
+        get_source_device: () => 'mouse A', get_coords: () => pointer});
+    up(east);
+    assert.equal(moving.box.w, 340, 'ordinary edge resize remains available after placement');
+    assert.deepEqual(commands, [[12, 'Hide', {}], [13, 'Stop', {}]]);
+
+    prepareInterruption();
+    moving.destroy();
+    assert.equal(timers.size, 0, 'disable removes the active placement sampler');
+    assert.deepEqual(moving.anchor, {x: 370, y: 20});
+    assert.equal(focus, editor);
+
+    // Exercise ordinary St activation and the explicit HUD visit independently of pointer confirmation.
+    const accessible = new Hud();
+    pickedHud = accessible;
+    const request = {...state, keyboardWanted: true, keyboardSerial: 31};
+    commands.length = 0;
+    accessible.peer = {report() {}, async command(...call) { commands.push(call); }};
+    accessible.present(state, {reveal: 1});
+    const startAccessiblePreview = (x, y) => {
+        pointer = center(accessible.grip);
+        down(accessible.grip);
+        pointer = [x, y];
+        tick();
+        return {...accessible.box};
+    };
+    const keyedPosition = startAccessiblePreview(590, 1);
+    assert.equal(focus, editor, 'pointer pickup does not take focus even when the controls can be activated by keyboard');
+    stockClick(accessible.keyboardButton);
+    assert.deepEqual(commands.splice(0), [[12, 'KeyboardControl', {action: 'enter'}]]);
+    accessible.present(request, {reveal: 1});
+    assert.equal(focus, accessible.keyboardButton);
+    const back = () => dispatch(Clutter.KEY_ISO_Left_Tab);
+    const tab = () => dispatch(Clutter.KEY_Tab);
+    const releaseKey = key => dispatch(key, 0, Clutter.EventType.KEY_RELEASE);
+    back();
+    if (focus !== accessible.grip)
+        back();
+    assert.equal(focus, accessible.grip);
+    dispatch(Clutter.KEY_Return);
+    for (const device of ['mouse B', 'mouse A']) {
+        up(accessible.grip, 1, device);
+        stockClick(accessible.grip, {type: () => Clutter.EventType.BUTTON_RELEASE, get_source_device: () => device});
+        assert.equal(accessible.anchor, undefined, 'stock pointer clicked cannot Place even during an intentional key activation');
+    }
+    releaseKey(Clutter.KEY_Return);
+    assert.equal(accessible.grip.label, '↕', 'normal Return activation places the focused preview');
+    assert.deepEqual(accessible.box, keyedPosition);
+    assert.deepEqual(accessible.anchor, {x: 400, y: 20});
+    assert.equal(accessible.keyboard, 'focused');
+    stockClick(accessible.grip, {type: () => Clutter.EventType.BUTTON_RELEASE});
+    assert.equal(accessible.scaleMenu.visible, false, 'a late Place release does not open the normal grip menu');
+    tab();
+    assert.equal(focus, accessible.keyboardButton, 'hidden Cancel is skipped immediately after placing');
+    back();
+    assert.equal(focus, accessible.grip);
+    startAccessiblePreview(-399, 680);
+    const cancelControl = accessible.panel.children.find(actor => actor.label === 'Cancel');
+    tab();
+    assert.equal(focus, cancelControl, 'forward traversal reaches the visible Cancel');
+    tab();
+    assert.equal(focus, accessible.keyboardButton);
+    accessible.present({...request, capture: 'requesting'}, {reveal: 1});
+    tab();
+    assert.equal(focus, accessible.actions[0], 'the inert Record control is skipped without leaving the visit');
+    back();
+    assert.equal(focus, accessible.keyboardButton);
+    back();
+    assert.equal(focus, cancelControl, 'reverse traversal reaches the visible Cancel');
+    stockClick(cancelControl, {type: () => Clutter.EventType.BUTTON_RELEASE});
+    assert.equal(cancelControl.visible, true, 'a pointer release cannot replace deliberate Cancel activation');
+    dispatch(Clutter.KEY_space);
+    releaseKey(Clutter.KEY_space);
+    assert.deepEqual(accessible.box, keyedPosition, 'normal Space on Cancel restores the committed position');
+    assert.equal(focus, accessible.grip, 'Cancel returns focus within the already active visit before disappearing');
+    assert.equal(accessible.keyboard, 'focused');
+    startAccessiblePreview(-399, 680);
+    tab();
+    assert.equal(focus, cancelControl);
+    accessible.present(request, {reveal: 0.8});
+    dispatch(Clutter.KEY_Escape);
+    assert.deepEqual(accessible.box, keyedPosition, 'first Escape cancels the preview despite an in-flight collapse frame');
+    assert.equal(focus, accessible.grip);
+    assert.deepEqual(commands, [], 'cancelling while focused never requests an editor retarget or keyboard leave');
+    dispatch(Clutter.KEY_Escape);
+    assert.equal(focus, null, 'second Escape releases HUD focus instead of assigning the editor explicitly');
+    assert.deepEqual(commands.splice(0), [[12, 'KeyboardControl', {action: 'leave', serial: 31}]]);
+    accessible.present(state, {reveal: 1});
+    global.stage.set_key_focus(editor);
+    const assistivePosition = startAccessiblePreview(-399, 680);
+    stockClick(accessible.grip);
+    assert.deepEqual(accessible.box, assistivePosition, 'direct activation of the visible St button places the preview');
+    assert.equal(timers.size, 0, 'successful assistive activation ends placement');
+    assert.equal(focus, editor, 'direct activation does not move the editor focus');
+    assert.deepEqual(commands, []);
+    accessible.destroy();
+
+    Main.layoutManager.monitors = originalMonitors;
+    delete globalThis.get_pointer;
     delete globalThis.stage;
     delete globalThis.display;
 }
@@ -386,4 +736,4 @@ assert.deepEqual(chromeChildren, [hudRoot, otherChrome, popupGroup, modalGroup],
 delete globalThis.top_window_group;
 delete globalThis.display;
 hooks.deregister();
-console.log('Packaged lifecycle, 115 ms hover versus one-second hold, constrained layout, and publisher name-loss cleanup passed.');
+console.log('Packaged lifecycle, 115 ms hover versus one-second hold, pointer and keyboard placement, constrained layout, and publisher name-loss cleanup passed.');

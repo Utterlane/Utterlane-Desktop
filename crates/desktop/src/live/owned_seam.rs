@@ -1,7 +1,21 @@
 use super::LiveSegment;
 use crate::live_speakers::{SpeakerWord, speaker_words};
 use local_asr::TimedWord;
-use std::{io, ops::Range};
+use std::ops::Range;
+
+/// A strict join found no shared word at the seam. This is a scheduling
+/// disagreement, not an audio or capture failure: the caller freezes the accepted
+/// frontier and resumes from a later window with its own words.
+#[derive(Debug)]
+pub(super) struct JoinConflict;
+
+impl std::fmt::Display for JoinConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Adjacent recognition windows disagree at the join.")
+    }
+}
+
+impl std::error::Error for JoinConflict {}
 
 pub(super) struct WindowText {
     owned: Range<u64>,
@@ -34,7 +48,7 @@ impl WindowText {
     }
 
     /// Cut once at a jointly recognized word in the overlap, rather than applying two independent timestamp thresholds.
-    pub(super) fn join(self, next: &mut Self, rate: u32, words: Option<&mut Vec<SpeakerWord>>) -> io::Result<LiveSegment> {
+    pub(super) fn join(self, next: &mut Self, rate: u32, words: Option<&mut Vec<SpeakerWord>>) -> Result<LiveSegment, JoinConflict> {
         let seam = self.owned.end;
         let radius = u64::from(rate) / 2;
         let jitter = u64::from(rate) * 3 / 10;
@@ -81,11 +95,22 @@ impl WindowText {
             next.start = next.before_end(seam);
             self.before_end(seam)
         } else {
-            return Err(io::Error::other(
-                "Adjacent recognition windows disagree at the join.",
-            ));
+            return Err(JoinConflict);
         };
         Ok(self.commit(i, rate, words))
+    }
+
+    /// The end of this window's owned range, exposed to the scheduler for the
+    /// recovery frontier without making the whole range public.
+    pub(crate) fn owned_end(&self) -> u64 {
+        self.owned.end
+    }
+
+    /// A fresh recovery window owns only words at or after its own boundary. Its
+    /// overlap context belongs to the frozen frontier or the explicit skip, so it
+    /// must not become accepted text again.
+    pub(super) fn start_owned(&mut self) {
+        self.start = self.before_end(self.owned.start);
     }
 
     fn before_end(&self, frame: u64) -> usize {

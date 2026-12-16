@@ -1,5 +1,6 @@
 use super::{
-    Live, LiveMonitor, LivePhase, LiveSegment, WORDLESS_WINDOW, owned_seam::WindowText,
+    Live, LiveMonitor, LivePhase, LiveSegment, WORDLESS_WINDOW,
+    owned_seam::{JoinConflict, WindowText},
     owned_windows::OwnedWindows, preprocessing::Preprocessing,
 };
 use crate::transcription::{EngineSelection, SpeechInputs};
@@ -26,6 +27,9 @@ pub(crate) struct OwnedLive {
     worker: Option<JoinHandle<bool>>,
     pub(crate) speakers: Option<SpeakerWords>,
     pub(crate) pre_normalize_audio: bool,
+    /// End of the last accepted or deliberately skipped timed span. This can differ
+    /// from the covered-frame total when a disputed join leaves an explicit gap.
+    frontier_end: u64,
 }
 
 enum SavedResult {
@@ -58,6 +62,7 @@ impl OwnedLive {
             worker: None,
             speakers: None,
             pre_normalize_audio: false,
+            frontier_end: 0,
         }
     }
 
@@ -188,16 +193,21 @@ impl OwnedLive {
         segment: LiveSegment,
         write: &mut impl FnMut(&LiveSegment) -> io::Result<()>,
     ) -> bool {
-        let start = self.monitor.state().committed_frames;
-        if segment.start_frame != start || write(&segment).is_err() {
+        // A recovery segment may start after an explicitly skipped dispute gap. It
+        // must never start before the accepted frontier, which would duplicate or
+        // reorder words already published.
+        if segment.start_frame < self.frontier_end || write(&segment).is_err() {
             self.monitor
                 .fail("Could not checkpoint owned audio in the capture journal.".into());
             self.cancellation.cancel();
             self.results.take();
             return false;
         }
+        self.frontier_end = segment.end_frame;
         let mut status = self.monitor.state();
-        status.committed_frames = segment.end_frame;
+        // Covered frames stay a sum: the scheduler reports the gap as skipped, so a
+        // later timestamp proof cannot mistake a sparse journal for a complete one.
+        status.committed_frames += segment.end_frame - segment.start_frame;
         if let Some(speakers) = &self.speakers {
             speakers.committed(segment.end_frame);
         }
@@ -302,6 +312,11 @@ fn recognize_windows(
     let mut timing_unavailable = false;
     let mut preprocessing = Preprocessing::new(format, pre_normalize_audio);
     let mut have_speaker_text = false;
+    // The accepted-or-explicitly-skipped frontier. A disputed join never advances
+    // it by accepting a hypothesis; the gap is reported as skipped and the next
+    // bounded window starts a fresh chain at its own boundary.
+    let mut frontier = 0_u64;
+    let mut recovering = false;
     let mut send_words = |speaker: &mut Option<SpeakerWords>, mut words: Vec<crate::live_speakers::SpeakerWord>, boundary| {
         if let Some(first) = words.first_mut() {
             if have_speaker_text {
@@ -336,11 +351,41 @@ fn recognize_windows(
         };
         monitor.measure_decode(owned.end - owned.start, started.elapsed());
         let mut next = WindowText::new(first, owned, decoded);
+        if recovering && previous.is_none() {
+            // The first window after a dispute starts a fresh chain. Drop its
+            // overlap context; those frames are frozen or explicitly skipped.
+            next.start_owned();
+            recovering = false;
+        }
         if let Some(prior) = previous.take() {
             let mut words = Vec::new();
-            let segment = prior.join(&mut next, format.sample_rate, speakers.is_some().then_some(&mut words))?;
+            let segment = match prior.join(&mut next, format.sample_rate, speakers.is_some().then_some(&mut words)) {
+                Ok(segment) => segment,
+                Err(JoinConflict) => {
+                    // Keep the strict verdict, but do not fail capture or the take.
+                    // No word from either hypothesis becomes accepted: the frontier
+                    // stays where it was, the uncommitted span is reported skipped,
+                    // and a later window supplies replaceable drafts and commits.
+                    if frontier < next.owned_end() {
+                        monitor.skip(
+                            frontier,
+                            next.owned_end(),
+                            "Disputed timed join; live text resumes from the next window.",
+                        );
+                    }
+                    frontier = next.owned_end();
+                    recovering = true;
+                    {
+                        let mut state = monitor.state();
+                        state.tentative = None;
+                    }
+                    monitor.stage(LivePhase::Ready);
+                    return Ok(());
+                }
+            };
             let boundary = segment.end_frame;
             commit(segment)?;
+            frontier = boundary;
             send_words(&mut speakers, words, boundary);
             checkpointed = true;
         }
@@ -759,3 +804,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../../tests/live_label_single_pass.rs"]
 mod live_label_single_pass;
+
+#[cfg(test)]
+#[path = "../../tests/fixtures/disputed_live_join.rs"]
+mod disputed_live_join;
