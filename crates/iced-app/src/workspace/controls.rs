@@ -150,6 +150,7 @@ pub(super) fn workspace_action_button<'a>(
         Action::Settings => Some(super::SETTINGS_BUTTON_ID),
         Action::SettingsSection(_, invoker) => Some(*invoker),
         Action::HomeRoutes(_) => Some(super::HOME_ROUTES_ID),
+        Action::ImportFiles => Some(super::IMPORT_FILES_ID),
         _ => None,
     });
     key_button(button, action, Some(ring), id.map(Into::into))
@@ -329,6 +330,20 @@ pub(crate) fn keyboard_choice<'a, M: Clone + 'a>(
     action: Option<M>,
 ) -> Element<'a, M> {
     Element::new(KeyButton { inner: control, action: action.map(KeyAction::Activate), ring: None, id: None })
+}
+
+/// Same keyboard focusable choice with a stable name for dialog focus restoration and traversal.
+pub(crate) fn named_keyboard_choice<'a, M: Clone + 'a>(
+    id: &'static str,
+    control: Element<'a, M>,
+    action: Option<M>,
+) -> Element<'a, M> {
+    Element::new(KeyButton {
+        inner: control,
+        action: action.map(KeyAction::Activate),
+        ring: None,
+        id: Some(id.into()),
+    })
 }
 
 /// Iced's pick list handles pointer selection. The focused field also accepts the standard directional keys without opening its pointer menu.

@@ -176,8 +176,17 @@ pub enum Request {
     },
     RemoveWord(String),
     Import(Vec<PathBuf>),
+    /// An import selection confirmed through the import options window. A `None` speaker model means plain ASR.
+    ImportWithOptions {
+        paths: Vec<PathBuf>,
+        speaker_model: Option<PathBuf>,
+    },
     Imported(io::Result<(Vec<Job>, Vec<String>)>),
     CancelImport(String),
+    SetImportMeeting {
+        id: String,
+        enabled: bool,
+    },
     Open(String),
     OpenQueued(String),
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -354,9 +363,16 @@ pub enum Update {
         original: Option<OriginalFile>,
         #[cfg(any(test, feature = "workspace-ui"))]
         session_only: bool,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        labels: Vec<(u64, u64, Option<u8>, String)>,
         id: String,
         title: String,
         info: String,
+        text: String,
+    },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    ImportTranscript {
+        id: String,
         text: String,
     },
     SpeakerLabels {
@@ -824,6 +840,7 @@ pub(crate) fn run_with_platform(
         pending_imports: queue::PendingImports::default(),
         running: BTreeMap::new(),
         import_runs: BTreeMap::new(),
+        session_speaker_labels: BTreeMap::new(),
         live_jobs: BTreeSet::new(),
         background_paused: Arc::new(AtomicBool::new(false)),
         failures: BTreeMap::new(),
@@ -861,7 +878,10 @@ pub(crate) fn run_with_platform(
     }
     let mut stopping_speakers = Vec::new();
     for request in std::mem::take(&mut service.job_speakers).into_values()
-        .chain(service.label_queue.drain(..).map(|(_, request)| request))
+        .chain(service.label_queue.drain(..).filter_map(|work| match work {
+            LabelWork::Take { request, .. } => Some(request),
+            LabelWork::Import(_) => None,
+        }))
     {
         if let SpeakerRequest::Automatic { live: Some(live), .. } = request {
             live.request_cancel();
@@ -933,6 +953,20 @@ pub(crate) fn run_with_platform(
         ));
     }
     let _ = service.ui.send(Update::Quit);
+}
+
+#[derive(Clone)]
+struct ImportLabelWork {
+    id: String,
+    model: PathBuf,
+    plain: transcription::JobResult,
+    attempt: transcription::ImportAttempt,
+    generation: u64,
+}
+
+enum LabelWork {
+    Take { id: String, request: SpeakerRequest },
+    Import(ImportLabelWork),
 }
 
 enum SpeakerRequest {
@@ -1010,7 +1044,7 @@ struct Service {
     /// Takes whose finalization display is currently owned by the HUD/workspace.
     #[cfg(any(test, feature = "workspace-ui"))]
     finishing_hud: BTreeSet<String>,
-    label_queue: VecDeque<(String, SpeakerRequest)>,
+    label_queue: VecDeque<LabelWork>,
     label_worker: Option<JoinHandle<()>>,
     label_cancel: Option<local_asr::Cancellation>,
     #[cfg(test)]
@@ -1066,6 +1100,8 @@ struct Service {
     pending_imports: queue::PendingImports,
     running: BTreeMap<String, JoinHandle<io::Result<transcription::JobResult>>>,
     import_runs: BTreeMap<String, transcription::ImportAttempt>,
+    /// Session-only import labels live only in controller memory; retention off never writes labels to disk.
+    session_speaker_labels: BTreeMap<String, Vec<local_asr::SpeakerSegment>>,
     live_jobs: BTreeSet<String>,
     background_paused: Arc<AtomicBool>,
     failures: BTreeMap<String, String>,
@@ -1078,6 +1114,7 @@ struct ImportSelection {
     policy: RetentionPolicy,
     engine: EngineSelection,
     retried_after_start: BTreeSet<String>,
+    speaker_model: Option<PathBuf>,
 }
 
 enum Capture {
@@ -1282,6 +1319,12 @@ enum WorkerCompletion {
     Compressed(String, history::ArchiveReport),
     Speakers(String, io::Result<Vec<(u64, u64, Option<u8>, String)>>),
     RetrySpeakers(String, SpeakerRequest),
+    ImportMeeting {
+        id: String,
+        result: io::Result<transcription::ImportSpeakerLabels>,
+        retry: Option<ImportLabelWork>,
+        still_enabled: bool,
+    },
     ImportRelabel { previous: String, fresh: Job },
     Release(ReleaseKey, io::Result<Progress>, Option<String>, bool),
     Sealed(ReleaseKey, io::Result<()>),
@@ -1987,7 +2030,7 @@ impl Service {
             if store.result(id)?.is_some() && self.speakers_running.insert(id.to_owned())
                 && let Some(request) = SpeakerRequest::from_intent(intent)
             {
-                self.label_queue.push_back((id.to_owned(), request));
+                self.label_queue.push_back(LabelWork::Take { id: id.to_owned(), request });
             }
         } else if job.status == JobStatus::Pending && !job.import_cancelled
             && store.import_relabel_model(id)?.is_some()
@@ -2006,7 +2049,7 @@ impl Service {
             }
             store.save_speaker_intent(id, &request.intent())?;
             self.speakers_running.insert(id.to_owned());
-            self.label_queue.push_back((id.to_owned(), request));
+            self.label_queue.push_back(LabelWork::Take { id: id.to_owned(), request });
         }
         Ok(())
     }
@@ -2251,7 +2294,7 @@ impl Service {
                 }
                 WorkerCompletion::RetrySpeakers(id, request) => {
                     if self.recognition.check().is_ok() {
-                        self.label_queue.push_front((id, request));
+                        self.label_queue.push_front(LabelWork::Take { id, request });
                     } else {
                         self.speakers_running.remove(&id);
                         #[cfg(any(test, feature = "workspace-ui"))]
@@ -2260,6 +2303,52 @@ impl Service {
                         self.finish_hud(&id);
                     }
                 }
+                WorkerCompletion::ImportMeeting { id, result, retry, still_enabled } => match result {
+                    Ok(labels) => {
+                        self.speakers_running.remove(&id);
+                        if let Some(raw) = labels.fresh_raw {
+                            let corrected = Vocabulary::new(&self.settings.vocabulary)
+                                .map(|vocabulary| vocabulary.apply(&raw))
+                                .unwrap_or(raw);
+                            if self.immediate.contains_key(&id) {
+                                self.immediate.insert(id.clone(), corrected.clone());
+                            }
+                            #[cfg(any(test, feature = "workspace-ui"))]
+                            self.send(Update::ImportTranscript { id: id.clone(), text: corrected });
+                        }
+                        if !labels.segments.is_empty() {
+                            let speaker_segments = labels.segments;
+                            let segments = speaker_segments.iter()
+                                .map(|segment| (segment.start_ms, segment.end_ms, segment.speaker, segment.text.clone()))
+                                .collect::<Vec<_>>();
+                            if !labels.persisted {
+                                self.session_speaker_labels.insert(id.clone(), speaker_segments);
+                            }
+                            self.send(Update::SpeakerLabels { id: id.clone(), segments });
+                        }
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        self.send(Update::SpeakerLabelingFinished { id, error: None });
+                    }
+                    Err(error) => {
+                        if let Some(work) = retry
+                            && self.recognition.check().is_ok()
+                        {
+                            // A live recording pre-empted optional labels; keep the same file's request for when ASR is idle again.
+                            self.label_queue.push_front(LabelWork::Import(work));
+                        } else {
+                            self.speakers_running.remove(&id);
+                            if still_enabled {
+                                let error = format!(
+                                    "Optional speaker labels unavailable for {id}: {error}. Plain transcription is independent."
+                                );
+                                #[cfg(any(test, feature = "workspace-ui"))]
+                                self.send(Update::SpeakerLabelingFinished { id: id.clone(), error: Some(error) });
+                                #[cfg(not(any(test, feature = "workspace-ui")))]
+                                self.notice(error);
+                            }
+                        }
+                    }
+                },
                 WorkerCompletion::ImportRelabel { previous, fresh } => {
                     self.speakers_running.remove(&previous);
                     let selection = fresh.selection.clone();
@@ -2408,6 +2497,8 @@ impl Service {
                 original: None,
                 #[cfg(any(test, feature = "workspace-ui"))]
                 session_only: true,
+                #[cfg(any(test, feature = "workspace-ui"))]
+                labels: Vec::new(),
                 id, title: "Joined takes".into(), info: "Joined delivery · available only in this session".into(), text,
             });
             return Ok(());
@@ -2418,7 +2509,10 @@ impl Service {
             source_title(self.completed_job(&id)?)
         };
         let session_text = if queued { self.immediate.get(&id).cloned() } else { None };
-        self.read(ReadRequest::Open { id, title, queued, session_text, request })
+        let labels = self.session_speaker_labels.get(&id).cloned().unwrap_or_default().into_iter()
+            .map(|segment| (segment.start_ms, segment.end_ms, segment.speaker, segment.text))
+            .collect();
+        self.read(ReadRequest::Open { id, title, queued, session_text, labels, request })
     }
 
     fn text_for_action(&self, id: &str, allow_immediate: bool) -> io::Result<String> {
@@ -2505,7 +2599,10 @@ impl Service {
             let stage = ImportStage::running(run.cancelled(), run.publishing(), audio.decoded, paused);
             finishing |= stage != ImportStage::Decoding;
             running.push(audio);
-            jobs.push(ActiveImport { id: id.clone(), title: source_title(job), stage, audio });
+            jobs.push(ActiveImport {
+                id: id.clone(), title: source_title(job), stage, audio,
+                meeting: run.meeting_model().is_some(),
+            });
         }
         let waiting = self.waiting.iter().filter_map(|id| self.catalog.get(id))
             .filter(|job| job.source.is_import());
@@ -2514,8 +2611,11 @@ impl Service {
             let mut audio = transcription::ImportAudioProgress::default();
             audio.total = job.import_duration;
             queued.push(audio.total);
+            let meeting = self.pending_imports.meeting_enabled(&job.id)
+                .unwrap_or_else(|| job.import_speaker_model.is_some());
             jobs.push(ActiveImport {
                 id: job.id.clone(), title: source_title(job), audio,
+                meeting,
                 stage: if paused { ImportStage::AwaitingLive } else { ImportStage::Queued },
             });
         }
@@ -2524,7 +2624,11 @@ impl Service {
         } else {
             transcription::import_queue_eta(&running, queued)
         };
-        self.send(Update::ImportQueue(ImportQueue { jobs, eta }));
+        self.send(Update::ImportQueue(ImportQueue {
+            jobs,
+            eta,
+            speaker_model_available: self.speaker_model.is_some(),
+        }));
     }
 
     fn publish_catalog(&self) {
@@ -2929,7 +3033,18 @@ impl Service {
         self.queue_job(job, cfg, false)
     }
 
-    fn queue_job(&mut self, mut job: Job, cfg: &EngineSelection, explicit_retry: bool) -> io::Result<()> {
+    fn queue_job(&mut self, job: Job, cfg: &EngineSelection, explicit_retry: bool) -> io::Result<()> {
+        let meeting_model = job.import_speaker_model.clone();
+        self.queue_job_with_meeting(job, cfg, explicit_retry, meeting_model)
+    }
+
+    fn queue_job_with_meeting(
+        &mut self,
+        mut job: Job,
+        cfg: &EngineSelection,
+        explicit_retry: bool,
+        meeting_model: Option<PathBuf>,
+    ) -> io::Result<()> {
         if self.busy(&job.id) {
             return Ok(());
         }
@@ -2949,7 +3064,7 @@ impl Service {
             }
             if job.status != JobStatus::Completed {
                 if job.source.is_import() {
-                    self.pending_imports.enqueue(job.id.clone(), job.import_duration, job.import_speaker_model.clone());
+                    self.pending_imports.enqueue(job.id.clone(), job.import_duration, meeting_model);
                 }
                 self.waiting.push_back(job.id.clone());
             }
@@ -3500,7 +3615,7 @@ impl Service {
                     attempt.reset_rate();
                 }
             }
-            let cancelled_import = import.is_some_and(|run| run.cancelled());
+            let cancelled_import = import.as_ref().is_some_and(|run| run.cancelled());
             let live = self.live_jobs.remove(&id);
             if live {
                 self.history_entries = None;
@@ -3535,7 +3650,14 @@ impl Service {
                     }
                     #[cfg(not(all(feature = "workspace-ui", not(test))))]
                     let _ = live;
-                    self.finish_transcription(id, result, true);
+                    let import_label = import.and_then(|attempt| {
+                        attempt.meeting_model().map(|model| (attempt, model))
+                    });
+                    let plain_for_labels = import_label.as_ref().map(|_| result.clone());
+                    self.finish_transcription(id.clone(), result, true);
+                    if let (Some((attempt, model)), Some(plain)) = (import_label, plain_for_labels) {
+                        self.enqueue_import_labels(id, model, plain, attempt);
+                    }
                 }
                 Err(_) if cancelled_import => self.finish_import_cancellation(&id),
                 Err(e) => {
@@ -3649,92 +3771,122 @@ impl Service {
         }
         if self.label_worker.is_none()
             && !live_busy
-            && let Some((id, request)) = self.label_queue.pop_front()
+            && let Some(work) = self.label_queue.pop_front()
             && let Some(store) = self.jobs.clone()
         {
             let tx = self.completed_tx.clone();
             let cancel = local_asr::Cancellation::default();
-            let store = store.with_cancellation(cancel.clone());
+            let paused = self.background_paused.clone();
             self.label_cancel = Some(cancel.clone());
-            let retry = SpeakerRequest::from_intent(request.intent());
-            let retained_policy = self.catalog.get(&id).and_then(|job| job.retention)
-                .unwrap_or_else(|| self.settings.retention_policy());
             #[cfg(test)]
             let fixture = self.label_fixture.take();
             #[cfg(any(test, feature = "workspace-ui"))]
-            let speaker_progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>> =
-                id.starts_with("take-").then(|| {
-                    let ui = self.ui.clone();
-                    let job = id.clone();
-                    let callback: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(move |completed, total| {
-                        let _ = ui.send(Update::HudSpeakerProgress {
-                            id: job.clone(),
-                            completed,
-                            total,
-                            at: Instant::now(),
+            let ui = self.ui.clone();
+            let default_policy = self.settings.retention_policy();
+            let retained_policy = match &work {
+                LabelWork::Take { id, .. } => self.catalog.get(id).and_then(|job| job.retention).unwrap_or(default_policy),
+                LabelWork::Import(_) => default_policy,
+            };
+            self.label_worker = Some(thread::spawn(move || match work {
+                LabelWork::Take { id, request } => {
+                    let store = store.with_cancellation(cancel.clone());
+                    let retry = SpeakerRequest::from_intent(request.intent());
+                    #[cfg(any(test, feature = "workspace-ui"))]
+                    let speaker_progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>> =
+                        id.starts_with("take-").then(|| {
+                            let ui = ui.clone();
+                            let job = id.clone();
+                            let callback: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(move |completed, total| {
+                                let _ = ui.send(Update::HudSpeakerProgress {
+                                    id: job.clone(),
+                                    completed,
+                                    total,
+                                    at: Instant::now(),
+                                });
+                            });
+                            callback
                         });
-                    });
-                    callback
-                });
-            #[cfg(any(test, feature = "workspace-ui"))]
-            let live_speaker_progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>> =
-                id.starts_with("take-").then(|| {
-                    let ui = self.ui.clone();
-                    let job = id.clone();
-                    let callback: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(move |completed, _| {
-                        let _ = ui.send(Update::HudLiveSpeaker {
-                            id: job.clone(),
-                            completed,
-                            total: 0,
+                    #[cfg(any(test, feature = "workspace-ui"))]
+                    let live_speaker_progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>> =
+                        id.starts_with("take-").then(|| {
+                            let ui = ui.clone();
+                            let job = id.clone();
+                            let callback: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(move |completed, _| {
+                                let _ = ui.send(Update::HudLiveSpeaker {
+                                    id: job.clone(),
+                                    completed,
+                                    total: 0,
+                                });
+                            });
+                            callback
                         });
-                    });
-                    callback
-                });
-            #[cfg(not(any(test, feature = "workspace-ui")))]
-            let speaker_progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>> = None;
-            #[cfg(not(any(test, feature = "workspace-ui")))]
-            let live_speaker_progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>> = None;
-            self.label_worker = Some(thread::spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    #[cfg(test)]
-                    if let Some(fixture) = fixture {
-                        fixture(&cancel)?;
+                    #[cfg(not(any(test, feature = "workspace-ui")))]
+                    let speaker_progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>> = None;
+                    #[cfg(not(any(test, feature = "workspace-ui")))]
+                    let live_speaker_progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>> = None;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        #[cfg(test)]
+                        if let Some(fixture) = fixture {
+                            fixture(&cancel)?;
+                        }
+                        cancel.check()?;
+                        let plain = store
+                            .result(&id)?
+                            .ok_or_else(|| problem("Plain transcript is no longer retained."))?;
+                        let fresh = match &request {
+                            SpeakerRequest::Automatic { model, live } => store.enqueue_speaker_relabel(&id, None, retained_policy, model, live.as_ref())?,
+                            SpeakerRequest::Manual { model, selection, policy } => store.enqueue_import_relabel(&id, selection.as_ref(), *policy, model)?,
+                            SpeakerRequest::One => None,
+                        };
+                        if let Some(fresh) = fresh {
+                            let _ = tx.send(WorkerCompletion::ImportRelabel { previous: id.clone(), fresh });
+                            return Ok(None);
+                        }
+                        let segments = match request {
+                            SpeakerRequest::Automatic { model, live } => store.run_speaker_labels_with_live_progress(&id, &model, &plain, live, speaker_progress, live_speaker_progress),
+                            SpeakerRequest::Manual { model, .. } => store.run_speaker_labels(&id, &model, &plain),
+                            SpeakerRequest::One => store.run_single_speaker_labels(&id, &plain),
+                        }?;
+                        Ok::<_, io::Error>(
+                            Some(segments
+                                .into_iter()
+                                .map(|s| (s.start_ms, s.end_ms, s.speaker, s.text))
+                                .collect()),
+                        )
+                    })).unwrap_or_else(|_| Err(problem("Final speaker labeling panicked.")));
+                    if result.is_err() && cancel.check().is_err() {
+                        if let Some(retry) = retry {
+                            let _ = tx.send(WorkerCompletion::RetrySpeakers(id, retry));
+                        } else {
+                            let _ = tx.send(WorkerCompletion::Speakers(id, Err(problem(
+                                "Live speaker labeling was discarded after cancellation; its transcript is unchanged.",
+                            ))));
+                        }
+                    } else if let Some(result) = result.transpose() {
+                        let _ = tx.send(WorkerCompletion::Speakers(id, result));
                     }
-                    cancel.check()?;
-                    let plain = store
-                        .result(&id)?
-                        .ok_or_else(|| problem("Plain transcript is no longer retained."))?;
-                    let fresh = match &request {
-                        SpeakerRequest::Automatic { model, live } => store.enqueue_speaker_relabel(&id, None, retained_policy, model, live.as_ref())?,
-                        SpeakerRequest::Manual { model, selection, policy } => store.enqueue_import_relabel(&id, selection.as_ref(), *policy, model)?,
-                        SpeakerRequest::One => None,
+                }
+                LabelWork::Import(work) => {
+                    let id = work.id.clone();
+                    let store = store.with_cancellation(cancel.clone()).with_background_gate(paused, true);
+                    let still_enabled = |work: &ImportLabelWork| {
+                        work.attempt.labels_current(&work.model, work.generation)
                     };
-                    if let Some(fresh) = fresh {
-                        let _ = tx.send(WorkerCompletion::ImportRelabel { previous: id.clone(), fresh });
-                        return Ok(None);
-                    }
-                    let segments = match request {
-                        SpeakerRequest::Automatic { model, live } => store.run_speaker_labels_with_live_progress(&id, &model, &plain, live, speaker_progress, live_speaker_progress),
-                        SpeakerRequest::Manual { model, .. } => store.run_speaker_labels(&id, &model, &plain),
-                        SpeakerRequest::One => store.run_single_speaker_labels(&id, &plain),
-                    }?;
-                    Ok::<_, io::Error>(
-                        Some(segments
-                            .into_iter()
-                            .map(|s| (s.start_ms, s.end_ms, s.speaker, s.text))
-                            .collect()),
-                    )
-                })).unwrap_or_else(|_| Err(problem("Final speaker labeling panicked.")));
-                if result.is_err() && cancel.check().is_err() {
-                    if let Some(retry) = retry {
-                        let _ = tx.send(WorkerCompletion::RetrySpeakers(id, retry));
+                    let result = if !still_enabled(&work) {
+                        Err(problem("Speaker labels were turned off before they started."))
                     } else {
-                        let _ = tx.send(WorkerCompletion::Speakers(id, Err(problem(
-                            "Live speaker labeling was discarded after cancellation; its transcript is unchanged.",
-                        ))));
-                    }
-                } else if let Some(result) = result.transpose() {
-                    let _ = tx.send(WorkerCompletion::Speakers(id, result));
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            #[cfg(test)]
+                            if let Some(fixture) = fixture {
+                                fixture(&cancel)?;
+                            }
+                            cancel.check()?;
+                            store.run_import_speaker_labels(&id, &work.model, &work.plain, &work.attempt, work.generation)
+                        })).unwrap_or_else(|_| Err(problem("Optional import speaker labeling panicked.")))
+                    };
+                    let still = still_enabled(&work);
+                    let retry = (result.is_err() && cancel.check().is_err() && still).then(|| work.clone());
+                    let _ = tx.send(WorkerCompletion::ImportMeeting { id, result, retry, still_enabled: still });
                 }
             }));
         }
@@ -3775,6 +3927,113 @@ impl Service {
 }
 
 impl Service {
+    fn begin_import(&mut self, paths: Vec<PathBuf>, speaker_model: Option<PathBuf>) -> io::Result<()> {
+        if self.importing.is_some() {
+            return Err(problem("An import selection is already being queued."));
+        }
+        let cfg = self.selection().ok_or_else(|| {
+            problem(
+                "Configure the local speech model and engine before importing audio.",
+            )
+        })?;
+        let store = self.store()?.clone();
+        let policy = self.settings.retention_policy();
+        let tx = self.tx.clone();
+        self.importing = Some(ImportSelection {
+            policy,
+            engine: cfg.clone(),
+            retried_after_start: BTreeSet::new(),
+            speaker_model,
+        });
+        self.notice("Inspecting local audio files…");
+        self.helpers.push(thread::spawn(move || {
+            let mut queued = vec![];
+            let mut skipped = vec![];
+            let mut seen = std::collections::HashSet::new();
+            let pending = match store.pending_imports() {
+                Ok(jobs) => jobs,
+                Err(e) => {
+                    let _ = tx.send(Request::Imported(Err(e)));
+                    return;
+                }
+            };
+            for path in paths {
+                match transcription::discover_imports(&path) {
+                    Ok(discovery) => {
+                        skipped.extend(
+                            discovery.skipped.into_iter().map(|(file, reason)| {
+                                format!("{}: {reason}", file.display())
+                            }),
+                        );
+                        for file in discovery.files {
+                            if seen.insert(file.clone()) {
+                                let job = match pending.get(&file) {
+                                    Some(job) => Ok(job.clone()),
+                                    None => store.enqueue_discovered_with_retention(
+                                        &file, &cfg, policy,
+                                    ),
+                                };
+                                match job {
+                                    Ok(job) => queued.push(job),
+                                    Err(e) => skipped.push(format!(
+                                        "{}: {e}", file.path().display()
+                                    )),
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => skipped.push(format!("{}: {e}", path.display())),
+                }
+            }
+            let _ = tx.send(Request::Imported(Ok((queued, skipped))));
+        }));
+        Ok(())
+    }
+
+    fn enqueue_import_labels(
+        &mut self,
+        id: String,
+        model: PathBuf,
+        plain: transcription::JobResult,
+        attempt: transcription::ImportAttempt,
+    ) {
+        if self.recognition.check().is_err() {
+            return;
+        }
+        if !attempt.has_bound_clock(&plain.raw) {
+            self.notice(format!(
+                "Preparing a fresh timed transcription for speaker labels on {}. The plain transcript is already available.",
+                self.catalog.get(&id).map_or_else(|| id.clone(), source_title)
+            ));
+        }
+        let generation = attempt.meeting_generation();
+        self.speakers_running.insert(id.clone());
+        self.label_queue.push_back(LabelWork::Import(ImportLabelWork { id, model, plain, attempt, generation }));
+    }
+
+    fn set_import_meeting(&mut self, id: &str, enabled: bool) -> io::Result<()> {
+        let model = if enabled {
+            Some(self.speaker_model.clone().ok_or_else(|| {
+                problem("Choose a local speaker model before enabling Meeting labels.")
+            })?)
+        } else {
+            None
+        };
+        let changed = if let Some(run) = self.import_runs.get(id) {
+            run.set_meeting_model(model)
+        } else if self.waiting.iter().any(|waiting| waiting == id) {
+            self.pending_imports.set_meeting_model(id, model)
+        } else {
+            return Err(problem("Meeting labels can only be changed while this import is waiting or transcribing."));
+        };
+        if !changed {
+            return Err(problem("This import is already cancelling or saving its result."));
+        }
+        #[cfg(any(test, feature = "workspace-ui"))]
+        self.publish_import_queue();
+        Ok(())
+    }
+
     fn finish_transcription(
         &mut self,
         id: String,
@@ -4287,7 +4546,11 @@ impl Service {
                     self.publish_recovery();
                 }
             }
-            Request::SpeakerModel(model) => self.speaker_model = model,
+            Request::SpeakerModel(model) => {
+                self.speaker_model = model;
+                #[cfg(any(test, feature = "workspace-ui"))]
+                self.publish_import_queue();
+            }
             #[cfg(test)]
             Request::FixtureLabelGate(entered, release) => {
                 self.label_fixture = Some(Box::new(move |_| {
@@ -4491,62 +4754,8 @@ impl Service {
                 next.vocabulary.retain(|(h, _)| h != &heard);
                 self.save(next)?;
             }
-            Request::Import(paths) => {
-                if self.importing.is_some() {
-                    return Err(problem("An import selection is already being queued."));
-                }
-                let cfg = self.selection().ok_or_else(|| {
-                    problem(
-                        "Configure the local speech model and engine before importing audio.",
-                    )
-                })?;
-                let store = self.store()?.clone();
-                let policy = self.settings.retention_policy();
-                let tx = self.tx.clone();
-                self.importing = Some(ImportSelection { policy, engine: cfg.clone(), retried_after_start: BTreeSet::new() });
-                self.notice("Inspecting local audio files…");
-                self.helpers.push(thread::spawn(move || {
-                    let mut queued = vec![];
-                    let mut skipped = vec![];
-                    let mut seen = std::collections::HashSet::new();
-                    let pending = match store.pending_imports() {
-                        Ok(jobs) => jobs,
-                        Err(e) => {
-                            let _ = tx.send(Request::Imported(Err(e)));
-                            return;
-                        }
-                    };
-                    for path in paths {
-                        match transcription::discover_imports(&path) {
-                            Ok(discovery) => {
-                                skipped.extend(
-                                    discovery.skipped.into_iter().map(|(file, reason)| {
-                                        format!("{}: {reason}", file.display())
-                                    }),
-                                );
-                                for file in discovery.files {
-                                    if seen.insert(file.clone()) {
-                                        let job = match pending.get(&file) {
-                                            Some(job) => Ok(job.clone()),
-                                            None => store.enqueue_discovered_with_retention(
-                                                &file, &cfg, policy,
-                                            ),
-                                        };
-                                        match job {
-                                            Ok(job) => queued.push(job),
-                                            Err(e) => skipped.push(format!(
-                                                "{}: {e}", file.path().display()
-                                            )),
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => skipped.push(format!("{}: {e}", path.display())),
-                        }
-                    }
-                    let _ = tx.send(Request::Imported(Ok((queued, skipped))));
-                }));
-            }
+            Request::Import(paths) => self.begin_import(paths, None)?,
+            Request::ImportWithOptions { paths, speaker_model } => self.begin_import(paths, speaker_model)?,
             Request::Imported(result) => {
                 let selection = self.importing.take();
                 let (jobs, mut skipped) = result?;
@@ -4562,7 +4771,11 @@ impl Service {
                     }
                     let title = source_title(&job);
                     let cfg = selection.as_ref().map_or_else(|| job.selection.clone(), |s| s.engine.clone());
-                    match self.queue(job, &cfg) {
+                    let meeting_model = selection.as_ref().map_or_else(
+                        || job.import_speaker_model.clone(),
+                        |selection| selection.speaker_model.clone(),
+                    );
+                    match self.queue_job_with_meeting(job, &cfg, false, meeting_model) {
                         Ok(()) => {
                             if let Some(selection) = &selection {
                                 self.retry_policies.insert(id, selection.policy);
@@ -4581,6 +4794,7 @@ impl Service {
                 self.notice(notice);
             }
             Request::CancelImport(id) => self.cancel_import(&id),
+            Request::SetImportMeeting { id, enabled } => self.set_import_meeting(&id, enabled)?,
             Request::Open(id) | Request::OpenQueued(id) => self.open_result(id, queued_result, None)?,
             #[cfg(any(test, feature = "workspace-ui"))]
             Request::OpenWorkspaceResult { id, queued, request_id } => self.open_result(id, queued, Some(request_id))?,

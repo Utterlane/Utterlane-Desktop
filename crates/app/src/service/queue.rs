@@ -25,6 +25,15 @@ impl PendingImports {
             attempt.cancel();
         }
     }
+
+    pub(super) fn set_meeting_model(&mut self, id: &str, model: Option<PathBuf>) -> bool {
+        self.0.get(id).is_some_and(|attempt| attempt.set_meeting_model(model))
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub(super) fn meeting_enabled(&self, id: &str) -> Option<bool> {
+        self.0.get(id).map(|attempt| attempt.meeting_model().is_some())
+    }
 }
 
 #[cfg(any(test, feature = "workspace-ui"))]
@@ -32,6 +41,8 @@ impl PendingImports {
 pub struct ImportQueue {
     pub jobs: Vec<ActiveImport>,
     pub eta: Option<Duration>,
+    /// Honest capability flag for the per-file Meeting control; turning labels on requires a selected speaker model.
+    pub speaker_model_available: bool,
 }
 
 #[cfg(any(test, feature = "workspace-ui"))]
@@ -41,6 +52,7 @@ pub struct ActiveImport {
     pub title: String,
     pub stage: ImportStage,
     pub audio: ImportAudioProgress,
+    pub meeting: bool,
 }
 
 #[cfg(any(test, feature = "workspace-ui"))]
@@ -72,6 +84,10 @@ impl ImportStage {
     }
 
     pub fn can_cancel(self) -> bool {
+        !matches!(self, Self::Saving | Self::Cancelling)
+    }
+
+    pub fn can_change_meeting(self) -> bool {
         !matches!(self, Self::Saving | Self::Cancelling)
     }
 }
@@ -144,5 +160,21 @@ mod tests {
         assert_eq!(second.meeting_model(), Some("second.gguf".into()));
         assert_eq!(running.meeting_model(), None);
         assert!(!second.cancelled());
+    }
+
+    #[test]
+    fn meeting_can_be_changed_on_a_waiting_file_without_touching_another_queued_file() {
+        let mut pending = PendingImports::default();
+        pending.enqueue("first".into(), None, None);
+        pending.enqueue("second".into(), None, Some("second.gguf".into()));
+        assert!(pending.set_meeting_model("first", Some("first.gguf".into())));
+        assert_eq!(pending.meeting_enabled("first"), Some(true));
+        assert_eq!(pending.meeting_enabled("second"), Some(true));
+        assert!(pending.set_meeting_model("first", None));
+        assert_eq!(pending.meeting_enabled("first"), Some(false));
+        assert_eq!(pending.meeting_enabled("second"), Some(true));
+        assert!(!pending.set_meeting_model("missing", Some("none.gguf".into())));
+        assert_eq!(pending.start("first").unwrap().meeting_model(), None);
+        assert_eq!(pending.start("second").unwrap().meeting_model(), Some("second.gguf".into()));
     }
 }

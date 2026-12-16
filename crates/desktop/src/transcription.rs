@@ -135,6 +135,14 @@ pub struct JobResult {
     pub recovery_warning: Option<String>,
 }
 
+/// Optional import speaker labels and, only when a fresh timed pass was required, the raw transcript they describe.
+pub struct ImportSpeakerLabels {
+    pub segments: Vec<SpeakerSegment>,
+    pub fresh_raw: Option<String>,
+    /// True when labels were published to retained storage; false keeps session-only labels in controller memory.
+    pub persisted: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     source: JobSource,
@@ -1324,6 +1332,7 @@ impl JobStore {
                 };
                 if let Some(attempt) = &self.import_attempt {
                     attempt.finish_audio();
+                    attempt.store_timing(recognized.timing.clone());
                 }
                 import_timing = recognized.timing;
                 (recognized.text, None)
@@ -1664,6 +1673,78 @@ impl JobStore {
         thread::Builder::new()
             .name("utterlane-transcription".into())
             .spawn(move || store.run_inner(&id, &vocabulary, policy, None, progress.as_deref()))
+    }
+
+    /// Label a whole imported file from its accepted in-memory word clock. A stale or missing clock starts one fresh timed pass over the verified original; a text-off result remains in memory and never writes labels or timing to disk.
+    pub fn run_import_speaker_labels(
+        &self,
+        id: &str,
+        speaker_model: &Path,
+        plain: &JobResult,
+        attempt: &ImportAttempt,
+        generation: u64,
+    ) -> io::Result<ImportSpeakerLabels> {
+        self.cancellation.check()?;
+        if !attempt.labels_current(speaker_model, generation) {
+            return Err(invalid("Speaker labels were turned off or superseded before they started."));
+        }
+        if plain.raw.trim().is_empty() {
+            return Err(invalid("Speaker labels require a non-empty accepted transcript."));
+        }
+        let dir = self.directory(id)?;
+        let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+        let original = manifest.import_reference().ok_or_else(|| invalid("Speaker labels require a verified file import."))?;
+        let retained = self.result(id)?;
+        if let Some(existing) = &retained
+            && existing.raw != plain.raw
+        {
+            return Err(invalid("The retained transcript changed before speaker labeling."));
+        }
+        // Session-only labels have no durable annotation to serialize; skip the durable worker lock file as well.
+        let _lock = retained.as_ref().map(|_| lock_worker(&dir, "speaker.lock")).transpose()?;
+        let persist = retained.is_some();
+        let (label_text, timing, fresh_raw) = match attempt.timing().filter(|timing| timing.binds(&plain.raw)) {
+            Some(timing) => (plain.raw.clone(), timing, None),
+            None => {
+                let mut fresh = import_recovery::transcribe_fresh_timed(self, &manifest, &original)?;
+                let timing = fresh
+                    .timing
+                    .take()
+                    .ok_or_else(|| invalid("Fresh timed transcript has no complete word clock."))?;
+                if persist && fresh.text != plain.raw {
+                    return Err(invalid(
+                        "Fresh timed transcription differs from the saved transcript; the plain transcript is unchanged.",
+                    ));
+                }
+                let fresh_raw = (fresh.text != plain.raw).then_some(fresh.text.clone());
+                (fresh.text, timing, fresh_raw)
+            }
+        };
+        let mut segments = timing.label(&original, &label_text, speaker_model, &self.cancellation)?;
+        if !segments.iter().any(|span| span.speaker.is_some()) {
+            // No speaker evidence: leave the already accepted plain transcript as the visible result.
+            return Ok(ImportSpeakerLabels { segments: Vec::new(), fresh_raw: None, persisted: persist });
+        }
+        for segment in &mut segments {
+            segment.text = segment.text.trim().to_owned();
+        }
+        let receipt = SpeakerReceipt::from_segments(id, &segments);
+        if receipt.restore(id, &label_text)? != segments {
+            return Err(invalid("The timed speaker evidence does not match the transcript."));
+        }
+        if persist {
+            let published = attempt
+                .publish_import_labels(speaker_model, generation, || {
+                    self.publish_speaker_segments(id, plain, &dir, receipt, segments.clone())
+                })?
+                .ok_or_else(|| invalid("Speaker labels were turned off or superseded before publication."))?;
+            return Ok(ImportSpeakerLabels { segments: published, fresh_raw: None, persisted: true });
+        }
+        attempt
+            .publish_import_labels(speaker_model, generation, || Ok(()))?
+            .ok_or_else(|| invalid("Speaker labels were turned off or superseded before publication."))?;
+        // With text retention off, neither labels nor the word clock are written to disk; they live only with the session result.
+        Ok(ImportSpeakerLabels { segments, fresh_raw, persisted: false })
     }
 
     /// Read optional labels for this job's retained raw result, without scanning, repairing, or starting a worker. An error here does not invalidate the separately readable plain result.

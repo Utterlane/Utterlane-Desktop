@@ -1,7 +1,7 @@
 //! History, the transcript picker, and the import queue share stable job IDs. Preview strings are never used as the source for delivery or export.
 use super::{Action, App, Message, Search, action_button, named_action_button};
 use crate::app::{detail_audio::{Action as AudioAction, Source}, playback::PlaybackStatus};
-use crate::workspace::{BUTTON_PADDING, Look as WorkspaceLook};
+use crate::workspace::{BUTTON_PADDING, Look as WorkspaceLook, animated_switch, keyboard_choice};
 use iced::advanced::text::{self as shaping, Paragraph};
 use iced::advanced::{
     Layout, Widget, layout, mouse, renderer,
@@ -568,7 +568,7 @@ fn history_imports<'a>(queue: &'a ImportQueue, search: &Search) -> Option<Elemen
     matching.peek()?;
     let mut rows = column![divider(), strong("Imports in progress", 15.), muted(queue_eta_text(queue.eta)).size(12)].spacing(8);
     for job in matching {
-        rows = rows.push(active_import_row(job));
+        rows = rows.push(active_import_row(job, queue.speaker_model_available));
     }
     Some(rows.into())
 }
@@ -584,7 +584,7 @@ fn remaining_time(remaining: Duration) -> String {
     crate::app::hud::format_recording_time(seconds)
 }
 
-fn active_import_row(file: &ActiveImport) -> Element<'_, Message> {
+pub(super) fn active_import_row(file: &ActiveImport, model_available: bool) -> Element<'_, Message> {
     let state = match file.stage {
         ImportStage::Queued => "Queued",
         ImportStage::AwaitingLive => "Awaiting live transcription",
@@ -618,10 +618,24 @@ fn active_import_row(file: &ActiveImport) -> Element<'_, Message> {
         };
         details = details.push(muted(time).size(12));
     }
-    row![icon!("audio", 17), details]
-        .extend(file.stage.can_cancel().then(|| {
-            command("Cancel", WorkspaceLook::Command, Some(Message::CancelImport(file.id.clone())))
-        }))
+    let meeting_enabled = file.stage.can_change_meeting() && (file.meeting || model_available);
+    let meeting_message = Message::SetImportMeeting { id: file.id.clone(), enabled: !file.meeting };
+    let meeting_label = if !model_available && !file.meeting { "Meeting · speaker model needed" } else { "Meeting" };
+    let meeting = keyboard_choice(
+        row![
+            text(meeting_label).size(12),
+            animated_switch(file.meeting, meeting_enabled, meeting_message.clone()),
+        ]
+        .spacing(6)
+        .align_y(Center)
+        .into(),
+        meeting_enabled.then_some(meeting_message),
+    );
+    let mut actions = row![meeting].spacing(8).align_y(Center);
+    if file.stage.can_cancel() {
+        actions = actions.push(command("Cancel", WorkspaceLook::Command, Some(Message::CancelImport(file.id.clone()))));
+    }
+    row![icon!("audio", 17), details, actions]
         .align_y(Center)
         .spacing(8)
         .into()
@@ -642,12 +656,16 @@ fn queue_stage(stage: &str) -> &str {
 
 pub fn imports(app: &App) -> Element<'_, Message> {
     let tools = row![
-        command(
-            "Add audio files",
-            WorkspaceLook::Primary,
+        named_action_button(
+            crate::workspace::IMPORT_FILES_ID,
+            crate::workspace::standard_button_widget("Add audio files", WorkspaceLook::Primary, false),
             Some(Message::Workspace(Action::ImportFiles))
         ),
-        command("Add folder", WorkspaceLook::Command, Some(Message::ImportFolder)),
+        named_action_button(
+            crate::workspace::IMPORT_FOLDER_ID,
+            crate::workspace::standard_button_widget("Add folder", WorkspaceLook::Command, false),
+            Some(Message::ImportFolder)
+        ),
         command(
             "View imports in History",
             WorkspaceLook::Command,
@@ -665,7 +683,7 @@ pub fn imports(app: &App) -> Element<'_, Message> {
     let mut count = app.import_queue.jobs.len();
     let active: HashSet<_> = app.import_queue.jobs.iter().map(|file| file.id.as_str()).collect();
     for file in &app.import_queue.jobs {
-        jobs = jobs.push(divider()).push(active_import_row(file));
+        jobs = jobs.push(divider()).push(active_import_row(file, app.import_queue.speaker_model_available));
     }
     for (id, name, stage) in &app.queue {
         if id.starts_with("take-") || active.contains(id.as_str())
@@ -1020,8 +1038,10 @@ pub fn detail(app: &App) -> Element<'_, Message> {
     let can_label = has_text && !temporary && app.has_speaker_model() && app.labeling.is_none();
     let mut speakers = column![
         strong("Speaker estimates", 18.),
-        muted(if temporary {
-            "Speaker labeling requires retained text."
+        muted(if temporary && app.speaker_labels.is_empty() {
+            "Optional speaker labels for this import stay in this session only."
+        } else if temporary {
+            "Speaker estimates for this import stay in this session only. The plain transcript above is unchanged."
         } else if !has_text {
             "Speaker labeling requires a transcript."
         } else if busy {

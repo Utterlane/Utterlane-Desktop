@@ -1,8 +1,9 @@
 use super::import_progress::{ImportAudioProgress, ImportMeter};
+use super::import_recovery::ImportTiming;
 use local_asr::Cancellation;
 use std::{
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
@@ -19,6 +20,9 @@ enum Phase {
 struct ImportControl {
     phase: Phase,
     meeting_model: Option<PathBuf>,
+    meeting_generation: u64,
+    /// Whole-file accepted timing held only while this import attempt is alive in the controller; it is never written for text-off jobs.
+    timing: Option<ImportTiming>,
 }
 
 /// One import's cancellation and publication share a decision point before any result is written.
@@ -49,12 +53,58 @@ impl ImportAttempt {
         if control.phase != Phase::Recognizing {
             return false;
         }
-        control.meeting_model = model;
+        if control.meeting_model != model {
+            control.meeting_model = model;
+            control.meeting_generation = control.meeting_generation.wrapping_add(1);
+        }
         true
     }
 
     pub fn meeting_model(&self) -> Option<PathBuf> {
         self.control.lock().expect("import controls").meeting_model.clone()
+    }
+
+    /// Stable identity for one Meeting choice; label work from an earlier choice can never publish against a newer one.
+    pub fn meeting_generation(&self) -> u64 {
+        self.control.lock().expect("import controls").meeting_generation
+    }
+
+    /// True only for the model and generation that still own this file's Meeting choice.
+    pub fn labels_current(&self, model: &Path, generation: u64) -> bool {
+        let control = self.control.lock().expect("import controls");
+        control.phase != Phase::Cancelled
+            && control.meeting_generation == generation
+            && control.meeting_model.as_deref() == Some(model)
+    }
+
+    /// Serialize optional-label publication with Cancel and Meeting changes. `None` means the request was superseded or cancelled before publication.
+    pub fn publish_import_labels<T>(
+        &self,
+        model: &Path,
+        generation: u64,
+        publish: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        let control = self.control.lock().expect("import controls");
+        if control.phase == Phase::Cancelled
+            || control.meeting_generation != generation
+            || control.meeting_model.as_deref() != Some(model)
+        {
+            return Ok(None);
+        }
+        publish().map(Some)
+    }
+
+    /// True when the worker retained an accepted-word clock in bounded memory that covers the whole plain transcript.
+    pub fn has_bound_clock(&self, plain: &str) -> bool {
+        self.control.lock().expect("import controls").timing.as_ref().is_some_and(|timing| timing.binds(plain))
+    }
+
+    pub(super) fn store_timing(&self, timing: Option<ImportTiming>) {
+        self.control.lock().expect("import controls").timing = timing;
+    }
+
+    pub(super) fn timing(&self) -> Option<ImportTiming> {
+        self.control.lock().expect("import controls").timing.clone()
     }
 
     pub fn take_progress_changed(&self) -> bool {
@@ -163,5 +213,34 @@ mod tests {
         let cancelled = ImportAttempt::default();
         cancelled.cancel();
         assert!(!cancelled.set_meeting_model(Some(Path::new("speaker.gguf").to_owned())));
+    }
+
+    #[test]
+    fn stale_label_publication_is_rejected_without_touching_the_new_choice() {
+        let run = ImportAttempt::default();
+        let model = Path::new("speaker.gguf");
+        assert!(run.set_meeting_model(Some(model.to_owned())));
+        let generation = run.meeting_generation();
+        assert!(run.labels_current(model, generation));
+        assert!(run.set_meeting_model(None));
+        assert!(!run.labels_current(model, generation));
+        let mut published = false;
+        assert!(
+            run.publish_import_labels(model, generation, || {
+                published = true;
+                Ok(())
+            }).unwrap()
+            .is_none(),
+            "turning Meeting off before the label pass must discard its publication"
+        );
+        assert!(!published);
+        assert!(!run.cancelled());
+        assert!(run.recognition.check().is_ok());
+
+        assert!(run.set_meeting_model(Some(model.to_owned())));
+        let newer = run.meeting_generation();
+        assert_ne!(generation, newer);
+        assert!(run.publish_import_labels(model, newer, || Ok("current")).unwrap() == Some("current"));
+        assert!(run.publish_import_labels(model, generation, || Ok("stale")).unwrap().is_none());
     }
 }
