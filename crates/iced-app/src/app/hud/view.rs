@@ -557,6 +557,12 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         }
         if app.hud_has_output() {
             let mut output=column![].spacing(4).padding([0,8]).width(Fill);
+            if app.capture_interruption().is_some() {
+                output = output.push(crate::surfaces::capture_interruption(app, true));
+            }
+            if let Some(message) = app.capture_route_warning() {
+                output = output.push(text(message).size(14).color(app.theme().palette().warning));
+            }
             if let Some(reason) = finishing.and_then(|take| take.reason()) {
                 output = output.push(text(reason).size(12).width(Fill));
             }

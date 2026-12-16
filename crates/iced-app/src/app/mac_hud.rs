@@ -130,6 +130,13 @@ impl App {
                 replay: *replay,
                 announcement: *announcement,
             });
+        let interruption = self.capture_interruption().map(|alert| alert.native_detail());
+        let status = recognition.unwrap_or(&self.workspace.capture_status);
+        let status = if self.workspace.can_stop {
+            status
+        } else {
+            self.capture_interruption().map_or(status, |alert| alert.native_title())
+        };
         let mode = self.workspace.mode.as_str();
         let snapshot = MacHudPresentation {
             capture,
@@ -143,8 +150,9 @@ impl App {
             busy: self.workspace.can_stop
                 || finishing.is_some()
                 || self.reminder.is_some()
-                || !self.overlaps.is_empty(),
-            status: recognition.unwrap_or(&self.workspace.capture_status),
+                || !self.overlaps.is_empty()
+                || interruption.is_some(),
+            status,
             caption: caption.map(|text| crate::caption::tail(text, 560)),
             speaker_caption: self
                 .speaker_caption
@@ -154,7 +162,9 @@ impl App {
                 .workspace
                 .discard_warning
                 .as_deref()
-                .or(self.warning.as_deref()),
+                .or(self.warning.as_deref())
+                .or(self.capture_route_warning())
+                .or(interruption.as_deref()),
             elapsed: elapsed.as_deref(),
             progress,
             dark,

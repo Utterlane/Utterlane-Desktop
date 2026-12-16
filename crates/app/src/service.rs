@@ -1,5 +1,7 @@
 pub use crate::history::{HistoryFilter, WritingStatistics};
 pub mod capture_preferences;
+mod capture_alert;
+pub use capture_alert::{CaptureFailure, CaptureInterruption, CapturePreservation};
 mod delivery;
 #[cfg(any(test, feature = "workspace-ui"))]
 mod stream_text;
@@ -102,6 +104,8 @@ pub enum Request {
     FixtureRoute(Sender<()>, Receiver<()>, Option<Receiver<()>>),
     #[cfg(test)]
     FixturePendingRoute(Sender<()>, Receiver<()>, Arc<AtomicBool>, Option<Sender<()>>),
+    #[cfg(test)]
+    FixtureFaultRoute(Sender<()>, Receiver<()>, Arc<std::sync::Mutex<Vec<InputStatus>>>),
     #[cfg(test)]
     FixtureLabelGate(Sender<()>, Receiver<()>),
     #[cfg(test)]
@@ -234,6 +238,7 @@ pub enum Request {
     RecoverArchived(String),
     Defer(String),
     Review,
+    ReviewInterrupted(String),
     Discard(String),
     ExportAudio(String, PathBuf),
     Quit,
@@ -271,6 +276,8 @@ pub enum Update {
     SettingsSyncWarning(bool),
     #[cfg(test)]
     FixtureCaptureOpened(String),
+    #[cfg(test)]
+    FixtureCue(utterlane_audio_input::cue::Kind),
     #[cfg(any(test, feature = "workspace-ui"))]
     SpeechModelSelectionFinished { applied: bool },
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -281,6 +288,10 @@ pub enum Update {
     DiagnosticTake(String),
     #[cfg(any(test, feature = "workspace-ui"))]
     CaptureGeneration(Option<u32>),
+    CaptureInterrupted(CaptureInterruption),
+    CapturePreservationChecked(u32, CapturePreservation),
+    CaptureRecoveryUnavailable(String),
+    CaptureRouteLost,
     #[cfg(all(target_os = "linux", feature = "workspace-ui"))]
     GnomeHudCapture { generation: u32, active: bool, has_take: bool, can_start: bool, stop_tail: bool },
     /// Explicit, current-process access only. Contains take identifiers/titles, never transcript previews.
@@ -792,6 +803,10 @@ pub(crate) fn run_with_platform(
         meter: RecordingAwareness::default(),
         hourly_reminders: true,
         capture: None,
+        interrupted_captures: BTreeMap::new(),
+        interruption_recovery_ids: BTreeSet::new(),
+        #[cfg(any(test, feature = "workspace-ui"))]
+        capture_error_cues: VecDeque::new(),
         stop_tail: None,
         capture_generation: 0,
         releasing_input: false,
@@ -802,7 +817,10 @@ pub(crate) fn run_with_platform(
         start_cue_cancel: None,
         #[cfg(all(feature = "workspace-ui", not(test)))]
         completion_cues: VecDeque::new(),
+        #[cfg(all(feature = "workspace-ui", not(test)))]
+        completion_cue_cancel: Default::default(),
         capture_ready: false,
+        capture_route_lost: false,
         #[cfg(test)]
         fixture_routes: VecDeque::new(),
         finalizer: Some(stop_tx),
@@ -1020,6 +1038,11 @@ fn join_label_worker(worker: JoinHandle<()>, deadline: Instant) -> bool {
 
 struct Service {
     capture_generation: u32,
+    capture_route_lost: bool,
+    interrupted_captures: BTreeMap<String, u32>,
+    interruption_recovery_ids: BTreeSet<String>,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    capture_error_cues: VecDeque<Instant>,
     releasing_input: bool,
     cue_playback_block: Option<utterlane_audio_input::cue::PlaybackBlock>,
     #[cfg(all(feature = "workspace-ui", not(test)))]
@@ -1028,6 +1051,8 @@ struct Service {
     start_cue_cancel: Option<utterlane_audio_input::cue::CueCancellation>,
     #[cfg(all(feature = "workspace-ui", not(test)))]
     completion_cues: VecDeque<Instant>,
+    #[cfg(all(feature = "workspace-ui", not(test)))]
+    completion_cue_cancel: utterlane_audio_input::cue::CueCancellation,
     workspace: AppData,
     ui: Sender<Update>,
     tx: Sender<Request>,
@@ -1126,7 +1151,17 @@ enum Capture {
     Durable(MultiTrackTake),
     Lecture(TransientLecture),
     #[cfg(test)]
-    Fixture(Sender<()>, Receiver<()>, Option<Receiver<()>>, Option<Arc<AtomicBool>>, Option<Sender<()>>),
+    Fixture(FixtureCapture),
+}
+
+#[cfg(test)]
+struct FixtureCapture {
+    released: Sender<()>,
+    drain: Receiver<()>,
+    release_gate: Option<Receiver<()>>,
+    ready: Option<Arc<AtomicBool>>,
+    entered_finalization: Option<Sender<()>>,
+    route_statuses: Option<Arc<std::sync::Mutex<Vec<InputStatus>>>>,
 }
 
 struct StopTail {
@@ -1230,11 +1265,14 @@ impl StopWork {
                 return done;
             }
             #[cfg(test)]
-            Capture::Fixture(_, drain, _, _, entered) => {
-                if let Some(entered) = entered {
+            Capture::Fixture(fixture) => {
+                if let Some(entered) = fixture.entered_finalization {
                     let _ = entered.send(());
                 }
-                let _ = drain.recv();
+                let _ = fixture.drain.recv();
+                if fixture.route_statuses.is_some() && let Ok(take) = recording::inspect(root, &done.id) {
+                    done.takes.push(take);
+                }
                 return done;
             }
         };
@@ -1376,9 +1414,9 @@ impl Capture {
             Self::Durable(t) => t.release_devices(),
             Self::Lecture(t) => t.release_devices(),
             #[cfg(test)]
-            Self::Fixture(released, _, gate, ..) => {
-                let _ = released.send(());
-                if let Some(gate) = gate {
+            Self::Fixture(fixture) => {
+                let _ = fixture.released.send(());
+                if let Some(gate) = &fixture.release_gate {
                     let _ = gate.recv();
                 }
                 Ok(())
@@ -1390,13 +1428,35 @@ impl Capture {
             Self::Durable(t) => t.status(),
             Self::Lecture(t) => t.status(),
             #[cfg(test)]
-            Self::Fixture(_, _, _, ready, _) => {
-                if ready.as_ref().is_none_or(|ready| ready.load(Ordering::Acquire)) {
+            Self::Fixture(fixture) => {
+                if let Some(routes) = &fixture.route_statuses {
+                    utterlane_audio_input::group_status(routes.lock().unwrap().iter().cloned().map(|status| (status, None)))
+                } else if fixture.ready.as_ref().is_none_or(|ready| ready.load(Ordering::Acquire)) {
                     InputStatus::Ready
                 } else {
                     InputStatus::Starting
                 }
             }
+        }
+    }
+
+    fn has_failed_route(&self) -> bool {
+        match self {
+            Self::Durable(take) => take.has_failed_route(),
+            Self::Lecture(take) => take.has_failed_route(),
+            #[cfg(test)]
+            Self::Fixture(fixture) => fixture.route_statuses.as_ref().is_some_and(|routes| {
+                routes.lock().unwrap().iter().any(|status| matches!(status, InputStatus::Failed(_)))
+            }),
+        }
+    }
+
+    fn has_accepted_audio(&self) -> bool {
+        match self {
+            Self::Durable(take) => take.has_accepted_audio(),
+            Self::Lecture(take) => take.has_accepted_audio(),
+            #[cfg(test)]
+            Self::Fixture(..) => false,
         }
     }
     fn live_monitor(&self) -> Option<utterlane_desktop::live::LiveMonitor> {
@@ -2209,6 +2269,28 @@ impl Service {
             match event {
                 WorkerCompletion::Stopped(done) => {
                     self.finalizing -= 1;
+                    if let Some(generation) = self.interrupted_captures.remove(&done.id) {
+                        let preservation = if let Some(take) = done.takes.iter().find(|take| take.can_export()) {
+                            let summary = take.summary.expect("exportable take has a verified summary");
+                            let length = if u128::from(summary.frames) * 1000 < u128::from(summary.format.sample_rate) {
+                                "<1 ms".to_owned()
+                            } else {
+                                duration(summary.frames, summary.format.sample_rate)
+                            };
+                            CapturePreservation::Audio {
+                                id: take.id.clone(),
+                                duration: length,
+                            }
+                        } else if let Some(take) = done.takes.iter().find(|take| take.summary.is_some_and(|summary| summary.segments > 0)) {
+                            CapturePreservation::Text { id: take.id.clone() }
+                        } else {
+                            CapturePreservation::Unverified
+                        };
+                        if let Some(id) = preservation.recovery_id() {
+                            self.interruption_recovery_ids.insert(id.to_owned());
+                        }
+                        self.send(Update::CapturePreservationChecked(generation, preservation));
+                    }
                     if let Err(e) = self.stopped(done) {
                         self.notice(e);
                     }
@@ -2816,6 +2898,13 @@ impl Service {
             })
             .map(|t| t.id.clone())
             .collect();
+        self.interruption_recovery_ids.retain(|id| {
+            let available = self.recovery.ids.contains(id);
+            if !available {
+                let _ = self.ui.send(Update::CaptureRecoveryUnavailable(id.clone()));
+            }
+            available
+        });
         let deferred = self
             .recovery
             .ids
@@ -3119,7 +3208,7 @@ impl Service {
         }
     }
     fn stop(&mut self, transcribe: bool) -> io::Result<()> {
-        self.stop_capture(transcribe, false)
+        self.stop_capture(transcribe, false, None)
     }
 
     fn request_stop(&mut self) -> io::Result<()> {
@@ -3150,11 +3239,27 @@ impl Service {
         Ok(())
     }
 
-    fn stop_capture(&mut self, transcribe: bool, discard: bool) -> io::Result<()> {
+    fn stop_capture(&mut self, transcribe: bool, discard: bool, fault: Option<CaptureFailure>) -> io::Result<()> {
+        #[cfg(any(test, feature = "workspace-ui"))]
+        let requested_stop = self.stop_tail.is_some();
         self.stop_tail = None;
         let Some((id, handle)) = self.capture.take() else {
             return Ok(());
         };
+        self.capture_route_lost = false;
+        let started = self.capture_ready || fault.is_some() && handle.has_accepted_audio();
+        let interrupted_generation = fault.map(|cause| {
+            let generation = self.capture_generation;
+            let preservation = if id.is_empty() {
+                CapturePreservation::NotRetained
+            } else {
+                self.interrupted_captures.insert(id.clone(), generation);
+                CapturePreservation::Checking
+            };
+            // Associate the diagnostic with the capture before publishing the inactive transition.
+            self.send(Update::CaptureInterrupted(CaptureInterruption { generation, cause, preservation, started }));
+            generation
+        });
         // Retire Start/Stop commands observed against the old input before closing it.
         self.capture_generation = self.capture_generation.wrapping_add(1);
         self.releasing_input = true;
@@ -3219,6 +3324,10 @@ impl Service {
             ));
         } else {
             self.cue_playback_block.take();
+            #[cfg(any(test, feature = "workspace-ui"))]
+            if fault.is_some() && started && !requested_stop {
+                self.request_capture_error_cue();
+            }
         }
         // Commands queued during native release still belong to the previous input. Publish idle only when their inbox boundary has passed.
         let _ = self.tx.send(Request::InputReleased);
@@ -3276,6 +3385,10 @@ impl Service {
             self.finalizer.as_ref().is_some_and(|worker| worker.send(work).is_ok())
         };
         if !accepted {
+            if let Some(generation) = interrupted_generation {
+                self.interrupted_captures.retain(|_, owner| *owner != generation);
+                self.send(Update::CapturePreservationChecked(generation, CapturePreservation::Unverified));
+            }
             #[cfg(any(test, feature = "workspace-ui"))]
             self.delivery.finish_stream(&job, None);
             #[cfg(any(test, feature = "workspace-ui"))]
@@ -3425,9 +3538,9 @@ impl Service {
         pause
     }
 
-    #[cfg(all(feature = "workspace-ui", not(test)))]
+    #[cfg(any(test, feature = "workspace-ui"))]
     fn try_cue(&self, kind: utterlane_audio_input::cue::Kind, requested: Instant) -> bool {
-        use utterlane_audio_input::cue::{self, Kind};
+        use utterlane_audio_input::cue::Kind;
         use utterlane_desktop::settings::AudioRoute;
 
         // The system's playback endpoint could also be an active Lecture input, including when an earlier take finishes.
@@ -3437,16 +3550,50 @@ impl Service {
             return true;
         }
         let (enabled, custom) = match kind {
-            Kind::Started => (self.settings.start_cue, &self.settings.start_cue_file),
-            Kind::Completed => (self.settings.completion_cue, &self.settings.completion_cue_file),
+            Kind::Started => (self.settings.start_cue, self.settings.start_cue_file.as_deref()),
+            Kind::Completed => (self.settings.completion_cue, self.settings.completion_cue_file.as_deref()),
+            Kind::CaptureError => (self.settings.completion_cue, None),
         };
         if !enabled {
             return true;
         }
-        if kind == Kind::Started && let Some(cancel) = &self.start_cue_cancel {
-            return cue::try_play_cancellable(kind, custom.as_deref(), requested, cancel.clone());
+        #[cfg(test)]
+        {
+            let _ = (custom, requested);
+            self.send(Update::FixtureCue(kind));
+            true
         }
-        cue::try_play(kind, custom.as_deref(), requested)
+        #[cfg(not(test))]
+        {
+            use utterlane_audio_input::cue;
+            if kind == Kind::Started && let Some(cancel) = &self.start_cue_cancel {
+                return cue::try_play_cancellable(kind, custom, requested, cancel.clone());
+            }
+            if kind == Kind::Completed {
+                return cue::try_play_cancellable(kind, custom, requested, self.completion_cue_cancel.clone());
+            }
+            cue::try_play(kind, custom, requested)
+        }
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    fn request_capture_error_cue(&mut self) {
+        use utterlane_audio_input::cue::Kind;
+        #[cfg(not(test))]
+        {
+            // A previous transcript's ready sound must yield the output to the actual interruption.
+            self.completion_cues.clear();
+            self.completion_cue_cancel.cancel();
+            self.completion_cue_cancel = Default::default();
+        }
+        let requested = Instant::now();
+        if self.capture_error_cues.is_empty() && self.try_cue(Kind::CaptureError, requested) {
+            return;
+        }
+        if self.capture_error_cues.len() == 8 {
+            self.capture_error_cues.pop_front();
+        }
+        self.capture_error_cues.push_back(requested);
     }
 
     /// Retire a take's finalization display only once the service owns that display. This keeps
@@ -3589,20 +3736,35 @@ impl Service {
                     }
                 }
                 InputStatus::Failed(e) => {
-                    let err = self.stop(false).err();
-                    self.notice(err.map_or_else(|| e.to_string(), |e| e.to_string()));
+                    if let Err(error) = self.stop_capture(false, false, Some(CaptureFailure::from(&e))) {
+                        self.notice(error);
+                    }
                 }
                 _ => (),
             }
         }
+        if self.capture_ready && !self.capture_route_lost
+            && self.capture.as_ref().is_some_and(|(_, take)| take.status() == InputStatus::Ready && take.has_failed_route())
+        {
+            self.capture_route_lost = true;
+            self.send(Update::CaptureRouteLost);
+        }
+        #[cfg(any(test, feature = "workspace-ui"))]
+        while let Some(&requested) = self.capture_error_cues.front()
+            && self.try_cue(utterlane_audio_input::cue::Kind::CaptureError, requested)
+        {
+            self.capture_error_cues.pop_front();
+        }
         #[cfg(all(feature = "workspace-ui", not(test)))]
         if let Some(requested) = self.start_cue_requested
+            && self.capture_error_cues.is_empty()
             && self.try_cue(utterlane_audio_input::cue::Kind::Started, requested)
         {
             self.start_cue_requested = None;
         }
         #[cfg(all(feature = "workspace-ui", not(test)))]
         while let Some(&requested) = self.completion_cues.front()
+            && self.capture_error_cues.is_empty()
             && self.try_cue(utterlane_audio_input::cue::Kind::Completed, requested)
         {
             self.completion_cues.pop_front();
@@ -3647,7 +3809,7 @@ impl Service {
                     if live && !result.corrected.trim().is_empty() && result.recovery_warning.is_none() {
                         let requested = Instant::now();
                         // A ready cue can overlap the output tail of a new recording's start sound.
-                        if !self.completion_cues.is_empty()
+                        if !self.capture_error_cues.is_empty() || !self.completion_cues.is_empty()
                             || !self.try_cue(utterlane_audio_input::cue::Kind::Completed, requested)
                         {
                             if self.completion_cues.len() == 8 {
@@ -3908,6 +4070,10 @@ impl Service {
 
     /// While active, workers expose short snapshots rather than posting every audio block. While idle, sleep until a request or maintenance deadline.
     fn next_tick(&self) -> Option<Duration> {
+        #[cfg(any(test, feature = "workspace-ui"))]
+        if !self.capture_error_cues.is_empty() {
+            return Some(Duration::from_millis(20));
+        }
         if let Some(tail) = &self.stop_tail {
             return Some(tail.deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(20)));
         }
@@ -4417,11 +4583,22 @@ impl Service {
             }
             #[cfg(test)]
             Request::FixtureRoute(released, drain, gate) => {
-                self.fixture_routes.push_back(Capture::Fixture(released, drain, gate, None, None));
+                self.fixture_routes.push_back(Capture::Fixture(FixtureCapture {
+                    released, drain, release_gate: gate, ready: None, entered_finalization: None, route_statuses: None,
+                }));
             }
             #[cfg(test)]
             Request::FixturePendingRoute(released, drain, ready, entered) => {
-                self.fixture_routes.push_back(Capture::Fixture(released, drain, None, Some(ready), entered));
+                self.fixture_routes.push_back(Capture::Fixture(FixtureCapture {
+                    released, drain, release_gate: None, ready: Some(ready), entered_finalization: entered, route_statuses: None,
+                }));
+            }
+            #[cfg(test)]
+            Request::FixtureFaultRoute(released, gate, routes) => {
+                let (_, drain) = mpsc::channel();
+                self.fixture_routes.push_back(Capture::Fixture(FixtureCapture {
+                    released, drain, release_gate: Some(gate), ready: None, entered_finalization: None, route_statuses: Some(routes),
+                }));
             }
             #[cfg(test)]
             Request::FixtureQueueDestination(id) => {
@@ -4634,7 +4811,7 @@ impl Service {
                     && key != utterlane_desktop::settings::DiscardKey::Off
                     && at.elapsed() <= Duration::from_millis(500)
                 {
-                    self.stop_capture(false, true)?;
+                    self.stop_capture(false, true, None)?;
                 }
             }
             Request::Toggle => {
@@ -4997,6 +5174,19 @@ impl Service {
                     ids.remove(&id);
                     self.recovery.reviewing = Some(id);
                     self.defer(ids)?;
+                }
+            }
+            Request::ReviewInterrupted(id) => {
+                if !self.recovery.ids.contains(&id) {
+                    return Err(problem("This take is no longer available in Recovery."));
+                }
+                self.recovery.reviewing = Some(id.clone());
+                if self.recovery.deferred.contains(&id) {
+                    let mut remaining = self.recovery.deferred.clone();
+                    remaining.remove(&id);
+                    self.defer(remaining)?;
+                } else {
+                    self.publish_recovery();
                 }
             }
             Request::Discard(id) => {

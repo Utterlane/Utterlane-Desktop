@@ -381,6 +381,8 @@ impl App {
             || !self.overlaps.is_empty()
             || self.hud_state.modes
             || self.hud_message_menu().is_some()
+            || self.capture_interruption().is_some()
+            || self.capture_route_warning().is_some()
     }
 
     pub(super) fn hud_message_menu(&self) -> Option<&super::MessageMenu> {
@@ -444,7 +446,8 @@ impl App {
             || !self.overlaps.is_empty()
             || self.hud_state.modes
             || self.hud_state.scale_menu
-            || self.hud_message_menu().is_some();
+            || self.hud_message_menu().is_some()
+            || self.capture_interruption().is_some();
         let s = &mut self.hud_state;
         let mut tasks = Vec::new();
         #[cfg(windows)]

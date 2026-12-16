@@ -882,19 +882,21 @@ impl MultiTrackTake {
     }
 
     pub fn status(&self) -> InputStatus {
-        let mut starting = false;
-        for handle in self.handles.iter().filter_map(|h| h.as_ref().ok()) {
-            match handle.status() {
-                InputStatus::Ready => return InputStatus::Ready,
-                InputStatus::Starting => starting = true,
-                InputStatus::Failed(_) => (),
-            }
-        }
-        if starting {
-            InputStatus::Starting
-        } else {
-            InputStatus::Failed(InputError::Input("no selected track is recording".into()))
-        }
+        // A live route failing is more relevant than another route that never opened.
+        let opened = self.handles.iter().flatten().map(RunningTake::status_and_failure_time);
+        let unopened = self.handles.iter().filter_map(|track| track.as_ref().err()).map(|error| {
+            (InputStatus::Failed(error.get_ref().and_then(|cause| cause.downcast_ref::<InputError>())
+                .cloned().unwrap_or_else(|| InputError::Input(error.to_string()))), None)
+        });
+        utterlane_audio_input::group_status(opened.chain(unopened))
+    }
+
+    pub fn has_failed_route(&self) -> bool {
+        self.handles.iter().any(|route| route.as_ref().map_or(true, |take| matches!(take.status(), InputStatus::Failed(_))))
+    }
+
+    pub fn has_accepted_audio(&self) -> bool {
+        self.handles.iter().flatten().any(|take| take.accepted_frames() > 0)
     }
 
     /// Meter and word warnings always describe the recognition route, never samples from a substitute source.
