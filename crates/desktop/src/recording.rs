@@ -374,6 +374,7 @@ pub struct PcmSink {
     live: Option<Live>,
     owned_live: Option<OwnedLive>,
     speakers: Option<crate::live_speakers::CaptureSpeakers>,
+    speaker_feed: crate::live_speakers::SpeakerFeed,
     live_text: Option<Sender<String>>,
     words: Arc<WordClock>,
 }
@@ -392,6 +393,7 @@ impl PcmSink {
             live: None,
             owned_live: None,
             speakers: None,
+            speaker_feed: crate::live_speakers::SpeakerFeed::default(),
             live_text: None,
             words: Arc::new(WordClock::default()),
         })
@@ -400,7 +402,8 @@ impl PcmSink {
     pub fn new_with_live(root: &Path, id: &str, selection: EngineSelection) -> io::Result<Self> {
         let mut sink = Self::new(root, id)?;
         if OwnedLive::can_try(&selection) {
-            sink.owned_live = Some(OwnedLive::new(selection));
+            let feed = sink.speaker_feed.clone();
+            sink.owned_live = Some(OwnedLive::new(selection, feed));
         } else {
             sink.live = Some(Live::start_recording(selection));
         }
@@ -432,11 +435,78 @@ impl PcmSink {
     }
 
     /// Follow the primary input independently of recognition; timed words are optional display evidence.
+    /// Calling this while capture is already active starts a new bounded session at the current audio clock.
     pub fn attach_live_speakers(&mut self, speakers: crate::live_speakers::CaptureSpeakers) {
-        if let Some(live) = &mut self.owned_live {
-            live.speakers = Some(speakers.word_output());
+        if self.speakers.is_some() {
+            let _ = self.end_live_speakers_at_current();
+        }
+        if self.owned_live.is_some() {
+            self.speaker_feed.add(speakers.word_output());
+        }
+        if let Some((format, recorder)) = &mut self.active {
+            let input = InputFormat {
+                sample_rate: format.sample_rate,
+                channels: format.channels,
+            };
+            speakers.follow(recorder.follow_pcm_from_current(), input);
         }
         self.speakers = Some(speakers);
+    }
+
+    /// Attach a live speaker session at the exact current committed boundary.
+    /// Origin, word clock and follower start are sampled under one sink lock so
+    /// audio cannot advance between them. Returns the take-clock origin in ms.
+    pub(crate) fn attach_live_speakers_at_current(
+        &mut self,
+        mut speakers: crate::live_speakers::CaptureSpeakers,
+        result: &mut crate::live_speakers::LiveSpeakerResult,
+    ) -> u64 {
+        if self.speakers.is_some() {
+            let _ = self.end_live_speakers_at_current();
+        }
+        let origin_ms = self.live_position_ms();
+        speakers.set_origin(origin_ms);
+        result.set_origin(origin_ms);
+        if self.owned_live.is_some() {
+            self.speaker_feed.add(speakers.word_output());
+        }
+        if let Some((format, recorder)) = &mut self.active {
+            let input = InputFormat {
+                sample_rate: format.sample_rate,
+                channels: format.channels,
+            };
+            speakers.follow(recorder.follow_pcm_from_current(), input);
+        }
+        self.speakers = Some(speakers);
+        origin_ms
+    }
+
+    /// Current committed audio-clock position in milliseconds for the primary take.
+    pub fn live_position_ms(&self) -> u64 {
+        let Some((format, _)) = &self.active else {
+            return 0;
+        };
+        let rate = u64::from(format.sample_rate);
+        if rate == 0 {
+            0
+        } else {
+            self.frames.saturating_mul(1000) / rate
+        }
+    }
+
+    /// Stop the active speaker session at the current switch boundary and return
+    /// that exact take-clock cutoff. Audio and word clocks use the same locked frame count.
+    pub(crate) fn end_live_speakers_at_current(&mut self) -> u64 {
+        let cutoff_ms = self.live_position_ms();
+        let Some(speakers) = self.speakers.take() else {
+            return cutoff_ms;
+        };
+        let end_byte = self.active.as_ref().map_or(0, |(format, _)| {
+            self.frames * u64::from(format.channels) * 2
+        });
+        speakers.stop_at(end_byte, cutoff_ms);
+        speakers.finish();
+        cutoff_ms
     }
 
     /// Apply already-computed live results on the sole journal writer. This may synchronize a segment to disk; it never waits for inference. Normal audio callbacks drive this automatically via the storage consumer.
@@ -744,6 +814,34 @@ impl RunningTake {
             .lock()
             .map_err(|_| worker_failed())?
             .commit_segment(start_frame, end_frame, text)
+    }
+
+    pub(crate) fn attach_live_speakers_at_current(
+        &self,
+        speakers: crate::live_speakers::CaptureSpeakers,
+        result: &mut crate::live_speakers::LiveSpeakerResult,
+    ) -> io::Result<u64> {
+        Ok(self
+            .sink
+            .lock()
+            .map_err(|_| worker_failed())?
+            .attach_live_speakers_at_current(speakers, result))
+    }
+
+    pub(crate) fn end_live_speakers_at_current(&self) -> io::Result<u64> {
+        Ok(self
+            .sink
+            .lock()
+            .map_err(|_| worker_failed())?
+            .end_live_speakers_at_current())
+    }
+
+    pub(crate) fn live_position_ms(&self) -> io::Result<u64> {
+        Ok(self
+            .sink
+            .lock()
+            .map_err(|_| worker_failed())?
+            .live_position_ms())
     }
 
     pub fn stop(self) -> io::Result<Take> {

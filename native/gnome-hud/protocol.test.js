@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import * as fixture from './fixture-state.js';
-import {Presentation, scaleStep, dotRelease, localUnixBus, normalizeProfile, publisherTrusted, XML}
+import {Presentation, scaleStep, dotRelease, localUnixBus, normalizeProfile, publisherTrusted, XML,
+    LIVE_MODES, switchBlockReason}
     from './utterlane-hud@utterlane.github.io/protocol.js';
 
 const {FixtureState} = fixture;
@@ -162,6 +163,21 @@ test('a short inside tap records; an outside release, a hold or a drag never rec
     assert.equal(dotRelease(1000, true, false), false);
     assert.equal(dotRelease(20, false, false), false);
     assert.equal(dotRelease(20, true, true), false);
+});
+
+test('live mode policy blocks Lecture during capture and accepts cancelArmed booleans', () => {
+    assert.deepEqual(LIVE_MODES, ['Dictation', 'Notes', 'Meeting', 'Lecture', 'Agentic']);
+    assert.equal(switchBlockReason('Meeting', 'Notes', true), null);
+    assert.match(switchBlockReason('Meeting', 'Lecture', true), /Stop recording first/);
+    assert.match(switchBlockReason('Meeting', 'Lecture', true), /computer playback/);
+    assert.equal(switchBlockReason('Meeting', 'Lecture', false), null);
+    assert.match(switchBlockReason('Lecture', 'Notes', true), /Stop this Lecture recording/);
+    const fixtureState = () => ({...new FixtureState().state, progressKind: 'unavailable'});
+    const accepted = new Presentation();
+    assert.equal(accepted.acceptState({...fixtureState(), cancelArmed: true}), true);
+    assert.equal(accepted.state.cancelArmed, true);
+    const rejected = new Presentation();
+    assert.equal(rejected.acceptState({...fixtureState(), cancelArmed: 'yes'}), false);
 });
 
 test('scale steps use the shared discrete settings range and saturate', () => {

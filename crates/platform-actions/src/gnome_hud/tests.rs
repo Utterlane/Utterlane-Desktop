@@ -787,4 +787,63 @@ fn finishing_status_distinguishes_unmeasured_estimation_from_a_measured_fill() {
     let payload = wire::snapshot(&complete);
     assert!(payload.contains("'progressKind': <'finishing'>"), "{payload}");
     assert!(payload.contains("'fraction': <double 1.0>"), "{payload}");
+    assert!(wire::snapshot(&state()).contains("'cancelArmed': <false>"));
+    let armed = Snapshot {
+        cancel_armed: true,
+        ..state()
+    };
+    assert!(wire::snapshot(&armed).contains("'cancelArmed': <true>"));
+}
+
+#[test]
+fn cancel_recording_arming_and_live_mode_commands_are_guarded_by_the_snapshot() {
+    let now = Instant::now();
+    let mut model = Endpoint::new("instance".into());
+    let bus = FakeBus::default();
+    model.update(state());
+    open(&mut model, &bus, ":1.42", "token", 1, now).unwrap();
+    assert!(model.read(":1.42", "token", 0, 0, now).is_some());
+    // Cancel is unavailable while the HUD is idle.
+    assert_eq!(
+        model.command(":1.42", "token", 1, 0, Command::CancelRecording, now),
+        Some(Receipt::Unavailable)
+    );
+    model.update(Snapshot {
+        epoch: 1,
+        capture: Capture::Recording,
+        cancel_armed: true,
+        mode: "Dictation".into(),
+        ..state()
+    });
+    assert_eq!(
+        model.command(":1.42", "token", 2, 1, Command::CancelRecording, now),
+        Some(Receipt::Dispatch)
+    );
+    assert_eq!(
+        model.command(":1.42", "token", 3, 1, Command::CancelRecordingDisarm, now),
+        Some(Receipt::Dispatch)
+    );
+    // Non-Lecture modes stay switchable during capture; Lecture is rejected.
+    assert_eq!(
+        model.command(":1.42", "token", 4, 1, Command::Mode(2), now),
+        Some(Receipt::Dispatch)
+    );
+    assert_eq!(
+        model.command(":1.42", "token", 5, 1, Command::Mode(3), now),
+        Some(Receipt::Unavailable)
+    );
+    model.update(Snapshot {
+        epoch: 2,
+        capture: Capture::Recording,
+        mode: "Lecture".into(),
+        ..state()
+    });
+    assert_eq!(
+        model.command(":1.42", "token", 6, 2, Command::Mode(0), now),
+        Some(Receipt::Unavailable)
+    );
+    assert_eq!(
+        model.command(":1.42", "token", 7, 2, Command::CancelRecordingDisarm, now),
+        Some(Receipt::Dispatch)
+    );
 }

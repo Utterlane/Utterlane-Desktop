@@ -497,6 +497,110 @@ fn dot_starts_green_and_the_first_recording_frame_is_red_in_both_themes() {
     }
 }
 
+#[test]
+fn expanded_record_circle_uses_amber_tokens_and_becomes_a_red_square_while_recording() {
+    use iced::advanced::{Layout, layout, renderer, renderer::Headless, widget::Tree};
+    use iced::{Color, Font, Pixels, Renderer};
+
+    let blocked = tempfile::NamedTempFile::new().unwrap();
+    let (mut app, _unexecuted) = App::boot(&crate::launch::Options {
+        root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+    });
+    app.hud = Some(window::Id::unique());
+    let size = Size::new(400., 40.);
+    for dark in [false, true] {
+        app.system_dark = dark;
+        let theme = theme(dark);
+        let paper = theme.extended_palette().secondary.base.color.into_rgba8();
+        for recording in [false, true] {
+            app.workspace.active = recording;
+            app.workspace.can_stop = recording;
+            app.workspace.can_start = !recording;
+            if !recording {
+                app.recording_started = None;
+            }
+            app.hud_state.current = Some(app.hud_state.frame(false, 1., 0., false));
+            let mut element = view(&app);
+            let mut tree = Tree::new(element.as_widget());
+            let mut canvas = Renderer::new(Font::DEFAULT, Pixels(15.));
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &mut canvas, &layout::Limits::new(Size::ZERO, size));
+            element.as_widget().draw(
+                &tree,
+                &mut canvas,
+                &theme,
+                &renderer::Style::default(),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &Rectangle::with_size(size),
+            );
+            let pixels = canvas.screenshot(Size::new(400, 40), 1., Color::BLACK);
+            let pixel = |x: usize, y: usize| {
+                let index = (y * 400 + x) * 4;
+                [pixels[index], pixels[index + 1], pixels[index + 2]]
+            };
+            let tool = view::tool_width(size.width) as usize;
+            let center = (8 + 2 * tool + tool / 2, 20);
+            let token = hud_core::record_button_color(dark, recording);
+            let centre_pixel = pixel(center.0, center.1);
+            for (got, want) in centre_pixel.iter().zip(token) {
+                assert!(
+                    (i32::from(*got) - i32::from(want)).abs() <= 3,
+                    "dark={dark} recording={recording}: centre {centre_pixel:?} vs {token:?}"
+                );
+            }
+            // The rounded square covers (+5, +5); the idle circle leaves that pixel on paper.
+            let corner = pixel(center.0 + 5, center.1 + 5);
+            let corner_is_ink = corner.iter().zip(token).all(|(got, want)| {
+                (i32::from(*got) - i32::from(want)).abs() <= 40
+            });
+            if recording {
+                assert!(corner_is_ink, "recording corner must stay square: {corner:?}");
+            } else {
+                assert!(
+                    corner.iter().zip(paper).all(|(got, want)| {
+                        (i32::from(*got) - i32::from(want)).abs() <= 20
+                    }),
+                    "idle record must remain a circle: {corner:?} vs paper {paper:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn mode_menu_during_capture_lists_live_modes_and_explains_the_disabled_lecture_tile() {
+    let blocked = tempfile::NamedTempFile::new().unwrap();
+    let (mut app, _unexecuted) = App::boot(&crate::launch::Options {
+        root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+    });
+    app.hud = Some(window::Id::unique());
+    app.workspace.mode = "Meeting".into();
+    app.workspace.active = true;
+    app.workspace.can_stop = true;
+    app.hud_state.modes = true;
+    let words = crate::surfaces::surface_words(view(&app));
+    for mode in ["Dictation", "Notes", "Meeting", "Lecture", "Agentic"] {
+        assert!(words.iter().any(|word| word == mode), "{mode}: {words:?}");
+    }
+    assert!(
+        words
+            .iter()
+            .any(|word| word.contains("Stop recording first to switch to Lecture")
+                && word.contains("computer playback")),
+        "{words:?}"
+    );
+    app.workspace.mode = "Lecture".into();
+    let words = crate::surfaces::surface_words(view(&app));
+    assert!(
+        words
+            .iter()
+            .any(|word| word.contains("Stop this Lecture recording before changing capture mode")),
+        "{words:?}"
+    );
+}
+
 /// The icon-only keyboard control shares the one bar with the other tools at the compact default
 /// and at the 260-point minimum. The glyph is measured against the Record dot's baseline, and the
 /// same frames are saved as QA evidence when `UTTERLANE_HUD_CAPTURE` names a directory.
@@ -558,10 +662,15 @@ fn keyboard_control_shares_the_top_row_at_both_widths_and_themes() {
                         ink = (ink.0.min(x), ink.1.min(y), ink.2.max(x), ink.3.max(y));
                     }
                 }
-                // The Record dot is one slot to the right and shares the same vertical centre.
+                // The pre-recording Record circle is one slot to the right, uses the amber token
+                // and shares the vertical centre.
+                let amber = hud_core::record_button_color(dark, false);
                 for x in end..end + tool {
                     let [r, g, b] = at(x, y);
-                    if r > g.saturating_add(40) && r > b.saturating_add(40) {
+                    if (i32::from(r) - i32::from(amber[0])).abs() <= 4
+                        && (i32::from(g) - i32::from(amber[1])).abs() <= 4
+                        && (i32::from(b) - i32::from(amber[2])).abs() <= 4
+                    {
                         red = (red.0.min(x), red.1.min(y), red.2.max(x), red.3.max(y));
                     }
                 }
@@ -718,6 +827,26 @@ fn real_hud_grip_and_stop_are_separate_tab_stops_and_caption_layout_measures_wra
             )
             .as_slice(),
             [Message::HudStop]
+        ));
+        // While a capture exists, the waveform mode label stays keyboard operable and the next
+        // focus stop after the waveform is the destructive Cancel action.
+        assert!(matches!(
+            send(
+                &enter,
+                Some(Box::new(operation::focusable::focus_next())),
+                mouse::Cursor::Unavailable
+            )
+            .as_slice(),
+            [Message::HudEvent(_, Event::ToggleModes)]
+        ));
+        assert!(matches!(
+            send(
+                &enter,
+                Some(Box::new(operation::focusable::focus_next())),
+                mouse::Cursor::Unavailable
+            )
+            .as_slice(),
+            [Message::HudEvent(_, Event::CancelRecording)]
         ));
         let right = IcedEvent::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right));
         let grip = mouse::Cursor::Available(Point::new(20., 20.));

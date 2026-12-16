@@ -3941,3 +3941,195 @@ fn controller_resumes_owned_release_after_a_real_post_unlink_exit() {
         "stored words"
     );
 }
+
+struct NoopSpeakerBackend;
+impl utterlane_desktop::live_speakers::backend::Backend for NoopSpeakerBackend {
+    fn push(&mut self, _: &[i16]) -> std::io::Result<()> { Ok(()) }
+    fn poll(&mut self) -> Vec<utterlane_desktop::live_speakers::backend::Observation> {
+        Vec::new()
+    }
+    fn finish(&mut self) -> std::io::Result<()> { Ok(()) }
+    fn cancel(&mut self) {}
+}
+struct NoopSpeakerFactory;
+impl utterlane_desktop::live_speakers::backend::Factory for NoopSpeakerFactory {
+    fn capabilities(&self) -> utterlane_desktop::live_speakers::backend::Capabilities {
+        utterlane_desktop::live_speakers::backend::Capabilities {
+            delivery: utterlane_desktop::live_speakers::backend::Delivery::Streaming,
+            live_lag_frames: 256,
+            final_lag_frames: 256,
+        }
+    }
+    fn start(
+        &self,
+        _: &Path,
+        _: local_asr::Cancellation,
+    ) -> std::io::Result<Box<dyn utterlane_desktop::live_speakers::backend::Backend + Send>> {
+        Ok(Box::new(NoopSpeakerBackend))
+    }
+}
+
+#[test]
+fn live_mode_switch_keeps_one_capture_and_announces_labels_from_the_switch_instant() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let engine = root.join("fixture-crispasr.exe");
+    let model = root.join("fixture.gguf");
+    fs::write(&engine, b"not executed by the fixture route").unwrap();
+    fs::write(&model, b"not loaded by the fixture route").unwrap();
+    let speaker = root.join("speaker.gguf");
+    fs::write(&speaker, b"not loaded by the fixture route").unwrap();
+    Settings {
+        engine: Some(engine),
+        model: Some(model),
+        meeting_speaker_labels: true,
+        auto_copy: false,
+        auto_paste: false,
+        ..Default::default()
+    }
+    .save(root)
+    .unwrap();
+    let session = Session::with_inputs(root, || Ok(vec!["Fixture mic".into()]), |_| {
+        panic!("mode changes must not deliver or copy text")
+    });
+    session.until(|event| matches!(event, Update::Ready));
+    session
+        .tx
+        .send(Request::FixtureSpeakerFactory(Arc::new(NoopSpeakerFactory)))
+        .unwrap();
+    session.tx.send(Request::SpeakerModel(Some(speaker))).unwrap();
+    let (released, release) = mpsc::channel();
+    let (done, drain) = mpsc::channel();
+    session.tx.send(Request::FixtureRoute(released, drain, None)).unwrap();
+    session
+        .tx
+        .send(Request::StartFrom(service::CaptureOrigin::Home))
+        .unwrap();
+    let mut take = None;
+    session.until(|event| match event {
+        Update::FixtureCaptureOpened(id) => {
+            assert!(id.starts_with("dictation-v2-"));
+            take = Some(id);
+            true
+        }
+        _ => false,
+    });
+    let take = take.unwrap();
+    session.until(|event| matches!(event, Update::Capture { active: true, can_stop: true, mode, .. } if mode == "Dictation"));
+    let mut generation = None;
+    session.until(|event| match event {
+        Update::CaptureGeneration(Some(value)) => {
+            generation = Some(value);
+            true
+        }
+        _ => false,
+    });
+    let generation = generation.unwrap();
+    let switch = |mode: &str| {
+        session.tx.send(Request::Mode(mode.into())).unwrap();
+        let mode = mode.to_owned();
+        session.until(|event| match event {
+            Update::FixtureCaptureOpened(other) => panic!("mode switch restarted capture as {other}"),
+            Update::CaptureGeneration(None) => panic!("mode switch stopped the take"),
+            Update::CaptureGeneration(Some(other)) => {
+                assert_eq!(other, generation);
+                false
+            }
+            Update::Capture { active: true, can_stop: true, mode: current, .. } if current == mode => true,
+            _ => false,
+        });
+    };
+    switch("Notes");
+    switch("Meeting");
+    // Entering Meeting starts supervised live labeling only from this instant.
+    session.until(|event| matches!(event, Update::HudSpeakerCaption(Some(text))
+        if text.contains("Speaker labels from 0:00")
+            && text.contains("earlier words stay unlabelled")));
+    switch("Agentic");
+    session.until(|event| matches!(event, Update::HudSpeakerCaption(Some(text))
+        if text.contains("Speaker labels stopped")
+            && text.contains("earlier labels kept")));
+    // Future setting/model changes during capture must not rewrite the active take's
+    // frozen Meeting labeling policy or the verified speaker model chosen at Start.
+    session
+        .tx
+        .send(Request::CapturePreference(
+            crate::service::capture_preferences::CapturePreference::MeetingSpeakerLabels(false),
+        ))
+        .unwrap();
+    session.tx.send(Request::SpeakerModel(None)).unwrap();
+    session.tx.send(Request::RefreshInputs).unwrap();
+    session.until(|event| matches!(event, Update::Inputs(_)));
+    switch("Meeting");
+    session.until(|event| matches!(event, Update::HudSpeakerCaption(Some(text))
+        if text.contains("Speaker labels from 0:00")));
+    // Lecture remains disabled while this take is capturing.
+    session.tx.send(Request::Mode("Lecture".into())).unwrap();
+    session.until(|event| matches!(event, Update::Notice(text)
+        if text.contains("Stop recording first to switch to Lecture")));
+    switch("Notes");
+    assert!(take.starts_with("dictation-v2-"));
+    assert!(release.try_recv().is_err(), "mode switches must not release the input");
+    // Clean up the fixture capture through the explicit cancel path.
+    session.tx.send(Request::CancelTake { generation }).unwrap();
+    release.recv_timeout(Duration::from_secs(2)).unwrap();
+    session.until(|event| matches!(event, Update::CaptureGeneration(None)));
+    done.send(()).unwrap();
+    assert!(JobStore::open(root).unwrap().list().unwrap().is_empty());
+}
+
+#[test]
+fn hud_cancel_request_discards_only_the_matching_take_without_history_or_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let engine = root.join("fixture-crispasr.exe");
+    let model = root.join("fixture.gguf");
+    fs::write(&engine, b"not executed by the fixture route").unwrap();
+    fs::write(&model, b"not loaded by the fixture route").unwrap();
+    Settings {
+        engine: Some(engine),
+        model: Some(model),
+        auto_copy: true,
+        auto_paste: false,
+        ..Default::default()
+    }
+    .save(root)
+    .unwrap();
+    let session = Session::with_inputs(root, || Ok(vec!["Fixture mic".into()]), |_| {
+        panic!("cancelled take must not copy or paste text")
+    });
+    session.until(|event| matches!(event, Update::Ready));
+    let (released, release) = mpsc::channel();
+    let (done, drain) = mpsc::channel();
+    session.tx.send(Request::FixtureRoute(released, drain, None)).unwrap();
+    session
+        .tx
+        .send(Request::StartFrom(service::CaptureOrigin::Home))
+        .unwrap();
+    session.until(|event| matches!(event, Update::FixtureCaptureOpened(_)));
+    session.until(|event| matches!(event, Update::Capture { active: true, can_stop: true, .. }));
+    let mut generation = None;
+    session.until(|event| match event {
+        Update::CaptureGeneration(Some(value)) => {
+            generation = Some(value);
+            true
+        }
+        _ => false,
+    });
+    let generation = generation.unwrap();
+    session.tx.send(Request::CancelTake { generation: generation.wrapping_add(1) }).unwrap();
+    session.tx.send(Request::RefreshInputs).unwrap();
+    session.until(|event| matches!(event, Update::Inputs(_)));
+    assert!(release.try_recv().is_err(), "a stale cancel cannot stop the active take");
+    session.tx.send(Request::RefreshInputs).unwrap();
+    session.until(|event| matches!(event, Update::Inputs(_)));
+    assert!(release.try_recv().is_err(), "the take stays active after its stale cancel");
+    session.tx.send(Request::CancelTake { generation }).unwrap();
+    release.recv_timeout(Duration::from_secs(2)).unwrap();
+    session.until(|event| matches!(event, Update::CaptureGeneration(None)));
+    done.send(()).unwrap();
+    session.tx.send(Request::RefreshInputs).unwrap();
+    session.until(|event| matches!(event, Update::Inputs(_)));
+    assert!(recording::discover(root).unwrap().is_empty());
+    assert!(JobStore::open(root).unwrap().list().unwrap().is_empty());
+}

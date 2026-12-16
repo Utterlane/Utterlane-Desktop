@@ -112,6 +112,7 @@ pub enum Action {
     Start,
     Stop,
     Mode(String),
+    HomeSpeakerLabels(bool),
     /// A retained result's stable ID, never the displayed title or a list index.
     Open(String),
     ImportFiles,
@@ -232,8 +233,8 @@ impl ViewState {
         self.can_stop || self.can_start
     }
 
-    fn mode_enabled(&self) -> bool {
-        !self.can_stop
+    pub(crate) fn live_switch_block_reason(&self, target: &str) -> Option<&'static str> {
+        hud_core::live_modes::switch_block_reason(&self.mode, target, self.can_stop)
     }
 
     pub fn can_copy_home(&self) -> bool {
@@ -300,7 +301,7 @@ pub(crate) fn page_with_preferences<'a>(
 ) -> Element<'a, Action> {
     let c = Colors::new(dark);
     match s.page {
-        Page::Home => home::home(s, c, None),
+        Page::Home => home::home(s, c, None, home::MeetingSpeakerControls::default()),
         Page::Statistics => statistics::page(s, c),
         Page::Guide => guide::page(s, preferences, c),
         Page::History => home::recent(s, c, false),
@@ -316,12 +317,23 @@ pub(crate) fn page_with_preferences<'a>(
 pub(crate) fn home_page<'a>(
     state: &'a ViewState,
     preferences: &'a crate::preferences::Preferences,
+    speaker_model_ready: bool,
     dark: bool,
 ) -> Element<'a, Action> {
+    let (on, one_speaker) = preferences
+        .meeting_speaker_choice()
+        .unwrap_or((false, false));
+    let meeting = home::MeetingSpeakerControls {
+        on,
+        one_speaker,
+        model_ready: speaker_model_ready,
+        writable: preferences.capture_preferences_writable(),
+    };
     home::home(
         state,
         Colors::new(dark),
         Some(preferences.language_view().map(Action::RecordingPreference)),
+        meeting,
     )
 }
 

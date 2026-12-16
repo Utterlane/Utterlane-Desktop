@@ -95,6 +95,19 @@ pub(super) fn request(method: &str, body: &Variant<'_>) -> io::Result<Request> {
             let command = match (opcode.string()?, args.len()) {
                 ("Record", 0) => Command::Record,
                 ("Stop", 0) => Command::Stop,
+                ("CancelRecording", 0) => Command::CancelRecording,
+                ("CancelRecordingDisarm", 0) => Command::CancelRecordingDisarm,
+                ("Mode", 1) => {
+                    let index = args.field(c"index")?;
+                    if index.kind() != "i" {
+                        return Err(bad());
+                    }
+                    let value = unsafe { (index.0.g_variant_get_int32)(index.1) };
+                    match value {
+                        0..=4 => Command::Mode(value as u8),
+                        _ => return Err(bad()),
+                    }
+                }
                 ("Recents", 0) => Command::Recents,
                 ("Settings", 0) => Command::Settings,
                 ("Restore", 0) => Command::Restore,

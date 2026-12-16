@@ -201,6 +201,7 @@ impl App {
         let native = &self.gnome_hud;
         let capture = native.capture;
         let live = matches!(capture, Capture::Recording | Capture::StopTail);
+        let capturing = matches!(capture, Capture::Starting | Capture::Recording | Capture::StopTail);
         let finishing = self.hud_finishing.visible(native.has_take());
         let elapsed = self.recording_started.map_or(0, |start| {
             start.elapsed().as_secs().min(u32::MAX.into()) as u32
@@ -252,9 +253,9 @@ impl App {
             .workspace
             .discard_warning
             .as_ref()
-            .or(self.warning.as_ref())
-            .filter(|_| live)
+            .filter(|_| capturing)
             .cloned()
+            .or_else(|| self.warning.as_ref().filter(|_| live).cloned())
             .or_else(|| self.capture_route_warning().map(str::to_owned))
             .or_else(|| interruption.map(|alert| alert.native_detail()));
         let take = native
@@ -286,6 +287,7 @@ impl App {
                 estimate_deadline: finishing.and_then(|take| take.stale_deadline(now)),
                 keyboard_wanted: native.keyboard_wanted,
                 keyboard_serial: native.keyboard_serial,
+                cancel_armed: self.hud_cancel_armed(),
                 raise: native.raise_serial,
                 ..Snapshot::default()
             },
@@ -502,6 +504,31 @@ impl App {
                         Command::Stop if self.workspace.can_stop => {
                             self.send(Request::StopHudTake(self.gnome_hud.capture_generation))
                         }
+                        Command::CancelRecording => {
+                            if let Some(generation) = self.capture_generation {
+                                tasks.push(self.hud_cancel_pressed(generation, Instant::now()));
+                            }
+                        }
+                        Command::CancelRecordingDisarm => {
+                            self.clear_hud_cancel_prompt();
+                        }
+                        Command::Mode(index) => {
+                            if let Some(mode) = hud_core::live_modes::MODES.get(index as usize)
+                                && hud_core::live_modes::switch_block_reason(
+                                    &self.workspace.mode,
+                                    mode,
+                                    self.workspace.can_stop,
+                                )
+                                .is_none()
+                                && self.workspace.mode != *mode
+                            {
+                                tasks.push(
+                                    self.workspace_action(super::workspace::Action::Mode(
+                                        (*mode).into(),
+                                    )),
+                                );
+                            }
+                        }
                         Command::Recents => tasks.push(self.open_picker(false, None)),
                         Command::Settings => tasks.push(self.open_settings(None)),
                         Command::Restore => tasks.push(self.restore()),
@@ -629,10 +656,16 @@ mod tests {
         app.workspace.can_stop = true;
         app.capture_generation = Some(7);
         app.workspace.capture_status = "/private/route".into();
+        app.workspace.discard_warning = Some("Click again to cancel recording within 2 s".into());
         let (starting, _) = app.gnome_snapshot();
         assert_eq!(
             (starting.capture, starting.epoch, starting.take),
             (Capture::Starting, 14, Some(7))
+        );
+        assert_eq!(
+            starting.warning.as_deref(),
+            Some("Click again to cancel recording within 2 s"),
+            "the Cancel confirmation warning must be visible while the device is opening"
         );
         app.workspace.active = true;
         app.gnome_hud.capture(7, true, true, false, true);
@@ -643,6 +676,7 @@ mod tests {
         assert_eq!(tail.caption.as_deref(), Some("last word"));
         assert!(tail.dark);
         assert!(!tail.status.contains("/private"));
+        app.workspace.discard_warning = None;
         app.workspace.can_stop = false;
         app.workspace.active = false;
         app.workspace.can_start = true;
@@ -651,6 +685,7 @@ mod tests {
         let (idle, _) = app.gnome_snapshot();
         assert!(idle.epoch > tail.epoch);
         assert!(idle.caption.is_none() && idle.take.is_none());
+        assert!(idle.warning.is_none());
     }
 
     #[test]

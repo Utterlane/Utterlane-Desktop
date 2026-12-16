@@ -31,9 +31,12 @@ unsafe extern "C" {
         ordered: bool,
     );
     pub(super) fn utterlane_hud_track(view: &NSView);
+    pub(super) fn utterlane_hud_track_control(view: &NSView, owner: &NSObject);
     pub(super) fn utterlane_hud_appearance(view: &NSView, dark: bool);
     pub(super) fn utterlane_hud_capture_tint(button: &NSButton, active: bool, dark: bool);
+    pub(super) fn utterlane_hud_cancel_tint(button: &NSButton, armed: bool, dark: bool);
     pub(super) fn utterlane_hud_keyboard_icon(button: &NSButton);
+    pub(super) fn utterlane_hud_cancel_icon(button: &NSButton);
     pub(super) fn utterlane_hud_accessibility(
         view: &NSView,
         label: Option<&NSString>,
@@ -243,6 +246,12 @@ define_class!(
         fn press(&self, sender: &NSButton) {
             let owner = self.ivars().borrow().upgrade();
             if let Some(panel) = owner.filter(|_| sender.isEnabled()) { panel.press(sender.tag()); }
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn control_exited(&self, _: &NSEvent) {
+            let owner = self.ivars().borrow().upgrade();
+            if let Some(panel) = owner { panel.cancel_control_left(); }
         }
 
         #[unsafe(method(utterlaneHudMenu:))]

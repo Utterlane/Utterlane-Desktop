@@ -69,6 +69,14 @@ test("only an in-bounds short release can dispatch the original idle-dot press",
     assert.equal(hud.dotRelease(hud.captureIntent(recording), 10, 0, true, false), null);
 });
 
+test("live mode policy keeps non-Lecture modes switchable and blocks Lecture during capture", () => {
+    assert.equal(hud.switchBlockReason("Meeting", "Notes", true), null);
+    assert.match(hud.switchBlockReason("Meeting", "Lecture", true), /Stop recording first/);
+    assert.match(hud.switchBlockReason("Meeting", "Lecture", true), /computer playback/);
+    assert.equal(hud.switchBlockReason("Meeting", "Lecture", false), null);
+    assert.match(hud.switchBlockReason("Lecture", "Dictation", true), /Stop this Lecture recording/);
+});
+
 test("all eight handles hold their opposite edges inside a negative-origin work area", () => {
     const bar = { x: -340, y: 30, width: 280, height: 50 };
     const bounds = { x: -400, y: 0, width: 400, height: 120 };
@@ -95,4 +103,15 @@ test("the wire and QML admit the explicit stale estimate state and stop its stri
     assert.ok(wire.indexOf('} else if (kind == "stale") {') > wire.indexOf('if (kind == "finishing") {'));
     assert.ok(qml.includes("progress.stale"));
     assert.ok(qml.includes('qsTr("Estimate unavailable")'));
+});
+
+test("the HUD mode control is keyboard reachable and Cancel follows hover and armed styling", () => {
+    const qml = readFileSync(resolve(__dirname, "HudView.qml"), "utf8");
+    const fixture = readFileSync(resolve(__dirname, "fixture-peer.cpp"), "utf8");
+    assert.ok(qml.includes("activeFocusOnTab: hud.keyboardFocused && hud.enabledControls && !hud.finishing"));
+    assert.ok(qml.includes("Keys.onPressed: event => {"));
+    assert.ok(qml.includes("hud.openModeMenu(true)"));
+    assert.ok(qml.includes("modeLabel.forceActiveFocus(Qt.TabFocusReason)"));
+    assert.ok(qml.includes("labelColor: (destructive && hovered) || armedStyle"));
+    assert.ok(fixture.includes('stage == "stop_tail"'), "the KDE fixture accepts Cancel during the stop tail");
 });

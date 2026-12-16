@@ -4,28 +4,38 @@ use super::*;
 fn recognition_announcements_follow_stage_without_narrating_each_preview() {
     let active = HudCaptureState::Recording;
     assert_eq!(
-        announcement(active, false, "Preparing live recognition"),
+        announcement(active, false, "Preparing live recognition", None),
         "Preparing live recognition"
     );
     assert_eq!(
-        announcement(active, false, "Listening for a caption"),
+        announcement(active, false, "Listening for a caption", None),
         "Recording · Live recognition"
     );
     assert_eq!(
-        announcement(active, false, "Draft caption · Recognizing a local segment"),
+        announcement(active, false, "Draft caption · Recognizing a local segment", None),
         "Recording · Live recognition"
     );
     assert_eq!(
         announcement(
             active,
             false,
-            "Live recognition failed: synthetic diagnostic"
+            "Live recognition failed: synthetic diagnostic",
+            None
         ),
         "Live recognition unavailable"
     );
     assert_eq!(
-        announcement(HudCaptureState::Idle, true, "Ready"),
+        announcement(HudCaptureState::Idle, true, "Ready", None),
         "Transcribing"
+    );
+    assert_eq!(
+        announcement(
+            active,
+            false,
+            "Recording",
+            Some("Click again to cancel recording within 2 s")
+        ),
+        "Click again to cancel recording within 2 s"
     );
 }
 

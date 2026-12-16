@@ -4,7 +4,7 @@ import GLib from 'gi://GLib';
 import Pango from 'gi://Pango';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import {dotRelease, HOLD_DELAY_MS, HOVER_DELAY_MS} from './protocol.js';
+import {dotRelease, HOLD_DELAY_MS, HOVER_DELAY_MS, LIVE_MODES, switchBlockReason} from './protocol.js';
 
 const dotSize = 44;
 const edgeWidth = 6;
@@ -55,19 +55,60 @@ export class Hud {
         this.keyboardButton = this.iconButton(this.panel, 'Keyboard control',
             () => this.state.keyboardWanted ? this.requestKeyboardLeave() : this.send('KeyboardControl', {action: 'enter'}));
         this.record = this.button(this.panel, '●', 'Start recording', () => this.recordAction(this.state.epoch));
+        this.record.style_class = 'utterlane-button utterlane-record';
+        this.record.tooltip_text = 'Start recording';
         this.actions = [
             this.button(this.panel, '☷', 'Recent transcripts', () => this.send('Recents')),
             this.button(this.panel, '⚙', 'Settings', () => this.send('Settings')),
             this.button(this.panel, '□', 'Show main window', () => this.send('Restore')),
-            this.button(this.panel, '×', 'Hide controls', () => {
+            this.button(this.panel, '×', 'Hide controls — recording continues', () => {
                 this.cancelPlacement();
                 this.send('Hide');
             }),
         ];
+        for (const action of this.actions)
+            action.tooltip_text = action.accessible_name;
+        this.cancel = this.iconButton(this.panel, 'Cancel recording', () => {
+            if (this.cancel.visible && this.cancel.reactive && this.state)
+                this.send('CancelRecording');
+        }, this.paintTrash);
+        this.cancel.tooltip_text = 'Cancel recording';
+        this.cancel.hide();
+        this.cancel.reactive = false;
+        this.cancel.connect('enter-event', () => {
+            this.cancelHovered = true;
+            this.cancel.get_child()?.queue_repaint();
+        });
+        this.cancel.connect('leave-event', () => {
+            this.cancelHovered = false;
+            this.cancel.get_child()?.queue_repaint();
+            if (this.state?.cancelArmed)
+                this.send('CancelRecordingDisarm');
+        });
+        this.cancelActive = false;
         this.meter = new St.DrawingArea({style_class: 'utterlane-meter'});
         this.meter.connect('repaint', area => this.paintMeter(area));
         this.panel.add_child(this.meter);
         this.status = new St.Label({style_class: 'utterlane-status utterlane-meter-label'});
+        this.modeButton = new St.Button({child: this.status, style_class: 'utterlane-mode-button',
+            reactive: true, can_focus: true, accessible_name: 'Recording mode'});
+        this.modeButton.connect('clicked', () => this.toggleModes());
+        this.modeMenu = new St.BoxLayout({vertical: true, style_class: 'utterlane-mode-menu', visible: false});
+        this.modeRow = new St.BoxLayout({style_class: 'utterlane-mode-row'});
+        this.modeMenu.add_child(this.modeRow);
+        this.modeButtons = LIVE_MODES.map((mode, index) => {
+            const button = this.button(this.modeRow, mode, mode, () => {
+                if (!switchBlockReason(this.state?.mode, mode, this.cancelActive)) {
+                    this.closeModes();
+                    this.send('Mode', {index});
+                }
+            });
+            button.tooltip_text = mode;
+            return button;
+        });
+        this.modeReason = new St.Label({style_class: 'utterlane-warning utterlane-mode-reason'});
+        this.modeMenu.add_child(this.modeReason);
+        this.panel.add_child(this.modeMenu);
         this.detail = new St.Label({style_class: 'utterlane-status'});
         this.progressReason = new St.Label({style_class: 'utterlane-status'});
         this.progressReason.clutter_text.set_line_wrap(true);
@@ -78,7 +119,7 @@ export class Hud {
         this.caption.set_clip_to_allocation(true);
         this.speaker = new St.Label({style_class: 'utterlane-caption'});
         this.warning = new St.Label({style_class: 'utterlane-warning'});
-        for (const actor of [this.status, this.detail, this.progressReason, this.caption, this.speaker, this.warning])
+        for (const actor of [this.modeButton, this.detail, this.progressReason, this.caption, this.speaker, this.warning])
             this.panel.add_child(actor);
 
         this.edges = new Map();
@@ -157,16 +198,54 @@ export class Hud {
         return button;
     }
 
-    // A labelled St.Button cannot also hold a painted child, so the icon-only control uses an empty
-    // button with a 16-unit drawing area and keeps its accessible name and tooltip textually.
-    iconButton(parent, name, action) {
+    // A labelled St.Button cannot also hold a painted child, so the icon-only controls use an empty
+    // button with a 16-unit drawing area and keep their accessible name and tooltip textually.
+    iconButton(parent, name, action, paint = this.paintKeyboard) {
         const glyph = new St.DrawingArea({width: 16, height: 16});
-        glyph.connect('repaint', area => this.paintKeyboard(area));
+        glyph.connect('repaint', area => paint.call(this, area));
         const button = new St.Button({child: glyph, accessible_name: name, reactive: true, can_focus: true,
             style_class: 'utterlane-button'});
         button.connect('clicked', () => action());
         parent.add_child(button);
         return button;
+    }
+
+    paintTrash(area) {
+        const [width, height] = area.get_surface_size();
+        const ctx = area.get_context();
+        try {
+            ctx.save();
+            const scale = Math.min(width, height) / 24;
+            ctx.translate((width - 24 * scale) / 2, (height - 24 * scale) / 2);
+            ctx.scale(scale, scale);
+            ctx.setLineWidth(1.65);
+            ctx.setLineCap(1);
+            ctx.setLineJoin(1);
+            const dark = this.state?.theme === 'dark';
+            const destructive = this.state?.cancelArmed || this.cancelHovered;
+            ctx.setSourceRGBA(...(destructive
+                ? (dark ? [0.95, 0.72, 0.71, 1] : [0.70, 0.15, 0.12, 1])
+                : (dark ? [0.914, 0.937, 0.988, 1] : [0.082, 0.149, 0.247, 1])));
+            ctx.newPath();
+            ctx.moveTo(4, 7);
+            ctx.lineTo(20, 7);
+            ctx.moveTo(9, 7);
+            ctx.lineTo(9, 4);
+            ctx.lineTo(15, 4);
+            ctx.lineTo(15, 7);
+            ctx.moveTo(6, 7);
+            ctx.lineTo(7, 20);
+            ctx.lineTo(17, 20);
+            ctx.lineTo(18, 7);
+            ctx.moveTo(10, 11);
+            ctx.lineTo(10, 16);
+            ctx.moveTo(14, 11);
+            ctx.lineTo(14, 16);
+            ctx.stroke();
+            ctx.restore();
+        } finally {
+            ctx.$dispose();
+        }
     }
 
     // The approved 24-unit, 1.65-stroke keyboard glyph, drawn at the shared 16-unit optical size.
@@ -225,7 +304,15 @@ export class Hud {
         this.frame = frame;
         if (!state?.visible) {
             this.cancelPlacement(false);
+            if (this.keyboard === 'focused') {
+                this.focusBeforeHiding(this.modeMenu, this.modeButton);
+                this.focusBeforeHiding(this.scaleMenu, this.grip);
+            }
             this.scaleMenu.hide();
+            this.modeMenu.hide();
+            this.modeMenu.visible = false;
+            this.cancelHovered = false;
+            this.cancel?.get_child()?.queue_repaint();
             this.hover(false);
             this.cancelPress();
             this.leaveKeyboard();
@@ -251,8 +338,14 @@ export class Hud {
             const finishing = state.progressKind !== 'unavailable';
             const elapsed = state.elapsed < 60 ? `${state.elapsed}s` :
                 `${Math.floor(state.elapsed / 60)}min ${state.elapsed % 60}s`;
+            this.cancelActive = ['starting', 'recording', 'stop_tail'].includes(state.capture);
+            this.capturing = this.cancelActive;
             this.record.set_label(recording ? '■' : '●');
             this.record.accessible_name = recording ? 'Stop recording' : 'Start recording';
+            this.record.tooltip_text = this.record.accessible_name;
+            this.record.style_class = recording
+                ? 'utterlane-button utterlane-record utterlane-recording'
+                : 'utterlane-button utterlane-record';
             this.record.reactive = recording || state.capture === 'idle';
             const percent = state.fraction === undefined ? '' :
                 `${state.fraction === 1 ? 100 : Math.min(99, Math.round(100 * state.fraction))}%`;
@@ -266,6 +359,10 @@ export class Hud {
             this.caption.set_text(state.caption ?? '');
             this.speaker.set_text(state.speaker ?? '');
             this.warning.set_text(state.warning ?? '');
+            this.cancel.style_class = state.cancelArmed
+                ? 'utterlane-button utterlane-cancel utterlane-cancel-armed'
+                : 'utterlane-button utterlane-cancel';
+            this.updateModes();
             // Visible speech text is plain label text, never Pango markup.
             if (!state.keyboardWanted)
                 this.leaveKeyboard();
@@ -273,13 +370,20 @@ export class Hud {
         const reveal = frame?.reveal ?? this.reveal;
         const layoutChanged = state !== old || reveal !== this.reveal;
         this.reveal = reveal;
+        if (layoutChanged && reveal < 1 && this.keyboard !== 'focused' && this.modeMenu?.visible) {
+            this.modeMenu.visible = false;
+            this.modeMenu.hide();
+        }
         if (layoutChanged)
             this.layout();
         if (frame !== oldFrame || state !== old)
             this.meter.queue_repaint();
-        // The keyboard glyph is painted with the theme ink, so a theme change needs its own repaint.
+        // The keyboard and Cancel glyphs are painted with theme and armed ink; re-render them
+        // whenever those inputs change so the Cairo drawing cannot lag behind the CSS chrome.
         if (state?.theme !== old?.theme)
             this.keyboardButton.get_child()?.queue_repaint();
+        if (state?.theme !== old?.theme || state?.cancelArmed !== old?.cancelArmed)
+            this.cancel?.get_child()?.queue_repaint();
     }
 
     place(actor, x, y, w, h) {
@@ -311,6 +415,7 @@ export class Hud {
             this.cancelPlacement(false);
             this.root.hide();
             this.scaleMenu.hide();
+            this.modeMenu?.hide();
             this.hover(false);
             this.cancelPress();
             if (this.state.keyboardWanted && (this.keyboard !== 'inactive' || this.attemptedSerial !== this.state.keyboardSerial)) {
@@ -325,9 +430,11 @@ export class Hud {
         this.area = area;
         const wasVisible = this.root.visible;
         const size = this.sizes[this.state.mode === 'Lecture' ? 'lecture' : 'compact'];
+        const menuExtra = this.modeMenu?.visible ? 22 : 0;
         const outputRows = [[this.progressReason, this.state.progressReason, 38], [this.caption, this.state.caption, 40],
             [this.speaker, this.state.speaker, 22], [this.warning, this.state.warning, 35]];
-        this.outputHeight = outputRows.reduce((total, [, value, height]) => total + (value ? height : 0), 30);
+        this.outputHeight = outputRows.reduce((total, [, value, height]) => total + (value ? height : 0),
+            30 + menuExtra);
         const scale = Math.min(this.state.scale / 100, area.width / 260, area.height / (40 + this.outputHeight));
         this.scale = scale;
         const wide = Math.min(size.w, area.width / scale);
@@ -365,15 +472,23 @@ export class Hud {
         this.place(this.keyboardButton, 37 + controlsShift, 7, 27, 26);
         this.place(this.record, 66 + controlsShift, 7, 28, 26);
         const singleRow = width >= 400;
+        const showCancel = Boolean(this.cancelActive) && expanded;
+        this.cancel.visible = showCancel;
+        this.cancel.reactive = showCancel;
+        this.cancel.can_focus = showCancel;
+        const toolCount = this.actions.length + (showCancel ? 1 : 0);
         // The keyboard control no longer reserves a labelled slot beside the waveform, so the meter
         // runs from the capture controls to the utility icons, which share the bar only when wide.
-        const meterRight = singleRow ? width - 8 - 4 * 28 - 4 : width - 8;
+        const meterRight = singleRow ? width - 8 - toolCount * 28 - 4 : width - 8;
         const meterWidth = Math.max(1, Math.floor(meterRight - 98 - controlsShift));
         this.place(this.meter, 98 + controlsShift, 7, meterWidth, 26);
-        this.place(this.status, 103 + controlsShift, this.state.progressReason ? 7 : 10, meterWidth - 10, 20);
-        const utilityLeft = width - 8 - this.actions.length * 28;
+        this.place(this.modeButton, 103 + controlsShift, this.state.progressReason ? 7 : 10, meterWidth - 10, 20);
+        const utilityLeft = width - 8 - toolCount * 28;
         const utilityTop = singleRow ? 8 : row + 1;
-        this.actions.forEach((action, index) => this.place(action, utilityLeft + index * 28, utilityTop, 26, 24));
+        let toolIndex = 0;
+        if (showCancel)
+            this.place(this.cancel, utilityLeft + toolIndex++ * 28, utilityTop, 26, 24);
+        this.actions.forEach(action => this.place(action, utilityLeft + toolIndex++ * 28, utilityTop, 26, 24));
         if (placing) {
             // Park across the control row and, on narrow panels, down to the utility
             // buttons. Otherwise the preview would chase the pointer away from Hide.
@@ -386,8 +501,11 @@ export class Hud {
                     w: displayedWidth - utilityLeft * scale, h: (utilityTop + 24 - gripY) * scale});
             }
         }
-        this.place(this.detail, 12, row + 2, width - (singleRow ? 24 : 131), 22);
-        let next = row + 30;
+        this.detail.visible = !this.modeMenu?.visible;
+        this.place(this.detail, 12, row + 2 + menuExtra, width - (singleRow ? 24 : 131), 22);
+        if (this.modeMenu?.visible)
+            this.place(this.modeMenu, 8, row + 1, Math.max(1, width - 16), 48);
+        let next = row + 30 + menuExtra;
         for (const [actor, value, h] of outputRows) {
             actor.visible = Boolean(value);
             this.place(actor, 12, next, width - 24, h);
@@ -467,7 +585,8 @@ export class Hud {
     report() {
         const mapped = this.root.visible && Boolean(this.state?.visible);
         this.peer?.report(mapped, mapped && this.panel.visible ? this.meterWidth : 0,
-            this.hovered === true, this.press?.held === true || this.scaleMenu.visible || Boolean(this.placement),
+            this.hovered === true, this.press?.held === true || this.scaleMenu.visible
+                || Boolean(this.modeMenu?.visible) || Boolean(this.placement),
             this.keyboard, this.state?.keyboardSerial ?? 0);
     }
 
@@ -507,8 +626,19 @@ export class Hud {
                 return GLib.SOURCE_REMOVE;
             });
         }
-        if (!inside && this.keyboard !== 'focused')
+        if (!inside && this.keyboard !== 'focused') {
             this.scaleMenu.hide();
+            if (this.modeMenu?.visible) {
+                this.modeMenu.visible = false;
+                this.modeMenu.hide();
+            }
+        }
+        if (!inside) {
+            this.cancelHovered = false;
+            this.cancel?.get_child()?.queue_repaint();
+        }
+        if (!inside && this.state?.cancelArmed)
+            this.send('CancelRecordingDisarm');
         this.report();
         return Clutter.EVENT_PROPAGATE;
     }
@@ -702,7 +832,57 @@ export class Hud {
     }
 
     toggleScale() {
+        if (this.modeMenu?.visible) {
+            this.focusBeforeHiding(this.modeMenu, this.modeButton);
+            this.modeMenu.visible = false;
+            this.modeMenu.hide();
+        }
         this.scaleMenu.visible = !this.scaleMenu.visible;
+        this.report();
+    }
+
+    updateModes() {
+        const current = this.state?.mode ?? 'Dictation';
+        const capturing = Boolean(this.capturing);
+        for (const [index, button] of this.modeButtons.entries()) {
+            const target = LIVE_MODES[index];
+            const blocked = switchBlockReason(current, target, capturing);
+            const title = target === 'Lecture' && capturing ? 'Lecture — stop first' : target;
+            button.set_label(title);
+            button.reactive = blocked === null;
+            button.can_focus = blocked === null;
+            button.accessible_name = blocked ? `${target} — ${blocked}` : target;
+        }
+        this.modeButton.accessible_name = `Recording mode: ${current}`;
+        const reason = switchBlockReason(current, 'Lecture', capturing)
+            ?? switchBlockReason(current, current, capturing);
+        this.modeReason.set_text(reason ?? '');
+        this.modeReason.visible = Boolean(reason);
+    }
+
+    toggleModes() {
+        if (!this.state?.visible)
+            return;
+        if (this.scaleMenu.visible) {
+            this.focusGripBeforeHiding?.(this.scaleMenu);
+            this.scaleMenu.hide();
+        }
+        this.modeMenu.visible = !this.modeMenu.visible;
+        if (!this.modeMenu.visible)
+            this.modeMenu.hide();
+        this.updateModes();
+        this.layout();
+        this.report();
+    }
+
+    closeModes() {
+        if (!this.modeMenu?.visible)
+            return;
+        if (this.keyboard === 'focused')
+            this.focusBeforeHiding(this.modeMenu, this.modeButton);
+        this.modeMenu.visible = false;
+        this.modeMenu.hide();
+        this.layout();
         this.report();
     }
 
@@ -711,11 +891,15 @@ export class Hud {
         return focus !== null && this.panel.contains(focus);
     }
 
-    focusGripBeforeHiding(actor) {
+    focusBeforeHiding(actor, target) {
         const focus = global.stage.get_key_focus();
         // Unmapping the focused control would otherwise end the entire keyboard visit.
-        if (focus && actor.contains(focus))
-            this.grip.grab_key_focus();
+        if (focus && actor?.contains(focus))
+            target.grab_key_focus();
+    }
+
+    focusGripBeforeHiding(actor) {
+        this.focusBeforeHiding(actor, this.grip);
     }
 
     enterKeyboard(expanded) {
@@ -756,9 +940,12 @@ export class Hud {
         const key = event.get_key_symbol();
         const shifting = Boolean(event.get_state() & Clutter.ModifierType.SHIFT_MASK);
         if (key === Clutter.KEY_Tab || key === Clutter.KEY_ISO_Left_Tab) {
-            const controls = [this.grip, this.placementCancel, this.keyboardButton, this.record, ...this.actions];
+            let controls = [this.grip, this.placementCancel, this.keyboardButton, this.record,
+                this.modeButton, this.cancel, ...this.actions];
             if (this.scaleMenu.visible)
                 controls.push(...this.scaleMenu.get_children());
+            if (this.modeMenu.visible)
+                controls = [this.modeButton, ...this.modeButtons];
             const order = controls.filter(actor => actor.visible && actor.reactive && actor.can_focus);
             const index = order.indexOf(global.stage.get_key_focus());
             const direction = shifting || key === Clutter.KEY_ISO_Left_Tab ? -1 : 1;
@@ -768,7 +955,9 @@ export class Hud {
             return Clutter.EVENT_STOP;
         }
         if (key === Clutter.KEY_Escape) {
-            if (this.scaleMenu.visible) {
+            if (this.modeMenu.visible) {
+                this.closeModes();
+            } else if (this.scaleMenu.visible) {
                 this.focusGripBeforeHiding(this.scaleMenu);
                 this.toggleScale();
             } else if (this.placement) {

@@ -1,9 +1,20 @@
 use super::artwork::{self, Glyph};
 use super::controls::{activate, body, command, heading, hint, line, link, panel};
 use super::style::{Colors, Look, border, semibold, surface};
-use super::{Action, HOME_RECORD_ID, Page, ViewState, named_action_button, transcript};
+use super::{
+    Action, HOME_RECORD_ID, Page, ViewState, animated_switch, keyboard_choice,
+    named_action_button, transcript,
+};
 use iced::widget::{Column, Row, button, column, container, row, space, stack, text, tooltip};
 use iced::{Center, Color, Degrees, Element, Fill, Length, Padding, color, gradient};
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct MeetingSpeakerControls {
+    pub on: bool,
+    pub one_speaker: bool,
+    pub model_ready: bool,
+    pub writable: bool,
+}
 
 struct Mode {
     name: &'static str,
@@ -45,7 +56,7 @@ const MODES: [Mode; 5] = [
     },
 ];
 
-fn hero(s: &ViewState, c: Colors) -> Element<'_, Action> {
+fn hero(s: &ViewState, c: Colors, meeting: MeetingSpeakerControls) -> Element<'_, Action> {
     let l = s.layout();
     let mode = MODES.iter().find(|m| m.name == s.mode);
     let status = match (s.capture_status.is_empty(), s.active, s.ready_to_capture) {
@@ -137,6 +148,57 @@ fn hero(s: &ViewState, c: Colors) -> Element<'_, Action> {
         }
         actions = actions.push(keys);
     }
+    let speaker: Option<Element<'_, Action>> = (s.mode == "Meeting").then(|| {
+        let toggle = Action::HomeSpeakerLabels(!meeting.on);
+        let switch = keyboard_choice(
+            animated_switch(meeting.on, meeting.writable, toggle.clone()),
+            meeting.writable.then_some(toggle),
+        );
+        let state = heading(if meeting.on { "On" } else { "Off" }, 11, Color::WHITE);
+        let detail: Element<'_, Action> = if meeting.one_speaker {
+            text("One speaker (no speaker model)")
+                .size(12)
+                .color(color!(0xD8E7F8))
+                .into()
+        } else if meeting.on && meeting.model_ready {
+            text("Speaker model ready")
+                .size(12)
+                .color(color!(0xD8E7F8))
+                .into()
+        } else if meeting.on {
+            row![
+                text("Speaker model unavailable")
+                    .size(12)
+                    .color(color!(0xFFD7A8)),
+                activate(
+                    button(text("Set up speaker model").size(12).color(c.ink))
+                        .padding([4, 8])
+                        .style(Look::Command.style()),
+                    Some(Action::SettingsSection("Models", "home-meeting-speaker-setup")),
+                    Color::WHITE,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Center)
+            .into()
+        } else {
+            text("Plain transcription only")
+                .size(12)
+                .color(color!(0xD8E7F8))
+                .into()
+        };
+        row![
+            switch,
+            column![
+                heading("Speaker labels", 13, Color::WHITE),
+                row![state, detail].spacing(6).align_y(Center),
+            ]
+            .spacing(2)
+        ]
+        .spacing(10)
+        .align_y(Center)
+        .into()
+    });
     let hero_width =
         ((s.width - if l.drawer { 0. } else { l.sidebar }).min(1390.) - 2. * l.inset).max(1.);
     let copy_fraction = if l.narrow {
@@ -146,7 +208,11 @@ fn hero(s: &ViewState, c: Colors) -> Element<'_, Action> {
     } else {
         0.65
     };
-    let content = container(copy.push(space().height(3)).push(actions.wrap()))
+    let mut action_area = column![actions.wrap()].spacing(10);
+    if let Some(speaker) = speaker {
+        action_area = action_area.push(speaker);
+    }
+    let content = container(copy.push(space().height(3)).push(action_area))
         .padding(if l.narrow { [20, 20] } else { [24, 29] })
         .max_width(hero_width * copy_fraction);
     let art = row![
@@ -226,10 +292,11 @@ fn modes(s: &ViewState, c: Colors) -> Element<'_, Action> {
                 .height(53)
                 .padding([6, 7])
                 .style(Look::Mode(selected).style());
-            let action = s.mode_enabled().then(|| Action::Mode(mode.name.into()));
+            let blocked = s.live_switch_block_reason(mode.name);
+            let action = blocked.is_none().then(|| Action::Mode(mode.name.into()));
             tiles = tiles.push(hint(
                 activate(button, action, c.blue),
-                mode.description,
+                blocked.unwrap_or(mode.description),
                 tooltip::Position::Bottom,
                 c,
             ));
@@ -238,6 +305,9 @@ fn modes(s: &ViewState, c: Colors) -> Element<'_, Action> {
             tiles = tiles.push(space().width(Fill));
         }
         group = group.push(tiles);
+    }
+    if let Some(reason) = s.live_switch_block_reason("Lecture") {
+        group = group.push(text(reason).size(12).color(c.warning));
     }
     group.into()
 }
@@ -363,7 +433,12 @@ fn setup<'a>(s: &'a ViewState, c: Colors, language: Option<Element<'a, Action>>)
     panel(list, s.layout().panel_padding, c)
 }
 
-pub(super) fn home<'a>(s: &'a ViewState, c: Colors, language: Option<Element<'a, Action>>) -> Element<'a, Action> {
+pub(super) fn home<'a>(
+    s: &'a ViewState,
+    c: Colors,
+    language: Option<Element<'a, Action>>,
+    meeting: MeetingSpeakerControls,
+) -> Element<'a, Action> {
     let l = s.layout();
     let live_heading = row![
         heading("Live dictation", 18, c.ink).width(Fill),
@@ -424,7 +499,7 @@ pub(super) fn home<'a>(s: &'a ViewState, c: Colors, language: Option<Element<'a,
             c,
         ));
     }
-    body.push(hero(s, c))
+    body.push(hero(s, c, meeting))
         .push(modes(s, c))
         .push(panel(live, l.panel_padding, c))
         .push(dashboard)

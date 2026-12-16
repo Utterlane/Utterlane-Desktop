@@ -14,6 +14,7 @@ FocusScope {
     property real preferredBarWidth: snapshot?.mode === "Lecture" ? 540 : 400
     property real preferredBarHeight: 40
     property real gestureScale: 1
+    property bool modeMenuKeyboard: false
 
     signal command(string opcode, string epoch, var args)
     signal viewChanged(real meterWidth, bool hovered, bool gestureHold)
@@ -25,6 +26,30 @@ FocusScope {
     readonly property real barHeight: Math.min(preferredBarHeight * unit, workArea.height)
     readonly property real dotSize: 44 * unit
     readonly property bool captureActive: ["starting", "recording", "stop_tail"].includes(snapshot?.capture)
+    readonly property bool capturing: captureActive
+    readonly property bool cancelVisible: captureActive
+    readonly property string modeBlockReason: {
+        const current = snapshot?.mode ?? "Dictation";
+        return HudState.switchBlockReason(current, "Lecture", capturing)
+            ?? HudState.switchBlockReason(current, current, capturing) ?? "";
+    }
+    function modeBlocked(target) {
+        return HudState.switchBlockReason(snapshot?.mode ?? "Dictation", target, capturing);
+    }
+    function modeTitle(target) {
+        if (target === "Lecture" && capturing)
+            return qsTr("Lecture — stop first");
+        return target;
+    }
+    function openModeMenu(fromKeyboard) {
+        if (!enabledControls || finishing || !snapshot)
+            return;
+        if (scaleMenu.opened)
+            scaleMenu.close();
+        modeMenuKeyboard = fromKeyboard && keyboardFocused;
+        if (!modeMenu.opened)
+            modeMenu.open();
+    }
     readonly property var progress: snapshot?.progress ?? null
     readonly property bool finishing: !captureActive && progress !== null
     readonly property var intent: HudState.captureIntent(snapshot)
@@ -74,7 +99,7 @@ FocusScope {
         const pendingDot = gesture.action === "dot" && !gesture.heldDot;
         viewChanged(visible && expanded ? Math.max(0, meter.width) : 0,
                     visible && gesture.containsMouse && !pendingDot && !hoverDelay.running,
-                    visible && ((gesture.pressed && !pendingDot) || scaleMenu.opened));
+                    visible && ((gesture.pressed && !pendingDot) || scaleMenu.opened || modeMenu.opened));
     }
 
     function fittedBar() {
@@ -120,6 +145,8 @@ FocusScope {
         if (!visible && gesture && scaleMenu && hoverDelay) {
             gesture.cancelGesture();
             scaleMenu.close();
+            if (modeMenu.opened)
+                modeMenu.close();
             hoverDelay.stop();
         }
         report();
@@ -138,7 +165,10 @@ FocusScope {
             grip.forceActiveFocus(Qt.TabFocusReason);
     }
     Keys.onEscapePressed: event => {
-        if (scaleMenu.opened) {
+        if (modeMenu.opened) {
+            modeMenu.close();
+            event.accepted = true;
+        } else if (scaleMenu.opened) {
             scaleMenu.close();
             event.accepted = true;
         } else if (keyboardFocused) {
@@ -175,6 +205,8 @@ FocusScope {
     component HudButton: Button {
         property string actionLabel: text
         property color labelColor: hud.ink
+        property bool destructive: false
+        property bool armedStyle: false
         focusPolicy: hud.keyboardFocused ? Qt.TabFocus : Qt.NoFocus
         enabled: hud.enabledControls
         font.pixelSize: Math.max(1, 12 * hud.unit)
@@ -185,8 +217,14 @@ FocusScope {
         ToolTip.visible: hovered
         ToolTip.text: actionLabel
         background: Rectangle {
-            color: parent.down ? (hud.dark ? "#233954" : "#eaf1ff") : hud.paper
-            border.color: parent.visualFocus ? hud.accent : hud.outline
+            color: parent.armedStyle
+                ? (hud.dark ? "#4a2424" : "#fdecea")
+                : parent.hovered && parent.destructive
+                    ? (hud.dark ? "#4a2424" : "#fdecea")
+                    : parent.down ? (hud.dark ? "#233954" : "#eaf1ff") : hud.paper
+            border.color: parent.visualFocus
+                ? hud.accent
+                : parent.armedStyle ? (hud.dark ? "#f2b8b5" : "#b3261e") : hud.outline
             border.width: parent.visualFocus ? 3 : 1
             radius: 5 * hud.unit
         }
@@ -240,6 +278,8 @@ FocusScope {
                 Keys.onPressed: event => {
                     if (event.key === Qt.Key_Menu ||
                         (event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier))) {
+                        if (modeMenu.opened)
+                            modeMenu.close();
                         scaleMenu.open();
                         event.accepted = true;
                     }
@@ -306,7 +346,9 @@ FocusScope {
                 text: hud.captureActive ? "■" : "●"
                 width: 26 * hud.unit
                 actionLabel: hud.captureActive ? qsTr("Stop") : qsTr("Record")
-                labelColor: hud.dark ? "#f2b8b5" : "#b3261e"
+                labelColor: hud.captureActive
+                    ? (hud.dark ? "#f2b8b5" : "#b3261e")
+                    : (hud.dark ? "#f4cc75" : "#a9750b")
                 enabled: hud.enabledControls && hud.intent !== null
                 onPressed: pressIntent = hud.intent
                 onCanceled: pressIntent = null
@@ -399,17 +441,46 @@ FocusScope {
                 }
             }
 
+            Rectangle {
+                anchors.fill: parent
+                visible: modeLabel.activeFocus
+                color: "transparent"
+                border.color: hud.accent
+                border.width: Math.max(1, 3 * hud.unit)
+                radius: 4 * hud.unit
+            }
+
             Text {
+                id: modeLabel
                 anchors.fill: parent
                 verticalAlignment: Text.AlignVCenter
                 horizontalAlignment: Text.AlignHCenter
                 elide: Text.ElideRight
+                activeFocusOnTab: hud.keyboardFocused && hud.enabledControls && !hud.finishing
                 font.pixelSize: Math.max(1, 11 * hud.unit)
                 color: hud.captureActive ? "white" : hud.ink
                 style: hud.captureActive ? Text.Outline : Text.Normal
                 styleColor: "#25354e"
                 text: hud.finishing ? hud.progress.title ?? qsTr("Transcribing")
                       : [hud.snapshot?.mode ?? "", hud.snapshot?.elapsedLabel ?? ""].filter(Boolean).join(" · ")
+                Keys.onPressed: event => {
+                    if (event.key !== Qt.Key_Return && event.key !== Qt.Key_Enter && event.key !== Qt.Key_Space)
+                        return;
+                    if (!hud.enabledControls || hud.finishing) {
+                        event.accepted = true;
+                        return;
+                    }
+                    hud.openModeMenu(true);
+                    event.accepted = true;
+                }
+                Accessible.role: Accessible.Button
+                Accessible.name: qsTr("Recording mode: %1").arg(hud.snapshot?.mode ?? "")
+                Accessible.onPressAction: hud.openModeMenu(hud.keyboardFocused)
+                TapHandler {
+                    enabled: hud.enabledControls && !hud.finishing
+                    acceptedButtons: Qt.LeftButton
+                    onTapped: hud.openModeMenu(false)
+                }
             }
             ProgressBar {
                 anchors.fill: parent
@@ -428,6 +499,19 @@ FocusScope {
             anchors.verticalCenter: parent.verticalCenter
             spacing: 4 * hud.unit
             HudButton {
+                visible: hud.cancelVisible && !hud.narrow
+                text: "🗑"; width: 26 * hud.unit
+                actionLabel: qsTr("Cancel recording")
+                destructive: true
+                armedStyle: hud.snapshot?.cancelArmed === true
+                labelColor: (destructive && hovered) || armedStyle
+                    ? (hud.dark ? "#f2b8b5" : "#b3261e")
+                    : hud.ink
+                onClicked: hud.send("CancelRecording")
+                onHoveredChanged: if (!hovered && hud.snapshot?.cancelArmed)
+                    hud.send("CancelRecordingDisarm")
+            }
+            HudButton {
                 visible: !hud.narrow; text: "≡"; width: 26 * hud.unit
                 actionLabel: qsTr("Recents"); onClicked: hud.send("Recents")
             }
@@ -441,7 +525,7 @@ FocusScope {
             }
             HudButton {
                 text: "×"; width: 26 * hud.unit
-                actionLabel: qsTr("Hide"); onClicked: hud.send("Hide")
+                actionLabel: qsTr("Hide controls — recording continues"); onClicked: hud.send("Hide")
             }
         }
     }
@@ -498,6 +582,18 @@ FocusScope {
             Row {
                 visible: hud.narrow
                 spacing: 4 * hud.unit
+                HudButton {
+                    visible: hud.cancelVisible
+                    text: qsTr("Cancel"); actionLabel: qsTr("Cancel recording")
+                    destructive: true
+                    armedStyle: hud.snapshot?.cancelArmed === true
+                    labelColor: (destructive && hovered) || armedStyle
+                        ? (hud.dark ? "#f2b8b5" : "#b3261e")
+                        : hud.ink
+                    onClicked: hud.send("CancelRecording")
+                    onHoveredChanged: if (!hovered && hud.snapshot?.cancelArmed)
+                        hud.send("CancelRecordingDisarm")
+                }
                 HudButton { text: qsTr("Recents"); onClicked: hud.send("Recents") }
                 HudButton { text: qsTr("Settings"); onClicked: hud.send("Settings") }
                 HudButton { text: qsTr("Restore"); onClicked: hud.send("Restore") }
@@ -522,6 +618,55 @@ FocusScope {
             text: qsTr("- font size")
             enabled: hud.scaleFactor > 0.5
             onTriggered: hud.send("StepScale", { delta: -1 })
+        }
+    }
+
+    Menu {
+        id: modeMenu
+        popupType: Popup.Item
+        focus: hud.keyboardFocused
+        x: meter.mapToItem(hud, 0, 0).x
+        y: meter.mapToItem(hud, 0, meter.height).y
+        onOpened: {
+            if (scaleMenu.opened)
+                scaleMenu.close();
+            hud.report();
+        }
+        onClosed: {
+            if (hud.modeMenuKeyboard && hud.keyboardFocused && hud.visible)
+                modeLabel.forceActiveFocus(Qt.TabFocusReason);
+            hud.modeMenuKeyboard = false;
+            hud.report();
+        }
+        MenuItem {
+            text: qsTr("Dictation")
+            enabled: hud.modeBlocked("Dictation") === null
+            onTriggered: hud.command("Mode", hud.snapshot.captureEpoch, { index: 0 })
+        }
+        MenuItem {
+            text: qsTr("Notes")
+            enabled: hud.modeBlocked("Notes") === null
+            onTriggered: hud.command("Mode", hud.snapshot.captureEpoch, { index: 1 })
+        }
+        MenuItem {
+            text: qsTr("Meeting")
+            enabled: hud.modeBlocked("Meeting") === null
+            onTriggered: hud.command("Mode", hud.snapshot.captureEpoch, { index: 2 })
+        }
+        MenuItem {
+            text: hud.modeTitle("Lecture")
+            enabled: hud.modeBlocked("Lecture") === null
+            onTriggered: hud.command("Mode", hud.snapshot.captureEpoch, { index: 3 })
+        }
+        MenuItem {
+            text: qsTr("Agentic")
+            enabled: hud.modeBlocked("Agentic") === null
+            onTriggered: hud.command("Mode", hud.snapshot.captureEpoch, { index: 4 })
+        }
+        MenuItem {
+            text: hud.modeBlockReason
+            visible: hud.modeBlockReason.length > 0
+            enabled: false
         }
     }
 
@@ -583,6 +728,8 @@ FocusScope {
         }
         onExited: {
             hoverDelay.stop();
+            if (hud.snapshot?.cancelArmed)
+                hud.send("CancelRecordingDisarm");
             hud.report();
         }
         onPressed: mouse => {
@@ -590,8 +737,11 @@ FocusScope {
             const onGrip = hud.enabledControls && grip.contains(point);
             if (mouse.button === Qt.RightButton) {
                 mouse.accepted = onGrip;
-                if (onGrip)
+                if (onGrip) {
+                    if (modeMenu.opened)
+                        modeMenu.close();
                     scaleMenu.popup();
+                }
                 return;
             }
             const resize = hud.edgeAt(mouse.x, mouse.y);

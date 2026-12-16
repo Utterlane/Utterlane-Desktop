@@ -25,13 +25,23 @@ export const STATE_TYPES = {
     instance: 's', revision: 't', epoch: 't', take: 't', generation: 't', mode: 's',
     visible: 'b', collapse: 'b', theme: 's', scale: 'u', capture: 's', status: 's',
     elapsed: 'u', caption: 's', speaker: 's', warning: 's', recognition: 's', progressKind: 's',
-    fraction: 'd', eta: 'u', keyboardWanted: 'b', keyboardSerial: 't', raise: 't',
+    fraction: 'd', eta: 'u', keyboardWanted: 'b', keyboardSerial: 't', cancelArmed: 'b', raise: 't',
     progressTitle: 's', progressReason: 's', replay: 'b',
 };
 export const FRAME_TYPES = {
     generation: 't', sequence: 't', meterSequence: 't', levels: 'ad', reveal: 'd', stripePhase: 'd',
 };
-export const ARG_TYPES = {action: 's', step: 'i', serial: 't'};
+export const ARG_TYPES = {action: 's', step: 'i', serial: 't', index: 'i'};
+export const LIVE_MODES = ['Dictation', 'Notes', 'Meeting', 'Lecture', 'Agentic'];
+export const LECTURE_SWITCH_REASON = 'Stop recording first to switch to Lecture. Lecture uses computer playback audio and cannot switch live without cutting capture.';
+export const LECTURE_CAPTURE_SWITCH_REASON = 'Stop this Lecture recording before changing capture mode.';
+export function switchBlockReason(current, target, capturing) {
+    if (!capturing)
+        return null;
+    if (current === 'Lecture')
+        return LECTURE_CAPTURE_SWITCH_REASON;
+    return target === 'Lecture' ? LECTURE_SWITCH_REASON : null;
+}
 export const isCounter = value => Number.isSafeInteger(value) && value >= 0;
 const unit = value => Number.isFinite(value) && value >= 0 && value <= 1;
 const text = (value, limit) => typeof value === 'string' && value.length <= limit;
@@ -54,7 +64,7 @@ export class Presentation {
             !['unavailable', 'idle', 'starting', 'recording', 'stop_tail'].includes(next.capture) ||
             !['unavailable', 'estimating', 'measured', 'finishing', 'stale'].includes(next.progressKind) ||
             !['light', 'dark'].includes(next.theme) || !SCALES.includes(next.scale) ||
-            ![next.visible, next.collapse, next.keyboardWanted].every(value => typeof value === 'boolean') ||
+            ![next.visible, next.collapse, next.keyboardWanted, next.cancelArmed ?? false].every(value => typeof value === 'boolean') ||
             (next.raise !== undefined && !isCounter(next.raise)) ||
             !text(next.mode, 32) || !text(next.status, 160) ||
             (next.recognition !== undefined && !text(next.recognition, 32)) ||

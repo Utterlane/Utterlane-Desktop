@@ -282,7 +282,7 @@ fn single_decode_supplies_only_journal_committed_speaker_labels() {
         OwnedWindows::new(format).unwrap(),
         &LiveMonitor::new(None),
         &Cancellation::default(),
-        Some(words),
+        Some(words).into(),
         false,
         |window, input| {
             let first = (u64::try_from(window[0]).unwrap() - 1000) * 32;

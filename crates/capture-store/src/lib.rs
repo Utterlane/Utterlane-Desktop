@@ -406,6 +406,17 @@ impl Recorder {
         reader
     }
 
+    /// Follow only audio committed from this instant onward.
+    pub fn follow_pcm_from_current(&mut self) -> PcmFollower {
+        let (watermark, reader) = self
+            .parts
+            .follow_current(self.frames * u64::from(self.format.block_align()));
+        if !self.pcm_ended {
+            self.followers.push(watermark);
+        }
+        reader
+    }
+
     /// Release readers after their saved prefix. The writer may still checkpoint recognition before Stop.
     pub fn end_pcm_followers(&mut self) {
         self.pcm_ended = true;
@@ -570,6 +581,31 @@ mod tests {
         }
         assert!(writer.append_pcm(&[5]).is_err());
         writer.commit_segment(0, 4, "recognized after input ended").unwrap();
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn a_current_position_follower_receives_only_audio_committed_after_it_starts() {
+        use std::io::Read;
+        let root = common::Sandbox::new();
+        let store = Store::open(&root.0).unwrap();
+        let mut writer = store
+            .start(
+                "switch-origin",
+                PcmFormat {
+                    sample_rate: 8,
+                    channels: 1,
+                },
+            )
+            .unwrap();
+        writer.append_pcm(&[1, 2]).unwrap();
+        let mut live = writer.follow_pcm_from_current();
+        assert_eq!(live.position(), 4);
+        writer.append_pcm(&[3, 4]).unwrap();
+        writer.end_pcm_followers();
+        let mut pcm = Vec::new();
+        live.read_to_end(&mut pcm).unwrap();
+        assert_eq!(pcm, [3, 0, 4, 0]);
         writer.finish().unwrap();
     }
 

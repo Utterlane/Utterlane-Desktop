@@ -454,6 +454,196 @@ mod shutdown_tests {
     }
 
     #[test]
+    fn hud_cancel_requires_two_deliberate_clicks_and_disarms_on_timeout_leave_or_new_take() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        app.capture_generation = Some(7);
+        app.workspace.can_stop = true;
+        app.workspace.active = true;
+        let (tx, requests) = mpsc::channel();
+        let (_updates_tx, updates) = mpsc::channel();
+        let (_intents_tx, intents) = mpsc::channel();
+        app.runtime = Some(Runtime {
+            tx, updates, intents,
+            registration: None, platform: None, worker: None,
+        });
+        let idle_units = app.subscriptions().units();
+        let first = std::time::Instant::now();
+        let _ = app.hud_cancel_pressed_at(7, first, first);
+        assert_eq!(
+            app.workspace.discard_warning.as_deref(),
+            Some("Click again to cancel recording within 2 s")
+        );
+        assert!(app.hud_cancel_armed());
+        assert_eq!(
+            app.subscriptions().units(),
+            idle_units + 1,
+            "armed cancel must arm one deadline wake so its timeout clears without another event"
+        );
+        assert!(requests.try_recv().is_err());
+        // A second press queued before the warning was visible cannot confirm.
+        let queued = first + Duration::from_millis(50);
+        let _ = app.hud_cancel_pressed_at(7, queued, queued);
+        assert!(requests.try_recv().is_err());
+        assert!(app.hud_cancel_armed());
+        let confirmed = first + Duration::from_millis(150);
+        let _ = app.hud_cancel_pressed_at(7, confirmed, confirmed);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Request::CancelTake { generation: 7 })
+        ));
+        assert!(!app.hud_cancel_armed());
+        assert!(app.workspace.discard_warning.is_none());
+        assert_eq!(
+            app.subscriptions().units(),
+            idle_units,
+            "confirming cancel drops the deadline wake"
+        );
+        // A click from a previous capture generation is ignored and clears the arm.
+        let rearm = first + Duration::from_millis(200);
+        let _ = app.hud_cancel_pressed_at(7, rearm, rearm);
+        assert!(app.hud_cancel_armed());
+        let stale = first + Duration::from_millis(300);
+        let _ = app.hud_cancel_pressed_at(8, stale, stale);
+        assert!(!app.hud_cancel_armed());
+        assert!(app.workspace.discard_warning.is_none());
+        assert!(requests.try_recv().is_err());
+        // The two-second deadline clears the armed prompt and message.
+        let expired = std::time::Instant::now() - Duration::from_secs(3);
+        let _ = app.hud_cancel_pressed_at(7, expired, expired);
+        assert!(app.hud_cancel_armed());
+        let _ = app.tick();
+        assert!(!app.hud_cancel_armed());
+        assert!(app.workspace.discard_warning.is_none());
+        // Leaving the control/HUD disarms without cancelling the take.
+        let id = iced::window::Id::unique();
+        app.hud = Some(id);
+        app.hud_state.ready = true;
+        app.hud_state.linger_until = std::time::Instant::now() - Duration::from_secs(1);
+        assert_eq!(app.hud_poll_period(), Some(Duration::from_secs(3)));
+        assert_eq!(app.periodic_period(), Some(Duration::from_secs(3)));
+        let now = std::time::Instant::now();
+        let _ = app.hud_cancel_pressed_at(7, now, now);
+        assert!(app.hud_cancel_armed());
+        assert_eq!(
+            app.periodic_period(),
+            Some(Duration::from_millis(120)),
+            "an armed cancel must outrank a steady HUD poll so the 2 s timeout wakes on time"
+        );
+        let _ = app.hud_event(id, hud::Event::CancelHover(false));
+        assert!(!app.hud_cancel_armed());
+        assert_eq!(app.periodic_period(), Some(Duration::from_secs(3)));
+        assert!(app.workspace.discard_warning.is_none());
+        assert!(requests.try_recv().is_err());
+        let expired = std::time::Instant::now() - Duration::from_secs(3);
+        let _ = app.hud_cancel_pressed_at(7, expired, expired);
+        assert!(app.hud_cancel_armed());
+        assert_eq!(app.periodic_period(), Some(Duration::from_millis(120)));
+        let _ = app.tick();
+        assert!(!app.hud_cancel_armed());
+        assert!(app.workspace.discard_warning.is_none());
+        assert_eq!(app.periodic_period(), Some(Duration::from_secs(3)));
+        // Pointer hover tint cannot leak from one take into the next generation or a stopped take.
+        let _ = app.hud_event(id, hud::Event::CancelHover(true));
+        assert!(app.hud_state.cancel_hover);
+        let _ = app.service_event(Update::CaptureGeneration(Some(8)));
+        assert!(!app.hud_state.cancel_hover);
+        let _ = app.hud_event(id, hud::Event::CancelHover(true));
+        let _ = app.service_event(Update::Capture {
+            mode: "Dictation".into(), active: false, can_stop: false, can_start: true,
+            ready_to_capture: false, can_edit_notes: false, status: "Releasing audio input.".into(),
+        });
+        assert!(!app.hud_state.cancel_hover);
+    }
+
+    #[test]
+    fn active_take_keeps_its_start_route_label_across_live_mode_switches_until_stop() {
+        use utterlane_desktop::settings::AudioRoute;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let routes = |input: &str| vec![AudioRoute::Input(Some(input.into()))];
+        let preferences = service::capture_preferences::CapturePreferences {
+            routes: std::collections::BTreeMap::from([
+                ("Dictation".into(), routes("Dictation mic")),
+                ("Meeting".into(), routes("Meeting mic")),
+            ]),
+            ..Default::default()
+        };
+        let _ = app.service_event(Update::CapturePreferences(preferences));
+        let capture = |mode: &str, active: bool, can_stop: bool| Update::Capture {
+            mode: mode.into(), active, can_stop, can_start: !can_stop, ready_to_capture: !can_stop,
+            can_edit_notes: !can_stop, status: String::new(),
+        };
+        let _ = app.service_event(capture("Dictation", true, true));
+        assert_eq!(app.workspace.route_name, "Dictation mic");
+        let _ = app.service_event(capture("Meeting", true, true));
+        assert_eq!(
+            app.workspace.route_name, "Dictation mic",
+            "live mode switching must keep displaying the active take's frozen start route"
+        );
+        // A later preference acknowledgement during capture also leaves the active route label alone.
+        let _ = app.service_event(Update::CapturePreferences(service::capture_preferences::CapturePreferences {
+            routes: std::collections::BTreeMap::from([
+                ("Dictation".into(), routes("New dictation mic")),
+                ("Meeting".into(), routes("New meeting mic")),
+            ]),
+            ..Default::default()
+        }));
+        assert_eq!(app.workspace.route_name, "Dictation mic");
+        let _ = app.service_event(capture("Meeting", false, false));
+        assert_eq!(
+            app.workspace.route_name, "New meeting mic",
+            "stopping the take refreshes the displayed route for the current mode"
+        );
+    }
+
+    #[test]
+    fn hud_stop_and_hide_remain_distinct_from_cancel() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let (tx, requests) = mpsc::channel();
+        let (_updates_tx, updates) = mpsc::channel();
+        let (_intents_tx, intents) = mpsc::channel();
+        app.runtime = Some(Runtime {
+            tx, updates, intents,
+            registration: None, platform: None, worker: None,
+        });
+        app.capture_generation = Some(4);
+        app.workspace.can_stop = true;
+        app.workspace.active = true;
+        let id = iced::window::Id::unique();
+        app.hud = Some(id);
+        // The HUD mode menu applies non-Lecture modes live and refuses Lecture first.
+        let _ = app.hud_event(id, hud::Event::Mode("Lecture"));
+        assert!(requests.try_recv().is_err(), "Lecture must not be sent during capture");
+        let _ = app.hud_event(id, hud::Event::Mode("Notes"));
+        assert!(matches!(requests.try_recv(), Ok(Request::Mode(mode)) if mode == "Notes"));
+        let now = std::time::Instant::now();
+        let _ = app.hud_cancel_pressed_at(4, now, now);
+        let _ = app.update(Message::HideHud);
+        assert!(app.workspace.can_stop && app.workspace.active);
+        assert!(!app.hud_cancel_armed());
+        assert!(requests.try_recv().is_err(), "hiding controls must not stop or cancel the take");
+        let _ = app.hud_cancel_pressed_at(4, now, now);
+        let _ = app.update(Message::HudStop);
+        assert!(matches!(requests.try_recv(), Ok(Request::Stop)));
+        // A finalization state with no active take clears the armed prompt.
+        let _ = app.service_event(Update::Capture {
+            mode: "Dictation".into(), active: false, can_stop: false, can_start: false,
+            ready_to_capture: false, can_edit_notes: false, status: "Transcribing".into(),
+        });
+        let _ = app.service_event(Update::CaptureGeneration(None));
+        assert!(!app.hud_cancel_armed());
+        assert!(app.workspace.discard_warning.is_none());
+    }
+
+    #[test]
     fn queued_discard_presses_cannot_confirm_before_the_warning() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
@@ -1208,6 +1398,7 @@ pub struct App {
     capture_generation: Option<u32>,
     recording_started: Option<Instant>,
     discard_confirmation: discard::Confirmation,
+    hud_cancel_confirmation: discard::Confirmation,
     #[cfg(target_os = "macos")]
     mac_hud: Option<mac_hud::FloatingPanel>,
     #[cfg(target_os = "linux")]
@@ -1909,6 +2100,7 @@ impl App {
                 capture_generation: None,
                 recording_started: None,
                 discard_confirmation: discard::Confirmation::default(),
+                hud_cancel_confirmation: discard::Confirmation::default(),
                 #[cfg(target_os = "macos")]
                 mac_hud: None,
                 #[cfg(target_os = "linux")]
@@ -2071,11 +2263,21 @@ impl App {
     fn try_send(&self, request: Request) -> bool {
         !self.quitting && self.runtime.as_ref().is_some_and(|runtime| runtime.tx.send(request).is_ok())
     }
+    fn periodic_period(&self) -> Option<Duration> {
+        let confirmation = (self.discard_confirmation.deadline().is_some()
+            || self.hud_cancel_confirmation.deadline().is_some())
+            .then_some(Duration::from_millis(120));
+        let activity = (self.transfer.is_some()
+            || self.prefs.reminder_pending()
+            || self.detail_audio.polling())
+            .then_some(Duration::from_millis(120));
+        [confirmation, activity, self.hud_poll_period()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
     fn subscriptions(&self) -> Subscription<Message> {
-        let periodic = (self.transfer.is_some() || self.prefs.reminder_pending() || self.detail_audio.polling())
-            .then_some(Duration::from_millis(120))
-            .or_else(|| self.hud_poll_period())
-            .or_else(|| self.discard_confirmation.deadline().map(|_| Duration::from_millis(120)));
+        let periodic = self.periodic_period();
         // Wake once at the earliest healthy estimate's monotone expiry boundary, including active imports.
         // When every estimate is already unavailable or the work finishes, this subscription disappears.
         let now = std::time::Instant::now();
@@ -2234,7 +2436,12 @@ impl App {
             surfaces::session_results(&self.session_results, &self.notes_results)
         } else {
             match self.workspace.page {
-                Page::Home => workspace::home_page(&self.workspace, &self.prefs, self.dark()).map(Message::Workspace),
+                Page::Home => workspace::home_page(
+                    &self.workspace,
+                    &self.prefs,
+                    self.has_speaker_model(),
+                    self.dark(),
+                ).map(Message::Workspace),
                 Page::Guide => workspace::page_with_preferences(
                     &self.workspace,
                     Some(&self.prefs),
@@ -2764,11 +2971,13 @@ impl App {
                 self.workspace.model_name = model
                     .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
                     .unwrap_or_default();
-                self.workspace.route_name = self
-                    .prefs
-                    .selected_route_label(&self.workspace.mode)
-                    .or(mic)
-                    .unwrap_or_else(|| "System default microphone".into());
+                if !self.workspace.can_stop {
+                    self.workspace.route_name = self
+                        .prefs
+                        .selected_route_label(&self.workspace.mode)
+                        .or(mic)
+                        .unwrap_or_else(|| "System default microphone".into());
+                }
                 self.workspace.recognition_status =
                     match (self.prefs.has_speech_engine(), self.workspace.model_name.is_empty()) {
                         (false, _) => "CrispASR unavailable".into(),
@@ -2851,7 +3060,9 @@ impl App {
             }
             Update::Statistics(stats) => self.workspace.set_statistics(&stats),
             Update::CapturePreferences(_) => {
-                if let Some(routes) = self.prefs.selected_route_label(&self.workspace.mode) {
+                if !self.workspace.can_stop
+                    && let Some(routes) = self.prefs.selected_route_label(&self.workspace.mode)
+                {
                     self.workspace.route_name = routes;
                 }
             }
@@ -2953,8 +3164,14 @@ impl App {
                     self.recording_started = None;
                 }
                 self.prefs.reminder_capture(active);
-                if let Some(routes) = self.prefs.selected_route_label(&mode) {
+                let was_capturing = self.workspace.can_stop;
+                if (!can_stop || !was_capturing)
+                    && let Some(routes) = self.prefs.selected_route_label(&mode)
+                {
                     self.workspace.route_name = routes;
+                }
+                if !can_stop {
+                    self.hud_state.cancel_hover = false;
                 }
                 self.workspace.mode = mode;
                 self.workspace.active = active;
@@ -3323,8 +3540,27 @@ impl App {
         Task::none()
     }
     fn tick(&mut self) -> Task<Message> {
-        if self.discard_confirmation.deadline().is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-            self.clear_discard_prompt();
+        let now = Instant::now();
+        let discard_expired = self
+            .discard_confirmation
+            .deadline()
+            .is_some_and(|deadline| now >= deadline);
+        let cancel_expired = self
+            .hud_cancel_confirmation
+            .deadline()
+            .is_some_and(|deadline| now >= deadline);
+        if discard_expired || cancel_expired {
+            if discard_expired {
+                self.discard_confirmation.clear();
+            }
+            if cancel_expired {
+                self.hud_cancel_confirmation.clear();
+            }
+            if self.discard_confirmation.deadline().is_none()
+                && self.hud_cancel_confirmation.deadline().is_none()
+            {
+                self.workspace.discard_warning = None;
+            }
             #[cfg(target_os = "macos")]
             self.sync_mac_hud_presentation(false);
         }
@@ -3400,7 +3636,45 @@ impl App {
 
     fn clear_discard_prompt(&mut self) {
         self.discard_confirmation.clear();
+        self.hud_cancel_confirmation.clear();
+        self.hud_state.cancel_hover = false;
         self.workspace.discard_warning = None;
+    }
+
+    pub(super) fn clear_hud_cancel_prompt(&mut self) {
+        self.hud_cancel_confirmation.clear();
+        if self.discard_confirmation.deadline().is_none() {
+            self.workspace.discard_warning = None;
+        }
+    }
+
+    fn hud_cancel_pressed(&mut self, generation: u32, at: std::time::Instant) -> Task<Message> {
+        self.hud_cancel_pressed_at(generation, at, std::time::Instant::now())
+    }
+
+    fn hud_cancel_pressed_at(
+        &mut self,
+        generation: u32,
+        at: std::time::Instant,
+        received: std::time::Instant,
+    ) -> Task<Message> {
+        if self.capture_generation != Some(generation) || !self.workspace.can_stop {
+            self.clear_hud_cancel_prompt();
+        } else {
+            // Only one deliberate confirmation is armed at a time, so a
+            // different HUD or shortcut gesture cannot complete this one.
+            self.discard_confirmation.clear();
+            if self.hud_cancel_confirmation.press(generation, at, received) {
+                self.clear_hud_cancel_prompt();
+                self.send(Request::CancelTake { generation });
+            } else {
+                self.workspace.discard_warning =
+                    Some("Click again to cancel recording within 2 s".into());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        self.sync_mac_hud_presentation(false);
+        self.sync_hud()
     }
 
     fn discard_pressed(&mut self, generation: u32, at: std::time::Instant) -> Task<Message> {
@@ -3413,6 +3687,7 @@ impl App {
             self.clear_discard_prompt();
             self.send(Request::DiscardActive { generation, key, at });
         } else {
+            self.hud_cancel_confirmation.clear();
             self.workspace.discard_warning = Some(format!(
                 "Press {} twice to stop & discard this recording. Press again to confirm.",
                 key.to_string().to_uppercase(),
@@ -3834,6 +4109,13 @@ impl App {
             Action::Start => self.send(Request::StartFrom(CaptureOrigin::Home)),
             Action::Stop => self.send(Request::Stop),
             Action::Mode(mode) => self.send(Request::Mode(mode)),
+            Action::HomeSpeakerLabels(on) => {
+                return self.update(Message::Preferences(preferences::Message::Routes(
+                    preferences::RouteMessage::Change(
+                        utterlane_controller::service::capture_preferences::CapturePreference::MeetingSpeakerLabels(on),
+                    ),
+                )));
+            }
             Action::Open(id) => self.open_result(id, false),
             Action::ImportFiles => {
                 self.import_invoker = Some(self.workspace_invoker(workspace::IMPORT_FILES_ID));

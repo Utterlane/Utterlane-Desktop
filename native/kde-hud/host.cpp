@@ -310,7 +310,17 @@ public:
             if (step != 1 && step != -1)
                 return;
             typed = {{"step", step}};
-        } else if (!QStringList{"Record", "Stop", "Recents", "Settings", "Restore", "Hide"}.contains(opcode)) {
+        } else if (opcode == "Mode") {
+            if (!args.contains("index"))
+                return;
+            bool ok = false;
+            const double raw = args.value("index").toDouble(&ok);
+            const int index = static_cast<int>(raw);
+            if (!ok || raw != index || index < 0 || index > 4)
+                return;
+            typed = {{"index", index}};
+        } else if (!QStringList{"Record", "Stop", "CancelRecording", "CancelRecordingDisarm",
+                                "Recents", "Settings", "Restore", "Hide"}.contains(opcode)) {
             return;
         }
         const bool handoff = opcode == "Recents" || opcode == "Settings" || opcode == "Restore" || opcode == "Hide";

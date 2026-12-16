@@ -44,6 +44,7 @@ pub struct MacHudPresentation<'a> {
     pub warning: Option<&'a str>,
     pub elapsed: Option<&'a str>,
     pub progress: Option<MacHudProgress<'a>>,
+    pub cancel_armed: bool,
     pub dark: bool,
     pub collapse_idle: bool,
     pub scale: f64,
@@ -61,7 +62,7 @@ pub struct MacHudProgress<'a> {
     pub stale: bool,
 }
 
-const BUTTONS: [(HudAction, &str, &str, &str); 7] = [
+const BUTTONS: [(HudAction, &str, &str, &str); 8] = [
     (HudAction::Record, "Record", "Record", "record"),
     (HudAction::Stop, "Stop", "Stop recording", "stop"),
     // Icon-only in the top row: `utterlane_hud_keyboard_icon` supplies the drawn glyph, while the
@@ -73,6 +74,12 @@ const BUTTONS: [(HudAction, &str, &str, &str); 7] = [
         "keyboard",
     ),
     (
+        HudAction::CancelRecording,
+        "",
+        "Cancel recording",
+        "cancel",
+    ),
+    (
         HudAction::Recents,
         "Recents",
         "Recent transcripts",
@@ -80,7 +87,12 @@ const BUTTONS: [(HudAction, &str, &str, &str); 7] = [
     ),
     (HudAction::Settings, "Settings", "Settings", "settings"),
     (HudAction::Restore, "▣", "Show main window", "restore"),
-    (HudAction::Hide, "×", "Hide floating controls", "hide"),
+    (
+        HudAction::Hide,
+        "×",
+        "Hide controls — recording continues",
+        "hide",
+    ),
 ];
 const MODE_TAG: isize = 20;
 const DOT_TAG: isize = 21;
@@ -172,6 +184,8 @@ struct Panel {
     dot_button: Retained<HudButton>,
     modes: &'static [&'static str],
     mode_menu: Retained<NSMenu>,
+    mode_items: Vec<Retained<NSMenuItem>>,
+    mode_reason: Retained<NSMenuItem>,
     scale_menu: Retained<NSMenu>,
     scale_items: [Retained<NSMenuItem>; 2],
     _target: Retained<ButtonTarget>, // NSControl and menu items do not retain their action target.
@@ -189,6 +203,8 @@ struct Panel {
     ending_keyboard: Cell<bool>,
     capture: Cell<HudCaptureState>,
     capture_tint: Cell<Option<(bool, bool)>>,
+    cancel_tint: Cell<Option<(bool, bool)>>,
+    cancel_armed: Cell<bool>,
     busy: Cell<bool>,
     collapse: Cell<bool>,
     mode: Cell<usize>,
@@ -202,7 +218,7 @@ struct Panel {
     display: Cell<u32>,
     painted: Cell<Option<f64>>,
     motion: RefCell<Motion>,
-    stage: Cell<Option<&'static str>>,
+    stage: Cell<Option<String>>,
     top_most_check: Cell<Option<Instant>>,
 }
 
@@ -287,9 +303,16 @@ impl MacHudPanel {
         ];
         let mode_menu = NSMenu::new(mtm);
         mode_menu.setAutoenablesItems(false);
-        for (index, mode) in modes.iter().enumerate() {
-            add_menu_item(mtm, &mode_menu, &target, mode, index as isize);
-        }
+        let mode_items: Vec<_> = modes
+            .iter()
+            .enumerate()
+            .map(|(index, mode)| {
+                add_menu_item(mtm, &mode_menu, &target, mode, index as isize)
+            })
+            .collect();
+        let mode_reason = add_menu_item(mtm, &mode_menu, &target, "", -98);
+        mode_reason.setEnabled(false);
+        mode_reason.setHidden(true);
 
         let buttons: Vec<_> = BUTTONS
             .iter()
@@ -303,6 +326,10 @@ impl MacHudPanel {
         // Icon-only top-row control: draw the approved keyboard glyph at the shared 16-point
         // optical size. The accessible name and tooltip remain "Keyboard control".
         unsafe { utterlane_hud_keyboard_icon(&buttons[2]) };
+        unsafe { utterlane_hud_cancel_icon(&buttons[3]) };
+        buttons[3].setHidden(true);
+        let track_owner: &objc2_foundation::NSObject = &target;
+        unsafe { utterlane_hud_track_control(&buttons[3], track_owner) };
         let mode_button = button(mtm, &body, &target, MODE_TAG, "", "Recording mode", "mode");
         let dot_button = button(
             mtm,
@@ -346,6 +373,8 @@ impl MacHudPanel {
             dot_button,
             modes,
             mode_menu,
+            mode_items,
+            mode_reason,
             scale_menu,
             scale_items,
             _target: target,
@@ -363,6 +392,8 @@ impl MacHudPanel {
             ending_keyboard: Cell::new(false),
             capture: Cell::new(HudCaptureState::Unavailable),
             capture_tint: Cell::new(None),
+            cancel_tint: Cell::new(None),
+            cancel_armed: Cell::new(false),
             busy: Cell::new(false),
             collapse: Cell::new(true),
             mode: Cell::new(0),
@@ -576,6 +607,7 @@ impl Panel {
             warning,
             elapsed,
             progress,
+            cancel_armed,
             dark,
             collapse_idle,
             scale,
@@ -604,10 +636,34 @@ impl Panel {
             }
             self.buttons[0].setHidden(capture == HudCaptureState::Recording);
             self.buttons[1].setHidden(capture != HudCaptureState::Recording);
+            self.buttons[3].setHidden(capture != HudCaptureState::Recording);
             self.mode_button
-                .setEnabled(capture != HudCaptureState::Recording);
+                .setEnabled(capture != HudCaptureState::Unavailable);
             self.meter_view
                 .setHidden(capture != HudCaptureState::Recording);
+        }
+        let mode_name = self.modes.get(mode).copied().unwrap_or("Dictation");
+        let capturing = capture == HudCaptureState::Recording;
+        for (index, item) in self.mode_items.iter().enumerate() {
+            if let Some(target) = self.modes.get(index) {
+                let blocked =
+                    hud_core::live_modes::switch_block_reason(mode_name, target, capturing);
+                let title = if *target == "Lecture" && capturing {
+                    "Lecture — stop recording first".to_owned()
+                } else {
+                    (*target).to_owned()
+                };
+                item.setTitle(&NSString::from_str(&title));
+                item.setEnabled(blocked.is_none());
+            }
+        }
+        let reason = hud_core::live_modes::switch_block_reason(mode_name, "Lecture", capturing)
+            .or_else(|| hud_core::live_modes::switch_block_reason(mode_name, mode_name, capturing));
+        if let Some(reason) = reason {
+            self.mode_reason.setTitle(&NSString::from_str(reason));
+            self.mode_reason.setHidden(false);
+        } else {
+            self.mode_reason.setHidden(true);
         }
         self.busy.set(busy);
         self.collapse.set(collapse_idle);
@@ -616,12 +672,17 @@ impl Panel {
             self.meter_view.theme(dark);
             self.surface.setNeedsDisplay(true);
         }
-        let tint = Some((
-            capture == HudCaptureState::Recording && elapsed.is_some(),
-            dark,
-        ));
+        let tint = Some((capture == HudCaptureState::Recording, dark));
         if self.capture_tint.replace(tint) != tint {
-            unsafe { utterlane_hud_capture_tint(&self.buttons[1], tint.unwrap().0, dark) };
+            unsafe {
+                utterlane_hud_capture_tint(&self.buttons[0], false, dark);
+                utterlane_hud_capture_tint(&self.buttons[1], capture == HudCaptureState::Recording, dark);
+            }
+        }
+        self.cancel_armed.set(cancel_armed);
+        let cancel_tint = Some((cancel_armed, dark));
+        if self.cancel_tint.replace(cancel_tint) != cancel_tint {
+            unsafe { utterlane_hud_cancel_tint(&self.buttons[3], cancel_armed, dark) };
         }
         let progress_visible = self.progress.visible();
         let progress_separate = self.progress.separate();
@@ -639,10 +700,18 @@ impl Panel {
             self.layout_dirty.set(true);
         }
         let reason = progress.as_ref().and_then(|progress| progress.reason);
-        let announcement = progress.as_ref().map(|progress| progress.announcement)
-            .unwrap_or_else(|| super::hud_controls::announcement(capture, false, status));
-        if self.stage.replace(Some(announcement)) != Some(announcement) && self.visible.get() {
-            unsafe { utterlane_hud_announce(&self.surface, &NSString::from_str(announcement)) };
+        let announcement: String = if let Some(warning) = warning
+            && warning.starts_with("Click again to cancel recording")
+        {
+            warning.to_owned()
+        } else if let Some(progress) = progress.as_ref() {
+            progress.announcement.to_owned()
+        } else {
+            super::hud_controls::announcement(capture, false, status, warning).to_owned()
+        };
+        let previous = self.stage.replace(Some(announcement.clone()));
+        if previous.as_deref() != Some(announcement.as_str()) && self.visible.get() {
+            unsafe { utterlane_hud_announce(&self.surface, &NSString::from_str(&announcement)) };
         }
         let mut texts = self.text.borrow_mut();
         for (index, (label, text)) in self
@@ -1158,7 +1227,16 @@ impl Panel {
                 motion.hover_open = false;
             }
         }
+        if !entered {
+            self.cancel_control_left();
+        }
         let _ = self.refresh(now, false);
+    }
+
+    pub(super) fn cancel_control_left(&self) {
+        if self.cancel_armed.replace(false) {
+            self.send(HudAction::CancelRecordingDisarm);
+        }
     }
 
     fn pointer_down(&self, event: &NSEvent, local: [f64; 2]) {
@@ -1407,7 +1485,7 @@ impl Panel {
             return;
         }
         match tag {
-            MODE_TAG if self.capture.get() != HudCaptureState::Recording => {
+            MODE_TAG => {
                 self.with_menu(|| unsafe {
                     let _: bool = msg_send![&*self.mode_menu, popUpMenuPositioningItem: Option::<&NSMenuItem>::None,
                         atLocation: NSPoint::ZERO, inView: Some(&*self.mode_button)];
@@ -1437,9 +1515,7 @@ impl Panel {
         }
         match tag {
             -1 | -2 => self.send(HudAction::StepScale(tag == -1)),
-            _ if tag >= 0 && self.capture.get() != HudCaptureState::Recording => {
-                self.send(HudAction::Mode(tag as usize))
-            }
+            _ if tag >= 0 => self.send(HudAction::Mode(tag as usize)),
             _ => {}
         }
     }

@@ -472,7 +472,13 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         let w=&app.workspace;
         let finishing = app.hud_finishing.visible(w.can_stop);
         let record = container(space()).width(14).height(14).style(move |t: &Theme| {
-            shape(t.palette().danger, if w.can_stop { 3. } else { 7. })
+            let fill = if w.can_stop {
+                t.palette().danger
+            } else {
+                let rgb = hud_core::record_button_color(t.extended_palette().is_dark, false);
+                Color::from_rgb8(rgb[0], rgb[1], rgb[2])
+            };
+            shape(fill, if w.can_stop { 3. } else { 7. })
         });
         let (label, action) = if w.can_stop {
             ("Stop recording", Some(Message::HudStop))
@@ -486,22 +492,28 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             action,
         ), label);
         let mode=action_button(button(text(&w.mode).size(12).color(Color::WHITE)).padding([1,3]).style(button::text),
-             (!w.can_stop).then_some(event(Event::ToggleModes)));
+             Some(event(Event::ToggleModes)));
         let signal = if w.active {
             Signal { sequence: app.meter_sequence, levels: &app.levels }
         } else {
             Signal { sequence: 0, levels: &[] }
         };
+        let wave_slots = if w.can_stop { 8. } else { 7. };
         let wave: Element<'_, Message> = if let Some(take) = finishing {
-            super::progress_bar::view(take, size.width - 16. - 7. * width)
+            super::progress_bar::view(take, size.width - 16. - wave_slots * width)
         } else {
             let mut contents = row![Element::new(signal)].align_y(Center).spacing(4);
             if let Some(elapsed) = app.recording_elapsed() {
                 let clock = container(text(elapsed).size(11).wrapping(text::Wrapping::None).color(color!(0xD6E5FF)))
                     .padding([0, 4]).style(|_| shape(color!(0x233954), 5.));
-                if size.width - 16. - 7. * width < 145. {
+                if size.width - 16. - wave_slots * width < 145. {
+                    let narrow_mode = action_button(
+                        button(text(&w.mode).size(11).line_height(iced::widget::text::LineHeight::Absolute(12.0.into())).color(Color::WHITE))
+                            .padding([0, 2]).style(button::text),
+                        Some(event(Event::ToggleModes)),
+                    );
                     contents = contents.push(column![
-                        text(&w.mode).size(11).line_height(iced::widget::text::LineHeight::Absolute(12.0.into())).color(Color::WHITE),
+                        narrow_mode,
                         clock,
                     ].align_x(Center));
                 } else {
@@ -520,6 +532,46 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         let settings=icon!(include_bytes!("../../workspace/assets/settings.svg").as_slice(),ink);
         let restore=icon!(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="black" stroke-width="1.65"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M3 9h18"/></g></svg>"#.as_slice(),ink);
         let close=icon!(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="1.65" d="m6 6 12 12M6 18 18 6"/></svg>"#.as_slice(),ink);
+        let armed = app.hud_cancel_armed();
+        let cancel_tint = if armed || state.cancel_hover {
+            app.theme().palette().danger
+        } else {
+            ink
+        };
+        let cancel_icon = icon!(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="black" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></g></svg>"#.as_slice(),cancel_tint);
+        let cancel_content = mouse_area(
+            container(cancel_icon).center_x(Fill).center_y(Fill),
+        )
+        .on_enter(event(Event::CancelHover(true)))
+        .on_exit(event(Event::CancelHover(false)));
+        let cancel_button = button(cancel_content)
+            .padding(0)
+            .width(width)
+            .height(28)
+            .style(move |theme: &Theme, status: button::Status| {
+                let danger = theme.palette().danger;
+                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: if armed {
+                        Some(Color { a: 0.18, ..danger }.into())
+                    } else if hovered {
+                        Some(Color { a: 0.14, ..danger }.into())
+                    } else {
+                        None
+                    },
+                    text_color: if armed { danger } else { theme.palette().text },
+                    border: if armed {
+                        Border::default().rounded(8).width(1).color(danger)
+                    } else {
+                        Border::default().rounded(8).width(1).color(Color::TRANSPARENT)
+                    },
+                    ..Default::default()
+                }
+            });
+        let cancel: Element<'_, Message> = hint(
+            named_action_button(CANCEL_ID, cancel_button, Some(event(Event::CancelRecording))),
+            "Cancel recording",
+        );
         // Keep the keyboard control immediately left of Record: the move grip and its scale menu come first,
         // then the explicit keyboard visit, then the capture action the rest of the bar follows.
         let keyboard_control = hint(
@@ -535,9 +587,18 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
                 "Keyboard control"
             },
         );
-        let bar=row![grip,keyboard_control,record,wave,tool(recents,"Recent transcripts",Some(Message::PickRecents),width),
-            tool(settings,"Settings",Some(Message::HudSettings),width),
-            tool(restore,"Show main window",Some(Message::Restore),width),tool(close,"Hide floating controls",Some(Message::HideHud),width)]
+        let mut bar=row![grip,keyboard_control,record,wave];
+        if w.can_stop {
+            // The cancel control sits at the start of the right-hand utility group,
+            // separated from Stop by the waveform and separated from Hide by the
+            // three utility controls.
+            bar = bar.push(cancel);
+        }
+        bar = bar.push(tool(recents,"Recent transcripts",Some(Message::PickRecents),width))
+            .push(tool(settings,"Settings",Some(Message::HudSettings),width))
+            .push(tool(restore,"Show main window",Some(Message::Restore),width))
+            .push(tool(close,"Hide controls — recording continues",Some(Message::HideHud),width));
+        let bar = bar
             .padding([6,8]).width(Fill).height(state.current.map_or(40.,|f|f.bar)).align_y(Center);
         let mut body = column![bar];
         if state.scale_menu {
@@ -585,12 +646,23 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             }
             if let Some(warning)=&app.warning {output=output.push(text(warning).size(14).color(app.theme().palette().warning));}
             if let Some(hour)=app.reminder {output=output.push(standard_button(format!("Recording reminder · {hour} h · Dismiss"),Some(Message::DismissReminder),Look::Command,true));}
-            if state.modes && !w.can_stop {
+            if state.modes {
                 let mut choices=row![].spacing(4);
-                for mode in utterlane_controller::service::capture_preferences::MODES {
-                    choices=choices.push(standard_button(mode,Some(event(Event::Mode(mode))),Look::Command,true));
+                for mode in hud_core::live_modes::MODES {
+                    let block = hud_core::live_modes::switch_block_reason(&w.mode, mode, w.can_stop);
+                    let action = block.is_none().then(|| event(Event::Mode(mode)));
+                    let button = standard_button(mode, action, Look::Command, true);
+                    choices = choices.push(match block {
+                        Some(reason) => hint(button, reason),
+                        None => button,
+                    });
                 }
                 output=output.push(choices.wrap());
+                let reason = hud_core::live_modes::switch_block_reason(&w.mode, "Lecture", w.can_stop)
+                    .or_else(|| hud_core::live_modes::switch_block_reason(&w.mode, &w.mode, w.can_stop));
+                if let Some(reason) = reason {
+                    output = output.push(text(reason).size(11).color(app.theme().palette().text));
+                }
             }
             if let Some((earlier,later))=app.overlaps.first(){output=output.push(crate::surfaces::overlap_choice(earlier,later));}
             let output = crate::message_menu::message_area(
@@ -646,11 +718,15 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
 }
 
 pub(super) fn tool_width(hud_width: f32) -> f32 {
-    // Seven top-row controls and the two shell insets must leave at least 100 units for both status
-    // labels. Tighten the pointer slots before the waveform or a status label loses readable width.
-    if hud_width < 7. * 24. + 16. + 100. {
+    // Eight top-row controls (including the active Cancel recording tool) and
+    // the two shell insets must leave at least 100 units for both status
+    // labels. Tighten the pointer slots before the waveform or a status label
+    // loses readable width.
+    if hud_width < 8. * 20. + 16. + 100. {
+        18.
+    } else if hud_width < 8. * 24. + 16. + 100. {
         20.
-    } else if hud_width < 7. * 28. + 16. + 100. {
+    } else if hud_width < 8. * 28. + 16. + 100. {
         24.
     } else {
         28.
@@ -662,9 +738,9 @@ mod tests {
     use super::*;
     #[test]
     fn widening_the_hud_does_not_make_the_progress_slot_too_narrow() {
-        // Seven slots: the grip, the keyboard control, Record and the four trailing icons.
+        // Eight slots while recording: the grip, the keyboard control, Record, the cancel tool and the four trailing icons.
         for width in 260..=340 {
-            let bar_width = width as f32 - 7. * tool_width(width as f32) - 16.;
+            let bar_width = width as f32 - 8. * tool_width(width as f32) - 16.;
             assert!(bar_width >= 100., "HUD width {width} leaves only {bar_width} for progress");
         }
     }

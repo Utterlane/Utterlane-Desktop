@@ -171,6 +171,7 @@ impl App {
                 .or(interruption.as_deref()),
             elapsed: elapsed.as_deref(),
             progress,
+            cancel_armed: self.hud_cancel_armed(),
             dark,
             collapse_idle: self.prefs.collapse_hud(),
             scale,
@@ -212,6 +213,12 @@ impl App {
             match action {
                 HudAction::Record => self.send(Request::StartFrom(CaptureOrigin::Hud)),
                 HudAction::Stop => self.send(Request::Stop),
+                HudAction::CancelRecording => {
+                    if let Some(generation) = self.capture_generation {
+                        tasks.push(self.hud_cancel_pressed(generation, Instant::now()));
+                    }
+                }
+                HudAction::CancelRecordingDisarm => self.clear_hud_cancel_prompt(),
                 HudAction::Recents | HudAction::Settings | HudAction::Restore => {
                     if let Some(hud) = &self.mac_hud {
                         hud.panel.handoff();
@@ -235,7 +242,15 @@ impl App {
                     self.workspace.notice = "Could not enter Keyboard control. Pointer and workspace controls remain available.".into();
                 }
                 HudAction::Mode(index) => {
-                    if let Some(mode) = MODES.get(index).filter(|_| !self.workspace.can_stop) {
+                    if let Some(mode) = MODES.get(index)
+                        && hud_core::live_modes::switch_block_reason(
+                            &self.workspace.mode,
+                            mode,
+                            self.workspace.can_stop,
+                        )
+                        .is_none()
+                        && self.workspace.mode != *mode
+                    {
                         tasks.push(
                             self.workspace_action(super::workspace::Action::Mode((*mode).into())),
                         );

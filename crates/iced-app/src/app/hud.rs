@@ -53,6 +53,7 @@ pub(super) const MESSAGE_MENU_COPIED_HEIGHT: f32 = 40.;
 pub(super) const FOCUS_SCOPE: &str = "floating-controls-scope";
 pub(super) const SETTINGS_ID: &str = "floating-controls-settings";
 pub(super) const RECORD_ID: &str = "floating-controls-record";
+pub(super) const CANCEL_ID: &str = "floating-controls-cancel";
 const GRACE: Duration = Duration::from_millis(350);
 // A resting dot waits briefly so pointer travel across it does not flash the HUD.
 const HOVER_DELAY: Duration = Duration::from_millis(115);
@@ -80,6 +81,8 @@ pub(crate) enum Event {
     Output(f32),
     ToggleModes,
     Mode(&'static str),
+    CancelRecording,
+    CancelHover(bool),
     ToggleScaleMenu(bool),
     DismissScaleMenu,
     /// Close both HUD menus without disturbing capture or placement.
@@ -109,7 +112,7 @@ pub(super) struct State {
     anchor: Option<Point>,
     current: Option<Frame>,
     actual_origin: Option<Point>,
-    ready: bool,
+    pub(super) ready: bool,
     hover_since: Option<Instant>,
     force_expand: bool,
     keyboard: bool,
@@ -121,13 +124,14 @@ pub(super) struct State {
     #[cfg(windows)]
     capture_probe: Option<Instant>,
     morph: Morph,
-    linger_until: Instant,
+    pub(super) linger_until: Instant,
     next_area: Instant,
     querying: bool,
     pub(super) output: f32,
     modes: bool,
     pub(super) scale_menu: bool,
     finishing: bool,
+    pub(super) cancel_hover: bool,
 }
 
 impl Default for State {
@@ -158,6 +162,7 @@ impl Default for State {
             modes: false,
             scale_menu: false,
             finishing: false,
+            cancel_hover: false,
         }
     }
 }
@@ -436,9 +441,6 @@ impl App {
         }
         output += self.hud_message_menu_height();
         let pref = self.prefs.hud_scale();
-        if self.workspace.can_stop {
-            self.hud_state.modes = false;
-        }
         let busy = self.workspace.can_stop
             || self.hud_state.finishing
             || self.hud_finishing.visible(self.workspace.can_stop).is_some()
@@ -570,7 +572,9 @@ impl App {
             return Task::none();
         }
         let now = Instant::now();
+        let cancel_armed = self.hud_cancel_armed();
         let s = &mut self.hud_state;
+        let mut release_hud_cancel = false;
         match event {
             Event::Pulse => {}
             Event::Ready => {
@@ -590,6 +594,10 @@ impl App {
                     s.hover_since.get_or_insert(now);
                 } else {
                     s.hover_since = None;
+                    s.cancel_hover = false;
+                    if cancel_armed {
+                        release_hud_cancel = true;
+                    }
                     if s.current.is_none_or(|frame| !frame.collapsed) {
                         s.linger_until = s.linger_until.max(now + GRACE);
                     }
@@ -747,17 +755,35 @@ impl App {
                 if self.message_menu.as_ref().is_some_and(|menu| menu.surface == super::MenuSurface::Hud) {
                     self.message_menu = None;
                 }
-                if !self.workspace.can_stop {
-                    s.modes = !s.modes;
-                }
+                s.modes = !s.modes;
             }
             Event::Mode(mode) => {
                 s.modes = false;
                 if self.message_menu.as_ref().is_some_and(|menu| menu.surface == super::MenuSurface::Hud) {
                     self.message_menu = None;
                 }
-                if !self.workspace.can_stop {
+                if hud_core::live_modes::switch_block_reason(
+                    &self.workspace.mode,
+                    mode,
+                    self.workspace.can_stop,
+                )
+                .is_none()
+                    && self.workspace.mode != mode
+                {
                     return self.workspace_action(super::Action::Mode(mode.into()));
+                }
+            }
+            Event::CancelRecording => {
+                s.modes = false;
+                if let Some(generation) = self.capture_generation {
+                    return self.hud_cancel_pressed(generation, now);
+                }
+                return self.sync_hud();
+            }
+            Event::CancelHover(inside) => {
+                s.cancel_hover = inside && self.workspace.can_stop;
+                if !inside && cancel_armed {
+                    release_hud_cancel = true;
                 }
             }
             Event::ToggleScaleMenu(keyboard) => {
@@ -802,6 +828,9 @@ impl App {
                 };
             }
         }
+        if release_hud_cancel {
+            self.clear_hud_cancel_prompt();
+        }
         let ensure = if matches!(
             event,
             Event::Show | Event::CaptureReveal | Event::Reveal
@@ -811,6 +840,12 @@ impl App {
             Task::none()
         };
         self.sync_hud().chain(ensure)
+    }
+
+    pub(super) fn hud_cancel_armed(&self) -> bool {
+        self.capture_generation.is_some()
+            && self.workspace.can_stop
+            && self.hud_cancel_confirmation.deadline().is_some()
     }
 
     /// Ask the desktop to put an existing HUD in front. The platform adapter

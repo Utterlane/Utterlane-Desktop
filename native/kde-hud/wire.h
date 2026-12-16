@@ -53,6 +53,8 @@ inline std::optional<QVariantMap> snapshot(const QVariantMap &map) {
         if (!has<bool>(map, key))
             return std::nullopt;
     }
+    if (map.contains("cancelArmed") && !has<bool>(map, "cancelArmed"))
+        return std::nullopt;
     const auto instance = map.value("instance").toString();
     const auto capture = map.value("capture").toString();
     const auto theme = map.value("theme").toString();
@@ -60,7 +62,7 @@ inline std::optional<QVariantMap> snapshot(const QVariantMap &map) {
     const auto elapsed = map.value("elapsed").toUInt();
     const auto scale = map.value("scale").toUInt();
     const auto progress = map.value("fraction").toDouble();
-    if (map.size() > 30 || !has<QString>(map, "instance") || !opaque(instance) ||
+    if (map.size() > 32 || !has<QString>(map, "instance") || !opaque(instance) ||
         !text(map, "capture", 16) || !QStringList{"unavailable", "idle", "starting", "recording", "stop_tail"}.contains(capture) ||
         !text(map, "theme", 5) || (theme != "light" && theme != "dark") ||
         !text(map, "progressKind", 16) || !QStringList{"unavailable", "estimating", "measured", "finishing", "stale"}.contains(kind) ||
@@ -79,7 +81,8 @@ inline std::optional<QVariantMap> snapshot(const QVariantMap &map) {
                        {"revision", map.value("revision").toString()}, {"generation", map.value("generation").toString()},
                        {"captureEpoch", map.value("epoch").toString()}, {"keyboardSerial", map.value("keyboardSerial").toString()},
                        {"keyboardDesired", map.value("keyboardWanted")}, {"visible", map.value("visible")},
-                       {"collapseIdle", map.value("collapse")}, {"scalePercent", scale}};
+                       {"collapseIdle", map.value("collapse")}, {"scalePercent", scale},
+                       {"cancelArmed", map.value("cancelArmed", false).toBool()}};
     for (const QString &key : {"mode", "status", "caption", "speaker", "warning"}) {
         if (map.contains(key))
             result.insert(key, map.value(key));

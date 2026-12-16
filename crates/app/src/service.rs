@@ -100,6 +100,10 @@ pub enum CaptureOrigin {
 pub enum Request {
     #[cfg(any(test, feature = "workspace-ui"))]
     DiscardActive { generation: u32, key: utterlane_desktop::settings::DiscardKey, at: Instant },
+    /// The HUD's explicit two-click Cancel recording confirmation. It is
+    /// independent of the configurable double-press discard key.
+    #[cfg(any(test, feature = "workspace-ui"))]
+    CancelTake { generation: u32 },
     #[cfg(test)]
     FixtureRoute(Sender<()>, Receiver<()>, Option<Receiver<()>>),
     #[cfg(test)]
@@ -110,6 +114,8 @@ pub enum Request {
     FixtureLabelGate(Sender<()>, Receiver<()>),
     #[cfg(test)]
     FixtureLabelTask(LabelFixture),
+    #[cfg(test)]
+    FixtureSpeakerFactory(Arc<dyn utterlane_desktop::live_speakers::backend::Factory>),
     #[cfg(test)]
     FixtureTimedLabel(String, transcription::JobResult),
     #[cfg(test)]
@@ -791,6 +797,9 @@ pub(crate) fn run_with_platform(
         active_preferences: None,
         speaker_model: None,
         job_speakers: BTreeMap::new(),
+        active_speaker_notice: None,
+        #[cfg(test)]
+        speaker_factory: None,
         #[cfg(any(test, feature = "workspace-ui"))]
         live_speaker_reports: BTreeMap::new(),
         #[cfg(any(test, feature = "workspace-ui"))]
@@ -908,7 +917,7 @@ pub(crate) fn run_with_platform(
             LabelWork::Import(_) => None,
         }))
     {
-        if let SpeakerRequest::Automatic { live: Some(live), .. } = request {
+        for live in request.into_live_results() {
             live.request_cancel();
             stopping_speakers.push(live);
         }
@@ -996,8 +1005,182 @@ enum LabelWork {
 
 enum SpeakerRequest {
     Automatic { model: PathBuf, live: Option<LiveSpeakerResult> },
+    /// A take whose Meeting labels were toggled live. Each session has its own
+    /// origin and cutoff; unlabelled intervals stay unlabelled at finalization.
+    Segmented { track: LiveSpeakerTrack },
     Manual { model: PathBuf, selection: Option<EngineSelection>, policy: RetentionPolicy },
     One,
+}
+
+struct LiveSpeakerSession {
+    #[cfg_attr(not(any(test, feature = "workspace-ui")), allow(dead_code))]
+    origin_ms: u64,
+    end_ms: Option<u64>,
+    result: LiveSpeakerResult,
+}
+
+struct LiveSpeakerTrack {
+    sessions: Vec<LiveSpeakerSession>,
+    active: Option<usize>,
+    notice: Option<String>,
+}
+
+impl LiveSpeakerTrack {
+    fn new(origin_ms: u64, result: LiveSpeakerResult, notice: String) -> Self {
+        Self {
+            sessions: vec![LiveSpeakerSession { origin_ms, end_ms: None, result }],
+            active: Some(0),
+            notice: Some(notice),
+        }
+    }
+
+    fn from_single(result: LiveSpeakerResult, end_ms: Option<u64>, notice: String) -> Self {
+        let origin_ms = result.origin_ms();
+        Self {
+            sessions: vec![LiveSpeakerSession { origin_ms, end_ms, result }],
+            active: None,
+            notice: Some(notice),
+        }
+    }
+
+    fn push(&mut self, origin_ms: u64, result: LiveSpeakerResult, notice: String) {
+        self.sessions.push(LiveSpeakerSession {
+            origin_ms,
+            end_ms: None,
+            result,
+        });
+        self.active = Some(self.sessions.len() - 1);
+        self.notice = Some(notice);
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    fn finishing_progress(&self, total_ms: u64) -> Option<(f64, f64, f64)> {
+        let mut total = 0.0;
+        let mut completed = 0.0;
+        let mut rate = SPEAKER_AUDIO_PER_WALL_SEED;
+        for session in &self.sessions {
+            if session.result.unavailable() || session.result.word_labels_unavailable() {
+                continue;
+            }
+            let end_ms = session.end_ms.unwrap_or(total_ms);
+            let expected = end_ms.saturating_sub(session.origin_ms) as f64 / 1000.0;
+            if expected <= 0.0 {
+                continue;
+            }
+            let progress = session.result.progress();
+            total += expected;
+            completed += (progress.processed_frames as f64 / 16_000.0).min(expected);
+            if progress.audio_per_wall.is_finite() && progress.audio_per_wall > 0.0 {
+                rate = progress.audio_per_wall;
+            }
+        }
+        (total > 0.0).then_some((total, completed, rate))
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    fn live_progress(&self) -> Option<(u64, u64, f64, bool)> {
+        let mut any = false;
+        let mut consumed = 0u64;
+        let mut processed = 0u64;
+        let mut rate = SPEAKER_AUDIO_PER_WALL_SEED;
+        let mut finishing = true;
+        for session in &self.sessions {
+            if session.result.unavailable() || session.result.word_labels_unavailable() {
+                continue;
+            }
+            let progress = session.result.progress();
+            any = true;
+            consumed = consumed.saturating_add(progress.consumed_frames);
+            processed = processed.saturating_add(progress.processed_frames);
+            if progress.audio_per_wall.is_finite() && progress.audio_per_wall > 0.0 {
+                rate = progress.audio_per_wall;
+            }
+            finishing &= progress.finishing;
+        }
+        any.then_some((consumed, processed, rate, finishing))
+    }
+
+    fn end_active(&mut self, cutoff_ms: Option<u64>, notice: String) {
+        if let Some(index) = self.active.take()
+            && let Some(session) = self.sessions.get_mut(index)
+        {
+            session.end_ms = cutoff_ms;
+        }
+        if !self.sessions.is_empty() {
+            self.notice = Some(notice);
+        }
+    }
+
+    fn live(&self) -> Option<&LiveSpeakerResult> {
+        self.active
+            .and_then(|index| self.sessions.get(index))
+            .map(|session| &session.result)
+    }
+
+    fn caption(&self) -> Option<String> {
+        let notice = self.notice.as_deref();
+        match self.live() {
+            Some(live) => {
+                let current = live_speaker_caption(live);
+                Some(match notice {
+                    Some(notice) => format!("{notice} · {current}"),
+                    None => current,
+                })
+            }
+            None => notice.map(str::to_owned),
+        }
+    }
+
+    fn into_results(self) -> Vec<LiveSpeakerResult> {
+        self.sessions.into_iter().map(|session| session.result).collect()
+    }
+}
+
+fn speaker_offset(ms: u64) -> String {
+    let seconds = ms / 1000;
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let seconds = seconds % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+#[cfg(any(test, feature = "workspace-ui"))]
+fn segmented_speaker_caption(
+    notice: &Option<(String, String)>,
+    job: &str,
+    track: &LiveSpeakerTrack,
+) -> Option<String> {
+    notice
+        .as_ref()
+        .filter(|(key, _)| key == job)
+        .map(|(_, text)| text.clone())
+        .or_else(|| track.caption())
+}
+
+fn live_speaker_caption(live: &LiveSpeakerResult) -> String {
+    use utterlane_desktop::live_speakers::SpeakerActivity;
+    let indicator = match live.activity() {
+        SpeakerActivity::Speaking(speaker) => format!("Speaking: Speaker {speaker}"),
+        SpeakerActivity::Unknown => "Speaker unknown".into(),
+        SpeakerActivity::Unavailable => "Speaker labels unavailable".into(),
+    };
+    match live.caption() {
+        None if live.word_labels_unavailable() && !live.unavailable() => {
+            format!("{indicator} · Word labels unavailable")
+        }
+        None => indicator,
+        Some(caption) => {
+            let status = if caption.provisional { "Provisional " } else { "" };
+            let speaker = caption
+                .speaker
+                .map_or_else(|| "Speaker unclear".into(), |speaker| format!("Speaker {speaker}"));
+            format!("{indicator} · {status}{speaker}: {}", caption.text)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1008,6 +1191,7 @@ impl SpeakerRequest {
         match self {
             Self::Automatic { live: Some(_), .. } => SpeakerIntent::LiveAttempt,
             Self::Automatic { model, .. } => SpeakerIntent::Automatic(model.clone()),
+            Self::Segmented { .. } => SpeakerIntent::LiveAttempt,
             Self::Manual { model, selection, policy } => SpeakerIntent::Manual {
                 model: model.clone(), selection: selection.clone(), policy: *policy,
             },
@@ -1020,6 +1204,20 @@ impl SpeakerRequest {
             SpeakerIntent::Manual { model, selection, policy } => Some(Self::Manual { model, selection, policy }),
             SpeakerIntent::One => Some(Self::One),
             SpeakerIntent::LiveAttempt | SpeakerIntent::Release => None,
+        }
+    }
+    fn current_live(&self) -> Option<&LiveSpeakerResult> {
+        match self {
+            Self::Automatic { live: Some(live), .. } => Some(live),
+            Self::Segmented { track } => track.live(),
+            _ => None,
+        }
+    }
+    fn into_live_results(self) -> Vec<LiveSpeakerResult> {
+        match self {
+            Self::Automatic { live: Some(live), .. } => vec![live],
+            Self::Segmented { track } => track.into_results(),
+            _ => Vec::new(),
         }
     }
 }
@@ -1070,6 +1268,11 @@ struct Service {
     active_preferences: Option<capture_preferences::TakeSnapshot>,
     speaker_model: Option<PathBuf>,
     job_speakers: BTreeMap<String, SpeakerRequest>,
+    /// Temporary UI line for optional speaker-label switches that have no live
+    /// track (missing model or One speaker). It is tied to the active job.
+    active_speaker_notice: Option<(String, String)>,
+    #[cfg(test)]
+    speaker_factory: Option<Arc<dyn utterlane_desktop::live_speakers::backend::Factory>>,
     /// Last live speaker counters reported to the UI, to avoid resending unchanged ticks.
     #[cfg(any(test, feature = "workspace-ui"))]
     live_speaker_reports: BTreeMap<String, (u64, u64, u64, bool)>,
@@ -1475,7 +1678,7 @@ impl Capture {
     fn finishing_plan(
         &self,
         preferences: &capture_preferences::TakeSnapshot,
-        speaker: Option<&LiveSpeakerResult>,
+        request: Option<&SpeakerRequest>,
     ) -> Option<FinishingPlan> {
         let monitor = self.live_monitor()?;
         let status = monitor.snapshot();
@@ -1485,6 +1688,7 @@ impl Capture {
         }
         let total_frames = status.captured_frames;
         let total_seconds = total_frames as f64 / f64::from(sample_rate);
+        let total_ms = total_frames.saturating_mul(1000) / u64::from(sample_rate);
         let asr_rate = monitor.speech_context(!preferences.may_reuse_live()).measured_audio_per_wall?;
         let live_asr = StagePlan::from_frames(
             total_frames,
@@ -1493,36 +1697,50 @@ impl Capture {
             asr_rate,
         );
 
-        let live_speaker = speaker
-            .filter(|live| !live.unavailable())
-            .map(LiveSpeakerResult::progress);
-        let live_can_own = preferences.may_reuse_live()
-            && speaker.is_some_and(|live| !live.unavailable() && !live.word_labels_unavailable());
-        let live_speakers = live_speaker.map(|progress| {
-            StagePlan::from_seconds(
-                total_seconds,
-                progress.processed_frames as f64 / 16_000.0,
-                progress.audio_per_wall,
-            )
-        });
-        let final_speakers = (preferences.speaker_labels
-            && preferences.keep_transcript
-            && speaker.is_some())
-        .then(|| {
-            let seconds = if live_can_own {
-                // Only the adaptive schedule's skipped audio needs a later pass; a held label is
-                // final enough and must not be counted as new work.
-                live_speaker.map_or(0.0, |progress| progress.skipped_frames as f64 / 16_000.0)
-            } else {
-                // No live ownership: the verified timing replay labels the whole source.
-                total_seconds
-            };
-            StagePlan::from_seconds(
-                seconds,
-                0.0,
-                live_speaker.map_or(SPEAKER_AUDIO_PER_WALL_SEED, |progress| progress.audio_per_wall),
-            )
-        }).filter(StagePlan::enabled);
+        let (live_speakers, final_speakers) = match request {
+            Some(SpeakerRequest::Segmented { track }) => {
+                // Switched takes label only bounded session intervals and never replay the
+                // whole take retroactively; count each session's actual audio span.
+                let live_speakers = track
+                    .finishing_progress(total_ms)
+                    .map(|(total, completed, rate)| StagePlan::from_seconds(total, completed, rate));
+                (live_speakers, None)
+            }
+            _ => {
+                let speaker = request.and_then(SpeakerRequest::current_live);
+                let live_speaker = speaker
+                    .filter(|live| !live.unavailable())
+                    .map(LiveSpeakerResult::progress);
+                let live_can_own = preferences.may_reuse_live()
+                    && speaker.is_some_and(|live| !live.unavailable() && !live.word_labels_unavailable());
+                let live_speakers = live_speaker.map(|progress| {
+                    StagePlan::from_seconds(
+                        total_seconds,
+                        progress.processed_frames as f64 / 16_000.0,
+                        progress.audio_per_wall,
+                    )
+                });
+                let final_speakers = (preferences.speaker_labels
+                    && preferences.keep_transcript
+                    && speaker.is_some())
+                .then(|| {
+                    let seconds = if live_can_own {
+                        // Only the adaptive schedule's skipped audio needs a later pass; a held label is
+                        // final enough and must not be counted as new work.
+                        live_speaker.map_or(0.0, |progress| progress.skipped_frames as f64 / 16_000.0)
+                    } else {
+                        // No live ownership: the verified timing replay labels the whole source.
+                        total_seconds
+                    };
+                    StagePlan::from_seconds(
+                        seconds,
+                        0.0,
+                        live_speaker.map_or(SPEAKER_AUDIO_PER_WALL_SEED, |progress| progress.audio_per_wall),
+                    )
+                }).filter(StagePlan::enabled);
+                (live_speakers, final_speakers)
+            }
+        };
 
         // The final decoder still processes the uncovered tail. A forced full decode processes
         // the whole source. When live coverage is complete and reuse is allowed, no final ASR
@@ -2055,6 +2273,171 @@ impl Service {
             can_start,
             stop_tail: self.stop_tail.is_some(),
         });
+    }
+
+    fn start_live_speaker_session(
+        &self,
+        take_id: &str,
+        model: PathBuf,
+    ) -> Option<(CaptureSpeakers, LiveSpeakerResult)> {
+        #[cfg(test)]
+        if let Some(factory) = self.speaker_factory.clone() {
+            return CaptureSpeakers::start_segment_with_factory(
+                take_id,
+                model,
+                0,
+                factory,
+                Duration::from_secs(2),
+            );
+        }
+        CaptureSpeakers::start_segment(take_id, model, 0)
+    }
+
+    fn set_active_speaker_notice(&mut self, job: &str, notice: impl Into<String>) {
+        self.active_speaker_notice = Some((job.to_owned(), notice.into()));
+    }
+
+    /// A live mode change applies from this instant without restarting the
+    /// capture. The start-time TakeSnapshot keeps the frozen routes, language,
+    /// retention and delivery destination for this take.
+    fn change_mode_live(&mut self, mode: String) -> io::Result<()> {
+        let previous = std::mem::replace(&mut self.mode, mode);
+        let was_meeting = previous == "Meeting";
+        let now_meeting = self.mode == "Meeting";
+        let active = self
+            .capture
+            .as_ref()
+            .map(|(id, _)| format!("take-{id}"));
+        if was_meeting && !now_meeting {
+            if let Some(job) = active.as_deref() {
+                self.clear_active_speaker_notice(job);
+            }
+            let cutoff_ms = match self.capture.as_mut() {
+                Some((_, Capture::Durable(handle))) => {
+                    handle.end_live_speakers_at_current().unwrap_or(0)
+                }
+                _ => 0,
+            };
+            if let Some(job) = active.as_deref()
+                && let Some(request) = self.job_speakers.remove(job)
+            {
+                let replacement = match request {
+                    SpeakerRequest::Automatic { live: Some(live), .. } => {
+                        Some(SpeakerRequest::Segmented {
+                            track: LiveSpeakerTrack::from_single(
+                                live,
+                                Some(cutoff_ms),
+                                "Speaker labels stopped — earlier labels kept".into(),
+                            ),
+                        })
+                    }
+                    SpeakerRequest::Automatic { model, live: None } => {
+                        Some(SpeakerRequest::Automatic { model, live: None })
+                    }
+                    SpeakerRequest::Segmented { mut track } => {
+                        track.end_active(
+                            Some(cutoff_ms),
+                            "Speaker labels stopped — earlier labels kept".into(),
+                        );
+                        Some(SpeakerRequest::Segmented { track })
+                    }
+                    other => Some(other),
+                };
+                if let Some(request) = replacement {
+                    self.job_speakers.insert(job.to_owned(), request);
+                }
+            }
+        }
+        if !was_meeting && now_meeting {
+            let (labels_automatic, one_speaker, model) = self
+                .active_preferences
+                .as_ref()
+                .map_or((false, false, None), |preferences| {
+                    (
+                        preferences.meeting_speaker_labels && !preferences.meeting_one_speaker,
+                        preferences.meeting_one_speaker,
+                        preferences.speaker_model.clone(),
+                    )
+                });
+            if labels_automatic {
+                if let Some(model) = model {
+                    if let Some(take_id) = self.capture.as_ref().map(|(id, _)| id.clone()) {
+                        let job = format!("take-{take_id}");
+                        match self.start_live_speaker_session(&take_id, model.clone()) {
+                            Some((capture, mut result)) => {
+                                let attached = match self.capture.as_mut() {
+                                    Some((_, Capture::Durable(handle))) => handle
+                                        .attach_live_speakers_at_current(capture, &mut result)
+                                        .ok(),
+                                    Some(_) => {
+                                        drop(capture);
+                                        Some(0)
+                                    }
+                                    None => {
+                                        drop(capture);
+                                        None
+                                    }
+                                };
+                                if let Some(origin_ms) = attached {
+                                    let notice = format!(
+                                        "Speaker labels from {} — earlier words stay unlabelled",
+                                        speaker_offset(origin_ms)
+                                    );
+                                    self.active_speaker_notice = None;
+                                    let existing = self.job_speakers.remove(&job);
+                                    let track = match existing {
+                                        Some(SpeakerRequest::Segmented { mut track }) => {
+                                            track.push(origin_ms, result, notice);
+                                            track
+                                        }
+                                        Some(_) => LiveSpeakerTrack::new(origin_ms, result, notice),
+                                        None => LiveSpeakerTrack::new(origin_ms, result, notice),
+                                    };
+                                    self.job_speakers
+                                        .insert(job, SpeakerRequest::Segmented { track });
+                                } else {
+                                    result.request_cancel();
+                                    self.set_active_speaker_notice(
+                                        &job,
+                                        "Speaker labels unavailable — plain transcription continues",
+                                    );
+                                }
+                            }
+                            None => self.set_active_speaker_notice(
+                                &job,
+                                "Speaker labels unavailable — plain transcription continues",
+                            ),
+                        }
+                    }
+                } else if let Some(job) = active.as_deref() {
+                    self.set_active_speaker_notice(
+                        job,
+                        "Speaker labels unavailable — no speaker model selected. Plain transcription continues.",
+                    );
+                }
+            } else if one_speaker {
+                if let Some(job) = active.as_deref() {
+                    self.set_active_speaker_notice(
+                        job,
+                        "One speaker applies to new Meeting recordings — earlier words stay unlabelled.",
+                    );
+                }
+            } else if let Some(job) = active.as_deref() {
+                self.clear_active_speaker_notice(job);
+            }
+        }
+        self.publish_capture();
+        Ok(())
+    }
+
+    fn clear_active_speaker_notice(&mut self, job: &str) {
+        if self
+            .active_speaker_notice
+            .as_ref()
+            .is_some_and(|(key, _)| key == job)
+        {
+            self.active_speaker_notice = None;
+        }
     }
     fn busy(&self, job: &str) -> bool {
         self.running.contains_key(job)
@@ -3248,6 +3631,7 @@ impl Service {
         let Some((id, handle)) = self.capture.take() else {
             return Ok(());
         };
+        self.active_speaker_notice = None;
         self.capture_route_lost = false;
         let started = self.capture_ready || fault.is_some() && handle.has_accepted_audio();
         let interrupted_generation = fault.map(|cause| {
@@ -3285,13 +3669,7 @@ impl Service {
         #[cfg(any(test, feature = "workspace-ui"))]
         if let Some(prefs) = preferences.as_ref().filter(|prefs| !id.is_empty() && prefs.selection.is_some()) {
             let job = format!("take-{id}");
-            let speaker = self
-                .job_speakers
-                .get(&job)
-                .and_then(|request| match request {
-                    SpeakerRequest::Automatic { live: Some(live), .. } => Some(live),
-                    _ => None,
-                });
+            let speaker = self.job_speakers.get(&job);
             let caption = handle.caption().map(|(caption, _)| caption).unwrap_or_default();
             let plan = handle.finishing_plan(prefs, speaker);
             let at = Instant::now();
@@ -3620,19 +3998,30 @@ impl Service {
                 if !self.finishing_hud.contains(id) {
                     continue;
                 }
-                let SpeakerRequest::Automatic { live: Some(live), .. } = request else {
+                let progress = match request {
+                    SpeakerRequest::Segmented { track } => track.live_progress(),
+                    _ => request.current_live().map(|live| {
+                        let progress = live.progress();
+                        (
+                            progress.consumed_frames,
+                            progress.processed_frames,
+                            progress.audio_per_wall,
+                            progress.finishing,
+                        )
+                    }),
+                };
+                let Some((consumed, processed, audio_per_wall, finishing)) = progress else {
                     continue;
                 };
-                let progress = live.progress();
-                let rate_bits = progress.audio_per_wall.to_bits();
-                let counters = (progress.consumed_frames, progress.processed_frames, rate_bits, progress.finishing);
+                let rate_bits = audio_per_wall.to_bits();
+                let counters = (consumed, processed, rate_bits, finishing);
                 if self.live_speaker_reports.get(id) != Some(&counters) {
                     let _ = self.ui.send(Update::HudLiveSpeaker {
                         id: id.clone(),
-                        completed: progress.processed_frames,
+                        completed: processed,
                         total: 0,
-                        audio_per_wall: progress.audio_per_wall,
-                        finishing: progress.finishing,
+                        audio_per_wall,
+                        finishing,
                         at: Instant::now(),
                     });
                     reports.insert(id.clone(), counters);
@@ -3686,31 +4075,22 @@ impl Service {
                         (!text.is_empty()).then(|| format!("Speaker 1: {}", &text[first..]))
                     })
                 } else {
-                    match self.job_speakers.get(&format!("take-{id}")) {
+                    let job = format!("take-{id}");
+                    match self.job_speakers.get(&job) {
                         Some(SpeakerRequest::Automatic { live: Some(live), .. }) => {
-                            use utterlane_desktop::live_speakers::SpeakerActivity;
-                            let indicator = match live.activity() {
-                                SpeakerActivity::Speaking(speaker) => format!("Speaking: Speaker {speaker}"),
-                                SpeakerActivity::Unknown => "Speaker unknown".into(),
-                                SpeakerActivity::Unavailable => "Speaker labels unavailable".into(),
-                            };
-                            Some(match live.caption() {
-                                None if live.word_labels_unavailable() && !live.unavailable() => {
-                                    format!("{indicator} · Word labels unavailable")
-                                }
-                                None => indicator,
-                                Some(caption) => {
-                                    let status = if caption.provisional { "Provisional " } else { "" };
-                                    let speaker = caption.speaker.map_or_else(|| "Speaker unclear".into(), |speaker| format!("Speaker {speaker}"));
-                                    format!("{indicator} · {status}{speaker}: {}", caption.text)
-                                }
-                            })
+                            Some(live_speaker_caption(live))
                         }
                         Some(SpeakerRequest::Automatic { .. }) => Some("Speaker labels unavailable".into()),
+                        Some(SpeakerRequest::Segmented { track }) => {
+                            segmented_speaker_caption(&self.active_speaker_notice, &job, track)
+                        }
                         _ if self.active_preferences.as_ref().is_some_and(|preferences| preferences.speaker_labels) => {
                             Some("Speaker labels unavailable".into())
                         }
-                        _ => None,
+                        _ => self
+                            .active_speaker_notice
+                            .as_ref()
+                            .and_then(|(key, text)| (key == &job).then(|| text.clone())),
                     }
                 };
                 self.delivery.speaker_caption(caption, &self.ui);
@@ -4019,7 +4399,8 @@ impl Service {
                         let fresh = match &request {
                             SpeakerRequest::Automatic { model, live } => store.enqueue_speaker_relabel(&id, None, retained_policy, model, live.as_ref())?,
                             SpeakerRequest::Manual { model, selection, policy } => store.enqueue_import_relabel(&id, selection.as_ref(), *policy, model)?,
-                            SpeakerRequest::One => None,
+                            // A switched take must never be relabelled retroactively by a fresh full-take decode.
+                            SpeakerRequest::Segmented { .. } | SpeakerRequest::One => None,
                         };
                         if let Some(fresh) = fresh {
                             let _ = tx.send(WorkerCompletion::ImportRelabel { previous: id.clone(), fresh });
@@ -4031,6 +4412,7 @@ impl Service {
                         }
                         let segments = match request {
                             SpeakerRequest::Automatic { model, live } => store.run_speaker_labels_with_live_progress(&id, &model, &plain, live, speaker_progress, live_speaker_progress),
+                            SpeakerRequest::Segmented { track } => store.run_speaker_labels_segmented(&id, &plain, track.into_results(), live_speaker_progress),
                             SpeakerRequest::Manual { model, .. } => store.run_speaker_labels(&id, &model, &plain),
                             SpeakerRequest::One => store.run_single_speaker_labels(&id, &plain),
                         }?;
@@ -4384,6 +4766,7 @@ impl Service {
                 "Recording is unavailable. Check input, mode and local retention settings.",
             ));
         }
+        self.active_speaker_notice = None;
         if !self.capture_storage_authorized() {
             self.require_recording_setup(RecordingSetup::StorageUnavailable, origin);
             return Ok(());
@@ -4486,7 +4869,7 @@ impl Service {
         #[cfg(not(any(test, feature = "workspace-ui")))]
         let live_text = None;
         let (speaker_capture, speaker_result) = model_for_speakers
-            .and_then(|model| CaptureSpeakers::start(&id, model.clone()))
+            .and_then(|model| self.start_live_speaker_session(&id, model.clone()))
             .map_or((None, None), |(capture, result)| (Some(capture), Some(result)));
         let handle = MultiTrackTake::start_with_behavior(
             self.root(),
@@ -4764,6 +5147,8 @@ impl Service {
             #[cfg(test)]
             Request::FixtureLabelTask(task) => self.label_fixture = Some(task),
             #[cfg(test)]
+            Request::FixtureSpeakerFactory(factory) => self.speaker_factory = Some(factory),
+            #[cfg(test)]
             Request::FixtureTimedLabel(id, plain) => {
                 self.job_speakers.insert(id.clone(), SpeakerRequest::Automatic {
                     model: self.root().join("speaker.gguf"),
@@ -4825,6 +5210,17 @@ impl Service {
                     self.stop_capture(false, true, None)?;
                 }
             }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            Request::CancelTake { generation } => {
+                if self.capture_generation == generation
+                    && self.capture.is_some()
+                    && !self.releasing_input
+                {
+                    // Same explicit discard path as the double-press shortcut:
+                    // skip the capture tail and never enqueue delivery or History.
+                    self.stop_capture(false, true, None)?;
+                }
+            }
             Request::Toggle => {
                 if self.capture.is_some() {
                     self.request_stop()?;
@@ -4847,12 +5243,21 @@ impl Service {
                 }
             }
             Request::Mode(mode) => {
-                if self.capture.is_none()
-                    && matches!(
-                        mode.as_str(),
-                        "Dictation" | "Meeting" | "Lecture" | "Notes" | "Agentic"
-                    )
-                {
+                if !capture_preferences::MODES.contains(&mode.as_str()) {
+                    return Ok(());
+                }
+                if self.capture.is_some() {
+                    if self.mode == "Lecture" && mode != "Lecture" {
+                        return Err(problem(capture_preferences::LECTURE_CAPTURE_SWITCH_REASON));
+                    }
+                    if mode == "Lecture" && self.mode != "Lecture" {
+                        return Err(problem(capture_preferences::LECTURE_SWITCH_REASON));
+                    }
+                    if mode == self.mode {
+                        return Ok(());
+                    }
+                    self.change_mode_live(mode)?;
+                } else {
                     self.mode = mode;
                     if self.mode == "Lecture"
                         && !self.settings.keep_history
@@ -5289,6 +5694,60 @@ impl Service {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod segmented_track_tests {
+    use super::*;
+
+    fn fixture(origin_ms: u64) -> LiveSpeakerResult {
+        LiveSpeakerResult::at_origin_for_fixture("take-segmented-track", origin_ms)
+    }
+
+    #[test]
+    fn finishing_progress_sums_only_bounded_session_intervals() {
+        let mut track = LiveSpeakerTrack::from_single(
+            fixture(0),
+            Some(5_000),
+            "Speaker labels stopped — earlier labels kept".into(),
+        );
+        track.push(
+            8_000,
+            fixture(8_000),
+            "Speaker labels from 0:08 — earlier words stay unlabelled".into(),
+        );
+        let (total, completed, rate) = track.finishing_progress(20_000).unwrap();
+        assert!((total - 17.0).abs() < 1e-9, "sessions cover 0..5s and 8..20s: {total}");
+        assert_eq!(completed, 0.0);
+        assert!(rate > 0.0);
+        track.end_active(Some(12_000), "Speaker labels stopped — earlier labels kept".into());
+        let (total, _, _) = track.finishing_progress(20_000).unwrap();
+        assert!((total - 9.0).abs() < 1e-9, "ended sessions cover 0..5s and 8..12s: {total}");
+        assert!(track.live_progress().is_some(), "inactive switched-away sessions still report drain work");
+        assert!(!track.live_progress().unwrap().3);
+    }
+
+    #[test]
+    fn active_failure_notice_takes_precedence_over_an_earlier_stop_notice() {
+        let track = LiveSpeakerTrack::from_single(
+            fixture(0),
+            Some(5_000),
+            "Speaker labels stopped — earlier labels kept".into(),
+        );
+        let job = "take-segmented-track";
+        let notice = Some((
+            job.to_owned(),
+            "Speaker labels unavailable — no speaker model selected. Plain transcription continues.".into(),
+        ));
+        assert_eq!(
+            segmented_speaker_caption(&notice, job, &track).as_deref(),
+            Some("Speaker labels unavailable — no speaker model selected. Plain transcription continues.")
+        );
+        assert_eq!(
+            segmented_speaker_caption(&None, job, &track).as_deref(),
+            Some("Speaker labels stopped — earlier labels kept")
+        );
     }
 }
 

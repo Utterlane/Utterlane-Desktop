@@ -130,7 +130,13 @@ fn stop_stays_available_if_start_becomes_unavailable_during_capture() {
     assert!(!s.record_enabled());
     s.can_stop = true; // The input can be released before its first confirmed frame.
     assert!(s.record_enabled());
-    assert!(!s.mode_enabled());
+    assert!(s.live_switch_block_reason("Meeting").is_none());
+    assert!(
+        s.live_switch_block_reason("Lecture")
+            .is_some_and(|reason| reason.contains("Stop recording first"))
+    );
+    s.mode = "Lecture".into();
+    assert!(s.live_switch_block_reason("Dictation").is_some());
 }
 
 #[test]

@@ -214,6 +214,9 @@ pub struct Snapshot {
     pub estimate_deadline: Option<Instant>,
     pub keyboard_wanted: bool,
     pub keyboard_serial: u64,
+    /// The first HUD Cancel recording click is armed for a second deliberate
+    /// click within the shared two-second window.
+    pub cancel_armed: bool,
     /// Monotonic explicit-show counter. The GNOME Shell chrome actor raises itself
     /// above its siblings whenever this changes; other renderers may ignore it.
     pub raise: u64,
@@ -249,6 +252,7 @@ impl Default for Snapshot {
             estimate_deadline: None,
             keyboard_wanted: false,
             keyboard_serial: 0,
+            cancel_armed: false,
             raise: 0,
         }
     }
@@ -293,6 +297,9 @@ pub struct View {
 pub enum Command {
     Record,
     Stop,
+    CancelRecording,
+    CancelRecordingDisarm,
+    Mode(u8),
     Recents,
     Settings,
     Restore,
@@ -653,6 +660,7 @@ impl Endpoint {
         let keyboard_wanted = self.state.keyboard_wanted;
         let current_epoch = self.state.epoch;
         let capture = self.state.capture;
+        let mode = self.state.mode.clone();
         let visible = self.state.visible;
         let attached = self.attached();
         let s = self.session(sender, token, now)?;
@@ -676,6 +684,31 @@ impl Endpoint {
             _ if epoch != current_epoch => Receipt::Stale,
             Command::Record if capture != Capture::Idle => Receipt::Unavailable,
             Command::Stop if !matches!(capture, Capture::Recording | Capture::StopTail) => {
+                Receipt::Unavailable
+            }
+            Command::CancelRecording
+                if !matches!(
+                    capture,
+                    Capture::Starting | Capture::Recording | Capture::StopTail
+                ) =>
+            {
+                Receipt::Unavailable
+            }
+            Command::Mode(index)
+                if hud_core::live_modes::MODES
+                    .get(index as usize)
+                    .is_none_or(|target| {
+                        hud_core::live_modes::switch_block_reason(
+                            &mode,
+                            target,
+                            matches!(
+                                capture,
+                                Capture::Starting | Capture::Recording | Capture::StopTail
+                            ),
+                        )
+                        .is_some()
+                    }) =>
+            {
                 Receipt::Unavailable
             }
             _ if !visible || !attached => Receipt::Unavailable,

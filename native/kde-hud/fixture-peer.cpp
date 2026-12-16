@@ -22,7 +22,7 @@ public:
                   {"epoch", qulonglong(1)}, {"mode", "Dictation"}, {"visible", true}, {"collapse", true},
                   {"theme", "light"}, {"scale", uint(100)}, {"capture", "idle"}, {"status", "Synthetic fixture · Ready"},
                   {"elapsed", uint(0)}, {"progressKind", "unavailable"}, {"keyboardWanted", false},
-                  {"keyboardSerial", qulonglong(0)}};
+                  {"keyboardSerial", qulonglong(0)}, {"cancelArmed", false}};
     }
 
     bool checkWire() const {
@@ -223,15 +223,41 @@ private:
             update({{"keyboardWanted", false}, {"keyboardSerial", serial + 1}});
             return "accepted";
         }
+        if (opcode == "CancelRecordingDisarm") {
+            if (state_.value("cancelArmed").toBool()) {
+                update({{"cancelArmed", false}, {"warning", QString()}});
+            }
+            return "accepted";
+        }
         if (epoch != state_.value("epoch").toULongLong() || !state_.value("visible").toBool())
             return "stale";
         const auto stage = state_.value("capture").toString();
-        if (opcode == "Record" && stage == "idle") {
+        if (opcode == "CancelRecording"
+            && (stage == "starting" || stage == "recording" || stage == "stop_tail")) {
+            if (!state_.value("cancelArmed").toBool()) {
+                update({{"cancelArmed", true}, {"warning", QStringLiteral("Click again to cancel recording within 2 s")}});
+            } else {
+                update({{"cancelArmed", false}, {"warning", QString()}, {"capture", "idle"},
+                        {"epoch", epoch + 1}, {"status", "Synthetic fixture · Cancelled"}, {"progressKind", "unavailable"}});
+            }
+            return "accepted";
+        } else if (opcode == "Mode" && wire::has<int>(args, "index")) {
+            static const QStringList modes{"Dictation", "Notes", "Meeting", "Lecture", "Agentic"};
+            const int index = args.value("index").toInt();
+            if (index < 0 || index >= modes.size())
+                return "unavailable";
+            const bool capturing = stage == "starting" || stage == "recording" || stage == "stop_tail";
+            const auto current = state_.value("mode").toString();
+            if (capturing && (current == "Lecture" || modes[index] == "Lecture"))
+                return "unavailable";
+            update({{"mode", modes[index]}});
+            return "accepted";
+        } else if (opcode == "Record" && stage == "idle") {
             state_.remove("eta");
             state_.remove("fraction");
             update({{"capture", "recording"}, {"epoch", epoch + 1}, {"generation", state_.value("generation").toULongLong() + 1},
                     {"status", "Synthetic fixture · Recording"}, {"caption", "Synthetic input. No microphone is connected."},
-                    {"progressKind", "unavailable"}, {"elapsed", uint(3)}});
+                    {"progressKind", "unavailable"}, {"elapsed", uint(3)}, {"cancelArmed", false}});
         } else if (opcode == "Stop" && (stage == "recording" || stage == "stop_tail")) {
             if (stage == "stop_tail")
                 return "accepted";
