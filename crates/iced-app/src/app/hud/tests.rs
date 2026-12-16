@@ -209,6 +209,53 @@ fn another_interruption_keeps_the_older_alert_and_updates_its_recovery_status() 
 }
 
 #[test]
+fn capture_interruption_renders_both_surfaces_and_routes_review_to_the_recovered_take() {
+    use crate::app::{Request, Runtime};
+    use std::sync::mpsc;
+    use utterlane_controller::service::{CaptureFailure, CaptureInterruption, CapturePreservation};
+    let blocked = tempfile::NamedTempFile::new().unwrap();
+    let (mut app, _unexecuted) = App::boot(&crate::launch::Options {
+        root: Some(blocked.path().to_owned()), tray: false, shortcuts: false,
+        startup: false, help: false,
+    });
+    app.workspace.notice.clear();
+    let (tx, requests) = mpsc::channel();
+    let (_, updates) = mpsc::channel();
+    let (_, intents) = mpsc::channel();
+    app.runtime = Some(Runtime { tx, updates, intents, registration: None, platform: None, worker: None });
+    let _ = app.service_event(crate::app::Update::CaptureInterrupted(CaptureInterruption {
+        generation: 7,
+        cause: CaptureFailure::AudioConsumer,
+        preservation: CapturePreservation::Audio { id: "take-7".into(), duration: "0:25.000".into() },
+        started: true,
+    }));
+    for words in [
+        crate::surfaces::surface_words(view(&app)),
+        crate::surfaces::surface_words(crate::surfaces::main_body(&app, iced::widget::space().into())),
+    ] {
+        assert!(words.iter().any(|text| text.contains("Recording stopped.")), "{words:?}");
+        assert!(words.iter().any(|text| text.contains("Check available storage before retrying.")), "{words:?}");
+        assert!(words.iter().any(|text| text.contains("0:25.000 of audio is available in Recovery.")), "{words:?}");
+        assert!(words.iter().any(|text| text == "Review recording"), "{words:?}");
+        assert!(words.iter().any(|text| text == "Dismiss"), "{words:?}");
+    }
+    let _ = app.update_message(Message::ReviewCaptureInterruption { generation: 6, from_hud: false });
+    assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)), "a stale action must not open recovery");
+    let _ = app.update_message(Message::ReviewCaptureInterruption { generation: 7, from_hud: false });
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(Request::ReviewInterrupted(id)) if id == "take-7"
+    ));
+    let _ = app.service_event(crate::app::Update::CaptureRouteLost);
+    app.workspace.active = true;
+    let words = crate::surfaces::surface_words(view(&app));
+    assert!(
+        words.iter().any(|text| text == "One audio source stopped. Recording continues on another selected source."),
+        "{words:?}"
+    );
+}
+
+#[test]
 fn legacy_animation_preference_cannot_disable_the_hud_morph() {
     let data = tempfile::tempdir().unwrap();
     std::fs::write(
