@@ -680,10 +680,12 @@ peer.destroy();
 assert.equal(busCalls.filter(([method]) => method === 'Close').length, 1);
 
 const actor = () => ({
-    visible: false,
+    visible: false, text: '', x: 0, y: 0, width: 0, height: 0,
     hide() { this.visible = false; },
     show() { this.visible = true; },
-    set_scale() {}, set_position() {}, set_size() {}, set_text() {}, set_label() {},
+    set_scale() {}, set_position(x, y) { this.x = x; this.y = y; },
+    set_size(w, h) { this.width = w; this.height = h; },
+    set_text(text) { this.text = text; }, set_label(label) { this.label = label; },
     queue_repaint() {}, get_child() { return null; },
 });
 const hudRoot = actor();
@@ -710,8 +712,8 @@ const layout = Object.assign(Object.create(Hud.prototype), {
     sizes: {compact: {w: 400, h: 40}, lecture: {w: 540, h: 40}},
     root: hudRoot, panel: actor(), dot: actor(), dotGlyph: actor(), grip: actor(), record: actor(),
     keyboardButton: actor(), meter: actor(), status: actor(), actions: Array.from({length: 4}, actor),
-    detail: actor(), caption: actor(), speaker: actor(), warning: actor(), scaleMenu: actor(), edges: new Map(),
-    ownsFocus: () => false, report() {},
+    detail: actor(), progressReason: actor(), caption: actor(), speaker: actor(), warning: actor(),
+    scaleMenu: actor(), edges: new Map(), ownsFocus: () => false, report() {},
 });
 globalThis.display = {get_monitor_in_fullscreen: () => false};
 globalThis.top_window_group = popupGroup;
@@ -733,6 +735,15 @@ assert.deepEqual(chromeChildren, [hudRoot, otherChrome, popupGroup, modalGroup],
 popupGroup.get_parent = () => null;
 layout.present({...layout.state, raise: 2}, null);
 assert.deepEqual(chromeChildren, [hudRoot, otherChrome, popupGroup, modalGroup], 'without a shared popup boundary, keep the current order');
+const reason = 'Reprocessing audio: live segments could not be joined reliably.';
+layout.present({...layout.state, capture: 'idle', progressKind: 'measured', fraction: 0.5, eta: 12,
+    progressTitle: 'Reprocessing audio', progressReason: reason, replay: true, status: 'Working'}, null);
+assert.equal(layout.status.text, 'Reprocessing audio');
+assert.equal(layout.detail.text, '50% · ≈ 12s left');
+assert.equal(layout.progressReason.text, reason);
+assert.equal(layout.progressReason.visible, true);
+assert.equal(layout.status.y, 7, 'replay reason keeps a separate status row inside the control bar');
+assert.ok(layout.progressReason.y > layout.status.y, 'reason wraps below the control row rather than overlapping the bar');
 delete globalThis.top_window_group;
 delete globalThis.display;
 hooks.deregister();

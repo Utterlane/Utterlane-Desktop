@@ -326,7 +326,8 @@ mod button_tests {
     fn finishing_card_paints_a_measured_track_in_both_themes() {
         for dark in [false, true] {
             let theme = crate::workspace::theme(dark);
-            let size = Size::new(420., 74.);
+            // The replay reason wraps above the track, so the card needs room for both rows.
+            let size = Size::new(420., 120.);
             let render = |fraction: f64| {
                 let mut element = finishing_progress_card(crate::app::hud::FinishingDisplay {
                     fraction: Some(fraction), title: "Reprocessing audio", reason: Some("Reprocessing audio: live segments could not be joined reliably."),
@@ -348,16 +349,16 @@ mod button_tests {
                     mouse::Cursor::Unavailable,
                     &Rectangle::with_size(size),
                 );
-                renderer.screenshot(Size::new(420, 74), 1., Color::WHITE)
+                renderer.screenshot(Size::new(420, 120), 1., Color::WHITE)
             };
             let empty = render(0.0);
             let half = render(0.5);
             // The label row is readable at the top, and the measured fill reaches the middle.
-            let ink = |pixels: &[u8], y: usize| {
-                (2..68).any(|x| pixels[(y * 420 + x) * 4] != 255)
-            };
-            assert!(ink(&half, 14), "label ink in dark = {dark}");
-            let filled = (30..70).any(|y| {
+            let ink = (0..40).any(|y| {
+                (4..416).any(|x| half[(y * 420 + x) * 4] != 255)
+            });
+            assert!(ink, "label ink in dark = {dark}");
+            let filled = (45..118).any(|y| {
                 (40..180).any(|x| half[(y * 420 + x) * 4] != empty[(y * 420 + x) * 4])
             });
             assert!(filled, "measured fill in dark = {dark}");
