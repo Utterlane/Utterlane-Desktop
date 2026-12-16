@@ -1,6 +1,6 @@
 //! A saved-audio pass has its own measurement origin. A discarded attempt cannot contribute work or throughput to the new bar.
 
-use super::{RateEstimate, frames_to_seconds};
+use super::{RateEstimate, estimate_expired, estimate_expiry, frames_to_seconds};
 use std::time::{Duration, Instant};
 
 /// Why the finalizer selected the saved-audio pass. Only the decision point can distinguish an unsafe seam from missing evidence.
@@ -121,6 +121,7 @@ pub struct SpeechPassProgress {
     fraction: f64,
     rate: Option<RateEstimate>,
     last_sample: Option<(f64, Instant)>,
+    last_measurement: Option<Instant>,
 }
 
 impl SpeechPassProgress {
@@ -134,7 +135,14 @@ impl SpeechPassProgress {
                 .filter(|rate| rate.is_finite() && *rate > 0.0)
                 .map(RateEstimate::new),
             last_sample: None,
+            last_measurement: None,
         }
+    }
+
+    pub fn new_at(pass: SavedSpeechPass, at: Instant) -> Self {
+        let mut progress = Self::new(pass);
+        progress.last_measurement = Some(at);
+        progress
     }
 
     /// Decoder work can be reported in input frames or native slices. Use the share of the actual pass, not an assumed source-frame count.
@@ -143,11 +151,14 @@ impl SpeechPassProgress {
             return;
         }
         let fraction = completed as f64 / total as f64;
-        if fraction <= self.fraction || self.last_sample.is_some_and(|(_, previous)| at < previous)
+        if fraction <= self.fraction
+            || self.last_sample.is_some_and(|(_, previous)| at < previous)
+            || self.last_measurement.is_some_and(|previous| at < previous)
         {
             return;
         }
         self.fraction = fraction;
+        self.last_measurement = Some(at);
         let (previous, started) = *self.last_sample.get_or_insert((fraction, at));
         let elapsed = at.duration_since(started);
         if elapsed < Duration::from_millis(100) || self.input_seconds == 0.0 {
@@ -162,24 +173,51 @@ impl SpeechPassProgress {
         self.last_sample = Some((fraction, at));
     }
 
-    pub fn projection(&self) -> SpeechPassProjection {
-        let remaining = if self.fraction == 1.0 {
-            Some(Duration::ZERO)
+    fn remaining_estimate(&self) -> Option<Duration> {
+        if self.fraction == 1.0 {
+            return Some(Duration::ZERO);
+        }
+        self.rate
+            .filter(|_| self.input_seconds > 0.0)
+            .and_then(|rate| {
+                Duration::try_from_secs_f64(
+                    self.input_seconds * (1.0 - self.fraction) / rate.audio_per_wall(),
+                )
+                .ok()
+            })
+    }
+
+    pub fn estimate_unavailable_at(&self, now: Instant) -> bool {
+        self.fraction < 1.0
+            && self.remaining_estimate().is_some()
+            && self
+                .last_measurement
+                .is_some_and(|at| estimate_expired(at, now))
+    }
+
+    /// The next monotone wake that can change this healthy estimate to unavailable, if a rate-based estimate is pending.
+    pub fn stale_at(&self) -> Option<Instant> {
+        (self.fraction < 1.0 && self.remaining_estimate().is_some())
+            .then_some(self.last_measurement)
+            .flatten()
+            .and_then(estimate_expiry)
+    }
+
+    pub fn projection_at(&self, now: Instant) -> SpeechPassProjection {
+        let remaining = if self.estimate_unavailable_at(now) {
+            None
         } else {
-            self.rate
-                .filter(|_| self.input_seconds > 0.0)
-                .and_then(|rate| {
-                    Duration::try_from_secs_f64(
-                        self.input_seconds * (1.0 - self.fraction) / rate.audio_per_wall(),
-                    )
-                    .ok()
-                })
+            self.remaining_estimate()
         };
         SpeechPassProjection {
             kind: self.kind,
             fraction: self.fraction,
             remaining,
         }
+    }
+
+    pub fn projection(&self) -> SpeechPassProjection {
+        self.projection_at(Instant::now())
     }
 }
 
@@ -254,6 +292,98 @@ mod tests {
         assert_eq!(initial.projection().remaining, Some(Duration::ZERO));
         initial.observe(1, 4, now + Duration::from_secs(16));
         assert_eq!(initial.projection().fraction, 1.0);
+    }
+
+    #[test]
+    fn a_stale_suffix_estimate_becomes_unavailable_at_the_boundary_and_a_fresh_observation_restores_it() {
+        let start = Instant::now();
+        let mut tail = SpeechPassProgress::new_at(
+            SavedSpeechPass {
+                kind: SpeechPassKind::Remainder,
+                frames: 1_000,
+                sample_rate: 100,
+                measured_audio_per_wall: Some(2.0),
+            },
+            start,
+        );
+        assert_eq!(tail.projection_at(start).remaining, Some(Duration::from_secs(5)));
+        assert_eq!(
+            tail.stale_at(),
+            Some(start + crate::finalization::ESTIMATE_STALE_AFTER)
+        );
+        for age in [0, 1, 4] {
+            let at = start + Duration::from_secs(age);
+            assert_eq!(
+                tail.projection_at(at).remaining,
+                Some(Duration::from_secs(5))
+            );
+        }
+        tail.observe(1, 4, start + Duration::from_secs(1));
+        assert_eq!(
+            tail.projection_at(start + Duration::from_secs(1)).remaining,
+            Some(Duration::from_millis(3750))
+        );
+        assert!(!tail.estimate_unavailable_at(
+            start + Duration::from_secs(6) - Duration::from_nanos(1)
+        ));
+        assert!(!tail.estimate_unavailable_at(start + Duration::from_secs(4)));
+        assert!(tail.estimate_unavailable_at(start + Duration::from_secs(6)));
+        assert_eq!(tail.projection_at(start + Duration::from_secs(6)).remaining, None);
+        assert_eq!(tail.projection_at(start + Duration::from_secs(60)).remaining, None);
+
+        // Fresh advancing work restores the measured estimate immediately.
+        let fresh = start + Duration::from_secs(7);
+        tail.observe(2, 4, fresh);
+        assert!(!tail.estimate_unavailable_at(fresh));
+        assert!(tail.projection_at(fresh).remaining.is_some());
+        assert_eq!(
+            tail.stale_at(),
+            Some(fresh + crate::finalization::ESTIMATE_STALE_AFTER)
+        );
+        assert!(!tail.estimate_unavailable_at(
+            fresh + crate::finalization::ESTIMATE_STALE_AFTER - Duration::from_nanos(1)
+        ));
+        assert!(tail.estimate_unavailable_at(
+            fresh + crate::finalization::ESTIMATE_STALE_AFTER
+        ));
+
+        // Healthy observations more frequent than the window keep the estimate fresh indefinitely.
+        let mut healthy = fresh;
+        tail.observe(3, 8, healthy + Duration::from_secs(4));
+        healthy += Duration::from_secs(4);
+        assert!(!tail.estimate_unavailable_at(healthy));
+        tail.observe(5, 8, healthy + Duration::from_secs(4));
+        healthy += Duration::from_secs(4);
+        assert!(!tail.estimate_unavailable_at(healthy));
+
+        // Duplicate/non-advancing work does not hide an expired estimate.
+        let duplicate = healthy + Duration::from_secs(6);
+        tail.observe(5, 8, duplicate);
+        assert!(tail.estimate_unavailable_at(duplicate));
+        tail.observe(0, 0, duplicate);
+        assert!(tail.estimate_unavailable_at(duplicate));
+
+        // A new attempt with a fresh origin restores the estimate too.
+        let replay = duplicate + Duration::from_secs(1);
+        let restored = SpeechPassProgress::new_at(
+            SavedSpeechPass {
+                kind: SpeechPassKind::RemainderFailed,
+                frames: 1_000,
+                sample_rate: 100,
+                measured_audio_per_wall: None,
+            },
+            replay,
+        );
+        assert!(!restored.estimate_unavailable_at(replay));
+        assert_eq!(restored.projection_at(replay).remaining, None);
+        assert_eq!(restored.stale_at(), None, "no rate-based estimate to expire");
+
+        // Confirmed completion is never stale.
+        let finished = healthy + Duration::from_secs(8);
+        tail.observe(8, 8, finished);
+        assert!(!tail.estimate_unavailable_at(finished + Duration::from_secs(30)));
+        assert_eq!(tail.projection_at(finished + Duration::from_secs(30)).remaining, Some(Duration::ZERO));
+        assert_eq!(tail.stale_at(), None);
     }
 
     #[test]

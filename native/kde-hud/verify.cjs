@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { resolve } = require("node:path");
 const { test } = require("node:test");
 const hud = require("./view-state.js");
 
@@ -81,4 +83,13 @@ test("all eight handles hold their opposite edges inside a negative-origin work 
     }
     assert.deepEqual(hud.resizeBar(bar, bounds, "se", 500, 500, 260, 40),
         { x: -340, y: 30, width: 340, height: 90 });
+});
+
+test("the wire and QML admit the explicit stale estimate state and stop its stripe phase", () => {
+    const wire = readFileSync(resolve(__dirname, "wire.h"), "utf8");
+    const qml = readFileSync(resolve(__dirname, "HudView.qml"), "utf8");
+    assert.ok(wire.includes('"unavailable", "estimating", "measured", "finishing", "stale"'));
+    assert.ok(wire.includes('QObject::tr("Estimate unavailable")'));
+    assert.ok(qml.includes("progress.stale"));
+    assert.ok(qml.includes('qsTr("Estimate unavailable")'));
 });

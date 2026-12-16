@@ -63,7 +63,7 @@ inline std::optional<QVariantMap> snapshot(const QVariantMap &map) {
     if (map.size() > 30 || !has<QString>(map, "instance") || !opaque(instance) ||
         !text(map, "capture", 16) || !QStringList{"unavailable", "idle", "starting", "recording", "stop_tail"}.contains(capture) ||
         !text(map, "theme", 5) || (theme != "light" && theme != "dark") ||
-        !text(map, "progressKind", 16) || !QStringList{"unavailable", "estimating", "measured", "finishing"}.contains(kind) ||
+        !text(map, "progressKind", 16) || !QStringList{"unavailable", "estimating", "measured", "finishing", "stale"}.contains(kind) ||
         !has<uint>(map, "elapsed") || !has<uint>(map, "scale") || !scales.contains(scale) ||
         !text(map, "mode", 32) || !text(map, "status", 160) || !text(map, "recognition", 32, true) ||
         !text(map, "caption", 512, true) || !text(map, "speaker", 512, true) || !text(map, "warning", 512, true) ||
@@ -96,6 +96,11 @@ inline std::optional<QVariantMap> snapshot(const QVariantMap &map) {
         if (kind == "finishing") {
             bar.insert("fraction", 1.0);
             bar.insert("etaLabel", QObject::tr("Finishing…"));
+        } else if (kind == "stale") {
+            if (map.contains("fraction"))
+                bar.insert("fraction", progress);
+            bar.insert("stale", true);
+            bar.insert("etaLabel", QObject::tr("Estimate unavailable"));
         } else {
             if (map.contains("fraction"))
                 bar.insert("fraction", progress);

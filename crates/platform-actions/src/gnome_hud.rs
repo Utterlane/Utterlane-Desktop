@@ -208,6 +208,10 @@ pub struct Snapshot {
     pub replay: bool,
     pub fraction: Option<f64>,
     pub eta: Option<u32>,
+    /// The shared tracker replaced a stale remaining estimate with the explicit unavailable state.
+    pub estimate_unavailable: bool,
+    /// Local monotone deadline for the render worker to stop stripe frames; never serialized on the wire.
+    pub estimate_deadline: Option<Instant>,
     pub keyboard_wanted: bool,
     pub keyboard_serial: u64,
     /// Monotonic explicit-show counter. The GNOME Shell chrome actor raises itself
@@ -241,6 +245,8 @@ impl Default for Snapshot {
             replay: false,
             fraction: None,
             eta: None,
+            estimate_unavailable: false,
+            estimate_deadline: None,
             keyboard_wanted: false,
             keyboard_serial: 0,
             raise: 0,

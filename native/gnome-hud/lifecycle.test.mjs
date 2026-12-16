@@ -744,6 +744,12 @@ assert.equal(layout.progressReason.text, reason);
 assert.equal(layout.progressReason.visible, true);
 assert.equal(layout.status.y, 7, 'replay reason keeps a separate status row inside the control bar');
 assert.ok(layout.progressReason.y > layout.status.y, 'reason wraps below the control row rather than overlapping the bar');
+layout.present({...layout.state, capture: 'idle', progressKind: 'stale', fraction: 0.5,
+    eta: undefined, progressTitle: 'Transcribing', progressReason: undefined, replay: false,
+    status: 'Working'}, null);
+assert.equal(layout.status.text, 'Transcribing');
+assert.ok(layout.detail.text.startsWith('50%'), layout.detail.text);
+assert.ok(layout.detail.text.includes('Estimate unavailable'), layout.detail.text);
 delete globalThis.top_window_group;
 delete globalThis.display;
 hooks.deregister();

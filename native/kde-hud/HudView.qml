@@ -367,7 +367,7 @@ FocusScope {
                             ctx.lineWidth = 3 * hud.unit;
                             ctx.beginPath();
                             const pitch = 9 * hud.unit;
-                            const phase = (drawFrame?.stripePhase ?? 0) * pitch;
+                            const phase = (progress.stale === true ? 0 : (drawFrame?.stripePhase ?? 0)) * pitch;
                             for (let x = phase - pitch; x < fill + height; x += pitch) {
                                 ctx.moveTo(x, 0);
                                 ctx.lineTo(x - height, height);
@@ -477,7 +477,8 @@ FocusScope {
                 text: {
                     if (!hud.finishing)
                         return "";
-                    const eta = hud.progress.etaLabel ?? qsTr("Time unavailable");
+                    const eta = hud.progress.etaLabel ?? (hud.progress.stale === true
+                        ? qsTr("Estimate unavailable") : qsTr("Time unavailable"));
                     const fraction = hud.progress.fraction;
                     if (fraction == null)
                         return eta;

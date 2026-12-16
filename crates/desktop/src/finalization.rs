@@ -15,6 +15,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// A frozen estimate becomes unavailable after this monotone wall-clock interval without a usable, advancing decoder observation.
+pub const ESTIMATE_STALE_AFTER: Duration = Duration::from_secs(5);
+
+/// Single monotone expiry rule shared by every decoder estimate surface. The boundary is inclusive; an earlier or equal observation clock is fresh.
+pub fn estimate_expired(observed: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(observed) >= ESTIMATE_STALE_AFTER
+}
+
+/// The one-shot monotone deadline at which an observation becomes stale.
+pub fn estimate_expiry(observed: Instant) -> Option<Instant> {
+    observed.checked_add(ESTIMATE_STALE_AFTER)
+}
+
 #[path = "finalization/speech_pass.rs"]
 mod speech_pass;
 pub use speech_pass::{
@@ -224,6 +237,7 @@ pub struct FinishingProgress {
     final_speakers: Option<Stage>,
     last_final_asr: Option<(u64, Instant)>,
     last_final_speakers: Option<(u64, Instant)>,
+    last_measurement: Option<Instant>,
     last_fraction: Cell<f64>,
 }
 
@@ -247,8 +261,15 @@ impl FinishingProgress {
                 .map(Stage::from_plan),
             last_final_asr: None,
             last_final_speakers: None,
+            last_measurement: None,
             last_fraction: Cell::new(0.0),
         }
+    }
+
+    pub fn new_at(plan: FinishingPlan, at: Instant) -> Self {
+        let mut progress = Self::new(plan);
+        progress.last_measurement = Some(at);
+        progress
     }
 
     /// True when at least one stage has work. An empty plan is a take that needs no estimate.
@@ -307,6 +328,11 @@ impl FinishingProgress {
         }
     }
 
+    pub fn reset_final_asr_at(&mut self, total_frames: u64, at: Instant) {
+        self.reset_final_asr(total_frames);
+        self.last_measurement = Some(at);
+    }
+
     pub fn observe_final_asr(&mut self, completed_frames: u64, total_frames: u64, at: Instant) {
         let Some(stage) = &mut self.final_asr else {
             return;
@@ -327,8 +353,12 @@ impl FinishingProgress {
                 .rate
                 .observe_frames(completed_frames - previous, self.sample_rate, elapsed);
         }
+        let before = stage.completed;
         self.last_final_asr = Some((completed_frames, at));
         stage.observe(frames_to_seconds(completed_frames, self.sample_rate));
+        if stage.completed > before && completed_frames > 0 && total_frames > 0 {
+            self.last_measurement = Some(at);
+        }
     }
 
     pub fn finish_final_asr(&mut self) {
@@ -383,6 +413,32 @@ impl FinishingProgress {
         self.finish_live();
         self.finish_final_asr();
         self.finish_final_speakers();
+    }
+
+    fn decoder_pending(&self) -> bool {
+        match &self.final_asr {
+            Some(stage) => stage.remaining_audio() > 0.0,
+            None => self.live_asr.remaining_audio() > 0.0,
+        }
+    }
+
+    pub fn estimate_unavailable_at(&self, now: Instant) -> bool {
+        self.decoder_pending()
+            && self
+                .last_measurement
+                .is_some_and(|at| estimate_expired(at, now))
+    }
+
+    /// The next monotone wake that can change this healthy estimate to unavailable, if a decoder is pending.
+    pub fn stale_at(&self) -> Option<Instant> {
+        self.decoder_pending()
+            .then_some(self.last_measurement)
+            .flatten()
+            .and_then(estimate_expiry)
+    }
+
+    pub fn remaining_at(&self, now: Instant) -> Option<Duration> {
+        (!self.estimate_unavailable_at(now)).then(|| self.projection().remaining)
     }
 
     /// Current projection. The returned fraction is monotone for the lifetime of this tracker.
@@ -524,6 +580,125 @@ mod tests {
             FinishingProgress::new(with_finals).projection().remaining,
             seconds(25.0)
         );
+    }
+
+    #[test]
+    fn the_expiry_boundary_is_inclusive_and_one_nanosecond_earlier_stays_fresh() {
+        let start = Instant::now();
+        assert!(!estimate_expired(start, start));
+        assert!(!estimate_expired(
+            start,
+            start + ESTIMATE_STALE_AFTER - Duration::from_nanos(1)
+        ));
+        assert!(estimate_expired(start, start + ESTIMATE_STALE_AFTER));
+        assert_eq!(
+            estimate_expiry(start),
+            Some(start + ESTIMATE_STALE_AFTER)
+        );
+        // A backwards/earlier clock never invents expiry.
+        assert!(!estimate_expired(start, start - Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_stale_decoder_estimate_becomes_unavailable_and_a_fresh_observation_restores_it() {
+        let start = Instant::now();
+        let mut progress = FinishingProgress::new_at(
+            plan(
+                StagePlan::from_seconds(10.0, 10.0, 1.0),
+                None,
+                Some(StagePlan::from_seconds(10.0, 0.0, 2.0)),
+                None,
+            ),
+            start,
+        );
+        assert_eq!(progress.remaining_at(start), Some(seconds(5.0)));
+        assert_eq!(
+            progress.stale_at(),
+            Some(start + ESTIMATE_STALE_AFTER)
+        );
+        for age in [Duration::ZERO, Duration::from_secs(1), Duration::from_secs(4)] {
+            let at = start + age;
+            assert!(!progress.estimate_unavailable_at(at));
+            assert_eq!(progress.remaining_at(at), Some(seconds(5.0)));
+        }
+        assert!(!progress.estimate_unavailable_at(
+            start + ESTIMATE_STALE_AFTER - Duration::from_nanos(1)
+        ));
+        assert!(progress.estimate_unavailable_at(start + ESTIMATE_STALE_AFTER));
+        assert_eq!(progress.remaining_at(start + ESTIMATE_STALE_AFTER), None);
+
+        let fresh = start + Duration::from_secs(7);
+        progress.observe_final_asr(32_000, 160_000, fresh);
+        assert!(!progress.estimate_unavailable_at(fresh));
+        assert!(progress.remaining_at(fresh).is_some());
+        assert_eq!(
+            progress.stale_at(),
+            Some(fresh + ESTIMATE_STALE_AFTER)
+        );
+        // A long healthy stream of observations keeps the estimate fresh indefinitely.
+        let mut observed = fresh;
+        progress.observe_final_asr(64_000, 160_000, observed + Duration::from_secs(4));
+        observed += Duration::from_secs(4);
+        assert!(!progress.estimate_unavailable_at(observed));
+        progress.observe_final_asr(96_000, 160_000, observed + Duration::from_secs(4));
+        observed += Duration::from_secs(4);
+        assert!(!progress.estimate_unavailable_at(observed));
+        assert!(!progress.estimate_unavailable_at(
+            observed + ESTIMATE_STALE_AFTER - Duration::from_nanos(1)
+        ));
+        assert!(progress.estimate_unavailable_at(observed + ESTIMATE_STALE_AFTER));
+
+        let fresh = observed + Duration::from_secs(6);
+        progress.observe_final_asr(128_000, 160_000, fresh);
+        assert!(!progress.estimate_unavailable_at(fresh));
+        assert!(progress.remaining_at(fresh).is_some());
+        assert!(!progress.estimate_unavailable_at(
+            fresh + ESTIMATE_STALE_AFTER - Duration::from_nanos(1)
+        ));
+        assert!(progress.estimate_unavailable_at(fresh + ESTIMATE_STALE_AFTER));
+
+        // A non-advancing observation and an incomplete/non-positional report do not refresh an expired estimate.
+        let duplicate = fresh + ESTIMATE_STALE_AFTER + Duration::from_secs(1);
+        progress.observe_final_asr(128_000, 160_000, duplicate);
+        assert!(progress.estimate_unavailable_at(duplicate));
+        progress.observe_final_asr(0, 0, duplicate);
+        assert!(progress.estimate_unavailable_at(duplicate));
+
+        // A reset starts a fresh measurement origin and immediately restores the estimate.
+        let reset = duplicate + Duration::from_secs(1);
+        progress.reset_final_asr_at(160_000, reset);
+        assert!(!progress.estimate_unavailable_at(reset));
+        assert!(progress.remaining_at(reset).is_some());
+        assert_eq!(progress.stale_at(), Some(reset + ESTIMATE_STALE_AFTER));
+        // Confirmed completion is never unavailable even long after the last observation.
+        progress.finish_final_asr();
+        assert!(!progress.estimate_unavailable_at(reset + Duration::from_secs(300)));
+        assert_eq!(progress.stale_at(), None);
+    }
+
+    #[test]
+    fn a_completed_or_non_decoder_plan_is_never_marked_stale() {
+        let start = Instant::now();
+        let complete = FinishingProgress::new_at(
+            plan(
+                StagePlan::from_seconds(10.0, 10.0, 1.0),
+                None,
+                Some(StagePlan::from_seconds(10.0, 10.0, 2.0)),
+                None,
+            ),
+            start,
+        );
+        assert!(!complete.estimate_unavailable_at(start + ESTIMATE_STALE_AFTER * 10));
+        let speaker_only = FinishingProgress::new_at(
+            plan(
+                StagePlan::from_seconds(10.0, 10.0, 1.0),
+                None,
+                None,
+                Some(StagePlan::from_seconds(10.0, 0.0, 1.0)),
+            ),
+            start,
+        );
+        assert!(!speaker_only.estimate_unavailable_at(start + ESTIMATE_STALE_AFTER * 10));
     }
 
     #[test]

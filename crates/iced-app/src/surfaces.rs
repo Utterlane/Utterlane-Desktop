@@ -352,6 +352,22 @@ mod button_tests {
         }
     }
 
+    #[test]
+    fn stale_finishing_card_presents_estimate_unavailable_with_the_measured_percentage() {
+        let card = finishing_progress_card(crate::app::hud::FinishingDisplay {
+            fraction: Some(0.47),
+            title: "Transcribing",
+            reason: None,
+            replay: false,
+            measurement: "Estimate unavailable".into(),
+            estimate_unavailable: true,
+        });
+        let words = surface_words(card);
+        assert!(words.iter().any(|word| word == "Estimate unavailable"), "{words:?}");
+        assert!(words.iter().any(|word| word == "47%"), "{words:?}");
+        assert!(words.iter().all(|word| !word.starts_with('≈') && word != "No ETA"), "{words:?}");
+    }
+
     /// The workspace progress card must paint the measured fill and readable labels in both
     /// schemes. A half-full track has ink in the left half and track surface on the right.
     #[test]
@@ -363,7 +379,7 @@ mod button_tests {
             let render = |fraction: f64| {
                 let mut element = finishing_progress_card(crate::app::hud::FinishingDisplay {
                     fraction: Some(fraction), title: "Reprocessing audio", reason: Some("Reprocessing audio: live segments could not be joined reliably."),
-                    replay: true, measurement: "≈ 30s left".into(),
+                    replay: true, measurement: "≈ 30s left".into(), estimate_unavailable: false,
                 });
                 let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
                 let mut tree = Tree::new(element.as_widget());

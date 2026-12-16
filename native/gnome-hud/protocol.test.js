@@ -90,6 +90,15 @@ test('a new replay snapshot carries reason, color role, reset and ETA in one rev
     assert.equal(model.state.progressReason, undefined);
 });
 
+test('the renderer accepts an explicit stale estimate kind and rejects unknown kinds', () => {
+    const app = new FixtureState();
+    const model = new Presentation();
+    assert.ok(model.acceptState({...app.state, revision: app.state.revision + 1,
+        progressKind: 'stale', fraction: 0.4}));
+    assert.equal(model.acceptState({...app.state, revision: app.state.revision + 2,
+        progressKind: 'unknown-estimate'}), false);
+});
+
 test('the renderer rejects stale, future, malformed and cross-instance presentation', () => {
     const app = new FixtureState();
     const model = new Presentation();

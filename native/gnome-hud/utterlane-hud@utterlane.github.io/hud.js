@@ -259,6 +259,7 @@ export class Hud {
             this.status.set_text(finishing ? (state.progressTitle ?? 'Transcribing') :
                 `${state.mode}${recording ? ` · ${elapsed}` : ''}`);
             const eta = ({finishing: 'Finishing…', estimating: 'Estimating…',
+                stale: 'Estimate unavailable',
                 measured: state.eta === undefined ? 'Time unavailable' : `≈ ${state.eta}s left`})[state.progressKind];
             this.detail.set_text(finishing ? [percent, eta].filter(Boolean).join(' · ') : state.status);
             this.progressReason.set_text(state.progressReason ?? '');
@@ -441,7 +442,8 @@ export class Hud {
                     ctx.clip();
                     ctx.setSourceRGBA(1, 1, 1, 0.22);
                     ctx.setLineWidth(4);
-                    for (let x = -height + frame.stripePhase * 14; x < width; x += 14) {
+                    const phase = this.state.progressKind === 'stale' ? 0 : frame.stripePhase;
+                    for (let x = -height + phase * 14; x < width; x += 14) {
                         ctx.moveTo(x, height);
                         ctx.lineTo(x + height, 0);
                     }

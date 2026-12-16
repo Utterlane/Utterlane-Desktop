@@ -111,6 +111,42 @@ mod shutdown_tests {
     }
 
     #[test]
+    fn finishing_estimate_arms_one_expiry_wake_and_unavailable_state_drops_it() {
+        use utterlane_desktop::finalization::{FinishingPlan, StagePlan};
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let now = std::time::Instant::now();
+        let plan = || {
+            FinishingPlan::new(100, StagePlan::from_seconds(10.0, 10.0, 2.0))
+                .with_final_asr(Some(StagePlan::from_seconds(7.0, 0.0, 2.0)))
+        };
+        app.hud_finishing.begin_at(
+            "take-wake".into(),
+            String::new(),
+            Some(plan()),
+            now - std::time::Duration::from_secs(2),
+        );
+        assert_eq!(app.subscriptions().units(), 5, "healthy finalization arms one monotone expiry wake");
+        let fresh = app.finishing_progress_at(now).unwrap();
+        assert_eq!(fresh.measurement, "≈ 4s left");
+        assert!(!fresh.estimate_unavailable);
+
+        app.hud_finishing.begin_at(
+            "take-wake".into(),
+            String::new(),
+            Some(plan()),
+            now - std::time::Duration::from_secs(6),
+        );
+        assert_eq!(app.subscriptions().units(), 4, "stale state must not keep a timer alive");
+        let stale = app.finishing_progress_at(now).unwrap();
+        assert!(stale.estimate_unavailable);
+        assert_eq!(stale.measurement, "Estimate unavailable");
+        assert!(stale.fraction.is_some(), "measured fill survives without the countdown");
+    }
+
+    #[test]
     fn meeting_activity_and_provisional_labels_use_a_separate_live_line_in_both_themes() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
@@ -1797,6 +1833,19 @@ impl App {
             .then_some(Duration::from_millis(120))
             .or_else(|| self.hud_poll_period())
             .or_else(|| self.discard_confirmation.deadline().map(|_| Duration::from_millis(120)));
+        // Wake once at the healthy estimator's monotone expiry boundary. When the estimate is
+        // already unavailable or the take finishes, this subscription disappears.
+        let now = std::time::Instant::now();
+        let stale = self
+            .hud_finishing
+            .visible(self.workspace.can_stop)
+            .and_then(|take| take.stale_deadline(now))
+            .map(|deadline| {
+                let delay = deadline
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(1));
+                iced::time::every(delay).with(deadline).map(|_| Message::Tick)
+            });
         // Keep the copied acknowledgment transient without a blocking timer.
         // The subscription exists only while the chip is visible and clears it
         // once; the next rebuild drops the subscription.
@@ -1814,6 +1863,7 @@ impl App {
             periodic.map_or_else(Subscription::none, |period| {
                 iced::time::every(period).map(|_| Message::Tick)
             }),
+            stale.map_or_else(Subscription::none, |stale| stale),
             copied.map_or_else(Subscription::none, |copied| copied),
             self.hud.zip(self.hud_motion_period()).map_or_else(Subscription::none, |(id, period)| {
                 iced::time::every(period).with(id).map(|(id, _)| Message::HudEvent(id, hud::Event::Pulse))
@@ -1968,8 +2018,12 @@ impl App {
     /// The newest stopped take that is still finalizing. Both the workspace and the HUD read the
     /// same projection so their percentage and remaining time cannot disagree.
     pub(crate) fn finishing_progress(&self) -> Option<hud::FinishingDisplay> {
+        self.finishing_progress_at(std::time::Instant::now())
+    }
+
+    pub(crate) fn finishing_progress_at(&self, now: std::time::Instant) -> Option<hud::FinishingDisplay> {
         let take = self.hud_finishing.visible(self.workspace.can_stop)?;
-        Some(take.display())
+        Some(take.display_at(now))
     }
 
     fn refresh_search(&mut self, picker: bool, more: bool) {
@@ -3078,6 +3132,8 @@ impl App {
         tasks.extend(intents.into_iter().map(|i| self.platform_event(i)));
         #[cfg(target_os = "macos")]
         tasks.extend(self.mac_panel_updates());
+        #[cfg(target_os = "macos")]
+        self.sync_mac_hud_presentation(false);
         #[cfg(target_os = "linux")]
         tasks.extend(self.gnome_hud_updates());
         tasks.push(self.sync_hud());

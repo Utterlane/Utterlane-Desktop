@@ -23,6 +23,8 @@ ApplicationWindow {
           caption: "Synthetic preview: the final word matters.", progress: { etaState: "unavailable", etaLabel: "Time unavailable" } },
         { name: "Measured progress", take: "1", mode: "Dictation", capture: "idle",
           caption: "Synthetic preview: the final word matters.", progress: { fraction: 0.47, etaSeconds: 8, etaLabel: "≈ 8s left" } },
+        { name: "Stale estimate", take: "1", mode: "Dictation", capture: "idle",
+          caption: "Synthetic preview: the final word matters.", progress: { fraction: 0.47, stale: true, etaState: "stale", etaLabel: "Estimate unavailable" } },
         { name: "Full-source reset", take: "1", mode: "Dictation", capture: "idle",
           caption: "Synthetic preview: the final word matters.", progress: { fraction: 0, etaState: "estimating", etaLabel: "Estimating…" } },
         { name: "Full progress", take: "1", mode: "Dictation", capture: "idle",

@@ -92,6 +92,7 @@ impl App {
             HudCaptureState::Unavailable
         };
         let dark = self.dark();
+        let now = Instant::now();
         let finishing = self.hud_finishing.visible(self.workspace.can_stop);
         let elapsed = self.recording_elapsed();
         let scale = f64::from(self.prefs.hud_scale());
@@ -104,24 +105,26 @@ impl App {
             .map(|take| take.caption.as_str())
             .or((self.workspace.active && !self.caption.is_empty())
                 .then_some(self.caption.as_str()));
+        let fraction = finishing.and_then(|take| take.fraction_at(now));
         let eta = finishing.map(|take| {
             (
-                take.fraction(),
+                fraction,
                 if take.reason().is_some() {
-                    format!("{}%", super::hud::percentage(take.fraction().unwrap_or(0.0)))
+                    format!("{}%", super::hud::percentage(fraction.unwrap_or(0.0)))
                 } else {
                     take.title().into()
                 },
-                take.measurement(false),
-                take.measurement(true),
+                take.measurement_at(now, false),
+                take.measurement_at(now, true),
                 take.reason(),
                 take.replay(),
                 take.reason().unwrap_or(take.title()),
+                take.estimate_unavailable_at(now),
             )
         });
         let progress = eta
             .as_ref()
-            .map(|(fraction, title, normal, compact, reason, replay, announcement)| MacHudProgress {
+            .map(|(fraction, title, normal, compact, reason, replay, announcement, stale)| MacHudProgress {
                 fraction: *fraction,
                 title,
                 normal_eta: normal,
@@ -129,6 +132,7 @@ impl App {
                 reason: *reason,
                 replay: *replay,
                 announcement: *announcement,
+                stale: *stale,
             });
         let interruption = self.capture_interruption().map(|alert| alert.native_detail());
         let status = recognition.unwrap_or(&self.workspace.capture_status);
