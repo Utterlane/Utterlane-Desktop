@@ -6,13 +6,16 @@
 #   2. build the application, speech worker, codec worker and pinned CrispASR
 #      bundle from source, once per CPU instruction-set tier, and stage one
 #      complete engine for each (generic x86-64, AVX2, AVX-512);
-#   3. package and verify the exact bytes, including a ZIP round trip;
+#   3. package and verify the exact bytes, including a ZIP round trip, and fail
+#      if any model weight (.gguf) reaches the folder or the ZIP;
 #   4. upload the package as a workflow artifact;
 #   5. verify all Windows and Unix outputs before attaching them to a draft,
 #      only on a tag push and with UTTERLANE_DESKTOP_RELEASE exactly "true".
 #
 # It does not create or move tags, create releases, sign binaries, or qualify
-# model-dependent recognition. Those remain manual release gates.
+# model-dependent recognition. Those remain manual release gates. No release
+# package carries model weights: the application downloads the model the user
+# chooses, from its pinned Hugging Face revision and with SHA-256 verification.
 #
 # The per-tier engines exist because ggml otherwise compiles for the build
 # machine: GGML_NATIVE defaults ON and MSVC probes the host, so a runner with
@@ -427,69 +430,6 @@ jobs:
           }
           "CRISPASR_STAGE=$stage" >> $env:GITHUB_ENV
 
-      - name: Download and verify the pinned release models
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $pinJson = python -c "import json, tomllib; print(json.dumps(tomllib.load(open('native/models/windows-x64-release-models.toml', 'rb'))))"
-          if ($LASTEXITCODE -ne 0) { throw 'cannot read native/models/windows-x64-release-models.toml' }
-          $pins = $pinJson | ConvertFrom-Json
-          $models = Join-Path $env:RUNNER_TEMP 'release-models'
-          New-Item -ItemType Directory -Force -Path $models | Out-Null
-          $speech = $null
-          $speaker = $null
-          foreach ($pin in $pins.models) {
-            $path = Join-Path $models $pin.filename
-            curl.exe -L --fail --retry 3 --output $path $pin.url
-            if ($LASTEXITCODE -ne 0) { throw "model download failed: $($pin.id)" }
-            $bytes = (Get-Item $path).Length
-            if ($bytes -ne [long]$pin.bytes) { throw "model size mismatch: $($pin.id)" }
-            $hash = (Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($hash -ne $pin.sha256) { throw "model SHA-256 mismatch: $($pin.id)" }
-            if ($pin.role -eq 'speech') { $speech = $path }
-            elseif ($pin.role -eq 'speaker') { $speaker = $path }
-            else { throw "unknown model role: $($pin.role)" }
-          }
-          if (-not $speech -or -not $speaker) { throw 'both the speech and speaker models are required' }
-          "SPEECH_MODEL=$speech" >> $env:GITHUB_ENV
-          "SPEAKER_MODEL=$speaker" >> $env:GITHUB_ENV
-
-      - name: Verify each engine tier against this runner's CPU
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # --dry-run-resolve reaches CrispASR's instruction-set guard, the check
-          # that refused every CPU without AVX-512 in the 0.31.2 package. It runs
-          # before any model work, so this cheaply proves which tiers can execute
-          # on this runner. A runner without AVX-512 cannot execute the AVX-512
-          # tier: that is reported and skipped, never hidden, and the compile
-          # switch check in the engine build step still covers it.
-          foreach ($tier in @(@{ Name = 'baseline'; Directory = '' }, @{ Name = 'avx2'; Directory = 'avx2' }, @{ Name = 'avx512'; Directory = 'avx512' })) {
-            $directory = if ($tier.Directory) { Join-Path $env:CRISPASR_STAGE $tier.Directory } else { $env:CRISPASR_STAGE }
-            $exe = Join-Path $directory 'crispasr.exe'
-            $output = (& $exe --no-prints --dry-run-resolve --model $env:SPEECH_MODEL 2>&1 | Out-String)
-            $code = $LASTEXITCODE
-            # The probe's status is data here, not the step's result. A refusal
-            # from the AVX-512 tier on a CPU without AVX-512 is a recorded
-            # limitation, and PowerShell would otherwise end the step with that
-            # non-zero code even after the branch below handled it.
-            $LASTEXITCODE = 0
-            if ($code -eq 0) {
-              Write-Output "engine tier $($tier.Name): executes on this runner"
-              continue
-            }
-            if ($output -match 'but this CPU lacks') {
-              if ($tier.Name -ne 'avx512') { throw "the $($tier.Name) engine cannot execute on this runner: $output" }
-              Write-Output "engine tier avx512: this runner's CPU lacks AVX-512, so this tier cannot be executed here; its compile switch was verified when it was built."
-              Write-Output "  engine said: $($output.Trim())"
-              continue
-            }
-            throw "engine tier $($tier.Name) probe failed (exit $code): $output"
-          }
-          # No probe's status survives the loop; the step's result comes from the
-          # throws above.
-          exit 0
-
       - name: Package the Windows release
         id: package
         shell: pwsh
@@ -505,9 +445,6 @@ jobs:
             --exe $exe `
             --codec $codec `
             --crispasr-dir $env:CRISPASR_STAGE `
-            --speech-model $env:SPEECH_MODEL `
-            --speaker-model $env:SPEAKER_MODEL `
-            --model-pin native/models/windows-x64-release-models.toml `
             --version $version `
             --out $releaseOut `
             --zip `
@@ -520,16 +457,10 @@ jobs:
           if ($manifest.version -ne $version) { throw "manifest version mismatch: $($manifest.version)" }
           if ($manifest.source_commit -ne $env:GITHUB_SHA) { throw "manifest source commit mismatch: $($manifest.source_commit)" }
           if ($manifest.source_dirty) { throw 'package was built from a dirty checkout' }
-          # The package is only engine-bundled when both pinned models are present with the approved bytes.
-          $pinJson = python -c "import json, tomllib; print(json.dumps(tomllib.load(open('native/models/windows-x64-release-models.toml', 'rb'))))"
-          if ($LASTEXITCODE -ne 0) { throw 'cannot re-read the model pin for manifest checks' }
-          $pins = $pinJson | ConvertFrom-Json
-          foreach ($pin in $pins.models) {
-            $entry = $manifest.files | Where-Object { $_.path -eq $pin.package_path } | Select-Object -First 1
-            if (-not $entry) { throw "manifest is missing $($pin.package_path)" }
-            if ($entry.bytes -ne [long]$pin.bytes) { throw "manifest size mismatch for $($pin.package_path)" }
-            if ($entry.sha256 -ne $pin.sha256) { throw "manifest SHA-256 mismatch for $($pin.package_path)" }
-          }
+          # No release carries model weights. The packager already refuses them,
+          # and this second check keeps the workflow honest if that ever changes.
+          $weights = @($manifest.files | Where-Object { $_.path.ToLowerInvariant().EndsWith('.gguf') })
+          if ($weights.Count -gt 0) { throw "manifest contains model weights: $(($weights | ForEach-Object { $_.path }) -join ', ')" }
           # The adaptive engine is the point of this package: every tier's engine
           # and CPU module must be in the manifest, not only the generic one.
           foreach ($tier in @('avx2', 'avx512')) {
@@ -550,9 +481,7 @@ jobs:
           Write-Output "Manifest entries: $($manifest.files.Count)"
           Write-Output "ZIP bytes: $bytes"
           Write-Output "ZIP SHA-256: $hash"
-          foreach ($pin in $pins.models) {
-            Write-Output "Bundled model: $($pin.package_path) ($($pin.bytes) bytes, SHA-256 $($pin.sha256), $($pin.license))"
-          }
+          Write-Output "Model weights: none"
 
       - name: Verify the assembled folder
         shell: pwsh
@@ -580,7 +509,7 @@ jobs:
           if (Compare-Object $folderFiles $zipFiles) { throw 'ZIP file list differs from the assembled folder' }
           Write-Output "ZIP round trip verified: $($zipFiles.Count) files"
 
-      - name: List the packaged engine and models
+      - name: List the packaged engine
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -624,21 +553,18 @@ jobs:
           foreach ($tier in @('avx2', 'avx512')) {
             foreach ($name in $engineFiles) { $required += "$prefix/crispasr/$tier/$name" }
           }
-          $pinJson = python -c "import json, tomllib; print(json.dumps(tomllib.load(open('native/models/windows-x64-release-models.toml', 'rb'))))"
-          if ($LASTEXITCODE -ne 0) { throw 'cannot read the model pin for the ZIP listing' }
-          $pins = $pinJson | ConvertFrom-Json
-          foreach ($pin in $pins.models) {
-            $required += "$prefix/$($pin.package_path)"
-            $required += "$prefix/$($pin.license_destination)"
-            $required += "$prefix/$($pin.card_destination)"
-          }
           $names = @($entries | ForEach-Object { $_.Name })
           $missing = @($required | Where-Object { $names -notcontains $_ })
           if ($missing.Count -gt 0) { throw "ZIP is missing: $($missing -join ', ')" }
+          # Hard rule: a release archive never carries model weights. Checking the
+          # actual ZIP entries catches a hand-assembled or replaced archive that
+          # never passed through the packager.
+          $weights = @($entries | Where-Object { $_.Name.ToLowerInvariant().EndsWith('.gguf') })
+          if ($weights.Count -gt 0) { throw "ZIP contains model weights: $(($weights | ForEach-Object { $_.Name }) -join ', ')" }
           foreach ($entry in ($entries | Sort-Object Name)) {
             Write-Output ("{0}`t{1}" -f $entry.Name, $entry.Bytes)
           }
-          Write-Output "ZIP contains the application, FFmpeg codec, three complete CrispASR engine tiers (generic x86-64, avx2, avx512), both pinned models and their licenses."
+          Write-Output "ZIP contains the application, FFmpeg codec and three complete CrispASR engine tiers (generic x86-64, avx2, avx512) with their notices, and no model weights."
 
       - name: Record the release evidence
         shell: pwsh
@@ -658,15 +584,10 @@ jobs:
             "- Source commit: ``$env:GITHUB_SHA``",
             "- CrispASR source: ``$env:CRISPASR_REVISION`` (ggml ``$env:CRISPASR_GGML_REVISION``).",
             "- Bundled engine tiers: ``crispasr/`` (generic x86-64), ``crispasr/avx2/`` and ``crispasr/avx512/``. The application launches the most capable tier the CPU supports and falls back to the generic engine.",
+            "- Model weights: none. The application downloads the model the user chooses from its pinned Hugging Face revision and verifies complete size and SHA-256.",
             "- Publication gate: repository variable ``UTTERLANE_DESKTOP_RELEASE`` is exactly ``true`` and the ref is a tag.",
             "- This job does not create tags or releases, sign binaries, or qualify model-dependent recognition."
           )
-          $pinJson = python -c "import json, tomllib; print(json.dumps(tomllib.load(open('native/models/windows-x64-release-models.toml', 'rb'))))"
-          if ($LASTEXITCODE -ne 0) { throw 'cannot read the model pin for the evidence summary' }
-          $pins = $pinJson | ConvertFrom-Json
-          foreach ($pin in $pins.models) {
-            $lines += "- Bundled model: ``$($pin.package_path)`` - $($pin.bytes) bytes, SHA-256 ``$($pin.sha256)``, $($pin.license), revision ``$($pin.revision)``."
-          }
           $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Upload the release package

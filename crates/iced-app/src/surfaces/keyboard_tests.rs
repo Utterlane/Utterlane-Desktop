@@ -267,6 +267,119 @@ fn narrow_settings_model_confirmation_contains_focus_and_starts_on_cancel() {
 }
 
 #[test]
+fn import_options_use_the_shared_two_state_switch_with_contained_focus() {
+    use crate::surfaces::{IMPORT_OPTIONS_SCOPE, IMPORT_OPTIONS_SPEAKERS};
+    use std::path::PathBuf;
+    let id = iced::window::Id::unique();
+    let paths = [PathBuf::from("first.wav"), PathBuf::from("second.wav")];
+    let mut view = Surface::at_size(
+        ordered_dialog(import_options(&paths, false, true, id), id, true, false),
+        Size::new(560., 380.),
+    );
+    view.focus(crate::workspace::cycle_operation(IMPORT_OPTIONS_SCOPE, false));
+    assert!(matches!(
+        view.press(Named::Space, false).as_slice(),
+        [Message::ImportOptionsSpeakers(true)]
+    ));
+    view.focus(crate::workspace::cycle_operation(IMPORT_OPTIONS_SCOPE, false));
+    assert!(matches!(
+        view.press(Named::Enter, false).as_slice(),
+        [Message::ImportOptionsCancel(window)] if *window == id
+    ));
+    view.focus(crate::workspace::cycle_operation(IMPORT_OPTIONS_SCOPE, false));
+    assert!(matches!(
+        view.press(Named::Enter, false).as_slice(),
+        [Message::ImportOptionsConfirm(window)] if *window == id
+    ));
+    view.focus(crate::workspace::cycle_operation(IMPORT_OPTIONS_SCOPE, false));
+    assert!(matches!(
+        view.press(Named::Enter, false).as_slice(),
+        [Message::ImportOptionsSpeakers(true)]
+    ));
+    view.focus(operation::focusable::focus(IMPORT_OPTIONS_SPEAKERS.into()));
+    assert!(matches!(
+        view.press(Named::Enter, false).as_slice(),
+        [Message::ImportOptionsSpeakers(true)]
+    ));
+    assert!(matches!(
+        view.press(Named::Escape, false).as_slice(),
+        [Message::Escape(window, _)] if *window == id
+    ));
+
+    let mut unavailable = Surface::at_size(
+        ordered_dialog(import_options(&paths, false, false, id), id, true, false),
+        Size::new(380., 320.),
+    );
+    unavailable.focus(crate::workspace::cycle_operation(IMPORT_OPTIONS_SCOPE, false));
+    assert!(
+        matches!(unavailable.press(Named::Enter, false).as_slice(), [Message::ImportOptionsCancel(window)] if *window == id),
+        "disabled Meeting choice must not be a tab stop"
+    );
+    for expected in [
+        "No speaker model is selected. Choose one in Settings → Models to enable speaker labels.",
+        "Off · Plain transcription only.",
+    ] {
+        let words = surface_words(import_options(&paths, false, false, id));
+        assert!(words.iter().any(|word| word == expected), "missing {expected}: {words:?}");
+    }
+}
+
+#[test]
+fn active_import_meeting_switch_is_per_file_and_requires_a_speaker_model() {
+    use utterlane_controller::service::{ActiveImport, ImportStage};
+    let job = |id: &str, meeting| ActiveImport {
+        id: id.into(),
+        title: format!("{id}.wav"),
+        stage: ImportStage::Queued,
+        audio: Default::default(),
+        meeting,
+    };
+    let first = job("first", false);
+    let mut toggles = Vec::new();
+    let mut view = Surface::new(library::active_import_row(&first, true));
+    for _ in 0..4 {
+        view.focus(operation::focusable::focus_next());
+        toggles.extend(view.press(Named::Space, false));
+    }
+    assert!(
+        toggles.iter().any(|message| matches!(
+            message,
+            Message::SetImportMeeting { id, enabled: true } if id == "first"
+        )),
+        "{toggles:?}"
+    );
+
+    let second = job("second", true);
+    let mut toggles = Vec::new();
+    let mut view = Surface::new(library::active_import_row(&second, false));
+    for _ in 0..4 {
+        view.focus(operation::focusable::focus_next());
+        toggles.extend(view.press(Named::Enter, false));
+    }
+    assert!(
+        toggles.iter().any(|message| matches!(
+            message,
+            Message::SetImportMeeting { id, enabled: false } if id == "second"
+        )),
+        "Meeting can always be turned off: {toggles:?}"
+    );
+
+    let third = job("third", false);
+    let words = surface_words(library::active_import_row(&third, false));
+    assert!(words.iter().any(|word| word == "Meeting · speaker model needed"), "{words:?}");
+    let mut available = Surface::new(library::active_import_row(&third, false));
+    let mut messages = Vec::new();
+    for _ in 0..4 {
+        available.focus(operation::focusable::focus_next());
+        messages.extend(available.press(Named::Enter, false));
+    }
+    assert!(
+        !messages.iter().any(|message| matches!(message, Message::SetImportMeeting { .. })),
+        "disabled Meeting choice must not be a tab stop: {messages:?}"
+    );
+}
+
+#[test]
 fn delete_confirmation_wraps_through_its_actions_only() {
     let mut view = Surface::new(library::delete_confirmation("selected-take"));
     view.focus(operation::scope(

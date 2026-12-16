@@ -98,7 +98,7 @@ impl JobStore {
         if self.speaker_labels(id, &plain)?.is_some() {
             return Ok(None);
         }
-        let (source, import_version, relabel_audio) = match &parent.source {
+        let (source, import_version, import_duration, relabel_audio) = match &parent.source {
             JobSource::File(_) => {
                 let mut original = parent.import_reference().expect("file source");
                 if original.version.is_some() {
@@ -117,7 +117,7 @@ impl JobStore {
                     // This identity binds the new decode only; it cannot bless the old clock.
                     original = ImportReference::inspect(checked_path(original.path())?)?;
                 }
-                (JobSource::File(original.path), original.version, None)
+                (JobSource::File(original.path), original.version, original.duration, None)
             }
             JobSource::Take(take) if id.strip_prefix("take-") == Some(take) => {
                 let (fresh, pinned) = live.map_or(Ok((true, None)), |live| live.fresh_take_source(id))?;
@@ -137,7 +137,7 @@ impl JobStore {
                         Err(error) => return Err(error),
                     }
                 };
-                (JobSource::RecoveredTake(take.clone()), None, Some(audio))
+                (JobSource::RecoveredTake(take.clone()), None, None, Some(audio))
             }
             _ => return Ok(None),
         };
@@ -167,6 +167,7 @@ impl JobStore {
             live_coverage: None,
             retention: Some(policy.for_import()),
             import_version,
+            import_duration,
             import_cancelled: false,
             relabel_speaker_model: Some(speaker_model.to_path_buf()),
             speaker_intent: None,

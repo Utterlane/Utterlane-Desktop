@@ -597,7 +597,7 @@ impl CrispAsr {
             }
             if let Some(observe) = observe {
                 consumed += window.len() as u64;
-                observe(Duration::from_millis(consumed / (RATE as u64 / 1000)));
+                observe(Duration::from_secs_f64(consumed as f64 / RATE as f64));
             }
             Ok(())
         })?;

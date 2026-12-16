@@ -17,7 +17,7 @@ import tomllib
 from urllib.request import urlopen
 
 import package_unix as package
-from package_windows import MODEL_PIN, REPOSITORY_ROOT as ROOT, load_model_pins, sha256_file
+from package_windows import REPOSITORY_ROOT as ROOT, sha256_file
 
 
 PUBLIC_DESKTOP = "https://github.com/Utterlane/Utterlane-Desktop"
@@ -332,11 +332,6 @@ def record_sources(output, payload, work, crispasr, ffmpeg, amr_archive, cargo_s
         "archive": cargo_sources.name, "bytes": cargo_sources.stat().st_size,
         "sha256": sha256_file(cargo_sources),
     }
-    for role, pin in load_model_pins(MODEL_PIN).items():
-        inputs[f"{role}_model"] = {
-            "revision": pin.revision, "source": pin.url, "license": pin.license,
-            "archive": pin.package_path, "bytes": pin.bytes, "sha256": pin.sha256,
-        }
     toolchain = {"rustc": run("rustc", "--version", capture=True, env=env),
                  "cc": run("cc", "--version", capture=True, env=env).splitlines()[0],
                  "cmake": run("cmake", "--version", capture=True, env=env).splitlines()[0]}
@@ -383,14 +378,10 @@ def build(args, pin):
     cargo_sources = build_rust_and_hud(payload, work, env, args.platform, jobs)
     crispasr = build_engine(work, payload, args.platform, env, jobs)
     ffmpeg, amr_archive = build_codec(pin, args.platform, work, payload, env, jobs)
-    for model in load_model_pins(MODEL_PIN).values():
-        path = payload / model.package_path
-        path.parent.mkdir(exist_ok=True)
-        download(model.url, path, model.bytes, model.sha256)
     record_sources(args.output, payload, work, crispasr, ffmpeg, amr_archive, cargo_sources,
                    (version, commit), args.platform, env)
     print(package.assemble(argparse.Namespace(
-        platform=args.platform, payload=payload, output=args.output, model_pin=MODEL_PIN,
+        platform=args.platform, payload=payload, output=args.output,
         cargo_manifest=ROOT / "crates/desktop/Cargo.toml", source_commit=commit, tag=tag,
     )))
 

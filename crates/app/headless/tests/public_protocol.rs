@@ -29,7 +29,7 @@ fn standalone_hosts_can_still_match_the_public_protocol_exhaustively() {
             | Update::HistoryPage { .. }
             | Update::Statistics(_)
             | Update::HistoryAudio { id: _, tracks: _ }
-            | Update::QueuedDetail { id: _, title: _, info: _, text: _ }
+            | Update::QueuedDetail { id: _, title: _, info: _, text: _, .. }
             | Update::SpeakerLabels { .. }
             | Update::HistoryChanged { .. }
             | Update::PickedTranscript { .. }

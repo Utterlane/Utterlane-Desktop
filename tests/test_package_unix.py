@@ -30,34 +30,6 @@ class UnixPackageTests(unittest.TestCase):
         self.output.mkdir()
         self.cargo = self.root / "Cargo.toml"
         self.cargo.write_text('[package]\nname = "utterlane-desktop"\nversion = "7.4.2"\n', encoding="utf-8")
-        self.pin = self.root / "models.toml"
-        blocks = []
-        for role, binary in (("speech", b"speech model"), ("speaker", b"speaker model")):
-            license_text = self.root / f"{role}.txt"
-            card = self.root / f"{role}.md"
-            for path in (license_text, card):
-                path.write_text(role, encoding="utf-8")
-            self.file(f"models/{role}.gguf", binary)
-            blocks.append(f"""
-[[models]]
-id = "{role}"
-role = "{role}"
-name = "{role}"
-upstream = "fixtures/model"
-repo_id = "fixtures/model"
-revision = "{'2' * 40}"
-filename = "{role}.gguf"
-package_path = "models/{role}.gguf"
-url = "https://example.invalid/{role}"
-bytes = {len(binary)}
-sha256 = "{hashlib.sha256(binary).hexdigest()}"
-license = "fixture"
-license_file = {json.dumps(license_text.as_posix())}
-license_destination = "licenses/{role}.txt"
-card_file = {json.dumps(card.as_posix())}
-card_destination = "licenses/{role}.md"
-""")
-        self.pin.write_text("\n".join(blocks), encoding="utf-8")
 
     def file(self, path, data=b"synthetic release input"):
         dest = self.payload / path
@@ -119,7 +91,7 @@ card_destination = "licenses/{role}.md"
     def assemble(self, platform, *args):
         return self.command(
             "assemble", "--platform", platform, "--payload", self.payload,
-            "--output", self.output, "--cargo-manifest", self.cargo, "--model-pin", self.pin,
+            "--output", self.output, "--cargo-manifest", self.cargo,
             "--source-commit", SOURCE, *args,
         )
 
@@ -135,14 +107,17 @@ card_destination = "licenses/{role}.md"
         relocated = self.root / "different location"
         with tarfile.open(self.archive(platform)) as archive:
             self.assertEqual(archive.getmember(f"{name}/utterlane").mode, 0o755)
-            self.assertEqual(archive.getmember(f"{name}/models/speaker.gguf").mode, 0o644)
+            self.assertFalse(
+                [entry for entry in archive.getnames() if entry.lower().endswith(".gguf")],
+                "a release archive must not carry model weights",
+            )
             archive.extractall(relocated, filter="data")
         self.assertTrue((relocated / name / "hud/kde/utterlane-kde-hud").is_file())
         self.assertTrue((relocated / name / "native/wayland-hud/stage.py").is_file())
         self.assertTrue((relocated / name / "licenses/GPL-3.0-only.txt").is_file())
         self.assertTrue((relocated / name / "crates/LICENSE-APACHE").is_file())
-        self.assertEqual((relocated / name / "models/speech.gguf").read_bytes(), b"speech model")
-        result = self.command("verify", self.archive(platform), "--platform", platform, "--tag", "v7.4.2", "--source-commit", SOURCE, "--model-pin", self.pin)
+        self.assertFalse((relocated / name / "models").exists())
+        result = self.command("verify", self.archive(platform), "--platform", platform, "--tag", "v7.4.2", "--source-commit", SOURCE)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["version"], "7.4.2")
 
@@ -157,20 +132,39 @@ card_destination = "licenses/{role}.md"
                     for path in (
                         "Info.plist", "MacOS/utterlane", "MacOS/utterlane-audio-codec",
                         "MacOS/crispasr/libcrispasr.dylib", "MacOS/crispasr/utterlane-speech-worker",
-                        "Resources/models/speech.gguf", "Resources/licenses/native-build.json",
+                        "Resources/licenses/native-build.json",
                     ):
                         self.assertTrue(archive.getmember(f"{prefix}/{path}").isfile())
                     self.assertIn(b"LSMinimumSystemVersion", archive.extractfile(f"{prefix}/Info.plist").read())
+                    self.assertFalse(
+                        [entry for entry in archive.getnames() if entry.lower().endswith(".gguf")],
+                        "a release archive must not carry model weights",
+                    )
 
-    def test_missing_codec_and_wrong_model_bytes_refuse_output(self):
+    def test_missing_codec_and_gguf_payload_refuse_output(self):
         platform = "linux-x64"
         self.stage(platform, omit="libavcodec.so")
         self.assertIn("libavcodec.so", self.assemble(platform).stderr)
         self.file("libavcodec.so")
-        self.file("models/speech.gguf", b"broken model")
+        self.file("models/speech.gguf", b"model weights")
         result = self.assemble(platform)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("speech.gguf", result.stderr)
+        self.assertIn("model weights are never packaged", result.stderr)
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_native_record_must_not_claim_model_inputs(self):
+        platform = "linux-x64"
+        self.stage(platform)
+        path = self.payload / "licenses/native-build.json"
+        record = json.loads(path.read_bytes())
+        record["inputs"]["speech_model"] = {
+            "revision": "2" * 40, "source": "https://example.invalid/model",
+            "archive": "models/speech.gguf", "bytes": 13, "sha256": "3" * 64,
+        }
+        path.write_text(json.dumps(record), encoding="utf-8")
+        result = self.assemble(platform)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must not claim model inputs", result.stderr)
         self.assertEqual(list(self.output.iterdir()), [])
 
     def test_wrong_tag_refuses_output(self):
@@ -218,8 +212,40 @@ card_destination = "licenses/{role}.md"
                         if mutation == "unexpected extra file":
                             extra = tarfile.TarInfo(f"Utterlane-Desktop-7.4.2-{platform}/extra")
                             modified.addfile(extra, io.BytesIO(b""))
-                    result = self.command("verify", replacement, "--platform", platform, "--source-commit", SOURCE, "--model-pin", self.pin)
+                    result = self.command("verify", replacement, "--platform", platform, "--source-commit", SOURCE)
                     self.assertNotEqual(result.returncode, 0)
+
+    def test_verifier_refuses_an_archive_that_carries_model_weights(self):
+        """A weight listed with a matching digest still violates the release rule."""
+        platform = "macos-arm64"
+        self.stage(platform)
+        self.assertEqual(self.assemble(platform).returncode, 0)
+        root = f"Utterlane-Desktop-7.4.2-{platform}"
+        manifest_name = f"{root}/manifest.json"
+        payload = b"model weights"
+        replacement = self.root / "weights.tar.gz"
+        with tarfile.open(self.archive(platform)) as original:
+            members = [(item, original.extractfile(item).read()) for item in original.getmembers()]
+        with tarfile.open(replacement, "w:gz") as modified:
+            for item, data in members:
+                if item.name == manifest_name:
+                    manifest = json.loads(data)
+                    manifest["files"]["models/sneaky.gguf"] = {
+                        "mode": 0o644, "bytes": len(payload),
+                        "sha256": hashlib.sha256(payload).hexdigest(),
+                    }
+                    data = json.dumps(manifest).encode()
+                    item.size = len(data)
+                modified.addfile(item, io.BytesIO(data))
+            extra = tarfile.TarInfo(f"{root}/models/sneaky.gguf")
+            extra.mode = 0o644
+            extra.size = len(payload)
+            modified.addfile(extra, io.BytesIO(payload))
+
+        result = self.command("verify", replacement, "--platform", platform, "--source-commit", SOURCE)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("model weights are never packaged", result.stderr)
 
 
 if __name__ == "__main__":
