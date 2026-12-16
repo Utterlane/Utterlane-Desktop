@@ -15,6 +15,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "finalization/speech_pass.rs"]
+mod speech_pass;
+pub use speech_pass::{
+    LiveSpeechContext, SavedSpeechPass, SpeechPassEvent, SpeechPassKind, SpeechPassProgress,
+    SpeechPassProjection, SpeechPassUpdate,
+};
+
 /// Conservative speech throughput until a real window is measured (audio seconds per wall second).
 pub const ASR_AUDIO_PER_WALL_SEED: f64 = 1.0;
 /// Conservative speaker throughput until a real window is measured. The recorded Meeting
@@ -268,8 +275,17 @@ impl FinishingProgress {
 
     pub fn observe_live_speakers(&mut self, completed: Duration) {
         if let Some(stage) = &mut self.live_speakers {
-            stage.observe(completed.as_secs_f64());
+            stage.observe(stage.completed.max(completed.as_secs_f64()));
         }
+    }
+
+    /// Once the same live speaker stream is the only stage left, expose its own measurements rather than the earlier whole-take plan.
+    pub fn live_speaker_projection(&self) -> Option<FinishingProjection> {
+        let stage = self.live_speakers.as_ref()?;
+        Some(FinishingProjection {
+            fraction: stage.completed / stage.total,
+            remaining: Duration::from_secs_f64(stage.remaining_wall()),
+        })
     }
 
     pub fn measure_live_speakers(&mut self, audio: Duration, elapsed: Duration) {

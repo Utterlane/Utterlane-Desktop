@@ -52,8 +52,12 @@ pub struct MacHudPresentation<'a> {
 
 pub struct MacHudProgress<'a> {
     pub fraction: Option<f64>,
+    pub title: &'a str,
     pub normal_eta: &'a str,
     pub compact_eta: &'a str,
+    pub reason: Option<&'static str>,
+    pub replay: bool,
+    pub announcement: &'static str,
 }
 
 const BUTTONS: [(HudAction, &str, &str, &str); 7] = [
@@ -311,7 +315,7 @@ impl MacHudPanel {
         dot_button.setBordered(false);
         unsafe { utterlane_hud_track(&surface) };
         let labels = std::array::from_fn(|index| {
-            let label = if index == CAPTION {
+            let label = if index == CAPTION || index == STATUS {
                 NSTextField::wrappingLabelWithString(ns_string!(""), mtm)
             } else {
                 NSTextField::labelWithString(ns_string!(""), mtm)
@@ -619,6 +623,7 @@ impl Panel {
             unsafe { utterlane_hud_capture_tint(&self.buttons[1], tint.unwrap().0, dark) };
         }
         let progress_visible = self.progress.visible();
+        let progress_separate = self.progress.separate();
         let fraction = progress
             .as_ref()
             .and_then(|progress| progress.fraction)
@@ -626,13 +631,15 @@ impl Panel {
             .map(|f| f.clamp(0., 1.));
         self.progress.set(
             fraction,
-            progress.as_ref().map(|p| (p.normal_eta, p.compact_eta)),
+            progress.as_ref(),
             dark,
         );
-        if progress_visible != self.progress.visible() {
+        if progress_visible != self.progress.visible() || progress_separate != self.progress.separate() {
             self.layout_dirty.set(true);
         }
-        let announcement = super::hud_controls::announcement(capture, progress.is_some(), status);
+        let reason = progress.as_ref().and_then(|progress| progress.reason);
+        let announcement = progress.as_ref().map(|progress| progress.announcement)
+            .unwrap_or_else(|| super::hud_controls::announcement(capture, false, status));
         if self.stage.replace(Some(announcement)) != Some(announcement) && self.visible.get() {
             unsafe { utterlane_hud_announce(&self.surface, &NSString::from_str(announcement)) };
         }
@@ -640,7 +647,7 @@ impl Panel {
         for (index, (label, text)) in self
             .labels
             .iter()
-            .zip([Some(status), warning, speaker_caption, caption, elapsed])
+            .zip([Some(reason.unwrap_or(status)), warning, speaker_caption, caption, elapsed])
             .enumerate()
         {
             let text = text.unwrap_or("");
@@ -710,7 +717,9 @@ impl Panel {
     }
 
     fn label_height(&self, index: usize) -> f64 {
-        if index != CAPTION {
+        if index == STATUS && self.progress.separate() {
+            32.
+        } else if index != CAPTION {
             15.
         } else if self.modes.get(self.mode.get()) == Some(&"Lecture") {
             54.
@@ -939,6 +948,8 @@ impl Panel {
                             2
                         },
                     );
+                } else if index == STATUS {
+                    label.setMaximumNumberOfLines(if self.progress.separate() { 2 } else { 1 });
                 }
                 let height = self.label_height(index);
                 y -= height + GAP;

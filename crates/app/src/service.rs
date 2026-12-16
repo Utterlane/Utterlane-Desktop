@@ -46,9 +46,10 @@ use utterlane_desktop::{
     transcription::{self, EngineSelection, Job, JobSource, JobStatus, JobStore, SessionAudio, SpeakerIntent},
     vocabulary::Vocabulary,
 };
+use utterlane_desktop::finalization::LiveSpeechContext;
 #[cfg(any(test, feature = "workspace-ui"))]
 use utterlane_desktop::finalization::{
-    ASR_AUDIO_PER_WALL_SEED, FinishingPlan, SPEAKER_AUDIO_PER_WALL_SEED, StagePlan,
+    FinishingPlan, SPEAKER_AUDIO_PER_WALL_SEED, SpeechPassEvent, StagePlan,
 };
 
 #[cfg(any(test, feature = "workspace-ui"))]
@@ -320,6 +321,10 @@ pub enum Update {
     HudFinishing { id: String, caption: String, plan: Option<FinishingPlan> },
     #[cfg(any(test, feature = "workspace-ui"))]
     HudProgress { id: String, progress: local_asr::DecodeProgress, at: std::time::Instant },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    HudSpeechPass { id: String, event: SpeechPassEvent, at: std::time::Instant },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    HudSpeakerStarted(String),
     #[cfg(any(test, feature = "workspace-ui"))]
     HudSpeakerProgress { id: String, completed: u64, total: u64, at: std::time::Instant },
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -859,7 +864,7 @@ pub(crate) fn run_with_platform(
         running: BTreeMap::new(),
         import_runs: BTreeMap::new(),
         session_speaker_labels: BTreeMap::new(),
-        live_jobs: BTreeSet::new(),
+        live_jobs: BTreeMap::new(),
         background_paused: Arc::new(AtomicBool::new(false)),
         failures: BTreeMap::new(),
         helpers: vec![],
@@ -1127,7 +1132,7 @@ struct Service {
     import_runs: BTreeMap<String, transcription::ImportAttempt>,
     /// Session-only import labels live only in controller memory; retention off never writes labels to disk.
     session_speaker_labels: BTreeMap<String, Vec<local_asr::SpeakerSegment>>,
-    live_jobs: BTreeSet<String>,
+    live_jobs: BTreeMap<String, LiveSpeechContext>,
     background_paused: Arc<AtomicBool>,
     failures: BTreeMap<String, String>,
     helpers: Vec<JoinHandle<()>>,
@@ -1185,6 +1190,7 @@ struct Stopped {
     archive_ready: bool,
     id: String,
     live_coverage: Option<utterlane_desktop::live::StoppedLiveCoverage>,
+    live_speech: LiveSpeechContext,
     seal: Option<(ReleaseKey, Vec<recording::tracks::TrackOutcome>)>,
     finishing_caption: Option<String>,
     preferences: Option<capture_preferences::TakeSnapshot>,
@@ -1201,7 +1207,7 @@ impl StopWork {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.finish(root)));
         let done = result.unwrap_or_else(|_| Stopped {
             id, discarded,
-            live_coverage: None, seal: None, finishing_caption: None, preferences: None,
+            live_coverage: None, live_speech: LiveSpeechContext::default(), seal: None, finishing_caption: None, preferences: None,
             archives: Vec::new(), archive_ready: false, primary_ready: false, takes: vec![],
             notices: vec!["Capture finalization failed. Review the private journals on relaunch.".into()],
         });
@@ -1214,6 +1220,7 @@ impl StopWork {
             archive_ready: false,
             id: self.id,
             live_coverage: None,
+            live_speech: LiveSpeechContext::default(),
             seal: None,
             finishing_caption: None,
             preferences: self.preferences,
@@ -1232,6 +1239,11 @@ impl StopWork {
                 }
                 let monitor = handle.primary().and_then(|take| take.live_monitor());
                 let outcomes = handle.stop();
+                let requested_full_decode = done.preferences.as_ref().is_some_and(|preferences| !preferences.may_reuse_live());
+                done.live_speech = monitor.as_ref().map_or_else(
+                    || LiveSpeechContext { requested_full_decode, ..Default::default() },
+                    |monitor| monitor.speech_context(requested_full_decode),
+                );
                 if let Some(snapshot) = monitor.as_ref().map(|monitor| monitor.snapshot())
                     && let Some(segment) = snapshot.latest
                     && snapshot.tentative.as_ref().is_none_or(|draft| draft.end_frame <= segment.end_frame)
@@ -1471,12 +1483,7 @@ impl Capture {
         }
         let total_frames = status.captured_frames;
         let total_seconds = total_frames as f64 / f64::from(sample_rate);
-        let asr_rate = status
-            .decode_seconds_per_frame
-            .filter(|seconds| *seconds > 0.0)
-            .map_or(ASR_AUDIO_PER_WALL_SEED, |seconds_per_frame| {
-                1.0 / seconds_per_frame
-            });
+        let asr_rate = monitor.speech_context(!preferences.may_reuse_live()).measured_audio_per_wall?;
         let live_asr = StagePlan::from_frames(
             total_frames,
             status.committed_frames.min(total_frames),
@@ -2547,7 +2554,7 @@ impl Service {
                         }
                     })
                     .chain(self.managed.iter()
-                        .filter(|(id, s)| !self.live_jobs.contains(*id) && !s.completed && !s.audio_tracks.is_empty())
+                        .filter(|(id, s)| !self.live_jobs.contains_key(*id) && !s.completed && !s.audio_tracks.is_empty())
                         .map(|(id, _)| Entry {
                             id: id.clone(),
                             title: format!("Live recording · {id}"),
@@ -3423,6 +3430,7 @@ impl Service {
             archive_ready,
             id,
             live_coverage,
+            live_speech,
             seal,
             finishing_caption,
             preferences,
@@ -3497,7 +3505,7 @@ impl Service {
                 self.job_speakers.remove(&format!("take-{id}"));
                 return Err(error);
             }
-            self.live_jobs.insert(format!("take-{id}"));
+            self.live_jobs.insert(format!("take-{id}"), live_speech);
             self.publish_catalog();
             self.publish_recovery();
         } else {
@@ -3778,7 +3786,7 @@ impl Service {
                 }
             }
             let cancelled_import = import.as_ref().is_some_and(|run| run.cancelled());
-            let live = self.live_jobs.remove(&id);
+            let live = self.live_jobs.remove(&id).is_some();
             if live {
                 self.history_entries = None;
             }
@@ -3846,8 +3854,8 @@ impl Service {
             live_busy,
             usize::from(self.settings.background_jobs()),
             self.running.len(),
-            self.running.keys().any(|id| self.live_jobs.contains(id)),
-            |id| self.live_jobs.contains(id),
+            self.running.keys().any(|id| self.live_jobs.contains_key(id)),
+            |id| self.live_jobs.contains_key(id),
         ) {
             let retry_policy = self.retry_policies.remove(&id);
             let import = self.pending_imports.start(&id);
@@ -3861,7 +3869,7 @@ impl Service {
                     if let Some(SpeakerRequest::Automatic { live: Some(speaker), .. }) = self.job_speakers.get(&id) {
                         store = store.with_live_speaker_proof(speaker.proof());
                     }
-                    if !self.live_jobs.contains(&id) {
+                    if !self.live_jobs.contains_key(&id) {
                         let label_import = import.as_ref().and_then(|attempt| attempt.meeting_model()).is_some();
                         let reuse_resident = self.settings.background_jobs() == 1 || label_import;
                         store = store.with_background_gate(self.background_paused.clone(), reuse_resident);
@@ -3873,21 +3881,19 @@ impl Service {
                             .spawn(move || store.recover_session_audio(&job, &v, &selection, source));
                     }
                     #[cfg(any(test, feature = "workspace-ui"))]
-                    if self.live_jobs.contains(&id) {
+                    if let Some(&context) = self.live_jobs.get(&id) {
                         let ui = self.ui.clone();
                         let take = id.clone();
-                        return store.spawn_with_job_progress(&id, v, retry_policy, move |progress| {
-                            let update = match progress {
-                                transcription::JobProgress::Decoder(progress) => Update::HudProgress {
-                                    id: take.clone(), progress, at: std::time::Instant::now(),
-                                },
-                                transcription::JobProgress::Caption(caption) => Update::HudCaption {
-                                    id: take.clone(), caption,
-                                },
-                                transcription::JobProgress::MediaProcessed(_) | transcription::JobProgress::Publishing => return,
-                            };
-                            let _ = ui.send(update);
-                        });
+                        let caption_ui = ui.clone();
+                        let caption_take = take.clone();
+                        return store.spawn_with_live_progress(&id, v, retry_policy, context,
+                            move |event| {
+                                let _ = ui.send(Update::HudSpeechPass { id: take.clone(), event, at: Instant::now() });
+                            },
+                            move |caption| {
+                                let _ = caption_ui.send(Update::HudCaption { id: caption_take.clone(), caption });
+                            },
+                        );
                     }
                     match retry_policy {
                         Some(policy) => store.spawn_with_retention(&id, v, policy),
@@ -3944,6 +3950,8 @@ impl Service {
             let fixture = self.label_fixture.take();
             #[cfg(any(test, feature = "workspace-ui"))]
             let ui = self.ui.clone();
+            #[cfg(any(test, feature = "workspace-ui"))]
+            let speaker_ui = self.ui.clone();
             let default_policy = self.settings.retention_policy();
             let retained_policy = match &work {
                 LabelWork::Take { id, .. } => self.catalog.get(id).and_then(|job| job.retention).unwrap_or(default_policy),
@@ -3974,10 +3982,12 @@ impl Service {
                             let ui = ui.clone();
                             let job = id.clone();
                             let callback: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(move |completed, _| {
-                                let _ = ui.send(Update::HudLiveSpeaker {
+                                // This callback is the final stage waiting for the same live stream, rather than a background capture snapshot.
+                                let _ = ui.send(Update::HudSpeakerProgress {
                                     id: job.clone(),
                                     completed,
                                     total: 0,
+                                    at: Instant::now(),
                                 });
                             });
                             callback
@@ -4003,6 +4013,10 @@ impl Service {
                         if let Some(fresh) = fresh {
                             let _ = tx.send(WorkerCompletion::ImportRelabel { previous: id.clone(), fresh });
                             return Ok(None);
+                        }
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        if id.starts_with("take-") {
+                            let _ = speaker_ui.send(Update::HudSpeakerStarted(id.clone()));
                         }
                         let segments = match request {
                             SpeakerRequest::Automatic { model, live } => store.run_speaker_labels_with_live_progress(&id, &model, &plain, live, speaker_progress, live_speaker_progress),

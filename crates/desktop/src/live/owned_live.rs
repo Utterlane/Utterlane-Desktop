@@ -1,5 +1,5 @@
 use super::{
-    Live, LiveMonitor, LivePhase, LiveSegment, WORDLESS_WINDOW,
+    DEFAULT_QUIET_JOIN_MS, Live, LiveMonitor, LivePhase, LiveSegment, QUIET_PEAK, WORDLESS_WINDOW,
     owned_seam::{JoinConflict, WindowText},
     owned_windows::OwnedWindows, preprocessing::Preprocessing,
 };
@@ -335,10 +335,11 @@ fn recognize_windows(
         cancellation.check()?;
         monitor.stage(LivePhase::Recognizing);
         let started = Instant::now();
+        let submitted = pcm.iter().any(|&sample| sample != 0);
         let decoded = {
             let _priority = speakers.as_ref().map(SpeakerWords::prioritize_speech);
             let prepared = preprocessing.prepare(first, pcm, eof, cancellation)?;
-            if pcm.iter().all(|&sample| sample == 0) {
+            if !submitted {
                 Vec::new()
             } else {
                 let Some(mut words) = decode(prepared.pcm, prepared.format)? else {
@@ -349,7 +350,10 @@ fn recognize_windows(
                 words
             }
         };
-        monitor.measure_decode(owned.end - owned.start, started.elapsed());
+        if submitted {
+            monitor.measure_decode((pcm.len() / channels) as u64, started.elapsed());
+        }
+        let seam = owned.start;
         let mut next = WindowText::new(first, owned, decoded);
         if recovering && previous.is_none() {
             // The first window after a dispute starts a fresh chain. Drop its
@@ -358,6 +362,15 @@ fn recognize_windows(
             recovering = false;
         }
         if let Some(prior) = previous.take() {
+            // This proof is deliberately narrower than a successful timed word join. Verify a quiet buffer on both sides, then require both decodes to agree that no nearby word crosses it.
+            let rate = u64::from(format.sample_rate);
+            let quiet = (rate * u64::from(DEFAULT_QUIET_JOIN_MS)).div_ceil(1000);
+            let independently_quiet = !pre_normalize_audio
+                && seam >= first + quiet
+                && pcm.get(((seam - first - quiet) as usize * channels)..((seam - first + quiet) as usize * channels))
+                    .is_some_and(|samples| samples.iter().all(|sample| sample.unsigned_abs() <= QUIET_PEAK))
+                && prior.clears_boundary(seam, quiet, rate / 2)
+                && next.clears_boundary(seam, quiet, rate / 2);
             let mut words = Vec::new();
             let segment = match prior.join(&mut next, format.sample_rate, speakers.is_some().then_some(&mut words)) {
                 Ok(segment) => segment,
@@ -366,6 +379,7 @@ fn recognize_windows(
                     // No word from either hypothesis becomes accepted: the frontier
                     // stays where it was, the uncommitted span is reported skipped,
                     // and a later window supplies replaceable drafts and commits.
+                    monitor.0.unsafe_join.store(true, Ordering::Relaxed);
                     if frontier < next.owned_end() {
                         monitor.skip(
                             frontier,
@@ -386,6 +400,10 @@ fn recognize_windows(
             let boundary = segment.end_frame;
             commit(segment)?;
             frontier = boundary;
+            if independently_quiet {
+                // The worker has sent this checkpoint. Stop also requires the writer to have committed it and the sealed source to prove the same boundary.
+                monitor.0.quiet_prefix.store(boundary, Ordering::Relaxed);
+            }
             send_words(&mut speakers, words, boundary);
             checkpointed = true;
         }
@@ -795,6 +813,118 @@ mod tests {
         );
         assert_eq!(committed.len(), 1);
         assert!(result.is_err(), "do not combine existing timed checkpoints with an untimed suffix");
+    }
+
+    #[test]
+    fn a_late_disagreement_keeps_an_independently_safe_timed_prefix() {
+        use capture_store::{PcmFormat, Record, Store};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let format = InputFormat { sample_rate: 100, channels: 1 };
+        let mut recorder = store.start("safe-prefix", PcmFormat { sample_rate: 100, channels: 1 }).unwrap();
+        let source: Vec<i16> = (0..1500).map(|frame| {
+            if (300..400).contains(&frame) { 0 } else { 1000 + frame }
+        }).collect();
+        for block in source.chunks(37) {
+            recorder.append_pcm(block).unwrap();
+        }
+        let bytes: Vec<_> = source.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        let selection = EngineSelection {
+            executable: root.path().join("unused-engine"),
+            model: root.path().join("synthetic-model"),
+            language: None,
+            resources: Default::default(),
+        };
+        std::fs::write(&selection.model, b"synthetic model identity").unwrap();
+        let mut live = OwnedLive::new(selection.clone());
+        *live.monitor.0.timed_inputs.lock().unwrap() =
+            Some(SpeechInputs::read(vec![selection.model.clone()]).unwrap());
+        live.captured(source.len() as u64);
+
+        let words = [
+            (60, 80, "alpha"),
+            (250, 280, " before"),
+            (440, 460, " after"),
+            (1345, 1365, " bridge"),
+            (1480, 1495, " last"),
+        ];
+        let decode = |pcm: &[i16], disagree: bool| -> Vec<TimedWord> {
+            let first = u32::try_from(pcm[0] - 1000).unwrap();
+            let end = first + pcm.len() as u32;
+            assert_eq!(pcm, &source[first as usize..end as usize]);
+            words.iter().filter(|(at, until, _)| first <= *at && *until <= end).map(|&(at, until, word)| {
+                TimedWord {
+                    start_frame: at - first,
+                    end_frame: Some(until - first),
+                    text: if disagree && at == 1345 { " different".into() } else { word.into() },
+                }
+            }).collect()
+        };
+        let mut calls = Vec::new();
+        let monitor = live.monitor.clone();
+        let result = recognize_windows(
+            bytes.as_slice(), format, OwnedWindows::new(format).unwrap(), &monitor,
+            &Cancellation::default(), None, false,
+            |pcm, _| {
+                calls.push(pcm.len());
+                Ok(Some(decode(pcm, calls.len() == 3)))
+            },
+            |segment| {
+                assert!(live.commit(segment, &mut |segment| {
+                    recorder.commit_segment(segment.start_frame, segment.end_frame, &segment.text)?;
+                    Ok(())
+                }));
+                Ok(())
+            },
+        );
+        assert!(result.unwrap(), "a disputed live join recovers instead of failing the take");
+        assert_eq!(calls, [460, 1200, 240]);
+        let context = monitor.speech_context(true);
+        assert!(context.had_live_result);
+        assert!(context.unsafe_join, "the later Stop proof must still report the unsafe join");
+        assert_eq!(monitor.state().committed_frames, 360);
+        assert_eq!(monitor.state().skipped_frames, 1140);
+        drop(live);
+        recorder.finish().unwrap();
+        let mut recovered = store.recover("safe-prefix").unwrap();
+        let mut saved = Vec::new();
+        recovered.visit(|record| {
+            if let Record::Pcm(pcm) = record { saved.extend_from_slice(pcm); }
+            Ok(())
+        }).unwrap();
+        assert_eq!(saved, bytes, "the original PCM includes the final word and capture tail");
+
+        let reference = decode(&source, false);
+        let coverage = super::super::StoppedLiveCoverage::from_stop(
+            root.path(), "safe-prefix", &selection, &monitor, recovered.summary(),
+        ).expect("the later disputed join must not invalidate an independently verified earlier boundary");
+        assert!(coverage.is_timed_prefix());
+        let retained = coverage.verified_live(&mut recovered).unwrap().unwrap();
+        assert_eq!(retained.text, "alpha before");
+        assert_eq!(retained.tail, source[360..]);
+        let mut submitted = 0;
+        let tail = retained.decode_timed_tail(format.sample_rate, |pcm| {
+            assert_eq!(pcm, &source[360..]);
+            submitted = pcm.len();
+            let suffix = words.iter().filter(|(at, _, _)| *at >= 360).map(|&(at, until, word)| TimedWord {
+                start_frame: at - 360,
+                end_frame: Some(until - 360),
+                text: word.into(),
+            }).collect::<Vec<_>>();
+            let with_source_clock = super::super::final_stream::offset_words(
+                suffix.iter().map(|word| TimedWord {
+                    start_frame: word.start_frame, end_frame: word.end_frame, text: word.text.clone(),
+                }).collect(), "after bridge last", 360..1500, 100, true,
+            ).unwrap();
+            assert_eq!(with_source_clock, reference[2..]);
+            Ok(Some(suffix))
+        }).unwrap();
+        assert!(retained.decode_timed_tail(format.sample_rate, |_| Ok(None)).is_err());
+        let result = format!("{} {}", retained.text, tail.trim());
+        assert_eq!(result, "alpha before after bridge last");
+        assert_eq!(submitted, 1140);
+        eprintln!("synthetic final decoder input: {} frames before, {submitted} after; result: {result}", source.len());
     }
 }
 

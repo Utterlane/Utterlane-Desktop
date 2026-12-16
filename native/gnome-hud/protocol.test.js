@@ -67,6 +67,29 @@ test('switching to a full decode clears the previously displayed progress', () =
     assert.equal(app.state.progressKind, 'finishing');
 });
 
+test('a new replay snapshot carries reason, color role, reset and ETA in one revision', () => {
+    const app = new FixtureState();
+    const model = new Presentation();
+    app.command(1, 1, 'Record', {}, 0);
+    app.command(2, 2, 'Stop', {}, 1000);
+    app.advance(1500);
+    assert.ok(model.acceptState(app.state));
+    const replay = {
+        ...app.state, revision: app.state.revision + 1, fraction: 0, eta: 11,
+        progressTitle: 'Reprocessing audio', replay: true,
+        progressReason: 'Reprocessing audio: live segments could not be joined reliably.',
+    };
+    assert.equal(model.acceptState({...replay, replay: 'true'}), false);
+    assert.ok(model.acceptState(replay));
+    assert.equal(model.acceptState(app.state), false);
+    assert.deepEqual(model.state, replay);
+    assert.ok(model.acceptState({
+        ...app.state, revision: replay.revision + 1, fraction: undefined, eta: undefined,
+        progressKind: 'unavailable',
+    }));
+    assert.equal(model.state.progressReason, undefined);
+});
+
 test('the renderer rejects stale, future, malformed and cross-instance presentation', () => {
     const app = new FixtureState();
     const model = new Presentation();

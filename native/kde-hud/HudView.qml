@@ -355,14 +355,15 @@ FocusScope {
                         ctx.fillRect(0, 0, width, height);
                         const fraction = progress.fraction ?? 0;
                         const fill = width * fraction;
-                        ctx.fillStyle = dark ? "#3459b4" : "#a4c7ff";
-                        ctx.fillRect(0, 0, fill, height);
+                        const top = progress.reason ? height - 6 * hud.unit : 0;
+                        ctx.fillStyle = progress.replay ? (dark ? "#D0B7FF" : "#7750BC") : (dark ? "#3459b4" : "#a4c7ff");
+                        ctx.fillRect(0, top, fill, height - top);
                         if (fraction > 0 && fraction < 1) {
                             ctx.save();
                             ctx.beginPath();
-                            ctx.rect(0, 0, fill, height);
+                            ctx.rect(0, top, fill, height - top);
                             ctx.clip();
-                            ctx.strokeStyle = dark ? "#4165bc" : "#b9d4ff";
+                            ctx.strokeStyle = progress.replay ? "rgba(255,255,255,0.16)" : (dark ? "#4165bc" : "#b9d4ff");
                             ctx.lineWidth = 3 * hud.unit;
                             ctx.beginPath();
                             const pitch = 9 * hud.unit;
@@ -407,7 +408,7 @@ FocusScope {
                 color: hud.captureActive ? "white" : hud.ink
                 style: hud.captureActive ? Text.Outline : Text.Normal
                 styleColor: "#25354e"
-                text: hud.finishing ? qsTr("Transcribing")
+                text: hud.finishing ? hud.progress.title ?? qsTr("Transcribing")
                       : [hud.snapshot?.mode ?? "", hud.snapshot?.elapsedLabel ?? ""].filter(Boolean).join(" · ")
             }
             ProgressBar {
@@ -473,8 +474,18 @@ FocusScope {
                 maximumLineCount: 2
             }
             Line {
-                text: hud.finishing ? hud.progress.etaLabel ?? qsTr("Time unavailable") : ""
+                text: {
+                    if (!hud.finishing)
+                        return "";
+                    const eta = hud.progress.etaLabel ?? qsTr("Time unavailable");
+                    const fraction = hud.progress.fraction;
+                    if (fraction == null)
+                        return eta;
+                    const percent = fraction === 1 ? 100 : Math.min(99, Math.round(100 * fraction));
+                    return `${percent}% · ${eta}`;
+                }
             }
+            Line { text: hud.finishing ? hud.progress.reason ?? "" : "" }
             Line { text: hud.snapshot?.caption ?? ""; font.pixelSize: Math.max(1, (hud.snapshot?.mode === "Lecture" ? 18 : 15) * hud.unit) }
             Line { text: hud.snapshot?.speaker ?? "" }
             Line {

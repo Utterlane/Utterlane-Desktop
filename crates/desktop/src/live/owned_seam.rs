@@ -47,6 +47,18 @@ impl WindowText {
                 .partition_point(|word| self.first + u64::from(word.start_frame) <= around + radius)
     }
 
+    /// An independent resume point needs the two hypotheses to place all nearby words on the same side of the quiet interval. A shared word is enough for the ordinary live join, but not for throwing away the right-hand hypothesis and decoding afresh.
+    pub(super) fn clears_boundary(&self, seam: u64, quiet: u64, radius: u64) -> bool {
+        if !self.bounds(seam, radius).is_empty() {
+            return false;
+        }
+        let previous = &self.words[..self.before_end(seam)];
+        previous.last().is_none_or(|word| word.end_frame.is_some())
+            && previous.iter().all(|word| {
+                word.end_frame.is_none_or(|end| self.first + u64::from(end) <= seam - quiet)
+            })
+    }
+
     /// Cut once at a jointly recognized word in the overlap, rather than applying two independent timestamp thresholds.
     pub(super) fn join(self, next: &mut Self, rate: u32, words: Option<&mut Vec<SpeakerWord>>) -> Result<LiveSegment, JoinConflict> {
         let seam = self.owned.end;

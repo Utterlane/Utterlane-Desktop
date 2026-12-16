@@ -1967,9 +1967,9 @@ impl App {
 
     /// The newest stopped take that is still finalizing. Both the workspace and the HUD read the
     /// same projection so their percentage and remaining time cannot disagree.
-    pub(crate) fn finishing_progress(&self) -> Option<(f64, String)> {
+    pub(crate) fn finishing_progress(&self) -> Option<hud::FinishingDisplay> {
         let take = self.hud_finishing.visible(self.workspace.can_stop)?;
-        Some((take.fraction()?, take.measurement(false)))
+        Some(take.display())
     }
 
     fn refresh_search(&mut self, picker: bool, more: bool) {
@@ -2511,6 +2511,8 @@ impl App {
                 self.hud_finishing.begin(id, caption, plan);
             }
             Update::HudProgress { id, progress, at } => self.hud_finishing.progress(&id, progress, at),
+            Update::HudSpeechPass { id, event, at } => self.hud_finishing.speech(&id, event, at),
+            Update::HudSpeakerStarted(id) => self.hud_finishing.speaker_started(&id),
             Update::HudSpeakerProgress { id, completed, total, at } => {
                 self.hud_finishing.speaker_progress(&id, completed, total, at)
             }

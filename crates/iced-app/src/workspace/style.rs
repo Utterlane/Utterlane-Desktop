@@ -47,6 +47,10 @@ impl Colors {
     }
 }
 
+pub(crate) fn replay_violet(theme: &Theme) -> Color {
+    Colors::new(theme.extended_palette().is_dark).violet
+}
+
 /// Also usable as the host window theme so third-party Iced controls share the workspace accents.
 pub fn theme(dark: bool) -> Theme {
     fn make(dark: bool) -> Theme {

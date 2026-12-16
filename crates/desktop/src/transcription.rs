@@ -1,6 +1,7 @@
 //! Explicit, local speech jobs. A durable manifest is pending until a separately published, immutable result exists. Listing jobs never starts recognition.
 
 use crate::{
+    finalization::{LiveSpeechContext, SpeechPassEvent, SpeechPassKind},
     live::final_stream,
     live_speakers::{ReplayEvidence, ReplayWords, SpeakerSource, changed_source},
     retention::{self, RetentionPolicy},
@@ -26,6 +27,8 @@ use std::{
 #[path = "../tests/speaker/worker.rs"]
 mod speaker_tests;
 mod import_recovery;
+pub(crate) mod live_progress;
+use live_progress::LiveProgress;
 pub(crate) use import_recovery::ImportTiming;
 #[cfg(feature = "controller-test-fixtures")]
 pub use import_recovery::write_pending_import_fixture;
@@ -1197,7 +1200,7 @@ impl JobStore {
 
     /// Blocking worker entry point. A duplicate concurrent run gets WouldBlock. A retry after publication simply reads the original result.
     pub fn run(&self, id: &str, vocabulary: &Vocabulary) -> io::Result<JobResult> {
-        self.run_inner(id, vocabulary, None, None, None)
+        self.run_inner(id, vocabulary, None, None, None, None)
     }
 
     pub fn run_with_retention(
@@ -1207,7 +1210,7 @@ impl JobStore {
         policy: RetentionPolicy,
     ) -> io::Result<JobResult> {
         policy.validate()?;
-        self.run_inner(id, vocabulary, Some(policy), None, None)
+        self.run_inner(id, vocabulary, Some(policy), None, None, None)
     }
 
     fn run_inner(
@@ -1217,6 +1220,7 @@ impl JobStore {
         requested: Option<RetentionPolicy>,
         session_model: Option<(&EngineSelection, SessionAudio)>,
         progress: Option<&ProgressObserver>,
+        live_progress: Option<&LiveProgress>,
     ) -> io::Result<JobResult> {
         self.cancellation.check()?;
         let dir = self.directory(id)?;
@@ -1381,23 +1385,70 @@ impl JobStore {
                     (State::Interrupted, _) => Some("Transcribed an interrupted take up to its last saved frame.".into()),
                     _ => None,
                 };
-                let mut verified = manifest
+                let matched_proof = manifest
                     .live_coverage
                     .as_ref()
-                    .filter(|proof| proof.matches(&self.root, take_id, &manifest.selection))
-                    .and_then(|proof| proof.verified_live(&mut recovered).ok().flatten());
+                    .filter(|proof| proof.matches(&self.root, take_id, &manifest.selection));
+                let mut verified = matched_proof.and_then(|proof| proof.verified_live(&mut recovered).ok().flatten());
+                // Only bypass an otherwise valid prefix if the existing label path can receive the replacement clock. A persisted intent by itself cannot consume that clock.
+                let speakers_need_full_pass = verified.is_some()
+                    && matched_proof.is_some_and(|proof| proof.is_timed_prefix())
+                    && source.is_some();
+                if speakers_need_full_pass {
+                    verified = None;
+                }
+                let format = summary.format;
+                let mut failed_remainder = false;
                 if let Some(prefix) = verified.as_mut().filter(|prefix| !prefix.tail.is_empty()) {
+                    let frames = prefix.tail.len() as u64 / u64::from(format.channels);
+                    if let Some(live) = live_progress {
+                        live.start(SpeechPassKind::Remainder, frames, format.sample_rate);
+                    }
                     let decoder = self.engine(&manifest.selection, false)?;
-                    let decoded = match progress {
-                        Some(observe) => decoder.transcribe_pcm16_with_events(
-                            &prefix.tail, summary.format.sample_rate, summary.format.channels,
-                            &|event| match event {
-                                local_asr::DecodeEvent::Progress(sample) if sample != DecodeProgress::RESET => observe(JobProgress::Decoder(sample)),
-                                local_asr::DecodeEvent::Caption(caption) => observe(JobProgress::Caption(caption)),
-                                _ => (),
-                            },
-                        ),
-                        None => decoder.transcribe_pcm16(&prefix.tail, summary.format.sample_rate, summary.format.channels),
+                    let decoded = if let Some(proof) = matched_proof.filter(|proof| proof.is_timed_prefix()) {
+                        prefix.decode_timed_tail(summary.format.sample_rate, |pcm| {
+                            let observe_timed = |event| {
+                                live_progress::forward_timed_event(
+                                    event,
+                                    live_progress,
+                                    progress,
+                                    frames,
+                                    format.sample_rate,
+                                )
+                            };
+                            let words = decoder.transcribe_timed_pcm16_with_events(
+                                pcm,
+                                summary.format.sample_rate,
+                                summary.format.channels,
+                                &observe_timed,
+                            )
+                            .map_err(io::Error::other)?;
+                            if !proof.matches(&self.root, take_id, &manifest.selection) {
+                                return Err(invalid("The timed recognition inputs changed while decoding the suffix."));
+                            }
+                            Ok(words)
+                        })
+                    } else {
+                        match (progress, live_progress) {
+                            (None, None) => decoder.transcribe_pcm16(&prefix.tail, format.sample_rate, format.channels),
+                            _ => decoder.transcribe_pcm16_with_events(
+                                &prefix.tail, summary.format.sample_rate, summary.format.channels,
+                                &|event| match event {
+                                    local_asr::DecodeEvent::Progress(DecodeProgress::RESET) => {
+                                        if let Some(live) = live_progress {
+                                            live.restart_if_measured(SpeechPassKind::Remainder, frames, format.sample_rate);
+                                        }
+                                    }
+                                    local_asr::DecodeEvent::Progress(sample) => {
+                                        if let Some(live) = live_progress { live.advance(sample); }
+                                        if let Some(observe) = progress { observe(JobProgress::Decoder(sample)); }
+                                    }
+                                    local_asr::DecodeEvent::Caption(caption) => {
+                                        if let Some(observe) = progress { observe(JobProgress::Caption(caption)); }
+                                    }
+                                },
+                            ),
+                        }.map_err(io::Error::other)
                     };
                     match decoded {
                         Ok(tail) => {
@@ -1411,17 +1462,41 @@ impl JobStore {
                             // A short boundary can need more context, and PCM-only limits do not apply to full-file recognition.
                             self.cancellation.check()?;
                             verified = None;
+                            failed_remainder = true;
                             engine = Some(decoder);
                         }
                     }
                 }
                 let raw = if let Some(prefix) = verified {
-                    used_timed_words = manifest.live_coverage.as_ref().is_some_and(|proof| proof.is_timed());
+                    used_timed_words = matched_proof.is_some_and(|proof| proof.is_timed() && !proof.is_timed_prefix());
+                    if let Some(live) = live_progress {
+                        live.finish_reuse();
+                    }
                     if let Some(observe) = progress {
                         observe(JobProgress::Decoder(DecodeProgress { completed: 1, total: 1 }));
                     }
                     prefix.text
                 } else {
+                    let pass_kind = live_progress.map(|live| {
+                        if speakers_need_full_pass {
+                            SpeechPassKind::SpeakerTiming
+                        } else {
+                            live.context.full_pass_kind(manifest.live_coverage.is_some(), failed_remainder)
+                        }
+                    });
+                    if let Some((live, kind)) = live_progress.zip(pass_kind) {
+                        live.start(kind, summary.frames, format.sample_rate);
+                    }
+                    let forward_sample = |sample| {
+                        if let Some((live, kind)) = live_progress.zip(pass_kind) {
+                            if sample == DecodeProgress::RESET {
+                                live.restart_if_measured(kind, summary.frames, format.sample_rate);
+                            } else {
+                                live.advance(sample);
+                            }
+                        }
+                        if let Some(observe) = progress { observe(JobProgress::Decoder(sample)); }
+                    };
                     if let Some(observe) = progress {
                         observe(JobProgress::Decoder(DecodeProgress::RESET));
                     }
@@ -1433,7 +1508,11 @@ impl JobStore {
                         && summary.state == State::Completed && summary.tail == Tail::Clean
                         && let Some(observe) = progress
                     {
-                        match self.stream_finalized(&mut recovered, observe, source.is_some(), |pcm, want_timing| {
+                        let forward_stream = |event| match event {
+                            JobProgress::Decoder(sample) => forward_sample(sample),
+                            event => observe(event),
+                        };
+                        let streamed = match self.stream_finalized(&mut recovered, &forward_stream, source.is_some(), |pcm, want_timing| {
                             let format = summary.format;
                             if want_timing {
                                 engine.transcribe_resident_pcm16_with_timing(pcm, format.sample_rate, format.channels)
@@ -1448,7 +1527,11 @@ impl JobStore {
                                 observe(JobProgress::Decoder(DecodeProgress::RESET));
                                 None
                             }
+                        };
+                        if streamed.is_none() && let Some((live, kind)) = live_progress.zip(pass_kind) {
+                            live.restart_if_measured(kind, summary.frames, format.sample_rate);
                         }
+                        streamed
                     } else {
                         None
                     };
@@ -1466,13 +1549,11 @@ impl JobStore {
                             .tempfile_in(&dir)?;
                         recovered.write_wav(wav.as_file_mut())?;
                         drop(recovered);
-                        let forward = |event| {
-                            if let Some(observe) = progress {
-                                observe(match event {
-                                    local_asr::DecodeEvent::Progress(sample) => JobProgress::Decoder(sample),
-                                    local_asr::DecodeEvent::Caption(caption) => JobProgress::Caption(caption),
-                                });
-                            }
+                        let forward = |event| match event {
+                            local_asr::DecodeEvent::Progress(sample) => forward_sample(sample),
+                            local_asr::DecodeEvent::Caption(caption) => {
+                                if let Some(observe) = progress { observe(JobProgress::Caption(caption)); }
+                            },
                         };
                         let raw = if let Some(source) = source.filter(|_| summary.state == State::Completed && summary.tail == Tail::Clean) {
                             let (raw, words) = engine.transcribe_wav_with_timing(
@@ -1486,6 +1567,9 @@ impl JobStore {
                                 None => engine.transcribe_wav(wav.path()),
                             }.map_err(io::Error::other)?
                         };
+                        if let Some(live) = live_progress {
+                            live.advance(DecodeProgress { completed: 1, total: 1 });
+                        }
                         wav.close()?;
                         raw
                     }
@@ -1548,7 +1632,7 @@ impl JobStore {
     fn stream_finalized(
         &self,
         take: &mut capture_store::Recovered,
-        observe: &ProgressObserver,
+        observe: &(dyn Fn(JobProgress) + Send + Sync),
         want_timing: bool,
         mut decode_window: impl FnMut(&[i16], bool) -> io::Result<(String, Option<Vec<TimedWord>>)>,
     ) -> io::Result<Option<FinalStream>> {
@@ -1611,7 +1695,7 @@ impl JobStore {
     }
 
     pub fn recover_session_audio(&self, id: &str, vocabulary: &Vocabulary, selection: &EngineSelection, source: SessionAudio) -> io::Result<JobResult> {
-        self.run_inner(id, vocabulary, None, Some((selection, source)), None)
+        self.run_inner(id, vocabulary, None, Some((selection, source)), None, None)
     }
 
     /// Explicitly start a detached-from-capture worker. Retain the handle to receive its result or error; dropping a handle does not cancel a job.
@@ -1620,7 +1704,7 @@ impl JobStore {
         id: &str,
         vocabulary: Vocabulary,
     ) -> io::Result<JoinHandle<io::Result<JobResult>>> {
-        self.spawn_inner(id, vocabulary, None, None)
+        self.spawn_inner(id, vocabulary, None, None, None)
     }
 
     pub fn spawn_with_retention(
@@ -1630,7 +1714,7 @@ impl JobStore {
         policy: RetentionPolicy,
     ) -> io::Result<JoinHandle<io::Result<JobResult>>> {
         policy.validate()?;
-        self.spawn_inner(id, vocabulary, Some(policy), None)
+        self.spawn_inner(id, vocabulary, Some(policy), None, None)
     }
 
     /// Observe only actual decoder work in the final pass, never speculative or replayed live captions.
@@ -1658,7 +1742,28 @@ impl JobStore {
         if let Some(policy) = policy {
             policy.validate()?;
         }
-        self.spawn_inner(id, vocabulary, policy, Some(Box::new(observe)))
+        self.spawn_inner(id, vocabulary, policy, Some(Box::new(observe)), None)
+    }
+
+    /// Stop-only observer. Existing retry and import observers keep their own progress contract.
+    pub fn spawn_with_live_progress(
+        &self,
+        id: &str,
+        vocabulary: Vocabulary,
+        policy: Option<RetentionPolicy>,
+        context: LiveSpeechContext,
+        observe: impl Fn(SpeechPassEvent) + Send + Sync + 'static,
+        caption: impl Fn(String) + Send + Sync + 'static,
+    ) -> io::Result<JoinHandle<io::Result<JobResult>>> {
+        if let Some(policy) = policy {
+            policy.validate()?;
+        }
+        let progress = move |event| {
+            if let JobProgress::Caption(words) = event {
+                caption(words);
+            }
+        };
+        self.spawn_inner(id, vocabulary, policy, Some(Box::new(progress)), Some(LiveProgress::new(context, observe)))
     }
 
     fn spawn_inner(
@@ -1667,12 +1772,13 @@ impl JobStore {
         vocabulary: Vocabulary,
         policy: Option<RetentionPolicy>,
         progress: Option<Box<ProgressObserver>>,
+        live_progress: Option<LiveProgress>,
     ) -> io::Result<JoinHandle<io::Result<JobResult>>> {
         let store = self.clone();
         let id = id.to_owned();
         thread::Builder::new()
             .name("utterlane-transcription".into())
-            .spawn(move || store.run_inner(&id, &vocabulary, policy, None, progress.as_deref()))
+            .spawn(move || store.run_inner(&id, &vocabulary, policy, None, progress.as_deref(), live_progress.as_ref()))
     }
 
     /// Label a whole imported file from its accepted in-memory word clock. A stale or missing clock starts one fresh timed pass over the verified original; a text-off result remains in memory and never writes labels or timing to disk.

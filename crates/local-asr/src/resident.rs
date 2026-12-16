@@ -942,6 +942,123 @@ mod tests {
         }
     }
 
+    fn timed_worker_engine(root: &Path, behavior: &str) -> (super::super::CrispAsr, PathBuf) {
+        use std::process::Command;
+
+        let worker = root.join(format!("timed-suffix-worker{}", std::env::consts::EXE_SUFFIX));
+        assert!(
+            Command::new("rustc")
+                .args(["--edition=2024", "-C", "debuginfo=0"])
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/timed_suffix_worker.rs"))
+                .arg("-o")
+                .arg(&worker)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let dll = root.join("dummy-library");
+        std::fs::write(&dll, b"fixture").unwrap();
+        let model = root.join("timed.gguf");
+        std::fs::write(&model, format!("GGUF{behavior}")).unwrap();
+        let engine = super::super::CrispAsr {
+            cancellation: Cancellation::default(),
+            executable: root.join("unused-cli"),
+            model: model.clone(),
+            backend: "parakeet".into(),
+            language: None,
+            background_paused: None,
+            live: false,
+            threads: None,
+            processors: None,
+            resident: Some(Lease {
+                state: Arc::new(LeaseState {
+                    paths: Paths { worker, dll },
+                    active: AtomicBool::new(false),
+                    usable: AtomicBool::new(true),
+                }),
+                recording: None,
+            }),
+        };
+        (engine, model)
+    }
+
+    #[test]
+    fn held_open_timed_suffix_forwards_progress_before_words_and_resets_on_failure() {
+        let _resident = admission_tests::Resident::enabled();
+        for (behavior, failure) in [("progress", false), ("fail", true)] {
+            let root = tempfile::tempdir().unwrap();
+            let (engine, model) = timed_worker_engine(root.path(), behavior);
+            let marker = PathBuf::from(format!("{}.continue", model.display()));
+            let samples: Vec<i16> = (0..320).map(|frame| (frame * 17) as i16).collect();
+            let returned = Arc::new(AtomicBool::new(false));
+            let returned_in_observer = returned.clone();
+            let marker_in_observer = marker.clone();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let observed = events.clone();
+            let result = engine.transcribe_timed_pcm16_with_events(
+                &samples,
+                16_000,
+                1,
+                &|event| {
+                    assert!(
+                        !returned_in_observer.load(Ordering::Acquire),
+                        "progress must arrive while the timed decode is held open"
+                    );
+                    if event
+                        == DecodeEvent::Progress(DecodeProgress {
+                            completed: 1,
+                            total: 4,
+                        })
+                    {
+                        std::fs::write(&marker_in_observer, b"continue").unwrap();
+                    }
+                    observed.lock().unwrap().push(event);
+                },
+            );
+            returned.store(true, Ordering::Release);
+            let events = events.lock().unwrap().clone();
+            if failure {
+                assert!(result.is_ok(), "{result:?}");
+                assert!(result.unwrap().is_none());
+                assert_eq!(
+                    events,
+                    [
+                        DecodeEvent::Progress(DecodeProgress {
+                            completed: 1,
+                            total: 4
+                        }),
+                        DecodeEvent::Progress(DecodeProgress::RESET),
+                    ]
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap(),
+                    Some(vec![crate::TimedWord {
+                        start_frame: 0,
+                        end_frame: Some(160),
+                        text: "hello".into(),
+                    }])
+                );
+                assert_eq!(
+                    events,
+                    [
+                        DecodeEvent::Progress(DecodeProgress {
+                            completed: 1,
+                            total: 4
+                        }),
+                        DecodeEvent::Progress(DecodeProgress {
+                            completed: 2,
+                            total: 4
+                        }),
+                    ]
+                );
+                let received = std::fs::read(format!("{}.pcm", model.display())).unwrap();
+                let expected: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+                assert_eq!(received, expected, "the owned timed decode must receive the exact suffix PCM");
+            }
+        }
+    }
+
     #[test]
     fn finalized_pcm_windows_wait_for_the_decoder_even_when_drafts_yield() {
         let _resident = admission_tests::Resident::enabled();

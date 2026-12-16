@@ -546,6 +546,9 @@ fn decode_snapshot(value: &Variant<'_>) -> io::Result<Snapshot> {
         warning: optional_text(c"warning")?,
         recognition: optional_text(c"recognition")?,
         finishing,
+        progress_title: optional_text(c"progressTitle")?,
+        progress_reason: optional_text(c"progressReason")?,
+        replay: field(c"replay").ok().map(|value| wire::boolean(&value)).transpose()?.unwrap_or(false),
         fraction: field(c"fraction")
             .ok()
             .map(|value| unit(&value))
@@ -595,6 +598,12 @@ mod tests {
         let state = Snapshot {
             instance: "a1".repeat(24),
             visible: true,
+            finishing: true,
+            progress_title: Some("Reprocessing audio".into()),
+            progress_reason: Some("Reprocessing audio: live segments could not be joined reliably.".into()),
+            replay: true,
+            fraction: Some(0.0),
+            eta: Some(11),
             keyboard_wanted: true,
             keyboard_serial: 4,
             ..Snapshot::default()

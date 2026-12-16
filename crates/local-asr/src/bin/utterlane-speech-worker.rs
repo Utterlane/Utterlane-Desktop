@@ -1,6 +1,6 @@
 //! CrispASR child process. Runs one request at a time over stdin/stdout, keeping the same model until the parent closes stdin or terminates the worker.
 //!
-//! Request: LE u32 interleaved PCM16 sample count, LE u32 sample rate, LE u16 channels, u8 language byte count, u8 mode, then language bytes and LE i16 samples. Mode bit 0 selects full-source decoding; bit 1 requests captions and native progress. With READY 4, bit 2 adds a half-open range (two LE u32 source frame indices) after language and before PCM, and TEXT carries framed word starts and text.
+//! Request: LE u32 interleaved PCM16 sample count, LE u32 sample rate, LE u16 channels, u8 language byte count, u8 mode, then language bytes and LE i16 samples. Mode bit 0 selects full-source decoding and native progress; bit 1 requests captions and native progress. With READY 4, bit 2 adds a half-open range (two LE u32 source frame indices) after language and before PCM, streams native progress, and TEXT carries framed word starts and text.
 //! Response: READY 1 at startup (READY 2 when the parent requests caption support through the environment). Each decode emits zero or more PROGRESS lines and CAPTION frames, then a terminal TEXT frame or ERROR line. A CAPTION or TEXT header declares the exact UTF-8 byte length of its payload. A bad/incomplete request ends the process; ERROR after a complete request leaves it synchronized.
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -39,6 +39,10 @@ mod protocol {
 
     pub(super) fn use_chunked(full: bool, mono_samples: usize) -> bool {
         full && mono_samples > 30 * PARAKEET_RATE as usize
+    }
+
+    pub(super) fn reports_native_progress(full: bool, captions: bool, owned: bool) -> bool {
+        full || captions || owned
     }
 
     pub(super) struct Request {
@@ -695,7 +699,7 @@ mod native {
                 language.as_ptr().cast()
             };
             let session = self.handle.as_ptr();
-            let progress = full || captions;
+            let progress = super::protocol::reports_native_progress(full, captions, owned.is_some());
             let user_data = output.user_data();
             let raw = unsafe {
                 if captions {
@@ -995,6 +999,54 @@ mod tests {
         bytes.extend(channels.to_le_bytes());
         bytes.extend([language_len, mode]);
         bytes
+    }
+
+    #[test]
+    fn timed_owned_requests_enable_native_progress_frames() {
+        assert!(reports_native_progress(false, false, true));
+        assert!(reports_native_progress(true, false, false));
+        assert!(reports_native_progress(false, true, false));
+        assert!(!reports_native_progress(false, false, false));
+    }
+
+    #[test]
+    fn owned_timed_request_streams_progress_before_terminal_words() {
+        use std::{io::{self, Write}, sync::mpsc, time::Duration};
+
+        struct Pipe {
+            writes: Vec<u8>,
+            progress_flushed: Option<mpsc::Sender<()>>,
+        }
+
+        impl Write for Pipe {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.writes.write(buf)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if self.writes.ends_with(b"PROGRESS 1 4\n")
+                    && let Some(signal) = self.progress_flushed.take()
+                {
+                    signal.send(()).unwrap();
+                }
+                Ok(())
+            }
+        }
+
+        let mut bytes = header(320, 16_000, 1, 0, 4);
+        bytes.extend(0_u32.to_le_bytes());
+        bytes.extend(320_u32.to_le_bytes());
+        bytes.extend([0; 640]);
+        let (send, receive) = mpsc::channel();
+        let mut pipe = Pipe { writes: Vec::new(), progress_flushed: Some(send) };
+        serve(&mut bytes.as_slice(), &mut pipe, 6, |request, state| {
+            assert_eq!(request.owned, Some(0..320));
+            assert!(!request.full && !request.captions);
+            unsafe { on_progress(1, 4, state.user_data()) };
+            receive.recv_timeout(Duration::from_secs(2)).expect("progress was held until decode completed");
+            Ok("0:160 5\nhello".to_owned())
+        }).unwrap();
+        assert_eq!(pipe.writes, b"READY 6\nPROGRESS 1 4\nTEXT 13\n0:160 5\nhello");
     }
 
     #[test]

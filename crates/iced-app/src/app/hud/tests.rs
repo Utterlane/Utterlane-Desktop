@@ -1004,11 +1004,11 @@ fn workspace_and_hud_read_the_same_finalization_projection() {
         caption: "Shared caption".into(),
         plan: Some(plan),
     });
-    let (fraction, measurement) = app.finishing_progress().expect("finalization projection");
+    let display = app.finishing_progress().expect("finalization projection");
     let take = app.hud_finishing.visible(false).expect("visible finishing take");
-    assert_eq!(take.fraction(), Some(fraction));
-    assert_eq!(take.measurement(false), measurement);
-    assert_eq!(measurement, "≈ 1s left");
+    assert_eq!(take.fraction(), display.fraction);
+    assert_eq!(take.measurement(false), display.measurement);
+    assert_eq!(display.measurement, "≈ 1s left");
 }
 
 #[test]

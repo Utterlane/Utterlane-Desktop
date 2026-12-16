@@ -118,8 +118,9 @@ pub fn main_body<'a>(app: &'a App, body: Element<'a,Message>) -> Element<'a,Mess
         top = top.push(text(speaker).size(13));
     }
     let finishing_progress = app.finishing_progress();
-    if let Some((fraction, measurement)) = &finishing_progress {
-        top = top.push(finishing_progress_card(*fraction, measurement.clone()));
+    let shows_finishing_progress = finishing_progress.is_some();
+    if let Some(display) = finishing_progress {
+        top = top.push(finishing_progress_card(display));
     }
     if let Some(warning)=&app.warning {top=top.push(copyable(WARNING_ID, text(warning).size(13)));}
     let r = &app.recovery;
@@ -132,7 +133,7 @@ pub fn main_body<'a>(app: &'a App, body: Element<'a,Message>) -> Element<'a,Mess
     let finishing = app.finishing_count();
     // The progress card already names the take it describes. Keep a separate count only for
     // additional takes that are waiting behind it.
-    let finishing_without_card = finishing.saturating_sub(usize::from(finishing_progress.is_some()));
+    let finishing_without_card = finishing.saturating_sub(usize::from(shows_finishing_progress));
     if finishing_without_card > 0 {
         let summary = if finishing_without_card == 1 {
             "Another recording is finishing".into()
@@ -179,21 +180,29 @@ pub(crate) fn capture_interruption(app: &App, from_hud: bool) -> Element<'_, Mes
 
 /// The workspace mirror of the HUD finalization track. The percentage and remaining time come
 /// from the same shared tracker, so switching surfaces cannot show a different estimate.
-fn finishing_progress_card(fraction: f64, measurement: String) -> Element<'static, Message> {
-    let percent = (fraction.clamp(0., 1.) * 100.).round() as u32;
-    container(
-        column![
-            row![
-                text("Transcribing").size(13),
-                text(format!("{percent}%")).size(13),
-                text(measurement).size(13).width(Fill).align_x(iced::alignment::Horizontal::Right),
-            ]
-            .spacing(8)
-            .align_y(iced::Center),
-            progress_bar(0.0..=1.0, fraction.clamp(0., 1.) as f32).girth(8),
-        ]
-        .spacing(7),
-    )
+fn finishing_progress_card(display: crate::app::hud::FinishingDisplay) -> Element<'static, Message> {
+    let mut labels = row![text(display.title).size(13)].spacing(8).align_y(iced::Center);
+    if let Some(fraction) = display.fraction {
+        let percent = text(format!("{}%", crate::app::hud::percentage(fraction))).size(13);
+        labels = labels.push(percent);
+    }
+    labels = labels.push(text(display.measurement).size(13).width(Fill).align_x(iced::alignment::Horizontal::Right));
+    let mut card = column![labels.wrap()].spacing(7);
+    if let Some(reason) = display.reason {
+        card = card.push(text(reason).size(13));
+    }
+    if let Some(fraction) = display.fraction {
+        let mut track = progress_bar(0.0..=1.0, fraction.clamp(0., 1.) as f32).girth(8);
+        if display.replay {
+            track = track.style(|theme| {
+                let mut style = iced::widget::progress_bar::primary(theme);
+                style.bar = crate::workspace::replay_violet(theme).into();
+                style
+            });
+        }
+        card = card.push(track);
+    }
+    container(card)
     .padding(12)
     .width(Fill)
     .style(container::rounded_box)
@@ -349,9 +358,13 @@ mod button_tests {
     fn finishing_card_paints_a_measured_track_in_both_themes() {
         for dark in [false, true] {
             let theme = crate::workspace::theme(dark);
-            let size = Size::new(420., 74.);
+            // The replay reason wraps above the track, so the card needs room for both rows.
+            let size = Size::new(420., 120.);
             let render = |fraction: f64| {
-                let mut element = finishing_progress_card(fraction, "≈ 30s left".into());
+                let mut element = finishing_progress_card(crate::app::hud::FinishingDisplay {
+                    fraction: Some(fraction), title: "Reprocessing audio", reason: Some("Reprocessing audio: live segments could not be joined reliably."),
+                    replay: true, measurement: "≈ 30s left".into(),
+                });
                 let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
                 let mut tree = Tree::new(element.as_widget());
                 let node = element.as_widget_mut().layout(
@@ -368,16 +381,16 @@ mod button_tests {
                     mouse::Cursor::Unavailable,
                     &Rectangle::with_size(size),
                 );
-                renderer.screenshot(Size::new(420, 74), 1., Color::WHITE)
+                renderer.screenshot(Size::new(420, 120), 1., Color::WHITE)
             };
             let empty = render(0.0);
             let half = render(0.5);
             // The label row is readable at the top, and the measured fill reaches the middle.
-            let ink = |pixels: &[u8], y: usize| {
-                (2..68).any(|x| pixels[(y * 420 + x) * 4] != 255)
-            };
-            assert!(ink(&half, 14), "label ink in dark = {dark}");
-            let filled = (30..70).any(|y| {
+            let ink = (0..40).any(|y| {
+                (4..416).any(|x| half[(y * 420 + x) * 4] != 255)
+            });
+            assert!(ink, "label ink in dark = {dark}");
+            let filled = (45..118).any(|y| {
                 (40..180).any(|x| half[(y * 420 + x) * 4] != empty[(y * 420 + x) * 4])
             });
             assert!(filled, "measured fill in dark = {dark}");

@@ -1,4 +1,4 @@
-use super::NSTextField;
+use super::{MacHudProgress, NSTextField};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send, rc::Retained};
 use objc2_app_kit::{
     NSBezierPath, NSColor, NSFont, NSGradient, NSGraphicsContext, NSTextAlignment, NSView,
@@ -15,6 +15,8 @@ pub(super) const HEIGHT: f64 = 28.;
 struct Paint {
     fraction: Option<f64>,
     dark: bool,
+    replay: bool,
+    separate: bool,
 }
 
 struct TrackState {
@@ -32,8 +34,11 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _: NSRect) {
             let paint = self.ivars().paint.get();
-            let bounds = self.bounds();
-            let radius = HEIGHT / 2.;
+            let mut bounds = self.bounds();
+            if paint.separate {
+                bounds.size.height = 6.;
+            }
+            let radius = bounds.size.height / 2.;
             let shape = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius);
             let (background, colors) = if paint.dark {
                 (0x202f47, [0x59448f, 0x2a4f85, 0x17647d])
@@ -52,7 +57,10 @@ define_class!(
             shape.addClip();
             NSBezierPath::bezierPathWithRect(fill).addClip();
             let colors = colors.map(|color| rgb(color, 1.));
-            if let Some(gradient) = NSGradient::initWithColors(
+            if paint.replay {
+                rgb(if paint.dark { 0xD0B7FF } else { 0x7750BC }, 1.).setFill();
+                NSBezierPath::fillRect(fill);
+            } else if let Some(gradient) = NSGradient::initWithColors(
                 NSGradient::alloc(), &objc2_foundation::NSArray::from_retained_slice(&colors),
             ) {
                 gradient.drawInRect_angle(bounds, 0.);
@@ -87,7 +95,7 @@ pub(super) struct Progress {
     track: Retained<Track>,
     title: Retained<NSTextField>,
     eta: Retained<NSTextField>,
-    labels: RefCell<(String, String)>,
+    labels: RefCell<(String, String, String)>,
     active: Cell<bool>,
 }
 
@@ -120,6 +128,10 @@ impl Progress {
         self.active.get()
     }
 
+    pub(super) fn separate(&self) -> bool {
+        self.visible() && self.track.ivars().paint.get().separate
+    }
+
     pub(super) fn show_track(&self, show: bool) {
         self.track.setHidden(!show);
     }
@@ -140,14 +152,19 @@ impl Progress {
         self.track.setNeedsDisplay(true);
     }
 
-    pub(super) fn set(&self, fraction: Option<f64>, labels: Option<(&str, &str)>, dark: bool) {
+    pub(super) fn set(&self, fraction: Option<f64>, display: Option<&MacHudProgress<'_>>, dark: bool) {
+        let labels = display.map(|progress| (progress.title, progress.normal_eta, progress.compact_eta));
         let active = labels.is_some();
         let changed_visibility = self.active.replace(active) != active;
         if !active && changed_visibility {
             self.show_track(false);
         }
-        if let Some((normal, compact)) = labels {
-            let paint = Paint { fraction, dark };
+        if let Some((title, normal, compact)) = labels {
+            let paint = Paint {
+                fraction, dark,
+                replay: display.is_some_and(|progress| progress.replay),
+                separate: display.is_some_and(|progress| progress.reason.is_some()),
+            };
             let previous = self.track.ivars().paint.replace(paint);
             if previous != paint || changed_visibility {
                 self.track.setNeedsDisplay(true);
@@ -158,13 +175,13 @@ impl Progress {
                 }
             }
             let mut labels = self.labels.borrow_mut();
-            if labels.0 != normal
-                || labels.1 != compact
-                || previous.dark != dark
+            if labels.0 != title || labels.1 != normal || labels.2 != compact
+                || previous.dark != dark || previous.separate != paint.separate
                 || changed_visibility
             {
-                normal.clone_into(&mut labels.0);
-                compact.clone_into(&mut labels.1);
+                title.clone_into(&mut labels.0);
+                normal.clone_into(&mut labels.1);
+                compact.clone_into(&mut labels.2);
                 drop(labels);
                 self.layout_labels();
             }
@@ -180,7 +197,7 @@ impl Progress {
         let width = self.track.bounds().size.width;
         let narrow = width < 122.;
         let inset = if narrow { 4. } else { 8. };
-        let title_width = if narrow { 54. } else { 76. };
+        let title_width = if self.separate() { 32. } else if narrow { 54. } else { 94. };
         let text_color = rgb(
             if self.track.ivars().paint.get().dark {
                 0xf6f8ff
@@ -203,18 +220,20 @@ impl Progress {
             11.
         })));
         let labels = self.labels.borrow();
+        self.title.setStringValue(&NSString::from_str(&labels.0));
         self.eta
             .setStringValue(&NSString::from_str(if width < 172. {
-                &labels.1
+                &labels.2
             } else {
-                &labels.0
+                &labels.1
             }));
+        let lift = if self.separate() { 4. } else { 0. };
         self.title.setFrame(NSRect::new(
-            NSPoint::new(inset, 5.),
+            NSPoint::new(inset, 5. + lift),
             NSSize::new(title_width, 18.),
         ));
         self.eta.setFrame(NSRect::new(
-            NSPoint::new(inset + title_width, 4.),
+            NSPoint::new(inset + title_width, 4. + lift),
             NSSize::new((width - 2. * inset - title_width).max(0.), 18.),
         ));
     }

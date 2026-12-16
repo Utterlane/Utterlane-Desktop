@@ -41,7 +41,7 @@ pub(crate) use focus::{cycle_focus, focus_first_in, focus_in, focus_target_exist
 pub(crate) use focus::{cycle_operation, reveal_operation};
 pub use guide::Guide;
 pub use style::theme;
-pub(crate) use style::{BUTTON_PADDING, Look};
+pub(crate) use style::{BUTTON_PADDING, Look, replay_violet};
 pub(crate) use switch::animated_switch;
 
 use iced::Element;

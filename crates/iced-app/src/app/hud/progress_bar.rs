@@ -1,7 +1,7 @@
 //! Only the measured portion is painted over the track. Animation changes the stripes, never the measured boundary.
-use super::{Message, finishing::Take};
+use super::{Message, finishing::Take, percentage};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer, svg, widget::Tree};
-use iced::widget::{container, row, stack, text};
+use iced::widget::{column, container, row, stack, text};
 use iced::{
     Border, Center, Degrees, Element, Fill, Length, Point, Rectangle, Renderer, Size, Theme, color,
     gradient, mouse, window,
@@ -23,8 +23,15 @@ static STRIPES: LazyLock<svg::Handle> = LazyLock::new(|| {
 pub(super) fn view<'a>(take: &Take, bar_width: f32) -> Element<'a, Message> {
     let compact = bar_width < 172.;
     let narrow = bar_width < 122.;
+    let separate_track = take.reason().is_some();
+    let track = Track { progress: take.fraction(), replay: take.replay(), separate_track };
+    let label = if separate_track {
+        format!("{}%", percentage(take.fraction().unwrap_or(0.0)))
+    } else {
+        take.title().into()
+    };
     let labels = row![
-        text("Transcribing")
+        text(label)
             .size(if narrow { 9 } else { 12 })
             .wrapping(text::Wrapping::None),
         text(take.measurement(compact))
@@ -35,10 +42,14 @@ pub(super) fn view<'a>(take: &Take, bar_width: f32) -> Element<'a, Message> {
     ]
     .spacing(if narrow { 2 } else { 4 })
     .align_y(Center);
+    if separate_track {
+        return container(column![labels, Element::new(track)].spacing(2))
+            .padding([0, 3]).width(Fill).height(HEIGHT).align_y(Center)
+            .style(|theme: &Theme| container::Style::default().color(theme.palette().text))
+            .into();
+    }
     stack![
-        Element::new(Track {
-            progress: take.fraction(),
-        }),
+        Element::new(track),
         container(labels)
             .width(Fill)
             .height(HEIGHT)
@@ -51,21 +62,27 @@ pub(super) fn view<'a>(take: &Take, bar_width: f32) -> Element<'a, Message> {
 
 struct Track {
     progress: Option<f64>,
+    replay: bool,
+    separate_track: bool,
 }
 
 impl Track {
     fn moving(&self) -> bool {
         self.progress.is_some_and(|fraction| fraction > 0. && fraction < 1.)
     }
+
+    fn height(&self) -> f32 {
+        if self.separate_track { 6. } else { HEIGHT }
+    }
 }
 
 impl Widget<Message, Theme, Renderer> for Track {
     fn size(&self) -> Size<Length> {
-        Size::new(Fill, Length::Fixed(HEIGHT))
+        Size::new(Fill, Length::Fixed(self.height()))
     }
 
     fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
-        layout::atomic(limits, Fill, HEIGHT)
+        layout::atomic(limits, Fill, self.height())
     }
 
     fn update(
@@ -112,7 +129,7 @@ impl Widget<Message, Theme, Renderer> for Track {
         };
         let quad = renderer::Quad {
             bounds,
-            border: Border::default().rounded(HEIGHT / 2.),
+            border: Border::default().rounded(self.height() / 2.),
             ..Default::default()
         };
         renderer.fill_quad(quad, track);
@@ -125,13 +142,14 @@ impl Widget<Message, Theme, Renderer> for Track {
             return;
         }
         renderer.with_layer(filled, |renderer| {
-            renderer.fill_quad(
-                quad,
-                gradient::Linear::new(Degrees(90.))
+            if self.replay {
+                renderer.fill_quad(quad, crate::workspace::replay_violet(theme));
+            } else {
+                renderer.fill_quad(quad, gradient::Linear::new(Degrees(90.))
                     .add_stop(0., colors[0])
                     .add_stop(0.5, colors[1])
-                    .add_stop(1., colors[2]),
-            );
+                    .add_stop(1., colors[2]));
+            }
         });
         // Keep the pattern inside the rounded ends. The solid fill still occupies the entire measured width.
         let stripe_left = bounds.x + 5.;
@@ -139,11 +157,12 @@ impl Widget<Message, Theme, Renderer> for Track {
         if stripe_right <= stripe_left {
             return;
         }
+        let edge = if self.separate_track { 1. } else { 4. };
         let clip = Rectangle {
             x: stripe_left,
-            y: bounds.y + 4.,
+            y: bounds.y + edge,
             width: stripe_right - stripe_left,
-            height: bounds.height - 8.,
+            height: bounds.height - 2. * edge,
         };
         let phase = if self.moving() {
             (EPOCH.elapsed().as_secs_f32() / 1.85).fract() * STRIPE_PITCH
@@ -177,7 +196,7 @@ mod tests {
             let size = Size::new(200., HEIGHT);
             let bounds = Rectangle::with_size(size);
             let mut render = |progress| {
-                let mut track = Track { progress };
+                let mut track = Track { progress, replay: false, separate_track: false };
                 let mut tree = Tree::new(&track as &dyn Widget<Message, Theme, Renderer>);
                 let node =
                     track.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
@@ -217,6 +236,25 @@ mod tests {
             assert!(has_stripe, "the measured fill has visible soft stripes");
             // The far corner stays transparent even when the gradient reaches the whole track.
             assert_eq!(full[(200 - 1) * 4 + 3], 0);
+        }
+    }
+
+    #[test]
+    fn replay_uses_blue_harmony_violet_only_in_the_measured_fill() {
+        for (dark, violet) in [(false, [119, 80, 188]), (true, [208, 183, 255])] {
+            let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+            let theme = super::super::theme(dark);
+            let size = Size::new(100., 6.);
+            let bounds = Rectangle::with_size(size);
+            let mut track = Track { progress: Some(0.5), replay: true, separate_track: true };
+            let mut tree = Tree::new(&track as &dyn Widget<Message, Theme, Renderer>);
+            let node = track.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+            track.draw(&tree, &mut renderer, &theme, &renderer::Style::default(),
+                Layout::new(&node), mouse::Cursor::Unavailable, &bounds);
+            let pixels = renderer.screenshot(Size::new(100, 6), 1., Color::WHITE);
+            // The first row is outside the stripe inset and the rounded ends.
+            assert_eq!(pixels[20 * 4..20 * 4 + 3], violet);
+            assert_ne!(pixels[70 * 4..70 * 4 + 3], violet);
         }
     }
 
@@ -275,7 +313,7 @@ mod tests {
             (Some(0.4), true),
             (Some(1.), false),
         ] {
-            let mut track = Track { progress };
+            let mut track = Track { progress, replay: false, separate_track: false };
             let mut tree = Tree::new(&track as &dyn Widget<Message, Theme, Renderer>);
             let node = track.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
             let mut messages = Vec::new();

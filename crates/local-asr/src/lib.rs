@@ -599,6 +599,32 @@ impl CrispAsr {
         sample_rate: u32,
         channels: u16,
     ) -> Result<Option<Vec<TimedWord>>, AsrError> {
+        self.transcribe_timed_pcm16_inner(samples, sample_rate, channels, None)
+    }
+
+    /// Like [`Self::transcribe_timed_pcm16`], with progress from that same timed decode attempt.
+    pub fn transcribe_timed_pcm16_with_events(
+        &self,
+        samples: &[i16],
+        sample_rate: u32,
+        channels: u16,
+        observe: EventObserver<'_>,
+    ) -> Result<Option<Vec<TimedWord>>, AsrError> {
+        self.transcribe_timed_pcm16_inner(
+            samples,
+            sample_rate,
+            channels,
+            Some(DecodeObserver::Events(observe)),
+        )
+    }
+
+    fn transcribe_timed_pcm16_inner(
+        &self,
+        samples: &[i16],
+        sample_rate: u32,
+        channels: u16,
+        observer: Option<DecodeObserver<'_>>,
+    ) -> Result<Option<Vec<TimedWord>>, AsrError> {
         if let Some(resident) = &self.resident {
             let header = pcm_header(samples.len(), sample_rate, channels)?;
             let frames = samples.len() / usize::from(channels);
@@ -609,7 +635,7 @@ impl CrispAsr {
             let selected_model = open_gguf(&self.model)?;
             let result = resident.transcribe(
                 &self.model, &selected_model, &mut Input::Pcm { header, samples }, self.language.as_deref(),
-                &self.cancellation, None, false, self.threads, Some(0..frames as u32),
+                &self.cancellation, observer, false, self.threads, Some(0..frames as u32),
             )?;
             return Ok(result.and_then(|text| parse_timed_words(&text, frames as u32).ok()));
         }
