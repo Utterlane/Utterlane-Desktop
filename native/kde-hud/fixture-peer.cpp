@@ -32,7 +32,16 @@ public:
         if (!snapshot)
             return false;
         const auto progress = snapshot->value("progress").toMap();
-        return progress.value("etaLabel").toString() == "Time unavailable" && !progress.contains("fraction");
+        auto stale = stopped;
+        stale.insert("progressKind", "stale");
+        stale.insert("fraction", 0.5);
+        stale.insert("eta", uint(4));
+        const auto staleSnapshot = wire::snapshot(stale);
+        const auto staleProgress = staleSnapshot ? staleSnapshot->value("progress").toMap() : QVariantMap{};
+        return progress.value("etaLabel").toString() == "Time unavailable" && !progress.contains("fraction") &&
+               staleSnapshot && staleSnapshot->value("progressKind").toString() == "stale" &&
+               staleProgress.value("etaLabel").toString() == "Estimate unavailable" &&
+               staleProgress.contains("fraction") && !staleProgress.contains("eta") && !staleSnapshot->contains("eta");
     }
 
     bool launch(const QString &binary) {

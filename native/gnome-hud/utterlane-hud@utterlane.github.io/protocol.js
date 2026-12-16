@@ -52,7 +52,7 @@ export class Presentation {
             ![next.revision, next.epoch, next.generation, next.elapsed, next.keyboardSerial].every(isCounter) ||
             (next.take !== undefined && !isCounter(next.take)) ||
             !['unavailable', 'idle', 'starting', 'recording', 'stop_tail'].includes(next.capture) ||
-            !['unavailable', 'estimating', 'measured', 'finishing'].includes(next.progressKind) ||
+            !['unavailable', 'estimating', 'measured', 'finishing', 'stale'].includes(next.progressKind) ||
             !['light', 'dark'].includes(next.theme) || !SCALES.includes(next.scale) ||
             ![next.visible, next.collapse, next.keyboardWanted].every(value => typeof value === 'boolean') ||
             (next.raise !== undefined && !isCounter(next.raise)) ||

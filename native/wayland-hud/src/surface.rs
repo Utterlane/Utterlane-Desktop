@@ -953,7 +953,12 @@ impl canvas::Program<Message> for App {
                         draw_progress(frame, state, shared, 0., meter_width, bar, blue, zoom);
                         let status = match (state.fraction, state.eta) {
                             (Some(1.0), _) => "Finishing…".into(),
-                            (_, Some(seconds)) => format!("≈{seconds}s left"),
+                            (_, Some(seconds)) if !state.estimate_unavailable => {
+                                format!("≈{seconds}s left")
+                            }
+                            (Some(_), None) if state.estimate_unavailable => {
+                                "Estimate unavailable".into()
+                            }
                             (Some(_), None) => "Estimating…".into(),
                             _ => "Time unavailable".into(),
                         };
@@ -1128,7 +1133,8 @@ fn draw_progress(
     if let Some(shared) = shared.filter(|_| fraction > 0. && fraction < 1.) {
         frame.with_clip(rect, |frame| {
             let pitch = 8. * zoom;
-            let offset = shared.stripe_phase as f32 * pitch;
+            let phase = if state.estimate_unavailable { 0. } else { shared.stripe_phase };
+            let offset = phase as f32 * pitch;
             for index in 0..((fill + height) / pitch).ceil() as usize {
                 let left = index as f32 * pitch + offset - height;
                 frame.stroke(

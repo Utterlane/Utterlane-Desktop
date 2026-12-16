@@ -17,6 +17,7 @@ struct Paint {
     dark: bool,
     replay: bool,
     separate: bool,
+    stale: bool,
 }
 
 struct TrackState {
@@ -69,7 +70,11 @@ define_class!(
                 NSBezierPath::fillRect(fill);
             }
             if paint.fraction.is_some_and(|fraction| fraction > 0. && fraction < 1.) {
-                let phase = (self.ivars().epoch.elapsed().as_secs_f64() / 1.85).fract() * 12.;
+                let phase = if paint.stale {
+                    0.
+                } else {
+                    (self.ivars().epoch.elapsed().as_secs_f64() / 1.85).fract() * 12.
+                };
                 let stripes = NSBezierPath::bezierPath();
                 let mut x = phase - 24.;
                 while x < width {
@@ -137,13 +142,11 @@ impl Progress {
     }
 
     pub(super) fn moving(&self) -> bool {
+        let paint = self.track.ivars().paint.get();
         self.visible()
             && !self.track.isHidden()
-            && self
-                .track
-                .ivars()
-                .paint
-                .get()
+            && !paint.stale
+            && paint
                 .fraction
                 .is_some_and(|fraction| fraction > 0. && fraction < 1.)
     }
@@ -164,6 +167,7 @@ impl Progress {
                 fraction, dark,
                 replay: display.is_some_and(|progress| progress.replay),
                 separate: display.is_some_and(|progress| progress.reason.is_some()),
+                stale: display.is_some_and(|progress| progress.stale),
             };
             let previous = self.track.ivars().paint.replace(paint);
             if previous != paint || changed_visibility {

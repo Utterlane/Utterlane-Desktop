@@ -510,9 +510,10 @@ fn decode_snapshot(value: &Variant<'_>) -> io::Result<Snapshot> {
         "stop_tail" => hud::Capture::StopTail,
         _ => return Err(bad()),
     };
-    let finishing = match field(c"progressKind")?.string()? {
-        "unavailable" => false,
-        "estimating" | "measured" | "finishing" => true,
+    let (finishing, estimate_unavailable) = match field(c"progressKind")?.string()? {
+        "unavailable" => (false, false),
+        "estimating" | "measured" | "finishing" => (true, false),
+        "stale" => (true, true),
         _ => return Err(bad()),
     };
     let dark = match field(c"theme")?.string()? {
@@ -557,6 +558,8 @@ fn decode_snapshot(value: &Variant<'_>) -> io::Result<Snapshot> {
             .ok()
             .map(|value| wire::uint32(&value))
             .transpose()?,
+        estimate_unavailable,
+        estimate_deadline: None,
         keyboard_wanted: wire::boolean(&field(c"keyboardWanted")?)?,
         keyboard_serial: counter(&field(c"keyboardSerial")?)?,
         raise: field(c"raise")

@@ -161,7 +161,8 @@ export class FixtureState {
         const expanded = !this.state.collapse || recording || finishing || this.view.hover ||
             this.view.hold || this.state.keyboardWanted;
         const reveal = Math.max(0, Math.min(1, this.reveal + (expanded ? 0.125 : -0.125)));
-        const stripes = (this.state.fraction ?? 0) > 0 && (this.state.fraction ?? 0) < 1;
+        const stripes = this.state.progressKind !== 'stale'
+            && (this.state.fraction ?? 0) > 0 && (this.state.fraction ?? 0) < 1;
         if (!recording && !stripes && this.frame && reveal === this.reveal)
             return;
 

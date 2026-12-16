@@ -1,14 +1,16 @@
 //! In-memory session diagnostics. Only allowlisted event descriptions, timestamps and session ordinals enter the report. Opaque IDs are keyed per process and never displayed.
 use std::{
+    borrow::Cow,
     collections::{HashMap, VecDeque, hash_map::RandomState},
     fmt::{self, Write},
     hash::BuildHasher,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use utterlane_controller::service::{Row, Update};
 
 const MAX_EVENTS: usize = 256;
 const MAX_JOBS: usize = 128;
+const MAX_FINALIZATION_TRACES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransferStage {
@@ -43,7 +45,410 @@ struct Event {
     severity: &'static str,
     subsystem: &'static str,
     subject: Option<Correlation>,
-    summary: &'static str,
+    summary: Cow<'static, str>,
+}
+
+/// Plan numbers only: sampled frames and throughput never include captions, audio or paths.
+#[derive(Clone, Copy)]
+struct FinalizationPlanTrace {
+    sample_rate: u32,
+    total_frames: u64,
+    reused_frames: u64,
+    cut_frame: u64,
+    tail_frames: u64,
+    seed: f64,
+}
+
+impl FinalizationPlanTrace {
+    fn from_plan(plan: &utterlane_desktop::finalization::FinishingPlan) -> Self {
+        use utterlane_desktop::finalization::StagePlan;
+        let frames = |stage: &StagePlan| -> u64 {
+            if plan.sample_rate == 0 {
+                0
+            } else {
+                (stage.total.as_secs_f64() * f64::from(plan.sample_rate)).round() as u64
+            }
+        };
+        let total_frames = frames(&plan.live_asr);
+        let tail_frames = plan.final_asr.as_ref().map(frames).unwrap_or(0);
+        let tail_frames = if total_frames == 0 {
+            tail_frames
+        } else {
+            tail_frames.min(total_frames)
+        };
+        let reused_frames = total_frames.saturating_sub(tail_frames);
+        let seed = plan
+            .final_asr
+            .as_ref()
+            .map_or(plan.live_asr.rate, |stage| stage.rate);
+        Self {
+            sample_rate: plan.sample_rate,
+            total_frames,
+            reused_frames,
+            cut_frame: reused_frames,
+            tail_frames,
+            seed,
+        }
+    }
+
+    fn seconds(self, frames: u64) -> f64 {
+        if self.sample_rate == 0 {
+            0.0
+        } else {
+            frames as f64 / f64::from(self.sample_rate)
+        }
+    }
+
+    /// The actual remainder cut follows the saved-audio pass input, not the earlier plan estimate.
+    /// A mismatched clock or impossible frame count stays unavailable rather than inventing a cut.
+    fn remainder_reuse(
+        self,
+        pass: utterlane_desktop::finalization::SavedSpeechPass,
+    ) -> Option<FinalizationReuse> {
+        (self.total_frames > 0
+            && self.sample_rate > 0
+            && self.sample_rate == pass.sample_rate
+            && pass.frames <= self.total_frames)
+            .then(|| {
+                let cut_frame = self.total_frames - pass.frames;
+                FinalizationReuse {
+                    cut_frame,
+                    reused_frames: cut_frame,
+                    tail_frames: pass.frames,
+                    sample_rate: pass.sample_rate,
+                }
+            })
+    }
+
+    fn full_reuse(self) -> FinalizationReuse {
+        FinalizationReuse {
+            cut_frame: self.total_frames,
+            reused_frames: self.total_frames,
+            tail_frames: 0,
+            sample_rate: self.sample_rate,
+        }
+    }
+
+    fn timing(self) -> String {
+        format!(
+            "Finalization timing: total {:.3}s ({} frames), reused {:.3}s ({} frames), cut frame {}, tail {:.3}s ({} frames), seed {} audio-s/wall-s",
+            self.seconds(self.total_frames),
+            self.total_frames,
+            self.seconds(self.reused_frames),
+            self.reused_frames,
+            self.cut_frame,
+            self.seconds(self.tail_frames),
+            self.tail_frames,
+            rate_text(Some(self.seed)),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FinalizationReuse {
+    cut_frame: u64,
+    reused_frames: u64,
+    tail_frames: u64,
+    sample_rate: u32,
+}
+
+impl FinalizationReuse {
+    fn seconds(self, frames: u64) -> f64 {
+        pass_seconds(frames, self.sample_rate)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TraceReuse {
+    Plan,
+    Observed(FinalizationReuse),
+    Unavailable,
+}
+
+struct FinalizationAttemptTrace {
+    attempt: u32,
+    input_frames: u64,
+    sample_rate: u32,
+    started_at: Instant,
+    last_fraction: f64,
+    last_at: Instant,
+    last_effective: Option<f64>,
+}
+
+struct FinalizationTrace {
+    subject: Option<Correlation>,
+    origin: Option<Instant>,
+    plan: Option<FinalizationPlanTrace>,
+    reuse: TraceReuse,
+    attempt: Option<FinalizationAttemptTrace>,
+    passes: u32,
+    progress_updates: u32,
+    saved_progress: Option<(u64, u64)>,
+    reused_logged: bool,
+    last_effective: Option<f64>,
+}
+
+impl FinalizationTrace {
+    fn new(subject: Option<Correlation>) -> Self {
+        Self {
+            subject,
+            origin: None,
+            plan: None,
+            reuse: TraceReuse::Plan,
+            attempt: None,
+            passes: 0,
+            progress_updates: 0,
+            saved_progress: None,
+            reused_logged: false,
+            last_effective: None,
+        }
+    }
+
+    fn stamp(&mut self, at: Instant) -> Instant {
+        *self.origin.get_or_insert(at)
+    }
+
+    fn start_plan(&mut self, plan: Option<&utterlane_desktop::finalization::FinishingPlan>) -> Cow<'static, str> {
+        self.plan = plan.map(FinalizationPlanTrace::from_plan);
+        match self.plan {
+            Some(plan) => Cow::Owned(plan.timing()),
+            None => Cow::Borrowed("Finalization timing: unavailable (no plan)"),
+        }
+    }
+
+    fn speech(
+        &mut self,
+        event: &utterlane_desktop::finalization::SpeechPassEvent,
+        at: Instant,
+        out: &mut Vec<Cow<'static, str>>,
+    ) {
+        use utterlane_desktop::finalization::{SpeechPassKind, SpeechPassUpdate};
+        match event.update {
+            SpeechPassUpdate::Started(pass) => {
+                let newer = self
+                    .attempt
+                    .as_ref()
+                    .is_none_or(|prior| event.attempt > prior.attempt);
+                if !newer {
+                    return;
+                }
+                self.stamp(at);
+                let input_seconds = pass_seconds(pass.frames, pass.sample_rate);
+                let (resume, reused) = match (self.plan, pass.kind) {
+                    (Some(plan), SpeechPassKind::Remainder) => match plan.remainder_reuse(pass) {
+                        Some(actual) => (
+                            Some(actual.cut_frame),
+                            Some((actual.reused_frames, actual.seconds(actual.reused_frames))),
+                        ),
+                        None => (None, None),
+                    },
+                    (None, SpeechPassKind::Remainder) => (None, None),
+                    _ => (Some(0), Some((0, 0.0))),
+                };
+                self.reuse = match (self.plan, pass.kind) {
+                    (Some(plan), SpeechPassKind::Remainder) => plan
+                        .remainder_reuse(pass)
+                        .map_or(TraceReuse::Unavailable, TraceReuse::Observed),
+                    (Some(_), _) => TraceReuse::Observed(FinalizationReuse {
+                        cut_frame: 0,
+                        reused_frames: 0,
+                        tail_frames: pass.frames,
+                        sample_rate: pass.sample_rate,
+                    }),
+                    (None, _) => TraceReuse::Plan,
+                };
+                let resume_text = resume.map_or_else(
+                    || "resume frame unavailable".into(),
+                    |frame| format!("resume frame {frame}"),
+                );
+                let reused_text = reused.map_or_else(
+                    || "reused unavailable".into(),
+                    |(frames, seconds)| format!("reused {frames} frames ({seconds:.3}s)"),
+                );
+                let kind = match pass.kind {
+                    SpeechPassKind::Remainder => "remainder",
+                    SpeechPassKind::Initial { .. } => "initial",
+                    SpeechPassKind::Requested => "requested",
+                    SpeechPassKind::UnsafeJoin => "unsafe-join",
+                    SpeechPassKind::MissingProof => "missing-proof",
+                    SpeechPassKind::RemainderFailed => "remainder-failed",
+                    SpeechPassKind::SpeakerTiming => "speaker-timing",
+                };
+                self.passes = self.passes.saturating_add(1);
+                self.attempt = Some(FinalizationAttemptTrace {
+                    attempt: event.attempt,
+                    input_frames: pass.frames,
+                    sample_rate: pass.sample_rate,
+                    started_at: at,
+                    last_fraction: 0.0,
+                    last_at: at,
+                    last_effective: None,
+                });
+                out.push(Cow::Owned(format!(
+                    "Finalization attempt {} started: {kind}, input {} frames ({input_seconds:.3}s), {resume_text}, {reused_text}, seed {} audio-s/wall-s",
+                    event.attempt,
+                    pass.frames,
+                    rate_text(pass.measured_audio_per_wall),
+                )));
+            }
+            SpeechPassUpdate::Decoder { completed, total } => {
+                if total == 0 || completed > total {
+                    return;
+                }
+                let Some(attempt) = self.attempt.as_mut().filter(|attempt| {
+                    attempt.attempt == event.attempt
+                        && at >= attempt.last_at
+                        && at >= attempt.started_at
+                }) else {
+                    return;
+                };
+                let fraction = completed as f64 / total as f64;
+                if fraction <= attempt.last_fraction {
+                    return;
+                }
+                let input_seconds = pass_seconds(attempt.input_frames, attempt.sample_rate);
+                let elapsed = at.saturating_duration_since(attempt.started_at);
+                let effective = (!elapsed.is_zero())
+                    .then(|| input_seconds * fraction / elapsed.as_secs_f64())
+                    .filter(|value| value.is_finite() && *value > 0.0);
+                attempt.last_fraction = fraction;
+                attempt.last_at = at;
+                attempt.last_effective = effective;
+                self.last_effective = effective;
+                self.progress_updates = self.progress_updates.saturating_add(1);
+                let stage = if completed == total { "completed" } else { "progress" };
+                out.push(Cow::Owned(format!(
+                    "Finalization attempt {} {stage} at +{:.3}s: {completed}/{total} ({:.1}% of pass), effective {} audio-s/wall-s",
+                    event.attempt,
+                    elapsed.as_secs_f64(),
+                    fraction * 100.0,
+                    effective_text(effective),
+                )));
+            }
+            SpeechPassUpdate::Reused if event.attempt == 0 => {
+                if self.reused_logged || self.passes > 0 {
+                    return;
+                }
+                self.reused_logged = true;
+                self.stamp(at);
+                let summary = match self.plan {
+                    Some(plan) => {
+                        let actual = plan.full_reuse();
+                        self.reuse = TraceReuse::Observed(actual);
+                        format!(
+                            "Finalization speech reused: no saved-audio decoder pass, reused {:.3}s ({} frames), cut frame {}",
+                            actual.seconds(actual.reused_frames),
+                            actual.reused_frames,
+                            actual.cut_frame,
+                        )
+                    }
+                    None => "Finalization speech reused: no saved-audio decoder pass, reused unavailable".into(),
+                };
+                out.push(Cow::Owned(summary));
+            }
+            SpeechPassUpdate::Reused => {}
+        }
+    }
+
+    fn saved_progress(
+        &mut self,
+        progress: local_asr::DecodeProgress,
+        at: Instant,
+    ) -> Option<Cow<'static, str>> {
+        if progress.total == 0 || progress.completed > progress.total {
+            self.saved_progress = None;
+            return None;
+        }
+        if progress.completed == 0 || self.saved_progress == Some((progress.completed, progress.total)) {
+            return None;
+        }
+        let origin = self.stamp(at);
+        self.saved_progress = Some((progress.completed, progress.total));
+        let elapsed = at.saturating_duration_since(origin);
+        let fraction = progress.completed as f64 / progress.total as f64;
+        let percent = fraction * 100.0;
+        let effective = self.plan.and_then(|plan| {
+            let frames = if plan.tail_frames > 0 {
+                plan.tail_frames
+            } else {
+                plan.total_frames
+            };
+            let audio = plan.seconds(frames) * fraction;
+            (!elapsed.is_zero())
+                .then(|| audio / elapsed.as_secs_f64())
+                .filter(|value| value.is_finite() && *value > 0.0)
+        });
+        if let Some(effective) = effective {
+            self.last_effective = Some(effective);
+        }
+        Some(Cow::Owned(format!(
+            "Finalization saved-audio progress: {}/{} ({percent:.1}%) at +{:.3}s, effective {} audio-s/wall-s",
+            progress.completed,
+            progress.total,
+            elapsed.as_secs_f64(),
+            effective_text(effective),
+        )))
+    }
+
+    fn finish(&self) -> String {
+        let effective = self.last_effective.or_else(|| {
+            self.attempt
+                .as_ref()
+                .and_then(|attempt| attempt.last_effective)
+        });
+        let speech = match self.reuse {
+            TraceReuse::Observed(actual) => format!(
+                "reused {:.3}s ({} frames), cut frame {}, tail {:.3}s ({} frames)",
+                actual.seconds(actual.reused_frames),
+                actual.reused_frames,
+                actual.cut_frame,
+                actual.seconds(actual.tail_frames),
+                actual.tail_frames,
+            ),
+            TraceReuse::Unavailable => {
+                "reused unavailable, cut frame unavailable, tail unavailable".into()
+            }
+            TraceReuse::Plan => match self.plan {
+                Some(plan) => format!(
+                    "reused {:.3}s ({} frames), cut frame {}, tail {:.3}s ({} frames)",
+                    plan.seconds(plan.reused_frames),
+                    plan.reused_frames,
+                    plan.cut_frame,
+                    plan.seconds(plan.tail_frames),
+                    plan.tail_frames,
+                ),
+                None => "reused unavailable, cut frame unavailable, tail unavailable".into(),
+            },
+        };
+        format!(
+            "Finalization finished: passes {}, progress updates {}, effective {} audio-s/wall-s, {speech}",
+            self.passes,
+            self.progress_updates,
+            effective_text(effective),
+        )
+    }
+}
+
+fn pass_seconds(frames: u64, sample_rate: u32) -> f64 {
+    if sample_rate == 0 {
+        0.0
+    } else {
+        frames as f64 / f64::from(sample_rate)
+    }
+}
+
+fn rate_text(rate: Option<f64>) -> String {
+    match rate {
+        Some(rate) if rate.is_finite() && rate > 0.0 => format!("{rate:.2}"),
+        _ => "unavailable".into(),
+    }
+}
+
+fn effective_text(effective: Option<f64>) -> String {
+    match effective {
+        Some(effective) if effective.is_finite() && effective > 0.0 => format!("{effective:.2}"),
+        _ => "unavailable".into(),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -106,6 +511,8 @@ pub(super) struct SessionLog {
     audio_warning: bool,
     writable: Option<bool>,
     transfer: Option<TransferStage>,
+    finalizations: HashMap<u64, FinalizationTrace>,
+    finalization_order: VecDeque<u64>,
 }
 
 impl SessionLog {
@@ -114,7 +521,7 @@ impl SessionLog {
         severity: &'static str,
         subsystem: &'static str,
         subject: Option<Correlation>,
-        summary: &'static str,
+        summary: impl Into<Cow<'static, str>>,
     ) {
         if self.entries.len() == MAX_EVENTS {
             self.entries.pop_front();
@@ -125,8 +532,23 @@ impl SessionLog {
             severity,
             subsystem,
             subject,
-            summary,
+            summary: summary.into(),
         });
+    }
+
+    fn finalization(&mut self, key: u64, subject: Option<Correlation>) -> &mut FinalizationTrace {
+        if !self.finalizations.contains_key(&key) {
+            if self.finalizations.len() == MAX_FINALIZATION_TRACES
+                && let Some(oldest) = self.finalization_order.pop_front()
+            {
+                self.finalizations.remove(&oldest);
+            }
+            self.finalization_order.push_back(key);
+        }
+        self.finalizations
+            .entry(key)
+            .and_modify(|trace| *trace = FinalizationTrace::new(subject))
+            .or_insert_with(|| FinalizationTrace::new(subject))
     }
 
     fn recording_id(&self) -> Option<Correlation> {
@@ -233,9 +655,43 @@ impl SessionLog {
                 );
             }
             Update::Catalog { queue, .. } => self.catalog(queue),
-            Update::HudFinishing { id, .. } => {
+            Update::HudFinishing { id, plan, .. } => {
                 let subject = self.job_subject(id);
                 self.push("INFO", "Decoder", subject, "Preparing final transcription");
+                let key = self.hashes.hash_one(id);
+                let summary = self.finalization(key, subject).start_plan(plan.as_ref());
+                self.push("INFO", "Decoder", subject, summary);
+            }
+            Update::HudSpeechPass { id, event, at } => {
+                let key = self.hashes.hash_one(id);
+                let subject = self.finalizations.get(&key).and_then(|trace| trace.subject);
+                let mut summaries = Vec::new();
+                if let Some(trace) = self.finalizations.get_mut(&key) {
+                    trace.speech(event, *at, &mut summaries);
+                }
+                for summary in summaries {
+                    self.push("INFO", "Decoder", subject, summary);
+                }
+            }
+            Update::HudProgress { id, progress, at } => {
+                let key = self.hashes.hash_one(id);
+                let subject = self.finalizations.get(&key).and_then(|trace| trace.subject);
+                let summary = self
+                    .finalizations
+                    .get_mut(&key)
+                    .and_then(|trace| trace.saved_progress(*progress, *at));
+                if let Some(summary) = summary {
+                    self.push("INFO", "Decoder", subject, summary);
+                }
+            }
+            Update::HudFinished(id) => {
+                let key = self.hashes.hash_one(id);
+                if let Some(trace) = self.finalizations.remove(&key) {
+                    self.finalization_order.retain(|entry| *entry != key);
+                    let subject = trace.subject;
+                    let summary = trace.finish();
+                    self.push("INFO", "Decoder", subject, summary);
+                }
             }
             Update::HomeFinal { id, copied, .. } => {
                 let subject = self.job_subject(id);
@@ -475,6 +931,382 @@ mod tests {
     }
 
     #[test]
+    fn finalization_trace_records_numeric_reuse_cut_rate_updates_attempts_and_finish_without_content() {
+        use std::time::Instant;
+        use utterlane_desktop::finalization::{
+            FinishingPlan, SavedSpeechPass, SpeechPassEvent, SpeechPassKind, SpeechPassUpdate,
+            StagePlan,
+        };
+        let mut log = SessionLog::default();
+        let start = Instant::now();
+        let id = "take-private".to_owned();
+        log.observe(&Update::HudFinishing {
+            id: id.clone(),
+            caption: "private words must stay out".into(),
+            plan: Some(
+                FinishingPlan::new(100, StagePlan::from_seconds(10.0, 3.0, 2.0))
+                    .with_final_asr(Some(StagePlan::from_seconds(7.0, 0.0, 2.0))),
+            ),
+        });
+        log.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Started(SavedSpeechPass {
+                    kind: SpeechPassKind::Remainder,
+                    frames: 700,
+                    sample_rate: 100,
+                    measured_audio_per_wall: Some(2.0),
+                }),
+            },
+            at: start,
+        });
+        for (completed, total, offset) in [(1, 4, 1), (2, 4, 2), (1, 1, 4)] {
+            log.observe(&Update::HudSpeechPass {
+                id: id.clone(),
+                event: SpeechPassEvent {
+                    attempt: 1,
+                    update: SpeechPassUpdate::Decoder { completed, total },
+                },
+                at: start + Duration::from_secs(offset),
+            });
+        }
+        log.observe(&Update::HudFinished(id));
+        let report = log.report();
+        for expected in [
+            "Finalization timing: total 10.000s (1000 frames), reused 3.000s (300 frames), cut frame 300, tail 7.000s (700 frames), seed 2.00 audio-s/wall-s",
+            "Finalization attempt 1 started: remainder, input 700 frames (7.000s), resume frame 300, reused 300 frames (3.000s), seed 2.00 audio-s/wall-s",
+            "Finalization attempt 1 progress at +1.000s: 1/4 (25.0% of pass), effective 1.75 audio-s/wall-s",
+            "Finalization attempt 1 progress at +2.000s: 2/4 (50.0% of pass), effective 1.75 audio-s/wall-s",
+            "Finalization attempt 1 completed at +4.000s: 1/1 (100.0% of pass), effective 1.75 audio-s/wall-s",
+            "Finalization finished: passes 1, progress updates 3, effective 1.75 audio-s/wall-s, reused 3.000s (300 frames), cut frame 300, tail 7.000s (700 frames)",
+        ] {
+            assert!(report.contains(expected), "missing {expected:?} in:\n{report}");
+        }
+        for private in ["private", "words", "take-"] {
+            assert!(!report.contains(private), "content leaked into diagnostics:\n{report}");
+        }
+    }
+
+    #[test]
+    fn finalization_trace_keeps_attempts_and_saved_audio_progress_bounded_and_numeric() {
+        use std::time::Instant;
+        use utterlane_desktop::finalization::{
+            FinishingPlan, SavedSpeechPass, SpeechPassEvent, SpeechPassKind, SpeechPassUpdate,
+            StagePlan,
+        };
+        let mut log = SessionLog::default();
+        let start = Instant::now();
+        let id = "take-bounded".to_owned();
+        log.observe(&Update::HudFinishing {
+            id: id.clone(),
+            caption: "private caption".into(),
+            plan: Some(
+                FinishingPlan::new(100, StagePlan::from_seconds(10.0, 3.0, 2.0))
+                    .with_final_asr(Some(StagePlan::from_seconds(7.0, 0.0, 2.0))),
+            ),
+        });
+        log.observe(&Update::HudProgress {
+            id: id.clone(),
+            progress: local_asr::DecodeProgress { completed: 1, total: 4 },
+            at: start,
+        });
+        log.observe(&Update::HudProgress {
+            id: id.clone(),
+            progress: local_asr::DecodeProgress { completed: 1, total: 4 },
+            at: start + Duration::from_secs(1),
+        });
+        log.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Started(SavedSpeechPass {
+                    kind: SpeechPassKind::Remainder,
+                    frames: 700,
+                    sample_rate: 100,
+                    measured_audio_per_wall: Some(2.0),
+                }),
+            },
+            at: start + Duration::from_secs(2),
+        });
+        log.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Decoder { completed: 1, total: 4 },
+            },
+            at: start + Duration::from_secs(3),
+        });
+        log.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 2,
+                update: SpeechPassUpdate::Started(SavedSpeechPass {
+                    kind: SpeechPassKind::RemainderFailed,
+                    frames: 1_000,
+                    sample_rate: 100,
+                    measured_audio_per_wall: Some(2.0),
+                }),
+            },
+            at: start + Duration::from_secs(4),
+        });
+        log.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 2,
+                update: SpeechPassUpdate::Decoder { completed: 1, total: 300 },
+            },
+            at: start + Duration::from_secs(4) + Duration::from_millis(1),
+        });
+        log.observe(&Update::HudFinished(id.clone()));
+        let report = log.report();
+        assert!(report.contains("Finalization saved-audio progress: 1/4 (25.0%)"));
+        assert_eq!(report.matches("Finalization saved-audio progress: 1/4 (25.0%)").count(), 1);
+        assert!(report.contains("Finalization attempt 2 started: remainder-failed, input 1000 frames (10.000s), resume frame 0, reused 0 frames (0.000s), seed 2.00 audio-s/wall-s"));
+        assert!(report.contains("Finalization finished: passes 2,"));
+        assert!(!report.contains("private") && !report.contains("bounded") && !report.contains("caption"));
+
+        // Even a flood of genuine advancing updates remains bounded and keeps content out.
+        let mut flood = SessionLog::default();
+        flood.observe(&Update::HudFinishing {
+            id: id.clone(),
+            caption: "private caption".into(),
+            plan: None,
+        });
+        flood.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Started(SavedSpeechPass {
+                    kind: SpeechPassKind::Remainder,
+                    frames: 1_000,
+                    sample_rate: 100,
+                    measured_audio_per_wall: None,
+                }),
+            },
+            at: start,
+        });
+        for step in 1..=400 {
+            flood.observe(&Update::HudSpeechPass {
+                id: id.clone(),
+                event: SpeechPassEvent {
+                    attempt: 1,
+                    update: SpeechPassUpdate::Decoder { completed: step, total: 400 },
+                },
+                at: start + Duration::from_millis(step),
+            });
+        }
+        let flooded = flood.report();
+        assert!(flooded.contains("older events omitted"));
+        assert!(flooded.lines().count() <= 260, "unbounded diagnostic report");
+        assert!(flooded.contains("Finalization attempt 1 completed at +0.400s: 400/400 (100.0% of pass), effective 25.00 audio-s/wall-s"));
+        assert!(!flooded.contains("private") && !flooded.contains("caption"));
+    }
+
+    #[test]
+    fn finalization_trace_derives_remainder_resume_from_the_actual_saved_audio_pass() {
+        use std::time::Instant;
+        use utterlane_desktop::finalization::{
+            FinishingPlan, SavedSpeechPass, SpeechPassEvent, SpeechPassKind, SpeechPassUpdate,
+            StagePlan,
+        };
+        let start = Instant::now();
+        let plan = || {
+            FinishingPlan::new(100, StagePlan::from_frames(1_000, 600, 100, 2.0))
+                .with_final_asr(Some(StagePlan::from_frames(400, 0, 100, 2.0)))
+        };
+        let mut timed = SessionLog::default();
+        let id = "take-timed-partial".to_owned();
+        timed.observe(&Update::HudFinishing {
+            id: id.clone(),
+            caption: "private timed caption".into(),
+            plan: Some(plan()),
+        });
+        timed.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Started(SavedSpeechPass {
+                    kind: SpeechPassKind::Remainder,
+                    frames: 640,
+                    sample_rate: 100,
+                    measured_audio_per_wall: Some(2.0),
+                }),
+            },
+            at: start,
+        });
+        timed.observe(&Update::HudFinished(id));
+        let report = timed.report();
+        for expected in [
+            "Finalization timing: total 10.000s (1000 frames), reused 6.000s (600 frames), cut frame 600, tail 4.000s (400 frames), seed 2.00 audio-s/wall-s",
+            "Finalization attempt 1 started: remainder, input 640 frames (6.400s), resume frame 360, reused 360 frames (3.600s), seed 2.00 audio-s/wall-s",
+            "Finalization finished: passes 1, progress updates 0, effective unavailable audio-s/wall-s, reused 3.600s (360 frames), cut frame 360, tail 6.400s (640 frames)",
+        ] {
+            assert!(report.contains(expected), "missing {expected:?} in:\n{report}");
+        }
+        assert!(!report.contains("private") && !report.contains("take-"));
+
+        let mut full = SessionLog::default();
+        let id = "take-full-replay".to_owned();
+        full.observe(&Update::HudFinishing {
+            id: id.clone(),
+            caption: "private replay caption".into(),
+            plan: Some(plan()),
+        });
+        full.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Started(SavedSpeechPass {
+                    kind: SpeechPassKind::UnsafeJoin,
+                    frames: 1_000,
+                    sample_rate: 100,
+                    measured_audio_per_wall: Some(2.0),
+                }),
+            },
+            at: start,
+        });
+        full.observe(&Update::HudFinished(id));
+        let report = full.report();
+        assert!(report.contains(
+            "Finalization attempt 1 started: unsafe-join, input 1000 frames (10.000s), resume frame 0, reused 0 frames (0.000s), seed 2.00 audio-s/wall-s"
+        ), "{report}");
+        assert!(report.contains(
+            "Finalization finished: passes 1, progress updates 0, effective unavailable audio-s/wall-s, reused 0.000s (0 frames), cut frame 0, tail 10.000s (1000 frames)"
+        ), "{report}");
+
+        let mut reused = SessionLog::default();
+        let id = "take-full-reuse".to_owned();
+        reused.observe(&Update::HudFinishing {
+            id: id.clone(),
+            caption: "private reuse caption".into(),
+            plan: Some(plan()),
+        });
+        reused.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 0,
+                update: SpeechPassUpdate::Reused,
+            },
+            at: start,
+        });
+        reused.observe(&Update::HudFinished(id));
+        let report = reused.report();
+        assert!(report.contains(
+            "Finalization timing: total 10.000s (1000 frames), reused 6.000s (600 frames), cut frame 600, tail 4.000s (400 frames), seed 2.00 audio-s/wall-s"
+        ), "{report}");
+        assert!(report.contains(
+            "Finalization speech reused: no saved-audio decoder pass, reused 10.000s (1000 frames), cut frame 1000"
+        ), "{report}");
+        assert!(report.contains(
+            "Finalization finished: passes 0, progress updates 0, effective unavailable audio-s/wall-s, reused 10.000s (1000 frames), cut frame 1000, tail 0.000s (0 frames)"
+        ), "{report}");
+
+        let mut planless = SessionLog::default();
+        let id = "take-planless-remainder".to_owned();
+        planless.observe(&Update::HudFinishing {
+            id: id.clone(),
+            caption: "private planless caption".into(),
+            plan: None,
+        });
+        planless.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Started(SavedSpeechPass {
+                    kind: SpeechPassKind::Remainder,
+                    frames: 640,
+                    sample_rate: 100,
+                    measured_audio_per_wall: Some(2.0),
+                }),
+            },
+            at: start,
+        });
+        planless.observe(&Update::HudFinished(id));
+        let report = planless.report();
+        assert!(report.contains(
+            "Finalization attempt 1 started: remainder, input 640 frames (6.400s), resume frame unavailable, reused unavailable, seed 2.00 audio-s/wall-s"
+        ), "{report}");
+        assert!(report.contains(
+            "Finalization finished: passes 1, progress updates 0, effective unavailable audio-s/wall-s, reused unavailable, cut frame unavailable, tail unavailable"
+        ), "{report}");
+        assert!(!report.contains("private") && !report.contains("take-"));
+    }
+
+    #[test]
+    fn finalization_trace_records_reused_speech_and_planless_timing_without_content() {
+        use std::time::Instant;
+        use utterlane_desktop::finalization::{
+            FinishingPlan, SpeechPassEvent, SpeechPassUpdate, StagePlan,
+        };
+        let mut reused = SessionLog::default();
+        let start = Instant::now();
+        let id = "take-reused-private".to_owned();
+        reused.observe(&Update::HudFinishing {
+            id: id.clone(),
+            caption: "private reused caption".into(),
+            plan: Some(FinishingPlan::new(
+                100,
+                StagePlan::from_seconds(10.0, 10.0, 2.0),
+            )),
+        });
+        reused.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 0,
+                update: SpeechPassUpdate::Reused,
+            },
+            at: start,
+        });
+        reused.observe(&Update::HudFinished(id));
+        let report = reused.report();
+        assert!(report.contains(
+            "Finalization speech reused: no saved-audio decoder pass, reused 10.000s (1000 frames), cut frame 1000"
+        ), "{report}");
+        assert!(report.contains(
+            "Finalization finished: passes 0, progress updates 0, effective unavailable audio-s/wall-s, reused 10.000s (1000 frames), cut frame 1000, tail 0.000s (0 frames)"
+        ), "{report}");
+        assert!(!report.contains("private") && !report.contains("take-"));
+
+        let mut planless = SessionLog::default();
+        let id = "take-planless-private".to_owned();
+        planless.observe(&Update::HudFinishing {
+            id: id.clone(),
+            caption: "private planless caption".into(),
+            plan: None,
+        });
+        planless.observe(&Update::HudProgress {
+            id: id.clone(),
+            progress: local_asr::DecodeProgress {
+                completed: 1,
+                total: 4,
+            },
+            at: start,
+        });
+        planless.observe(&Update::HudProgress {
+            id: id.clone(),
+            progress: local_asr::DecodeProgress {
+                completed: 2,
+                total: 4,
+            },
+            at: start + Duration::from_secs(2),
+        });
+        planless.observe(&Update::HudFinished(id));
+        let report = planless.report();
+        assert!(report.contains("Finalization timing: unavailable (no plan)"), "{report}");
+        assert!(report.contains(
+            "Finalization saved-audio progress: 1/4 (25.0%) at +0.000s, effective unavailable audio-s/wall-s"
+        ), "{report}");
+        assert!(report.contains(
+            "Finalization saved-audio progress: 2/4 (50.0%) at +2.000s, effective unavailable audio-s/wall-s"
+        ), "{report}");
+        assert!(report.contains(
+            "Finalization finished: passes 0, progress updates 0, effective unavailable audio-s/wall-s, reused unavailable, cut frame unavailable, tail unavailable"
+        ), "{report}");
+        assert!(!report.contains("private") && !report.contains("take-"));
+    }
+
+    #[test]
     fn the_active_take_keeps_its_ordinal_when_the_log_rolls_over() {
         let mut log = SessionLog::default();
         let id = String::from("take-private");
@@ -491,7 +1323,7 @@ mod tests {
         log.observe(&capture(false));
         log.observe(&Update::HomeFinal { id, text: "private".into(), copied: false });
         let report = log.report();
-        assert_eq!(report.matches("Take #1").count(), 3);
+        assert_eq!(report.matches("Take #1").count(), 4);
         assert!(!report.contains("Take #2") && !report.contains("private"));
     }
 }

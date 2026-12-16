@@ -58,6 +58,7 @@ pub struct MacHudProgress<'a> {
     pub reason: Option<&'static str>,
     pub replay: bool,
     pub announcement: &'static str,
+    pub stale: bool,
 }
 
 const BUTTONS: [(HudAction, &str, &str, &str); 7] = [

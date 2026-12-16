@@ -21,12 +21,15 @@ static STRIPES: LazyLock<svg::Handle> = LazyLock::new(|| {
 });
 
 pub(super) fn view<'a>(take: &Take, bar_width: f32) -> Element<'a, Message> {
+    let now = Instant::now();
     let compact = bar_width < 172.;
     let narrow = bar_width < 122.;
     let separate_track = take.reason().is_some();
-    let track = Track { progress: take.fraction(), replay: take.replay(), separate_track };
+    let fraction = take.fraction_at(now);
+    let stale = take.estimate_unavailable_at(now);
+    let track = Track { progress: fraction, replay: take.replay(), separate_track, animated: !stale };
     let label = if separate_track {
-        format!("{}%", percentage(take.fraction().unwrap_or(0.0)))
+        format!("{}%", percentage(fraction.unwrap_or(0.0)))
     } else {
         take.title().into()
     };
@@ -34,7 +37,7 @@ pub(super) fn view<'a>(take: &Take, bar_width: f32) -> Element<'a, Message> {
         text(label)
             .size(if narrow { 9 } else { 12 })
             .wrapping(text::Wrapping::None),
-        text(take.measurement(compact))
+        text(take.measurement_at(now, compact))
             .size(if narrow { 9 } else { 11 })
             .wrapping(text::Wrapping::None)
             .width(Fill)
@@ -64,11 +67,13 @@ struct Track {
     progress: Option<f64>,
     replay: bool,
     separate_track: bool,
+    /// False while the shared tracker's remaining estimate is unavailable; the measured fill stays, motion stops.
+    animated: bool,
 }
 
 impl Track {
     fn moving(&self) -> bool {
-        self.progress.is_some_and(|fraction| fraction > 0. && fraction < 1.)
+        self.animated && self.progress.is_some_and(|fraction| fraction > 0. && fraction < 1.)
     }
 
     fn height(&self) -> f32 {
@@ -196,7 +201,7 @@ mod tests {
             let size = Size::new(200., HEIGHT);
             let bounds = Rectangle::with_size(size);
             let mut render = |progress| {
-                let mut track = Track { progress, replay: false, separate_track: false };
+                let mut track = Track { progress, replay: false, separate_track: false, animated: true };
                 let mut tree = Tree::new(&track as &dyn Widget<Message, Theme, Renderer>);
                 let node =
                     track.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
@@ -246,7 +251,7 @@ mod tests {
             let theme = super::super::theme(dark);
             let size = Size::new(100., 6.);
             let bounds = Rectangle::with_size(size);
-            let mut track = Track { progress: Some(0.5), replay: true, separate_track: true };
+            let mut track = Track { progress: Some(0.5), replay: true, separate_track: true, animated: true };
             let mut tree = Tree::new(&track as &dyn Widget<Message, Theme, Renderer>);
             let node = track.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
             track.draw(&tree, &mut renderer, &theme, &renderer::Style::default(),
@@ -313,7 +318,7 @@ mod tests {
             (Some(0.4), true),
             (Some(1.), false),
         ] {
-            let mut track = Track { progress, replay: false, separate_track: false };
+            let mut track = Track { progress, replay: false, separate_track: false, animated: true };
             let mut tree = Tree::new(&track as &dyn Widget<Message, Theme, Renderer>);
             let node = track.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
             let mut messages = Vec::new();
@@ -338,5 +343,65 @@ mod tests {
             );
             assert!(messages.is_empty());
         }
+        // A stale estimate keeps its measured fill but must not schedule animation frames or redraws.
+        let mut track = Track { progress: Some(0.4), replay: false, separate_track: false, animated: false };
+        assert!(!track.moving());
+        let mut tree = Tree::new(&track as &dyn Widget<Message, Theme, Renderer>);
+        let node = track.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        track.update(
+            &mut tree,
+            &iced::Event::Window(window::Event::RedrawRequested(now)),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &Rectangle::with_size(size),
+        );
+        assert_eq!(shell.redraw_request(), RedrawRequest::Wait);
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn stale_finalization_hud_shows_estimate_unavailable_without_animation() {
+        use utterlane_desktop::finalization::{
+            SavedSpeechPass, SpeechPassEvent, SpeechPassKind, SpeechPassUpdate,
+        };
+        let start = Instant::now() - Duration::from_secs(8);
+        let mut finishing = super::super::Finishing::default();
+        finishing.begin_at("fixture".into(), String::new(), None, start);
+        finishing.speech(
+            "fixture",
+            SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Started(SavedSpeechPass {
+                    kind: SpeechPassKind::UnsafeJoin,
+                    frames: 1_000,
+                    sample_rate: 100,
+                    measured_audio_per_wall: Some(2.0),
+                }),
+            },
+            start,
+        );
+        finishing.speech(
+            "fixture",
+            SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Decoder { completed: 1, total: 4 },
+            },
+            start + Duration::from_secs(2),
+        );
+        let take = finishing.visible(false).unwrap();
+        assert!(take.estimate_unavailable_at(Instant::now()));
+        let ui = view(take, 200.);
+        let words = crate::surfaces::surface_words(ui);
+        assert!(words.iter().any(|word| word == "Estimate unavailable"), "{words:?}");
+        assert!(words.iter().all(|word| !word.starts_with('≈')), "{words:?}");
+        assert!(
+            words.iter().any(|word| word == "25%"),
+            "the measured percentage remains visible: {words:?}"
+        );
     }
 }

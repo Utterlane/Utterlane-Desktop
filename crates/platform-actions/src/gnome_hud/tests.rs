@@ -755,4 +755,15 @@ fn finishing_status_distinguishes_unmeasured_estimation_from_a_measured_fill() {
         ..waiting
     };
     assert!(wire::snapshot(&complete).contains("'progressKind': <'finishing'>"));
+    let stale = Snapshot {
+        finishing: true,
+        fraction: Some(0.4),
+        eta: Some(4),
+        estimate_unavailable: true,
+        ..state()
+    };
+    let payload = wire::snapshot(&stale);
+    assert!(payload.contains("'progressKind': <'stale'>"), "{payload}");
+    assert!(payload.contains("'fraction': <double 0.4>"), "{payload}");
+    assert!(!payload.contains("'eta'"), "stale estimate must not expose a frozen number: {payload}");
 }

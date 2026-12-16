@@ -153,8 +153,11 @@ impl Motion {
             let next_reveal = now + Duration::from_micros(16_667);
             next = next.into_iter().chain([next_reveal]).min();
         }
+        let stale = state.estimate_unavailable
+            || state.estimate_deadline.is_some_and(|deadline| now >= deadline);
         let mut stripe_phase = 0.;
         if state.finishing
+            && !stale
             && state
                 .fraction
                 .is_some_and(|fraction| 0. < fraction && fraction < 1.)
@@ -167,6 +170,14 @@ impl Motion {
                 .min();
         } else {
             self.stripe_clock = None;
+        }
+        // Wake once at the healthy estimate expiry so the frame stops even before the app
+        // publishes the stale snapshot. No repeating timer is armed while unavailable.
+        if state.finishing
+            && !stale
+            && let Some(deadline) = state.estimate_deadline.filter(|deadline| *deadline > now)
+        {
+            next = next.into_iter().chain([deadline]).min();
         }
         (
             Frame {
@@ -183,6 +194,10 @@ impl Motion {
 
 impl App {
     fn gnome_snapshot(&self) -> (Snapshot, Meter) {
+        self.gnome_snapshot_at(Instant::now())
+    }
+
+    fn gnome_snapshot_at(&self, now: Instant) -> (Snapshot, Meter) {
         let native = &self.gnome_hud;
         let capture = native.capture;
         let live = matches!(capture, Capture::Recording | Capture::StopTail);
@@ -265,8 +280,10 @@ impl App {
                 progress_title: finishing.map(|take| take.title().into()),
                 progress_reason: finishing.and_then(|take| take.reason().map(str::to_owned)),
                 replay: finishing.is_some_and(|take| take.replay()),
-                fraction: finishing.and_then(|take| take.fraction()),
-                eta: finishing.and_then(|take| take.eta_seconds()),
+                fraction: finishing.and_then(|take| take.fraction_at(now)),
+                eta: finishing.and_then(|take| take.eta_seconds_at(now)),
+                estimate_unavailable: finishing.is_some_and(|take| take.estimate_unavailable_at(now)),
+                estimate_deadline: finishing.and_then(|take| take.stale_deadline(now)),
                 keyboard_wanted: native.keyboard_wanted,
                 keyboard_serial: native.keyboard_serial,
                 raise: native.raise_serial,
