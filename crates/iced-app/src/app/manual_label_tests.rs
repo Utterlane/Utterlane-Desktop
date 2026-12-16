@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn restored_import_detail_displays_its_absolute_source_even_after_it_moves() {
-    check_import_detail_path("meeting.wav".into());
+    check_import_detail_path("Réunion meeting.notes.wav".into(), "Réunion meeting.notes.txt");
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -21,10 +21,21 @@ fn non_unicode_import_path_survives_reopen_and_uses_a_labeled_display_fallback()
         units.extend(".wav".encode_utf16());
         std::ffi::OsString::from_wide(&units)
     };
-    check_import_detail_path(filename);
+    check_import_detail_path(filename, "transcript.txt");
 }
 
-fn check_import_detail_path(filename: std::ffi::OsString) {
+#[test]
+fn transcript_save_name_replaces_only_the_final_extension_and_keeps_the_default() {
+    assert_eq!(transcript_save_name(None), "transcript.txt");
+    for (source, expected) in [
+        ("meeting.notes.m4a", "meeting.notes.txt"),
+        ("Réunion notes", "Réunion notes.txt"),
+    ] {
+        assert_eq!(transcript_save_name(Some(Path::new("source folder").join(source).as_path())), expected);
+    }
+}
+
+fn check_import_detail_path(filename: std::ffi::OsString, expected_save_name: &str) {
     use utterlane_desktop::transcription::{EngineSelection, JobStore};
     let app_dir = tempfile::tempdir().unwrap();
     let external = tempfile::tempdir().unwrap();
@@ -81,7 +92,13 @@ fn check_import_detail_path(filename: std::ffi::OsString) {
         if phase == 2 {
             std::fs::copy(external.path().join("moved.wav"), &source).unwrap();
         }
-        app.open_result(job.id.clone(), false);
+        // Exercise both the queue and History routes, including reopening from History after the original moves.
+        let queued = phase == 0;
+        let _ = app.update(if queued {
+            Message::OpenQueued(job.id.clone())
+        } else {
+            Message::Recent(None, job.id.clone())
+        });
         loop {
             let event = app
                 .runtime
@@ -90,16 +107,25 @@ fn check_import_detail_path(filename: std::ffi::OsString) {
                 .updates
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap();
-            let opened = matches!(&event, Update::Detail {id, ..} if id == &job.id);
+            let opened = match &event {
+                Update::QueuedDetail { id, .. } if queued => id == &job.id,
+                Update::Detail { id, .. } if !queued => id == &job.id,
+                _ => false,
+            };
             let _ = app.service_event(event);
             if opened {
                 break;
             }
         }
         let detail = app.detail.as_ref().unwrap();
+        assert_eq!(detail.queued, queued);
         let original = detail.original.as_ref().unwrap();
         assert_eq!(original.reference.path(), source);
         assert_eq!(original.reference.open_verified().is_ok(), phase == 0);
+        assert_eq!(
+            transcript_save_name(Some(original.reference.path())),
+            expected_save_name,
+        );
         for dark in [false, true] {
             app.system_dark = dark;
             let words = surfaces::surface_words(surfaces::detail(&app));

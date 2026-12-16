@@ -292,6 +292,7 @@ pub(crate) enum ReadRequest {
         title: String,
         queued: bool,
         session_text: Option<String>,
+        labels: Vec<(u64, u64, Option<u8>, String)>,
         request: Option<u64>,
     },
     Copy(String),
@@ -481,9 +482,9 @@ impl ReadRequest {
                 let _ = session;
                 Ok(Update::Statistics(totals))
             }
-            Self::Open { id, title, queued, session_text, request } => {
+            Self::Open { id, title, queued, session_text, labels, request } => {
                 #[cfg(not(any(test, feature = "workspace-ui")))]
-                let _ = request;
+                let _ = (request, labels);
                 #[cfg(any(test, feature = "workspace-ui"))]
                 let session_only = session_text.is_some();
                 let (info, text) = if let Some(text) = session_text {
@@ -514,6 +515,8 @@ impl ReadRequest {
                         request_id: request,
                         #[cfg(any(test, feature = "workspace-ui"))]
                         session_only,
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        labels,
                         #[cfg(any(test, feature = "workspace-ui"))]
                         original,
                         id,

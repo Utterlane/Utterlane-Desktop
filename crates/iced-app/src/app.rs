@@ -3,15 +3,15 @@ use iced::futures::channel::mpsc as async_mpsc;
 use iced::{Element, Point, Size, Subscription, Task, Theme, keyboard, window};
 use platform_actions::{Activation, Intent, PlatformActions, PlatformEvent, PointerAnchor, Shortcut};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use utterlane_controller::service::{self, CaptureOrigin, HistoryFilter, NoteResult, RecordingSetup, Request, Row, Update};
-use utterlane_desktop::{app_data::AppData, notes::Destination, transcription::JobProgress};
+use utterlane_controller::service::{self, CaptureOrigin, HistoryFilter, ImportQueue, ImportStage, NoteResult, RecordingSetup, Request, Row, Update};
+use utterlane_desktop::{app_data::AppData, notes::Destination};
 use workspace::{Action, Page};
 mod discard;
 
@@ -27,6 +27,22 @@ struct RecordingSetupDialog {
     id: window::Id,
     issue: RecordingSetup,
     origin: CaptureOrigin,
+}
+
+struct ImportOptionsDialog {
+    id: window::Id,
+    paths: Vec<PathBuf>,
+    speakers: bool,
+}
+
+fn import_options_request(dialog: &ImportOptionsDialog, speaker_model: Option<&PathBuf>) -> Option<Request> {
+    if dialog.speakers && speaker_model.is_none() {
+        return None;
+    }
+    Some(Request::ImportWithOptions {
+        paths: dialog.paths.clone(),
+        speaker_model: if dialog.speakers { speaker_model.cloned() } else { None },
+    })
 }
 
 pub(crate) mod hud;
@@ -574,6 +590,11 @@ pub enum Message {
     Preferences(preferences::Message),
     OpenRecordingSetup,
     ImportFolder,
+    ImportPathsPicked(Option<Vec<PathBuf>>),
+    ImportOptionsSpeakers(bool),
+    ImportOptionsCancel(window::Id),
+    ImportOptionsConfirm(window::Id),
+    SetImportMeeting { id: String, enabled: bool },
     Search(Option<window::Id>, String),
     More(bool),
     OlderRecents(window::Id),
@@ -855,7 +876,7 @@ mod search_tests {
         let _ = app.service_event(Update::QueuedDetail {
             request_id: Some(opened),
             id: "old-selection".into(), title: "Old selection".into(), info: String::new(),
-            text: "Old selection text".into(), original: None, session_only: false,
+            text: "Old selection text".into(), original: None, session_only: false, labels: Vec::new(),
         });
         assert_eq!(app.workspace.page, Page::History);
         assert!(app.detail.is_none(), "late detail must not cover the History list");
@@ -884,7 +905,7 @@ mod search_tests {
         let _ = app.service_event(Update::QueuedDetail {
             request_id: Some(request_id),
             id: "pending-import".into(), title: "Pending import".into(), info: String::new(),
-            text: "Previously requested text".into(), original: None, session_only: false,
+            text: "Previously requested text".into(), original: None, session_only: false, labels: Vec::new(),
         });
         assert!(app.detail.is_none(), "Escape must prevent a late detail from covering the list");
     }
@@ -937,6 +958,13 @@ pub struct Detail {
     pub delivery_fallback: bool,
 }
 
+fn transcript_save_name(original: Option<&Path>) -> String {
+    original
+        .and_then(Path::file_name)
+        .and_then(|name| Path::new(name).with_extension("txt").into_os_string().into_string().ok())
+        .unwrap_or_else(|| "transcript.txt".into())
+}
+
 enum ModelAction {
     Activate(preferences::CatalogEntry, Option<window::Id>),
     Download(preferences::CatalogEntry),
@@ -957,7 +985,7 @@ enum Pick {
     NotesFolder,
     Files,
     ImportFolder,
-    Text { id: String, queued: bool },
+    Text { id: String, queued: bool, file_name: String },
     Note(String),
     Track(String, u16, utterlane_desktop::retention::AudioFormat),
 }
@@ -1003,6 +1031,8 @@ pub struct App {
     settings: Option<window::Id>,
     settings_invoker: Option<WorkspaceInvoker>,
     recording_setup: Option<RecordingSetupDialog>,
+    import_options: Option<ImportOptionsDialog>,
+    import_invoker: Option<WorkspaceInvoker>,
     picker: Option<window::Id>,
     picker_global: bool,
     picker_focused: bool,
@@ -1018,7 +1048,7 @@ pub struct App {
     pub recovery: Recovery,
     pub detail: Option<Detail>,
     pub queue: Vec<Row>,
-    pub import_progress: HashMap<String, JobProgress>,
+    pub import_queue: ImportQueue,
     pub skipped_imports: Vec<String>,
     pub skipped_import_page: usize,
     pub session_results: Vec<(String, String)>,
@@ -1363,26 +1393,23 @@ mod home_preview_tests {
             help: false,
         });
         let jobs = [
-            ("file-queued", "Queued"),
-            ("file-active", "Transcribing locally"),
-            ("file-retry", "Pending retry · interrupted"),
-            ("file-done", "Completed"),
-            ("take-live", "Queued"),
+            pending_import("file-queued", ImportStage::Queued),
+            pending_import("file-active", ImportStage::Decoding),
+            pending_import("file-cancelling", ImportStage::Cancelling),
         ];
-        let rows = |jobs: &[(&str, &str)]| {
-            jobs.iter()
-                .map(|(id, stage)| (id.to_string(), "Synthetic audio".into(), stage.to_string()))
-                .collect()
-        };
-        let _ = app.service_event(Update::Catalog { completed: vec![], queue: rows(&jobs) });
+        let _ = app.service_event(Update::ImportQueue(ImportQueue { jobs: jobs.to_vec(), eta: None, speaker_model_available: false }));
         assert_eq!(app.workspace.imports_remaining, 2);
 
-        let _ = app.service_event(Update::Catalog { completed: vec![], queue: rows(&jobs[2..]) });
+        let _ = app.service_event(Update::ImportQueue(ImportQueue::default()));
         assert_eq!(app.workspace.imports_remaining, 0);
     }
 
+    fn pending_import(id: &str, stage: ImportStage) -> service::ActiveImport {
+        service::ActiveImport { id: id.into(), title: id.into(), stage, audio: Default::default(), meeting: false }
+    }
+
     #[test]
-    fn import_progress_follows_the_file_and_clears_when_it_leaves_the_queue() {
+    fn imports_and_history_share_progress_until_the_file_leaves_the_queue() {
         let blocked = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
             root: Some(blocked.path().to_owned()),
@@ -1391,24 +1418,105 @@ mod home_preview_tests {
             startup: false,
             help: false,
         });
-        let catalog = |stage: &str| Update::Catalog {
-            completed: vec![],
-            queue: vec![
-                ("first".into(), "First file".into(), stage.into()),
-                ("second".into(), "Second file".into(), "Transcribing locally".into()),
-            ],
-        };
-        let first = JobProgress::MediaProcessed(Duration::from_secs(12));
-        let second = JobProgress::Decoder(local_asr::DecodeProgress { completed: 1, total: 4 });
-        let _ = app.service_event(catalog("Transcribing locally"));
-        let _ = app.service_event(Update::ImportProgress { id: "first".into(), progress: first.clone() });
-        let _ = app.service_event(Update::ImportProgress { id: "second".into(), progress: second.clone() });
-        assert_eq!(app.import_progress.get("first"), Some(&first));
-        assert_eq!(app.import_progress.get("second"), Some(&second));
-        let _ = app.service_event(catalog("Completed"));
-        let _ = app.service_event(Update::ImportProgress { id: "first".into(), progress: first });
-        assert!(!app.import_progress.contains_key("first"));
-        assert_eq!(app.import_progress.get("second"), Some(&second));
+        let mut first = pending_import("file-first", ImportStage::Yielding);
+        first.audio.processed = Some(Duration::from_secs(12));
+        first.audio.total = Some(Duration::from_secs(48));
+        let second = pending_import("file-second", ImportStage::AwaitingLive);
+        let _ = app.service_event(Update::ImportQueue(ImportQueue { jobs: vec![first, second.clone()], eta: None, speaker_model_available: true }));
+        for words in [
+            surfaces::surface_words(surfaces::imports(&app)),
+            surfaces::surface_words(surfaces::history(&app.history, &app.import_queue)),
+        ] {
+            for label in ["file-first", "file-second", "0:12 / 0:48 decoded · 25%", "Yielding to live transcription"] {
+                assert!(words.iter().any(|value| value == label), "missing {label}");
+            }
+        }
+        let _ = app.service_event(Update::ImportQueue(ImportQueue { jobs: vec![second], eta: None, speaker_model_available: true }));
+        let words = surfaces::surface_words(surfaces::history(&app.history, &app.import_queue));
+        assert!(words.iter().any(|value| value == "file-second"));
+        assert!(words.iter().all(|value| value != "file-first"));
+    }
+
+    #[test]
+    fn import_options_window_keeps_an_extensible_choice_until_confirmed_or_cancelled() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(root.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let speaker = PathBuf::from("speaker.gguf");
+        app.speaker_model = Some(speaker.clone());
+        let paths = vec![root.path().join("first.wav"), root.path().join("second.wav")];
+        let _ = app.open_import_options(paths.clone(), None);
+        let id = app.import_options.as_ref().expect("real import options window").id;
+        assert_eq!(app.title(id), "Utterlane · Import options");
+        assert!(!app.import_options.as_ref().unwrap().speakers);
+        let _ = app.update(Message::ImportOptionsSpeakers(true));
+        let dialog = app.import_options.as_ref().unwrap();
+        assert!(dialog.speakers);
+        assert!(matches!(
+            import_options_request(dialog, app.speaker_model.as_ref()),
+            Some(Request::ImportWithOptions { paths: selected, speaker_model: Some(model) })
+                if selected == paths && model == speaker
+        ));
+        let words = surfaces::surface_words(surfaces::import_options(
+            &dialog.paths, dialog.speakers, true, id,
+        ));
+        for expected in [
+            "Import options",
+            "Transcribe with multi-speaker labeling",
+            "On · Meeting speaker labels are requested for this import.",
+            "2 recordings selected",
+            "first.wav, second.wav. The same choice applies to every selected file.",
+            "Cancel",
+            "Import",
+        ] {
+            assert!(words.iter().any(|word| word == expected), "missing {expected}: {words:?}");
+        }
+        let _ = app.update(Message::ImportOptionsCancel(id));
+        assert!(app.import_options.is_none());
+
+        let mut plain = ImportOptionsDialog { id: window::Id::unique(), paths: paths.clone(), speakers: false };
+        assert!(matches!(
+            import_options_request(&plain, Some(&speaker)),
+            Some(Request::ImportWithOptions { paths: selected, speaker_model: None }) if selected == paths
+        ));
+        plain.speakers = true;
+        assert!(import_options_request(&plain, None).is_none(), "speaker labels require a configured model");
+        app.speaker_model = None;
+        let _ = app.open_import_options(paths, None);
+        let id = app.import_options.as_ref().unwrap().id;
+        let _ = app.update(Message::ImportOptionsSpeakers(true));
+        assert!(!app.import_options.as_ref().unwrap().speakers, "unavailable speaker model cannot be requested");
+        let _ = app.update(Message::Escape(id, Instant::now()));
+        assert!(app.import_options.is_none());
+    }
+
+    #[test]
+    fn session_only_import_detail_shows_optional_labels_without_claiming_history() {
+        let blocked = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let id = "file-meeting-session".to_owned();
+        app.opening_detail = Some((7, id.clone()));
+        let _ = app.service_event(Update::QueuedDetail {
+            request_id: Some(7),
+            original: None,
+            session_only: true,
+            labels: vec![(0, 1_000, Some(2), "Hello".into())],
+            id: id.clone(),
+            title: "Voice note.wav".into(),
+            info: "Available only in this session".into(),
+            text: "Hello".into(),
+        });
+        assert_eq!(app.detail.as_ref().map(|detail| detail.text.as_str()), Some("Hello"));
+        let words = surfaces::surface_words(surfaces::detail(&app));
+        assert!(words.iter().any(|word| word == "Speaker 2 · 0:00"), "{words:?}");
+        assert!(words.iter().any(|word| word.contains("stay in this session only")), "{words:?}");
+        assert!(!words.iter().any(|word| word.contains("requires retained text")));
+        let _ = app.service_event(Update::ImportTranscript { id: id.clone(), text: "Refreshed timed text".into() });
+        assert_eq!(app.detail.as_ref().map(|detail| detail.text.as_str()), Some("Refreshed timed text"));
+        assert_eq!(app.speaker_labels.len(), 1);
     }
 
     #[test]
@@ -1442,11 +1550,6 @@ mod home_preview_tests {
         assert!(app.workspace.home_text.is_empty());
         assert!(!app.workspace.home_finished);
     }
-}
-
-fn import_is_pending(id: &str, stage: &str) -> bool {
-    !id.starts_with("take-")
-        && matches!(stage, "Queued" | "Transcribing locally" | "Yielding to live transcription" | "Saving result…")
 }
 
 impl App {
@@ -1530,6 +1633,8 @@ impl App {
                 settings: None,
                 settings_invoker: None,
                 recording_setup: None,
+                import_options: None,
+                import_invoker: None,
                 picker: None,
                 picker_global: false,
                 picker_focused: false,
@@ -1545,7 +1650,7 @@ impl App {
                 recovery: Recovery::default(),
                 detail: None,
                 queue: vec![],
-                import_progress: HashMap::new(),
+                import_queue: ImportQueue::default(),
                 skipped_imports: vec![],
                 skipped_import_page: 0,
                 session_results: vec![],
@@ -1655,6 +1760,8 @@ impl App {
     fn title(&self, id: window::Id) -> String {
         if self.quit_dialog == Some(id) {
             "Quit Utterlane".into()
+        } else if self.import_options.as_ref().is_some_and(|dialog| dialog.id == id) {
+            "Utterlane · Import options".into()
         } else if self.recording_setup.as_ref().is_some_and(|dialog| dialog.id == id) {
             "Utterlane · Recording setup required".into()
         } else if self.hud == Some(id) {
@@ -1791,6 +1898,14 @@ impl App {
             .into();
             return surfaces::ordered_dialog(body, id, true, false);
         }
+        if let Some(dialog) = self.import_options.as_ref().filter(|dialog| dialog.id == id) {
+            return surfaces::ordered_dialog(
+                surfaces::import_options(&dialog.paths, dialog.speakers, self.speaker_model.is_some(), id),
+                id,
+                true,
+                false,
+            );
+        }
         if Some(id) == self.settings {
             return surfaces::ordered_dialog(self.prefs.view().map(Message::Preferences), id, true, false);
         }
@@ -1817,7 +1932,7 @@ impl App {
                     Some(&self.prefs),
                     self.dark(),
                 ).map(Message::Workspace),
-                Page::History => surfaces::search(&self.history, None),
+                Page::History => surfaces::history(&self.history, &self.import_queue),
                 Page::Imports => surfaces::imports(self),
                 _ => workspace::page(&self.workspace, self.dark()).map(Message::Workspace),
             }
@@ -2096,6 +2211,53 @@ impl App {
         self.recording_setup = Some(RecordingSetupDialog { id, issue: setup, origin });
         open.then(|_| workspace::focus_in(RECORDING_SETUP_SCOPE, RECORDING_SETUP_CANCEL))
     }
+    fn open_import_options(&mut self, paths: Vec<PathBuf>, invoker: Option<WorkspaceInvoker>) -> Task<Message> {
+        if self.runtime.is_none() || self.quitting || paths.is_empty() {
+            return Task::none();
+        }
+        if let Some(dialog) = &self.import_options {
+            return window::gain_focus(dialog.id);
+        }
+        let (id, open) = window::open(window::Settings {
+            size: Size::new(560.0, 380.0),
+            min_size: Some(Size::new(380.0, 320.0)),
+            position: window::Position::Centered,
+            exit_on_close_request: false,
+            resizable: true,
+            ..Default::default()
+        });
+        self.import_options = Some(ImportOptionsDialog { id, paths, speakers: false });
+        self.import_invoker = invoker;
+        let first = if self.speaker_model.is_some() {
+            surfaces::IMPORT_OPTIONS_SPEAKERS
+        } else {
+            surfaces::IMPORT_OPTIONS_CANCEL
+        };
+        open.then(move |_| workspace::focus_in(surfaces::IMPORT_OPTIONS_SCOPE, first))
+    }
+    fn finish_import_options(&mut self, id: window::Id, confirm: bool) -> Task<Message> {
+        let Some(dialog) = self.import_options.as_ref().filter(|dialog| dialog.id == id) else {
+            return Task::none();
+        };
+        let request = if confirm {
+            match import_options_request(dialog, self.speaker_model.as_ref()) {
+                Some(request) => Some(request),
+                None => {
+                    self.workspace.notice = "Choose a local speaker model before enabling Meeting labels.".into();
+                    return Task::none();
+                }
+            }
+        } else {
+            None
+        };
+        self.import_options = None;
+        let invoker = self.import_invoker.take();
+        let restore = window::close(id).chain(self.restore_invoker(invoker));
+        if let Some(request) = request {
+            self.send(request);
+        }
+        restore
+    }
     fn open_picker(
         &mut self,
         global: bool,
@@ -2232,6 +2394,9 @@ impl App {
             };
             return window::close(id).chain(restore);
         }
+        if self.import_options.as_ref().is_some_and(|dialog| dialog.id == id) {
+            return self.finish_import_options(id, false);
+        }
         if self.settings == Some(id) {
             if self.model_picker.is_some() || self.settings_picker.is_some() {
                 return Task::none();
@@ -2353,22 +2518,10 @@ impl App {
                 self.finishing_takes.remove(&id);
                 self.hud_finishing.finish(&id);
             }
-            Update::ImportProgress { id, progress } => {
-                if self.import_progress.contains_key(&id)
-                    || self.queue.iter().any(|(job, _, stage)| job == &id && import_is_pending(job, stage))
-                {
-                    match progress {
-                        JobProgress::Decoder(sample) if sample == local_asr::DecodeProgress::RESET => {
-                            self.import_progress.remove(&id);
-                        }
-                        JobProgress::Decoder(sample)
-                            if sample.total == 0 || sample.completed > sample.total => {}
-                        JobProgress::Caption(_) => {}
-                        _ => {
-                            self.import_progress.insert(id, progress);
-                        }
-                    }
-                }
+            Update::ImportQueue(queue) => {
+                self.workspace.imports_remaining = queue.jobs.iter()
+                    .filter(|file| file.stage != ImportStage::Cancelling).count();
+                self.import_queue = queue;
             }
             Update::HomeFinal { id, text, copied } => {
                 self.home_result = Some(id);
@@ -2499,18 +2652,6 @@ impl App {
             }
             Update::Catalog { completed, queue } => {
                 self.hud_state.catalog(&queue);
-                let mut progress = HashMap::with_capacity(self.import_progress.len());
-                let mut remaining = 0;
-                for (id, _, stage) in &queue {
-                    if import_is_pending(id, stage) {
-                        remaining += 1;
-                        if let Some(sample) = self.import_progress.remove(id) {
-                            progress.insert(id.clone(), sample);
-                        }
-                    }
-                }
-                self.workspace.imports_remaining = remaining;
-                self.import_progress = progress;
                 if self.workspace.page == Page::Statistics {
                     self.send(Request::Statistics);
                 }
@@ -2614,6 +2755,7 @@ impl App {
                 request_id,
                 original,
                 session_only,
+                labels,
                 id,
                 title,
                 info,
@@ -2622,10 +2764,19 @@ impl App {
                 if !self.accept_detail(request_id, &id) {
                     return Task::none();
                 }
-                self.speaker_labels.clear();
+                self.speaker_labels = labels
+                    .into_iter()
+                    .map(|(start_ms, end_ms, speaker, text)| local_asr::SpeakerSegment {
+                        start_ms,
+                        end_ms,
+                        speaker,
+                        text,
+                    })
+                    .collect();
                 self.audio_tracks.clear();
                 self.detail_audio = Default::default();
                 self.delete_confirmation = None;
+                let saved_labels_id = id.clone();
                 self.detail = Some(Detail {
                     original,
                     id,
@@ -2637,6 +2788,14 @@ impl App {
                     delivery_fallback: false,
                     can_retry_archive: false,
                 });
+                if !session_only {
+                    return self.read_labels(saved_labels_id);
+                }
+            }
+            Update::ImportTranscript { id, text } => {
+                if let Some(detail) = self.detail.as_mut().filter(|detail| detail.id == id && detail.session_only) {
+                    detail.text = text;
+                }
             }
             Update::SpeakerLabels { id, segments } => {
                 if self.detail.as_ref().is_some_and(|d| d.id == id && !d.text.is_empty()) {
@@ -2878,7 +3037,7 @@ impl App {
             self.finishing_takes.clear();
             self.hud_state.catalog(&[]);
             self.workspace.imports_remaining = 0;
-            self.import_progress.clear();
+            self.import_queue = ImportQueue::default();
             self.workspace.notice =
                 "Workspace service stopped. Reopen to inspect saved audio.".into();
             self.prefs.service_stopped();
@@ -2961,27 +3120,31 @@ impl App {
                 move |path| Message::EnginePicked(settings, path),
             );
         }
-        Task::perform(
-            async move {
-                let request = match kind {
-                    Pick::Files => Request::Import(
-                        dialog
+        if matches!(&kind, Pick::Files | Pick::ImportFolder) {
+            return Task::perform(
+                async move {
+                    match kind {
+                        Pick::Files => dialog
                             .set_title("Add audio files")
                             .add_filter("Audio recordings", local_asr::media::IMPORT_EXTENSIONS)
                             .pick_files()
-                            .await?
-                            .into_iter()
-                            .map(|f| f.path().to_owned())
-                            .collect(),
-                    ),
-                    Pick::ImportFolder => Request::Import(vec![
-                        dialog
+                            .await
+                            .map(|files| files.into_iter().map(|file| file.path().to_owned()).collect::<Vec<_>>()),
+                        Pick::ImportFolder => dialog
                             .set_title("Add folder of recordings")
                             .pick_folder()
-                            .await?
-                            .path()
-                            .into(),
-                    ]),
+                            .await
+                            .map(|folder| vec![folder.path().to_owned()]),
+                        _ => unreachable!("import picker filter"),
+                    }
+                },
+                Message::ImportPathsPicked,
+            );
+        }
+        Task::perform(
+            async move {
+                let request = match kind {
+                    Pick::Files | Pick::ImportFolder => unreachable!("import picks open the import options window"),
                     Pick::Notebook => Request::NoteDestination(Destination::Notebook(
                         dialog
                             .set_title("Choose existing notebook")
@@ -3010,9 +3173,9 @@ impl App {
                             .path()
                             .into(),
                     },
-                    Pick::Text { id, queued } => {
+                    Pick::Text { id, queued, file_name } => {
                         let path = dialog
-                            .set_file_name("transcript.txt")
+                            .set_file_name(file_name)
                             .save_file()
                             .await?
                             .path()
@@ -3336,7 +3499,10 @@ impl App {
             Action::Stop => self.send(Request::Stop),
             Action::Mode(mode) => self.send(Request::Mode(mode)),
             Action::Open(id) => self.open_result(id, false),
-            Action::ImportFiles => return self.pick(Pick::Files),
+            Action::ImportFiles => {
+                self.import_invoker = Some(self.workspace_invoker(workspace::IMPORT_FILES_ID));
+                return self.pick(Pick::Files);
+            }
             Action::GuideComplete => {
                 self.send(Request::Onboard);
                 return self.workspace_action(Action::Navigate(Page::Home));
@@ -3840,6 +4006,9 @@ impl App {
                     if self.recording_setup.as_ref().is_some_and(|dialog| dialog.id == id) {
                         return workspace::cycle_focus(RECORDING_SETUP_SCOPE, mods.shift());
                     }
+                    if self.import_options.as_ref().is_some_and(|dialog| dialog.id == id) {
+                        return workspace::cycle_focus(surfaces::IMPORT_OPTIONS_SCOPE, mods.shift());
+                    }
                     if self.picker == Some(id) {
                         return workspace::cycle_focus(surfaces::RECENTS_PANE, mods.shift());
                     }
@@ -4163,7 +4332,26 @@ impl App {
             Message::StopReminder => {
                 if self.reminder.is_some() && self.workspace.active { self.send(Request::Stop); }
             }
-            Message::ImportFolder => return self.pick(Pick::ImportFolder),
+            Message::ImportFolder => {
+                self.import_invoker = Some(self.workspace_invoker(workspace::IMPORT_FOLDER_ID));
+                return self.pick(Pick::ImportFolder);
+            }
+            Message::ImportPathsPicked(paths) => {
+                let invoker = self.import_invoker.take();
+                if let Some(paths) = paths {
+                    return self.open_import_options(paths, invoker);
+                }
+            }
+            Message::ImportOptionsSpeakers(enabled) => {
+                if let Some(dialog) = &mut self.import_options
+                    && (!enabled || self.speaker_model.is_some())
+                {
+                    dialog.speakers = enabled;
+                }
+            }
+            Message::ImportOptionsCancel(id) => return self.finish_import_options(id, false),
+            Message::ImportOptionsConfirm(id) => return self.finish_import_options(id, true),
+            Message::SetImportMeeting { id, enabled } => self.send(Request::SetImportMeeting { id, enabled }),
             Message::SkippedImportPage(page) => self.skipped_import_page = page,
             Message::Recent(picker, id) => {
                 if let Some(picker) = picker {
@@ -4578,11 +4766,12 @@ impl App {
             }
             Message::SaveDetail => {
                 if let Some(d) = &self.detail {
+                    let file_name = transcript_save_name(d.original.as_ref().map(|source| source.reference.path()));
                     if d.delivery_fallback {
                         let text = d.text.clone();
-                        return window::run(self.main, |parent| rfd::AsyncFileDialog::new()
+                        return window::run(self.main, move |parent| rfd::AsyncFileDialog::new()
                             .set_parent(parent)
-                            .set_file_name("transcript.txt"))
+                            .set_file_name(file_name))
                             .then(move |dialog| {
                                 let text = text.clone();
                                 Task::perform(async move {
@@ -4594,6 +4783,7 @@ impl App {
                     return self.pick(Pick::Text {
                         id: d.id.clone(),
                         queued: d.queued,
+                        file_name,
                     });
                 }
             }

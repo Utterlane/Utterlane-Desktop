@@ -97,7 +97,7 @@ struct Window<T, W> {
 
 type StoredWord = (u32, Option<u32>, String);
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 enum ImportClock {
     Codec,
     Wav { rate: u32 },
@@ -112,7 +112,7 @@ impl ImportClock {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct ImportTiming {
     clock: ImportClock,
     frames: u64,
@@ -300,6 +300,12 @@ fn store_words(words: Vec<TimedWord>) -> Vec<StoredWord> {
 }
 
 impl ImportTiming {
+    /// A late Meeting request may only use a clock that already covers the entire accepted transcript and source.
+    pub(crate) fn binds(&self, plain: &str) -> bool {
+        let mut probe = self.clone();
+        probe.checked_words(plain).is_ok()
+    }
+
     pub(super) fn checked_words(&mut self, plain: &str) -> io::Result<Vec<TimedWord>> {
         let rate = self.clock.rate();
         if self.words.len() > MAX_STREAM_WORDS || plain.len() > MAX_STREAM_WORD_BYTES
@@ -356,6 +362,34 @@ impl ImportTiming {
                 Ok(())
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn timed_file(words: Vec<StoredWord>) -> ImportTiming {
+        ImportTiming {
+            clock: ImportClock::Wav { rate: 16_000 },
+            frames: 32_000,
+            pcm_sha256: [0; 32],
+            words,
+        }
+    }
+
+    #[test]
+    fn import_word_clock_covers_already_accepted_words_as_well_as_the_suffix() {
+        let earlier = (1_600, Some(3_200), "earlier".to_owned());
+        let later = (20_000, Some(21_200), " later".to_owned());
+        let mut complete = timed_file(vec![earlier, later.clone()]);
+        let words = complete.checked_words("earlier later").unwrap();
+        assert_eq!(words[0].start_frame, 1_600);
+        assert_eq!(words[1].start_frame, 20_000);
+        assert_eq!(words.into_iter().map(|word| word.text).collect::<String>(), "earlier later");
+
+        let mut suffix_only = timed_file(vec![later]);
+        assert!(suffix_only.checked_words("earlier later").is_err());
     }
 }
 
@@ -446,15 +480,31 @@ pub(super) fn transcribe(
             }
             file.rewind()?;
             clear(dir)?;
+            if let Some(attempt) = &store.import_attempt {
+                attempt.reset_audio();
+            }
             // Only admit a short bounded whole-file request to the shared decoder. Long continuous WAVs use the independent CLI.
             file.rewind()?;
             let wav = inspect_wav(&mut file)?;
+            if let (Some(attempt), Some(wav)) = (&store.import_attempt, &wav) {
+                attempt.set_audio_total(wav.duration());
+            }
             let bounded = wav.as_ref().is_some_and(|wav| wav.frames <= 18 * u64::from(wav.format.sample_rate));
             let engine = store.engine(&manifest.selection, bounded)?;
-            if retention.is_some() && engine.has_resident_session()
-                && let Some(wav) = wav
+            // Keep the accepted word clock for this active import even with text retention off; it stays in memory only.
+            if engine.has_resident_session()
+                && let Some(wav) = &wav
             {
+                // Quiet-join WAV plans give measured window progress and a full word clock without a durable journal when retention is off.
+                if let Some(windows) = wav_windows(&mut file, wav, store)?
+                    && let Some(recognition) = transcribe_wav_timed_memory(store, &mut file, &engine, wav, &windows, progress)?
+                {
+                    return Ok(recognition);
+                }
                 file.rewind()?;
+                if let Some(attempt) = &store.import_attempt {
+                    attempt.reset_audio();
+                }
                 let observe = |event| {
                     if let Some(progress) = progress
                         && let local_asr::DecodeEvent::Progress(sample) = event
@@ -505,7 +555,7 @@ pub(super) fn transcribe(
                     binding.verify(original, &file)?;
                     prefix.commit(checkpoint, words, timing, media::PLAYBACK_PCM_RATE)?;
                     recognized_suffix = true;
-                    report_progress(progress, checkpoint.frames, media::PLAYBACK_PCM_RATE);
+                    report_progress(store, progress, checkpoint.frames, media::PLAYBACK_PCM_RATE);
                     Ok(())
                 });
             let fallback = matches!(&outcome, Err(AsrError::Io("Use resident import decoder", error)) if error.kind() == io::ErrorKind::Unsupported);
@@ -517,7 +567,7 @@ pub(super) fn transcribe(
             if !fallback && outcome.map_err(io::Error::other)? == MediaResumeOutcome::Completed && (eligible || resume.is_none()) {
                 if let Some(resume) = resume.filter(|_| !recognized_suffix) {
                     // This includes retries with no suffix; completeness still required a successful codec exit.
-                    report_progress(progress, resume.frames, media::PLAYBACK_PCM_RATE);
+                    report_progress(store, progress, resume.frames, media::PLAYBACK_PCM_RATE);
                 }
                 return if prefix.raw.is_empty() {
                     prefix.forget()?;
@@ -527,14 +577,219 @@ pub(super) fn transcribe(
                 };
             }
             file.rewind()?;
+            if let Some(attempt) = &store.import_attempt {
+                attempt.reset_audio();
+            }
         }
-        match progress {
-            Some(observe) => engine.transcribe_media_file_with_progress(file, &|time| {
-                observe(JobProgress::MediaProcessed(time))
-            }),
-            None => engine.transcribe_media_file(file),
+        if engine.has_resident_session() {
+            file.rewind()?;
+            if let Some(recognition) = transcribe_media_timed(store, &engine, file.try_clone()?, progress)? {
+                return Ok(recognition);
+            }
+            file.rewind()?;
+            if let Some(attempt) = &store.import_attempt {
+                attempt.reset_audio();
+            }
+        }
+        if progress.is_some() || store.import_attempt.is_some() {
+            engine.transcribe_media_file_with_progress(file, &|time| report_duration(store, progress, time))
+        } else {
+            engine.transcribe_media_file(file)
         }
         .map(Recognition::plain).map_err(io::Error::other)
+    })
+}
+
+/// Windowed WAV recognition for a resident timed decoder: real decoded audio time, no journal or retained asset writes.
+fn transcribe_wav_timed_memory(
+    store: &JobStore,
+    file: &mut File,
+    engine: &CrispAsr,
+    wav: &WavPcm16,
+    windows: &[u64],
+    progress: Option<&ProgressObserver>,
+) -> io::Result<Option<Recognition>> {
+    let format = wav.format;
+    let rate = format.sample_rate;
+    let frame_bytes = usize::from(format.channels) * 2;
+    file.seek(SeekFrom::Start(wav.start))?;
+    let mut raw = String::new();
+    let mut words: Option<Vec<StoredWord>> = Some(Vec::new());
+    let mut digest = Sha256::new();
+    let mut bytes = Vec::new();
+    let mut samples = Vec::new();
+    let mut start = 0;
+    let mut last: Option<MediaCheckpoint> = None;
+    for &end in windows {
+        store.cancellation.check()?;
+        bytes.resize((end - start) as usize * frame_bytes, 0);
+        file.read_exact(&mut bytes)?;
+        start = end;
+        digest.update(&bytes);
+        let checkpoint = MediaCheckpoint { frames: end, pcm_sha256: digest.clone().finalize().into() };
+        samples.clear();
+        samples.extend(bytes.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])));
+        let (text, timing) = if samples.iter().all(|&sample| sample == 0) {
+            (String::new(), None)
+        } else {
+            match engine.transcribe_import_pcm16(&samples, rate, format.channels, true) {
+                Ok(result) => result,
+                Err(AsrError::NoTranscript) => (String::new(), None),
+                Err(AsrError::Io("Use resident import decoder", error)) if error.kind() == io::ErrorKind::Unsupported => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        };
+        store.cancellation.check()?;
+        let previous = last.map_or(0, |previous: MediaCheckpoint| previous.frames);
+        let adjusted = if words.is_some() && raw.len() + text.len() < MAX_STREAM_WORD_BYTES {
+            let remaining = words.as_ref().map_or(0, |stored| MAX_STREAM_WORDS - stored.len());
+            timing
+                .filter(|window| window.len() <= remaining)
+                .and_then(|window| final_stream::offset_words(window, &text, previous..end, rate, !raw.is_empty()))
+                .map(store_words)
+        } else {
+            None
+        };
+        last = Some(checkpoint);
+        push_words(&mut raw, &text);
+        let mut drop_words = false;
+        if let Some(stored) = &mut words {
+            if let Some(window) = adjusted {
+                if window.len() <= MAX_STREAM_WORDS - stored.len() && raw.len() <= MAX_STREAM_WORD_BYTES {
+                    stored.extend(window);
+                } else if !text.is_empty() {
+                    drop_words = true;
+                }
+            } else if !text.is_empty() {
+                drop_words = true;
+            }
+        }
+        if drop_words {
+            words = None;
+        }
+        report_progress(store, progress, end, rate);
+    }
+    let Some(last) = last else { return Ok(None); };
+    if raw.is_empty() {
+        return Err(io::Error::other(AsrError::NoTranscript));
+    }
+    let timing = words.filter(|stored| !stored.is_empty()).map(|stored| ImportTiming {
+        clock: ImportClock::Wav { rate },
+        frames: last.frames,
+        pcm_sha256: last.pcm_sha256,
+        words: stored,
+    });
+    Ok(Some(Recognition { text: raw, timing }))
+}
+
+/// Decode one verified original in memory and collect its bounded accepted-word clock without creating a recovery journal.
+fn transcribe_media_timed(
+    store: &JobStore,
+    engine: &CrispAsr,
+    file: File,
+    progress: Option<&ProgressObserver>,
+) -> io::Result<Option<Recognition>> {
+    let rate = media::PLAYBACK_PCM_RATE;
+    let mut raw = String::new();
+    let mut words: Option<Vec<StoredWord>> = Some(Vec::new());
+    let mut last: Option<MediaCheckpoint> = None;
+    let outcome = engine.transcribe_media_windows(file, None, true, |checkpoint, text, timing| {
+        let start = last.map_or(0, |previous| previous.frames);
+        let adjusted = if words.is_some() && raw.len() + text.len() < MAX_STREAM_WORD_BYTES {
+            let remaining = words.as_ref().map_or(0, |stored| MAX_STREAM_WORDS - stored.len());
+            timing
+                .filter(|window| window.len() <= remaining)
+                .and_then(|window| final_stream::offset_words(window, text, start..checkpoint.frames, rate, !raw.is_empty()))
+                .map(store_words)
+        } else {
+            None
+        };
+        last = Some(checkpoint);
+        push_words(&mut raw, text);
+        let mut drop_words = false;
+        if let Some(stored) = &mut words {
+            if let Some(window) = adjusted {
+                if window.len() <= MAX_STREAM_WORDS - stored.len() && raw.len() <= MAX_STREAM_WORD_BYTES {
+                    stored.extend(window);
+                } else if !text.is_empty() {
+                    drop_words = true;
+                }
+            } else if !text.is_empty() {
+                drop_words = true;
+            }
+        }
+        if drop_words {
+            words = None;
+        }
+        report_duration(store, progress, Duration::from_secs_f64(checkpoint.frames as f64 / f64::from(rate)));
+        Ok(())
+    });
+    match outcome {
+        Ok(MediaResumeOutcome::Completed) => {
+            let last = last.ok_or_else(|| io::Error::other(AsrError::NoTranscript))?;
+            if raw.is_empty() {
+                return Err(io::Error::other(AsrError::NoTranscript));
+            }
+            let timing = words.filter(|stored| !stored.is_empty()).map(|stored| ImportTiming {
+                clock: ImportClock::Codec,
+                frames: last.frames,
+                pcm_sha256: last.pcm_sha256,
+                words: stored,
+            });
+            Ok(Some(Recognition { text: raw, timing }))
+        }
+        Ok(MediaResumeOutcome::PrefixMismatch) => Ok(None),
+        Err(AsrError::Io("Use resident import decoder", error)) if error.kind() == io::ErrorKind::Unsupported => Ok(None),
+        Err(error) => Err(io::Error::other(error)),
+    }
+}
+
+/// Repo policy for a late Meeting request without a complete accepted clock: run a fresh timed pass over the verified original without touching the accepted plain result.
+pub(super) fn transcribe_fresh_timed(
+    store: &JobStore,
+    manifest: &Manifest,
+    original: &ImportReference,
+) -> io::Result<Recognition> {
+    original.with_file(|mut file| {
+        let wav_only = is_wav(original.path()) && !media::worker_available()?;
+        let engine = store.engine(&manifest.selection, true)?;
+        if !engine.has_resident_session() {
+            return Err(invalid("Fresh timed transcription requires the bundled resident speech decoder."));
+        }
+        if wav_only {
+            file.rewind()?;
+            let wav = inspect_wav(&mut file)?.ok_or_else(|| invalid("Timed WAV recognition requires a complete WAV file."))?;
+            let (text, timing) = engine.transcribe_open_wav_with_timing(file.try_clone()?, None).map_err(io::Error::other)?;
+            let words = timing
+                .filter(|words| words.len() <= MAX_STREAM_WORDS && text.len() <= MAX_STREAM_WORD_BYTES)
+                .and_then(|words| final_stream::offset_words(words, &text, 0..wav.frames, wav.format.sample_rate, false))
+                .ok_or_else(|| invalid("Fresh import recognition did not return complete word timing."))?;
+            let mut digest = Sha256::new();
+            let read = visit_wav(&mut file, &wav, &store.cancellation, |bytes| { digest.update(bytes); Ok(true) });
+            store.cancellation.check()?;
+            if !read? {
+                return Err(invalid("Could not verify the imported audio."));
+            }
+            Ok(Recognition {
+                text,
+                timing: Some(ImportTiming {
+                    clock: ImportClock::Wav { rate: wav.format.sample_rate },
+                    frames: wav.frames,
+                    pcm_sha256: digest.finalize().into(),
+                    words: store_words(words),
+                }),
+            })
+        } else {
+            file.rewind()?;
+            let recognition = transcribe_media_timed(store, &engine, file.try_clone()?, None)?
+                .ok_or_else(|| invalid("Fresh timed transcription could not use the resident decoding route."))?;
+            if recognition.timing.is_none() {
+                return Err(invalid("Fresh import recognition did not return complete word timing."));
+            }
+            Ok(recognition)
+        }
     })
 }
 
@@ -588,6 +843,9 @@ fn transcribe_wav_prefix(
     windows: &[u64],
     progress: Option<&ProgressObserver>,
 ) -> io::Result<Option<Recognition>> {
+    if let Some(attempt) = &store.import_attempt {
+        attempt.set_audio_total(wav.duration());
+    }
     let max_frames = windows.iter().copied().zip(std::iter::once(0).chain(windows.iter().copied()))
         .map(|(end, start)| end - start).max().expect("nonempty WAV plan");
     let Some(mut prefix) = open_checkpoint(dir, &binding, retention, max_frames, engine.has_resident_session(), &store.cancellation)? else {
@@ -637,7 +895,7 @@ fn transcribe_wav_prefix(
         store.cancellation.check()?;
         binding.verify(original, file)?;
         prefix.commit(checkpoint, &words, timing, format.sample_rate)?;
-        report_progress(progress, end, format.sample_rate);
+        report_progress(store, progress, end, format.sample_rate);
     }
     binding.verify(original, file)?;
     if resume.is_some() && !prefix.eligible()? {
@@ -645,7 +903,7 @@ fn transcribe_wav_prefix(
         return Ok(None);
     }
     if resume.is_some_and(|checkpoint| checkpoint.frames == wav.frames) {
-        report_progress(progress, wav.frames, format.sample_rate);
+        report_progress(store, progress, wav.frames, format.sample_rate);
     }
     if prefix.raw.is_empty() {
         prefix.forget()?;
@@ -654,11 +912,16 @@ fn transcribe_wav_prefix(
     Ok(Some(prefix.result(ImportClock::Wav { rate: format.sample_rate })))
 }
 
-fn report_progress(progress: Option<&ProgressObserver>, frames: u64, rate: u32) {
+fn report_progress(store: &JobStore, progress: Option<&ProgressObserver>, frames: u64, rate: u32) {
+    report_duration(store, progress, Duration::from_secs_f64(frames as f64 / f64::from(rate)));
+}
+
+fn report_duration(store: &JobStore, progress: Option<&ProgressObserver>, duration: Duration) {
+    if let Some(attempt) = &store.import_attempt {
+        attempt.report_audio(duration);
+    }
     if let Some(observe) = progress {
-        observe(JobProgress::MediaProcessed(Duration::from_millis(
-            frames.saturating_mul(1000) / u64::from(rate),
-        )));
+        observe(JobProgress::MediaProcessed(duration));
     }
 }
 

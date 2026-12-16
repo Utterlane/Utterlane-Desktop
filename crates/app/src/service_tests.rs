@@ -3150,6 +3150,98 @@ fn import_queue_keeps_words_without_an_owned_recording() {
 }
 
 #[test]
+fn import_meeting_request_without_a_timed_decoder_keeps_plain_text_and_writes_no_extra_assets() {
+    let external = tempfile::tempdir().unwrap();
+    let mut sink = PcmSink::new(external.path(), "source").unwrap();
+    sink.accept(InputFormat { channels: 1, sample_rate: 16_000 }, &[234; 4096]).unwrap();
+    sink.finish().unwrap();
+    let wav = external.path().join("source.wav");
+    recording::export_wav(external.path(), "source", &wav).unwrap();
+    let original = fs::read(&wav).unwrap();
+
+    let app = tempfile::tempdir().unwrap();
+    let root = app.path();
+    let cfg = configure_synthetic_frame_counter(root);
+    let model = root.join("count-import.gguf");
+    fs::write(&model, b"GGUF").unwrap();
+    Settings {
+        keep_history: false,
+        keep_audio: false,
+        engine: Some(cfg.executable.clone()),
+        model: Some(model),
+        ..Default::default()
+    }
+    .save(root)
+    .unwrap();
+    let speaker = root.join("speaker.gguf");
+    fs::write(&speaker, b"GGUF").unwrap();
+
+    let session = Session::open(root);
+    session.until(|event| matches!(event, Update::Ready));
+    session.tx.send(Request::SpeakerModel(Some(speaker.clone()))).unwrap();
+    session.tx.send(Request::ImportWithOptions {
+        paths: vec![wav.clone()],
+        speaker_model: Some(speaker.clone()),
+    }).unwrap();
+    let mut id = None;
+    session.until(|event| match event {
+        Update::ImportQueue(queue) if queue.jobs.len() == 1 && queue.jobs[0].meeting => {
+            assert!(queue.speaker_model_available, "the selected speaker model must be exposed to the row");
+            id = Some(queue.jobs[0].id.clone());
+            true
+        }
+        _ => false,
+    });
+    let id = id.unwrap();
+    session.expect_recognition("speaker failure keeps the plain import", |job| job == id, |event| {
+        matches!(event, Update::Catalog { queue, .. }
+            if queue.iter().any(|row| row.0 == id && row.2.starts_with("Completed"))).then_some(())
+    });
+    session.until(|event| matches!(
+        event,
+        Update::SpeakerLabelingFinished { id: job, error: Some(reason) }
+            if job == id && reason.contains("speaker labels unavailable") && reason.contains("Plain transcription is independent")
+    ));
+    session.tx.send(Request::OpenQueued(id.clone())).unwrap();
+    session.until(|event| matches!(
+        event,
+        Update::QueuedDetail { id: job, text, session_only: true, .. }
+            if job == id && text == "4096 frames ending in 234"
+    ));
+    session.tx.send(Request::SearchLibrary {
+        request_id: 91,
+        query: String::new(),
+        offset: 0,
+        limit: 5,
+        filter: HistoryFilter::Imports,
+    }).unwrap();
+    session.until(|event| matches!(
+        event,
+        Update::HistoryPage { request_id: 91, rows, .. } if rows.is_empty()
+    ));
+    drop(session);
+    let assets = utterlane_desktop::retention::status(root, &id, crate::history::now()).unwrap().unwrap();
+    assert!(!assets.has_text && assets.audio_tracks.is_empty());
+    assert_eq!(fs::read(&wav).unwrap(), original);
+    let mut directories = vec![root.to_owned()];
+    while let Some(dir) = directories.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                directories.push(entry.path());
+            } else {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                assert!(
+                    !matches!(name.as_ref(), "import-timing.json" | "speaker-labels.json" | "speaker.lock" | "import-prefix-v1"),
+                    "text-off import wrote optional durable data: {name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn history_prepares_verified_playback_and_deletes_only_the_transcript() {
     use crate::history;
     use utterlane_desktop::{retention, vocabulary::Vocabulary};

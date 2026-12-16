@@ -4,11 +4,12 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
 use utterlane_desktop::{
     retention::{self, RetentionPolicy, RetentionWindow},
     settings::Settings,
-    transcription::{EngineSelection, JobProgress, JobStatus, JobStore, discover_imports},
+    transcription::{EngineSelection, ImportAttempt, JobProgress, JobStatus, JobStore, discover_imports},
     vocabulary::Vocabulary,
 };
 
@@ -514,9 +515,16 @@ fn verify_wav_resume(root: &Path) {
     let (path, wav) = write_wav(root, &pcm);
     let jobs = fixture.store();
     let job = jobs.enqueue_file_with_retention(&path, &fixture.selection, fixture.policy).unwrap();
+    assert_eq!(job.import_duration, Some(Duration::from_secs(36)));
+    let active = ImportAttempt::new(job.import_duration);
     let stop = root.join("fail-tail");
     fs::write(&stop, []).unwrap();
-    assert!(jobs.run_with_retention(&job.id, &fixture.vocabulary, fixture.policy).is_err());
+    assert!(jobs.clone().with_import_attempt(active.clone())
+        .run_with_retention(&job.id, &fixture.vocabulary, fixture.policy).is_err());
+    let measured = active.audio_progress();
+    assert_eq!(measured.processed, Some(Duration::from_secs(18)));
+    assert_eq!(measured.percent(), Some(50));
+    assert!(!measured.decoded);
     assert!(jobs.result(&job.id).unwrap().is_none());
     fs::remove_file(stop).unwrap();
     let text = jobs.run_with_retention(&job.id, &fixture.vocabulary, fixture.policy).unwrap();

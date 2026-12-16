@@ -1,7 +1,7 @@
 //! History, the transcript picker, and the import queue share stable job IDs. Preview strings are never used as the source for delivery or export.
 use super::{Action, App, Message, Search, action_button, named_action_button};
 use crate::app::{detail_audio::{Action as AudioAction, Source}, playback::PlaybackStatus};
-use crate::workspace::{BUTTON_PADDING, Look as WorkspaceLook};
+use crate::workspace::{BUTTON_PADDING, Look as WorkspaceLook, animated_switch, keyboard_choice};
 use iced::advanced::text::{self as shaping, Paragraph};
 use iced::advanced::{
     Layout, Widget, layout, mouse, renderer,
@@ -15,10 +15,9 @@ use iced::{
     Border, Center, Color, Element, Fill, Font, Length, Rectangle, Renderer, Size, Task, Theme,
     Vector, color, font, window,
 };
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashSet, time::Duration};
 use std::sync::LazyLock;
-use utterlane_controller::service::HistoryFilter;
-use utterlane_desktop::transcription::JobProgress;
+use utterlane_controller::service::{ActiveImport, HistoryFilter, ImportQueue, ImportStage};
 
 pub(crate) const HISTORY_RESULTS: &str = "history-results";
 pub(crate) const IMPORT_JOBS: &str = "import-jobs";
@@ -314,6 +313,18 @@ impl Widget<Message, Theme, Renderer> for Preview<'_> {
 }
 
 pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_, Message> {
+    search_view(search, popup, None)
+}
+
+pub fn history<'a>(search: &'a Search, imports: &'a ImportQueue) -> Element<'a, Message> {
+    search_view(search, None, Some(imports))
+}
+
+fn search_view<'a>(
+    search: &'a Search,
+    popup: Option<(window::Id, bool)>,
+    imports: Option<&'a ImportQueue>,
+) -> Element<'a, Message> {
     let picker = popup.is_some();
     let field = text_input(
         if picker {
@@ -529,8 +540,9 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
             filter("Lecture", HistoryFilter::Lecture),
             filter("Agentic", HistoryFilter::Agentic),
         ].spacing(8).wrap(),
-        list
     ]
+    .extend(imports.and_then(|queue| history_imports(queue, search)))
+    .push(list)
     .extend(more)
     .spacing(12);
     document(
@@ -543,6 +555,90 @@ pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_,
             card(panel)
         ],
     )
+}
+
+fn history_imports<'a>(queue: &'a ImportQueue, search: &Search) -> Option<Element<'a, Message>> {
+    if !matches!(search.filter, HistoryFilter::All | HistoryFilter::Imports) {
+        return None;
+    }
+    let query = search.query.trim().to_lowercase();
+    let mut matching = queue.jobs.iter()
+        .filter(|job| query.is_empty() || job.title.to_lowercase().contains(&query))
+        .peekable();
+    matching.peek()?;
+    let mut rows = column![divider(), strong("Imports in progress", 15.), muted(queue_eta_text(queue.eta)).size(12)].spacing(8);
+    for job in matching {
+        rows = rows.push(active_import_row(job, queue.speaker_model_available));
+    }
+    Some(rows.into())
+}
+
+fn queue_eta_text(eta: Option<Duration>) -> String {
+    eta.map_or_else(|| "Queue time unavailable".into(), |remaining| {
+        format!("≈ {} to transcribe the queue", remaining_time(remaining))
+    })
+}
+
+fn remaining_time(remaining: Duration) -> String {
+    let seconds = remaining.as_secs().saturating_add(u64::from(remaining.subsec_nanos() != 0));
+    crate::app::hud::format_recording_time(seconds)
+}
+
+pub(super) fn active_import_row(file: &ActiveImport, model_available: bool) -> Element<'_, Message> {
+    let state = match file.stage {
+        ImportStage::Queued => "Queued",
+        ImportStage::AwaitingLive => "Awaiting live transcription",
+        ImportStage::Decoding => "Transcribing locally",
+        ImportStage::Yielding => "Yielding to live transcription",
+        ImportStage::Finishing => "Finishing transcription…",
+        ImportStage::Saving => "Saving result…",
+        ImportStage::Cancelling => "Cancelling…",
+    };
+    let percent = file.audio.percent();
+    let measurement = match (file.audio.processed, file.audio.total, percent) {
+        (processed, Some(total), Some(percent)) => format!(
+            "{} / {} decoded · {percent}%", playback_time(processed.unwrap_or_default()), playback_time(total),
+        ),
+        (Some(processed), _, _) => format!("{} decoded · Total duration unavailable", playback_time(processed)),
+        _ => "Progress unavailable".into(),
+    };
+    let mut details = column![
+        strong(file.title.as_str(), 15.).wrapping(text::Wrapping::WordOrGlyph),
+        muted(state).size(13),
+        muted(measurement).size(12),
+    ].width(Fill).spacing(4);
+    if let Some(percent) = percent {
+        details = details.push(progress_bar(0.0..=100.0, f32::from(percent)).girth(5));
+    }
+    if file.stage == ImportStage::Decoding {
+        let time = match file.audio.eta() {
+            Some(remaining) => format!("≈ {} left to transcribe", remaining_time(remaining)),
+            None if file.audio.total.is_some() => "Estimating time left…".into(),
+            None => "Time unavailable".into(),
+        };
+        details = details.push(muted(time).size(12));
+    }
+    let meeting_enabled = file.stage.can_change_meeting() && (file.meeting || model_available);
+    let meeting_message = Message::SetImportMeeting { id: file.id.clone(), enabled: !file.meeting };
+    let meeting_label = if !model_available && !file.meeting { "Meeting · speaker model needed" } else { "Meeting" };
+    let meeting = keyboard_choice(
+        row![
+            text(meeting_label).size(12),
+            animated_switch(file.meeting, meeting_enabled, meeting_message.clone()),
+        ]
+        .spacing(6)
+        .align_y(Center)
+        .into(),
+        meeting_enabled.then_some(meeting_message),
+    );
+    let mut actions = row![meeting].spacing(8).align_y(Center);
+    if file.stage.can_cancel() {
+        actions = actions.push(command("Cancel", WorkspaceLook::Command, Some(Message::CancelImport(file.id.clone()))));
+    }
+    row![icon!("audio", 17), details, actions]
+        .align_y(Center)
+        .spacing(8)
+        .into()
 }
 
 // The queue may still hold the immediate transcript when History retained only audio. Name the scope of each retention claim explicitly.
@@ -560,12 +656,16 @@ fn queue_stage(stage: &str) -> &str {
 
 pub fn imports(app: &App) -> Element<'_, Message> {
     let tools = row![
-        command(
-            "Add audio files",
-            WorkspaceLook::Primary,
+        named_action_button(
+            crate::workspace::IMPORT_FILES_ID,
+            crate::workspace::standard_button_widget("Add audio files", WorkspaceLook::Primary, false),
             Some(Message::Workspace(Action::ImportFiles))
         ),
-        command("Add folder", WorkspaceLook::Command, Some(Message::ImportFolder)),
+        named_action_button(
+            crate::workspace::IMPORT_FOLDER_ID,
+            crate::workspace::standard_button_widget("Add folder", WorkspaceLook::Command, false),
+            Some(Message::ImportFolder)
+        ),
         command(
             "View imports in History",
             WorkspaceLook::Command,
@@ -580,15 +680,18 @@ pub fn imports(app: &App) -> Element<'_, Message> {
         tools,
     ].spacing(12));
     let mut jobs = Column::new().width(Fill).spacing(8);
-    let mut count = 0;
-    let mut cancelling = false;
+    let mut count = app.import_queue.jobs.len();
+    let active: HashSet<_> = app.import_queue.jobs.iter().map(|file| file.id.as_str()).collect();
+    for file in &app.import_queue.jobs {
+        jobs = jobs.push(divider()).push(active_import_row(file, app.import_queue.speaker_model_available));
+    }
     for (id, name, stage) in &app.queue {
-        if id.starts_with("take-") {
+        if id.starts_with("take-") || active.contains(id.as_str())
+            || !["Completed", "Pending", "Cancelled", "Damaged"].iter().any(|prefix| stage.starts_with(*prefix))
+        {
             continue;
         }
         count += 1;
-        cancelling |= stage == "Cancelling…";
-        let publishing = stage == "Saving result…" || matches!(app.import_progress.get(id), Some(JobProgress::Publishing));
         let action = if stage.starts_with("Completed") {
             command(
                 "Open result",
@@ -596,8 +699,6 @@ pub fn imports(app: &App) -> Element<'_, Message> {
                 (stage != "Completed · no retained result")
                     .then(|| Message::OpenQueued(id.clone())),
             )
-        } else if !publishing && matches!(stage.as_str(), "Queued" | "Transcribing locally" | "Yielding to live transcription") {
-            command("Cancel", WorkspaceLook::Command, Some(Message::CancelImport(id.clone())))
         } else if stage.starts_with("Pending") || stage.starts_with("Cancelled") {
             command(
                 "Retry",
@@ -607,36 +708,12 @@ pub fn imports(app: &App) -> Element<'_, Message> {
         } else {
             space().width(0).into()
         };
-        let mut description = column![
+        let description = column![
             strong(name.as_str(), 15.).wrapping(text::Wrapping::WordOrGlyph),
-            muted(if publishing { "Saving result…" } else { queue_stage(stage) }).size(13)
+            muted(queue_stage(stage)).size(13)
         ]
         .width(Fill)
         .spacing(4);
-        if !publishing && matches!(stage.as_str(), "Transcribing locally" | "Yielding to live transcription") {
-            description = match app.import_progress.get(id) {
-                Some(JobProgress::Decoder(sample)) => {
-                    let fraction = sample.completed as f64 / sample.total as f64;
-                    let message = if sample.completed == sample.total {
-                        String::from("Finishing…")
-                    } else {
-                        format!("{}% decoded", (100. * fraction).floor().min(99.) as u32)
-                    };
-                    description
-                        .push(muted(message).size(12))
-                        .push(progress_bar(0.0..=1.0, fraction as f32).girth(5))
-                }
-                Some(JobProgress::MediaProcessed(duration)) => {
-                    let seconds = duration.as_secs();
-                    description.push(muted(format!(
-                        "{}:{:02} of audio processed",
-                        seconds / 60,
-                        seconds % 60
-                    )).size(12))
-                }
-                None | Some(JobProgress::Caption(_) | JobProgress::Publishing) => description.push(muted("Progress unavailable").size(12)),
-            };
-        }
         jobs = jobs.push(divider()).push(
             row![
                 icon!("audio", 17),
@@ -653,20 +730,17 @@ pub fn imports(app: &App) -> Element<'_, Message> {
         ));
     }
     let remaining = app.workspace.imports_remaining;
-    let status = if remaining == 0 && cancelling {
+    let status = if remaining == 0 && !active.is_empty() {
         "Cancelling…".to_owned()
     } else if remaining == 0 {
         "Ready".to_owned()
     } else {
         format!("{remaining} remaining")
     };
-    let queue = card(
-        column![
-            row![strong("Import queue", 19.).width(Fill), chip(status)].align_y(Center),
-            jobs,
-        ]
-        .spacing(12),
-    );
+    let queue = card(column![row![strong("Import queue", 19.).width(Fill), chip(status)].align_y(Center)]
+        .extend((remaining > 0).then(|| muted(queue_eta_text(app.import_queue.eta)).size(12).into()))
+        .push(jobs)
+        .spacing(12));
     let mut sections = column![
         page("Imports", "Transcribe files and folders while you keep recording."),
         setup,
@@ -964,8 +1038,10 @@ pub fn detail(app: &App) -> Element<'_, Message> {
     let can_label = has_text && !temporary && app.has_speaker_model() && app.labeling.is_none();
     let mut speakers = column![
         strong("Speaker estimates", 18.),
-        muted(if temporary {
-            "Speaker labeling requires retained text."
+        muted(if temporary && app.speaker_labels.is_empty() {
+            "Optional speaker labels for this import stay in this session only."
+        } else if temporary {
+            "Speaker estimates for this import stay in this session only. The plain transcript above is unchanged."
         } else if !has_text {
             "Speaker labeling requires a transcript."
         } else if busy {
