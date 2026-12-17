@@ -1425,6 +1425,9 @@ impl JobStore {
                         prefix.decode_repair(
                             summary.format.sample_rate,
                             |pcm, window| {
+                                if let Some(live) = live_progress {
+                                    live.entered_decoder();
+                                }
                                 let observe_timed = |event| {
                                     live_progress::forward_repair_event(
                                         event,
@@ -1451,6 +1454,9 @@ impl JobStore {
                             publish,
                         )
                     } else {
+                        if let Some(live) = live_progress {
+                            live.entered_decoder();
+                        }
                         match (progress, live_progress) {
                             (None, None) => decoder.transcribe_pcm16(&prefix.tail, format.sample_rate, format.channels),
                             _ => decoder.transcribe_pcm16_with_events(
@@ -1538,6 +1544,9 @@ impl JobStore {
                             event => observe(event),
                         };
                         let streamed = match self.stream_finalized(&mut recovered, &forward_stream, source.is_some(), |pcm, want_timing, events| {
+                            if let Some(live) = live_progress {
+                                live.entered_decoder();
+                            }
                             let format = summary.format;
                             if want_timing {
                                 engine.transcribe_resident_pcm16_with_timing_events(
@@ -1589,6 +1598,9 @@ impl JobStore {
                                 if let Some(observe) = progress { observe(JobProgress::Caption(caption)); }
                             },
                         };
+                        if let Some(live) = live_progress {
+                            live.entered_decoder();
+                        }
                         let raw = if let Some(source) = source.filter(|_| summary.state == State::Completed && summary.tail == Tail::Clean) {
                             let (raw, words) = engine.transcribe_wav_with_timing(
                                 wav.path(), progress.map(|_| &forward as &(dyn Fn(local_asr::DecodeEvent) + Sync))

@@ -106,6 +106,8 @@ pub struct SpeechPassEvent {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SpeechPassUpdate {
     Started(SavedSpeechPass),
+    /// The decoder has actually begun this attempt; preparation time does not expire the estimate.
+    Active,
     Decoder { completed: u64, total: u64 },
     Reused,
 }
@@ -145,6 +147,13 @@ impl SpeechPassProgress {
         let mut progress = Self::new(pass);
         progress.last_measurement = Some(at);
         progress
+    }
+
+    /// Arm the five-second observation window when the decoder actually starts after preparation.
+    pub fn active_at(&mut self, at: Instant) {
+        if self.last_measurement.is_none_or(|previous| at > previous) {
+            self.last_measurement = Some(at);
+        }
     }
 
     /// Decoder work can be reported in input frames or native slices. Use the share of the actual pass, not an assumed source-frame count.
@@ -389,6 +398,40 @@ mod tests {
         assert!(!tail.estimate_unavailable_at(finished + Duration::from_secs(30)));
         assert_eq!(tail.projection_at(finished + Duration::from_secs(30)).remaining, Some(Duration::ZERO));
         assert_eq!(tail.stale_at(), None);
+    }
+
+    #[test]
+    fn preparing_pass_does_not_expire_until_the_decoder_starts() {
+        let start = Instant::now();
+        let mut progress = SpeechPassProgress::new(pass(
+            SpeechPassKind::UnsafeJoin,
+            1_000,
+            Some(2.0),
+        ));
+        let preparing = start + Duration::from_secs(6);
+        assert!(!progress.estimate_unavailable_at(preparing));
+        assert_eq!(progress.stale_at(), None);
+        assert_eq!(progress.projection_at(preparing).fraction, 0.0);
+        assert_eq!(
+            progress.projection_at(preparing).remaining,
+            Some(Duration::from_secs(5))
+        );
+
+        progress.active_at(preparing);
+        let expired = preparing + crate::finalization::ESTIMATE_STALE_AFTER;
+        assert!(!progress.estimate_unavailable_at(
+            expired - Duration::from_nanos(1)
+        ));
+        assert_eq!(progress.stale_at(), Some(expired));
+        assert!(progress.estimate_unavailable_at(expired));
+        assert_eq!(progress.projection_at(expired).fraction, 0.0);
+        assert_eq!(progress.projection_at(expired).remaining, None);
+        assert_eq!(progress.stale_at(), Some(expired));
+        // Progress after decoder entry refreshes the measurement as before.
+        let fresh = expired + Duration::from_secs(1);
+        progress.observe(1, 4, fresh);
+        assert!(!progress.estimate_unavailable_at(fresh));
+        assert_eq!(progress.stale_at(), Some(fresh + crate::finalization::ESTIMATE_STALE_AFTER));
     }
 
     #[test]

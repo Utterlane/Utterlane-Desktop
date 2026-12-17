@@ -9,6 +9,7 @@ pub(crate) struct LiveProgress {
     pub(super) context: LiveSpeechContext,
     observe: Box<dyn Fn(SpeechPassEvent) + Send + Sync>,
     attempt: AtomicU32,
+    active: AtomicBool,
     measured: AtomicBool,
 }
 
@@ -21,6 +22,7 @@ impl LiveProgress {
             context,
             observe: Box::new(observe),
             attempt: AtomicU32::new(0),
+            active: AtomicBool::new(false),
             measured: AtomicBool::new(false),
         }
     }
@@ -37,6 +39,7 @@ impl LiveProgress {
         reused_suffix_frames: u64,
     ) {
         let attempt = self.attempt.fetch_add(1, Ordering::Relaxed) + 1;
+        self.active.store(false, Ordering::Relaxed);
         self.measured.store(false, Ordering::Relaxed);
         (self.observe)(SpeechPassEvent {
             attempt,
@@ -63,6 +66,17 @@ impl LiveProgress {
     ) {
         if self.measured.load(Ordering::Relaxed) {
             self.start_with_reused_suffix(kind, frames, sample_rate, reused_suffix_frames);
+        }
+    }
+
+    /// Announced once per attempt when the decoder is entered, after preparation has finished.
+    pub(crate) fn entered_decoder(&self) {
+        let attempt = self.attempt.load(Ordering::Relaxed);
+        if attempt != 0 && !self.active.swap(true, Ordering::Relaxed) {
+            (self.observe)(SpeechPassEvent {
+                attempt,
+                update: SpeechPassUpdate::Active,
+            });
         }
     }
 
@@ -263,6 +277,38 @@ mod tests {
                     }
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn decoder_entry_is_announced_once_per_attempt_before_progress() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let feed = events.clone();
+        let reporter = LiveProgress::new(
+            LiveSpeechContext {
+                measured_audio_per_wall: Some(2.0),
+                ..Default::default()
+            },
+            move |event| feed.lock().unwrap().push(event),
+        );
+        reporter.entered_decoder();
+        reporter.start(SpeechPassKind::UnsafeJoin, 1_000, 100);
+        reporter.entered_decoder();
+        reporter.entered_decoder();
+        reporter.advance(DecodeProgress {
+            completed: 1,
+            total: 4,
+        });
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1].attempt, 1);
+        assert_eq!(events[1].update, SpeechPassUpdate::Active);
+        assert_eq!(
+            events[2].update,
+            SpeechPassUpdate::Decoder {
+                completed: 1,
+                total: 4
+            }
         );
     }
 

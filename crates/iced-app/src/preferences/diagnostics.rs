@@ -361,6 +361,7 @@ impl FinalizationTrace {
                 };
                 out.push(Cow::Owned(summary));
             }
+            SpeechPassUpdate::Active => {}
             SpeechPassUpdate::Reused => {}
         }
     }

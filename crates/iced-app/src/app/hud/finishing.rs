@@ -133,6 +133,14 @@ mod tests {
             }),
         };
         finishing.speech("take-speech", start_pass(SpeechPassKind::Remainder), start);
+        finishing.speech(
+            "take-speech",
+            SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Active,
+            },
+            start,
+        );
         let fresh = finishing.visible(false).unwrap();
         assert_eq!(fresh.measurement_at(start, false), "≈ 5s left");
         assert_eq!(
@@ -234,6 +242,75 @@ mod tests {
         );
         assert!(!complete.estimate_unavailable_at(restored + Duration::from_secs(100)));
         assert_eq!(complete.stale_deadline(restored + Duration::from_secs(100)), None);
+    }
+
+    #[test]
+    fn preparation_does_not_expire_speech_estimate_until_decoder_entry() {
+        use utterlane_desktop::finalization::ESTIMATE_STALE_AFTER;
+        let start = Instant::now();
+        let mut finishing = Finishing::default();
+        finishing.begin_at("take-prep".into(), String::new(), None, start);
+        let started = SpeechPassEvent {
+            attempt: 1,
+            update: SpeechPassUpdate::Started(SavedSpeechPass {
+                kind: SpeechPassKind::UnsafeJoin,
+                frames: 1_000,
+                sample_rate: 100,
+                measured_audio_per_wall: Some(2.0),
+                reused_suffix_frames: 0,
+            }),
+        };
+        finishing.speech("take-prep", started, start);
+        let preparing = start + Duration::from_secs(6);
+        let take = finishing.visible(false).unwrap();
+        assert!(!take.estimate_unavailable_at(preparing));
+        assert_eq!(take.measurement_at(preparing, false), "≈ 5s left");
+        assert_eq!(take.stale_deadline(preparing), None);
+
+        finishing.speech(
+            "take-prep",
+            SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Active,
+            },
+            preparing,
+        );
+        let active = finishing.visible(false).unwrap();
+        let expired = preparing + ESTIMATE_STALE_AFTER;
+        assert_eq!(active.stale_deadline(preparing), Some(expired));
+        assert!(!active.estimate_unavailable_at(expired - Duration::from_nanos(1)));
+        assert!(active.estimate_unavailable_at(expired));
+        assert_eq!(active.measurement_at(expired, false), "Estimate unavailable");
+        assert_eq!(active.fraction_at(expired), Some(0.0));
+        assert_eq!(active.stale_deadline(expired), None);
+        // A wrong attempt cannot arm the current pass, and a new attempt starts preparing again.
+        finishing.speech(
+            "take-prep",
+            SpeechPassEvent {
+                attempt: 0,
+                update: SpeechPassUpdate::Active,
+            },
+            expired,
+        );
+        assert!(finishing.visible(false).unwrap().estimate_unavailable_at(expired));
+        finishing.speech(
+            "take-prep",
+            SpeechPassEvent {
+                attempt: 2,
+                update: SpeechPassUpdate::Started(SavedSpeechPass {
+                    kind: SpeechPassKind::UnsafeJoin,
+                    frames: 1_000,
+                    sample_rate: 100,
+                    measured_audio_per_wall: Some(2.0),
+                    reused_suffix_frames: 0,
+                }),
+            },
+            expired + Duration::from_secs(1),
+        );
+        assert!(!finishing
+            .visible(false)
+            .unwrap()
+            .estimate_unavailable_at(expired + Duration::from_secs(2)));
     }
 
     #[test]
@@ -520,7 +597,14 @@ impl Finishing {
             SpeechPassUpdate::Started(pass)
                 if event.attempt > take.speech.as_ref().map_or(0, |(attempt, _)| *attempt) =>
             {
-                take.speech = Some((event.attempt, SpeechPassProgress::new_at(pass, at)));
+                take.speech = Some((event.attempt, SpeechPassProgress::new(pass)));
+            }
+            SpeechPassUpdate::Active => {
+                if let Some((attempt, pass)) = &mut take.speech
+                    && *attempt == event.attempt
+                {
+                    pass.active_at(at);
+                }
             }
             SpeechPassUpdate::Decoder { completed, total } => {
                 if let Some((attempt, pass)) = &mut take.speech
