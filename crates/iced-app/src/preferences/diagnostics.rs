@@ -1310,6 +1310,96 @@ mod tests {
     }
 
     #[test]
+    fn finalization_trace_keeps_suffix_on_repair_reset_then_reports_the_full_fallback() {
+        use std::time::{Duration, Instant};
+        use utterlane_desktop::finalization::{
+            FinishingPlan, SavedSpeechPass, SpeechPassEvent, SpeechPassKind, SpeechPassUpdate,
+            StagePlan,
+        };
+        let start = Instant::now();
+        let id = "take-seam-reset".to_owned();
+        let mut log = SessionLog::default();
+        log.observe(&Update::HudFinishing {
+            id: id.clone(),
+            caption: "private reset caption".into(),
+            plan: Some(
+                FinishingPlan::new(100, StagePlan::from_frames(2_000, 1_500, 100, 2.0))
+                    .with_final_asr(Some(StagePlan::from_frames(500, 0, 100, 2.0))),
+            ),
+        });
+        log.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Started(SavedSpeechPass {
+                    kind: SpeechPassKind::Remainder,
+                    frames: 500,
+                    sample_rate: 100,
+                    measured_audio_per_wall: Some(2.0),
+                    reused_suffix_frames: 700,
+                }),
+            },
+            at: start,
+        });
+        log.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Decoder { completed: 125, total: 500 },
+            },
+            at: start + Duration::from_secs(1),
+        });
+        log.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 2,
+                update: SpeechPassUpdate::Started(SavedSpeechPass {
+                    kind: SpeechPassKind::Remainder,
+                    frames: 500,
+                    sample_rate: 100,
+                    measured_audio_per_wall: Some(2.0),
+                    reused_suffix_frames: 700,
+                }),
+            },
+            at: start + Duration::from_secs(2),
+        });
+        log.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 3,
+                update: SpeechPassUpdate::Started(SavedSpeechPass {
+                    kind: SpeechPassKind::RemainderFailed,
+                    frames: 2_000,
+                    sample_rate: 100,
+                    measured_audio_per_wall: Some(2.0),
+                    reused_suffix_frames: 0,
+                }),
+            },
+            at: start + Duration::from_secs(3),
+        });
+        log.observe(&Update::HudFinished(id));
+        let report = log.report();
+        assert!(report.contains(
+            "Finalization attempt 2 started: remainder, input 500 frames (5.000s), resume frame 800, reused 1500 frames (15.000s), preserved suffix 700 frames (7.000s), seed 2.00 audio-s/wall-s"
+        ), "{report}");
+        assert!(!report.contains(
+            "Finalization attempt 2 started: remainder, input 500 frames (5.000s), resume frame 1500"
+        ), "{report}");
+        assert!(report.contains(
+            "Finalization attempt 3 started: remainder-failed, input 2000 frames (20.000s), resume frame 0, reused 0 frames (0.000s), seed 2.00 audio-s/wall-s"
+        ), "{report}");
+        let finished = report.lines().find(|line| line.contains("Finalization finished:"))
+            .expect("finish trace line");
+        assert!(finished.contains("passes 3"), "{finished}");
+        assert!(
+            finished.contains("reused 0.000s (0 frames), cut frame 0, tail 20.000s (2000 frames)"),
+            "{finished}"
+        );
+        assert!(!finished.contains("preserved suffix"), "{finished}");
+        assert!(!report.contains("private") && !report.contains("take-"));
+    }
+
+    #[test]
     fn finalization_trace_records_reused_speech_and_planless_timing_without_content() {
         use std::time::Instant;
         use utterlane_desktop::finalization::{

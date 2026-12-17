@@ -435,7 +435,9 @@ fn test_source(frames: usize, quiet: &[(usize, usize)]) -> Vec<i16> {
 fn seal_take(root: &Path, id: &str, format: PcmFormat, source: &[i16], segments: &[(u64, u64, &str)]) {
     let store = Store::open(root).unwrap();
     let mut recorder = store.start(id, format).unwrap();
-    recorder.append_pcm(source).unwrap();
+    for chunk in source.chunks(262_144) {
+        recorder.append_pcm(chunk).unwrap();
+    }
     for &(start, end, text) in segments {
         recorder.commit_segment(start, end, text).unwrap();
     }
@@ -847,4 +849,93 @@ fn repair_words_inside_or_crossing_verified_quiet_guards_are_rejected() {
         .unwrap();
     assert_eq!(tail, "good suffix");
     assert_eq!(published, ["prefix good suffix"]);
+}
+
+#[test]
+fn old_timed_proof_without_seam_fields_keeps_legacy_prefix_behavior() {
+    let root = tempfile::tempdir().unwrap();
+    let format = PcmFormat { sample_rate: 100, channels: 1 };
+    let source = test_source(1200, &[(300, 420)]);
+    let selection = test_selection(root.path());
+    seal_take(root.path(), "old-proof", format, &source, &[(0, 360, "legacy prefix")]);
+    let store = Store::open(root.path()).unwrap();
+    let mut take = store.recover("old-proof").unwrap();
+    let legacy = serde_json::json!({
+        "take_id": "old-proof",
+        "selection": selection,
+        "version": ImportVersion::capture(root.path(), "old-proof").unwrap(),
+        "parts": part_stamps(root.path(), "old-proof").unwrap(),
+        "frames": 1200,
+        "segments": 1,
+        "decoded_end": 360,
+        "checked_joins": false,
+        "quiet_join_ms": DEFAULT_QUIET_JOIN_MS,
+        "timestamp_owned": true,
+        "independent_timed_boundary": true,
+    });
+    let proof: StoppedLiveCoverage = serde_json::from_value(legacy).unwrap();
+    assert!(!proof.seam_repair, "old proofs default to the legacy path");
+    assert!(proof.safe_seams.is_empty());
+    let verified = proof.verified_live(&mut take).unwrap()
+        .expect("the legacy timed prefix proof remains usable");
+    assert_eq!(verified.text, "legacy prefix");
+    assert_eq!(verified.tail, source[360..]);
+    assert_eq!(verified.tail_frames, 840);
+    assert_eq!(verified.suffix_frames, 0);
+}
+
+#[test]
+fn oversized_or_multiple_disjoint_gaps_fall_back_to_full_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let format = PcmFormat { sample_rate: 100, channels: 1 };
+    let selection = test_selection(root.path());
+    let store = Store::open(root.path()).unwrap();
+
+    let total = MAX_REPAIR_SAMPLES + 2_000 + 2;
+    let source = vec![0i16; usize::try_from(total).unwrap()];
+    let suffix_start = total - 1_000;
+    seal_take(
+        root.path(),
+        "oversized-gap",
+        format,
+        &source,
+        &[(0, 1_000, "prefix"), (suffix_start, total, "suffix")],
+    );
+    let mut take = store.recover("oversized-gap").unwrap();
+    let proof = repair_proof(
+        root.path(),
+        "oversized-gap",
+        &selection,
+        total,
+        2,
+        1_000,
+        vec![1_000, suffix_start],
+    );
+    assert!(
+        proof.verified_live(&mut take).unwrap().is_none(),
+        "a repair gap exceeding the 8 MiB PCM copy bound must keep the full replay"
+    );
+
+    let source = vec![0i16; 3_000];
+    seal_take(
+        root.path(),
+        "two-gaps",
+        format,
+        &source,
+        &[(0, 500, "first"), (1_500, 2_000, "middle")],
+    );
+    let mut take = store.recover("two-gaps").unwrap();
+    let proof = repair_proof(
+        root.path(),
+        "two-gaps",
+        &selection,
+        3_000,
+        2,
+        500,
+        vec![500, 1_500, 2_000],
+    );
+    assert!(
+        proof.verified_live(&mut take).unwrap().is_none(),
+        "two disjoint gaps must keep the full replay"
+    );
 }

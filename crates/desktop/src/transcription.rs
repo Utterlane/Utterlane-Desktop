@@ -1406,12 +1406,13 @@ impl JobStore {
                         prefix.tail.len() as u64 / u64::from(format.channels)
                     };
                     let timed_repair = matched_proof.is_some_and(|proof| proof.is_timed_prefix());
+                    let reused_suffix_frames = prefix.suffix_frames;
                     if let Some(live) = live_progress {
                         live.start_with_reused_suffix(
                             SpeechPassKind::Remainder,
                             frames,
                             format.sample_rate,
-                            prefix.suffix_frames,
+                            reused_suffix_frames,
                         );
                     }
                     let decoder = self.engine(&manifest.selection, false)?;
@@ -1432,6 +1433,7 @@ impl JobStore {
                                         window,
                                         frames,
                                         format.sample_rate,
+                                        reused_suffix_frames,
                                     )
                                 };
                                 let words = decoder.transcribe_timed_pcm16_with_events(

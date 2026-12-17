@@ -51,8 +51,18 @@ impl LiveProgress {
     }
 
     pub(crate) fn restart_if_measured(&self, kind: SpeechPassKind, frames: u64, sample_rate: u32) {
+        self.restart_if_measured_with_reused_suffix(kind, frames, sample_rate, 0);
+    }
+
+    pub(crate) fn restart_if_measured_with_reused_suffix(
+        &self,
+        kind: SpeechPassKind,
+        frames: u64,
+        sample_rate: u32,
+        reused_suffix_frames: u64,
+    ) {
         if self.measured.load(Ordering::Relaxed) {
-            self.start(kind, frames, sample_rate);
+            self.start_with_reused_suffix(kind, frames, sample_rate, reused_suffix_frames);
         }
     }
 
@@ -95,12 +105,18 @@ pub(crate) fn forward_repair_event(
     window: crate::live::RepairWindow,
     pass_frames: u64,
     sample_rate: u32,
+    reused_suffix_frames: u64,
 ) {
     match event {
         local_asr::DecodeEvent::Progress(sample) => {
             if sample == DecodeProgress::RESET {
                 if let Some(live) = live_progress {
-                    live.restart_if_measured(SpeechPassKind::Remainder, pass_frames, sample_rate);
+                    live.restart_if_measured_with_reused_suffix(
+                        SpeechPassKind::Remainder,
+                        pass_frames,
+                        sample_rate,
+                        reused_suffix_frames,
+                    );
                 }
                 if let Some(observe) = progress {
                     observe(super::JobProgress::Decoder(sample));
@@ -217,6 +233,73 @@ mod tests {
                         completed: 1,
                         total: 4
                     }
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn reset_during_seam_repair_keeps_the_preserved_suffix_in_the_restarted_attempt() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let feed = events.clone();
+        let reporter = LiveProgress::new(
+            LiveSpeechContext {
+                measured_audio_per_wall: Some(2.0),
+                ..Default::default()
+            },
+            move |event| feed.lock().unwrap().push(event),
+        );
+        reporter.start_with_reused_suffix(SpeechPassKind::Remainder, 500, 100, 700);
+        let window = crate::live::RepairWindow {
+            first_frame: 0,
+            owned_start: 0,
+            owned_end: 500,
+            input_frames: 500,
+        };
+        forward_repair_event(
+            local_asr::DecodeEvent::Progress(DecodeProgress { completed: 1, total: 4 }),
+            Some(&reporter),
+            None,
+            window,
+            500,
+            100,
+            700,
+        );
+        forward_repair_event(
+            local_asr::DecodeEvent::Progress(DecodeProgress::RESET),
+            Some(&reporter),
+            None,
+            window,
+            500,
+            100,
+            700,
+        );
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            [
+                SpeechPassEvent {
+                    attempt: 1,
+                    update: SpeechPassUpdate::Started(SavedSpeechPass {
+                        kind: SpeechPassKind::Remainder,
+                        frames: 500,
+                        sample_rate: 100,
+                        measured_audio_per_wall: Some(2.0),
+                        reused_suffix_frames: 700,
+                    }),
+                },
+                SpeechPassEvent {
+                    attempt: 1,
+                    update: SpeechPassUpdate::Decoder { completed: 125, total: 500 },
+                },
+                SpeechPassEvent {
+                    attempt: 2,
+                    update: SpeechPassUpdate::Started(SavedSpeechPass {
+                        kind: SpeechPassKind::Remainder,
+                        frames: 500,
+                        sample_rate: 100,
+                        measured_audio_per_wall: Some(2.0),
+                        reused_suffix_frames: 700,
+                    }),
                 },
             ]
         );
