@@ -361,6 +361,7 @@ impl FinalizationTrace {
                 };
                 out.push(Cow::Owned(summary));
             }
+            SpeechPassUpdate::Active => {}
             SpeechPassUpdate::Reused => {}
         }
     }
@@ -699,7 +700,7 @@ impl SessionLog {
                     self.push("INFO", "Decoder", subject, summary);
                 }
             }
-            Update::HudProgress { id, progress, at } => {
+            Update::HudProgress { id, progress, at } | Update::HudLiveDrain { id, progress, at } => {
                 let key = self.hashes.hash_one(id);
                 let subject = self.finalizations.get(&key).and_then(|trace| trace.subject);
                 let summary = self

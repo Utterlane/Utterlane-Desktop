@@ -322,6 +322,8 @@ pub enum Update {
     #[cfg(any(test, feature = "workspace-ui"))]
     HudProgress { id: String, progress: local_asr::DecodeProgress, at: std::time::Instant },
     #[cfg(any(test, feature = "workspace-ui"))]
+    HudLiveDrain { id: String, progress: local_asr::DecodeProgress, at: std::time::Instant },
+    #[cfg(any(test, feature = "workspace-ui"))]
     HudSpeechPass { id: String, event: SpeechPassEvent, at: std::time::Instant },
     #[cfg(any(test, feature = "workspace-ui"))]
     HudSpeakerStarted(String),
@@ -3640,7 +3642,7 @@ impl Service {
             let snapshot = drain.monitor.snapshot();
             if snapshot.committed_frames > drain.reported_frames && snapshot.captured_frames > 0 {
                 drain.reported_frames = snapshot.committed_frames;
-                let _ = self.ui.send(Update::HudProgress {
+                let _ = self.ui.send(Update::HudLiveDrain {
                     id: id.clone(),
                     progress: local_asr::DecodeProgress { completed: drain.reported_frames, total: snapshot.captured_frames },
                     at: Instant::now(),

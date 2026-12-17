@@ -147,6 +147,58 @@ mod shutdown_tests {
     }
 
     #[test]
+    fn fallback_estimate_arms_one_expiry_wake_and_unavailable_state_drops_it() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let now = std::time::Instant::now();
+        app.hud_finishing.begin_at(
+            "take-fallback-wake".into(),
+            String::new(),
+            None,
+            now - std::time::Duration::from_secs(8),
+        );
+        app.hud_finishing.progress(
+            "take-fallback-wake",
+            local_asr::DecodeProgress { completed: 1, total: 4 },
+            now - std::time::Duration::from_secs(8),
+        );
+        app.hud_finishing.progress(
+            "take-fallback-wake",
+            local_asr::DecodeProgress { completed: 2, total: 4 },
+            now - std::time::Duration::from_secs(4),
+        );
+        assert_eq!(app.subscriptions().units(), 5, "healthy fallback arms one monotone expiry wake");
+        let fresh = app.finishing_progress_at(now).unwrap();
+        assert_eq!(fresh.measurement, "≈ 8s left");
+        assert!(!fresh.estimate_unavailable);
+        assert_eq!(fresh.fraction, Some(0.5));
+
+        app.hud_finishing.begin_at(
+            "take-fallback-wake".into(),
+            String::new(),
+            None,
+            now - std::time::Duration::from_secs(9),
+        );
+        app.hud_finishing.progress(
+            "take-fallback-wake",
+            local_asr::DecodeProgress { completed: 1, total: 4 },
+            now - std::time::Duration::from_secs(9),
+        );
+        app.hud_finishing.progress(
+            "take-fallback-wake",
+            local_asr::DecodeProgress { completed: 2, total: 4 },
+            now - std::time::Duration::from_secs(5),
+        );
+        assert_eq!(app.subscriptions().units(), 4, "stale fallback must not keep a timer alive");
+        let stale = app.finishing_progress_at(now).unwrap();
+        assert!(stale.estimate_unavailable);
+        assert_eq!(stale.measurement, "Estimate unavailable");
+        assert_eq!(stale.fraction, Some(0.5), "measured fill survives without the countdown");
+    }
+
+    #[test]
     fn meeting_activity_and_provisional_labels_use_a_separate_live_line_in_both_themes() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
@@ -2565,6 +2617,9 @@ impl App {
                 self.hud_finishing.begin(id, caption, plan);
             }
             Update::HudProgress { id, progress, at } => self.hud_finishing.progress(&id, progress, at),
+            Update::HudLiveDrain { id, progress, at } => {
+                self.hud_finishing.live_drain(&id, progress, at)
+            }
             Update::HudSpeechPass { id, event, at } => self.hud_finishing.speech(&id, event, at),
             Update::HudSpeakerStarted(id) => self.hud_finishing.speaker_started(&id),
             Update::HudSpeakerProgress { id, completed, total, at } => {

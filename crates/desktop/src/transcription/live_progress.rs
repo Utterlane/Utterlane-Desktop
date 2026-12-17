@@ -9,6 +9,7 @@ pub(crate) struct LiveProgress {
     pub(super) context: LiveSpeechContext,
     observe: Box<dyn Fn(SpeechPassEvent) + Send + Sync>,
     attempt: AtomicU32,
+    active: AtomicBool,
     measured: AtomicBool,
 }
 
@@ -21,6 +22,7 @@ impl LiveProgress {
             context,
             observe: Box::new(observe),
             attempt: AtomicU32::new(0),
+            active: AtomicBool::new(false),
             measured: AtomicBool::new(false),
         }
     }
@@ -37,6 +39,7 @@ impl LiveProgress {
         reused_suffix_frames: u64,
     ) {
         let attempt = self.attempt.fetch_add(1, Ordering::Relaxed) + 1;
+        self.active.store(false, Ordering::Relaxed);
         self.measured.store(false, Ordering::Relaxed);
         (self.observe)(SpeechPassEvent {
             attempt,
@@ -63,6 +66,17 @@ impl LiveProgress {
     ) {
         if self.measured.load(Ordering::Relaxed) {
             self.start_with_reused_suffix(kind, frames, sample_rate, reused_suffix_frames);
+        }
+    }
+
+    /// Announced once per attempt when the decoder is entered, after preparation has finished.
+    pub(crate) fn entered_decoder(&self) {
+        let attempt = self.attempt.load(Ordering::Relaxed);
+        if attempt != 0 && !self.active.swap(true, Ordering::Relaxed) {
+            (self.observe)(SpeechPassEvent {
+                attempt,
+                update: SpeechPassUpdate::Active,
+            });
         }
     }
 
@@ -137,6 +151,34 @@ pub(crate) fn forward_repair_event(
         }
         local_asr::DecodeEvent::Caption(_) => {}
     }
+}
+
+/// Project one window's native decoder share onto the global source frame clock.
+pub(crate) fn map_stream_progress(
+    sample: DecodeProgress,
+    window: std::ops::Range<u64>,
+    total_frames: u64,
+) -> Option<DecodeProgress> {
+    if sample.completed == 0
+        || sample.total == 0
+        || sample.completed > sample.total
+        || window.start >= window.end
+        || total_frames == 0
+    {
+        return None;
+    }
+    let window_frames = window.end.saturating_sub(window.start);
+    let offset = (u128::from(sample.completed) * u128::from(window_frames)
+        / u128::from(sample.total)) as u64;
+    let completed = window
+        .start
+        .saturating_add(offset)
+        .min(window.end)
+        .min(total_frames);
+    (completed > 0).then_some(DecodeProgress {
+        completed,
+        total: total_frames,
+    })
 }
 
 /// Forward events from a timed suffix decode without changing its word ownership or PCM coverage.
@@ -239,6 +281,38 @@ mod tests {
     }
 
     #[test]
+    fn decoder_entry_is_announced_once_per_attempt_before_progress() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let feed = events.clone();
+        let reporter = LiveProgress::new(
+            LiveSpeechContext {
+                measured_audio_per_wall: Some(2.0),
+                ..Default::default()
+            },
+            move |event| feed.lock().unwrap().push(event),
+        );
+        reporter.entered_decoder();
+        reporter.start(SpeechPassKind::UnsafeJoin, 1_000, 100);
+        reporter.entered_decoder();
+        reporter.entered_decoder();
+        reporter.advance(DecodeProgress {
+            completed: 1,
+            total: 4,
+        });
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1].attempt, 1);
+        assert_eq!(events[1].update, SpeechPassUpdate::Active);
+        assert_eq!(
+            events[2].update,
+            SpeechPassUpdate::Decoder {
+                completed: 1,
+                total: 4
+            }
+        );
+    }
+
+    #[test]
     fn reset_during_seam_repair_keeps_the_preserved_suffix_in_the_restarted_attempt() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let feed = events.clone();
@@ -302,6 +376,38 @@ mod tests {
                     }),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn window_progress_maps_to_global_frames_and_rejects_invalid_samples() {
+        assert_eq!(
+            map_stream_progress(
+                DecodeProgress { completed: 1, total: 4 },
+                360..450,
+                450,
+            ),
+            Some(DecodeProgress { completed: 382, total: 450 })
+        );
+        assert_eq!(
+            map_stream_progress(
+                DecodeProgress { completed: 4, total: 4 },
+                360..450,
+                450,
+            ),
+            Some(DecodeProgress { completed: 450, total: 450 })
+        );
+        for sample in [
+            DecodeProgress::RESET,
+            DecodeProgress { completed: 0, total: 4 },
+            DecodeProgress { completed: 5, total: 4 },
+            DecodeProgress { completed: 1, total: 0 },
+        ] {
+            assert_eq!(map_stream_progress(sample, 0..180, 450), None);
+        }
+        assert_eq!(
+            map_stream_progress(DecodeProgress { completed: 1, total: 4 }, 10..10, 450),
+            None
         );
     }
 

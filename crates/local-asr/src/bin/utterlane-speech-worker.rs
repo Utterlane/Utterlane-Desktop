@@ -1,6 +1,6 @@
 //! CrispASR child process. Runs one request at a time over stdin/stdout, keeping the same model until the parent closes stdin or terminates the worker.
 //!
-//! Request: LE u32 interleaved PCM16 sample count, LE u32 sample rate, LE u16 channels, u8 language byte count, u8 mode, then language bytes and LE i16 samples. Mode bit 0 selects full-source decoding and native progress; bit 1 requests captions and native progress. With READY 4, bit 2 adds a half-open range (two LE u32 source frame indices) after language and before PCM, streams native progress, and TEXT carries framed word starts and text.
+//! Request: LE u32 interleaved PCM16 sample count, LE u32 sample rate, LE u16 channels, u8 language byte count, u8 mode, then language bytes and LE i16 samples. Mode bit 0 selects full-source decoding and native progress; bit 1 requests captions and native progress; bit 3 requests optional word timing and native progress for PCM timing windows. With READY 4, bit 2 adds a half-open range (two LE u32 source frame indices) after language and before PCM, streams native progress, and TEXT carries framed word starts and text.
 //! Response: READY 1 at startup (READY 2 when the parent requests caption support through the environment). Each decode emits zero or more PROGRESS lines and CAPTION frames, then a terminal TEXT frame or ERROR line. A CAPTION or TEXT header declares the exact UTF-8 byte length of its payload. A bad/incomplete request ends the process; ERROR after a complete request leaves it synchronized.
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -41,8 +41,8 @@ mod protocol {
         full && mono_samples > 30 * PARAKEET_RATE as usize
     }
 
-    pub(super) fn reports_native_progress(full: bool, captions: bool, owned: bool) -> bool {
-        full || captions || owned
+    pub(super) fn reports_native_progress(full: bool, captions: bool, owned: bool, full_timing: bool) -> bool {
+        full || captions || owned || full_timing
     }
 
     pub(super) struct Request {
@@ -699,7 +699,7 @@ mod native {
                 language.as_ptr().cast()
             };
             let session = self.handle.as_ptr();
-            let progress = super::protocol::reports_native_progress(full, captions, owned.is_some());
+            let progress = super::protocol::reports_native_progress(full, captions, owned.is_some(), full_timing);
             let user_data = output.user_data();
             let raw = unsafe {
                 if captions {
@@ -1003,10 +1003,11 @@ mod tests {
 
     #[test]
     fn timed_owned_requests_enable_native_progress_frames() {
-        assert!(reports_native_progress(false, false, true));
-        assert!(reports_native_progress(true, false, false));
-        assert!(reports_native_progress(false, true, false));
-        assert!(!reports_native_progress(false, false, false));
+        assert!(reports_native_progress(false, false, true, false));
+        assert!(reports_native_progress(true, false, false, false));
+        assert!(reports_native_progress(false, true, false, false));
+        assert!(reports_native_progress(false, false, false, true));
+        assert!(!reports_native_progress(false, false, false, false));
     }
 
     #[test]

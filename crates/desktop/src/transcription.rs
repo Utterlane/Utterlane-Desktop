@@ -1425,6 +1425,9 @@ impl JobStore {
                         prefix.decode_repair(
                             summary.format.sample_rate,
                             |pcm, window| {
+                                if let Some(live) = live_progress {
+                                    live.entered_decoder();
+                                }
                                 let observe_timed = |event| {
                                     live_progress::forward_repair_event(
                                         event,
@@ -1451,6 +1454,9 @@ impl JobStore {
                             publish,
                         )
                     } else {
+                        if let Some(live) = live_progress {
+                            live.entered_decoder();
+                        }
                         match (progress, live_progress) {
                             (None, None) => decoder.transcribe_pcm16(&prefix.tail, format.sample_rate, format.channels),
                             _ => decoder.transcribe_pcm16_with_events(
@@ -1537,13 +1543,25 @@ impl JobStore {
                             JobProgress::Decoder(sample) => forward_sample(sample),
                             event => observe(event),
                         };
-                        let streamed = match self.stream_finalized(&mut recovered, &forward_stream, source.is_some(), |pcm, want_timing| {
+                        let streamed = match self.stream_finalized(&mut recovered, &forward_stream, source.is_some(), |pcm, want_timing, events| {
+                            if let Some(live) = live_progress {
+                                live.entered_decoder();
+                            }
                             let format = summary.format;
                             if want_timing {
-                                engine.transcribe_resident_pcm16_with_timing(pcm, format.sample_rate, format.channels)
+                                engine.transcribe_resident_pcm16_with_timing_events(
+                                    pcm,
+                                    format.sample_rate,
+                                    format.channels,
+                                    events,
+                                )
                             } else {
-                                engine.transcribe_resident_pcm16(pcm, format.sample_rate, format.channels)
-                                    .map(|text| (text, None))
+                                engine.transcribe_resident_pcm16_with_events(
+                                    pcm,
+                                    format.sample_rate,
+                                    format.channels,
+                                    events,
+                                ).map(|text| (text, None))
                             }.map_err(io::Error::other)
                         }) {
                             Ok(raw) => raw,
@@ -1580,6 +1598,9 @@ impl JobStore {
                                 if let Some(observe) = progress { observe(JobProgress::Caption(caption)); }
                             },
                         };
+                        if let Some(live) = live_progress {
+                            live.entered_decoder();
+                        }
                         let raw = if let Some(source) = source.filter(|_| summary.state == State::Completed && summary.tail == Tail::Clean) {
                             let (raw, words) = engine.transcribe_wav_with_timing(
                                 wav.path(), progress.map(|_| &forward as &(dyn Fn(local_asr::DecodeEvent) + Sync))
@@ -1659,16 +1680,34 @@ impl JobStore {
         take: &mut capture_store::Recovered,
         observe: &(dyn Fn(JobProgress) + Send + Sync),
         want_timing: bool,
-        mut decode_window: impl FnMut(&[i16], bool) -> io::Result<(String, Option<Vec<TimedWord>>)>,
+        mut decode_window: impl FnMut(
+            &[i16],
+            bool,
+            &(dyn Fn(local_asr::DecodeEvent) + Sync),
+        ) -> io::Result<(String, Option<Vec<TimedWord>>)>,
     ) -> io::Result<Option<FinalStream>> {
         let summary = take.summary();
         let mut raw = String::new();
         let mut words = want_timing.then(Vec::new);
         let mut remaining_word_bytes = MAX_STREAM_WORD_BYTES;
+        let last_progress = std::sync::atomic::AtomicU64::new(0);
         let used = final_stream::decode(take, || self.cancellation.check(), |pcm, frames| {
             let completed = frames.end;
             if pcm.iter().any(|&sample| sample != 0) {
-                let (text, timing) = decode_window(pcm, words.is_some())?;
+                let window_observer = |event: local_asr::DecodeEvent| match event {
+                    local_asr::DecodeEvent::Progress(sample) => {
+                        if let Some(mapped) =
+                            live_progress::map_stream_progress(sample, frames.clone(), summary.frames)
+                        {
+                            let previous = last_progress.fetch_max(mapped.completed, std::sync::atomic::Ordering::Relaxed);
+                            if mapped.completed > previous {
+                                observe(JobProgress::Decoder(mapped));
+                            }
+                        }
+                    }
+                    local_asr::DecodeEvent::Caption(_) => {}
+                };
+                let (text, timing) = decode_window(pcm, words.is_some(), &window_observer)?;
                 observe(JobProgress::Caption(text.clone()));
                 let joined = !raw.is_empty();
                 let text = text.trim();
@@ -1676,7 +1715,7 @@ impl JobStore {
                     // Valid timed pieces reconstruct exactly this text and its separator. Any missing, invalid, or over-budget window invalidates the optional sequence only.
                     let bytes = text.len() + usize::from(joined);
                     let window = timing.filter(|window| window.len() <= MAX_STREAM_WORDS - all.len() && bytes <= remaining_word_bytes)
-                        .and_then(|window| final_stream::offset_words(window, text, frames, summary.format.sample_rate, joined));
+                        .and_then(|window| final_stream::offset_words(window, text, frames.clone(), summary.format.sample_rate, joined));
                     match window {
                         Some(window) => {
                             remaining_word_bytes -= bytes;
@@ -1688,7 +1727,9 @@ impl JobStore {
                 if joined { raw.push(' '); }
                 raw.push_str(text);
             }
-            observe(JobProgress::Decoder(DecodeProgress { completed, total: summary.frames }));
+            if frames.end > last_progress.fetch_max(frames.end, std::sync::atomic::Ordering::Relaxed) {
+                observe(JobProgress::Decoder(DecodeProgress { completed, total: summary.frames }));
+            }
             Ok(())
         })?;
         Ok((used && !raw.is_empty()).then_some(FinalStream { text: raw, words }))

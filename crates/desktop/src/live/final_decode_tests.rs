@@ -207,7 +207,7 @@ fn tracked_live_progress(
                         pass.observe(*completed, *total, std::time::Instant::now());
                     }
                 }
-                SpeechPassUpdate::Reused => {}
+                SpeechPassUpdate::Active | SpeechPassUpdate::Reused => {}
             }
             tracked.events.push(event);
         },
