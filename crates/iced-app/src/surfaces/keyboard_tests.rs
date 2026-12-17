@@ -380,6 +380,71 @@ fn active_import_meeting_switch_is_per_file_and_requires_a_speaker_model() {
 }
 
 #[test]
+fn active_import_time_states_distinguish_estimate_unavailable_and_yielding() {
+    use std::time::{Duration, Instant};
+    use utterlane_controller::service::{ActiveImport, ImportStage};
+    use utterlane_desktop::finalization::RateEstimate;
+    use utterlane_desktop::transcription::ImportAudioProgress;
+    let now = Instant::now();
+    let row = |stage, audio| ActiveImport {
+        id: "file-state".into(),
+        title: "state.wav".into(),
+        stage,
+        audio,
+        meeting: false,
+    };
+    let measured = |at| ImportAudioProgress {
+        processed: Some(Duration::from_secs(12)),
+        total: Some(Duration::from_secs(48)),
+        decoded: false,
+        rate: Some(RateEstimate::new(4.0)),
+        last_observation: Some(at),
+    };
+    let fresh = surface_words(library::active_import_row(&row(ImportStage::Decoding, measured(now)), true));
+    assert!(fresh.iter().any(|word| word == "≈ 9s left to transcribe"), "{fresh:?}");
+    assert!(fresh.iter().all(|word| word != "Estimate unavailable"));
+
+    let stale = surface_words(library::active_import_row(
+        &row(ImportStage::Decoding, measured(now - Duration::from_secs(6))),
+        true,
+    ));
+    for expected in ["0:12 / 0:48 decoded · 25%", "Estimate unavailable"] {
+        assert!(stale.iter().any(|word| word == expected), "missing {expected}: {stale:?}");
+    }
+    assert!(stale.iter().all(|word| word != "Estimating time left…" && word != "Time unavailable" && !word.contains("left to transcribe")), "{stale:?}");
+
+    let initial = surface_words(library::active_import_row(
+        &row(ImportStage::Decoding, ImportAudioProgress {
+            processed: Some(Duration::from_secs(12)),
+            total: Some(Duration::from_secs(48)),
+            last_observation: Some(now),
+            ..Default::default()
+        }),
+        true,
+    ));
+    assert!(initial.iter().any(|word| word == "Estimating time left…"), "{initial:?}");
+    assert!(initial.iter().all(|word| word != "Estimate unavailable"));
+
+    let unknown = surface_words(library::active_import_row(
+        &row(ImportStage::Decoding, ImportAudioProgress {
+            processed: Some(Duration::from_secs(12)),
+            ..Default::default()
+        }),
+        true,
+    ));
+    assert!(unknown.iter().any(|word| word == "Time unavailable"), "{unknown:?}");
+    assert!(unknown.iter().any(|word| word.contains("Total duration unavailable")), "{unknown:?}");
+    assert!(unknown.iter().all(|word| word != "Estimate unavailable"));
+
+    let yielding = surface_words(library::active_import_row(
+        &row(ImportStage::Yielding, measured(now - Duration::from_secs(6))),
+        false,
+    ));
+    assert!(yielding.iter().any(|word| word == "Yielding to live transcription"), "{yielding:?}");
+    assert!(yielding.iter().all(|word| word != "Estimate unavailable" && !word.contains("left to transcribe")), "{yielding:?}");
+}
+
+#[test]
 fn delete_confirmation_wraps_through_its_actions_only() {
     let mut view = Surface::new(library::delete_confirmation("selected-take"));
     view.focus(operation::scope(

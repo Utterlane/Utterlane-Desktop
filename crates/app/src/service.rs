@@ -3930,8 +3930,14 @@ impl Service {
             self.publish_recovery();
         }
         #[cfg(any(test, feature = "workspace-ui"))]
-        if self.import_runs.values().any(|attempt| attempt.take_progress_changed()) {
-            self.publish_import_queue();
+        {
+            let mut changed = false;
+            for attempt in self.import_runs.values() {
+                changed |= attempt.take_progress_changed();
+            }
+            if changed {
+                self.publish_import_queue();
+            }
         }
         // Resolve terminal capture and recognition events before submitting any queued words.
         #[cfg(any(test, feature = "workspace-ui"))]

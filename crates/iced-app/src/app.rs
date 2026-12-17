@@ -1595,6 +1595,103 @@ mod home_preview_tests {
     }
 
     #[test]
+    fn import_queue_time_staleness_and_expiry_wake_are_honest_on_both_surfaces() {
+        let blocked = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(blocked.path().to_owned()),
+            tray: false,
+            shortcuts: false,
+            startup: false,
+            help: false,
+        });
+        let now = Instant::now();
+        let audio = |at, rate: Option<f64>| {
+            let mut progress = utterlane_desktop::transcription::ImportAudioProgress {
+                processed: Some(Duration::from_secs(12)),
+                total: Some(Duration::from_secs(48)),
+                last_observation: Some(at),
+                ..Default::default()
+            };
+            progress.rate = rate.map(utterlane_desktop::finalization::RateEstimate::new);
+            progress
+        };
+        let job = |id: &str, stage, audio| service::ActiveImport {
+            id: id.into(),
+            title: format!("{id}.wav"),
+            stage,
+            audio,
+            meeting: false,
+        };
+        let fresh = ImportQueue {
+            jobs: vec![job("file-fresh", ImportStage::Decoding, audio(now, Some(4.0)))],
+            eta: Some(Duration::from_secs(9)),
+            speaker_model_available: true,
+        };
+        let _ = app.service_event(Update::ImportQueue(fresh));
+        assert_eq!(app.subscriptions().units(), 5, "healthy import estimate arms one monotone expiry wake");
+        let words = surfaces::surface_words(surfaces::imports(&app));
+        assert!(words.iter().any(|word| word == "≈ 9s to transcribe the queue"), "{words:?}");
+        assert!(words.iter().any(|word| word == "≈ 9s left to transcribe"), "{words:?}");
+        let words = surfaces::surface_words(surfaces::history(&app.history, &app.import_queue));
+        assert!(words.iter().any(|word| word == "≈ 9s to transcribe the queue"), "{words:?}");
+
+        let stale = ImportQueue {
+            jobs: vec![job("file-stale", ImportStage::Decoding, audio(now - Duration::from_secs(6), Some(4.0)))],
+            eta: None,
+            speaker_model_available: true,
+        };
+        let _ = app.service_event(Update::ImportQueue(stale));
+        assert_eq!(app.subscriptions().units(), 4, "stale import drops the expiry wake");
+        for words in [
+            surfaces::surface_words(surfaces::imports(&app)),
+            surfaces::surface_words(surfaces::history(&app.history, &app.import_queue)),
+        ] {
+            assert!(words.iter().any(|word| word == "Estimate unavailable"), "{words:?}");
+            assert!(words.iter().any(|word| word == "0:12 / 0:48 decoded · 25%"), "{words:?}");
+            assert!(words.iter().all(|word| word != "Queue time unavailable" && !word.contains("left to transcribe")), "{words:?}");
+        }
+
+        // A fresh observation after the paused/stale snapshot restores both surfaces and one expiry wake.
+        let restored = ImportQueue {
+            jobs: vec![job("file-fresh", ImportStage::Decoding, audio(now, Some(4.0)))],
+            eta: Some(Duration::from_secs(9)),
+            speaker_model_available: true,
+        };
+        let _ = app.service_event(Update::ImportQueue(restored));
+        assert_eq!(app.subscriptions().units(), 5);
+        let words = surfaces::surface_words(surfaces::imports(&app));
+        assert!(words.iter().any(|word| word == "≈ 9s to transcribe the queue"), "{words:?}");
+        assert!(words.iter().any(|word| word == "≈ 9s left to transcribe"), "{words:?}");
+        assert!(words.iter().all(|word| word != "Estimate unavailable"));
+
+        let initial = ImportQueue {
+            jobs: vec![job("file-initial", ImportStage::Decoding, audio(now, None))],
+            eta: None,
+            speaker_model_available: false,
+        };
+        let _ = app.service_event(Update::ImportQueue(initial));
+        let words = surfaces::surface_words(surfaces::imports(&app));
+        assert!(words.iter().any(|word| word == "Estimating time left…"), "{words:?}");
+        assert!(words.iter().any(|word| word == "Queue time unavailable"), "{words:?}");
+        assert!(words.iter().all(|word| word != "Estimate unavailable"), "{words:?}");
+        assert_eq!(app.subscriptions().units(), 4, "an unmeasured import has no expiry wake");
+
+        let unknown = ImportQueue {
+            jobs: vec![job("file-unknown", ImportStage::Decoding, utterlane_desktop::transcription::ImportAudioProgress {
+                processed: Some(Duration::from_secs(12)),
+                ..Default::default()
+            })],
+            eta: None,
+            speaker_model_available: false,
+        };
+        let _ = app.service_event(Update::ImportQueue(unknown));
+        let words = surfaces::surface_words(surfaces::imports(&app));
+        assert!(words.iter().any(|word| word == "Time unavailable"), "{words:?}");
+        assert!(words.iter().any(|word| word == "Queue time unavailable"), "{words:?}");
+        assert!(words.iter().all(|word| word != "Estimate unavailable"), "{words:?}");
+    }
+
+    #[test]
     fn imports_and_history_share_progress_until_the_file_leaves_the_queue() {
         let blocked = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
@@ -1979,19 +2076,28 @@ impl App {
             .then_some(Duration::from_millis(120))
             .or_else(|| self.hud_poll_period())
             .or_else(|| self.discard_confirmation.deadline().map(|_| Duration::from_millis(120)));
-        // Wake once at the healthy estimator's monotone expiry boundary. When the estimate is
-        // already unavailable or the take finishes, this subscription disappears.
+        // Wake once at the earliest healthy estimate's monotone expiry boundary, including active imports.
+        // When every estimate is already unavailable or the work finishes, this subscription disappears.
         let now = std::time::Instant::now();
-        let stale = self
+        let hud_stale = self
             .hud_finishing
             .visible(self.workspace.can_stop)
-            .and_then(|take| take.stale_deadline(now))
-            .map(|deadline| {
-                let delay = deadline
-                    .saturating_duration_since(now)
-                    .max(Duration::from_millis(1));
-                iced::time::every(delay).with(deadline).map(|_| Message::Tick)
-            });
+            .and_then(|take| take.stale_deadline(now));
+        let import_stale = self.import_queue.jobs.iter()
+            .filter(|job| job.stage == ImportStage::Decoding)
+            .filter_map(|job| job.audio.stale_at())
+            .filter(|deadline| *deadline > now)
+            .min();
+        let stale_deadline = match (hud_stale, import_stale) {
+            (Some(hud), Some(import)) => Some(hud.min(import)),
+            (hud, import) => hud.or(import),
+        };
+        let stale = stale_deadline.map(|deadline| {
+            let delay = deadline
+                .saturating_duration_since(now)
+                .max(Duration::from_millis(1));
+            iced::time::every(delay).with(deadline).map(|_| Message::Tick)
+        });
         // Keep the copied acknowledgment transient without a blocking timer.
         // The subscription exists only while the chip is visible and clears it
         // once; the next rebuild drops the subscription.
