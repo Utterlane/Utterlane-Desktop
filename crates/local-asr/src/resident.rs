@@ -1371,6 +1371,16 @@ mod tests {
     }
 
     #[test]
+    fn failed_warm_up_readiness_disables_resident_and_falls_back_without_hanging() {
+        let _resident = admission_tests::Resident::enabled();
+        let root = tempfile::tempdir().unwrap();
+        let (engine, _model) = timed_worker_engine(root.path(), "warmupfail");
+        assert!(!engine.supports_timed_words().unwrap());
+        let error = engine.transcribe_pcm16(&[1; 160], 16_000, 1).unwrap_err();
+        assert!(matches!(error, AsrError::Io(_, _)), "expected CLI route failure after resident readiness failure, got {error:?}");
+    }
+
+    #[test]
     fn failed_resident_handshake_cannot_bypass_the_live_cli_slot() {
         let _resident = admission_tests::Resident::enabled();
         let root = FixtureDirectory::new("cli");

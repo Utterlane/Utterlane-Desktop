@@ -181,7 +181,7 @@ jobs:
           cargo test --locked --manifest-path crates/app/headless/Cargo.toml --test public_protocol
 
       - name: Test build scratch and Windows packaging fixtures
-        run: python -B -m unittest tests.test_build_scratch tests.test_package_windows
+        run: python -B -m unittest tests.test_build_scratch tests.test_package_windows tests.test_windows_engine_config
 
       # Keep the packaged binary behind the same iced-app gate as Desktop CI.
       # The suite boots the real app runtime; on windows-latest a later
@@ -328,9 +328,39 @@ jobs:
             # The cache proves the tier file was applied. It is not sufficient on
             # its own: with GGML_NATIVE=ON ggml sets the same switches as ordinary
             # variables, so the cache reads OFF while /arch:AVX512 is compiled.
-            # The project file below is the compiler switch actually used.
-            Get-Content (Join-Path $build 'CMakeCache.txt') |
-              Where-Object { $_ -match '^(UTTERLANE_CPU_TIER|GGML_NATIVE|GGML_(SSE42|AVX|AVX2|BMI2|AVX512)):' } |
+            # The project file below is the compiler switch actually used; the
+            # cache values assert the shared Windows CPU-only options as well.
+            $cacheLines = Get-Content (Join-Path $build 'CMakeCache.txt')
+            $cache = @{}
+            foreach ($line in $cacheLines) {
+              if ($line -match '^([^:#=]+):[^=]+=(.*)$') { $cache[$Matches[1]] = $Matches[2] }
+            }
+            $expectedCache = @{
+              'UTTERLANE_CPU_TIER' = $tier.Name
+              'GGML_NATIVE' = 'OFF'
+              'GGML_OPENMP' = 'OFF'
+              'CMAKE_DISABLE_FIND_PACKAGE_OpenMP' = 'TRUE'
+              'GGML_BACKEND_DL' = 'OFF'
+              'GGML_CPU_KLEIDIAI' = 'OFF'
+              'GGML_LLAMAFILE' = 'ON'
+              'GGML_CUDA' = 'OFF'
+              'GGML_VULKAN' = 'OFF'
+              'GGML_METAL' = 'OFF'
+              'GGML_BLAS' = 'OFF'
+              'GGML_HIP' = 'OFF'
+              'GGML_SYCL' = 'OFF'
+              'GGML_MUSA' = 'OFF'
+              'GGML_RPC' = 'OFF'
+              'GGML_WEBGPU' = 'OFF'
+              'CRISPASR_MEL_BLAS' = 'OFF'
+            }
+            foreach ($option in $expectedCache.Keys | Sort-Object) {
+              if ($cache[$option] -ne $expectedCache[$option]) {
+                throw "CrispASR $($tier.Name) cache $option is '$($cache[$option])', expected '$($expectedCache[$option])'"
+              }
+            }
+            $cacheLines |
+              Where-Object { $_ -match '^(UTTERLANE_CPU_TIER|GGML_NATIVE|GGML_(SSE42|AVX|AVX2|BMI2|AVX512|OPENMP|BACKEND_DL|CPU_KLEIDIAI|LLAMAFILE|CUDA|VULKAN|METAL|BLAS|HIP|SYCL|MUSA|RPC|WEBGPU)|CMAKE_DISABLE_FIND_PACKAGE_OpenMP|CRISPASR_MEL_BLAS):' } |
               ForEach-Object { Write-Output "  $_" }
             $project = Get-ChildItem $build -Recurse -Filter 'ggml-cpu.vcxproj' | Select-Object -First 1
             if (-not $project) { throw "CrispASR $($tier.Name) produced no ggml-cpu project file" }
@@ -407,19 +437,17 @@ jobs:
             Select-Object -First 1
           if (-not $versionDir) { throw 'MSVC redistributable version directory not found' }
           $crt = Get-ChildItem (Join-Path $versionDir.FullName 'x64') -Directory | Where-Object { $_.Name -like 'Microsoft.VC*.CRT' } | Select-Object -First 1
-          $omp = Get-ChildItem (Join-Path $versionDir.FullName 'x64') -Directory | Where-Object { $_.Name -like 'Microsoft.VC*.OpenMP' } | Select-Object -First 1
-          if (-not $crt -or -not $omp) { throw 'MSVC redistributable CRT or OpenMP directory not found' }
+          if (-not $crt) { throw 'MSVC redistributable CRT directory not found' }
           $speechWorker = Join-Path $env:CARGO_TARGET_DIR 'release\utterlane-speech-worker.exe'
           $engineFiles = @(
             'crispasr.dll','crispasr.exe','ggml.dll','ggml-base.dll','ggml-cpu.dll',
-            'msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','vcomp140.dll',
+            'msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll',
             'utterlane-speech-worker.exe','utterlane-speaker-stream.exe')
           foreach ($directory in @($stage, (Join-Path $stage 'avx2'), (Join-Path $stage 'avx512'))) {
             New-Item -ItemType Directory -Force -Path $directory | Out-Null
             foreach ($name in @('msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll')) {
               Copy-Item (Join-Path $crt.FullName $name) (Join-Path $directory $name) -Force
             }
-            Copy-Item (Join-Path $omp.FullName 'vcomp140.dll') (Join-Path $directory 'vcomp140.dll') -Force
             Copy-Item $speechWorker (Join-Path $directory 'utterlane-speech-worker.exe') -Force
             foreach ($name in $engineFiles) {
               if (-not (Test-Path (Join-Path $directory $name))) { throw "staged CrispASR file missing: $([IO.Path]::GetRelativePath($stage, (Join-Path $directory $name)))" }
@@ -535,7 +563,6 @@ jobs:
             'msvcp140.dll',
             'vcruntime140.dll',
             'vcruntime140_1.dll',
-            'vcomp140.dll',
             'utterlane-speech-worker.exe',
             'utterlane-speaker-stream.exe'
           )

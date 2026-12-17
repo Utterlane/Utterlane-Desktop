@@ -239,6 +239,22 @@ class PackageTests(unittest.TestCase):
         self.assertIn("crispasr/avx2/", notice)
         self.assertIn("crispasr/avx512/", notice)
 
+    def test_packaged_tiers_do_not_require_openmp_runtime(self) -> None:
+        """Every tier is built without OpenMP; a stale vcomp140.dll is never required or shipped."""
+        self.assertNotIn("vcomp140.dll", PACKAGER.CRISPASR_ENGINE_FILES)
+        self.assertNotIn("vcomp140.dll", PACKAGER.CRISPASR_REQUIRED)
+        directories = [self.artifacts.crispasr, *(self.artifacts.crispasr / tier for tier in PACKAGER.CRISPASR_TIERS)]
+        for directory in directories:
+            fill(directory / "vcomp140.dll", "stale openmp runtime")
+        output = self.tmp_path / "release"
+        result = run(*self.artifacts.package_arguments(output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        package = output / FOLDER
+        manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
+        names = {entry["path"] for entry in manifest["files"]}
+        names |= {path.relative_to(package).as_posix() for path in package.rglob("*") if path.is_file()}
+        self.assertEqual([name for name in names if name.lower().endswith("vcomp140.dll")], [])
+
     def test_identical_tier_modules_are_refused(self) -> None:
         """A staging loop that reuses one engine must not produce a package."""
         for name in PACKAGER.CRISPASR_ENGINE_FILES:

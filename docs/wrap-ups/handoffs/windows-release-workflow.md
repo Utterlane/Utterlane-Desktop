@@ -50,7 +50,7 @@ The accepted 0.31.0 ZIP is 77,046,261 bytes with SHA-256 `2ab0472b985bde2dd9beec
 
 - The CrispASR source build is the longest and most fragile step. It depends on the fork revision, the `ggml` submodule revision and a source build that can take a substantial part of the 90-minute budget. The workflow checks both revisions before building.
 - The FFmpeg SDK is a dated upstream asset. If it disappears, the workflow fails closed; qualify a replacement and update `native/audio-codec/ffmpeg-windows-x64.toml` rather than substituting DLLs.
-- MSVC redistributable discovery depends on the runner image. The workflow searches the latest numeric redist directory and accepts `Microsoft.VC*.CRT` and `Microsoft.VC*.OpenMP`; a future image layout change must be reviewed.
+- MSVC redistributable discovery depends on the runner image. The workflow searches the latest numeric redist directory and requires `Microsoft.VC*.CRT`; the Windows engine tier file disables OpenMP, so the workflow no longer discovers or stages the OpenMP runtime. A future image layout change must be reviewed.
 - The build is not bit-for-bit reproducible. Compiler version, build paths, timestamps and the manifest's `built_utc` change the hashes; the workflow records the exact hashes in the artifact but does not reproduce the 0.31.0 ZIP hash.
 - `gh release upload --clobber` replaces the same-named asset on a rerun. This is intentional under the opt-in gate, but the operator should know that a rerun can replace a previously attached package.
 - The workflow uses `actions/upload-artifact@v7.0.2` and `actions/download-artifact@v8.0.2` by full SHA. If GitHub retires those action majors, update the pins and re-verify the artifact round trip.
