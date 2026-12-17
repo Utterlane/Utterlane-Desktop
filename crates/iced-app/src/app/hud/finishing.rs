@@ -640,6 +640,62 @@ mod tests {
     }
 
     #[test]
+    fn streamed_fallback_preparation_is_untimed_until_real_decoder_entry() {
+        use utterlane_desktop::finalization::ESTIMATE_STALE_AFTER;
+        let start = Instant::now();
+        let mut finishing = Finishing::default();
+        finishing.begin_at("take-stream-fallback".into(), String::new(), None, start);
+        let pass = |attempt, frames| SpeechPassEvent {
+            attempt,
+            update: SpeechPassUpdate::Started(SavedSpeechPass {
+                kind: SpeechPassKind::UnsafeJoin,
+                frames,
+                sample_rate: 100,
+                measured_audio_per_wall: Some(2.0),
+                reused_suffix_frames: 0,
+            }),
+        };
+        finishing.speech("take-stream-fallback", pass(1, 1_000), start);
+        finishing.speech(
+            "take-stream-fallback",
+            SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Active,
+            },
+            start,
+        );
+        // The abandoned streamed attempt restarts as preparing work; its origin is untimed.
+        finishing.speech(
+            "take-stream-fallback",
+            pass(2, 1_000),
+            start + Duration::from_secs(1),
+        );
+        let preparing = start + Duration::from_secs(8);
+        let take = finishing.visible(false).unwrap();
+        assert!(!take.estimate_unavailable_at(preparing));
+        assert_eq!(take.stale_deadline(preparing), None);
+        assert_eq!(take.fraction_at(preparing), Some(0.0));
+        assert_eq!(take.measurement_at(preparing, false), "≈ 5s left");
+
+        // The real WAV fallback decoder entry arms the inclusive five-second expiry.
+        finishing.speech(
+            "take-stream-fallback",
+            SpeechPassEvent {
+                attempt: 2,
+                update: SpeechPassUpdate::Active,
+            },
+            preparing,
+        );
+        let expired = preparing + ESTIMATE_STALE_AFTER;
+        let take = finishing.visible(false).unwrap();
+        assert_eq!(take.stale_deadline(preparing), Some(expired));
+        assert!(!take.estimate_unavailable_at(expired - Duration::from_nanos(1)));
+        assert!(take.estimate_unavailable_at(expired));
+        assert_eq!(take.measurement_at(expired, false), "Estimate unavailable");
+        assert_eq!(take.fraction_at(expired), Some(0.0));
+    }
+
+    #[test]
     fn strategy_change_replaces_the_plan_tail_with_the_actual_speech_pass_span() {
         use utterlane_desktop::finalization::{FinishingPlan, StagePlan};
         let start = Instant::now();

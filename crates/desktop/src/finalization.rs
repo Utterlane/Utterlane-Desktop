@@ -855,6 +855,21 @@ mod tests {
     }
 
     #[test]
+    fn a_lower_than_previous_fraction_observation_is_ignored() {
+        let start = Instant::now();
+        let mut progress = FinishingProgress::new(FinishingPlan::new(
+            16_000,
+            StagePlan::from_seconds(0.0, 0.0, 1.0),
+        ).with_final_asr(Some(StagePlan::from_seconds(60.0, 0.0, 10.0))));
+        progress.observe_final_asr_fraction(50, 100, start);
+        assert_eq!(progress.projection().remaining, seconds(3.0));
+        progress.observe_final_asr_fraction(40, 100, start + seconds(1.0));
+        assert_eq!(progress.projection().remaining, seconds(3.0));
+        assert!((progress.projection().fraction - 0.5).abs() < 0.001);
+        assert_eq!(progress.stale_at(), Some(start + ESTIMATE_STALE_AFTER));
+    }
+
+    #[test]
     fn an_empty_plan_has_no_estimate_or_pending_work() {
         let progress = FinishingProgress::new(plan(
             StagePlan::from_seconds(0.0, 0.0, 1.0),

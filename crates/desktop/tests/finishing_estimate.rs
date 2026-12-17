@@ -25,7 +25,7 @@ fn measured_projection_tracks_an_overlapped_take_at_each_quarter() {
     let live_speaker_fast: f64 = 0.8;
     let live_speaker_slow: f64 = 0.64;
     let slowdown_at: f64 = 2.0;
-    let final_asr_audio: f64 = 1.0;
+    let final_asr_total: f64 = 1.0;
     let final_speaker_audio: f64 = 2.0;
     let final_asr_rate: f64 = 4.0;
     let final_speaker_rate: f64 = 0.64;
@@ -40,7 +40,7 @@ fn measured_projection_tracks_an_overlapped_take_at_each_quarter() {
     };
     let live_wall =
         slowdown_at + (live_audio - slowdown_at * live_speaker_fast).max(0.0) / live_speaker_slow;
-    let final_asr_wall = final_asr_audio / final_asr_rate;
+    let final_asr_wall = final_asr_total / final_asr_rate;
     let final_speaker_wall = final_speaker_audio / final_speaker_rate;
     let total_wall = live_wall + final_asr_wall + final_speaker_wall;
 
@@ -54,7 +54,7 @@ fn measured_projection_tracks_an_overlapped_take_at_each_quarter() {
         SPEAKER_AUDIO_PER_WALL_SEED,
     )))
     .with_final_asr(Some(StagePlan::from_seconds(
-        final_asr_audio,
+        final_asr_total,
         0.0,
         live_asr_rate,
     )))
@@ -98,7 +98,7 @@ fn measured_projection_tracks_an_overlapped_take_at_each_quarter() {
 
         if elapsed > live_wall {
             let final_elapsed = elapsed - live_wall;
-            let final_asr_audio = (final_elapsed * final_asr_rate).min(final_asr_audio);
+            let final_asr_audio = (final_elapsed * final_asr_rate).min(final_asr_total);
             let speaker_elapsed = (final_elapsed - final_asr_wall).max(0.0);
             let final_speaker_audio =
                 (speaker_elapsed * final_speaker_rate).min(final_speaker_audio);
@@ -107,7 +107,7 @@ fn measured_projection_tracks_an_overlapped_take_at_each_quarter() {
             if asr_delta > 0.0 || final_elapsed >= final_asr_wall {
                 progress.observe_final_asr(
                     (final_asr_audio * 16_000.0) as u64,
-                    (final_asr_audio.max(1.0) * 16_000.0) as u64,
+                    (final_asr_total * 16_000.0) as u64,
                     now,
                 );
                 last_final_asr = final_asr_audio;

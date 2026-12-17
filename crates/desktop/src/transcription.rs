@@ -1573,15 +1573,10 @@ impl JobStore {
                                 None
                             }
                         };
-                        if streamed.is_none() {
-                            if let Some((live, kind)) = live_progress.zip(pass_kind) {
-                                live.restart_stream_fallback(kind, summary.frames, format.sample_rate);
-                            }
-                            // The fallback preparation starts a fresh active window, even when the
-                            // abandoned streamed attempt had not produced a measured sample yet.
-                            if let Some(live) = live_progress {
-                                live.entered_decoder();
-                            }
+                        if streamed.is_none()
+                            && let Some((live, kind)) = live_progress.zip(pass_kind)
+                        {
+                            live.restart_stream_fallback(kind, summary.frames, format.sample_rate);
                         }
                         streamed
                     } else {
