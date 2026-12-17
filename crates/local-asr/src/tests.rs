@@ -13,6 +13,7 @@ fn decoder_defaults_leave_cli_resource_selection_to_crispasr() {
         threads: None,
         processors: None,
         cancellation: Cancellation::default(),
+        progress_supported: false,
         #[cfg(windows)]
         resident: None,
     };
@@ -111,6 +112,7 @@ fn speaker_labeling_rejects_a_truncated_wav_before_launching_the_engine() {
         threads: None,
         processors: None,
         cancellation: Cancellation::default(),
+        progress_supported: false,
         #[cfg(windows)]
         resident: None,
     };

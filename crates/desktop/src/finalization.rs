@@ -236,8 +236,10 @@ pub struct FinishingProgress {
     final_asr: Option<Stage>,
     final_speakers: Option<Stage>,
     last_final_asr: Option<(f64, Instant)>,
-    last_final_speakers: Option<(u64, Instant)>,
+    last_final_speakers: Option<(f64, Instant)>,
     last_measurement: Option<Instant>,
+    last_live_speaker_measurement: Option<Instant>,
+    last_final_speaker_measurement: Option<Instant>,
     last_fraction: Cell<f64>,
 }
 
@@ -262,13 +264,22 @@ impl FinishingProgress {
             last_final_asr: None,
             last_final_speakers: None,
             last_measurement: None,
+            last_live_speaker_measurement: None,
+            last_final_speaker_measurement: None,
             last_fraction: Cell::new(0.0),
         }
     }
 
     pub fn new_at(plan: FinishingPlan, at: Instant) -> Self {
         let mut progress = Self::new(plan);
-        progress.last_measurement = Some(at.min(Instant::now()));
+        let at = at.min(Instant::now());
+        progress.last_measurement = Some(at);
+        if progress.live_speakers.as_ref().is_some_and(|stage| stage.remaining_audio() > 0.0) {
+            progress.last_live_speaker_measurement = Some(at);
+        }
+        if progress.final_speakers.as_ref().is_some_and(|stage| stage.remaining_audio() > 0.0) {
+            progress.last_final_speaker_measurement = Some(at);
+        }
         progress
     }
 
@@ -299,6 +310,7 @@ impl FinishingProgress {
         self.live_asr.observe(frames_to_seconds(completed_frames, self.sample_rate));
         if self.live_asr.completed > before {
             self.last_measurement = Some(at);
+            self.refresh_final_speaker_if_ready(at);
         }
     }
 
@@ -309,6 +321,69 @@ impl FinishingProgress {
     pub fn observe_live_speakers(&mut self, completed: Duration) {
         if let Some(stage) = &mut self.live_speakers {
             stage.observe(stage.completed.max(completed.as_secs_f64()));
+        }
+    }
+
+    /// True when the frozen plan reserved a live or final speaker stage.
+    pub fn has_live_speakers(&self) -> bool {
+        self.live_speakers.is_some()
+    }
+
+    pub fn has_final_speakers(&self) -> bool {
+        self.final_speakers.is_some()
+    }
+
+    /// A new speaker stage starts a fresh monotone observation window without changing its
+    /// reserved total or rate.
+    pub fn start_speakers(&mut self, at: Instant) {
+        if self.live_speakers_pending() {
+            self.refresh_live_speaker_measurement(at);
+        }
+        if self.final_speakers_pending() {
+            self.refresh_final_speaker_measurement(at);
+        }
+    }
+
+    /// Advance live speaker coverage from the follower's 16 kHz frame clock without letting
+    /// repeated non-advancing samples rewrite the stage or the stale clock.
+    pub fn observe_live_speakers_at(&mut self, completed_frames: u64, at: Instant) {
+        let advanced = self.live_speakers.as_mut().is_some_and(|stage| {
+            let before = stage.completed;
+            stage.observe(stage.completed.max(frames_to_seconds(completed_frames, 16_000)));
+            stage.completed > before
+        });
+        if advanced {
+            self.refresh_live_speaker_measurement(at);
+            self.refresh_final_speaker_if_ready(at);
+        }
+    }
+
+    /// Apply the live worker's current throughput snapshot. The snapshot already carries the
+    /// live worker's bounded EMA, so adopting it immediately reflects a slower stage instead of
+    /// keeping the rate captured at Stop. A changed count or rate refreshes the stale clock;
+    /// repeated identical snapshots do not.
+    pub fn observe_live_speaker_snapshot(
+        &mut self,
+        completed_frames: u64,
+        audio_per_wall: f64,
+        at: Instant,
+    ) {
+        let changed = self.live_speakers.as_mut().is_some_and(|stage| {
+            let before = stage.completed;
+            stage.observe(stage.completed.max(frames_to_seconds(completed_frames, 16_000)));
+            let mut changed = stage.completed > before;
+            if audio_per_wall.is_finite() && audio_per_wall > 0.0 {
+                let normalized = RateEstimate::new(audio_per_wall).audio_per_wall();
+                if stage.rate.audio_per_wall().to_bits() != normalized.to_bits() {
+                    stage.rate = RateEstimate::new(audio_per_wall);
+                    changed = true;
+                }
+            }
+            changed
+        });
+        if changed {
+            self.refresh_live_speaker_measurement(at);
+            self.refresh_final_speaker_if_ready(at);
         }
     }
 
@@ -442,8 +517,12 @@ impl FinishingProgress {
         let before = stage.completed;
         self.last_final_asr = Some((fraction, at));
         stage.observe(stage.total * fraction);
+        let completed = stage.completed >= stage.total;
         if stage.completed > before && fraction > 0.0 {
             self.last_measurement = Some(at);
+        }
+        if completed {
+            self.refresh_final_speaker_if_ready(at);
         }
     }
 
@@ -451,6 +530,11 @@ impl FinishingProgress {
         if let Some(stage) = &mut self.final_asr {
             stage.finish();
         }
+    }
+
+    pub fn finish_final_asr_at(&mut self, at: Instant) {
+        self.finish_final_asr();
+        self.refresh_final_speaker_if_ready(at);
     }
 
     pub fn observe_final_speakers(
@@ -462,28 +546,44 @@ impl FinishingProgress {
         let Some(stage) = &mut self.final_speakers else {
             return;
         };
-        if total_frames > 0 {
-            let total = frames_to_seconds(total_frames, self.sample_rate);
-            if total > 0.0 {
-                stage.total = stage.total.max(total);
-            }
+        if total_frames == 0 || completed_frames == 0 || completed_frames > total_frames {
+            return;
+        }
+        let fraction = completed_frames as f64 / total_frames as f64;
+        if let Some((previous, previous_at)) = self.last_final_speakers
+            && (fraction <= previous || at < previous_at)
+        {
+            return;
         }
         if let Some((previous, started)) = self.last_final_speakers
-            && completed_frames > previous
             && let Some(elapsed) = at.checked_duration_since(started)
+            && !elapsed.is_zero()
         {
-            stage
-                .rate
-                .observe_frames(completed_frames - previous, self.sample_rate, elapsed);
+            stage.rate.observe(
+                Duration::from_secs_f64(stage.total * (fraction - previous)),
+                elapsed,
+            );
         }
-        self.last_final_speakers = Some((completed_frames, at));
-        stage.observe(frames_to_seconds(completed_frames, self.sample_rate));
+        self.last_final_speakers = Some((fraction, at));
+        stage.observe(stage.total * fraction);
+        self.refresh_final_speaker_measurement(at);
     }
 
     pub fn finish_final_speakers(&mut self) {
         if let Some(stage) = &mut self.final_speakers {
             stage.finish();
         }
+    }
+
+    /// Enter the speaker worker's final flush phase. The speaker stage is complete for progress
+    /// display, so surfaces show Finishing without an ETA while the backend drains its tail.
+    /// Completing the live speaker stage can make a pending final speaker stage ready; arm its
+    /// stale clock from the finishing observation timestamp rather than an earlier plan origin.
+    pub fn finish_live_speakers(&mut self, at: Instant) {
+        if let Some(stage) = &mut self.live_speakers {
+            stage.finish();
+        }
+        self.refresh_final_speaker_if_ready(at);
     }
 
     /// Called when the live worker has ended, so a small scheduling remainder does not keep the
@@ -508,19 +608,73 @@ impl FinishingProgress {
         }
     }
 
-    pub fn estimate_unavailable_at(&self, now: Instant) -> bool {
-        self.decoder_pending()
-            && self
-                .last_measurement
-                .is_some_and(|at| estimate_expired(at, now))
+    fn live_speakers_pending(&self) -> bool {
+        self.live_speakers
+            .as_ref()
+            .is_some_and(|stage| stage.remaining_audio() > 0.0)
     }
 
-    /// The next monotone wake that can change this healthy estimate to unavailable, if a decoder is pending.
+    fn final_speakers_pending(&self) -> bool {
+        self.final_speakers
+            .as_ref()
+            .is_some_and(|stage| stage.remaining_audio() > 0.0)
+    }
+
+    fn final_speakers_ready(&self) -> bool {
+        self.final_speakers_pending() && !self.decoder_pending() && !self.live_speakers_pending()
+    }
+
+    fn refresh_live_speaker_measurement(&mut self, at: Instant) {
+        if self
+            .last_live_speaker_measurement
+            .is_none_or(|previous| at >= previous)
+        {
+            self.last_live_speaker_measurement = Some(at);
+        }
+    }
+
+    fn refresh_final_speaker_measurement(&mut self, at: Instant) {
+        if self
+            .last_final_speaker_measurement
+            .is_none_or(|previous| at >= previous)
+        {
+            self.last_final_speaker_measurement = Some(at);
+        }
+    }
+
+    fn refresh_final_speaker_if_ready(&mut self, at: Instant) {
+        if self.final_speakers_ready() {
+            self.refresh_final_speaker_measurement(at);
+        }
+    }
+
+    pub fn estimate_unavailable_at(&self, now: Instant) -> bool {
+        let expired = |observed: Option<Instant>| {
+            observed.is_some_and(|at| estimate_expired(at, now))
+        };
+        (self.decoder_pending() && expired(self.last_measurement))
+            || (self.live_speakers_pending() && expired(self.last_live_speaker_measurement))
+            || (self.final_speakers_ready() && expired(self.last_final_speaker_measurement))
+    }
+
+    /// The next monotone wake that can change this healthy estimate to unavailable, if any staged rate estimate is pending.
     pub fn stale_at(&self) -> Option<Instant> {
-        self.decoder_pending()
-            .then_some(self.last_measurement)
-            .flatten()
-            .and_then(estimate_expiry)
+        let mut deadline: Option<Instant> = None;
+        let mut include = |observed: Option<Instant>| {
+            if let Some(expiry) = observed.and_then(estimate_expiry) {
+                deadline = Some(deadline.map_or(expiry, |current| current.min(expiry)));
+            }
+        };
+        if self.decoder_pending() {
+            include(self.last_measurement);
+        }
+        if self.live_speakers_pending() {
+            include(self.last_live_speaker_measurement);
+        }
+        if self.final_speakers_ready() {
+            include(self.last_final_speaker_measurement);
+        }
+        deadline
     }
 
     pub fn remaining_at(&self, now: Instant) -> Option<Duration> {
@@ -771,7 +925,7 @@ mod tests {
     }
 
     #[test]
-    fn a_completed_or_non_decoder_plan_is_never_marked_stale() {
+    fn a_completed_plan_is_never_stale_and_a_pending_speaker_plan_expires() {
         let start = Instant::now();
         let complete = FinishingProgress::new_at(
             plan(
@@ -792,7 +946,164 @@ mod tests {
             ),
             start,
         );
-        assert!(!speaker_only.estimate_unavailable_at(start + ESTIMATE_STALE_AFTER * 10));
+        assert!(!speaker_only.estimate_unavailable_at(start + ESTIMATE_STALE_AFTER - Duration::from_nanos(1)));
+        assert!(speaker_only.estimate_unavailable_at(start + ESTIMATE_STALE_AFTER));
+        assert!((speaker_only.projection().fraction - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn final_speaker_progress_preserves_the_planned_stage_and_refines_its_rate() {
+        let start = Instant::now();
+        let mut progress = FinishingProgress::new_at(
+            plan(
+                StagePlan::from_seconds(10.0, 10.0, 2.0),
+                None,
+                None,
+                Some(StagePlan::from_seconds(20.0, 0.0, 1.0)),
+            ),
+            start,
+        );
+        // The completed speech weight stays in the plan and the reserved 20 s speaker stage
+        // already owns the remaining-time estimate before any speaker sample arrives.
+        assert_eq!(progress.projection().remaining, seconds(20.0));
+        assert!((progress.projection().fraction - 0.2).abs() < 0.001);
+        // A first sample advances the completed share without discarding the planned total or rate.
+        progress.observe_final_speakers(10 * 16_000, 20 * 16_000, start + seconds(2.0));
+        assert_eq!(progress.projection().remaining, seconds(10.0));
+        assert!((progress.projection().fraction - 0.6).abs() < 0.001);
+        // A differing observed total is a share of the reserved stage, never a replacement total.
+        progress.observe_final_speakers(30 * 16_000, 40 * 16_000, start + seconds(4.0));
+        assert!(progress.projection().fraction > 0.6);
+        assert!(progress.projection().remaining < seconds(10.0));
+        progress.observe_final_speakers(20 * 16_000, 20 * 16_000, start + seconds(6.0));
+        assert_eq!(progress.projection().remaining, Duration::ZERO);
+        assert_eq!(progress.projection().fraction, 1.0);
+    }
+
+    #[test]
+    fn a_live_speaker_snapshot_replaces_the_captured_rate_even_when_slower() {
+        let start = Instant::now();
+        let mut progress = FinishingProgress::new(plan(
+            StagePlan::from_seconds(20.0, 20.0, 4.0),
+            Some(StagePlan::from_seconds(20.0, 5.0, 2.0)),
+            None,
+            None,
+        ));
+        assert_eq!(progress.live_speaker_projection().unwrap().remaining, seconds(7.5));
+        progress.observe_live_speaker_snapshot(80_000, 1.0, start);
+        let projection = progress.live_speaker_projection().unwrap();
+        assert_eq!(projection.remaining, seconds(15.0));
+        assert_eq!(projection.fraction, 0.25);
+        assert_eq!(progress.projection().remaining, seconds(15.0));
+    }
+
+    #[test]
+    fn speaker_only_plan_expires_at_five_seconds_keeping_fill_and_restores_on_fresh_progress() {
+        let start = Instant::now();
+        let mut progress = FinishingProgress::new_at(
+            plan(
+                StagePlan::from_seconds(10.0, 10.0, 2.0),
+                None,
+                None,
+                Some(StagePlan::from_seconds(20.0, 0.0, 1.0)),
+            ),
+            start,
+        );
+        assert_eq!(progress.remaining_at(start), Some(seconds(20.0)));
+        assert_eq!(progress.stale_at(), Some(start + ESTIMATE_STALE_AFTER));
+        let fill = progress.projection().fraction;
+        for age in [
+            Duration::ZERO,
+            Duration::from_secs(4),
+            ESTIMATE_STALE_AFTER - Duration::from_nanos(1),
+        ] {
+            let at = start + age;
+            assert!(!progress.estimate_unavailable_at(at));
+            assert_eq!(progress.remaining_at(at), Some(seconds(20.0)));
+        }
+        let stale = start + ESTIMATE_STALE_AFTER;
+        assert!(progress.estimate_unavailable_at(stale));
+        assert_eq!(progress.remaining_at(stale), None);
+        assert_eq!(progress.projection().fraction, fill);
+
+        let fresh = stale + Duration::from_secs(2);
+        progress.observe_final_speakers(10 * 16_000, 20 * 16_000, fresh);
+        assert!(!progress.estimate_unavailable_at(fresh));
+        assert!(progress.remaining_at(fresh).is_some());
+        assert!(progress.projection().fraction > fill);
+        assert_eq!(
+            progress.stale_at(),
+            Some(fresh + ESTIMATE_STALE_AFTER)
+        );
+    }
+
+    #[test]
+    fn live_speaker_progress_and_rate_snapshots_expire_and_refresh_honestly() {
+        let start = Instant::now();
+        let mut progress = FinishingProgress::new_at(
+            plan(
+                StagePlan::from_seconds(20.0, 20.0, 4.0),
+                Some(StagePlan::from_seconds(20.0, 5.0, 2.0)),
+                None,
+                None,
+            ),
+            start,
+        );
+        assert_eq!(progress.stale_at(), Some(start + ESTIMATE_STALE_AFTER));
+        progress.observe_live_speakers_at(160_000, start + Duration::from_secs(1));
+        assert_eq!(progress.remaining_at(start + Duration::from_secs(1)), Some(seconds(5.0)));
+        assert_eq!(
+            progress.stale_at(),
+            Some(start + Duration::from_secs(1) + ESTIMATE_STALE_AFTER)
+        );
+        // The same completed count does not refresh the stale clock.
+        progress.observe_live_speakers_at(160_000, start + Duration::from_secs(4));
+        let expired = start + Duration::from_secs(1) + ESTIMATE_STALE_AFTER;
+        assert!(progress.estimate_unavailable_at(expired));
+        assert_eq!(progress.remaining_at(expired), None);
+        assert!(progress.projection().fraction >= 0.5);
+
+        // A changed current-rate snapshot is a fresh observation and restores the estimate.
+        let slower = expired + Duration::from_secs(1);
+        progress.observe_live_speaker_snapshot(160_000, 1.0, slower);
+        assert!(!progress.estimate_unavailable_at(slower));
+        assert_eq!(progress.remaining_at(slower), Some(seconds(10.0)));
+        assert_eq!(progress.stale_at(), Some(slower + ESTIMATE_STALE_AFTER));
+        // A duplicate snapshot with the same count and rate does not extend the estimate.
+        progress.observe_live_speaker_snapshot(160_000, 1.0, slower + Duration::from_secs(3));
+        let duplicate_expired = slower + ESTIMATE_STALE_AFTER;
+        assert!(progress.estimate_unavailable_at(duplicate_expired));
+        // Advancing completion restores it again.
+        let restored = duplicate_expired + Duration::from_secs(1);
+        progress.observe_live_speakers_at(240_000, restored);
+        assert!(!progress.estimate_unavailable_at(restored));
+        assert_eq!(progress.remaining_at(restored), Some(seconds(5.0)));
+        assert_eq!(progress.stale_at(), Some(restored + ESTIMATE_STALE_AFTER));
+    }
+
+    #[test]
+    fn reserved_final_speaker_waits_for_decoder_completion_before_its_stale_clock_starts() {
+        let start = Instant::now();
+        let mut progress = FinishingProgress::new_at(
+            plan(
+                StagePlan::from_seconds(10.0, 10.0, 2.0),
+                None,
+                Some(StagePlan::from_seconds(10.0, 0.0, 2.0)),
+                Some(StagePlan::from_seconds(20.0, 0.0, 1.0)),
+            ),
+            start,
+        );
+        let decoder_progress = start + Duration::from_secs(4);
+        progress.observe_final_asr_fraction(1, 2, decoder_progress);
+        assert!(!progress.estimate_unavailable_at(start + ESTIMATE_STALE_AFTER));
+        let decoder_done = start + Duration::from_secs(6);
+        progress.observe_final_asr_fraction(2, 2, decoder_done);
+        assert!(!progress.estimate_unavailable_at(decoder_done));
+        assert_eq!(
+            progress.stale_at(),
+            Some(decoder_done + ESTIMATE_STALE_AFTER)
+        );
+        assert!(progress.estimate_unavailable_at(decoder_done + ESTIMATE_STALE_AFTER));
     }
 
     #[test]

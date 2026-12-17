@@ -66,6 +66,7 @@ struct WorkerState {
 struct SpeakerMetrics {
     consumed_frames: AtomicU64,
     processed_frames: AtomicU64,
+    finishing: AtomicBool,
     rate: Mutex<RateEstimate>,
 }
 
@@ -74,6 +75,7 @@ impl SpeakerMetrics {
         Self {
             consumed_frames: AtomicU64::new(0),
             processed_frames: AtomicU64::new(0),
+            finishing: AtomicBool::new(false),
             rate: Mutex::new(RateEstimate::new(SPEAKER_AUDIO_PER_WALL_SEED)),
         }
     }
@@ -85,11 +87,28 @@ impl SpeakerMetrics {
             .observe(audio, elapsed);
     }
 
+    /// Count observations the speaker backend actually emitted. Deferred backends can accept
+    /// `push` without producing rows until a later `poll`, so progress follows output rows rather
+    /// than input accepted into a queue.
+    fn observe_rows(&self, rows: usize, elapsed: Duration) {
+        if rows == 0 {
+            return;
+        }
+        let frames = (rows as u64).saturating_mul(160);
+        self.processed_frames.fetch_add(frames, Ordering::AcqRel);
+        self.observe(Duration::from_secs_f64(frames as f64 / RATE as f64), elapsed);
+    }
+
+    fn begin_finish(&self) {
+        self.finishing.store(true, Ordering::Release);
+    }
+
     fn snapshot(&self) -> SpeakerProgressSnapshot {
         SpeakerProgressSnapshot {
             consumed_frames: self.consumed_frames.load(Ordering::Acquire),
             processed_frames: self.processed_frames.load(Ordering::Acquire),
             skipped_frames: 0,
+            finishing: self.finishing.load(Ordering::Acquire),
             audio_per_wall: self
                 .rate
                 .lock()
@@ -104,11 +123,13 @@ impl SpeakerMetrics {
 pub struct SpeakerProgressSnapshot {
     /// Source-clock frames read by the follower, including blocks still being pushed.
     pub consumed_frames: u64,
-    /// 16 kHz mono frames the worker has accepted for attribution.
+    /// 16 kHz mono frames the speaker backend has actually emitted for attribution.
     pub processed_frames: u64,
     /// 16 kHz frames the adaptive schedule deliberately skipped. They are the only live audio a
     /// later speaker pass must revisit. The fixed schedule reports zero.
     pub skipped_frames: u64,
+    /// True once input has closed and the worker is draining the backend tail in `finish`.
+    pub finishing: bool,
     pub audio_per_wall: f64,
 }
 
@@ -645,13 +666,10 @@ fn run(
             Ok(Request::Source(reader, format)) => source = Some(AudioFollower::new(reader, format, metrics)),
             #[cfg(test)]
             Ok(Request::Audio(pcm)) => {
-                let audio = Duration::from_secs_f64(pcm.len() as f64 / RATE as f64);
-                let started = Instant::now();
-                let result = state.call(timeout, || attribution.push(&mut *stream, capabilities, &pcm))?;
+                state.call(timeout, || {
+                    push_measured(&mut attribution, &mut *stream, capabilities, &pcm, metrics)
+                })?;
                 metrics.consumed_frames.fetch_add(pcm.len() as u64, Ordering::AcqRel);
-                metrics.processed_frames.fetch_add(pcm.len() as u64, Ordering::AcqRel);
-                metrics.observe(audio, started.elapsed());
-                result
             }
             Ok(Request::Words(words)) => {
                 if words.len() > 2048 - attribution.pending.len() {
@@ -666,10 +684,14 @@ fn run(
             }
             Ok(Request::End) => ended = true,
             Err(RecvTimeoutError::Timeout) => {
+                let started = Instant::now();
                 let ready = state.call(timeout, || stream.poll());
+                let elapsed = started.elapsed();
                 if !ready.is_empty() {
+                    let rows = ready.len();
                     attribution.append(ready, attribution.accepted, capabilities.live_lag_frames)?;
                     attribution.drain(false)?;
+                    metrics.observe_rows(rows, elapsed);
                 }
             }
             Err(RecvTimeoutError::Disconnected) if ended => {}
@@ -685,6 +707,9 @@ fn run(
             if state.word_gap.load(Ordering::Acquire) {
                 return Err(io::Error::other("Speaker word updates were incomplete."));
             }
+            // Publish the tail-flush phase before the backend can block in finish so
+            // surfaces show Finishing without an ETA instead of a stalled countdown.
+            metrics.begin_finish();
             return state.call(timeout, || attribution.finish(&mut *stream, capabilities));
         }
     })();
@@ -720,7 +745,7 @@ impl<'a> AudioFollower<'a> {
             if self.carry != 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            attribution.push(stream, capabilities, &self.resampler.finish())?;
+            push_measured(attribution, stream, capabilities, &self.resampler.finish(), self.metrics)?;
             return Ok(false);
         }
         let end = self.carry + count;
@@ -733,16 +758,9 @@ impl<'a> AudioFollower<'a> {
         self.pcm.extend(self.bytes[..aligned].chunks_exact(2).map(|p| i16::from_le_bytes([p[0], p[1]])));
         let mono = self.resampler.accept(self.format, &self.pcm);
         if !mono.is_empty() {
-            // The arrival wait is not processing time. Time only the push/poll work this window
-            // actually costs, so a quiet source does not look like a slow speaker stage.
-            let started = Instant::now();
-            attribution.push(stream, capabilities, &mono)?;
-            let elapsed = started.elapsed();
-            self.metrics
-                .processed_frames
-                .fetch_add(mono.len() as u64, Ordering::AcqRel);
-            self.metrics
-                .observe(Duration::from_secs_f64(mono.len() as f64 / RATE as f64), elapsed);
+            // The arrival wait is not processing time. Time only the push/poll work each bounded
+            // block actually costs, so a quiet source does not look like a slow speaker stage.
+            push_measured(attribution, stream, capabilities, &mono, self.metrics)?;
         }
         self.bytes.copy_within(aligned..end, 0);
         self.carry = end - aligned;
@@ -767,6 +785,31 @@ impl ReplayWords {
         cancel: &Cancellation,
         progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
     ) -> io::Result<Vec<SpeakerSegment>> {
+        self.label_inner(root, take, model, cancel, progress, None)
+    }
+
+    #[cfg(test)]
+    fn label_with_factory(
+        self,
+        root: &Path,
+        take: &str,
+        model: &Path,
+        cancel: &Cancellation,
+        progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+        factory: &dyn Factory,
+    ) -> io::Result<Vec<SpeakerSegment>> {
+        self.label_inner(root, take, model, cancel, progress, Some(factory))
+    }
+
+    fn label_inner(
+        self,
+        root: &Path,
+        take: &str,
+        model: &Path,
+        cancel: &Cancellation,
+        progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+        factory: Option<&dyn Factory>,
+    ) -> io::Result<Vec<SpeakerSegment>> {
         self.source.check(root, take)?;
         let mut recovered = Store::open(root)?.recover(take)?;
         let summary = recovered.summary();
@@ -779,34 +822,65 @@ impl ReplayWords {
         // Only enqueue words near the current audio. Far-future words must not force the rolling attributor to evict early, unresolved words.
         let mut words = words.into_iter().peekable();
         let _slot = speaker_slot()?;
-        let factory = backend::selected().ok_or_else(unavailable)?;
+        let selected;
+        let factory: &dyn Factory = match factory {
+            Some(factory) => factory,
+            None => {
+                selected = backend::selected().ok_or_else(unavailable)?;
+                &selected
+            }
+        };
         let capabilities = factory.capabilities();
         let mut stream = factory.start(model, cancel.clone())?;
         let mut resampler = Resampler::default();
         let mut buffered = Vec::new();
-        let frame_bytes = u64::from(summary.format.channels) * 2;
         let total_frames = summary.frames;
-        let mut completed_frames = 0;
+        let source_rate = u64::from(format.sample_rate);
+        let mut pushed_output_frames: u64 = 0;
+        let mut report_block = |phase: bool, block_len: usize| -> io::Result<()> {
+            if phase {
+                pushed_output_frames = pushed_output_frames.saturating_add(block_len as u64);
+            }
+            if let Some(progress) = progress {
+                let completed = (u128::from(pushed_output_frames) * u128::from(source_rate)
+                    / u128::from(RATE as u32))
+                .min(u128::from(total_frames)) as u64;
+                progress(completed, total_frames);
+            }
+            Ok(())
+        };
         recovered.visit(|record| {
             cancel.check()?;
             if let Record::Pcm(bytes) = record {
-                completed_frames = (completed_frames + bytes.len() as u64 / frame_bytes).min(total_frames);
                 let pcm: Vec<_> = bytes
                     .chunks_exact(2)
                     .map(|p| i16::from_le_bytes([p[0], p[1]]))
                     .collect();
                 buffered.extend(resampler.accept(format, &pcm));
                 let full = buffered.len() / MAX_SPEAKER_PUSH * MAX_SPEAKER_PUSH;
-                push_replay(&mut attribution, &mut *stream, capabilities, &buffered[..full], &mut words)?;
-                buffered.drain(..full);
-                if let Some(progress) = progress {
-                    progress(completed_frames, total_frames);
+                if full > 0 {
+                    push_replay_observed(
+                        &mut attribution,
+                        &mut *stream,
+                        capabilities,
+                        &buffered[..full],
+                        &mut words,
+                        &mut report_block,
+                    )?;
+                    buffered.drain(..full);
                 }
             }
             Ok(())
         })?;
         buffered.extend(resampler.finish());
-        push_replay(&mut attribution, &mut *stream, capabilities, &buffered, &mut words)?;
+        push_replay_observed(
+            &mut attribution,
+            &mut *stream,
+            capabilities,
+            &buffered,
+            &mut words,
+            &mut report_block,
+        )?;
         if let Some(progress) = progress {
             progress(total_frames, total_frames);
         }
@@ -817,6 +891,26 @@ impl ReplayWords {
     }
 }
 
+fn push_replay_observed(
+    attribution: &mut Attribution,
+    stream: &mut (dyn Backend + Send),
+    capabilities: Capabilities,
+    pcm: &[i16],
+    words: &mut std::iter::Peekable<impl Iterator<Item = SpeakerWord>>,
+    on_phase: &mut dyn FnMut(bool, usize) -> io::Result<()>,
+) -> io::Result<()> {
+    for block in pcm.chunks(MAX_SPEAKER_PUSH) {
+        on_phase(false, block.len())?;
+        let end_ms = (attribution.accepted + block.len() as u64) / 16;
+        while words.peek().is_some_and(|word| word.start_ms < end_ms) {
+            attribution.pending.push_back(words.next().unwrap());
+        }
+        attribution.push_block(stream, capabilities, block)?;
+        on_phase(true, block.len())?;
+    }
+    Ok(())
+}
+
 fn push_replay(
     attribution: &mut Attribution,
     stream: &mut (dyn Backend + Send),
@@ -824,14 +918,20 @@ fn push_replay(
     pcm: &[i16],
     words: &mut std::iter::Peekable<impl Iterator<Item = SpeakerWord>>,
 ) -> io::Result<()> {
-    for block in pcm.chunks(MAX_SPEAKER_PUSH) {
-        let end_ms = (attribution.accepted + block.len() as u64) / 16;
-        while words.peek().is_some_and(|word| word.start_ms < end_ms) {
-            attribution.pending.push_back(words.next().unwrap());
-        }
-        attribution.push(stream, capabilities, block)?;
-    }
-    Ok(())
+    push_replay_observed(attribution, stream, capabilities, pcm, words, &mut |_, _| Ok(()))
+}
+
+fn push_measured(
+    attribution: &mut Attribution,
+    stream: &mut dyn Backend,
+    capabilities: Capabilities,
+    pcm: &[i16],
+    metrics: &SpeakerMetrics,
+) -> io::Result<()> {
+    attribution.push_observed(stream, capabilities, pcm, |_block, rows, elapsed| {
+        metrics.observe_rows(rows, elapsed);
+        Ok(())
+    })
 }
 
 pub(crate) fn label_import_pcm(
@@ -921,18 +1021,37 @@ struct Attribution {
 }
 
 impl Attribution {
-    fn push(&mut self, stream: &mut dyn Backend, capabilities: Capabilities, pcm: &[i16]) -> io::Result<()> {
+    fn push_observed(
+        &mut self,
+        stream: &mut dyn Backend,
+        capabilities: Capabilities,
+        pcm: &[i16],
+        mut on_block: impl FnMut(usize, usize, Duration) -> io::Result<()>,
+    ) -> io::Result<()> {
         for block in pcm.chunks(MAX_SPEAKER_PUSH) {
-            self.accepted += block.len() as u64;
-            stream.push(block)?;
-            let rows = stream.poll();
-            let changed = !rows.is_empty();
-            self.append(rows, self.accepted, capabilities.live_lag_frames)?;
-            if changed {
-                self.drain(false)?;
-            }
+            let started = Instant::now();
+            let rows = self.push_block(stream, capabilities, block)?;
+            on_block(block.len(), rows, started.elapsed())?;
         }
         Ok(())
+    }
+
+    fn push_block(
+        &mut self,
+        stream: &mut dyn Backend,
+        capabilities: Capabilities,
+        block: &[i16],
+    ) -> io::Result<usize> {
+        self.accepted += block.len() as u64;
+        stream.push(block)?;
+        let rows = stream.poll();
+        let emitted = rows.len();
+        let changed = emitted != 0;
+        self.append(rows, self.accepted, capabilities.live_lag_frames)?;
+        if changed {
+            self.drain(false)?;
+        }
+        Ok(emitted)
     }
 
     fn finish(
@@ -1373,17 +1492,449 @@ pub(crate) mod backend_tests {
         fn cancel(&mut self) {}
     }
 
+    struct HeldPushFactory {
+        rows_per_block: usize,
+        entered: mpsc::Sender<()>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    struct HeldPushBackend {
+        rows_per_block: usize,
+        pushes: usize,
+        rows_ready: bool,
+        entered: Option<mpsc::Sender<()>>,
+        release: Option<mpsc::Receiver<()>>,
+    }
+
+    impl Factory for HeldPushFactory {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities { delivery: Delivery::Streaming, live_lag_frames: u64::MAX, final_lag_frames: 0 }
+        }
+
+        fn start(&self, _: &Path, _: Cancellation) -> io::Result<Box<dyn Backend + Send>> {
+            Ok(Box::new(HeldPushBackend {
+                rows_per_block: self.rows_per_block,
+                pushes: 0,
+                rows_ready: false,
+                entered: Some(self.entered.clone()),
+                release: self.release.lock().unwrap().take(),
+            }))
+        }
+    }
+
+    impl Backend for HeldPushBackend {
+        fn push(&mut self, _: &[i16]) -> io::Result<()> {
+            self.pushes += 1;
+            if self.pushes == 2 {
+                if let Some(entered) = self.entered.take() {
+                    let _ = entered.send(());
+                }
+                if let Some(release) = self.release.take() {
+                    let _ = release.recv();
+                }
+            }
+            self.rows_ready = true;
+            Ok(())
+        }
+
+        fn poll(&mut self) -> Vec<backend::Observation> {
+            if !std::mem::take(&mut self.rows_ready) {
+                return Vec::new();
+            }
+            vec![[0.0; SPEAKER_CHANNELS]; self.rows_per_block]
+        }
+
+        fn finish(&mut self) -> io::Result<()> { Ok(()) }
+        fn cancel(&mut self) {}
+    }
+
+    #[test]
+    fn held_push_reports_prior_block_then_stalls_to_honest_stale_and_recovers() {
+        use crate::finalization::{FinishingPlan, FinishingProgress, StagePlan};
+        let _serial = SERIAL.lock().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let factory = HeldPushFactory {
+            rows_per_block: MAX_SPEAKER_PUSH / 160,
+            entered: entered_tx,
+            release: Mutex::new(Some(release_rx)),
+        };
+        let (mut capture, mut result) = CaptureSpeakers::start_with(
+            "held-push",
+            PathBuf::new(),
+            factory,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let format = InputFormat { sample_rate: 16_000, channels: 1 };
+        let audio = vec![1i16; MAX_SPEAKER_PUSH * 2];
+        assert!(capture.audio(0, format, &audio));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the fixture must block inside the second bounded push block");
+        let snapshot = result.progress();
+        assert!(
+            snapshot.processed_frames >= MAX_SPEAKER_PUSH as u64,
+            "progress from the completed first block must be visible while the next push blocks: {snapshot:?}"
+        );
+        assert!(!snapshot.finishing);
+        let start = Instant::now();
+        let mut progress = FinishingProgress::new_at(
+            FinishingPlan::new(16_000, StagePlan::from_seconds(24.0, 24.0, 4.0))
+                .with_live_speakers(Some(StagePlan::from_seconds(24.0, 0.0, 1.0))),
+            start,
+        );
+        progress.observe_live_speaker_snapshot(
+            snapshot.processed_frames,
+            snapshot.audio_per_wall,
+            start,
+        );
+        let fill = progress.projection().fraction;
+        assert!(fill > 0.0);
+        let stale_at = start + Duration::from_secs(6);
+        assert!(progress.estimate_unavailable_at(stale_at));
+        assert_eq!(progress.remaining_at(stale_at), None);
+        assert_eq!(progress.projection().fraction, fill);
+
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while result.progress().processed_frames < (MAX_SPEAKER_PUSH * 2) as u64 {
+            assert!(Instant::now() < deadline, "{:?}", result.progress());
+            thread::sleep(Duration::from_millis(5));
+        }
+        let resumed = result.progress();
+        progress.observe_live_speaker_snapshot(
+            resumed.processed_frames,
+            resumed.audio_per_wall,
+            stale_at,
+        );
+        assert!(!progress.estimate_unavailable_at(stale_at));
+        assert!(progress.remaining_at(stale_at).is_some());
+        capture.finish();
+        result.worker.take().unwrap().join().unwrap();
+    }
+
+    struct PollWorkFactory {
+        pushed: mpsc::Sender<()>,
+        poll_entered: mpsc::Sender<()>,
+        poll_release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    struct PollWorkBackend {
+        pending_rows: usize,
+        polls: usize,
+        pushed: Option<mpsc::Sender<()>>,
+        poll_entered: Option<mpsc::Sender<()>>,
+        poll_release: Option<mpsc::Receiver<()>>,
+    }
+
+    impl Factory for PollWorkFactory {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities { delivery: Delivery::Streaming, live_lag_frames: u64::MAX, final_lag_frames: 0 }
+        }
+
+        fn start(&self, _: &Path, _: Cancellation) -> io::Result<Box<dyn Backend + Send>> {
+            Ok(Box::new(PollWorkBackend {
+                pending_rows: 0,
+                polls: 0,
+                pushed: Some(self.pushed.clone()),
+                poll_entered: Some(self.poll_entered.clone()),
+                poll_release: self.poll_release.lock().unwrap().take(),
+            }))
+        }
+    }
+
+    impl Backend for PollWorkBackend {
+        fn push(&mut self, pcm: &[i16]) -> io::Result<()> {
+            self.pending_rows += pcm.len() / 160;
+            if let Some(pushed) = self.pushed.take() {
+                let _ = pushed.send(());
+            }
+            Ok(())
+        }
+
+        fn poll(&mut self) -> Vec<backend::Observation> {
+            self.polls += 1;
+            if self.polls == 1 {
+                return Vec::new();
+            }
+            if self.polls == 2 {
+                if let Some(entered) = self.poll_entered.take() {
+                    let _ = entered.send(());
+                }
+                if let Some(release) = self.poll_release.take() {
+                    let _ = release.recv();
+                }
+            }
+            let rows = self.pending_rows;
+            self.pending_rows = 0;
+            vec![[0.0; SPEAKER_CHANNELS]; rows]
+        }
+
+        fn finish(&mut self) -> io::Result<()> { Ok(()) }
+        fn cancel(&mut self) {}
+    }
+
+    #[test]
+    fn deferred_poll_rows_advance_live_progress_and_rate() {
+        let _serial = SERIAL.lock().unwrap();
+        let (pushed_tx, pushed_rx) = mpsc::channel();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let factory = PollWorkFactory {
+            pushed: pushed_tx,
+            poll_entered: entered_tx,
+            poll_release: Mutex::new(Some(release_rx)),
+        };
+        let (mut capture, mut result) = CaptureSpeakers::start_with(
+            "poll-progress",
+            PathBuf::new(),
+            factory,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let format = InputFormat { sample_rate: 16_000, channels: 1 };
+        assert!(capture.audio(0, format, &[1i16; 1600]));
+        pushed_rx.recv_timeout(Duration::from_secs(2)).expect("push accepted audio");
+        entered_rx.recv_timeout(Duration::from_secs(2)).expect("timeout poll performs deferred work");
+        assert_eq!(
+            result.progress().processed_frames,
+            0,
+            "audio is not counted as processed until the backend emits its observations"
+        );
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while result.progress().processed_frames < 1600 {
+            assert!(Instant::now() < deadline, "{:?}", result.progress());
+            thread::sleep(Duration::from_millis(5));
+        }
+        let snapshot = result.progress();
+        assert_eq!(snapshot.processed_frames, 1600);
+        assert!(snapshot.audio_per_wall > 0.0, "{snapshot:?}");
+        capture.finish();
+        result.worker.take().unwrap().join().unwrap();
+    }
+
+    struct HeldFinishFactory {
+        entered: mpsc::Sender<()>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    struct HeldFinishBackend {
+        rows: usize,
+        entered: Option<mpsc::Sender<()>>,
+        release: Option<mpsc::Receiver<()>>,
+    }
+
+    impl Factory for HeldFinishFactory {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities { delivery: Delivery::Streaming, live_lag_frames: u64::MAX, final_lag_frames: 0 }
+        }
+
+        fn start(&self, _: &Path, _: Cancellation) -> io::Result<Box<dyn Backend + Send>> {
+            Ok(Box::new(HeldFinishBackend {
+                rows: 0,
+                entered: Some(self.entered.clone()),
+                release: self.release.lock().unwrap().take(),
+            }))
+        }
+    }
+
+    impl Backend for HeldFinishBackend {
+        fn push(&mut self, pcm: &[i16]) -> io::Result<()> {
+            self.rows += pcm.len() / 160;
+            Ok(())
+        }
+
+        fn poll(&mut self) -> Vec<backend::Observation> {
+            let rows = std::mem::take(&mut self.rows);
+            vec![[0.0; SPEAKER_CHANNELS]; rows]
+        }
+
+        fn finish(&mut self) -> io::Result<()> {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+            }
+            if let Some(release) = self.release.take() {
+                let _ = release.recv();
+            }
+            Ok(())
+        }
+
+        fn cancel(&mut self) {}
+    }
+
+    #[test]
+    fn finishing_snapshot_is_published_before_attribute_finish_blocks() {
+        let _serial = SERIAL.lock().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let factory = HeldFinishFactory {
+            entered: entered_tx,
+            release: Mutex::new(Some(release_rx)),
+        };
+        let (mut capture, mut result) = CaptureSpeakers::start_with(
+            "held-finish",
+            PathBuf::new(),
+            factory,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let format = InputFormat { sample_rate: 16_000, channels: 1 };
+        assert!(capture.audio(0, format, &[1i16; 1600]));
+        capture.finish();
+        entered_rx.recv_timeout(Duration::from_secs(2)).expect("finish blocked in fixture");
+        let snapshot = result.progress();
+        assert!(snapshot.finishing, "finish phase must be visible before attribution.finish returns");
+        assert_eq!(snapshot.processed_frames, 1600);
+        release_tx.send(()).unwrap();
+        result.worker.take().unwrap().join().unwrap();
+    }
+
+    struct HeldReplayFactory {
+        first_push_entered: mpsc::Sender<()>,
+        second_push_entered: mpsc::Sender<()>,
+        second_push_release: Mutex<Option<mpsc::Receiver<()>>>,
+        finish_entered: mpsc::Sender<()>,
+        finish_release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    struct HeldReplayBackend {
+        pushes: usize,
+        rows_ready: bool,
+        first_push_entered: Option<mpsc::Sender<()>>,
+        second_push_entered: Option<mpsc::Sender<()>>,
+        second_push_release: Option<mpsc::Receiver<()>>,
+        finish_entered: Option<mpsc::Sender<()>>,
+        finish_release: Option<mpsc::Receiver<()>>,
+    }
+
+    impl Factory for HeldReplayFactory {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities { delivery: Delivery::Streaming, live_lag_frames: u64::MAX, final_lag_frames: 0 }
+        }
+
+        fn start(&self, _: &Path, _: Cancellation) -> io::Result<Box<dyn Backend + Send>> {
+            Ok(Box::new(HeldReplayBackend {
+                pushes: 0,
+                rows_ready: false,
+                first_push_entered: Some(self.first_push_entered.clone()),
+                second_push_entered: Some(self.second_push_entered.clone()),
+                second_push_release: self.second_push_release.lock().unwrap().take(),
+                finish_entered: Some(self.finish_entered.clone()),
+                finish_release: self.finish_release.lock().unwrap().take(),
+            }))
+        }
+    }
+
+    impl Backend for HeldReplayBackend {
+        fn push(&mut self, _: &[i16]) -> io::Result<()> {
+            self.pushes += 1;
+            if self.pushes == 1 {
+                if let Some(entered) = self.first_push_entered.take() {
+                    let _ = entered.send(());
+                }
+            }
+            if self.pushes == 2 {
+                if let Some(entered) = self.second_push_entered.take() {
+                    let _ = entered.send(());
+                }
+                if let Some(release) = self.second_push_release.take() {
+                    let _ = release.recv();
+                }
+            }
+            self.rows_ready = true;
+            Ok(())
+        }
+
+        fn poll(&mut self) -> Vec<backend::Observation> {
+            if !std::mem::take(&mut self.rows_ready) {
+                return Vec::new();
+            }
+            vec![[0.0; SPEAKER_CHANNELS]; MAX_SPEAKER_PUSH / 160]
+        }
+
+        fn finish(&mut self) -> io::Result<()> {
+            if let Some(entered) = self.finish_entered.take() {
+                let _ = entered.send(());
+            }
+            if let Some(release) = self.finish_release.take() {
+                let _ = release.recv();
+            }
+            Ok(())
+        }
+
+        fn cancel(&mut self) {}
+    }
+
+    #[test]
+    fn replay_reports_bounded_push_progress_and_holds_finishing_after_complete_progress() {
+        let _serial = SERIAL.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let frames = (MAX_SPEAKER_PUSH * 2) as u64;
+        let mut recorder = store
+            .start("replay-progress", capture_store::PcmFormat { sample_rate: 16_000, channels: 1 })
+            .unwrap();
+        recorder.append_pcm(&vec![7i16; frames as usize]).unwrap();
+        recorder.finish().unwrap();
+        let source = SpeakerSource::read(root.path(), "replay-progress").unwrap();
+        let (first_tx, first_rx) = mpsc::channel();
+        let (second_tx, second_rx) = mpsc::channel();
+        let (second_release_tx, second_release_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let (finish_release_tx, finish_release_rx) = mpsc::channel();
+        let factory = HeldReplayFactory {
+            first_push_entered: first_tx,
+            second_push_entered: second_tx,
+            second_push_release: Mutex::new(Some(second_release_rx)),
+            finish_entered: finish_tx,
+            finish_release: Mutex::new(Some(finish_release_rx)),
+        };
+        let (progress_tx, progress_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let replay = ReplayWords { source, words: Vec::new() };
+            let report = |completed, total| {
+                let _ = progress_tx.send((completed, total));
+            };
+            replay
+                .label_with_factory(
+                    root.path(),
+                    "replay-progress",
+                    Path::new("unused-model"),
+                    &Cancellation::default(),
+                    Some(&report),
+                    &factory,
+                )
+                .map(|_| ())
+        });
+        first_rx.recv_timeout(Duration::from_secs(2)).expect("first bounded push started");
+        second_rx.recv_timeout(Duration::from_secs(2)).expect("second bounded push held");
+        let events: Vec<_> = progress_rx.try_iter().collect();
+        assert_eq!(events.first().copied(), Some((0, frames)), "{events:?}");
+        assert!(
+            events.iter().any(|&(completed, total)| completed > 0 && completed < frames && total == frames),
+            "completed progress must arrive before the held next block: {events:?}"
+        );
+
+        second_release_tx.send(()).unwrap();
+        finish_rx.recv_timeout(Duration::from_secs(2)).expect("attribution.finish held separately");
+        let events: Vec<_> = progress_rx.try_iter().collect();
+        let last_before_finish = events.last().copied();
+        assert!(last_before_finish.is_some());
+        assert!(
+            events.iter().any(|&(completed, total)| completed == frames && total == frames),
+            "complete progress must precede attribution.finish: {events:?}"
+        );
+        finish_release_tx.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        // No late progress event is published after finish completes.
+        assert!(progress_rx.try_iter().next().is_none());
+    }
+
     #[test]
     fn speaker_backend_isolation_and_alternate_cadence() {
         let _serial = SERIAL.lock().unwrap();
-        fn await_condition(mut ready: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !ready() {
-                assert!(Instant::now() < deadline, "speaker fixture did not reach its expected state");
-                thread::yield_now();
-            }
-        }
-
         let (unblock, hang) = mpsc::channel();
         let format = InputFormat { sample_rate: 16_000, channels: 1 };
         let audio = vec![1; 6400];
@@ -1393,6 +1944,12 @@ pub(crate) mod backend_tests {
             (TestBehavior::Panic, false, false),
             (TestBehavior::Hang(hang), false, true),
         ] {
+            let label = match behavior {
+                TestBehavior::AlternateCadence => "alternate",
+                TestBehavior::BrokenPipe => "broken",
+                TestBehavior::Panic => "panic",
+                TestBehavior::Hang(_) => "hang",
+            };
             let (mut capture, mut result) = CaptureSpeakers::start_with(
                 "fake", PathBuf::new(), TestFactory(Mutex::new(Some(behavior))), Duration::from_millis(200),
             ).unwrap();
@@ -1403,7 +1960,16 @@ pub(crate) mod backend_tests {
             assert!(capture.audio(0, format, &audio));
             assert!(capture.audio(6400, format, &audio));
             if succeeds {
-                await_condition(|| result.caption().is_some());
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while result.caption().is_none() && Instant::now() < deadline {
+                    thread::yield_now();
+                }
+                assert!(
+                    result.caption().is_some(),
+                    "{label}: unavailable={} progress={:?}",
+                    result.unavailable(),
+                    result.progress()
+                );
                 assert_eq!(result.caption().unwrap().speaker, Some(4));
                 let progress = result.progress();
                 assert!(progress.consumed_frames >= 12_800, "{progress:?}");
@@ -1412,7 +1978,11 @@ pub(crate) mod backend_tests {
                 assert_eq!(progress.skipped_frames, 0);
                 capture.finish();
             } else {
-                await_condition(|| result.unavailable());
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !result.unavailable() && Instant::now() < deadline {
+                    thread::yield_now();
+                }
+                assert!(result.unavailable(), "{label}: failed did not become unavailable");
                 assert!(result.caption().is_none());
                 // A failed worker cannot stall a producer. Fill its bounded
                 // queue while the hung fixture is still blocked in inference.
