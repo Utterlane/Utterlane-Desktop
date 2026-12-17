@@ -330,7 +330,7 @@ pub enum Update {
     #[cfg(any(test, feature = "workspace-ui"))]
     HudSpeakerProgress { id: String, completed: u64, total: u64, at: std::time::Instant },
     #[cfg(any(test, feature = "workspace-ui"))]
-    HudLiveSpeaker { id: String, completed: u64, total: u64 },
+    HudLiveSpeaker { id: String, completed: u64, total: u64, audio_per_wall: f64, at: std::time::Instant },
     #[cfg(any(test, feature = "workspace-ui"))]
     HudCaption { id: String, caption: String },
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -1072,7 +1072,7 @@ struct Service {
     job_speakers: BTreeMap<String, SpeakerRequest>,
     /// Last live speaker counters reported to the UI, to avoid resending unchanged ticks.
     #[cfg(any(test, feature = "workspace-ui"))]
-    live_speaker_reports: BTreeMap<String, (u64, u64)>,
+    live_speaker_reports: BTreeMap<String, (u64, u64, u64)>,
     /// Takes whose finalization display is currently owned by the HUD/workspace.
     #[cfg(any(test, feature = "workspace-ui"))]
     finishing_hud: BTreeSet<String>,
@@ -3624,12 +3624,15 @@ impl Service {
                     continue;
                 };
                 let progress = live.progress();
-                let counters = (progress.consumed_frames, progress.processed_frames);
+                let rate_bits = progress.audio_per_wall.to_bits();
+                let counters = (progress.consumed_frames, progress.processed_frames, rate_bits);
                 if self.live_speaker_reports.get(id) != Some(&counters) {
                     let _ = self.ui.send(Update::HudLiveSpeaker {
                         id: id.clone(),
                         completed: progress.processed_frames,
                         total: 0,
+                        audio_per_wall: progress.audio_per_wall,
+                        at: Instant::now(),
                     });
                     reports.insert(id.clone(), counters);
                 }

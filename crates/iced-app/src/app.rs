@@ -2683,8 +2683,8 @@ impl App {
             Update::HudSpeakerProgress { id, completed, total, at } => {
                 self.hud_finishing.speaker_progress(&id, completed, total, at)
             }
-            Update::HudLiveSpeaker { id, completed, .. } => {
-                self.hud_finishing.live_speaker(&id, completed)
+            Update::HudLiveSpeaker { id, completed, audio_per_wall, at, .. } => {
+                self.hud_finishing.live_speaker(&id, completed, audio_per_wall, at)
             }
             Update::HudCaption { id, caption } => self.hud_finishing.caption(&id, caption),
             Update::HudFinished(id) => {
