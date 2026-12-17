@@ -1,6 +1,6 @@
 //! CrispASR child process. Runs one request at a time over stdin/stdout, keeping the same model until the parent closes stdin or terminates the worker.
 //!
-//! Request: LE u32 interleaved PCM16 sample count, LE u32 sample rate, LE u16 channels, u8 language byte count, u8 mode, then language bytes and LE i16 samples. Mode bit 0 selects full-source decoding and native progress; bit 1 requests captions and native progress; bit 3 requests optional word timing and native progress for PCM timing windows. With READY 4, bit 2 adds a half-open range (two LE u32 source frame indices) after language and before PCM, streams native progress, and TEXT carries framed word starts and text.
+//! Request: LE u32 interleaved PCM16 sample count, LE u32 sample rate, LE u16 channels, u8 language byte count, u8 mode, then language bytes and LE i16 samples. Mode bit 0 selects full-source decoding and native progress; bit 1 requests captions and native progress; bit 3 requests optional word timing and native progress for PCM timing windows; with READY 7, bit 4 is a progress-only PCM request without timing, captions or owned frames. With READY 4, bit 2 adds a half-open range (two LE u32 source frame indices) after language and before PCM, streams native progress, and TEXT carries framed word starts and text.
 //! Response: READY 1 at startup (READY 2 when the parent requests caption support through the environment). Each decode emits zero or more PROGRESS lines and CAPTION frames, then a terminal TEXT frame or ERROR line. A CAPTION or TEXT header declares the exact UTF-8 byte length of its payload. A bad/incomplete request ends the process; ERROR after a complete request leaves it synchronized.
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -24,7 +24,7 @@ mod ownership;
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 mod protocol {
-    use super::speech_protocol::{CAPTIONS, FULL_SOURCE, FULL_TIMING, MAX_CAPTION_BYTES, MAX_TIMING_BYTES, OWNED_FRAMES, TIMED_WORD_PROTOCOL, supports_optional_timing};
+    use super::speech_protocol::{CAPTIONS, FULL_SOURCE, FULL_TIMING, MAX_CAPTION_BYTES, MAX_TIMING_BYTES, OWNED_FRAMES, PCM_PROGRESS, PCM_PROGRESS_PROTOCOL, TIMED_WORD_PROTOCOL, supports_optional_timing};
     use std::{
         ffi::{c_char, c_int, c_void},
         io::{self, Read, Write},
@@ -41,8 +41,8 @@ mod protocol {
         full && mono_samples > 30 * PARAKEET_RATE as usize
     }
 
-    pub(super) fn reports_native_progress(full: bool, captions: bool, owned: bool, full_timing: bool) -> bool {
-        full || captions || owned || full_timing
+    pub(super) fn reports_native_progress(full: bool, captions: bool, owned: bool, full_timing: bool, pcm_progress: bool) -> bool {
+        full || captions || owned || full_timing || pcm_progress
     }
 
     pub(super) struct Request {
@@ -51,6 +51,7 @@ mod protocol {
         pub(super) full: bool,
         pub(super) full_timing: bool,
         pub(super) captions: bool,
+        pub(super) pcm_progress: bool,
         pub(super) language: [u8; 4],
         pub(super) pcm: Vec<f32>,
         pub(super) owned: Option<Range<u32>>,
@@ -100,11 +101,13 @@ mod protocol {
         let ownership = mode & OWNED_FRAMES != 0;
         let full = mode & FULL_SOURCE != 0;
         let full_timing = mode & FULL_TIMING != 0;
+        let pcm_progress = mode & PCM_PROGRESS != 0;
         if !matches!(language_len, 0 | 2 | 3)
-            || mode & !(FULL_SOURCE | CAPTIONS | OWNED_FRAMES | FULL_TIMING) != 0
+            || mode & !(FULL_SOURCE | CAPTIONS | OWNED_FRAMES | FULL_TIMING | PCM_PROGRESS) != 0
             || (captions && version < 2)
             || (ownership && (version < TIMED_WORD_PROTOCOL || mode != OWNED_FRAMES || resampled_count > 192_000))
             || (full_timing && !supports_optional_timing(version, full))
+            || (pcm_progress && (version < PCM_PROGRESS_PROTOCOL || full || captions || ownership || full_timing))
         {
             return Err(invalid_input(
                 "invalid language length or transcription mode",
@@ -160,6 +163,7 @@ mod protocol {
             full,
             full_timing,
             captions,
+            pcm_progress,
             language,
             pcm,
             owned,
@@ -681,6 +685,7 @@ mod native {
                 full,
                 full_timing,
                 captions,
+                pcm_progress,
                 owned,
             } = request;
             let source_frames = pcm.len() as u32;
@@ -699,7 +704,7 @@ mod native {
                 language.as_ptr().cast()
             };
             let session = self.handle.as_ptr();
-            let progress = super::protocol::reports_native_progress(full, captions, owned.is_some(), full_timing);
+            let progress = super::protocol::reports_native_progress(full, captions, owned.is_some(), full_timing, pcm_progress);
             let user_data = output.user_data();
             let raw = unsafe {
                 if captions {
@@ -906,7 +911,9 @@ mod native {
         let version = if api.timed_tokens.is_some()
             && env::var(super::speech_protocol::OWNERSHIP_PROTOCOL_ENV).as_deref() == Ok("2")
         {
-            if env::var(super::speech_protocol::PCM_TIMING_ENV).as_deref() == Ok("1") {
+            if env::var(super::speech_protocol::PCM_PROGRESS_ENV).as_deref() == Ok("1") {
+                super::speech_protocol::PCM_PROGRESS_PROTOCOL
+            } else if env::var(super::speech_protocol::PCM_TIMING_ENV).as_deref() == Ok("1") {
                 super::speech_protocol::PCM_TIMING_PROTOCOL
             } else if env::var(super::speech_protocol::FULL_TIMING_ENV).as_deref() == Ok("1") {
                 super::speech_protocol::FULL_TIMING_PROTOCOL
@@ -1003,11 +1010,43 @@ mod tests {
 
     #[test]
     fn timed_owned_requests_enable_native_progress_frames() {
-        assert!(reports_native_progress(false, false, true, false));
-        assert!(reports_native_progress(true, false, false, false));
-        assert!(reports_native_progress(false, true, false, false));
-        assert!(reports_native_progress(false, false, false, true));
-        assert!(!reports_native_progress(false, false, false, false));
+        assert!(reports_native_progress(false, false, true, false, false));
+        assert!(reports_native_progress(true, false, false, false, false));
+        assert!(reports_native_progress(false, true, false, false, false));
+        assert!(reports_native_progress(false, false, false, true, false));
+        assert!(reports_native_progress(false, false, false, false, true));
+        assert!(!reports_native_progress(false, false, false, false, false));
+    }
+
+    #[test]
+    fn progress_only_pcm_request_is_negotiated_and_keeps_plain_response() {
+        let mut bytes = header(320, 16_000, 1, 0, 16);
+        bytes.extend([0; 640]);
+        assert!(read_request(&mut bytes.as_slice(), 6).is_err());
+        for mode in [17_u8, 18, 20, 24] {
+            let mut combined = header(320, 16_000, 1, 0, mode);
+            combined.extend([0; 640]);
+            assert!(read_request(&mut combined.as_slice(), 7).is_err(), "mode {mode} must stay progress-only");
+        }
+        let request = read_request(&mut bytes.as_slice(), 7).unwrap().unwrap();
+        assert!(request.pcm_progress);
+        assert!(!request.full && !request.captions && request.owned.is_none() && !request.full_timing);
+        assert!(reports_native_progress(
+            request.full,
+            request.captions,
+            request.owned.is_some(),
+            request.full_timing,
+            request.pcm_progress,
+        ));
+
+        let mut output = Vec::new();
+        serve(&mut bytes.as_slice(), &mut output, 7, |request, state| {
+            assert!(request.pcm_progress);
+            assert!(!request.full && !request.captions && request.owned.is_none() && !request.full_timing);
+            unsafe { on_progress(1, 4, state.user_data()) };
+            Ok("hello".into())
+        }).unwrap();
+        assert_eq!(output, b"READY 7\nPROGRESS 1 4\nTEXT 5\nhello");
     }
 
     #[test]

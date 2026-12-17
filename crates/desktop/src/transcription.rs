@@ -80,7 +80,7 @@ mod import_path;
 mod import_attempt;
 pub use import_attempt::ImportAttempt;
 mod import_progress;
-pub use import_progress::{ImportAudioProgress, import_queue_eta};
+pub use import_progress::{ImportAudioProgress, import_queue_eta, import_queue_eta_at};
 mod relabel;
 pub use relabel::SpeakerIntent;
 use relabel::RelabelAudio;

@@ -32,7 +32,7 @@ fn main() {
         );
         return;
     }
-    if !has("--print-progress") && role != "noflag" && role != "swapped" {
+    if !has("--print-progress") && !matches!(role.as_str(), "noflag" | "swapped" | "import") {
         eprintln!("missing --print-progress");
         std::process::exit(42);
     }
@@ -62,6 +62,29 @@ fn main() {
         }
         "swapped" => {
             writeln!(out, "plain swapped transcript").unwrap();
+            out.flush().unwrap();
+        }
+        "import" => {
+            let entered = Path::new(&model).with_extension("entered");
+            let begin = Path::new(&model).with_extension("begin");
+            let release = Path::new(&model).with_extension("release");
+            if !entered.exists() {
+                std::fs::write(&entered, b"entered").unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !begin.exists() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            writeln!(err, "crispasr: progress =  25% (1/4 slices)").unwrap();
+            err.flush().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !release.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            writeln!(err, "crispasr: progress =  75% (3/4 slices)").unwrap();
+            writeln!(err, "crispasr: progress = 100% (4/4 slices)").unwrap();
+            err.flush().unwrap();
+            writeln!(out, "import progress transcript").unwrap();
             out.flush().unwrap();
         }
         _ => {

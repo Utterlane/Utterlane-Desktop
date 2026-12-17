@@ -1,8 +1,9 @@
 //! Owned pipe session for the version-matched bundled CrispASR. External CLI selections never load a companion library.
 use super::speech_protocol::{
     CAPTION_PROTOCOL_ENV, CAPTIONS, FULL_SOURCE, FULL_TIMING, FULL_TIMING_ENV,
-    MAX_CAPTION_BYTES, MAX_TIMING_BYTES, OWNED_FRAMES, OWNERSHIP_PROTOCOL_ENV, PCM_TIMING_ENV,
-    TIMED_WORD_PROTOCOL, WORD_ENDS_ENV, supports_optional_timing,
+    MAX_CAPTION_BYTES, MAX_TIMING_BYTES, OWNED_FRAMES, OWNERSHIP_PROTOCOL_ENV, PCM_PROGRESS,
+    PCM_PROGRESS_ENV, PCM_PROGRESS_PROTOCOL, PCM_TIMING_ENV, TIMED_WORD_PROTOCOL, WORD_ENDS_ENV,
+    supports_optional_timing,
 };
 use super::{
     AsrError, Cancellation, DecodeEvent, DecodeObserver, DecodeProgress, Input, OwnedChild,
@@ -554,6 +555,7 @@ impl Session {
         .env(WORD_ENDS_ENV, "1")
         .env(FULL_TIMING_ENV, "1")
         .env(PCM_TIMING_ENV, "1")
+        .env(PCM_PROGRESS_ENV, "1")
         .stdin(Stdio::piped())
         .stderr(Stdio::null());
         if let Some(threads) = threads {
@@ -616,10 +618,15 @@ impl Session {
         let captions = observer.and_then(DecodeObserver::captions).filter(|_| self.protocol >= 2);
         let full_timing = supports_optional_timing(self.protocol, !live)
             && matches!(observer, Some(DecodeObserver::FullTiming { .. }));
+        let pcm_progress = live
+            && self.protocol >= PCM_PROGRESS_PROTOCOL
+            && matches!(observer, Some(DecodeObserver::Progress(_)));
         let mode = if owned.is_some() {
             OWNED_FRAMES
         } else {
-            request_mode(!live, captions.is_some()) | (u8::from(full_timing) * FULL_TIMING)
+            request_mode(!live, captions.is_some())
+                | (u8::from(full_timing) * FULL_TIMING)
+                | (u8::from(pcm_progress) * PCM_PROGRESS)
         };
         let live_limit = if owned.is_some() { 128 * 1024 } else { 8 * 1024 };
         let stdin = &mut self.stdin;
@@ -791,7 +798,7 @@ fn read_event(reader: &mut impl BufRead) -> io::Result<Event> {
     let text = std::str::from_utf8(&header)
         .map_err(|_| invalid())?
         .trim_end();
-    if let Some(version @ ("1" | "2" | "3" | "4" | "5" | "6")) = text.strip_prefix("READY ") {
+    if let Some(version @ ("1" | "2" | "3" | "4" | "5" | "6" | "7")) = text.strip_prefix("READY ") {
         return Ok(Event::Ready(version.as_bytes()[0] - b'0'));
     }
     if let Some(length) = text.strip_prefix("WORDS ") {
@@ -899,6 +906,7 @@ mod tests {
     #[test]
     fn new_worker_handshake_accepts_optional_pcm_timing_protocol() {
         assert!(matches!(read_event(&mut b"READY 6\n".as_slice()).unwrap(), Event::Ready(6)));
+        assert!(matches!(read_event(&mut b"READY 7\n".as_slice()).unwrap(), Event::Ready(7)));
     }
 
     struct FixtureDirectory(PathBuf);
@@ -1059,6 +1067,157 @@ mod tests {
                 assert_eq!(received, expected, "the owned timed decode must receive the exact suffix PCM");
             }
         }
+    }
+
+    #[test]
+    fn held_open_import_pcm_progress_reaches_observer_before_text() {
+        let _resident = admission_tests::Resident::enabled();
+        let root = tempfile::tempdir().unwrap();
+        let (engine, model) = timed_worker_engine(root.path(), "progress");
+        let marker = PathBuf::from(format!("{}.continue", model.display()));
+        let samples: Vec<i16> = (0..320).map(|frame| (frame * 17) as i16).collect();
+        let returned = Arc::new(AtomicBool::new(false));
+        let returned_in_observer = returned.clone();
+        let marker_in_observer = marker.clone();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observed = events.clone();
+        let result = engine.transcribe_import_pcm16(
+            &samples,
+            16_000,
+            1,
+            true,
+            Some(&|sample: DecodeProgress| {
+                assert!(
+                    !returned_in_observer.load(Ordering::Acquire),
+                    "import progress must arrive while the PCM decode is held open"
+                );
+                if sample == (DecodeProgress { completed: 1, total: 4 }) {
+                    std::fs::write(&marker_in_observer, b"continue").unwrap();
+                }
+                observed.lock().unwrap().push(sample);
+            }),
+        );
+        returned.store(true, Ordering::Release);
+        let (text, words) = result.unwrap();
+        assert_eq!(text, "hello");
+        assert_eq!(
+            words,
+            Some(vec![crate::TimedWord {
+                start_frame: 0,
+                end_frame: Some(160),
+                text: "hello".into(),
+            }])
+        );
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            [
+                DecodeProgress { completed: 1, total: 4 },
+                DecodeProgress { completed: 2, total: 4 },
+            ]
+        );
+    }
+
+    #[test]
+    fn resident_non_timing_import_pcm_emits_held_progress_before_text() {
+        let _resident = admission_tests::Resident::enabled();
+        let root = tempfile::tempdir().unwrap();
+        let (engine, model) = timed_worker_engine(root.path(), "progress");
+        let marker = PathBuf::from(format!("{}.continue", model.display()));
+        let samples: Vec<i16> = (0..320).map(|frame| (frame * 17) as i16).collect();
+        let returned = Arc::new(AtomicBool::new(false));
+        let returned_in_observer = returned.clone();
+        let marker_in_observer = marker.clone();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observed = events.clone();
+        let result = engine.transcribe_import_pcm16(
+            &samples,
+            16_000,
+            1,
+            false,
+            Some(&|sample: DecodeProgress| {
+                assert!(
+                    !returned_in_observer.load(Ordering::Acquire),
+                    "non-timing import progress must arrive while the PCM decode is held open"
+                );
+                if sample == (DecodeProgress { completed: 1, total: 4 }) {
+                    std::fs::write(&marker_in_observer, b"continue").unwrap();
+                }
+                observed.lock().unwrap().push(sample);
+            }),
+        );
+        returned.store(true, Ordering::Release);
+        let (text, timing) = result.unwrap();
+        assert_eq!(text, "hello");
+        assert_eq!(timing, None);
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            [
+                DecodeProgress { completed: 1, total: 4 },
+                DecodeProgress { completed: 2, total: 4 },
+            ]
+        );
+    }
+
+    #[test]
+    fn resident_non_timing_pcm_with_progress_forwards_native_slices_before_text() {
+        let _resident = admission_tests::Resident::enabled();
+        let root = tempfile::tempdir().unwrap();
+        let (engine, model) = timed_worker_engine(root.path(), "progress");
+        let marker = PathBuf::from(format!("{}.continue", model.display()));
+        let samples: Vec<i16> = (0..320).map(|frame| (frame * 17) as i16).collect();
+        let returned = Arc::new(AtomicBool::new(false));
+        let returned_in_observer = returned.clone();
+        let marker_in_observer = marker.clone();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observed = events.clone();
+        let text = engine
+            .transcribe_pcm16_with_progress(&samples, 16_000, 1, &|sample: DecodeProgress| {
+                assert!(
+                    !returned_in_observer.load(Ordering::Acquire),
+                    "media PCM progress must arrive while the resident decode is held open"
+                );
+                if sample == (DecodeProgress { completed: 1, total: 4 }) {
+                    std::fs::write(&marker_in_observer, b"continue").unwrap();
+                }
+                observed.lock().unwrap().push(sample);
+            })
+            .unwrap();
+        returned.store(true, Ordering::Release);
+        assert_eq!(text, "hello");
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            [
+                DecodeProgress { completed: 1, total: 4 },
+                DecodeProgress { completed: 2, total: 4 },
+            ]
+        );
+        let received = std::fs::read(format!("{}.pcm", model.display())).unwrap();
+        let expected: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        assert_eq!(received, expected, "the progress-only request must preserve exact PCM");
+    }
+
+    #[test]
+    fn legacy_resident_worker_omits_progress_only_bit_and_preserves_plain_non_timing_pcm() {
+        let _resident = admission_tests::Resident::enabled();
+        let root = tempfile::tempdir().unwrap();
+        let (engine, model) = timed_worker_engine(root.path(), "legacy");
+        let samples: Vec<i16> = (0..320).map(|frame| (frame * 17) as i16).collect();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observed = events.clone();
+        let result = engine.transcribe_import_pcm16(
+            &samples,
+            16_000,
+            1,
+            false,
+            Some(&|sample: DecodeProgress| observed.lock().unwrap().push(sample)),
+        );
+        let (text, timing) = result.unwrap();
+        assert_eq!(text, "legacy plain");
+        assert_eq!(timing, None);
+        assert!(events.lock().unwrap().is_empty(), "a READY 6 worker must not receive the progress-only bit");
+        let received = std::fs::read(format!("{}.pcm", model.display())).unwrap();
+        let expected: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        assert_eq!(received, expected);
     }
 
     #[test]

@@ -108,7 +108,13 @@ impl ImportAttempt {
     }
 
     pub fn take_progress_changed(&self) -> bool {
-        self.changed.swap(false, Ordering::AcqRel)
+        self.take_progress_changed_at(Instant::now())
+    }
+
+    fn take_progress_changed_at(&self, now: Instant) -> bool {
+        let changed = self.changed.swap(false, Ordering::AcqRel);
+        let expired = self.audio.lock().expect("import meter").take_expired(now);
+        changed || expired
     }
 
     pub fn pause_progress(&self, paused: bool) {
@@ -121,6 +127,10 @@ impl ImportAttempt {
 
     pub(super) fn set_audio_total(&self, total: Duration) {
         self.update_audio(|audio| audio.set_total(total));
+    }
+
+    pub(super) fn report_decode_start(&self, processed: Duration) {
+        self.update_audio(|audio| audio.start_decode(processed, Instant::now()));
     }
 
     pub(super) fn report_audio(&self, duration: Duration) {
@@ -213,6 +223,30 @@ mod tests {
         let cancelled = ImportAttempt::default();
         cancelled.cancel();
         assert!(!cancelled.set_meeting_model(Some(Path::new("speaker.gguf").to_owned())));
+    }
+
+    #[test]
+    fn expiry_change_notification_is_one_shot_and_rearms_after_fresh_progress() {
+        let start = Instant::now();
+        let run = ImportAttempt::new(Some(Duration::from_secs(48)));
+        run.update_audio(|meter| {
+            meter.observe(Duration::from_secs(12), start);
+            meter.observe(Duration::from_secs(24), start + Duration::from_secs(3));
+        });
+        let deadline = start + Duration::from_secs(3) + crate::finalization::ESTIMATE_STALE_AFTER;
+        assert!(run.take_progress_changed_at(start + Duration::from_secs(3)));
+        assert!(!run.take_progress_changed_at(deadline - Duration::from_nanos(1)));
+        assert!(run.take_progress_changed_at(deadline));
+        assert!(!run.take_progress_changed_at(deadline + Duration::from_secs(1)));
+        run.update_audio(|meter| {
+            meter.observe(Duration::from_secs(30), deadline + Duration::from_secs(2));
+        });
+        assert!(run.take_progress_changed_at(deadline + Duration::from_secs(2)));
+        assert!(!run.take_progress_changed_at(deadline + Duration::from_secs(3)));
+        assert!(run.take_progress_changed_at(deadline + Duration::from_secs(2) + crate::finalization::ESTIMATE_STALE_AFTER));
+        run.pause_progress(true);
+        assert!(run.take_progress_changed_at(deadline + Duration::from_secs(20)));
+        assert!(!run.take_progress_changed_at(deadline + Duration::from_secs(21)));
     }
 
     #[test]

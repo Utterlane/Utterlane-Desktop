@@ -15,7 +15,7 @@ use iced::{
     Border, Center, Color, Element, Fill, Font, Length, Rectangle, Renderer, Size, Task, Theme,
     Vector, color, font, window,
 };
-use std::{borrow::Cow, collections::HashSet, time::Duration};
+use std::{borrow::Cow, collections::HashSet, time::{Duration, Instant}};
 use std::sync::LazyLock;
 use utterlane_controller::service::{ActiveImport, HistoryFilter, ImportQueue, ImportStage};
 
@@ -566,15 +566,19 @@ fn history_imports<'a>(queue: &'a ImportQueue, search: &Search) -> Option<Elemen
         .filter(|job| query.is_empty() || job.title.to_lowercase().contains(&query))
         .peekable();
     matching.peek()?;
-    let mut rows = column![divider(), strong("Imports in progress", 15.), muted(queue_eta_text(queue.eta)).size(12)].spacing(8);
+    let mut rows = column![divider(), strong("Imports in progress", 15.), muted(queue_eta_text(queue)).size(12)].spacing(8);
     for job in matching {
         rows = rows.push(active_import_row(job, queue.speaker_model_available));
     }
     Some(rows.into())
 }
 
-fn queue_eta_text(eta: Option<Duration>) -> String {
-    eta.map_or_else(|| "Queue time unavailable".into(), |remaining| {
+fn queue_eta_text(queue: &ImportQueue) -> String {
+    let now = Instant::now();
+    if queue.jobs.iter().any(|job| job.stage == ImportStage::Decoding && job.audio.estimate_unavailable_at(now)) {
+        return "Estimate unavailable".into();
+    }
+    queue.eta.map_or_else(|| "Queue time unavailable".into(), |remaining| {
         format!("≈ {} to transcribe the queue", remaining_time(remaining))
     })
 }
@@ -611,8 +615,10 @@ pub(super) fn active_import_row(file: &ActiveImport, model_available: bool) -> E
         details = details.push(progress_bar(0.0..=100.0, f32::from(percent)).girth(5));
     }
     if file.stage == ImportStage::Decoding {
-        let time = match file.audio.eta() {
+        let now = Instant::now();
+        let time = match file.audio.eta_at(now) {
             Some(remaining) => format!("≈ {} left to transcribe", remaining_time(remaining)),
+            None if file.audio.estimate_unavailable_at(now) => "Estimate unavailable".into(),
             None if file.audio.total.is_some() => "Estimating time left…".into(),
             None => "Time unavailable".into(),
         };
@@ -738,7 +744,7 @@ pub fn imports(app: &App) -> Element<'_, Message> {
         format!("{remaining} remaining")
     };
     let queue = card(column![row![strong("Import queue", 19.).width(Fill), chip(status)].align_y(Center)]
-        .extend((remaining > 0).then(|| muted(queue_eta_text(app.import_queue.eta)).size(12).into()))
+        .extend((remaining > 0).then(|| muted(queue_eta_text(&app.import_queue)).size(12).into()))
         .push(jobs)
         .spacing(12));
     let mut sections = column![

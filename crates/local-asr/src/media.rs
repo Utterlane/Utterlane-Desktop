@@ -1,6 +1,6 @@
 //! Desktop imports use the packaged FFmpeg worker. Its stdin is the already verified, seekable file, not a pathname or a URL. Its stdout contains only mono PCM16LE at 16 kHz.
 use super::{
-    AsrError, Cancellation, CrispAsr, Input, OwnedChild, SpeakerSegment, TimedWord, command, local_selection,
+    AsrError, Cancellation, CrispAsr, DecodeProgress, Input, OwnedChild, SpeakerSegment, TimedWord, command, local_selection,
     open_gguf, pcm_header,
 };
 use sha2::{Digest, Sha256};
@@ -9,7 +9,7 @@ use std::{
     io::{self, ErrorKind, Read},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    sync::{Mutex, mpsc::{self, Receiver, SyncSender, TryRecvError}},
     task::Poll,
     thread,
     time::Duration,
@@ -426,6 +426,56 @@ pub enum MediaResumeOutcome {
     PrefixMismatch,
 }
 
+/// Normalize one recognition window's native slice pairs to cumulative audio offsets. Start is announced at
+/// window entry; malformed or non-advancing pairs never advance the observer.
+struct WindowProgress<'a> {
+    observe: &'a (dyn Fn(Duration) + Sync),
+    start: Duration,
+    end: Duration,
+    last: Mutex<Duration>,
+}
+
+impl<'a> WindowProgress<'a> {
+    fn started(observe: &'a (dyn Fn(Duration) + Sync), start: Duration, end: Duration) -> Self {
+        observe(start);
+        Self {
+            observe,
+            start,
+            end,
+            last: Mutex::new(start),
+        }
+    }
+
+    fn advance(&self, sample: DecodeProgress) {
+        if sample.completed == 0
+            || sample.total == 0
+            || sample.completed > sample.total
+            || self.start >= self.end
+        {
+            return;
+        }
+        let offset = (self.end - self.start).mul_f64(sample.completed as f64 / sample.total as f64);
+        let at = self.start.checked_add(offset).unwrap_or(self.end).min(self.end);
+        let mut last = self.last.lock().unwrap_or_else(|error| error.into_inner());
+        if at <= *last {
+            return;
+        }
+        *last = at;
+        drop(last);
+        (self.observe)(at);
+    }
+
+    fn complete(&self) {
+        let mut last = self.last.lock().unwrap_or_else(|error| error.into_inner());
+        if self.end <= *last {
+            return;
+        }
+        *last = self.end;
+        drop(last);
+        (self.observe)(self.end);
+    }
+}
+
 /// Consume the exact decoded PCM clock used by media recognition and check the codec's EOF status.
 pub fn visit_pcm16(
     file: File,
@@ -470,6 +520,7 @@ impl CrispAsr {
         mut resume: Option<MediaCheckpoint>,
         want_timing: bool,
         mut commit: impl FnMut(MediaCheckpoint, &str, Option<Vec<TimedWord>>) -> io::Result<()> + Send,
+        observe: Option<&(dyn Fn(Duration) + Sync)>,
     ) -> Result<MediaResumeOutcome, AsrError> {
         self.wait_for_background()?;
         let mut frames = 0u64;
@@ -478,6 +529,7 @@ impl CrispAsr {
         let decoded = decode(file, &self.cancellation, |window| {
             self.wait_for_background()?;
             self.cancellation.check().map_err(|e| AsrError::Io("Decode audio", e))?;
+            let start_frames = frames;
             frames += window.len() as u64;
             hash_pcm16(&mut digest, window);
             if resume.is_some_and(|checkpoint| frames < checkpoint.frames) {
@@ -491,8 +543,17 @@ impl CrispAsr {
                 }
                 return Ok(());
             }
+            let start = Duration::from_secs_f64(start_frames as f64 / RATE as f64);
+            let end = Duration::from_secs_f64(frames as f64 / RATE as f64);
+            let reporter = observe.map(|observe| WindowProgress::started(observe, start, end));
             let (words, timing) = if window.iter().any(|&sample| sample != 0) {
-                match self.transcribe_import_pcm16(window, PLAYBACK_PCM_RATE, 1, want_timing) {
+                let result = if let Some(reporter) = &reporter {
+                    let progress = |sample| reporter.advance(sample);
+                    self.transcribe_import_pcm16(window, PLAYBACK_PCM_RATE, 1, want_timing, Some(&progress))
+                } else {
+                    self.transcribe_import_pcm16(window, PLAYBACK_PCM_RATE, 1, want_timing, None)
+                };
+                match result {
                     Ok(result) => result,
                     Err(AsrError::NoTranscript) => (String::new(), None),
                     Err(error) => return Err(error),
@@ -588,16 +649,24 @@ impl CrispAsr {
                 *left -= length as u64;
                 &window[..length]
             } else { window };
-            let words = self.recognize_media_window(window)?;
+            let start = Duration::from_secs_f64(consumed as f64 / RATE as f64);
+            let end = Duration::from_secs_f64((consumed + window.len() as u64) as f64 / RATE as f64);
+            let reporter = observe.map(|observe| WindowProgress::started(observe, start, end));
+            let words = if let Some(reporter) = &reporter {
+                let progress = |sample| reporter.advance(sample);
+                self.recognize_media_window(window, Some(&progress))?
+            } else {
+                self.recognize_media_window(window, None)?
+            };
             if !words.is_empty() {
                 if !text.is_empty() {
                     text.push(' ');
                 }
                 text.push_str(&words);
             }
-            if let Some(observe) = observe {
-                consumed += window.len() as u64;
-                observe(Duration::from_secs_f64(consumed as f64 / RATE as f64));
+            consumed += window.len() as u64;
+            if let Some(reporter) = &reporter {
+                reporter.complete();
             }
             Ok(())
         })?;
@@ -608,11 +677,21 @@ impl CrispAsr {
         }
     }
 
-    fn recognize_media_window(&self, window: &[i16]) -> Result<String, AsrError> {
+    fn recognize_media_window(
+        &self,
+        window: &[i16],
+        progress: Option<&(dyn Fn(DecodeProgress) + Sync)>,
+    ) -> Result<String, AsrError> {
         if !window.iter().any(|&sample| sample != 0) {
             return Ok(String::new());
         }
-        match self.transcribe_pcm16(window, RATE as u32, 1) {
+        let result = if let Some(progress) = progress {
+            let observe = |sample: DecodeProgress| progress(sample);
+            self.transcribe_pcm16_with_progress(window, RATE as u32, 1, &observe)
+        } else {
+            self.transcribe_pcm16(window, RATE as u32, 1)
+        };
+        match result {
             Err(AsrError::NoTranscript) => Ok(String::new()),
             other => other,
         }
@@ -622,6 +701,33 @@ impl CrispAsr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalized_window_progress_reports_start_monotone_samples_and_completion() {
+        let seen = Mutex::new(Vec::new());
+        let observe = |at| seen.lock().unwrap().push(at);
+        let reporter = WindowProgress::started(
+            &observe,
+            Duration::from_secs(10),
+            Duration::from_secs(20),
+        );
+        reporter.advance(DecodeProgress { completed: 1, total: 4 });
+        reporter.advance(DecodeProgress { completed: 1, total: 4 });
+        reporter.advance(DecodeProgress { completed: 2, total: 4 });
+        reporter.advance(DecodeProgress { completed: 5, total: 4 });
+        reporter.advance(DecodeProgress { completed: 1, total: 0 });
+        reporter.complete();
+        reporter.complete();
+        assert_eq!(
+            seen.into_inner().unwrap(),
+            [
+                Duration::from_secs(10),
+                Duration::from_millis(12_500),
+                Duration::from_secs(15),
+                Duration::from_secs(20),
+            ]
+        );
+    }
 
     #[test]
     fn playback_discards_only_the_requested_prefix_across_short_pipe_reads() {

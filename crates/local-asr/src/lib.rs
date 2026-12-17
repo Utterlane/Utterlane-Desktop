@@ -543,22 +543,55 @@ impl CrispAsr {
         self.transcribe(Input::Pcm { header, samples })
     }
 
-    /// A recoverable prefix must not mix text from the resident and CLI routes.
+    /// A recoverable prefix must not mix text from the resident and CLI routes. An observer sees validated
+    /// native slice pairs from the same decode attempt on the resident route when the negotiated worker
+    /// supports the progress-only PCM request (READY 7), and on capability-gated CLI routes. Older resident
+    /// workers omitting that capability keep plain recognition without receiving the new mode bit.
     pub fn transcribe_import_pcm16(
         &self,
         samples: &[i16],
         sample_rate: u32,
         channels: u16,
         want_timing: bool,
+        observe: Option<ProgressObserver<'_>>,
     ) -> Result<(String, Option<Vec<TimedWord>>), AsrError> {
         let header = pcm_header(samples.len(), sample_rate, channels)?;
         let input = Input::Pcm { header, samples };
         let route = if self.has_resident_session() { DecodeRoute::ImportResident } else { DecodeRoute::AllowCli };
         if want_timing {
-            self.transcribe_with_timing(input, None, false, route)
+            if let Some(observe) = observe {
+                let events = move |event: DecodeEvent| {
+                    if let DecodeEvent::Progress(sample) = event {
+                        observe(sample);
+                    }
+                };
+                self.transcribe_with_timing(input, Some(&events), false, route)
+            } else {
+                self.transcribe_with_timing(input, None, false, route)
+            }
+        } else if let Some(observe) = observe {
+            self.transcribe_inner(input, Some(DecodeObserver::Progress(observe)), route)
+                .map(|text| (text, None))
         } else {
             self.transcribe_inner(input, None, route).map(|text| (text, None))
         }
+    }
+
+    /// Observe decoded windows without requesting timing, captions or owned frames; keeps the normal resident/CLI
+    /// fallback route and the negotiated progress-only PCM capability.
+    pub(crate) fn transcribe_pcm16_with_progress(
+        &self,
+        samples: &[i16],
+        sample_rate: u32,
+        channels: u16,
+        observe: ProgressObserver<'_>,
+    ) -> Result<String, AsrError> {
+        let header = pcm_header(samples.len(), sample_rate, channels)?;
+        self.transcribe_inner(
+            Input::Pcm { header, samples },
+            Some(DecodeObserver::Progress(observe)),
+            DecodeRoute::AllowCli,
+        )
     }
 
     /// Like [`Self::transcribe_pcm16`], with best-effort events from that same decode attempt.
