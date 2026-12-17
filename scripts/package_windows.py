@@ -210,16 +210,16 @@ def git(repository: Path, *arguments: str) -> str | None:
     return completed.stdout.strip()
 
 
-def default_source_commit() -> str | None:
-    value = git(REPOSITORY_ROOT, "rev-parse", "HEAD")
+def default_source_commit(repository: Path = REPOSITORY_ROOT) -> str | None:
+    value = git(repository, "rev-parse", "HEAD")
     if value and COMMIT_PATTERN.fullmatch(value):
         return value
     return None
 
 
-def default_source_url() -> str | None:
+def default_source_url(repository: Path = REPOSITORY_ROOT) -> str | None:
     """Normalise the origin remote into a browsable HTTPS repository URL."""
-    remote = git(REPOSITORY_ROOT, "config", "--get", "remote.origin.url")
+    remote = git(repository, "config", "--get", "remote.origin.url")
     if not remote:
         return None
     if remote.startswith("git@") and ":" in remote:
@@ -237,8 +237,8 @@ def default_source_url() -> str | None:
     return None
 
 
-def source_is_dirty() -> bool:
-    value = git(REPOSITORY_ROOT, "status", "--porcelain", "--untracked-files=normal")
+def source_is_dirty(repository: Path = REPOSITORY_ROOT) -> bool:
+    value = git(repository, "status", "--porcelain", "--untracked-files=normal")
     return bool(value)
 
 

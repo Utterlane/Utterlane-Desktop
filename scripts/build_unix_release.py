@@ -16,8 +16,12 @@ import tarfile
 import tomllib
 from urllib.request import urlopen
 
-import package_unix as package
-from package_windows import REPOSITORY_ROOT as ROOT, sha256_file
+if __package__:
+    from . import package_unix as package
+    from .package_windows import REPOSITORY_ROOT as ROOT, sha256_file
+else:
+    import package_unix as package
+    from package_windows import REPOSITORY_ROOT as ROOT, sha256_file
 
 
 PUBLIC_DESKTOP = "https://github.com/Utterlane/Utterlane-Desktop"
