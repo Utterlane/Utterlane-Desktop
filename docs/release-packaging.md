@@ -12,7 +12,7 @@ The release folder `Utterlane-Desktop-<version>-windows-x64/` contains:
 | --- | --- | --- |
 | `utterlane.exe` | `--exe` | The application. It is copied under this exact name. |
 | `utterlane-audio-codec.exe` | `--codec` | The FFmpeg worker resolved beside the executable in `crates/local-asr/src/media.rs`. |
-| `avcodec-62.dll`, `avformat-62.dll`, `avutil-60.dll`, `swresample-6.dll` | beside `--codec` | The pinned Windows FFmpeg SDK is a shared build. The worker cannot start without these libraries. |
+| `avcodec-62.dll`, `avformat-62.dll`, `avutil-60.dll`, `swresample-6.dll` | beside `--codec` | The worker loads these matching shared libraries. |
 | `crispasr/crispasr.dll` | `--crispasr-dir` | The resident speech engine resolves this DLL beside the engine executable. This copy is the generic x86-64 baseline. |
 | `crispasr/crispasr.exe` | `--crispasr-dir` | The bundled engine entry point. This copy is the generic x86-64 baseline. |
 | `crispasr/avx2/...`, `crispasr/avx512/...` | `--crispasr-dir` | The same complete engine set built for AVX2 and AVX-512 CPUs. `crates/local-asr/src/cpu.rs` picks the most capable tier the host CPU supports at startup; a machine that supports neither keeps the baseline. |
@@ -21,19 +21,16 @@ The release folder `Utterlane-Desktop-<version>-windows-x64/` contains:
 | `crispasr/ggml.dll`, `ggml-base.dll`, `ggml-cpu.dll` | `--crispasr-dir` | CrispASR's inference runtime. `ggml-cpu.dll` carries the tier's instruction set, so the three copies must be three different builds; the packager refuses a package where they are not. |
 | `crispasr/msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll` | `--crispasr-dir` | The engine's MSVC C runtime. Each tier directory carries its own copies because Windows resolves a DLL beside the executable that loads it, not beside the package root. The tier build disables OpenMP, so no OpenMP runtime is required or packaged. |
 | `crispasr/LICENSE.txt`, `crispasr/THIRD_PARTY_NOTICES.txt` | `--crispasr-dir` | CrispASR and bundled third-party notices. |
-| `licenses/FFmpeg-LGPL-3.0.txt` | `native/audio-codec/licenses/` | LGPL v3 text from the pinned SDK. |
-| `licenses/FFmpeg-LICENSE.md` | `native/audio-codec/licenses/` | FFmpeg's licensing explanation at the pinned revision. |
-| `licenses/FFmpeg-build.txt` | `native/audio-codec/licenses/` | Captured SDK build configuration. |
-| `licenses/FFmpeg-THIRD-PARTY-NOTICES.txt` | `native/audio-codec/licenses/` | Third-party component notice and upstream source index. |
-| `licenses/FFmpeg-Builds-MIT.txt` | `native/audio-codec/licenses/` | FFmpeg-Builds build-tooling license. |
-| `licenses/FFmpeg-SOURCE.txt` | `native/audio-codec/ffmpeg-windows-x64-source-record.txt` | SDK URL, byte size, SHA-256, upstream revisions, build recipe and packaged binary hashes. |
-| `licenses/FFmpeg-SOURCE-INVENTORY.json` | `native/audio-codec/ffmpeg-windows-x64-sources.json` | Source coordinates for every third-party build input. |
+| `licenses/FFmpeg-LGPL-3.0.txt`, `licenses/FFmpeg-LICENSE.md` | codec stage | FFmpeg's LGPL text and licensing explanation at the pinned revision. |
+| `licenses/FFmpeg-build.txt`, `licenses/FFmpeg-build-windows.py` | codec stage | Captured configure settings and Windows build recipe. |
+| `licenses/FFmpeg-THIRD-PARTY-NOTICES.txt`, `licenses/OpenCORE-AMR-LICENSE.txt`, `licenses/OpenCORE-AMR-NOTICE.txt` | codec stage | Third-party notice, license, and upstream attribution for the OpenCORE AMR decoders in libavcodec. |
+| `licenses/FFmpeg-SOURCE.txt`, `licenses/FFmpeg-SOURCE-INVENTORY.json` | codec stage | Verified source and binary URLs, byte sizes, revisions and SHA-256 pins. |
 | `LICENSE` | `licenses/GPL-3.0-only.txt` | The linked application is GPL-3.0-only. |
 | `NOTICE` | generated | Distribution terms, bundled-component notices and the corresponding-source pointer. |
 | `README.txt` | generated | A short run and licensing note for the recipient. |
 | `manifest.json` | generated | Version, source commit and SHA-256 for every packaged file except itself. |
 
-The four FFmpeg names follow the current pin in `native/audio-codec/ffmpeg-windows-x64.toml`. Update `FFMPEG_RUNTIME_DLLS` in the script when that pin changes. The script checks that each library is present and hashes it; qualification against the pinned upstream archive remains the job of the native codec build.
+The [Windows release codec pin](../native/audio-codec/windows-release-codec.json) names the published runtime ZIP, source bundle, exact worker and DLL bytes, and their matching notices. The separate historical SDK pin is retained for reproducing historical source records.
 
 ## Models are never packaged
 
@@ -65,15 +62,13 @@ Each tier is a complete copy because the executables import `ggml-cpu.dll` by na
 
 ## Prerequisites
 
-Build the release executable first, for example with the repository's build-scratch workflow. Build and install the codec worker with a separately obtained, pinned FFmpeg SDK:
+Build the release executable first, for example with the repository's build-scratch workflow. Stage the qualified codec into a new directory:
 
 ```text
-cmake -S native/audio-codec -B <build> -DFFMPEG_ROOT=<extracted-sdk> -DBUILD_TESTING=OFF
-cmake --build <build> --config Release
-cmake --install <build> --config Release --prefix <codec-staging>
+python -B scripts/windows_codec_release.py --stage <codec-staging>
 ```
 
-`cmake --install` stages `utterlane-audio-codec.exe` and its four matching DLLs in `<codec-staging>/bin/`. Pass that worker as `--codec`; the script finds the DLLs beside it. The repository does not fetch FFmpeg, and the packaging script does not either.
+The stage downloads and verifies both first-party release assets, including the FFmpeg and OpenCORE AMR source archives inside the source bundle. It stages only the worker, four DLLs and matching notices. For offline rehearsal add `--runtime-zip <published-windows-zip> --source-bundle <published-sources-tar.gz>`; the same checks apply. The packager itself remains offline.
 
 Use the CrispASR bundle that was actually exercised with the release executable. Do not assemble a folder from files chosen by name alone. The bundle holds the generic x86-64 engine directly in the folder and one complete engine in each of `avx2/` and `avx512/`. Build each tier from the pinned source with its pre-load file, and each speaker worker with the matching `-DUTTERLANE_CPU_TIER`:
 
@@ -91,7 +86,7 @@ Repeat with `native/tiers/baseline.cmake` / `-DUTTERLANE_CPU_TIER=baseline` for 
 
 No model file is an input. Do not download weights for a release and do not add a `models/` directory: the packager and the workflow refuse a `.gguf` anywhere in the folder, manifest or ZIP. Confirm the archive is in the tens of megabytes rather than hundreds; a package near 800 MB carried weights even when it launched. The operator still exercises recognition and live speaker labels after the app has downloaded a model of their choice.
 
-Do not use a codec worker copied from an ad hoc test staging directory. Rebuild and install the worker for the release from the pinned SDK, and record the source commit used for the binaries. Two local builds can share a filename but differ in bytes; `manifest.json` records what was shipped, but it cannot prove that the worker was qualified.
+Use the verified codec stage directly. The packager checks the assembled files against the codec pin before writing its output, and the workflow checks again after extracting the ZIP. A self-consistent package manifest cannot qualify substituted worker, library or notice bytes.
 
 ## Assemble
 
@@ -100,7 +95,7 @@ From the repository root:
 ```text
 python scripts/package_windows.py `
   --exe <release>/utterlane.exe `
-  --codec <codec-staging>/bin/utterlane-audio-codec.exe `
+  --codec <codec-staging>/utterlane-audio-codec.exe `
   --crispasr-dir <crispasr-bundle> `
   --version 0.31.1 `
   --out <release-output> `
@@ -117,6 +112,7 @@ The script writes into a temporary sibling directory and renames it into place o
 
 ```text
 python scripts/package_windows.py --verify-only <release-output>/Utterlane-Desktop-0.30.0-windows-x64
+python -B scripts/windows_codec_release.py --verify-package <release-output>/Utterlane-Desktop-0.30.0-windows-x64
 ```
 
 Verification checks every manifest entry for presence, byte size and SHA-256, and rejects files that are not listed in the manifest. It does not modify the folder. A release is not qualified merely because assembly succeeded: run this check on the exact folder or extracted ZIP that will be published.
@@ -128,18 +124,18 @@ Verification checks every manifest entry for presence, byte size and SHA-256, an
 | Event | Ref | Build and package | Upload workflow artifact | Attach to a GitHub release |
 | --- | --- | --- | --- | --- |
 | Push of a `v*` tag | Tag | Yes | Yes | Only when `UTTERLANE_DESKTOP_RELEASE` is exactly `true` |
-| Manual dispatch | Tag | Yes | Yes | Only when `UTTERLANE_DESKTOP_RELEASE` is exactly `true` |
+| Manual dispatch | Tag | Yes | Yes | Never |
 | Manual dispatch | Branch | Yes | Yes | Never |
 
 The product release version comes from `crates/desktop/Cargo.toml`, not from `crates/iced-app/Cargo.toml`; the 0.31.0 release paired a 0.31.0 desktop product with a 0.34.0 UI crate. A tag run also requires the tag to be exactly `v` followed by that version, so a mismatched tag fails before anything is packaged. A manual dispatch from a branch uses the version in the checkout.
 
-The workflow runs the existing Windows CI gates before packaging: `capture-store`, `audio-input`, `desktop` and the `iced-app` check. It then builds the release `utterlane.exe`, the resident `utterlane-speech-worker.exe`, the pinned FFmpeg codec worker, the pinned CrispASR engine **once per CPU tier** with its speaker worker, and stages one complete engine under `crispasr/`, `crispasr/avx2/` and `crispasr/avx512/`. The per-tier compile switch stays asserted in the engine build step, and the packager still refuses three tiers that share one `ggml-cpu.dll`; executing the AVX-512 tier needs a host with AVX-512 and remains a manual hardware gate. The FFmpeg URL, byte size and four DLL hashes come from [`native/audio-codec/ffmpeg-windows-x64.toml`](../native/audio-codec/ffmpeg-windows-x64.toml). The CrispASR source and `ggml` revisions are the Desktop pins recorded in [`native/speaker-stream/README.md`](../native/speaker-stream/README.md); update the workflow, the README and this page together when the engine pin changes. The workflow downloads no model and refuses a manifest or ZIP entry ending in `.gguf`.
+The workflow verifies the codec and corresponding source before the Windows builds. It runs the existing Windows CI gates, then builds the release `utterlane.exe`, the resident `utterlane-speech-worker.exe`, and the pinned CrispASR engine **once per CPU tier** with its speaker worker. The per-tier compile switch stays asserted, the packager refuses three tiers that share one `ggml-cpu.dll`, and executing the AVX-512 tier requires compatible hardware. The CrispASR source and `ggml` revisions are recorded in [`native/speaker-stream/README.md`](../native/speaker-stream/README.md). The workflow downloads no model and refuses a manifest or ZIP entry ending in `.gguf`.
 
-Packaging uses the same `scripts/package_windows.py` invocation documented above, then runs `--verify-only` twice: once on the assembled folder and once on the folder extracted from the ZIP. The workflow records the manifest entry count, package bytes, ZIP bytes and ZIP SHA-256 in the run summary and uploads the ZIP as a workflow artifact with 30-day retention. The Cargo cache contains only the registry download cache, never a shared `target/` directory.
+Packaging uses the same invocation documented above and verifies both the assembled folder and the extracted ZIP. It also checks the extracted codec against the pin and runs the existing native worker protocol suite there, including real 3GP/AMR import and an M4A/AAC round trip without a separate FFmpeg installation. The workflow records the manifest entry count, package bytes, ZIP bytes and ZIP SHA-256 in the run summary and uploads the ZIP as a workflow artifact with 30-day retention. The Cargo cache contains only the registry download cache, never a shared `target/` directory.
 
 The 0.31.0 ZIP had 29 entries in `manifest.json` and therefore 30 ZIP entries including `manifest.json` itself; the release note's "29 files" counts manifest entries. Use the manifest, not the prose count, when comparing a package. A model-less package is back near that entry count and weighs tens of megabytes: the 0.32.3 candidate is expected around the 0.31.0 figure rather than the 0.31.1-0.32.2 sizes, which included 781,354,528 bytes of weights.
 
-Publication is a separate opt-in gate. The original Windows package job and its verification remain in place. The complete release-set job also requires the three [native Unix package jobs](release-packaging-unix.md) to pass. It runs only on a tag push and with the repository variable `UTTERLANE_DESKTOP_RELEASE` exactly `true`. It verifies version, source, size and digest for all staged assets before attaching any asset to the exact tag's existing draft, and refuses a staged `.gguf`. Previously attached bytes are reused only when the release reports the same size and digest. The job does not overwrite mismatched assets or publish the draft. Windows package signing and the ordinary app journey in a clean location remain manual gates; the operator must let the app download a model (or select a local one) and then check recognition and live speaker labels. The Windows build job continues to exercise the codec protocol and source manifest before packaging.
+Publication is a separate opt-in gate. The complete release-set job also requires the three [native Unix package jobs](release-packaging-unix.md) to pass. It runs only on a tag push and with the repository variable `UTTERLANE_DESKTOP_RELEASE` exactly `true`. It verifies version, source, size and digest for all staged assets before attaching any asset to the exact tag's existing draft, and refuses a staged `.gguf`. Previously attached bytes are reused only when the release reports the same size and digest. The job does not overwrite mismatched assets or publish the draft. Windows package signing and the ordinary app journey in a clean location remain manual gates; the operator must let the app download a model (or select a local one) and then check recognition and live speaker labels.
 
 ## Failure reporting
 
@@ -155,16 +151,14 @@ Preflight failed; no package was written.
 
 Exit status is zero on success and one on a preflight or verification refusal. This makes the script usable as a release gate in a local procedure or CI job.
 
+The codec stage fails before packaging if either pinned asset is unavailable, has changed bytes, or lacks a required member. Keep both pinned release assets publicly available while any release references them; the source link in shipped packages points there. If a route breaks, restore the exact asset at the pinned location or qualify a replacement with matching corresponding source and update the pin through review. A runner cache, an unpinned mirror, or a WAV-only package cannot satisfy this gate.
+
 ## Licensing and distribution boundary
 
 `utterlane.exe` links `crates/platform-actions` and is distributed under GPL-3.0-only. `NOTICE` and `README.txt` name that obligation and point to the source tree and source archive for the exact commit. Original Utterlane source outside `crates/platform-actions` retains Apache-2.0. The CrispASR bundle is MIT.
 
 No model is redistributed, so a package carries no model licence obligation. The models the catalog offers keep their own terms: Moondream Parakeet Ultra Q8_0 is CC-BY-4.0 and NVIDIA Nemotron-3-Diarization Q8_0 is OpenMDW-1.1. Keep [`native/models/licenses/`](../native/models/licenses) as the repository record of those licenses and model cards for the model a user downloads; it is not a package input. A downloaded model remains the user's copy under the upstream terms, and the application shows the licence before the download starts.
 
-The maintainer approved shipping the pinned FFmpeg codec worker and its four shared libraries. A package carries the SDK's LGPL v3 text, FFmpeg's licensing explanation at the pinned revision, the captured build configuration, the third-party component notices, the source record and the source inventory. The source record names the exact SDK URL, byte size and SHA-256, the upstream revisions and the worker build recipe; it also records the packaged worker and DLL hashes. The script refuses a package when any licence, notice, source-record or inventory file is missing.
-
-The [audio codec README](../native/audio-codec/README.md#distribution-boundary) and the pinned SDK file are authoritative for the approved build and its notices. Do not substitute DLLs from an unrelated FFmpeg installation.
-
-This script packages a codec-bearing release; it is not a WAV-only mode. If a WAV-only package is intended, add an explicit mode that omits the worker and its libraries instead of deleting the completeness checks; the application must then present compressed imports and M4A export as unavailable.
+The [audio codec README](../native/audio-codec/README.md#distribution-boundary) records the approved worker, FFmpeg and OpenCORE AMR terms. The package carries matching notices, configuration, build recipe and source inventory. The packager refuses missing files, and release verification checks their exact bytes against the codec pin.
 
 The script does not sign binaries, build an installer, upload a release or qualify the codec, engine or model. Those remain separate release gates.
