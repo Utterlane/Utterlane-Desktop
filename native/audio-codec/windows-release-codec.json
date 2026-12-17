@@ -1,0 +1,45 @@
+{
+  "runtime": {
+    "url": "https://github.com/Utterlane/Utterlane-Desktop/releases/download/v0.32.3/Utterlane-Desktop-0.32.3-windows-x64.zip",
+    "root": "Utterlane-Desktop-0.32.3-windows-x64",
+    "bytes": 62624598,
+    "sha256": "56f39acc1fed478973a2bc9edf8d5fb58c6ea44359192fa1888c213558bcaf5f"
+  },
+  "sources": {
+    "url": "https://github.com/Utterlane/Utterlane-Desktop/releases/download/v0.32.3/Utterlane-Desktop-0.32.3-linux-x64-sources.tar.gz",
+    "bytes": 230754145,
+    "sha256": "2676fe4106847951c38038a4a8a538d379fba40d5fa9d54d4c3e7339263505ba"
+  },
+  "worker_source": "https://github.com/Utterlane/Utterlane-Desktop/tree/d65dfce131473e8da7af7e2ce75a52273c965454/native/audio-codec",
+  "source_members": {
+    "ffmpeg-8524289d26289716f667e3386378a02c69272332.tar.gz": {
+      "revision": "8524289d26289716f667e3386378a02c69272332",
+      "bytes": 16941686,
+      "sha256": "52485853a3fa6b89bee60b6402e64b9946278815e738a5b01f250169420b9810"
+    },
+    "opencore-amr-0.1.6.tar.gz": {
+      "version": "0.1.6",
+      "bytes": 939179,
+      "sha256": "483eb4061088e2b34b358e47540b5d495a96cd468e361050fae615b1809dc4a1"
+    }
+  },
+  "opencore_notice": {
+    "archive": "opencore-amr-0.1.6.tar.gz",
+    "member": "opencore-amr-0.1.6/opencore/NOTICE",
+    "bytes": 12498,
+    "sha256": "d106802b5e406073c1d10fbe9f638234c6973ebce37df71773179642085eb489"
+  },
+  "payload": {
+    "utterlane-audio-codec.exe": {"bytes": 219648, "sha256": "5c2ce78e4491ceaa1ee06a84b70dc1f886cf06ba18b70456ef0b6ec42c3a2aac"},
+    "avcodec-62.dll": {"bytes": 2678784, "sha256": "de5a3cd4f836b431936b8719e307ace16c5f18dc57600015443a66dd56b88075"},
+    "avformat-62.dll": {"bytes": 907264, "sha256": "8f882a116c0c07ce7ee0609ee88cf2957170f1db7cb01cfbeb156665b9a40aea"},
+    "avutil-60.dll": {"bytes": 982528, "sha256": "ee399134b4732d9e330baeb00e38c7558b06bb468ecf33597871c94b07ebbb67"},
+    "swresample-6.dll": {"bytes": 206336, "sha256": "9cc8ffc1a67cea29876782bdd443dfc227252b337bad5dab63c5ec860aecf0b2"},
+    "licenses/FFmpeg-LGPL-3.0.txt": {"bytes": 7651, "sha256": "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768"},
+    "licenses/FFmpeg-LICENSE.md": {"bytes": 4346, "sha256": "2e1d16c72fd74e12063776371da757322f8b77589386532f4fd8634bde7de1af"},
+    "licenses/FFmpeg-build.txt": {"bytes": 15805, "sha256": "f3f7c42cb3b287c2ea8ba8f931b3ce79de0fb6e61bf06a7db655cbdee3cdc33d"},
+    "licenses/FFmpeg-build-windows.py": {"bytes": 6327, "sha256": "4d14ea08aedd2ab30d6167330a81d2f83e6d80ba5926a5bdfcd5e916ed2efc8b"},
+    "licenses/FFmpeg-THIRD-PARTY-NOTICES.txt": {"bytes": 328, "sha256": "29285e5bacbd52de21089e76fb09d8d1d46a4fae772e6ed7db9149888050a4e7"},
+    "licenses/OpenCORE-AMR-LICENSE.txt": {"bytes": 10271, "sha256": "8b3f1762349248d444ab9acbafe73941254e36e1064954da56bb9ddbd5873ddb"}
+  }
+}

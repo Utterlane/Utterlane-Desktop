@@ -3,7 +3,7 @@
 
 The application and the bundled speech engine discover their helpers by exact filename beside the executable, not through PATH or an installer registry. A release folder is therefore only useful when every one of those files exists at the exact relative path the code expects. This script refuses to write a package until the complete input set is present, records byte sizes and SHA-256 digests in manifest.json, optionally writes a ZIP archive, and can verify an assembled folder without modifying it.
 
-The four FFmpeg DLLs are required because the pinned Windows FFmpeg SDK is a shared build: utterlane-audio-codec.exe cannot start without its matching avcodec, avformat, avutil and swresample libraries beside it. Shipping the worker alone would make codec features appear available and then fail at the first import or M4A export. Qualification against the pinned SDK hashes remains the job of native/audio-codec/README.md and its pin file.
+The worker requires its matching avcodec, avformat, avutil and swresample DLLs and corresponding-source notices beside it. The release workflow stages and qualifies those files with windows_codec_release.py.
 
 The CrispASR bundle is three complete engines, one per CPU instruction-set tier. The application launches the most capable engine the host CPU supports and falls back to the generic x86-64 one, so a package built on an AVX-512 runner still starts on a CPU without AVX-512. Each tier is a full copy because the executables import ggml-cpu.dll by name from their own directory; the packager refuses a package whose tiers share one binary.
 
@@ -27,12 +27,17 @@ import sys
 import uuid
 import zipfile
 
+if __package__:
+    from . import windows_codec_release
+else:
+    import windows_codec_release
+
 
 # The application resolves this exact filename beside itself in crates/local-asr/src/media.rs.
 APP_EXE_NAME = "utterlane.exe"
 # The same module resolves this exact worker name; the loader then needs the shared FFmpeg DLLs beside it.
 CODEC_EXE_NAME = "utterlane-audio-codec.exe"
-# Keep in step with native/audio-codec/ffmpeg-windows-x64.toml [dll_sha256]. The names are not resolved by Rust code but by the Windows loader when the worker starts.
+# The Windows loader resolves these names when the codec worker starts.
 FFMPEG_RUNTIME_DLLS = (
     "avcodec-62.dll",
     "avformat-62.dll",
@@ -74,16 +79,17 @@ PLATFORM = "windows-x64"
 SCHEMA = 1
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 GPL_LICENSE_SOURCE = REPOSITORY_ROOT / "licenses" / "GPL-3.0-only.txt"
-# The approved FFmpeg distribution notice set, captured from the pinned SDK and the maintained source inventory. A missing file is a packaging refusal, not a warning.
-FFMPEG_NOTICE_DIR = REPOSITORY_ROOT / "native" / "audio-codec" / "licenses"
-FFMPEG_SOURCE_RECORD = REPOSITORY_ROOT / "native" / "audio-codec" / "ffmpeg-windows-x64-source-record.txt"
-FFMPEG_SOURCE_INVENTORY = REPOSITORY_ROOT / "native" / "audio-codec" / "ffmpeg-windows-x64-sources.json"
+# Copy notices from the same verified stage as the worker, never from a different SDK.
 FFMPEG_NOTICE_FILES = (
-    ("FFmpeg-LGPL-3.0.txt", "licenses/FFmpeg-LGPL-3.0.txt", "FFmpeg LGPL v3 license text from the pinned SDK"),
-    ("FFmpeg-LICENSE.md", "licenses/FFmpeg-LICENSE.md", "FFmpeg licensing explanation at the pinned revision"),
-    ("FFmpeg-build.txt", "licenses/FFmpeg-build.txt", "captured FFmpeg build configuration"),
-    ("FFmpeg-THIRD-PARTY-NOTICES.txt", "licenses/FFmpeg-THIRD-PARTY-NOTICES.txt", "third-party component notices"),
-    ("FFmpeg-Builds-MIT.txt", "licenses/FFmpeg-Builds-MIT.txt", "FFmpeg-Builds build-tooling license"),
+    ("licenses/FFmpeg-LGPL-3.0.txt", "FFmpeg LGPL v3 license text"),
+    ("licenses/FFmpeg-LICENSE.md", "FFmpeg licensing explanation at the pinned revision"),
+    ("licenses/FFmpeg-build.txt", "captured FFmpeg build configuration"),
+    ("licenses/FFmpeg-build-windows.py", "corresponding Windows build recipe"),
+    ("licenses/FFmpeg-THIRD-PARTY-NOTICES.txt", "third-party component notices"),
+    ("licenses/OpenCORE-AMR-LICENSE.txt", "OpenCORE AMR Apache-2.0 license text"),
+    (windows_codec_release.OPENCORE_NOTICE, "OpenCORE AMR upstream attribution"),
+    ("licenses/FFmpeg-SOURCE.txt", "corresponding-source record"),
+    ("licenses/FFmpeg-SOURCE-INVENTORY.json", "codec and corresponding-source inventory"),
 )
 # A release package must never contain model weights. The runtime catalog pin in
 # crates/local-asr/src/catalog.rs is the only authority for a model's provenance;
@@ -261,12 +267,8 @@ def required_sources(spec: PackageSpec) -> list[SourceFile]:
         )
     sources.append(SourceFile(GPL_LICENSE_SOURCE, "LICENSE", "GPL-3.0-only license text"))
     sources.extend(
-        SourceFile(FFMPEG_NOTICE_DIR / name, destination, role)
-        for name, destination, role in FFMPEG_NOTICE_FILES
-    )
-    sources.append(SourceFile(FFMPEG_SOURCE_RECORD, "licenses/FFmpeg-SOURCE.txt", "FFmpeg source record"))
-    sources.append(
-        SourceFile(FFMPEG_SOURCE_INVENTORY, "licenses/FFmpeg-SOURCE-INVENTORY.json", "FFmpeg source inventory")
+        SourceFile(spec.codec.parent / destination, destination, role)
+        for destination, role in FFMPEG_NOTICE_FILES
     )
     return sources
 
@@ -346,7 +348,7 @@ Bundled components
     and crispasr/avx512/ (AVX-512F). A machine that supports neither optimized tier still runs the
     baseline engine, so no package requires AVX2 or AVX-512.
   - utterlane-audio-codec.exe: original Apache-2.0 source in native/audio-codec.
-  - FFmpeg shared libraries ({", ".join(FFMPEG_RUNTIME_DLLS)}): LGPL v3 build. The complete LGPL text is in licenses/FFmpeg-LGPL-3.0.txt. The build configuration, third-party notices, upstream source index and exact SDK checksum are in licenses/FFmpeg-build.txt, licenses/FFmpeg-THIRD-PARTY-NOTICES.txt, licenses/FFmpeg-SOURCE-INVENTORY.json and licenses/FFmpeg-SOURCE.txt.
+  - FFmpeg shared libraries ({", ".join(FFMPEG_RUNTIME_DLLS)}): LGPL v3 or later. OpenCORE AMR (Apache-2.0) is compiled into libavcodec. See licenses/FFmpeg-SOURCE.txt for exact corresponding source, build instructions and the matching license and notice set.
 
 Model weights
   No speech or speaker model is included in this package. The application downloads a model only after an
@@ -392,22 +394,6 @@ License and source
 """
 
 
-def source_record_text(spec: PackageSpec, package_root: Path) -> str:
-    """Append the exact packaged worker and DLL receipts to the committed source record."""
-    template = FFMPEG_SOURCE_RECORD.read_text(encoding="utf-8").rstrip()
-    lines = [
-        template,
-        "",
-        "Packaged binaries",
-        f"  Package version: {spec.version}",
-        f"  Source commit: {spec.source_commit}",
-    ]
-    for name in (CODEC_EXE_NAME, *FFMPEG_RUNTIME_DLLS):
-        path = package_root / name
-        lines.append(f"  {name}: {path.stat().st_size} bytes, SHA-256 {sha256_file(path)}")
-    return "\n".join(lines) + "\n"
-
-
 def build(spec: PackageSpec) -> BuildResult:
     """Preflight, assemble in a temporary sibling, then publish by rename."""
     sources = required_sources(spec)
@@ -425,6 +411,13 @@ def build(spec: PackageSpec) -> BuildResult:
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(item.source, destination)
 
+        # A manifest proves the copied bytes are intact, but only the pin identifies the qualified codec.
+        try:
+            pin = json.loads(windows_codec_release.PIN.read_bytes())
+            windows_codec_release.verify_packaged_codec(pin, temporary)
+        except (OSError, ValueError, KeyError) as error:
+            raise PackagerError(f"codec pin verification failed: {error}") from error
+
         # Defence in depth: the preflight rejected weight destinations, but the
         # assembled tree is what becomes the release. Refuse before any generated
         # file or manifest is written so a rogue input cannot be published.
@@ -438,8 +431,6 @@ def build(spec: PackageSpec) -> BuildResult:
 
         write_utf8(temporary / "NOTICE", notice_text(spec))
         write_utf8(temporary / "README.txt", readme_text(spec))
-        write_utf8(temporary / "licenses" / "FFmpeg-SOURCE.txt", source_record_text(spec, temporary))
-
         entries = []
         total_bytes = 0
         packaged = (path for path in temporary.rglob("*") if path.is_file() and path.name != "manifest.json")
@@ -575,7 +566,7 @@ def parser() -> argparse.ArgumentParser:
         epilog="Preflight checks every runtime file before writing anything; a failed run leaves no package directory.",
     )
     result.add_argument("--exe", type=Path, help="release utterlane.exe to package")
-    result.add_argument("--codec", type=Path, help="utterlane-audio-codec.exe built from native/audio-codec; its four FFmpeg DLLs must be beside it")
+    result.add_argument("--codec", type=Path, help="staged utterlane-audio-codec.exe beside its matching four DLLs and licenses/ directory")
     result.add_argument("--crispasr-dir", type=Path, help="working CrispASR bundle: the generic engine beside its avx2/ and avx512/ engine directories")
     result.add_argument("--version", help="release version, for example 0.30.0")
     result.add_argument("--out", type=Path, help="directory that receives Utterlane-Desktop-<version>-windows-x64")
