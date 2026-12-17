@@ -50,6 +50,20 @@ endif()
 # GGML_NATIVE would re-detect the compiler host and override every tier.
 set(GGML_NATIVE OFF CACHE BOOL "Utterlane: engine variants use a fixed ISA tier" FORCE)
 
+# Pin the Windows CPU-only build configuration shared by the engine and the
+# standalone speaker worker. Desktop Unix and Mobile disable OpenMP, KleidiAI
+# and mel BLAS; GGML_LLAMAFILE matches Mobile and the pinned CrispASR default;
+# no accelerator is enabled by default or by the build host.
+set(GGML_OPENMP OFF CACHE BOOL "Utterlane: Windows engine builds without OpenMP" FORCE)
+set(CMAKE_DISABLE_FIND_PACKAGE_OpenMP TRUE CACHE BOOL "Utterlane: do not discover OpenMP" FORCE)
+set(GGML_BACKEND_DL OFF CACHE BOOL "Utterlane: link the CPU backend without dynamic backend modules" FORCE)
+set(GGML_CPU_KLEIDIAI OFF CACHE BOOL "Utterlane: x64 tiers do not use ARM KleidiAI kernels" FORCE)
+set(GGML_LLAMAFILE ON CACHE BOOL "Utterlane: keep the pinned CrispASR CPU tinyBLAS default" FORCE)
+foreach(_accelerator CUDA VULKAN METAL BLAS HIP SYCL MUSA RPC WEBGPU)
+    set(GGML_${_accelerator} OFF CACHE BOOL "Utterlane: Windows CPU-only engine" FORCE)
+endforeach()
+set(CRISPASR_MEL_BLAS OFF CACHE BOOL "Utterlane: scalar mel fallback like Mobile and Desktop Unix" FORCE)
+
 # The complete set of ggml ISA switches at the pinned ggml revision
 # (ggml/CMakeLists.txt "instruction set specific"). Start from all-off so a
 # tier is the only thing that can enable anything.

@@ -51,7 +51,6 @@ CRISPASR_ENGINE_FILES = (
     "msvcp140.dll",
     "vcruntime140.dll",
     "vcruntime140_1.dll",
-    "vcomp140.dll",
     "utterlane-speech-worker.exe",
     "utterlane-speaker-stream.exe",
 )
