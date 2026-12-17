@@ -544,7 +544,9 @@ impl CrispAsr {
     }
 
     /// A recoverable prefix must not mix text from the resident and CLI routes. An observer sees validated
-    /// native slice pairs from the same decode attempt on both the resident and capability-gated CLI routes.
+    /// native slice pairs from the same decode attempt on the resident route when the negotiated worker
+    /// supports the progress-only PCM request (READY 7), and on capability-gated CLI routes. Older resident
+    /// workers omitting that capability keep plain recognition without receiving the new mode bit.
     pub fn transcribe_import_pcm16(
         &self,
         samples: &[i16],
@@ -575,7 +577,8 @@ impl CrispAsr {
         }
     }
 
-    /// Observe decoded windows without requesting timing or captions; keeps the normal resident/CLI fallback route.
+    /// Observe decoded windows without requesting timing, captions or owned frames; keeps the normal resident/CLI
+    /// fallback route and the negotiated progress-only PCM capability.
     pub(crate) fn transcribe_pcm16_with_progress(
         &self,
         samples: &[i16],

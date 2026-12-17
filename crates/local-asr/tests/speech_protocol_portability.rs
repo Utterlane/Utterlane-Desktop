@@ -3,16 +3,17 @@
 mod speech_protocol;
 
 use speech_protocol::{
-    CAPTION_PROTOCOL_ENV, FULL_TIMING_ENV, OWNERSHIP_PROTOCOL_ENV, PCM_TIMING_ENV, WORD_ENDS_ENV,
+    CAPTION_PROTOCOL_ENV, FULL_TIMING_ENV, OWNERSHIP_PROTOCOL_ENV, PCM_PROGRESS_ENV, PCM_TIMING_ENV, WORD_ENDS_ENV,
 };
 
 // Keep this import contract active when the test is only compiled for another target.
-const _: [&str; 5] = [
+const _: [&str; 6] = [
     CAPTION_PROTOCOL_ENV,
     OWNERSHIP_PROTOCOL_ENV,
     WORD_ENDS_ENV,
     FULL_TIMING_ENV,
     PCM_TIMING_ENV,
+    PCM_PROGRESS_ENV,
 ];
 
 #[test]

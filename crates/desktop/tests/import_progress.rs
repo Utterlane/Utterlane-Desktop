@@ -205,6 +205,106 @@ fn held_open_bounded_wav_window_import_reports_progress_and_preserves_text() {
     assert_eq!(fs::read(&wav).unwrap(), original);
 }
 
+const RESIDENT_CHILD: &str = "UTTERLANE_TEST_M5_RESIDENT_CHILD";
+
+#[test]
+fn resident_dropped_timing_prefix_reports_progress_inside_non_timing_window() {
+    if let Some(root) = env::var_os(RESIDENT_CHILD) {
+        dropped_timing_child(Path::new(&root));
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let bundle = root.path().join("crispasr");
+    fs::create_dir(&bundle).unwrap();
+    let worker = root.path().join(format!("timed-suffix-worker{}", env::consts::EXE_SUFFIX));
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../local-asr/tests/fixtures/timed_suffix_worker.rs");
+    assert!(
+        Command::new("rustc")
+            .current_dir(root.path())
+            .args(["--edition=2024", "-C", "debuginfo=0"])
+            .arg(source)
+            .arg("-o")
+            .arg(&worker)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let engine_name = format!("crispasr{}", env::consts::EXE_SUFFIX);
+    fs::copy(&worker, bundle.join(&engine_name)).unwrap();
+    fs::copy(&worker, bundle.join(format!("utterlane-speech-worker{}", env::consts::EXE_SUFFIX))).unwrap();
+    fs::write(bundle.join(if env::consts::OS == "windows" { "crispasr.dll" } else { "libcrispasr.so" }), b"fixture").unwrap();
+    let runner = root.path().join(format!("import-progress-runner{}", env::consts::EXE_SUFFIX));
+    fs::copy(env::current_exe().unwrap(), &runner).unwrap();
+    let output = Command::new(&runner)
+        .args([
+            "--exact",
+            "resident_dropped_timing_prefix_reports_progress_inside_non_timing_window",
+            "--nocapture",
+        ])
+        .env(RESIDENT_CHILD, root.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "resident child failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn dropped_timing_child(root: &Path) {
+    local_asr::resident::enable();
+    let bundle = root.join("crispasr");
+    let executable = bundle.join(format!("crispasr{}", env::consts::EXE_SUFFIX));
+    let model = root.join("resident-dropped-timing.gguf");
+    fs::write(&model, b"GGUFdroptiming").unwrap();
+    let app = root.join("app");
+    fs::create_dir(&app).unwrap();
+    let wav = root.join("dropped-timing.wav");
+    let mut samples = vec![1000_i16; 32 * 16_000];
+    samples[12 * 16_000..14 * 16_000].fill(0);
+    write_wav(&wav, &samples);
+    let selection = EngineSelection {
+        executable,
+        model: model.clone(),
+        language: None,
+        resources: Default::default(),
+    };
+    let store = JobStore::open(&app).unwrap();
+    let policy = Settings::default().retention_policy();
+    assert!(policy.text.is_some());
+    let job = store.enqueue_file_with_retention(&wav, &selection, policy).unwrap();
+    assert_eq!(job.import_duration, Some(Duration::from_secs(32)));
+    let attempt = ImportAttempt::new(job.import_duration);
+    let jobs = store.with_import_attempt(attempt.clone());
+    let worker = thread::spawn(move || {
+        jobs.run_with_retention(&job.id, &Vocabulary::new(&[]).unwrap(), policy)
+    });
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let audio = attempt.audio_progress();
+        if audio.processed.is_some_and(|processed| processed >= Duration::from_millis(18_500)) {
+            break;
+        }
+        if worker.is_finished() {
+            panic!("resident dropped-timing import returned before intra-window progress: {audio:?}");
+        }
+        assert!(Instant::now() < deadline, "resident dropped-timing progress did not arrive: {audio:?}");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let held = attempt.audio_progress();
+    assert!(!held.decoded, "progress must arrive before the second decode finishes: {held:?}");
+    fs::write(format!("{}.continue", model.display()), b"release").unwrap();
+    let result = worker.join().unwrap().unwrap();
+    assert_eq!(result.raw, "hello hello");
+    let complete = attempt.audio_progress();
+    assert!(complete.decoded);
+    assert_eq!(complete.total, Some(Duration::from_secs(32)));
+    assert_eq!(complete.percent(), Some(100));
+    local_asr::resident::shutdown();
+}
+
 #[test]
 fn malformed_external_progress_lines_leave_import_text_and_final_progress_safe() {
     let root = tempfile::tempdir().unwrap();
