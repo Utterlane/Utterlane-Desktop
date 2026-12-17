@@ -442,6 +442,12 @@ class BuildValidationTests(unittest.TestCase):
             self.assertIsNone(receipt["runs"][-1]["exit_code"])
             run.run_command("fixture-command", [sys.executable, "-c", "print('ok')"], log_name="fixture")
             self.assertIsNone(json.loads(run.receipt.read_text(encoding="utf-8"))["runs"][-1]["exit_code"])
+            run.run_command(
+                "fixture-env", [sys.executable, "-c", "import os; print(os.environ.get('TMP', ''))"],
+                log_name="fixture-env",
+                env={"TMP": "ambient", "TEMP": "ambient", "TMPDIR": "ambient"},
+            )
+            self.assertIn(str(run.target / ".batch-tmp"), (run.logs / "fixture-env.log").read_text(encoding="utf-8"))
             run.finish(status="unresolved", reason="fixture failure")
         receipt = json.loads(run.receipt.read_text(encoding="utf-8"))
         self.assertEqual(receipt["status"], "unresolved")

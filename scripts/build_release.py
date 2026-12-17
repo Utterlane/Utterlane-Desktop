@@ -6,7 +6,9 @@ recipes instead of replacing them: Windows x64 builds use the build-scratch
 Cargo lanes, the native/tiers CMake configuration and the existing Windows
 codec, packaging and verification helpers; Linux and macOS dispatch to the
 existing native Unix build and runtime verification recipes on their matching
-hosts. It never publishes, signs, tags, bumps a version or downloads anything.
+hosts. The Windows x64 path is offline and uses only existing pinned local
+inputs; Unix dispatch preserves the existing recipe's approved acquisition
+behavior. It never installs tools, publishes, signs, tags or bumps a version.
 """
 from __future__ import annotations
 
@@ -767,6 +769,7 @@ class ReleaseRun:
         self.minimum_free = 0
         self.started = now_utc()
         self.peak_budget = self.ctx.peak_bytes
+        self.coordinator_held = False
         self.data: dict[str, Any] = {}
 
     @property
@@ -847,9 +850,25 @@ class ReleaseRun:
         build_scratch.write_json(self.receipt, self.data)
         lane_dir = self.lane_dir
         lane_dir.mkdir(parents=True, exist_ok=True)
+        if self.coordinator_held:
+            self._save_peak(peak)
+        else:
+            with build_scratch.coordinator(self.storage.scratch):
+                self._save_peak(peak)
+
+    def _save_peak(self, peak: int) -> None:
+        peak_file = self.lane_dir / "peak.json"
+        historical = 0
+        if peak_file.is_file():
+            try:
+                historical = int(build_scratch.read_json(peak_file).get("peak_budget_bytes", 0))
+            except (OSError, ValueError, TypeError):
+                historical = 0
+        self.peak_budget = max(self.peak_budget, historical)
+        self.data["peak_budget_bytes"] = max(peak, self.ctx.peak_bytes, self.peak_budget)
         build_scratch.write_json(
-            lane_dir / "peak.json",
-            {"peak_budget_bytes": max(peak, self.ctx.peak_bytes, self.peak_budget)},
+            peak_file,
+            {"peak_budget_bytes": self.data["peak_budget_bytes"]},
         )
 
     def set_step(self, name: str, **fields: Any) -> None:
@@ -866,12 +885,14 @@ class ReleaseRun:
         started = time.monotonic()
         temporary = self.target / ".batch-tmp"
         run_env = dict(os.environ)
-        run_env.update(
-            TMP=str(temporary), TEMP=str(temporary), TMPDIR=str(temporary),
-            CARGO_NET_OFFLINE="true", RUSTUP_AUTO_INSTALL="0", PYTHONDONTWRITEBYTECODE="1",
-        )
         if env:
             run_env.update(env)
+        # Lane overrides come after caller/ambient values so Unix ambient TMPDIR
+        # cannot escape the registered target.
+        run_env.update(
+            TMP=str(temporary), TEMP=str(temporary), TMPDIR=str(temporary),
+            RUSTUP_AUTO_INSTALL="0", PYTHONDONTWRITEBYTECODE="1",
+        )
         with log_path.open("wb") as log:
             process = subprocess.Popen(
                 list(map(str, command)), cwd=cwd or self.ctx.root, env=run_env,
@@ -971,14 +992,16 @@ def stage_windows_crispasr_bundle(ctx: ReleaseContext, run: ReleaseRun, speech_w
     validations: dict[str, Any] = {}
     written_writer = False
     with build_scratch.coordinator(storage.scratch):
-        storage.check_writer()
-        admission = storage.admission(run.lane_dir, run.lane_dir / "peak.json", args)
-        if not admission["admitted"]:
-            raise ReleaseError(f"scratch admission refused before native builds: free {admission['baseline_free_bytes']}, required {admission['required_free_bytes']}")
-        run.peak_budget = max(run.peak_budget, admission["peak_budget_bytes"])
-        build_scratch.write_json(storage.writer, {"receipt": str(run.receipt)})
-        written_writer = True
+        run.coordinator_held = True
         try:
+            storage.check_writer()
+            admission = storage.admission(run.lane_dir, run.lane_dir / "peak.json", args)
+            if not admission["admitted"]:
+                raise ReleaseError(f"scratch admission refused before native builds: free {admission['baseline_free_bytes']}, required {admission['required_free_bytes']}")
+            run.peak_budget = max(run.peak_budget, admission["peak_budget_bytes"])
+            run.data["peak_budget_bytes"] = run.peak_budget
+            build_scratch.write_json(storage.writer, {"receipt": str(run.receipt)})
+            written_writer = True
             # The bundle root is passed directly as package_windows --crispasr-dir;
             # the package destinations add the crispasr/ prefix themselves.
             shape = stage
@@ -1064,6 +1087,7 @@ def stage_windows_crispasr_bundle(ctx: ReleaseContext, run: ReleaseRun, speech_w
         finally:
             if written_writer:
                 storage.writer.unlink(missing_ok=True)
+            run.coordinator_held = False
     run.set_step("stage-crispasr-bundle", stage=str(stage), ggml_cpu_sha256=hashes, validations=validations)
     return {"stage": stage, "hashes": hashes, "validations": validations}
 
@@ -1290,17 +1314,19 @@ def build_unix(ctx: ReleaseContext) -> dict[str, Any]:
         args = SimpleNamespace(peak_bytes=ctx.peak_bytes, reserve_bytes=ctx.reserve_bytes)
         written_writer = False
         with build_scratch.coordinator(storage.scratch):
-            storage.check_writer()
-            admission = storage.admission(run.lane_dir, run.lane_dir / "peak.json", args)
-            if not admission["admitted"]:
-                raise ReleaseError(
-                    f"scratch admission refused before Unix build: free {admission['baseline_free_bytes']}, "
-                    f"required {admission['required_free_bytes']}"
-                )
-            run.peak_budget = max(run.peak_budget, admission["peak_budget_bytes"])
-            build_scratch.write_json(storage.writer, {"receipt": str(run.receipt)})
-            written_writer = True
+            run.coordinator_held = True
             try:
+                storage.check_writer()
+                admission = storage.admission(run.lane_dir, run.lane_dir / "peak.json", args)
+                if not admission["admitted"]:
+                    raise ReleaseError(
+                        f"scratch admission refused before Unix build: free {admission['baseline_free_bytes']}, "
+                        f"required {admission['required_free_bytes']}"
+                    )
+                run.peak_budget = max(run.peak_budget, admission["peak_budget_bytes"])
+                run.data["peak_budget_bytes"] = run.peak_budget
+                build_scratch.write_json(storage.writer, {"receipt": str(run.receipt)})
+                written_writer = True
                 run.run_command(
                     "build-unix-release",
                     [sys.executable, "-B", str(ctx.root / "scripts/build_unix_release.py"),
@@ -1318,6 +1344,7 @@ def build_unix(ctx: ReleaseContext) -> dict[str, Any]:
             finally:
                 if written_writer:
                     storage.writer.unlink(missing_ok=True)
+                run.coordinator_held = False
         missing = [str(path) for path in outputs.values() if not path.is_file()]
         if missing:
             raise ReleaseError(f"Unix release outputs missing after verification: {', '.join(missing)}")
