@@ -32,7 +32,7 @@ fn main() {
         );
         return;
     }
-    if !has("--print-progress") && !matches!(role.as_str(), "noflag" | "swapped" | "import") {
+    if !has("--print-progress") && !matches!(role.as_str(), "noflag" | "swapped" | "import" | "warmupguard") {
         eprintln!("missing --print-progress");
         std::process::exit(42);
     }
@@ -62,6 +62,14 @@ fn main() {
         }
         "swapped" => {
             writeln!(out, "plain swapped transcript").unwrap();
+            out.flush().unwrap();
+        }
+        "warmupguard" => {
+            let calls = model.with_extension("calls");
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&calls).unwrap();
+            writeln!(file, "{}", wav.len()).unwrap();
+            file.flush().unwrap();
+            writeln!(out, "external warmup guard transcript").unwrap();
             out.flush().unwrap();
         }
         "import" => {

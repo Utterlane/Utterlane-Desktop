@@ -36,6 +36,21 @@ fn fixture_wav(root: &Path) -> std::path::PathBuf {
 }
 
 #[test]
+fn external_cli_path_never_emits_a_resident_warm_up_decode() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    let exe = compile_fixture(root);
+    let wav = fixture_wav(root);
+    let model = root.join("warmupguard.gguf");
+    fs::write(&model, b"GGUF").unwrap();
+    let engine = CrispAsr::new(&exe, &model).unwrap();
+    assert!(!engine.has_resident_session(), "external CLI must not create a resident warm-up worker");
+    assert_eq!(engine.transcribe_wav(&wav).unwrap(), "external warmup guard transcript");
+    let calls = fs::read_to_string(model.with_extension("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 1, "one real external decode, no warm-up request");
+}
+
+#[test]
 fn external_cli_progress_is_capability_gated_parsed_and_safe() {
     let root = env::temp_dir().join(format!("utterlane-progress-cli-{}", std::process::id()));
     fs::create_dir(&root).unwrap();

@@ -18,6 +18,11 @@ fn main() {
     let fail = behavior.ends_with(b"fail");
     let legacy = behavior.ends_with(b"legacy");
     let drop_timing = behavior.ends_with(b"droptiming");
+    if behavior.ends_with(b"warmupfail") {
+        writeln!(io::stdout().lock(), "ERROR").expect("write warm-up readiness failure");
+        io::stdout().lock().flush().expect("flush warm-up readiness failure");
+        std::process::exit(1);
+    }
     let marker = PathBuf::from(format!("{}.continue", model.display()));
     let received = PathBuf::from(format!("{}.pcm", model.display()));
     let mut input = io::stdin().lock();

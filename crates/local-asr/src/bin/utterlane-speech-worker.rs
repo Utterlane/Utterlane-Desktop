@@ -1,7 +1,7 @@
 //! CrispASR child process. Runs one request at a time over stdin/stdout, keeping the same model until the parent closes stdin or terminates the worker.
 //!
 //! Request: LE u32 interleaved PCM16 sample count, LE u32 sample rate, LE u16 channels, u8 language byte count, u8 mode, then language bytes and LE i16 samples. Mode bit 0 selects full-source decoding and native progress; bit 1 requests captions and native progress; bit 3 requests optional word timing and native progress for PCM timing windows; with READY 7, bit 4 is a progress-only PCM request without timing, captions or owned frames. With READY 4, bit 2 adds a half-open range (two LE u32 source frame indices) after language and before PCM, streams native progress, and TEXT carries framed word starts and text.
-//! Response: READY 1 at startup (READY 2 when the parent requests caption support through the environment). Each decode emits zero or more PROGRESS lines and CAPTION frames, then a terminal TEXT frame or ERROR line. A CAPTION or TEXT header declares the exact UTF-8 byte length of its payload. A bad/incomplete request ends the process; ERROR after a complete request leaves it synchronized.
+//! Response: After opening the model, the worker runs one one-second silent warm-up decode through the native session, then emits READY 1 at startup (READY 2 when the parent requests caption support through the environment). Each decode emits zero or more PROGRESS lines and CAPTION frames, then a terminal TEXT frame or ERROR line. A CAPTION or TEXT header declares the exact UTF-8 byte length of its payload. A bad/incomplete request ends the process; ERROR after a complete request leaves it synchronized.
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn main() -> std::process::ExitCode {
@@ -194,6 +194,44 @@ mod protocol {
     fn send_error(output: &mut dyn Write) -> io::Result<()> {
         output.write_all(b"ERROR\n")?;
         output.flush()
+    }
+
+    fn warm_up_request() -> Request {
+        let samples = PARAKEET_RATE as usize;
+        Request {
+            rate: PARAKEET_RATE,
+            resampled_count: samples,
+            full: false,
+            full_timing: false,
+            captions: false,
+            pcm_progress: false,
+            language: [0; 4],
+            pcm: vec![0.0; samples],
+            owned: None,
+        }
+    }
+
+    pub(super) fn serve_after_warm_up(
+        input: &mut impl Read,
+        output: &mut (dyn Write + Send),
+        version: u8,
+        mut decode: impl FnMut(Request, &mut DecodeOutput<'_>) -> Result<String, DecodeError>,
+    ) -> io::Result<()> {
+        // Warm the native model once per session before announcing readiness, using the same
+        // decode path as requests and a silent one-second Parakeet window. Discard all result
+        // output so warm-up text, callbacks, progress or captions cannot reach the client.
+        let mut sink = io::sink();
+        let mut discarded = DecodeOutput::new(Output::Direct(&mut sink));
+        if let Err(error) = decode(warm_up_request(), &mut discarded) {
+            send_error(output)?;
+            return Err(match error {
+                DecodeError::Native(error) => {
+                    io::Error::new(error.kind(), format!("CrispASR warm-up failed: {error}"))
+                }
+                DecodeError::Output(error) => error,
+            });
+        }
+        serve(input, output, version, decode)
     }
 
     pub(super) fn serve(
@@ -925,7 +963,9 @@ mod native {
         } else {
             1
         };
-        let result = serve(&mut io::stdin().lock(), &mut output, version, |request, output| {
+        // Warm the model before READY, matching Mobile's one-second silence warm-up. Capture and
+        // the manager's handshake remain independent; the session is opened only once here.
+        let result = serve_after_warm_up(&mut io::stdin().lock(), &mut output, version, |request, output| {
             session.decode(request, output)
         });
         match result {
