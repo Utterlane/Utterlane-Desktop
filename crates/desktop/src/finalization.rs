@@ -575,13 +575,19 @@ impl FinishingProgress {
         }
     }
 
+    /// Enter the speaker worker's final flush phase. The speaker stage is complete for progress
+    /// display, so surfaces show Finishing without an ETA while the backend drains its tail.
+    pub fn finish_live_speakers(&mut self) {
+        if let Some(stage) = &mut self.live_speakers {
+            stage.finish();
+        }
+    }
+
     /// Called when the live worker has ended, so a small scheduling remainder does not keep the
     /// bar below 100 percent after everything else has been published.
     pub fn finish_live(&mut self) {
         self.live_asr.finish();
-        if let Some(stage) = &mut self.live_speakers {
-            stage.finish();
-        }
+        self.finish_live_speakers();
     }
 
     pub fn finish(&mut self) {
