@@ -194,6 +194,7 @@ pub struct CrispAsr {
     threads: Option<u16>,
     processors: Option<u16>,
     live: bool,
+    progress_supported: bool,
     resident: Option<resident::Lease>,
 }
 
@@ -370,6 +371,12 @@ impl CrispAsr {
             let error = match probe_backend(&candidate, &model, &cancellation) {
                 Ok(backend) => {
                     let resident = resident::Lease::for_engine(&candidate, &backend);
+                    // Bundled engines always support the flag. A selected external CrispASR must
+                    // accept --print-progress in the same bounded resolver probe before options
+                    // that may reject unknown flags are passed to a real decode.
+                    let progress_supported =
+                        bundled_executable().as_deref() == Some(candidate.as_path())
+                            || supports_print_progress(&candidate, &model, &cancellation);
                     return Ok(Self {
                         cancellation,
                         executable: candidate,
@@ -380,6 +387,7 @@ impl CrispAsr {
                         live: false,
                         threads: None,
                         processors: None,
+                        progress_supported,
                         resident,
                     });
                 }
@@ -733,7 +741,7 @@ impl CrispAsr {
         } else {
             None
         };
-        let observer = observer.filter(|_| bundled_executable().as_deref() == Some(&self.executable));
+        let observer = observer.filter(|_| self.progress_supported);
         let observe_progress = |sample| {
             if let Some(observer) = observer {
                 observer.progress(sample);
@@ -948,6 +956,19 @@ fn probe_backend(
         .arg(model);
     let (_, diagnostic) = run(probe, Input::None, "model probe", cancellation)?;
     Ok(speech_backend(&diagnostic, model)?.to_owned())
+}
+
+/// Probe whether an external CrispASR accepts `--print-progress` without loading or decoding
+/// audio. A rejection or changed resolver response disables the option for real transcriptions.
+fn supports_print_progress(executable: &Path, model: &Path, cancellation: &Cancellation) -> bool {
+    let mut probe = command(executable);
+    probe
+        .args(["--no-prints", "--dry-run-resolve", "--print-progress", "--model"])
+        .arg(model);
+    match run(probe, Input::None, "progress probe", cancellation) {
+        Ok((_, diagnostic)) => speech_backend(&diagnostic, model).is_ok(),
+        Err(_) => false,
+    }
 }
 
 fn speech_backend<'a>(probe: &'a str, selected: &Path) -> Result<&'a str, AsrError> {

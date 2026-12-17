@@ -931,6 +931,7 @@ mod tests {
             live: false,
             threads: None,
             processors: None,
+            progress_supported: false,
             resident: Some(Lease {
                 state: Arc::new(LeaseState {
                     paths: Paths { worker: root.join("no-worker.exe"), dll: PathBuf::new() },
@@ -970,6 +971,7 @@ mod tests {
             live: false,
             threads: None,
             processors: None,
+            progress_supported: false,
             resident: Some(Lease {
                 state: Arc::new(LeaseState {
                     paths: Paths { worker, dll },
