@@ -147,6 +147,42 @@ mod shutdown_tests {
     }
 
     #[test]
+    fn speaker_only_finishing_plan_arms_and_drops_one_expiry_wake() {
+        use utterlane_desktop::finalization::{FinishingPlan, StagePlan};
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let now = std::time::Instant::now();
+        let plan = || {
+            FinishingPlan::new(100, StagePlan::from_seconds(10.0, 10.0, 2.0))
+                .with_final_speakers(Some(StagePlan::from_seconds(20.0, 0.0, 1.0)))
+        };
+        app.hud_finishing.begin_at(
+            "take-speaker-wake".into(),
+            String::new(),
+            Some(plan()),
+            now - std::time::Duration::from_secs(2),
+        );
+        assert_eq!(app.subscriptions().units(), 5, "healthy speaker estimate arms one expiry wake");
+        let fresh = app.finishing_progress_at(now).unwrap();
+        assert_eq!(fresh.measurement, "≈ 20s left");
+        assert!(!fresh.estimate_unavailable);
+
+        app.hud_finishing.begin_at(
+            "take-speaker-wake".into(),
+            String::new(),
+            Some(plan()),
+            now - std::time::Duration::from_secs(6),
+        );
+        assert_eq!(app.subscriptions().units(), 4, "stale speaker state must not keep a timer alive");
+        let stale = app.finishing_progress_at(now).unwrap();
+        assert!(stale.estimate_unavailable);
+        assert_eq!(stale.measurement, "Estimate unavailable");
+        assert!(stale.fraction.is_some(), "speaker fill survives without the countdown");
+    }
+
+    #[test]
     fn stopped_finishing_plan_keeps_its_delivery_delay_through_the_service_event_path() {
         use utterlane_desktop::finalization::{
             ESTIMATE_STALE_AFTER, FinishingPlan, StagePlan,
@@ -2679,7 +2715,7 @@ impl App {
                 self.hud_finishing.live_drain(&id, progress, at)
             }
             Update::HudSpeechPass { id, event, at } => self.hud_finishing.speech(&id, event, at),
-            Update::HudSpeakerStarted(id) => self.hud_finishing.speaker_started(&id),
+            Update::HudSpeakerStarted(id, at) => self.hud_finishing.speaker_started_at(&id, at),
             Update::HudSpeakerProgress { id, completed, total, at } => {
                 self.hud_finishing.speaker_progress(&id, completed, total, at)
             }

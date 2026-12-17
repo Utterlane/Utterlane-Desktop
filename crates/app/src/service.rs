@@ -326,7 +326,7 @@ pub enum Update {
     #[cfg(any(test, feature = "workspace-ui"))]
     HudSpeechPass { id: String, event: SpeechPassEvent, at: std::time::Instant },
     #[cfg(any(test, feature = "workspace-ui"))]
-    HudSpeakerStarted(String),
+    HudSpeakerStarted(String, std::time::Instant),
     #[cfg(any(test, feature = "workspace-ui"))]
     HudSpeakerProgress { id: String, completed: u64, total: u64, at: std::time::Instant },
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -4020,7 +4020,7 @@ impl Service {
                         }
                         #[cfg(any(test, feature = "workspace-ui"))]
                         if id.starts_with("take-") {
-                            let _ = speaker_ui.send(Update::HudSpeakerStarted(id.clone()));
+                            let _ = speaker_ui.send(Update::HudSpeakerStarted(id.clone(), Instant::now()));
                         }
                         let segments = match request {
                             SpeakerRequest::Automatic { model, live } => store.run_speaker_labels_with_live_progress(&id, &model, &plain, live, speaker_progress, live_speaker_progress),
