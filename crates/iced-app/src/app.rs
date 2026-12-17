@@ -2565,6 +2565,9 @@ impl App {
                 self.hud_finishing.begin(id, caption, plan);
             }
             Update::HudProgress { id, progress, at } => self.hud_finishing.progress(&id, progress, at),
+            Update::HudLiveDrain { id, progress, at } => {
+                self.hud_finishing.live_drain(&id, progress, at)
+            }
             Update::HudSpeechPass { id, event, at } => self.hud_finishing.speech(&id, event, at),
             Update::HudSpeakerStarted(id) => self.hud_finishing.speaker_started(&id),
             Update::HudSpeakerProgress { id, completed, total, at } => {

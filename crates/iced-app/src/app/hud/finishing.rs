@@ -245,6 +245,99 @@ mod tests {
     }
 
     #[test]
+    fn saved_audio_drain_updates_live_stage_without_completing_final_asr() {
+        use utterlane_desktop::finalization::{ESTIMATE_STALE_AFTER, FinishingPlan, StagePlan};
+        let start = Instant::now();
+        let mut finishing = Finishing::default();
+        let plan = FinishingPlan::new(
+            100,
+            StagePlan::from_seconds(60.0, 50.0, 2.0),
+        )
+        .with_final_asr(Some(StagePlan::from_seconds(10.0, 0.0, 2.0)));
+        finishing.begin_at("take-drain".into(), String::new(), Some(plan), start);
+        let drain_at = start + Duration::from_secs(1);
+        finishing.live_drain(
+            "take-drain",
+            local_asr::DecodeProgress {
+                completed: 50 * 100,
+                total: 60 * 100,
+            },
+            drain_at,
+        );
+        let take = finishing.visible(false).unwrap();
+        let fraction = take.fraction_at(drain_at).unwrap();
+        assert!(
+            (fraction - 25.0 / 35.0).abs() < 1e-6,
+            "drain must only move the live stage: {fraction}"
+        );
+        assert_eq!(
+            take.stale_deadline(drain_at),
+            Some(start + ESTIMATE_STALE_AFTER)
+        );
+        assert!(take.estimate_unavailable_at(start + ESTIMATE_STALE_AFTER));
+        assert!(take.fraction_at(start + ESTIMATE_STALE_AFTER).unwrap() < 1.0);
+
+        // Even a full captured-frame drain leaves the final decoder stage pending.
+        let later = start + Duration::from_secs(2);
+        finishing.live_drain(
+            "take-drain",
+            local_asr::DecodeProgress {
+                completed: 60 * 100,
+                total: 60 * 100,
+            },
+            later,
+        );
+        let take = finishing.visible(false).unwrap();
+        assert!(take.fraction_at(later).unwrap() < 1.0);
+        assert_eq!(
+            take.stale_deadline(later),
+            Some(later + ESTIMATE_STALE_AFTER)
+        );
+        assert!(!take.estimate_unavailable_at(later));
+        assert!(take.estimate_unavailable_at(later + ESTIMATE_STALE_AFTER));
+
+        // The actual final replay pass owns the display again with a full-frame ETA.
+        let replay_at = later + Duration::from_secs(6);
+        finishing.speech(
+            "take-drain",
+            SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Started(SavedSpeechPass {
+                    kind: SpeechPassKind::UnsafeJoin,
+                    frames: 60 * 100,
+                    sample_rate: 100,
+                    measured_audio_per_wall: Some(2.0),
+                    reused_suffix_frames: 0,
+                }),
+            },
+            replay_at,
+        );
+        let replay = finishing.visible(false).unwrap();
+        assert_eq!(replay.fraction_at(replay_at), Some(0.0));
+        assert_eq!(replay.measurement_at(replay_at, false), "≈ 30s left");
+        assert_eq!(
+            replay.reason(),
+            Some("Reprocessing audio: live segments could not be joined reliably.")
+        );
+
+        // A plan-less take keeps its existing fallback progress path.
+        let mut planless = Finishing::default();
+        planless.begin_at("take-planless".into(), String::new(), None, start);
+        planless.live_drain(
+            "take-planless",
+            local_asr::DecodeProgress { completed: 1, total: 4 },
+            start,
+        );
+        planless.live_drain(
+            "take-planless",
+            local_asr::DecodeProgress { completed: 2, total: 4 },
+            start + Duration::from_secs(4),
+        );
+        let take = planless.visible(false).unwrap();
+        assert_eq!(take.measurement_at(start + Duration::from_secs(4), false), "≈ 8s left");
+    }
+
+    #[test]
     fn preparation_does_not_expire_speech_estimate_until_decoder_entry() {
         use utterlane_desktop::finalization::ESTIMATE_STALE_AFTER;
         let start = Instant::now();
@@ -583,6 +676,25 @@ impl Finishing {
             return;
         }
         progress.observe_final_asr(sample.completed, sample.total, at);
+    }
+
+    pub(in crate::app) fn live_drain(
+        &mut self,
+        id: &str,
+        sample: local_asr::DecodeProgress,
+        at: Instant,
+    ) {
+        let Some(take) = self.0.as_mut().filter(|take| take.id == id) else {
+            return;
+        };
+        if take.speech.is_some() || take.speaker.is_some() || take.fully_reused {
+            return;
+        }
+        if let Some(progress) = &mut take.progress {
+            progress.observe_live_drain(sample.completed, sample.total, at);
+        } else {
+            take.fallback.progress(sample, at);
+        }
     }
 
     pub(in crate::app) fn speech(&mut self, id: &str, event: SpeechPassEvent, at: Instant) {

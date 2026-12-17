@@ -290,6 +290,18 @@ impl FinishingProgress {
         self.live_asr.observe(completed.as_secs_f64());
     }
 
+    /// Saved-audio drain counts only live-stage coverage. It must not advance or complete the final ASR tail.
+    pub fn observe_live_drain(&mut self, completed_frames: u64, total_frames: u64, at: Instant) {
+        if total_frames == 0 || completed_frames == 0 || completed_frames > total_frames || self.sample_rate == 0 {
+            return;
+        }
+        let before = self.live_asr.completed;
+        self.live_asr.observe(frames_to_seconds(completed_frames, self.sample_rate));
+        if self.live_asr.completed > before {
+            self.last_measurement = Some(at);
+        }
+    }
+
     pub fn measure_live_asr(&mut self, audio: Duration, elapsed: Duration) {
         self.live_asr.rate.observe(audio, elapsed);
     }
