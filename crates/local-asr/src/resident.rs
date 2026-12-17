@@ -1062,6 +1062,54 @@ mod tests {
     }
 
     #[test]
+    fn held_open_import_pcm_progress_reaches_observer_before_text() {
+        let _resident = admission_tests::Resident::enabled();
+        let root = tempfile::tempdir().unwrap();
+        let (engine, model) = timed_worker_engine(root.path(), "progress");
+        let marker = PathBuf::from(format!("{}.continue", model.display()));
+        let samples: Vec<i16> = (0..320).map(|frame| (frame * 17) as i16).collect();
+        let returned = Arc::new(AtomicBool::new(false));
+        let returned_in_observer = returned.clone();
+        let marker_in_observer = marker.clone();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observed = events.clone();
+        let result = engine.transcribe_import_pcm16(
+            &samples,
+            16_000,
+            1,
+            true,
+            Some(&|sample: DecodeProgress| {
+                assert!(
+                    !returned_in_observer.load(Ordering::Acquire),
+                    "import progress must arrive while the PCM decode is held open"
+                );
+                if sample == (DecodeProgress { completed: 1, total: 4 }) {
+                    std::fs::write(&marker_in_observer, b"continue").unwrap();
+                }
+                observed.lock().unwrap().push(sample);
+            }),
+        );
+        returned.store(true, Ordering::Release);
+        let (text, words) = result.unwrap();
+        assert_eq!(text, "hello");
+        assert_eq!(
+            words,
+            Some(vec![crate::TimedWord {
+                start_frame: 0,
+                end_frame: Some(160),
+                text: "hello".into(),
+            }])
+        );
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            [
+                DecodeProgress { completed: 1, total: 4 },
+                DecodeProgress { completed: 2, total: 4 },
+            ]
+        );
+    }
+
+    #[test]
     fn held_open_pcm_timing_progress_reaches_events_before_words_and_resets_on_failure() {
         let _resident = admission_tests::Resident::enabled();
         for (behavior, failure) in [("progress", false), ("fail", true)] {

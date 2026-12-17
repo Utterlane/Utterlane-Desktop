@@ -3,10 +3,11 @@ use super::{
     ImportReference, JobProgress, JobStore, Manifest, MAX_STREAM_WORD_BYTES, MAX_STREAM_WORDS, SpeechInputs,
     ProgressObserver, WavPcm16, inspect_wav, invalid, is_link, is_wav, lock_job, regular_file,
     sync_dir, unix_now,
+    import_progress::window_progress_duration,
 };
 use crate::{live::final_stream, retention::RetentionWindow};
 use local_asr::{
-    AsrError, Cancellation, CrispAsr, SpeakerSegment, TimedWord,
+    AsrError, Cancellation, CrispAsr, DecodeProgress, SpeakerSegment, TimedWord,
     media::{self, MediaCheckpoint, MediaResumeOutcome},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -15,6 +16,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::Mutex,
     time::Duration,
 };
 
@@ -505,15 +507,17 @@ pub(super) fn transcribe(
                 if let Some(attempt) = &store.import_attempt {
                     attempt.reset_audio();
                 }
-                let observe = |event| {
-                    if let Some(progress) = progress
-                        && let local_asr::DecodeEvent::Progress(sample) = event
+                report_decode_start(store, Duration::ZERO);
+                let observe = |event: local_asr::DecodeEvent| {
+                    if let local_asr::DecodeEvent::Progress(sample) = event
+                        && let Some(at) = window_progress_duration(Duration::ZERO, wav.duration(), sample)
                     {
-                        progress(JobProgress::Decoder(sample));
+                        report_duration(store, progress, at);
                     }
                 };
                 let (text, timing) = engine.transcribe_open_wav_with_timing(file.try_clone()?, Some(&observe))
                     .map_err(io::Error::other)?;
+                report_duration(store, progress, wav.duration());
                 let timing = timing.filter(|words| words.len() <= MAX_STREAM_WORDS && text.len() <= MAX_STREAM_WORD_BYTES)
                     .and_then(|words| final_stream::offset_words(words, &text, 0..wav.frames, wav.format.sample_rate, false));
                 let timing = match timing {
@@ -531,13 +535,23 @@ pub(super) fn transcribe(
                 return Ok(Recognition { text, timing });
             }
             file.rewind()?;
-            return match progress {
-                Some(observe) => engine.transcribe_wav_file_with_progress(file, &|sample| {
-                    observe(JobProgress::Decoder(sample))
-                }),
-                None => engine.transcribe_wav_file(file),
+            if progress.is_some() || store.import_attempt.is_some() {
+                let total = wav.as_ref().map(|wav| wav.duration()).unwrap_or_default();
+                report_decode_start(store, Duration::ZERO);
+                let observe = |sample: DecodeProgress| {
+                    if let Some(at) = window_progress_duration(Duration::ZERO, total, sample) {
+                        report_duration(store, progress, at);
+                    }
+                };
+                let result = engine.transcribe_wav_file_with_progress(file, &observe)
+                    .map(Recognition::plain).map_err(io::Error::other);
+                if result.is_ok() && !total.is_zero() {
+                    report_duration(store, progress, total);
+                }
+                return result;
             }
-            .map(Recognition::plain).map_err(io::Error::other);
+            return engine.transcribe_wav_file(file)
+                .map(Recognition::plain).map_err(io::Error::other);
         }
         let engine = store.engine(&manifest.selection, true)?;
         if let Some(retention) = retention
@@ -550,14 +564,16 @@ pub(super) fn transcribe(
             let want_timing = prefix.words.is_some();
             let resume = prefix.checkpoint;
             let mut recognized_suffix = false;
+            let observed = ObservedProgress::new(store, progress);
+            let observe = |time: Duration| observed.observe(time);
             let outcome =
                 engine.transcribe_media_windows(file.try_clone()?, resume, want_timing, |checkpoint, words, timing| {
                     binding.verify(original, &file)?;
                     prefix.commit(checkpoint, words, timing, media::PLAYBACK_PCM_RATE)?;
                     recognized_suffix = true;
-                    report_progress(store, progress, checkpoint.frames, media::PLAYBACK_PCM_RATE);
+                    observed.complete(Duration::from_secs_f64(checkpoint.frames as f64 / f64::from(media::PLAYBACK_PCM_RATE)));
                     Ok(())
-                });
+                }, Some(&observe));
             let fallback = matches!(&outcome, Err(AsrError::Io("Use resident import decoder", error)) if error.kind() == io::ErrorKind::Unsupported);
             let eligible = prefix.eligible()?;
             if !eligible || fallback || matches!(outcome, Ok(MediaResumeOutcome::PrefixMismatch)) {
@@ -567,7 +583,7 @@ pub(super) fn transcribe(
             if !fallback && outcome.map_err(io::Error::other)? == MediaResumeOutcome::Completed && (eligible || resume.is_none()) {
                 if let Some(resume) = resume.filter(|_| !recognized_suffix) {
                     // This includes retries with no suffix; completeness still required a successful codec exit.
-                    report_progress(store, progress, resume.frames, media::PLAYBACK_PCM_RATE);
+                    observed.complete(Duration::from_secs_f64(resume.frames as f64 / f64::from(media::PLAYBACK_PCM_RATE)));
                 }
                 return if prefix.raw.is_empty() {
                     prefix.forget()?;
@@ -592,7 +608,9 @@ pub(super) fn transcribe(
             }
         }
         if progress.is_some() || store.import_attempt.is_some() {
-            engine.transcribe_media_file_with_progress(file, &|time| report_duration(store, progress, time))
+            let observed = ObservedProgress::new(store, progress);
+            let observe = |time: Duration| observed.observe(time);
+            engine.transcribe_media_file_with_progress(file, &observe)
         } else {
             engine.transcribe_media_file(file)
         }
@@ -622,7 +640,10 @@ fn transcribe_wav_timed_memory(
     let mut last: Option<MediaCheckpoint> = None;
     for &end in windows {
         store.cancellation.check()?;
-        bytes.resize((end - start) as usize * frame_bytes, 0);
+        let window_start = start;
+        let start_duration = Duration::from_secs_f64(window_start as f64 / f64::from(rate));
+        let end_duration = Duration::from_secs_f64(end as f64 / f64::from(rate));
+        bytes.resize((end - window_start) as usize * frame_bytes, 0);
         file.read_exact(&mut bytes)?;
         start = end;
         digest.update(&bytes);
@@ -632,7 +653,13 @@ fn transcribe_wav_timed_memory(
         let (text, timing) = if samples.iter().all(|&sample| sample == 0) {
             (String::new(), None)
         } else {
-            match engine.transcribe_import_pcm16(&samples, rate, format.channels, true) {
+            report_decode_start(store, start_duration);
+            let observe = |sample: DecodeProgress| {
+                if let Some(at) = window_progress_duration(start_duration, end_duration, sample) {
+                    report_duration(store, progress, at);
+                }
+            };
+            match engine.transcribe_import_pcm16(&samples, rate, format.channels, true, Some(&observe)) {
                 Ok(result) => result,
                 Err(AsrError::NoTranscript) => (String::new(), None),
                 Err(AsrError::Io("Use resident import decoder", error)) if error.kind() == io::ErrorKind::Unsupported => {
@@ -695,6 +722,8 @@ fn transcribe_media_timed(
     let mut raw = String::new();
     let mut words: Option<Vec<StoredWord>> = Some(Vec::new());
     let mut last: Option<MediaCheckpoint> = None;
+    let observed = ObservedProgress::new(store, progress);
+    let observe = |time: Duration| observed.observe(time);
     let outcome = engine.transcribe_media_windows(file, None, true, |checkpoint, text, timing| {
         let start = last.map_or(0, |previous| previous.frames);
         let adjusted = if words.is_some() && raw.len() + text.len() < MAX_STREAM_WORD_BYTES {
@@ -723,9 +752,9 @@ fn transcribe_media_timed(
         if drop_words {
             words = None;
         }
-        report_duration(store, progress, Duration::from_secs_f64(checkpoint.frames as f64 / f64::from(rate)));
+        observed.complete(Duration::from_secs_f64(checkpoint.frames as f64 / f64::from(rate)));
         Ok(())
-    });
+    }, Some(&observe));
     match outcome {
         Ok(MediaResumeOutcome::Completed) => {
             let last = last.ok_or_else(|| io::Error::other(AsrError::NoTranscript))?;
@@ -864,7 +893,10 @@ fn transcribe_wav_prefix(
     let mut start = 0;
     for &end in windows {
         store.cancellation.check()?;
-        bytes.resize((end - start) as usize * usize::from(format.channels) * 2, 0);
+        let window_start = start;
+        let start_duration = Duration::from_secs_f64(window_start as f64 / f64::from(format.sample_rate));
+        let end_duration = Duration::from_secs_f64(end as f64 / f64::from(format.sample_rate));
+        bytes.resize((end - window_start) as usize * usize::from(format.channels) * 2, 0);
         file.read_exact(&mut bytes)?;
         start = end;
         digest.update(&bytes);
@@ -881,7 +913,19 @@ fn transcribe_wav_prefix(
         let (words, timing) = if samples.iter().all(|&sample| sample == 0) {
             (String::new(), None)
         } else {
-            let result = engine.transcribe_import_pcm16(&samples, format.sample_rate, format.channels, prefix.words.is_some());
+            report_decode_start(store, start_duration);
+            let observe = |sample: DecodeProgress| {
+                if let Some(at) = window_progress_duration(start_duration, end_duration, sample) {
+                    report_duration(store, progress, at);
+                }
+            };
+            let result = engine.transcribe_import_pcm16(
+                &samples,
+                format.sample_rate,
+                format.channels,
+                prefix.words.is_some(),
+                Some(&observe),
+            );
             match result {
                 Ok(result) => result,
                 Err(AsrError::NoTranscript) => (String::new(), None),
@@ -916,12 +960,60 @@ fn report_progress(store: &JobStore, progress: Option<&ProgressObserver>, frames
     report_duration(store, progress, Duration::from_secs_f64(frames as f64 / f64::from(rate)));
 }
 
+fn report_decode_start(store: &JobStore, duration: Duration) {
+    if let Some(attempt) = &store.import_attempt {
+        attempt.report_decode_start(duration);
+    }
+}
+
 fn report_duration(store: &JobStore, progress: Option<&ProgressObserver>, duration: Duration) {
     if let Some(attempt) = &store.import_attempt {
         attempt.report_audio(duration);
     }
     if let Some(observe) = progress {
         observe(JobProgress::MediaProcessed(duration));
+    }
+}
+
+/// Distinguish decoder entry from measured progress for media helpers whose public observer only carries a
+/// cumulative duration. The first callback (or a repeated window boundary) is a start observation; advancing
+/// durations report real progress.
+struct ObservedProgress<'a> {
+    store: &'a JobStore,
+    progress: Option<&'a ProgressObserver>,
+    last: Mutex<Option<Duration>>,
+}
+
+impl<'a> ObservedProgress<'a> {
+    fn new(store: &'a JobStore, progress: Option<&'a ProgressObserver>) -> Self {
+        Self { store, progress, last: Mutex::new(None) }
+    }
+
+    fn observe(&self, duration: Duration) {
+        let is_start = {
+            let mut last = self.last.lock().unwrap_or_else(|error| error.into_inner());
+            match *last {
+                None => { *last = Some(duration); true }
+                Some(previous) if duration > previous => { *last = Some(duration); false }
+                Some(previous) if duration == previous => true,
+                Some(_) => return,
+            }
+        };
+        if is_start {
+            report_decode_start(self.store, duration);
+        } else {
+            report_duration(self.store, self.progress, duration);
+        }
+    }
+
+    fn complete(&self, duration: Duration) {
+        let mut last = self.last.lock().unwrap_or_else(|error| error.into_inner());
+        if last.is_some_and(|previous| duration < previous) {
+            return;
+        }
+        *last = Some(duration);
+        drop(last);
+        report_duration(self.store, self.progress, duration);
     }
 }
 

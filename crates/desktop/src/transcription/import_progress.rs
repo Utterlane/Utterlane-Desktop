@@ -1,4 +1,5 @@
 use crate::finalization::{RateEstimate, estimate_expired, estimate_expiry};
+use local_asr::DecodeProgress;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -190,6 +191,16 @@ impl ImportMeter {
     pub(super) fn snapshot(&self) -> ImportAudioProgress {
         self.audio
     }
+}
+
+pub(super) fn window_progress_duration(start: Duration, end: Duration, sample: DecodeProgress) -> Option<Duration> {
+    if sample.completed == 0 || sample.total == 0 || sample.completed > sample.total || start >= end {
+        return None;
+    }
+    let span = end.checked_sub(start)?;
+    let nanos = span.as_nanos().checked_mul(u128::from(sample.completed))? / u128::from(sample.total);
+    let offset = Duration::from_nanos(u64::try_from(nanos).ok()?);
+    start.checked_add(offset).filter(|at| *at <= end)
 }
 
 fn wall_time(audio: Duration, rate: RateEstimate) -> Option<Duration> {
@@ -474,5 +485,28 @@ mod tests {
         assert_eq!(import_queue_eta_at(stale + seconds(1), &[first.snapshot(), second.snapshot()], []), None);
         second.finish();
         assert_eq!(import_queue_eta_at(stale + seconds(1), &[first.snapshot(), second.snapshot()], []), None);
+    }
+
+    #[test]
+    fn window_slice_pairs_normalize_to_the_window_duration() {
+        let start = seconds(0);
+        let end = seconds(12);
+        assert_eq!(
+            window_progress_duration(start, end, DecodeProgress { completed: 1, total: 4 }),
+            Some(seconds(3))
+        );
+        assert_eq!(
+            window_progress_duration(start, end, DecodeProgress { completed: 4, total: 4 }),
+            Some(seconds(12))
+        );
+        for invalid in [
+            DecodeProgress { completed: 0, total: 4 },
+            DecodeProgress { completed: 5, total: 4 },
+            DecodeProgress { completed: 1, total: 0 },
+        ] {
+            assert_eq!(window_progress_duration(start, end, invalid), None);
+        }
+        assert_eq!(window_progress_duration(end, end, DecodeProgress { completed: 1, total: 4 }), None);
+        assert_eq!(window_progress_duration(end, start, DecodeProgress { completed: 1, total: 4 }), None);
     }
 }

@@ -129,6 +129,10 @@ impl ImportAttempt {
         self.update_audio(|audio| audio.set_total(total));
     }
 
+    pub(super) fn report_decode_start(&self, processed: Duration) {
+        self.update_audio(|audio| audio.start_decode(processed, Instant::now()));
+    }
+
     pub(super) fn report_audio(&self, duration: Duration) {
         self.update_audio(|audio| audio.observe(duration, Instant::now()));
     }
