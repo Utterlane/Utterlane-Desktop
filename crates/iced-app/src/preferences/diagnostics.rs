@@ -108,13 +108,15 @@ impl FinalizationPlanTrace {
         (self.total_frames > 0
             && self.sample_rate > 0
             && self.sample_rate == pass.sample_rate
-            && pass.frames <= self.total_frames)
+            && pass.frames <= self.total_frames
+            && pass.frames.saturating_add(pass.reused_suffix_frames) <= self.total_frames)
             .then(|| {
-                let cut_frame = self.total_frames - pass.frames;
+                let reused_frames = self.total_frames - pass.frames;
                 FinalizationReuse {
-                    cut_frame,
-                    reused_frames: cut_frame,
+                    cut_frame: reused_frames - pass.reused_suffix_frames,
+                    reused_frames,
                     tail_frames: pass.frames,
+                    reused_suffix_frames: pass.reused_suffix_frames,
                     sample_rate: pass.sample_rate,
                 }
             })
@@ -125,6 +127,7 @@ impl FinalizationPlanTrace {
             cut_frame: self.total_frames,
             reused_frames: self.total_frames,
             tail_frames: 0,
+            reused_suffix_frames: 0,
             sample_rate: self.sample_rate,
         }
     }
@@ -149,6 +152,7 @@ struct FinalizationReuse {
     cut_frame: u64,
     reused_frames: u64,
     tail_frames: u64,
+    reused_suffix_frames: u64,
     sample_rate: u32,
 }
 
@@ -253,6 +257,7 @@ impl FinalizationTrace {
                         cut_frame: 0,
                         reused_frames: 0,
                         tail_frames: pass.frames,
+                        reused_suffix_frames: 0,
                         sample_rate: pass.sample_rate,
                     }),
                     (None, _) => TraceReuse::Plan,
@@ -263,7 +268,17 @@ impl FinalizationTrace {
                 );
                 let reused_text = reused.map_or_else(
                     || "reused unavailable".into(),
-                    |(frames, seconds)| format!("reused {frames} frames ({seconds:.3}s)"),
+                    |(frames, seconds)| {
+                        if pass.reused_suffix_frames > 0 {
+                            format!(
+                                "reused {frames} frames ({seconds:.3}s), preserved suffix {} frames ({:.3}s)",
+                                pass.reused_suffix_frames,
+                                pass_seconds(pass.reused_suffix_frames, pass.sample_rate),
+                            )
+                        } else {
+                            format!("reused {frames} frames ({seconds:.3}s)")
+                        }
+                    },
                 );
                 let kind = match pass.kind {
                     SpeechPassKind::Remainder => "remainder",
@@ -397,14 +412,25 @@ impl FinalizationTrace {
                 .and_then(|attempt| attempt.last_effective)
         });
         let speech = match self.reuse {
-            TraceReuse::Observed(actual) => format!(
-                "reused {:.3}s ({} frames), cut frame {}, tail {:.3}s ({} frames)",
-                actual.seconds(actual.reused_frames),
-                actual.reused_frames,
-                actual.cut_frame,
-                actual.seconds(actual.tail_frames),
-                actual.tail_frames,
-            ),
+            TraceReuse::Observed(actual) => {
+                let suffix = if actual.reused_suffix_frames > 0 {
+                    format!(
+                        ", preserved suffix {:.3}s ({} frames)",
+                        actual.seconds(actual.reused_suffix_frames),
+                        actual.reused_suffix_frames,
+                    )
+                } else {
+                    String::new()
+                };
+                format!(
+                    "reused {:.3}s ({} frames), cut frame {}, tail {:.3}s ({} frames){suffix}",
+                    actual.seconds(actual.reused_frames),
+                    actual.reused_frames,
+                    actual.cut_frame,
+                    actual.seconds(actual.tail_frames),
+                    actual.tail_frames,
+                )
+            }
             TraceReuse::Unavailable => {
                 "reused unavailable, cut frame unavailable, tail unavailable".into()
             }
@@ -957,6 +983,7 @@ mod tests {
                     frames: 700,
                     sample_rate: 100,
                     measured_audio_per_wall: Some(2.0),
+                    reused_suffix_frames: 0,
                 }),
             },
             at: start,
@@ -1025,6 +1052,7 @@ mod tests {
                     frames: 700,
                     sample_rate: 100,
                     measured_audio_per_wall: Some(2.0),
+                    reused_suffix_frames: 0,
                 }),
             },
             at: start + Duration::from_secs(2),
@@ -1046,6 +1074,7 @@ mod tests {
                     frames: 1_000,
                     sample_rate: 100,
                     measured_audio_per_wall: Some(2.0),
+                    reused_suffix_frames: 0,
                 }),
             },
             at: start + Duration::from_secs(4),
@@ -1082,6 +1111,7 @@ mod tests {
                     frames: 1_000,
                     sample_rate: 100,
                     measured_audio_per_wall: None,
+                    reused_suffix_frames: 0,
                 }),
             },
             at: start,
@@ -1131,6 +1161,7 @@ mod tests {
                     frames: 640,
                     sample_rate: 100,
                     measured_audio_per_wall: Some(2.0),
+                    reused_suffix_frames: 0,
                 }),
             },
             at: start,
@@ -1162,6 +1193,7 @@ mod tests {
                     frames: 1_000,
                     sample_rate: 100,
                     measured_audio_per_wall: Some(2.0),
+                    reused_suffix_frames: 0,
                 }),
             },
             at: start,
@@ -1218,6 +1250,7 @@ mod tests {
                     frames: 640,
                     sample_rate: 100,
                     measured_audio_per_wall: Some(2.0),
+                    reused_suffix_frames: 0,
                 }),
             },
             at: start,
@@ -1230,6 +1263,139 @@ mod tests {
         assert!(report.contains(
             "Finalization finished: passes 1, progress updates 0, effective unavailable audio-s/wall-s, reused unavailable, cut frame unavailable, tail unavailable"
         ), "{report}");
+        assert!(!report.contains("private") && !report.contains("take-"));
+    }
+
+    #[test]
+    fn finalization_trace_attributes_resumed_prefix_and_preserved_suffix_separately() {
+        use std::time::Instant;
+        use utterlane_desktop::finalization::{
+            FinishingPlan, SavedSpeechPass, SpeechPassEvent, SpeechPassKind, SpeechPassUpdate,
+            StagePlan,
+        };
+        let start = Instant::now();
+        let id = "take-seam-repair".to_owned();
+        let mut log = SessionLog::default();
+        log.observe(&Update::HudFinishing {
+            id: id.clone(),
+            caption: "private seam caption".into(),
+            plan: Some(
+                FinishingPlan::new(100, StagePlan::from_frames(2_000, 1_500, 100, 2.0))
+                    .with_final_asr(Some(StagePlan::from_frames(500, 0, 100, 2.0))),
+            ),
+        });
+        log.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Started(SavedSpeechPass {
+                    kind: SpeechPassKind::Remainder,
+                    frames: 500,
+                    sample_rate: 100,
+                    measured_audio_per_wall: Some(2.0),
+                    reused_suffix_frames: 700,
+                }),
+            },
+            at: start,
+        });
+        log.observe(&Update::HudFinished(id));
+        let report = log.report();
+        assert!(report.contains(
+            "Finalization attempt 1 started: remainder, input 500 frames (5.000s), resume frame 800, reused 1500 frames (15.000s), preserved suffix 700 frames (7.000s), seed 2.00 audio-s/wall-s"
+        ), "{report}");
+        assert!(report.contains(
+            "Finalization finished: passes 1, progress updates 0, effective unavailable audio-s/wall-s, reused 15.000s (1500 frames), cut frame 800, tail 5.000s (500 frames), preserved suffix 7.000s (700 frames)"
+        ), "{report}");
+        assert!(!report.contains("private") && !report.contains("take-"));
+    }
+
+    #[test]
+    fn finalization_trace_keeps_suffix_on_repair_reset_then_reports_the_full_fallback() {
+        use std::time::{Duration, Instant};
+        use utterlane_desktop::finalization::{
+            FinishingPlan, SavedSpeechPass, SpeechPassEvent, SpeechPassKind, SpeechPassUpdate,
+            StagePlan,
+        };
+        let start = Instant::now();
+        let id = "take-seam-reset".to_owned();
+        let mut log = SessionLog::default();
+        log.observe(&Update::HudFinishing {
+            id: id.clone(),
+            caption: "private reset caption".into(),
+            plan: Some(
+                FinishingPlan::new(100, StagePlan::from_frames(2_000, 1_500, 100, 2.0))
+                    .with_final_asr(Some(StagePlan::from_frames(500, 0, 100, 2.0))),
+            ),
+        });
+        log.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Started(SavedSpeechPass {
+                    kind: SpeechPassKind::Remainder,
+                    frames: 500,
+                    sample_rate: 100,
+                    measured_audio_per_wall: Some(2.0),
+                    reused_suffix_frames: 700,
+                }),
+            },
+            at: start,
+        });
+        log.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Decoder { completed: 125, total: 500 },
+            },
+            at: start + Duration::from_secs(1),
+        });
+        log.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 2,
+                update: SpeechPassUpdate::Started(SavedSpeechPass {
+                    kind: SpeechPassKind::Remainder,
+                    frames: 500,
+                    sample_rate: 100,
+                    measured_audio_per_wall: Some(2.0),
+                    reused_suffix_frames: 700,
+                }),
+            },
+            at: start + Duration::from_secs(2),
+        });
+        log.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 3,
+                update: SpeechPassUpdate::Started(SavedSpeechPass {
+                    kind: SpeechPassKind::RemainderFailed,
+                    frames: 2_000,
+                    sample_rate: 100,
+                    measured_audio_per_wall: Some(2.0),
+                    reused_suffix_frames: 0,
+                }),
+            },
+            at: start + Duration::from_secs(3),
+        });
+        log.observe(&Update::HudFinished(id));
+        let report = log.report();
+        assert!(report.contains(
+            "Finalization attempt 2 started: remainder, input 500 frames (5.000s), resume frame 800, reused 1500 frames (15.000s), preserved suffix 700 frames (7.000s), seed 2.00 audio-s/wall-s"
+        ), "{report}");
+        assert!(!report.contains(
+            "Finalization attempt 2 started: remainder, input 500 frames (5.000s), resume frame 1500"
+        ), "{report}");
+        assert!(report.contains(
+            "Finalization attempt 3 started: remainder-failed, input 2000 frames (20.000s), resume frame 0, reused 0 frames (0.000s), seed 2.00 audio-s/wall-s"
+        ), "{report}");
+        let finished = report.lines().find(|line| line.contains("Finalization finished:"))
+            .expect("finish trace line");
+        assert!(finished.contains("passes 3"), "{finished}");
+        assert!(
+            finished.contains("reused 0.000s (0 frames), cut frame 0, tail 20.000s (2000 frames)"),
+            "{finished}"
+        );
+        assert!(!finished.contains("preserved suffix"), "{finished}");
         assert!(!report.contains("private") && !report.contains("take-"));
     }
 

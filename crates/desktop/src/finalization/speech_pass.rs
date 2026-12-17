@@ -92,6 +92,8 @@ pub struct SavedSpeechPass {
     pub frames: u64,
     pub sample_rate: u32,
     pub measured_audio_per_wall: Option<f64>,
+    /// Frames after the decoded region already proven reusable (a preserved committed suffix). Zero for ordinary prefix-only remainder work.
+    pub reused_suffix_frames: u64,
 }
 
 /// Attempts are local to one take's job. The start event carries the new measurement origin and its presentation in one update.
@@ -232,6 +234,7 @@ mod tests {
             frames,
             sample_rate: 100,
             measured_audio_per_wall: rate,
+            reused_suffix_frames: 0,
         }
     }
 
@@ -303,6 +306,7 @@ mod tests {
                 frames: 1_000,
                 sample_rate: 100,
                 measured_audio_per_wall: Some(2.0),
+                reused_suffix_frames: 0,
             },
             start,
         );
@@ -371,6 +375,7 @@ mod tests {
                 frames: 1_000,
                 sample_rate: 100,
                 measured_audio_per_wall: None,
+                reused_suffix_frames: 0,
             },
             replay,
         );

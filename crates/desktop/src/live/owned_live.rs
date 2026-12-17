@@ -403,6 +403,7 @@ fn recognize_windows(
             if independently_quiet {
                 // The worker has sent this checkpoint. Stop also requires the writer to have committed it and the sealed source to prove the same boundary.
                 monitor.0.quiet_prefix.store(boundary, Ordering::Relaxed);
+                monitor.record_safe_seam(boundary);
             }
             send_words(&mut speakers, words, boundary);
             checkpointed = true;

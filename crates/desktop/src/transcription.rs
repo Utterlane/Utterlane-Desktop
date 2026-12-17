@@ -1400,34 +1400,56 @@ impl JobStore {
                 let format = summary.format;
                 let mut failed_remainder = false;
                 if let Some(prefix) = verified.as_mut().filter(|prefix| !prefix.tail.is_empty()) {
-                    let frames = prefix.tail.len() as u64 / u64::from(format.channels);
+                    let frames = if prefix.tail_frames > 0 {
+                        prefix.tail_frames
+                    } else {
+                        prefix.tail.len() as u64 / u64::from(format.channels)
+                    };
+                    let timed_repair = matched_proof.is_some_and(|proof| proof.is_timed_prefix());
+                    let reused_suffix_frames = prefix.suffix_frames;
                     if let Some(live) = live_progress {
-                        live.start(SpeechPassKind::Remainder, frames, format.sample_rate);
+                        live.start_with_reused_suffix(
+                            SpeechPassKind::Remainder,
+                            frames,
+                            format.sample_rate,
+                            reused_suffix_frames,
+                        );
                     }
                     let decoder = self.engine(&manifest.selection, false)?;
                     let decoded = if let Some(proof) = matched_proof.filter(|proof| proof.is_timed_prefix()) {
-                        prefix.decode_timed_tail(summary.format.sample_rate, |pcm| {
-                            let observe_timed = |event| {
-                                live_progress::forward_timed_event(
-                                    event,
-                                    live_progress,
-                                    progress,
-                                    frames,
-                                    format.sample_rate,
-                                )
-                            };
-                            let words = decoder.transcribe_timed_pcm16_with_events(
-                                pcm,
-                                summary.format.sample_rate,
-                                summary.format.channels,
-                                &observe_timed,
-                            )
-                            .map_err(io::Error::other)?;
-                            if !proof.matches(&self.root, take_id, &manifest.selection) {
-                                return Err(invalid("The timed recognition inputs changed while decoding the suffix."));
+                        let publish = |text: &str| {
+                            if let Some(observe) = progress {
+                                observe(JobProgress::Caption(text.to_owned()));
                             }
-                            Ok(words)
-                        })
+                        };
+                        prefix.decode_repair(
+                            summary.format.sample_rate,
+                            |pcm, window| {
+                                let observe_timed = |event| {
+                                    live_progress::forward_repair_event(
+                                        event,
+                                        live_progress,
+                                        progress,
+                                        window,
+                                        frames,
+                                        format.sample_rate,
+                                        reused_suffix_frames,
+                                    )
+                                };
+                                let words = decoder.transcribe_timed_pcm16_with_events(
+                                    pcm,
+                                    summary.format.sample_rate,
+                                    summary.format.channels,
+                                    &observe_timed,
+                                )
+                                .map_err(io::Error::other)?;
+                                if !proof.matches(&self.root, take_id, &manifest.selection) {
+                                    return Err(invalid("The timed recognition inputs changed while decoding the suffix."));
+                                }
+                                Ok(words)
+                            },
+                            publish,
+                        )
                     } else {
                         match (progress, live_progress) {
                             (None, None) => decoder.transcribe_pcm16(&prefix.tail, format.sample_rate, format.channels),
@@ -1452,11 +1474,14 @@ impl JobStore {
                     };
                     match decoded {
                         Ok(tail) => {
-                            if let Some(observe) = progress {
-                                observe(JobProgress::Caption(tail.trim().to_owned()));
+                            let tail = tail.trim();
+                            if !prefix.text.is_empty() && !tail.is_empty() {
+                                prefix.text.push(' ');
                             }
-                            prefix.text.push(' ');
-                            prefix.text.push_str(tail.trim());
+                            prefix.text.push_str(tail);
+                            if !timed_repair && let Some(observe) = progress {
+                                observe(JobProgress::Caption(prefix.text.clone()));
+                            }
                         }
                         Err(_) => {
                             // A short boundary can need more context, and PCM-only limits do not apply to full-file recognition.
