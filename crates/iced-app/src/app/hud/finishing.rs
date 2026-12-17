@@ -68,20 +68,20 @@ mod tests {
         let fresh = expired + Duration::from_secs(3);
         finishing.progress(
             "take-stale",
-            local_asr::DecodeProgress { completed: 100, total: 100 },
+            local_asr::DecodeProgress { completed: 50, total: 100 },
             fresh,
         );
         let recovered = finishing.visible(false).unwrap();
         assert!(!recovered.estimate_unavailable_at(fresh));
-        assert_eq!(recovered.measurement_at(fresh, false), "≈ 3s left");
-        assert_eq!(recovered.display_at(fresh).measurement, "≈ 3s left");
+        assert_eq!(recovered.measurement_at(fresh, false), "≈ 2s left");
+        assert_eq!(recovered.display_at(fresh).measurement, "≈ 2s left");
         assert_eq!(
             recovered.stale_deadline(fresh),
             Some(fresh + ESTIMATE_STALE_AFTER)
         );
         assert_eq!(
             recovered.measurement_at(fresh + ESTIMATE_STALE_AFTER - Duration::from_nanos(1), false),
-            "≈ 3s left"
+            "≈ 2s left"
         );
         assert_eq!(
             recovered.measurement_at(fresh + ESTIMATE_STALE_AFTER, false),
@@ -638,6 +638,119 @@ mod tests {
         finishing.speech("take-2", replay, now);
         assert!(finishing.visible(false).is_none());
     }
+
+    #[test]
+    fn streamed_fallback_preparation_is_untimed_until_real_decoder_entry() {
+        use utterlane_desktop::finalization::ESTIMATE_STALE_AFTER;
+        let start = Instant::now();
+        let mut finishing = Finishing::default();
+        finishing.begin_at("take-stream-fallback".into(), String::new(), None, start);
+        let pass = |attempt, frames| SpeechPassEvent {
+            attempt,
+            update: SpeechPassUpdate::Started(SavedSpeechPass {
+                kind: SpeechPassKind::UnsafeJoin,
+                frames,
+                sample_rate: 100,
+                measured_audio_per_wall: Some(2.0),
+                reused_suffix_frames: 0,
+            }),
+        };
+        finishing.speech("take-stream-fallback", pass(1, 1_000), start);
+        finishing.speech(
+            "take-stream-fallback",
+            SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Active,
+            },
+            start,
+        );
+        // The abandoned streamed attempt restarts as preparing work; its origin is untimed.
+        finishing.speech(
+            "take-stream-fallback",
+            pass(2, 1_000),
+            start + Duration::from_secs(1),
+        );
+        let preparing = start + Duration::from_secs(8);
+        let take = finishing.visible(false).unwrap();
+        assert!(!take.estimate_unavailable_at(preparing));
+        assert_eq!(take.stale_deadline(preparing), None);
+        assert_eq!(take.fraction_at(preparing), Some(0.0));
+        assert_eq!(take.measurement_at(preparing, false), "≈ 5s left");
+
+        // The real WAV fallback decoder entry arms the inclusive five-second expiry.
+        finishing.speech(
+            "take-stream-fallback",
+            SpeechPassEvent {
+                attempt: 2,
+                update: SpeechPassUpdate::Active,
+            },
+            preparing,
+        );
+        let expired = preparing + ESTIMATE_STALE_AFTER;
+        let take = finishing.visible(false).unwrap();
+        assert_eq!(take.stale_deadline(preparing), Some(expired));
+        assert!(!take.estimate_unavailable_at(expired - Duration::from_nanos(1)));
+        assert!(take.estimate_unavailable_at(expired));
+        assert_eq!(take.measurement_at(expired, false), "Estimate unavailable");
+        assert_eq!(take.fraction_at(expired), Some(0.0));
+    }
+
+    #[test]
+    fn strategy_change_replaces_the_plan_tail_with_the_actual_speech_pass_span() {
+        use utterlane_desktop::finalization::{FinishingPlan, StagePlan};
+        let start = Instant::now();
+        let mut finishing = Finishing::default();
+        finishing.begin_at(
+            "take-strategy".into(),
+            String::new(),
+            Some(
+                FinishingPlan::new(100, StagePlan::from_seconds(60.0, 60.0, 2.0))
+                    .with_final_asr(Some(StagePlan::from_seconds(10.0, 0.0, 2.0))),
+            ),
+            start,
+        );
+        let planned = finishing.visible(false).unwrap();
+        assert_eq!(planned.measurement_at(start, false), "≈ 5s left");
+        let pass = SpeechPassEvent {
+            attempt: 1,
+            update: SpeechPassUpdate::Started(SavedSpeechPass {
+                kind: SpeechPassKind::UnsafeJoin,
+                frames: 6_000,
+                sample_rate: 100,
+                measured_audio_per_wall: Some(2.0),
+                reused_suffix_frames: 0,
+            }),
+        };
+        finishing.speech("take-strategy", pass, start);
+        let take = finishing.visible(false).unwrap();
+        assert_eq!(take.fraction_at(start), Some(0.0));
+        assert_eq!(take.measurement_at(start, false), "≈ 30s left");
+        let plan = take.progress.as_ref().unwrap().projection();
+        assert_eq!(plan.remaining, Duration::from_secs(30));
+        assert!((plan.fraction - 0.5).abs() < 0.001, "{plan:?}");
+    }
+
+    #[test]
+    fn empty_plan_shows_time_unavailable_without_pending_or_finishing() {
+        use utterlane_desktop::finalization::{FinishingPlan, StagePlan};
+        let start = Instant::now();
+        let mut finishing = Finishing::default();
+        finishing.begin_at(
+            "take-empty".into(),
+            String::new(),
+            Some(
+                FinishingPlan::new(100, StagePlan::from_seconds(0.0, 0.0, 1.0))
+                    .with_final_asr(Some(StagePlan::from_seconds(0.0, 0.0, 1.0))),
+            ),
+            start,
+        );
+        let take = finishing.visible(false).unwrap();
+        assert_eq!(take.fraction_at(start), None);
+        assert_eq!(take.measurement_at(start, false), "Time unavailable");
+        assert_eq!(take.display_at(start).fraction, None);
+        assert!(!take.estimate_unavailable_at(start + Duration::from_secs(600)));
+        assert_eq!(take.stale_deadline(start + Duration::from_secs(600)), None);
+    }
 }
 
 #[derive(Default)]
@@ -705,6 +818,7 @@ impl Finishing {
         plan: Option<FinishingPlan>,
         at: Instant,
     ) {
+        let at = at.min(Instant::now());
         self.0 = Some(Take {
             id,
             caption,
@@ -734,7 +848,7 @@ impl Finishing {
             return;
         };
         if sample == local_asr::DecodeProgress::RESET {
-            // The plan already holds the full-source weight. Reset only the completed share and start a fresh measurement origin.
+            // Preserve a same-total retry's planned span; a replacement total arrives with its own stage update.
             progress.reset_final_asr_at(0, at);
             return;
         }
@@ -750,7 +864,8 @@ impl Finishing {
         if sample.completed == 0 || sample.total == 0 || sample.completed > sample.total {
             return;
         }
-        progress.observe_final_asr(sample.completed, sample.total, at);
+        // Decoder progress can be native slices or mapped source frames; both describe a share.
+        progress.observe_final_asr_fraction(sample.completed, sample.total, at);
     }
 
     pub(in crate::app) fn live_drain(
@@ -784,6 +899,16 @@ impl Finishing {
             SpeechPassUpdate::Started(pass)
                 if event.attempt > take.speech.as_ref().map_or(0, |(attempt, _)| *attempt) =>
             {
+                if let Some(progress) = &mut take.progress {
+                    // The saved-audio pass is the actual remaining decoder stage: live work has
+                    // ended and the new pass span replaces (never adds to) the planned tail.
+                    progress.finish_live();
+                    progress.replace_final_asr_with_rate(
+                        pass.frames,
+                        at,
+                        pass.measured_audio_per_wall,
+                    );
+                }
                 take.speech = Some((event.attempt, SpeechPassProgress::new(pass)));
             }
             SpeechPassUpdate::Active => {
@@ -1057,7 +1182,9 @@ impl Take {
         } else {
             self.progress
                 .as_ref()
-                .map(|progress| progress.projection().fraction)
+                .and_then(|progress| {
+                    (!progress.is_empty()).then(|| progress.projection().fraction)
+                })
                 .or_else(|| self.fallback.fraction())
         }
     }

@@ -951,16 +951,15 @@ impl canvas::Program<Message> for App {
                     frame.translate(Vector::new(meter_x, 0.));
                     if state.finishing {
                         draw_progress(frame, state, shared, 0., meter_width, bar, blue, zoom);
-                        let status = match (state.fraction, state.eta) {
-                            (Some(1.0), _) => "Finishing…".into(),
-                            (_, Some(seconds)) if !state.estimate_unavailable => {
-                                format!("≈{seconds}s left")
+                        let status = if state.estimate_unavailable {
+                            "Estimate unavailable".into()
+                        } else {
+                            match (state.fraction, state.eta) {
+                                (Some(1.0), _) => "Finishing…".into(),
+                                (_, Some(seconds)) => format!("≈{seconds}s left"),
+                                (Some(_), None) => "Estimating…".into(),
+                                _ => "Time unavailable".into(),
                             }
-                            (Some(_), None) if state.estimate_unavailable => {
-                                "Estimate unavailable".into()
-                            }
-                            (Some(_), None) => "Estimating…".into(),
-                            _ => "Time unavailable".into(),
                         };
                         label(frame, &status, 3. * zoom, y, ink);
                     } else {

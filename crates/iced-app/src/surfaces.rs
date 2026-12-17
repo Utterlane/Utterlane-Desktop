@@ -354,18 +354,21 @@ mod button_tests {
 
     #[test]
     fn stale_finishing_card_presents_estimate_unavailable_with_the_measured_percentage() {
-        let card = finishing_progress_card(crate::app::hud::FinishingDisplay {
-            fraction: Some(0.47),
-            title: "Transcribing",
-            reason: None,
-            replay: false,
-            measurement: "Estimate unavailable".into(),
-            estimate_unavailable: true,
-        });
-        let words = surface_words(card);
-        assert!(words.iter().any(|word| word == "Estimate unavailable"), "{words:?}");
-        assert!(words.iter().any(|word| word == "47%"), "{words:?}");
-        assert!(words.iter().all(|word| !word.starts_with('≈') && word != "No ETA"), "{words:?}");
+        for (fraction, percentage) in [(0.47, "47%"), (1.0, "100%")] {
+            let card = finishing_progress_card(crate::app::hud::FinishingDisplay {
+                fraction: Some(fraction),
+                title: "Transcribing",
+                reason: None,
+                replay: false,
+                measurement: "Estimate unavailable".into(),
+                estimate_unavailable: true,
+            });
+            let words = surface_words(card);
+            assert!(words.iter().any(|word| word == "Estimate unavailable"), "{words:?}");
+            assert!(words.iter().any(|word| word == percentage), "{words:?}");
+            assert!(words.iter().all(|word| !word.starts_with('≈') && word != "No ETA"), "{words:?}");
+            assert!(words.iter().all(|word| word != "Finishing…"), "{words:?}");
+        }
     }
 
     /// The workspace progress card must paint the measured fill and readable labels in both

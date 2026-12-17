@@ -318,7 +318,7 @@ pub enum Update {
     #[cfg(any(test, feature = "workspace-ui"))]
     HudSpeakerCaption(Option<String>),
     #[cfg(any(test, feature = "workspace-ui"))]
-    HudFinishing { id: String, caption: String, plan: Option<FinishingPlan> },
+    HudFinishing { id: String, caption: String, plan: Option<FinishingPlan>, at: std::time::Instant },
     #[cfg(any(test, feature = "workspace-ui"))]
     HudProgress { id: String, progress: local_asr::DecodeProgress, at: std::time::Instant },
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -3292,12 +3292,11 @@ impl Service {
                     SpeakerRequest::Automatic { live: Some(live), .. } => Some(live),
                     _ => None,
                 });
+            let caption = handle.caption().map(|(caption, _)| caption).unwrap_or_default();
+            let plan = handle.finishing_plan(prefs, speaker);
+            let at = Instant::now();
             self.finishing_hud.insert(job.clone());
-            self.send(Update::HudFinishing {
-                id: job,
-                caption: handle.caption().map(|(caption, _)| caption).unwrap_or_default(),
-                plan: handle.finishing_plan(prefs, speaker),
-            });
+            self.send(Update::HudFinishing { id: job, caption, plan, at });
         }
         self.capture_ready = false;
         // Paint the estimate before native teardown can block. Start stays disabled until the input closes.

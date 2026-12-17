@@ -69,6 +69,17 @@ impl LiveProgress {
         }
     }
 
+    /// A streamed attempt that armed `Active` before failing must enter a fresh preparing attempt.
+    /// `Started` leaves the new speech pass without a measurement origin, so WAV fallback
+    /// preparation is untimed until the real decoder entry announces `Active` again. A measured
+    /// failure already restarted through `RESET`; a stream that never armed `Active` needs no
+    /// transition.
+    pub(crate) fn restart_stream_fallback(&self, kind: SpeechPassKind, frames: u64, sample_rate: u32) {
+        if self.active.load(Ordering::Relaxed) {
+            self.start_with_reused_suffix(kind, frames, sample_rate, 0);
+        }
+    }
+
     /// Announced once per attempt when the decoder is entered, after preparation has finished.
     pub(crate) fn entered_decoder(&self) {
         let attempt = self.attempt.load(Ordering::Relaxed);
@@ -310,6 +321,57 @@ mod tests {
                 total: 4
             }
         );
+    }
+
+    #[test]
+    fn failed_stream_without_progress_restarts_preparing_attempt_until_decoder_entry() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let feed = events.clone();
+        let reporter = LiveProgress::new(
+            LiveSpeechContext {
+                measured_audio_per_wall: Some(2.0),
+                ..Default::default()
+            },
+            move |event| feed.lock().unwrap().push(event),
+        );
+        reporter.start(SpeechPassKind::UnsafeJoin, 1_000, 100);
+        reporter.entered_decoder();
+        reporter.restart_stream_fallback(SpeechPassKind::UnsafeJoin, 1_000, 100);
+        {
+            let events = events.lock().unwrap();
+            assert_eq!(events.len(), 3, "fallback preparation announces no Active entry");
+            assert!(matches!(events[0].update, SpeechPassUpdate::Started(_)));
+            assert_eq!(events[1].attempt, 1);
+            assert_eq!(events[1].update, SpeechPassUpdate::Active);
+            assert_eq!(events[2].attempt, 2);
+            assert!(matches!(events[2].update, SpeechPassUpdate::Started(_)));
+        }
+        reporter.entered_decoder();
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[3].attempt, 2);
+        assert_eq!(events[3].update, SpeechPassUpdate::Active);
+    }
+
+    #[test]
+    fn plan_unsuitable_stream_without_active_keeps_preparing_until_decoder_entry() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let feed = events.clone();
+        let reporter = LiveProgress::new(
+            LiveSpeechContext {
+                measured_audio_per_wall: Some(2.0),
+                ..Default::default()
+            },
+            move |event| feed.lock().unwrap().push(event),
+        );
+        reporter.start(SpeechPassKind::UnsafeJoin, 1_000, 100);
+        reporter.restart_stream_fallback(SpeechPassKind::UnsafeJoin, 1_000, 100);
+        assert_eq!(events.lock().unwrap().len(), 1, "no extra attempt before any Active");
+        reporter.entered_decoder();
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].attempt, 1);
+        assert_eq!(events[1].update, SpeechPassUpdate::Active);
     }
 
     #[test]

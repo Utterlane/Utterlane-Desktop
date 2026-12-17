@@ -235,7 +235,7 @@ pub struct FinishingProgress {
     live_speakers: Option<Stage>,
     final_asr: Option<Stage>,
     final_speakers: Option<Stage>,
-    last_final_asr: Option<(u64, Instant)>,
+    last_final_asr: Option<(f64, Instant)>,
     last_final_speakers: Option<(u64, Instant)>,
     last_measurement: Option<Instant>,
     last_fraction: Cell<f64>,
@@ -268,7 +268,7 @@ impl FinishingProgress {
 
     pub fn new_at(plan: FinishingPlan, at: Instant) -> Self {
         let mut progress = Self::new(plan);
-        progress.last_measurement = Some(at);
+        progress.last_measurement = Some(at.min(Instant::now()));
         progress
     }
 
@@ -327,17 +327,68 @@ impl FinishingProgress {
         }
     }
 
-    /// A full final decode replaces earlier measurement with a new total. The fraction never
-    /// moves backwards, so the caller can report this transition without a visual reset.
-    pub fn reset_final_asr(&mut self, total_frames: u64) {
-        if let Some(stage) = &mut self.final_asr {
-            let total = frames_to_seconds(total_frames, self.sample_rate);
-            if total > 0.0 {
-                stage.total = total;
-            }
-            stage.completed = 0.0;
-            self.last_final_asr = None;
+    /// A full final decode replaces the planned tail with the actual pass span and a fresh
+    /// measurement origin. The current stage rate is kept, or the live rate is adopted when no
+    /// final stage existed. A new work span restarts the visible bar rather than retaining 100%.
+    pub fn replace_final_asr(&mut self, total_frames: u64, at: Instant) {
+        self.replace_final_asr_with_rate(total_frames, at, None);
+    }
+
+    /// As [`Self::replace_final_asr`], optionally adopting a measured decoder rate from the new pass.
+    pub fn replace_final_asr_with_rate(
+        &mut self,
+        total_frames: u64,
+        at: Instant,
+        rate: Option<f64>,
+    ) {
+        if total_frames == 0 || self.sample_rate == 0 {
+            return;
         }
+        let total = frames_to_seconds(total_frames, self.sample_rate);
+        if !(total > 0.0) {
+            return;
+        }
+        let rate = rate
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .map(RateEstimate::new)
+            .or_else(|| self.final_asr.as_ref().map(|stage| stage.rate))
+            .unwrap_or(self.live_asr.rate);
+        self.final_asr = Some(Stage {
+            total,
+            completed: 0.0,
+            rate,
+        });
+        self.last_final_asr = None;
+        self.last_fraction.set(0.0);
+        self.last_measurement = Some(at);
+    }
+
+    /// Reset the completed share of the final pass. A nonzero frame count explicitly replaces
+    /// the total (or creates the stage); zero preserves the current total for a same-total reset.
+    pub fn reset_final_asr(&mut self, total_frames: u64) {
+        if total_frames > 0 {
+            if self.sample_rate == 0 {
+                return;
+            }
+            let total = frames_to_seconds(total_frames, self.sample_rate);
+            if !(total > 0.0) {
+                return;
+            }
+            if let Some(stage) = &mut self.final_asr {
+                stage.total = total;
+            } else {
+                self.final_asr = Some(Stage {
+                    total,
+                    completed: 0.0,
+                    rate: self.live_asr.rate,
+                });
+            }
+        }
+        if let Some(stage) = &mut self.final_asr {
+            stage.completed = 0.0;
+            self.last_fraction.set(0.0);
+        }
+        self.last_final_asr = None;
     }
 
     pub fn reset_final_asr_at(&mut self, total_frames: u64, at: Instant) {
@@ -345,30 +396,53 @@ impl FinishingProgress {
         self.last_measurement = Some(at);
     }
 
+    /// Observe ratio-based decoder progress (for example native worker slices). The stage's
+    /// planned audio duration remains invariant; rate is derived from the fraction delta.
+    pub fn observe_final_asr_fraction(&mut self, completed: u64, total: u64, at: Instant) {
+        if total == 0 || completed > total {
+            return;
+        }
+        self.observe_final_asr_share(completed as f64 / total as f64, at);
+    }
+
+    /// Observe audio-frame progress at the plan's sample rate. The stage duration stays invariant.
+    pub fn observe_final_asr_frames(&mut self, completed_frames: u64, total_frames: u64, at: Instant) {
+        if total_frames == 0 || completed_frames > total_frames {
+            return;
+        }
+        self.observe_final_asr_share(completed_frames as f64 / total_frames as f64, at);
+    }
+
+    /// Backwards-compatible frame-based observation used by existing measured integration callers.
     pub fn observe_final_asr(&mut self, completed_frames: u64, total_frames: u64, at: Instant) {
+        self.observe_final_asr_frames(completed_frames, total_frames, at);
+    }
+
+    fn observe_final_asr_share(&mut self, fraction: f64, at: Instant) {
         let Some(stage) = &mut self.final_asr else {
             return;
         };
-        if total_frames > 0 {
-            let total = frames_to_seconds(total_frames, self.sample_rate);
-            if total > 0.0 {
-                // A verified fast path can report one native work unit. Keep the real audio
-                // duration as the weight; only the completed share moves.
-                stage.total = stage.total.max(total);
-            }
+        if !fraction.is_finite() || fraction <= 0.0 || fraction > 1.0 {
+            return;
+        }
+        if let Some((previous, _)) = self.last_final_asr
+            && fraction <= previous
+        {
+            return;
         }
         if let Some((previous, started)) = self.last_final_asr
-            && completed_frames > previous
             && let Some(elapsed) = at.checked_duration_since(started)
+            && !elapsed.is_zero()
         {
-            stage
-                .rate
-                .observe_frames(completed_frames - previous, self.sample_rate, elapsed);
+            stage.rate.observe(
+                Duration::from_secs_f64(stage.total * (fraction - previous)),
+                elapsed,
+            );
         }
         let before = stage.completed;
-        self.last_final_asr = Some((completed_frames, at));
-        stage.observe(frames_to_seconds(completed_frames, self.sample_rate));
-        if stage.completed > before && completed_frames > 0 && total_frames > 0 {
+        self.last_final_asr = Some((fraction, at));
+        stage.observe(stage.total * fraction);
+        if stage.completed > before && fraction > 0.0 {
             self.last_measurement = Some(at);
         }
     }
@@ -450,11 +524,19 @@ impl FinishingProgress {
     }
 
     pub fn remaining_at(&self, now: Instant) -> Option<Duration> {
-        (!self.estimate_unavailable_at(now)).then(|| self.projection().remaining)
+        (!self.is_empty() && !self.estimate_unavailable_at(now))
+            .then(|| self.projection().remaining)
     }
 
-    /// Current projection. The returned fraction is monotone for the lifetime of this tracker.
+    /// Current projection. A non-empty tracker keeps its visible fraction monotone until a stage
+    /// replacement or reset starts new work; an empty/zero-total plan has no estimate.
     pub fn projection(&self) -> FinishingProjection {
+        if self.is_empty() {
+            return FinishingProjection {
+                fraction: 0.0,
+                remaining: Duration::ZERO,
+            };
+        }
         let live_remaining = self.live_asr.remaining_wall().max(
             self.live_speakers
                 .as_ref()
@@ -729,28 +811,66 @@ mod tests {
     }
 
     #[test]
-    fn fraction_is_clamped_and_never_moves_backwards() {
+    fn replacement_resets_the_bar_and_keeps_same_total_reset_working() {
         let mut progress = FinishingProgress::new(plan(
-            StagePlan::from_seconds(100.0, 50.0, 1.0),
+            StagePlan::from_seconds(60.0, 60.0, 10.0),
             None,
-            Some(StagePlan::from_seconds(100.0, 0.0, 1.0)),
+            Some(StagePlan::from_seconds(10.0, 0.0, 10.0)),
             None,
         ));
-        // Live is half done and the final pass is entirely ahead: one third of the weighted work.
-        assert!((progress.projection().fraction - 0.25).abs() < 0.001);
-        // A full final pass replaces the earlier total with more work. The fraction must not
-        // move backwards even though the raw ratio just fell.
-        progress.reset_final_asr(16_000 * 300);
-        assert!((progress.projection().fraction - 0.25).abs() < 0.001);
+        assert!((progress.projection().fraction - 60.0 / 70.0).abs() < 0.001);
+        assert_eq!(progress.projection().remaining, seconds(1.0));
         progress.finish_live();
-        progress.observe_final_asr(16_000 * 300, 16_000 * 200, Instant::now());
-        assert!((progress.projection().fraction - 1.0).abs() < 0.001);
-        progress.observe_live_asr(seconds(0.0));
-        assert!((progress.projection().fraction - 1.0).abs() < 0.001);
+        // Preparing the full replay must replace the tail total, not keep the old 10 s one.
+        let at = Instant::now();
+        progress.replace_final_asr(16_000 * 60, at);
+        assert_eq!(progress.projection().remaining, seconds(6.0));
+        assert!((progress.projection().fraction - 0.5).abs() < 0.001);
+        progress.observe_final_asr_frames(16_000 * 10, 16_000 * 60, at + seconds(1.0));
+        assert!((progress.projection().fraction - 7.0 / 12.0).abs() < 0.001);
+        assert_eq!(progress.projection().remaining, seconds(5.0));
+        assert!(progress.projection().fraction < 1.0);
+        // A same-total reset restarts the completed share and keeps total and rate.
+        progress.reset_final_asr_at(16_000 * 60, at + seconds(2.0));
+        assert_eq!(progress.projection().remaining, seconds(6.0));
+        assert!(progress.remaining_at(at + seconds(2.0)).is_some());
     }
 
     #[test]
-    fn an_empty_plan_is_complete_and_has_no_pending_work() {
+    fn ratio_progress_uses_the_stage_duration_at_both_sample_rates() {
+        let start = Instant::now();
+        for (rate, total_frames) in [(48_000, 60 * 48_000), (16_000, 60 * 16_000)] {
+            let mut progress = FinishingProgress::new(FinishingPlan::new(
+                rate,
+                StagePlan::from_seconds(0.0, 0.0, 1.0),
+            ).with_final_asr(Some(StagePlan::from_seconds(60.0, 0.0, 10.0))));
+            progress.observe_final_asr_fraction(90, 100, start);
+            assert!((progress.projection().fraction - 0.9).abs() < 0.001);
+            // 6 s of audio at 10 audio-s/wall leaves 0.6 s wall time.
+            assert_eq!(progress.projection().remaining, seconds(0.6));
+            progress.reset_final_asr_at(total_frames, start + seconds(1.0));
+            assert_eq!(progress.projection().remaining, seconds(6.0));
+            assert_eq!(progress.projection().fraction, 0.0);
+        }
+    }
+
+    #[test]
+    fn a_lower_than_previous_fraction_observation_is_ignored() {
+        let start = Instant::now();
+        let mut progress = FinishingProgress::new(FinishingPlan::new(
+            16_000,
+            StagePlan::from_seconds(0.0, 0.0, 1.0),
+        ).with_final_asr(Some(StagePlan::from_seconds(60.0, 0.0, 10.0))));
+        progress.observe_final_asr_fraction(50, 100, start);
+        assert_eq!(progress.projection().remaining, seconds(3.0));
+        progress.observe_final_asr_fraction(40, 100, start + seconds(1.0));
+        assert_eq!(progress.projection().remaining, seconds(3.0));
+        assert!((progress.projection().fraction - 0.5).abs() < 0.001);
+        assert_eq!(progress.stale_at(), Some(start + ESTIMATE_STALE_AFTER));
+    }
+
+    #[test]
+    fn an_empty_plan_has_no_estimate_or_pending_work() {
         let progress = FinishingProgress::new(plan(
             StagePlan::from_seconds(0.0, 0.0, 1.0),
             None,
@@ -759,8 +879,11 @@ mod tests {
         ));
         assert!(progress.is_empty());
         let projection = progress.projection();
-        assert_eq!(projection.fraction, 1.0);
+        assert_eq!(projection.fraction, 0.0);
         assert_eq!(projection.remaining, Duration::ZERO);
+        assert_eq!(progress.remaining_at(Instant::now()), None);
+        assert!(!progress.estimate_unavailable_at(Instant::now() + seconds(60.0)));
+        assert_eq!(progress.stale_at(), None);
     }
 
     /// Controlled measured run. The stage clocks below are simulated in wall time so the test

@@ -90,6 +90,9 @@ test("the wire and QML admit the explicit stale estimate state and stop its stri
     const qml = readFileSync(resolve(__dirname, "HudView.qml"), "utf8");
     assert.ok(wire.includes('"unavailable", "estimating", "measured", "finishing", "stale"'));
     assert.ok(wire.includes('QObject::tr("Estimate unavailable")'));
+    assert.ok(wire.includes('} else if (kind == "stale") {'));
+    assert.ok(wire.includes('if (map.contains("fraction"))\n                bar.insert("fraction", progress);\n            bar.insert("stale", true);'));
+    assert.ok(wire.indexOf('} else if (kind == "stale") {') > wire.indexOf('if (kind == "finishing") {'));
     assert.ok(qml.includes("progress.stale"));
     assert.ok(qml.includes('qsTr("Estimate unavailable")'));
 });

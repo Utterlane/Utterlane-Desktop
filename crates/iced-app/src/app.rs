@@ -147,6 +147,64 @@ mod shutdown_tests {
     }
 
     #[test]
+    fn stopped_finishing_plan_keeps_its_delivery_delay_through_the_service_event_path() {
+        use utterlane_desktop::finalization::{
+            ESTIMATE_STALE_AFTER, FinishingPlan, StagePlan,
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        let now = Instant::now();
+        let plan = || {
+            FinishingPlan::new(16_000, StagePlan::from_seconds(10.0, 10.0, 2.0))
+                .with_final_asr(Some(StagePlan::from_seconds(7.0, 0.0, 2.0)))
+        };
+        let delayed = now - Duration::from_secs(6);
+        app.service_event(Update::HudFinishing {
+            id: "take-delayed".into(),
+            caption: String::new(),
+            plan: Some(plan()),
+            at: delayed,
+        });
+        let display = app.finishing_progress_at(now).unwrap();
+        assert!(display.estimate_unavailable);
+        assert_eq!(display.measurement, "Estimate unavailable");
+        assert_eq!(app.hud_finishing.visible(false).unwrap().stale_deadline(now), None);
+
+        let fresh = now - Duration::from_secs(2);
+        app.service_event(Update::HudFinishing {
+            id: "take-delivered".into(),
+            caption: String::new(),
+            plan: Some(plan()),
+            at: fresh,
+        });
+        let take = app.hud_finishing.visible(false).unwrap();
+        assert!(!take.estimate_unavailable_at(now));
+        assert_eq!(take.stale_deadline(now), Some(fresh + ESTIMATE_STALE_AFTER));
+        let display = app.finishing_progress_at(now).unwrap();
+        assert!(!display.estimate_unavailable);
+        assert!(display.measurement.contains("left"));
+
+        // A future stop timestamp cannot move the expiry beyond receipt time.
+        let future = Instant::now() + Duration::from_secs(30);
+        app.service_event(Update::HudFinishing {
+            id: "take-future".into(),
+            caption: String::new(),
+            plan: Some(plan()),
+            at: future,
+        });
+        let receipt = Instant::now();
+        let deadline = app
+            .hud_finishing
+            .visible(false)
+            .unwrap()
+            .stale_deadline(receipt)
+            .unwrap();
+        assert!(deadline <= receipt + ESTIMATE_STALE_AFTER + Duration::from_millis(100));
+    }
+
+    #[test]
     fn fallback_estimate_arms_one_expiry_wake_and_unavailable_state_drops_it() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
@@ -322,7 +380,7 @@ mod shutdown_tests {
         });
         let (updates, receiver) = mpsc::channel();
         let id = String::from("take-test");
-        updates.send(Update::HudFinishing { id: id.clone(), caption: "Last words".into(), plan: None }).unwrap();
+        updates.send(Update::HudFinishing { id: id.clone(), caption: "Last words".into(), plan: None, at: Instant::now() }).unwrap();
         updates.send(Update::HudProgress {
             id,
             progress: local_asr::DecodeProgress { completed: 2, total: 4 },
@@ -1007,7 +1065,7 @@ mod search_tests {
             root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
         });
         for id in ["take-first", "take-second"] {
-            let _ = app.service_event(Update::HudFinishing { id: id.into(), caption: String::new(), plan: None });
+            let _ = app.service_event(Update::HudFinishing { id: id.into(), caption: String::new(), plan: None, at: Instant::now() });
         }
         let _ = app.service_event(Update::HudFinished("take-first".into()));
         let _ = app.service_event(Update::HudFinished("file-unrelated".into()));
@@ -2612,9 +2670,9 @@ impl App {
                 self.caption_status = status;
             }
             Update::HudSpeakerCaption(caption) => self.speaker_caption = caption,
-            Update::HudFinishing { id, caption, plan } => {
+            Update::HudFinishing { id, caption, plan, at } => {
                 self.finishing_takes.insert(id.clone());
-                self.hud_finishing.begin(id, caption, plan);
+                self.hud_finishing.begin_at(id, caption, plan, at);
             }
             Update::HudProgress { id, progress, at } => self.hud_finishing.progress(&id, progress, at),
             Update::HudLiveDrain { id, progress, at } => {
