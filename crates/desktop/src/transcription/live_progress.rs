@@ -69,6 +69,17 @@ impl LiveProgress {
         }
     }
 
+    /// A failed streamed attempt may have armed `Active` before any measured progress. A measured
+    /// attempt starts a fresh pass; an unmeasured one clears `active` so the fallback preparation
+    /// can announce its own fresh decoder entry timestamp.
+    pub(crate) fn restart_stream_fallback(&self, kind: SpeechPassKind, frames: u64, sample_rate: u32) {
+        if self.measured.load(Ordering::Relaxed) {
+            self.start_with_reused_suffix(kind, frames, sample_rate, 0);
+        } else {
+            self.active.store(false, Ordering::Relaxed);
+        }
+    }
+
     /// Announced once per attempt when the decoder is entered, after preparation has finished.
     pub(crate) fn entered_decoder(&self) {
         let attempt = self.attempt.load(Ordering::Relaxed);
@@ -310,6 +321,30 @@ mod tests {
                 total: 4
             }
         );
+    }
+
+    #[test]
+    fn failed_stream_without_progress_rearms_active_before_fallback_preparation() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let feed = events.clone();
+        let reporter = LiveProgress::new(
+            LiveSpeechContext {
+                measured_audio_per_wall: Some(2.0),
+                ..Default::default()
+            },
+            move |event| feed.lock().unwrap().push(event),
+        );
+        reporter.start(SpeechPassKind::UnsafeJoin, 1_000, 100);
+        reporter.entered_decoder();
+        reporter.restart_stream_fallback(SpeechPassKind::UnsafeJoin, 1_000, 100);
+        reporter.entered_decoder();
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].attempt, 1);
+        assert!(matches!(events[0].update, SpeechPassUpdate::Started(_)));
+        assert_eq!(events[1].update, SpeechPassUpdate::Active);
+        assert_eq!(events[2].attempt, 1);
+        assert_eq!(events[2].update, SpeechPassUpdate::Active);
     }
 
     #[test]

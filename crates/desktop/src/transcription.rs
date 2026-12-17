@@ -1535,10 +1535,12 @@ impl JobStore {
                         Some(engine) => engine,
                         None => self.engine(&manifest.selection, false)?,
                     };
+                    let mut stream_attempted = false;
                     let streamed = if manifest.stream_final && engine.has_resident_session()
                         && summary.state == State::Completed && summary.tail == Tail::Clean
                         && let Some(observe) = progress
                     {
+                        stream_attempted = true;
                         let forward_stream = |event| match event {
                             JobProgress::Decoder(sample) => forward_sample(sample),
                             event => observe(event),
@@ -1571,13 +1573,25 @@ impl JobStore {
                                 None
                             }
                         };
-                        if streamed.is_none() && let Some((live, kind)) = live_progress.zip(pass_kind) {
-                            live.restart_if_measured(kind, summary.frames, format.sample_rate);
+                        if streamed.is_none() {
+                            if let Some((live, kind)) = live_progress.zip(pass_kind) {
+                                live.restart_stream_fallback(kind, summary.frames, format.sample_rate);
+                            }
+                            // The fallback preparation starts a fresh active window, even when the
+                            // abandoned streamed attempt had not produced a measured sample yet.
+                            if let Some(live) = live_progress {
+                                live.entered_decoder();
+                            }
                         }
                         streamed
                     } else {
                         None
                     };
+                    if streamed.is_none() && !stream_attempted
+                        && let Some((live, kind)) = live_progress.zip(pass_kind)
+                    {
+                        live.restart_if_measured(kind, summary.frames, format.sample_rate);
+                    }
                     if let Some(stream) = streamed {
                         replay = self.checked_replay(take_id, source, stream.words);
                         stream.text
