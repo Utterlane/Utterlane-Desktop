@@ -44,8 +44,9 @@ pub(crate) fn snapshot(state: &Snapshot) -> String {
     };
     let progress = match (state.finishing, state.fraction, state.eta) {
         (false, _, _) => "unavailable",
-        (true, Some(1.0), _) => "finishing",
+        // Pending stale wins even when the retained measured fill reached 100%.
         (true, _, _) if state.estimate_unavailable => "stale",
+        (true, Some(1.0), _) => "finishing",
         (true, Some(fraction), None) if fraction > 0.0 => "estimating",
         // The W6 renderer's measured view displays "Time unavailable" when there is no ETA, including before the first measurement.
         (true, _, _) => "measured",
