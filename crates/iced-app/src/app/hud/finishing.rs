@@ -129,6 +129,7 @@ mod tests {
                 frames: 1_000,
                 sample_rate: 100,
                 measured_audio_per_wall: Some(2.0),
+                reused_suffix_frames: 0,
             }),
         };
         finishing.speech("take-speech", start_pass(SpeechPassKind::Remainder), start);
@@ -355,6 +356,7 @@ mod tests {
                 frames,
                 sample_rate: 100,
                 measured_audio_per_wall: Some(2.0),
+                reused_suffix_frames: 0,
             }),
         };
         let advance = |attempt| SpeechPassEvent {

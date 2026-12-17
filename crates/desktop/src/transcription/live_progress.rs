@@ -26,6 +26,16 @@ impl LiveProgress {
     }
 
     pub(crate) fn start(&self, kind: SpeechPassKind, frames: u64, sample_rate: u32) {
+        self.start_with_reused_suffix(kind, frames, sample_rate, 0);
+    }
+
+    pub(crate) fn start_with_reused_suffix(
+        &self,
+        kind: SpeechPassKind,
+        frames: u64,
+        sample_rate: u32,
+        reused_suffix_frames: u64,
+    ) {
         let attempt = self.attempt.fetch_add(1, Ordering::Relaxed) + 1;
         self.measured.store(false, Ordering::Relaxed);
         (self.observe)(SpeechPassEvent {
@@ -35,6 +45,7 @@ impl LiveProgress {
                 frames,
                 sample_rate,
                 measured_audio_per_wall: self.context.measured_audio_per_wall,
+                reused_suffix_frames,
             }),
         });
     }
@@ -74,7 +85,46 @@ impl LiveProgress {
     }
 }
 
+/// Forward events from one bounded repair window. Native slice counts become monotone owned
+/// source frames across the whole repair pass. Decoder caption events are ignored: the repairer
+/// publishes only already joined, boundary-validated text through its own verified callback.
+pub(crate) fn forward_repair_event(
+    event: local_asr::DecodeEvent,
+    live_progress: Option<&LiveProgress>,
+    progress: Option<&(dyn Fn(super::JobProgress) + Send + Sync)>,
+    window: crate::live::RepairWindow,
+    pass_frames: u64,
+    sample_rate: u32,
+) {
+    match event {
+        local_asr::DecodeEvent::Progress(sample) => {
+            if sample == DecodeProgress::RESET {
+                if let Some(live) = live_progress {
+                    live.restart_if_measured(SpeechPassKind::Remainder, pass_frames, sample_rate);
+                }
+                if let Some(observe) = progress {
+                    observe(super::JobProgress::Decoder(sample));
+                }
+            } else if sample.total > 0 && sample.completed <= sample.total {
+                let span = window.owned_end.saturating_sub(window.owned_start);
+                let mapped = window.owned_start.saturating_add(
+                    (u128::from(sample.completed) * u128::from(span) / u128::from(sample.total)) as u64,
+                );
+                let mapped = DecodeProgress { completed: mapped.min(pass_frames), total: pass_frames };
+                if let Some(live) = live_progress {
+                    live.advance(mapped);
+                }
+                if let Some(observe) = progress {
+                    observe(super::JobProgress::Decoder(mapped));
+                }
+            }
+        }
+        local_asr::DecodeEvent::Caption(_) => {}
+    }
+}
+
 /// Forward events from a timed suffix decode without changing its word ownership or PCM coverage.
+#[cfg(test)]
 pub(crate) fn forward_timed_event(
     event: local_asr::DecodeEvent,
     live_progress: Option<&LiveProgress>,
@@ -141,6 +191,7 @@ mod tests {
                         frames: 200,
                         sample_rate: 100,
                         measured_audio_per_wall: Some(2.0),
+                        reused_suffix_frames: 0,
                     })
                 },
                 SpeechPassEvent {
@@ -157,6 +208,7 @@ mod tests {
                         frames: 2000,
                         sample_rate: 100,
                         measured_audio_per_wall: Some(2.0),
+                        reused_suffix_frames: 0,
                     })
                 },
                 SpeechPassEvent {

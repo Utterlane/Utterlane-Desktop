@@ -69,6 +69,8 @@ fn final_decode_requires_ordered_commits_and_checks_the_real_stereo_tail() {
             quiet_join_ms: DEFAULT_QUIET_JOIN_MS,
             timestamp_owned: false,
             independent_timed_boundary: false,
+            seam_repair: false,
+            safe_seams: Vec::new(),
             timed_inputs: None,
         };
         let verified = proof.verified_live(&mut take).unwrap();
@@ -221,6 +223,13 @@ fn held_open_timed_suffix_reports_measured_progress_and_eta_before_exact_words()
     let prefix = VerifiedLive {
         text: "alpha before".into(),
         tail: (0..1140).map(|frame| frame as i16).collect(),
+        suffix_text: String::new(),
+        tail_frames: 1140,
+        suffix_frames: 0,
+        channels: 1,
+        leading_guard: true,
+        trailing_guard: false,
+        windowed_repair: false,
     };
     let (reporter, tracker) = tracked_live_progress(Some(2.0));
     let job_progress = std::sync::Mutex::new(Vec::new());
@@ -307,6 +316,13 @@ fn failed_timed_suffix_resets_the_measured_attempt_before_the_full_fallback() {
     let prefix = VerifiedLive {
         text: "alpha before".into(),
         tail: vec![900; 1140],
+        suffix_text: String::new(),
+        tail_frames: 1140,
+        suffix_frames: 0,
+        channels: 1,
+        leading_guard: true,
+        trailing_guard: false,
+        windowed_repair: false,
     };
     let (reporter, tracker) = tracked_live_progress(Some(2.0));
     let job_progress = std::sync::Mutex::new(Vec::new());
@@ -402,4 +418,433 @@ fn failed_timed_suffix_resets_the_measured_attempt_before_the_full_fallback() {
             },
         })
     ));
+}
+
+fn test_source(frames: usize, quiet: &[(usize, usize)]) -> Vec<i16> {
+    let mut samples: Vec<i16> = (0..frames)
+        .map(|index| (1000 + (index % 237)) as i16)
+        .collect();
+    for &(start, end) in quiet {
+        for sample in &mut samples[start..end] {
+            *sample = 0;
+        }
+    }
+    samples
+}
+
+fn seal_take(root: &Path, id: &str, format: PcmFormat, source: &[i16], segments: &[(u64, u64, &str)]) {
+    let store = Store::open(root).unwrap();
+    let mut recorder = store.start(id, format).unwrap();
+    recorder.append_pcm(source).unwrap();
+    for &(start, end, text) in segments {
+        recorder.commit_segment(start, end, text).unwrap();
+    }
+    recorder.finish().unwrap();
+}
+
+fn repair_proof(
+    root: &Path,
+    id: &str,
+    selection: &EngineSelection,
+    frames: u64,
+    segments: u64,
+    decoded_end: u64,
+    safe_seams: Vec<u64>,
+) -> StoppedLiveCoverage {
+    StoppedLiveCoverage {
+        take_id: id.into(),
+        selection: selection.clone(),
+        version: ImportVersion::capture(root, id).unwrap(),
+        parts: part_stamps(root, id).unwrap(),
+        frames,
+        segments,
+        decoded_end,
+        checked_joins: false,
+        quiet_join_ms: DEFAULT_QUIET_JOIN_MS,
+        timestamp_owned: true,
+        independent_timed_boundary: true,
+        seam_repair: true,
+        safe_seams,
+        timed_inputs: None,
+    }
+}
+
+fn test_selection(root: &Path) -> EngineSelection {
+    EngineSelection {
+        executable: root.join("unused-engine"),
+        model: root.join("synthetic-model"),
+        language: None,
+        resources: Default::default(),
+    }
+}
+
+#[test]
+fn long_take_reuses_committed_prefix_and_suffix_and_repairs_only_the_local_gap() {
+    const RATE: u32 = 100;
+    const TOTAL: u64 = 6000;
+    const GAP_START: u64 = 860;
+    const GAP_END: u64 = 3360;
+    let root = tempfile::tempdir().unwrap();
+    let source = test_source(TOTAL as usize, &[(300, 420), (800, 920), (3300, 3420)]);
+    let selection = test_selection(root.path());
+    seal_take(
+        root.path(),
+        "long-repair",
+        PcmFormat { sample_rate: RATE, channels: 1 },
+        &source,
+        &[
+            (0, 360, "alpha go"),
+            (360, 860, "repeat now"),
+            (2860, 3360, "discarded draft words"),
+            (3360, 4060, "repeat now"),
+            (4060, 5000, "repeat last"),
+            (5000, 6000, "goodbye final"),
+        ],
+    );
+    let store = Store::open(root.path()).unwrap();
+    let mut take = store.recover("long-repair").unwrap();
+    let proof = repair_proof(
+        root.path(),
+        "long-repair",
+        &selection,
+        TOTAL,
+        6,
+        860,
+        vec![360, 860, 3360],
+    );
+    let verified = proof
+        .verified_live(&mut take)
+        .unwrap()
+        .expect("prefix and suffix bounded by quiet live seams must be reusable");
+    assert_eq!(verified.text, "alpha go repeat now");
+    assert_eq!(verified.suffix_text, "repeat now repeat last goodbye final");
+    assert_eq!(verified.tail_frames, GAP_END - GAP_START);
+    assert_eq!(verified.suffix_frames, TOTAL - GAP_END);
+    assert!(verified.windowed_repair, "the 25-second continuous gap exceeds one owned timed request");
+    assert_eq!(verified.tail, source[GAP_START as usize..GAP_END as usize]);
+
+    let hole_tokens = [
+        "again", "repeat", "now", "again", "repeat", "now", "same", "repeat", "now",
+        "still", "repeat", "now",
+    ];
+    let hole_words: Vec<(u64, u64, String)> = hole_tokens
+        .iter()
+        .enumerate()
+        .map(|(index, token)| {
+            let start = 1000 + index as u64 * 200;
+            (start, start + 20, format!(" {token}"))
+        })
+        .collect();
+    let mut requests = Vec::new();
+    let mut published = Vec::new();
+    let tail = verified
+        .decode_repair(
+            RATE,
+            |pcm, window| {
+                assert_eq!(pcm.len() as u64, window.input_frames);
+                let source_start = GAP_START + window.first_frame;
+                let source_end = source_start + window.input_frames;
+                assert!(source_start >= GAP_START && source_end <= GAP_END);
+                assert_eq!(
+                    pcm,
+                    &source[source_start as usize..source_end as usize],
+                    "the repair decoder must receive the original saved PCM"
+                );
+                requests.push((
+                    source_start,
+                    source_end,
+                    GAP_START + window.owned_start,
+                    GAP_START + window.owned_end,
+                ));
+                let words = hole_words
+                    .iter()
+                    .filter(|(start, end, _)| *start >= source_start && *end <= source_end)
+                    .map(|&(start, end, ref text)| TimedWord {
+                        start_frame: (start - source_start) as u32,
+                        end_frame: Some((end - source_start) as u32),
+                        text: text.clone(),
+                    })
+                    .collect();
+                Ok(Some(words))
+            },
+            |text| published.push(text.to_owned()),
+        )
+        .unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|&(_, _, owned_start, owned_end)| (owned_start, owned_end))
+            .collect::<Vec<_>>(),
+        vec![(860, 1360), (1360, 2360), (2360, 3360)],
+        "only the skipped gap is decoded, in bounded overlapping windows"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|&(start, end, _, _)| start >= GAP_START && end <= GAP_END),
+        "no prefix or suffix frame may be submitted again: {requests:?}"
+    );
+    assert_eq!(
+        requests.iter().map(|&(_, _, start, end)| end - start).sum::<u64>(),
+        GAP_END - GAP_START
+    );
+    let decoded = hole_tokens.join(" ");
+    assert_eq!(tail, format!("{decoded} repeat now repeat last goodbye final"));
+    let prefix = "alpha go repeat now";
+    let expected = format!("{prefix} {decoded} repeat now repeat last goodbye final");
+    let full = format!("{prefix} {tail}");
+    assert_eq!(full, expected);
+    assert_eq!(
+        full.split_whitespace().collect::<Vec<_>>(),
+        [
+            "alpha", "go", "repeat", "now", "again", "repeat", "now", "again", "repeat",
+            "now", "same", "repeat", "now", "still", "repeat", "now", "repeat", "now",
+            "repeat", "last", "goodbye", "final",
+        ],
+        "repeated boundary words and the last words must stay in exact order"
+    );
+    assert!(published.len() >= 2, "verified final text should advance with committed repair windows");
+    for text in &published {
+        assert!(full.starts_with(text), "published unverified or non-prefix text: {text:?}");
+    }
+    assert_eq!(published.last().unwrap(), &full);
+    drop(take);
+    let mut permanently_saved = Vec::new();
+    let mut again = store.recover("long-repair").unwrap();
+    again
+        .visit(|record| {
+            if let Record::Pcm(bytes) = record {
+                permanently_saved.extend_from_slice(bytes);
+            }
+            Ok(())
+        })
+        .unwrap();
+    let expected_pcm: Vec<u8> = source.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+    assert_eq!(permanently_saved, expected_pcm, "the original journal PCM stays sample-exact");
+}
+
+#[test]
+fn progressively_committed_prefix_reuses_more_chunks_and_decodes_only_the_tail() {
+    const RATE: u32 = 100;
+    let root = tempfile::tempdir().unwrap();
+    let source = test_source(1200, &[(300, 420), (720, 840)]);
+    let selection = test_selection(root.path());
+    let format = PcmFormat { sample_rate: RATE, channels: 1 };
+    for (case, segments, seams, expected_prefix, tail_words, expected_final, decoded_start) in [
+        (
+            "prefix-one",
+            vec![(0, 360, "one two")],
+            vec![360],
+            "one two",
+            vec![(" three", 560), (" four", 760), (" last", 1160)],
+            "one two three four last",
+            360u64,
+        ),
+        (
+            "prefix-two",
+            vec![(0, 360, "one two"), (360, 780, "three four")],
+            vec![360, 780],
+            "one two three four",
+            vec![(" five", 860), (" six", 980)],
+            "one two three four five six",
+            780u64,
+        ),
+    ] {
+        seal_take(root.path(), case, format, &source, &segments);
+        let store = Store::open(root.path()).unwrap();
+        let mut take = store.recover(case).unwrap();
+        let proof = repair_proof(
+            root.path(),
+            case,
+            &selection,
+            1200,
+            segments.len() as u64,
+            decoded_start,
+            seams,
+        );
+        let verified = proof.verified_live(&mut take).unwrap().unwrap();
+        assert_eq!(verified.text, expected_prefix, "{case}");
+        assert!(!verified.tail.is_empty(), "{case}");
+        assert_eq!(verified.tail_frames, 1200 - decoded_start, "{case}");
+        assert_eq!(verified.suffix_frames, 0, "{case}");
+        let mut calls = Vec::new();
+        let mut published = Vec::new();
+        let tail = verified
+            .decode_repair(
+                RATE,
+                |pcm, window| {
+                    assert_eq!(pcm.len() as u64, window.input_frames);
+                    let start = decoded_start + window.first_frame;
+                    let end = start + window.input_frames;
+                    assert_eq!(start, decoded_start, "{case}: only the unreused tail is decoded");
+                    assert_eq!(end, 1200, "{case}");
+                    assert_eq!(pcm, &source[start as usize..end as usize], "{case}");
+                    calls.push(start..end);
+                    Ok(Some(
+                        tail_words
+                            .iter()
+                            .map(|&(text, absolute)| TimedWord {
+                                start_frame: (absolute - decoded_start) as u32,
+                                end_frame: Some((absolute - decoded_start + 15) as u32),
+                                text: text.into(),
+                            })
+                            .collect(),
+                    ))
+                },
+                |text| published.push(text.to_owned()),
+            )
+            .unwrap();
+        assert_eq!(calls, [decoded_start..1200], "{case}");
+        assert_eq!(format!("{} {}", verified.text, tail), expected_final, "{case}");
+        assert_eq!(published, [expected_final], "{case}");
+        assert!(1200 - decoded_start < 1200, "{case}: committed chunks are not re-decoded");
+    }
+}
+
+#[test]
+fn seam_repair_falls_back_when_original_quiet_proof_or_timing_is_missing() {
+    let root = tempfile::tempdir().unwrap();
+    let format = PcmFormat { sample_rate: 100, channels: 1 };
+    let source = test_source(1200, &[(720, 840)]);
+    let selection = test_selection(root.path());
+    seal_take(root.path(), "nonquiet-seam", format, &source, &[(0, 360, "one two")]);
+    let store = Store::open(root.path()).unwrap();
+    let mut take = store.recover("nonquiet-seam").unwrap();
+    let proof = repair_proof(root.path(), "nonquiet-seam", &selection, 1200, 1, 360, vec![360]);
+    assert!(
+        proof.verified_live(&mut take).unwrap().is_none(),
+        "a live seam without original quiet frames must keep the full replay"
+    );
+
+    let mut untimed = repair_proof(root.path(), "nonquiet-seam", &selection, 1200, 1, 360, vec![360]);
+    untimed.timestamp_owned = false;
+    assert!(
+        untimed.verified_live(&mut take).unwrap().is_none(),
+        "unsupported timing cannot authorize seam reuse"
+    );
+}
+
+#[test]
+fn windowed_repair_rejects_ambiguous_repeated_or_disagreeing_hard_joins_for_full_fallback() {
+    const RATE: u32 = 100;
+    for (left, right) in [("repeat", "repeat"), ("before", "after")] {
+        let root = tempfile::tempdir().unwrap();
+        let source = test_source(6000, &[(300, 420), (800, 920), (3300, 3420)]);
+        let format = PcmFormat { sample_rate: RATE, channels: 1 };
+        let selection = test_selection(root.path());
+        seal_take(
+            root.path(),
+            "repair-fallback",
+            format,
+            &source,
+            &[
+                (0, 360, "alpha"),
+                (360, 860, "before"),
+                (2860, 3360, "discard"),
+                (3360, 4060, "after"),
+                (4060, 5000, "after"),
+                (5000, 6000, "last"),
+            ],
+        );
+        let store = Store::open(root.path()).unwrap();
+        let mut take = store.recover("repair-fallback").unwrap();
+        let proof = repair_proof(
+            root.path(),
+            "repair-fallback",
+            &selection,
+            6000,
+            6,
+            860,
+            vec![360, 860, 3360],
+        );
+        let verified = proof.verified_live(&mut take).unwrap().unwrap();
+        assert!(verified.windowed_repair);
+        let mut published = 0;
+        let result = verified.decode_repair(
+            RATE,
+            |_, window| {
+                let words = if window.owned_start == 0 {
+                    vec![TimedWord {
+                        start_frame: 480,
+                        end_frame: Some(490),
+                        text: format!(" {left}"),
+                    }]
+                } else if window.owned_start == 500 {
+                    vec![TimedWord {
+                        start_frame: 120,
+                        end_frame: Some(130),
+                        text: format!(" {right}"),
+                    }]
+                } else {
+                    Vec::new()
+                };
+                Ok(Some(words))
+            },
+            |_| published += 1,
+        );
+        assert!(result.is_err(), "{left}/{right} must not produce a guessed join");
+        assert_eq!(published, 0, "a failed join must not publish unverified words");
+    }
+}
+
+#[test]
+fn repair_words_inside_or_crossing_verified_quiet_guards_are_rejected() {
+    let make = |leading_guard, trailing_guard| VerifiedLive {
+        text: "prefix".into(),
+        tail: vec![0; 100],
+        suffix_text: "suffix".into(),
+        tail_frames: 100,
+        suffix_frames: 30,
+        channels: 1,
+        leading_guard,
+        trailing_guard,
+        windowed_repair: false,
+    };
+    let word = |start, end, text: &str| TimedWord {
+        start_frame: start,
+        end_frame: end,
+        text: text.into(),
+    };
+    assert!(
+        make(true, false)
+            .decode_repair(100, |_, _| Ok(None), |_| panic!("no publication on unsupported timing"))
+            .is_err()
+    );
+    assert!(
+        make(true, false)
+            .decode_repair(
+                100,
+                |_, _| Ok(Some(vec![word(10, Some(20), " bad")])),
+                |_| panic!("a leading-guard word must not be published")
+            )
+            .is_err()
+    );
+    assert!(
+        make(false, true)
+            .decode_repair(
+                100,
+                |_, _| Ok(Some(vec![word(60, Some(80), " bad")])),
+                |_| panic!("a trailing-crossing word must not be published")
+            )
+            .is_err()
+    );
+    assert!(
+        make(false, true)
+            .decode_repair(
+                100,
+                |_, _| Ok(Some(vec![word(60, None, " bad")])),
+                |_| panic!("an unbounded trailing word must not be published")
+            )
+            .is_err()
+    );
+    let mut published = Vec::new();
+    let tail = make(false, true)
+        .decode_repair(
+            100,
+            |_, _| Ok(Some(vec![word(40, Some(60), " good")])),
+            |text| published.push(text.to_owned()),
+        )
+        .unwrap();
+    assert_eq!(tail, "good suffix");
+    assert_eq!(published, ["prefix good suffix"]);
 }

@@ -1,37 +1,272 @@
-use super::{DEFAULT_QUIET_JOIN_MS, LiveMonitor, LivePhase, QUIET_PEAK, SHORT_QUIET_JOIN_MS};
+use super::{DEFAULT_QUIET_JOIN_MS, LiveMonitor, LivePhase, MAX_SAFE_SEAMS, QUIET_PEAK, SHORT_QUIET_JOIN_MS};
+use super::owned_seam::WindowText;
+use super::owned_windows::OwnedWindows;
+use crate::live_speakers::MAX_INFERRED_WORD_MS;
 use crate::recording::tracks::release::{Stamp, part_stamps};
 use crate::transcription::{EngineSelection, ImportVersion, SpeechInputs};
-use capture_store::{Record, Recovered, State, Summary, Tail};
+use capture_store::{PcmFormat, Record, Recovered, State, Summary, Tail};
 use local_asr::TimedWord;
 use serde::{Deserialize, Serialize};
-use std::{io, path::Path};
+use std::{io, ops::Range, path::Path};
 use std::sync::atomic::Ordering;
+use utterlane_audio_input::InputFormat;
 
 /// Bound the amount of PCM copied into memory for the fast path (2 MiB).
 pub(super) const MAX_TAIL_SAMPLES: u64 = 1_048_576;
+/// Bound all PCM copied for one local seam repair (8 MiB). Larger regions retain the full replay.
+const MAX_REPAIR_SAMPLES: u64 = 4 * MAX_TAIL_SAMPLES;
+/// The resident owned timed request accepts at most 12 s of source audio after 16 kHz normalization.
+const TIMED_OWNED_FRAME_LIMIT: u64 = 192_000;
 
 pub(crate) struct VerifiedLive {
     pub(crate) text: String,
     pub(crate) tail: Vec<i16>,
+    pub(crate) suffix_text: String,
+    pub(crate) tail_frames: u64,
+    pub(crate) suffix_frames: u64,
+    pub(crate) channels: u16,
+    pub(crate) leading_guard: bool,
+    pub(crate) trailing_guard: bool,
+    pub(crate) windowed_repair: bool,
+}
+
+/// One bounded timed decode request over the live repair tail. `owned_start..owned_end` is the
+/// source-owned part used to project monotone finalization progress even when the live window
+/// includes overlap context.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub(crate) struct RepairWindow {
+    pub(crate) first_frame: u64,
+    pub(crate) owned_start: u64,
+    pub(crate) owned_end: u64,
+    pub(crate) input_frames: u64,
 }
 
 impl VerifiedLive {
     /// Keep a timed prefix on its recognition route. A missing word clock or a word starting inside the verified pause cannot authorize this continuation.
+    #[cfg(test)]
     pub(crate) fn decode_timed_tail(
         &self,
         sample_rate: u32,
-        decode: impl FnOnce(&[i16]) -> io::Result<Option<Vec<TimedWord>>>,
+        mut decode: impl FnMut(&[i16]) -> io::Result<Option<Vec<TimedWord>>>,
     ) -> io::Result<String> {
-        let quiet = (u64::from(sample_rate) * u64::from(DEFAULT_QUIET_JOIN_MS)).div_ceil(1000);
-        let words = decode(&self.tail)?.filter(|words| {
-            words.first().is_some_and(|first| u64::from(first.start_frame) >= quiet)
-        }).ok_or_else(|| io::Error::other("The saved suffix has no reliable timed continuation."))?;
-        let text: String = words.iter().map(|word| word.text.as_str()).collect();
-        if text.trim().is_empty() {
+        self.decode_repair(sample_rate, |pcm, _| decode(pcm), |_| {})
+    }
+
+    /// Decode only the unreused region. A direct request fits the resident owned limit; a longer
+    /// continuous gap is split into the same bounded overlapping windows and shared-word joins as
+    /// live recognition, with any unresolved disagreement rejecting the optimization. Verified
+    /// cumulative final text is published through `on_verified` only after each accepted piece.
+    pub(crate) fn decode_repair(
+        &self,
+        sample_rate: u32,
+        mut decode: impl FnMut(&[i16], RepairWindow) -> io::Result<Option<Vec<TimedWord>>>,
+        mut on_verified: impl FnMut(&str),
+    ) -> io::Result<String> {
+        if sample_rate == 0 || self.channels == 0 || self.tail_frames == 0 {
+            return Err(io::Error::other("The saved suffix has no reliable timed continuation."));
+        }
+        let prefix = self.text.trim();
+        let suffix = self.suffix_text.trim();
+        if !self.windowed_repair {
+            let window = RepairWindow {
+                first_frame: 0,
+                owned_start: 0,
+                owned_end: self.tail_frames,
+                input_frames: self.tail_frames,
+            };
+            let words = decode(&self.tail, window)?
+                .ok_or_else(|| io::Error::other("The saved suffix has no reliable timed continuation."))?;
+            validate_words(
+                &words,
+                0,
+                self.tail_frames,
+                self.tail_frames,
+                sample_rate,
+                self.leading_guard,
+                self.trailing_guard,
+            )?;
+            let decoded: String = words.iter().map(|word| word.text.as_str()).collect();
+            let decoded = decoded.trim();
+            if decoded.is_empty() {
+                return Err(io::Error::other("The saved suffix has no qualifying text."));
+            }
+            let tail = join_with_suffix(decoded, suffix);
+            let final_text = join_prefix_tail(prefix, &tail);
+            if !final_text.is_empty() {
+                on_verified(&final_text);
+            }
+            return Ok(tail);
+        }
+        let channels = usize::from(self.channels);
+        let expected_samples = self.tail_frames
+            .checked_mul(u64::from(self.channels))
+            .and_then(|value| usize::try_from(value).ok());
+        if expected_samples != Some(self.tail.len()) {
+            return Err(io::Error::other("The saved suffix PCM does not match its frame clock."));
+        }
+        let format = InputFormat {
+            sample_rate,
+            channels: self.channels,
+        };
+        let mut windows = OwnedWindows::new(format)
+            .ok_or_else(|| io::Error::other("The saved suffix cannot be bounded into timed windows."))?;
+        let mut previous: Option<WindowText> = None;
+        let mut decoded = String::new();
+        {
+            let mut emit = |first: u64, owned: Range<u64>, pcm: &[i16]| -> io::Result<()> {
+                let input_frames = (pcm.len() / channels) as u64;
+                let info = RepairWindow {
+                    first_frame: first,
+                    owned_start: owned.start,
+                    owned_end: owned.end,
+                    input_frames,
+                };
+                let Some(words) = decode(pcm, info)? else {
+                    return Err(io::Error::other("The local seam repair has no reliable timed continuation."));
+                };
+                validate_words(
+                    &words,
+                    first,
+                    input_frames,
+                    self.tail_frames,
+                    sample_rate,
+                    self.leading_guard,
+                    self.trailing_guard,
+                )?;
+                let mut next = WindowText::new(first, owned, words);
+                if let Some(prior) = previous.take() {
+                    let segment = prior.join(&mut next, sample_rate, None)
+                        .map_err(|_| io::Error::other("The local seam repair join disagrees."))?;
+                    let text = segment.text.trim();
+                    if !text.is_empty() {
+                        if !decoded.is_empty() {
+                            decoded.push(' ');
+                        }
+                        decoded.push_str(text);
+                        let cumulative = join_prefix_tail(prefix, &decoded);
+                        if !cumulative.is_empty() {
+                            on_verified(&cumulative);
+                        }
+                    }
+                }
+                previous = Some(next);
+                Ok(())
+            };
+            let block = 320usize.saturating_mul(channels).max(channels);
+            for chunk in self.tail.chunks(block) {
+                windows.accept(chunk, &mut emit)?;
+            }
+            windows.finish(&mut emit)?;
+        }
+        if let Some(last) = previous.take() {
+            let segment = last.finish(sample_rate, None);
+            let text = segment.text.trim();
+            if !text.is_empty() {
+                if !decoded.is_empty() {
+                    decoded.push(' ');
+                }
+                decoded.push_str(text);
+            }
+        }
+        let decoded = decoded.trim();
+        if decoded.is_empty() {
             return Err(io::Error::other("The saved suffix has no qualifying text."));
         }
-        Ok(text)
+        let tail = join_with_suffix(decoded, suffix);
+        let final_text = join_prefix_tail(prefix, &tail);
+        if !final_text.is_empty() {
+            on_verified(&final_text);
+        }
+        Ok(tail)
     }
+}
+
+fn join_prefix_tail(prefix: &str, tail: &str) -> String {
+    match (prefix.is_empty(), tail.is_empty()) {
+        (true, _) => tail.to_owned(),
+        (false, true) => prefix.to_owned(),
+        (false, false) => format!("{prefix} {tail}"),
+    }
+}
+
+fn join_with_suffix(decoded: &str, suffix: &str) -> String {
+    match (decoded.is_empty(), suffix.is_empty()) {
+        (true, _) => suffix.to_owned(),
+        (false, true) => decoded.to_owned(),
+        (false, false) => format!("{decoded} {suffix}"),
+    }
+}
+
+fn validate_words(
+    words: &[TimedWord],
+    first_frame: u64,
+    input_frames: u64,
+    gap_frames: u64,
+    sample_rate: u32,
+    leading_guard: bool,
+    trailing_guard: bool,
+) -> io::Result<()> {
+    if sample_rate == 0 || input_frames == 0 || gap_frames == 0 {
+        return Err(io::Error::other("The saved suffix has no reliable timed continuation."));
+    }
+    let mut previous = 0u64;
+    for (index, word) in words.iter().enumerate() {
+        let start_local = u64::from(word.start_frame);
+        if start_local >= input_frames || (index > 0 && start_local < previous) {
+            return Err(io::Error::other("The saved suffix has unreliable word timing."));
+        }
+        previous = start_local;
+        let start = first_frame.checked_add(start_local)
+            .ok_or_else(|| io::Error::other("The saved suffix word clock overflowed."))?;
+        if start >= gap_frames {
+            return Err(io::Error::other("The saved suffix word lies outside the repair region."));
+        }
+        if let Some(end) = word.end_frame {
+            let end_local = u64::from(end);
+            let end_global = first_frame.checked_add(end_local)
+                .ok_or_else(|| io::Error::other("The saved suffix word clock overflowed."))?;
+            if end_local <= start_local || end_local > input_frames || end_global > gap_frames {
+                return Err(io::Error::other("The saved suffix has an invalid word interval."));
+            }
+        }
+    }
+    let quiet = (u64::from(sample_rate) * u64::from(DEFAULT_QUIET_JOIN_MS)).div_ceil(1000).max(1);
+    if leading_guard
+        && let Some(first) = words.first()
+        && first_frame.saturating_add(u64::from(first.start_frame)) < quiet
+    {
+        return Err(io::Error::other("A word starts inside the verified leading pause."));
+    }
+    if trailing_guard {
+        let boundary = gap_frames.checked_sub(quiet)
+            .ok_or_else(|| io::Error::other("The saved suffix has no trailing quiet guard."))?;
+        let max_inferred = (u64::from(sample_rate) * MAX_INFERRED_WORD_MS).div_ceil(1000);
+        for word in words {
+            let start = first_frame.checked_add(u64::from(word.start_frame))
+                .ok_or_else(|| io::Error::other("The saved suffix word clock overflowed."))?;
+            if start >= boundary {
+                return Err(io::Error::other("A repair word starts inside the verified trailing pause."));
+            }
+            match word.end_frame {
+                Some(end) => {
+                    let end = first_frame.checked_add(u64::from(end))
+                        .ok_or_else(|| io::Error::other("The saved suffix word clock overflowed."))?;
+                    if end > boundary {
+                        return Err(io::Error::other("A repair word crosses the verified trailing pause."));
+                    }
+                }
+                None => {
+                    if start.checked_add(max_inferred).is_none_or(|end| end > boundary) {
+                        return Err(io::Error::other(
+                            "A repair word without an end cannot be bounded before the verified pause.",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// An explicit Stop can nominate the actual durable recognition route for reuse. Counters are only a cheap eligibility check; the worker must still verify the journal before publishing any text.
@@ -53,6 +288,11 @@ pub struct StoppedLiveCoverage {
     timestamp_owned: bool,
     #[serde(default)]
     independent_timed_boundary: bool,
+    /// New proof format: retain independently quiet seams so committed chunks on both sides of a disputed join can be reused while only the gap is repaired.
+    #[serde(default)]
+    seam_repair: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    safe_seams: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timed_inputs: Option<SpeechInputs>,
 }
@@ -93,7 +333,26 @@ impl StoppedLiveCoverage {
         } else {
             monitor.reusable_frames(&status)?
         };
-        if end == 0 || end > status.committed_frames || (independent_timed_boundary && end >= journal.frames) {
+        let ledger = if independent_timed_boundary {
+            monitor.safe_seams()
+        } else {
+            None
+        };
+        let seam_repair = independent_timed_boundary && ledger.is_some();
+        let safe_seams = ledger
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&frame| frame > 0 && frame < journal.frames)
+            .collect::<Vec<_>>();
+        let nominated = if independent_timed_boundary {
+            end > 0 || (seam_repair && !safe_seams.is_empty())
+        } else {
+            end > 0
+        };
+        if !nominated
+            || end > status.committed_frames
+            || (independent_timed_boundary && end >= journal.frames)
+        {
             return None;
         }
         let possible = status.phase == LivePhase::Stopped
@@ -126,6 +385,8 @@ impl StoppedLiveCoverage {
             quiet_join_ms: if timestamp_owned { DEFAULT_QUIET_JOIN_MS } else { SHORT_QUIET_JOIN_MS },
             timestamp_owned,
             independent_timed_boundary,
+            seam_repair,
+            safe_seams,
             timed_inputs,
         })
     }
@@ -140,6 +401,13 @@ impl StoppedLiveCoverage {
 
     /// Validate the complete committed prefix and preserve every unprocessed sample in the bounded suffix. Only exact digital zero in every channel can skip decoding that suffix.
     pub(crate) fn verified_live(&self, take: &mut Recovered) -> io::Result<Option<VerifiedLive>> {
+        if self.seam_repair {
+            return self.verified_seam_repair(take);
+        }
+        self.verified_contiguous_live(take)
+    }
+
+    fn verified_contiguous_live(&self, take: &mut Recovered) -> io::Result<Option<VerifiedLive>> {
         let summary = take.summary();
         let valid_join_proof = if self.independent_timed_boundary {
             self.timestamp_owned && !self.checked_joins
@@ -233,8 +501,292 @@ impl StoppedLiveCoverage {
             silent || (quiet_boundary && tail.len() as u64 == tail_samples)
         };
         Ok((covered && !raw.is_empty() && text_end == self.decoded_end && audio_end == self.frames && safe_tail)
-            .then_some(VerifiedLive { text: raw, tail }))
+            .then(|| {
+                let channels = summary.format.channels;
+                let tail_frames = if channels == 0 { 0 } else { tail.len() as u64 / u64::from(channels) };
+                VerifiedLive {
+                    text: raw,
+                    tail,
+                    suffix_text: String::new(),
+                    tail_frames,
+                    suffix_frames: 0,
+                    channels,
+                    leading_guard: self.decoded_end > 0,
+                    trailing_guard: false,
+                    windowed_repair: false,
+                }
+            }))
     }
+
+    fn verified_seam_repair(&self, take: &mut Recovered) -> io::Result<Option<VerifiedLive>> {
+        let summary = take.summary();
+        if !self.timestamp_owned
+            || !self.independent_timed_boundary
+            || self.checked_joins
+            || self.quiet_join_ms != DEFAULT_QUIET_JOIN_MS
+            || summary.state != State::Completed
+            || summary.tail != Tail::Clean
+            || summary.frames != self.frames
+            || summary.segments != self.segments
+            || self.segments == 0
+            || self.frames == 0
+            || self.decoded_end > summary.frames
+            || self.safe_seams.len() > MAX_SAFE_SEAMS
+            || !self.safe_seams.windows(2).all(|pair| pair[0] < pair[1])
+            || self.safe_seams.iter().any(|&frame| frame == 0 || frame >= summary.frames)
+        {
+            return Ok(None);
+        }
+        let format = summary.format;
+        let rate = u64::from(format.sample_rate);
+        if rate == 0 || format.channels == 0 {
+            return Ok(None);
+        }
+        let quiet_frames = (rate * u64::from(DEFAULT_QUIET_JOIN_MS)).div_ceil(1000);
+        if quiet_frames == 0 {
+            return Ok(None);
+        }
+        let frame_bytes = u64::from(format.channels) * 2;
+        let mut audio_end = 0u64;
+        let mut segments = Vec::<(u64, u64)>::new();
+        let mut segment_count = 0u64;
+        let mut quiet: Vec<bool> = self.safe_seams.iter().map(|&seam| {
+            seam >= quiet_frames && seam.checked_add(quiet_frames).is_some_and(|end| end <= summary.frames)
+        }).collect();
+        let mut invalid = false;
+        take.visit(|record| {
+            match record {
+                Record::Pcm(bytes) => {
+                    let start = audio_end;
+                    let frames = bytes.len() as u64 / frame_bytes;
+                    audio_end += frames;
+                    for (index, &seam) in self.safe_seams.iter().enumerate() {
+                        if !quiet[index] {
+                            continue;
+                        }
+                        let from_frame = seam.saturating_sub(quiet_frames);
+                        let to_frame = seam + quiet_frames;
+                        if start < to_frame && audio_end > from_frame {
+                            let first = (from_frame.saturating_sub(start) * frame_bytes) as usize;
+                            let last = ((audio_end.min(to_frame) - start) * frame_bytes) as usize;
+                            let all_quiet = bytes.get(first..last).is_some_and(|slice| {
+                                slice.chunks_exact(2).all(|pair| {
+                                    i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs() <= QUIET_PEAK
+                                })
+                            });
+                            if !all_quiet {
+                                quiet[index] = false;
+                            }
+                        }
+                    }
+                }
+                Record::Segment {
+                    start_frame,
+                    end_frame,
+                    ..
+                } => {
+                    segment_count += 1;
+                    if start_frame >= end_frame
+                        || end_frame > summary.frames
+                        || segments.last().is_some_and(|&(_, prior_end)| start_frame < prior_end)
+                    {
+                        invalid = true;
+                    } else {
+                        segments.push((start_frame, end_frame));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        if invalid || audio_end != summary.frames || segment_count != self.segments || segments.is_empty() {
+            return Ok(None);
+        }
+        let has_boundary = |frame: u64| {
+            segments.iter().any(|&(start, end)| start == frame || end == frame)
+        };
+        let mut cuts = vec![0u64, summary.frames];
+        for (index, &seam) in self.safe_seams.iter().enumerate() {
+            if quiet[index] && has_boundary(seam) {
+                cuts.push(seam);
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut preserved = Vec::<(u64, u64)>::new();
+        for pair in cuts.windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            if start >= end {
+                continue;
+            }
+            let mut position = start;
+            let mut covered = true;
+            for &(segment_start, segment_end) in &segments {
+                if segment_end <= start || segment_start >= end {
+                    continue;
+                }
+                if segment_start != position || segment_end > end {
+                    covered = false;
+                    break;
+                }
+                position = segment_end;
+            }
+            if covered && position == end {
+                if let Some(last) = preserved.last_mut() && last.1 == start {
+                    last.1 = end;
+                } else {
+                    preserved.push((start, end));
+                }
+            }
+        }
+        if preserved.is_empty() {
+            return Ok(None);
+        }
+        if preserved.len() == 1 && preserved[0] == (0, summary.frames) {
+            let combined = collect_complete_text(take)?;
+            if combined.trim().is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(VerifiedLive {
+                text: combined,
+                tail: Vec::new(),
+                suffix_text: String::new(),
+                tail_frames: 0,
+                suffix_frames: 0,
+                channels: format.channels,
+                leading_guard: false,
+                trailing_guard: false,
+                windowed_repair: false,
+            }));
+        }
+        let mut holes = Vec::<(u64, u64)>::new();
+        let mut cursor = 0u64;
+        for &(start, end) in &preserved {
+            if cursor < start {
+                holes.push((cursor, start));
+            }
+            cursor = end;
+        }
+        if cursor < summary.frames {
+            holes.push((cursor, summary.frames));
+        }
+        if holes.len() != 1 {
+            return Ok(None);
+        }
+        let (gap_start, gap_end) = holes[0];
+        if gap_start >= gap_end {
+            return Ok(None);
+        }
+        let prefix_range = (gap_start > 0)
+            .then(|| preserved.iter().find(|&&(a, b)| a == 0 && b == gap_start).copied())
+            .flatten();
+        let suffix_range = (gap_end < summary.frames)
+            .then(|| preserved.iter().find(|&&(a, b)| a == gap_end && b == summary.frames).copied())
+            .flatten();
+        if (gap_start > 0 && prefix_range.is_none()) || (gap_end < summary.frames && suffix_range.is_none()) {
+            return Ok(None);
+        }
+        let gap_frames = gap_end - gap_start;
+        let Some(gap_samples) = gap_frames.checked_mul(u64::from(format.channels)) else {
+            return Ok(None);
+        };
+        if gap_samples > MAX_REPAIR_SAMPLES {
+            return Ok(None);
+        }
+        let (prefix_text, suffix_text, pcm) = collect_repair_plan(
+            take,
+            prefix_range,
+            suffix_range,
+            gap_start,
+            gap_end,
+            format,
+        )?;
+        if pcm.len() as u64 != gap_samples || (prefix_text.trim().is_empty() && suffix_text.trim().is_empty()) {
+            return Ok(None);
+        }
+        let normalized = (u128::from(gap_frames) * 16_000).div_ceil(u128::from(rate));
+        Ok(Some(VerifiedLive {
+            text: prefix_text,
+            tail: pcm,
+            suffix_text,
+            tail_frames: gap_frames,
+            suffix_frames: if gap_end < summary.frames { summary.frames - gap_end } else { 0 },
+            channels: format.channels,
+            leading_guard: gap_start > 0,
+            trailing_guard: gap_end < summary.frames,
+            windowed_repair: normalized > u128::from(TIMED_OWNED_FRAME_LIMIT),
+        }))
+    }
+}
+
+fn push_segment_text(target: &mut String, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    if !target.is_empty() {
+        target.push(' ');
+    }
+    target.push_str(text);
+}
+
+fn collect_complete_text(take: &mut Recovered) -> io::Result<String> {
+    let mut text = String::new();
+    take.visit(|record| {
+        if let Record::Segment { text: segment, .. } = record {
+            push_segment_text(&mut text, segment);
+        }
+        Ok(())
+    })?;
+    Ok(text)
+}
+
+fn collect_repair_plan(
+    take: &mut Recovered,
+    prefix: Option<(u64, u64)>,
+    suffix: Option<(u64, u64)>,
+    gap_start: u64,
+    gap_end: u64,
+    format: PcmFormat,
+) -> io::Result<(String, String, Vec<i16>)> {
+    let channels = usize::from(format.channels);
+    let frame_bytes = channels * 2;
+    let mut audio_end = 0u64;
+    let mut prefix_text = String::new();
+    let mut suffix_text = String::new();
+    let capacity = usize::try_from(gap_end - gap_start)
+        .ok()
+        .and_then(|frames| frames.checked_mul(channels))
+        .ok_or_else(|| io::Error::other("The repair region exceeds the supported memory bound."))?;
+    let mut pcm = Vec::with_capacity(capacity);
+    take.visit(|record| {
+        match record {
+            Record::Pcm(bytes) => {
+                let start = audio_end;
+                audio_end += bytes.len() as u64 / frame_bytes as u64;
+                if start < gap_end && audio_end > gap_start {
+                    let first = (gap_start.saturating_sub(start) * frame_bytes as u64) as usize;
+                    let last = ((audio_end.min(gap_end) - start) * frame_bytes as u64) as usize;
+                    let slice = bytes.get(first..last).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "saved PCM range is incomplete")
+                    })?;
+                    pcm.extend(slice.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])));
+                }
+            }
+            Record::Segment {
+                start_frame,
+                end_frame,
+                text,
+            } => {
+                if prefix.is_some_and(|(start, end)| start_frame >= start && end_frame <= end) {
+                    push_segment_text(&mut prefix_text, text);
+                } else if suffix.is_some_and(|(start, end)| start_frame >= start && end_frame <= end) {
+                    push_segment_text(&mut suffix_text, text);
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok((prefix_text, suffix_text, pcm))
 }
 
 #[cfg(test)]

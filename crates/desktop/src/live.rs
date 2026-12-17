@@ -18,6 +18,8 @@ const WORDLESS_WINDOW: &str = "Engine returned no text for this window.";
 const QUIET_PEAK: u16 = 256;
 const DEFAULT_QUIET_JOIN_MS: u16 = 250;
 const SHORT_QUIET_JOIN_MS: u16 = 150;
+/// Bound the live-proven quiet seams carried into the Stop proof. Exceeding it disables local seam repair and keeps the existing conservative path.
+pub(super) const MAX_SAFE_SEAMS: usize = 1024;
 
 mod final_decode;
 pub(crate) mod final_stream;
@@ -27,6 +29,7 @@ mod owned_windows;
 mod normalization;
 mod preprocessing;
 pub(crate) use owned_live::OwnedLive;
+pub(crate) use final_decode::RepairWindow;
 pub use final_decode::StoppedLiveCoverage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +80,12 @@ pub struct LiveStatus {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Default)]
+struct SafeSeams {
+    frames: Vec<u64>,
+    overflow: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct LiveMonitor(Arc<MonitorState>);
 
@@ -98,6 +107,8 @@ struct MonitorState {
     /// Once a committed join crosses continuous speech, keep only the prefix preceding that join.
     unsafe_join: AtomicBool,
     quiet_prefix: std::sync::atomic::AtomicU64,
+    /// Independently quiet live joins proven on the original PCM. Bounded; overflow forces the full-source fallback.
+    safe_seams: Mutex<SafeSeams>,
     timestamp_owned: AtomicBool,
     timestamp_eof: AtomicBool,
     timestamp_cancel: Mutex<Option<Cancellation>>,
@@ -124,6 +135,7 @@ impl LiveMonitor {
             last_commit_quiet: AtomicBool::new(true),
             unsafe_join: AtomicBool::new(false),
             quiet_prefix: Default::default(),
+            safe_seams: Mutex::new(SafeSeams::default()),
             timestamp_owned: AtomicBool::new(false),
             timestamp_eof: AtomicBool::new(false),
             timestamp_cancel: Mutex::new(None),
@@ -215,6 +227,23 @@ impl LiveMonitor {
             unsafe_join: self.0.unsafe_join.load(Ordering::Relaxed),
             measured_audio_per_wall,
         }
+    }
+
+    fn record_safe_seam(&self, frame: u64) {
+        let mut seams = self.0.safe_seams.lock().unwrap_or_else(|e| e.into_inner());
+        if seams.overflow || frame == 0 || seams.frames.last().is_some_and(|last| frame <= *last) {
+            return;
+        }
+        if seams.frames.len() == MAX_SAFE_SEAMS {
+            seams.overflow = true;
+            return;
+        }
+        seams.frames.push(frame);
+    }
+
+    fn safe_seams(&self) -> Option<Vec<u64>> {
+        let seams = self.0.safe_seams.lock().unwrap_or_else(|e| e.into_inner());
+        (!seams.overflow).then(|| seams.frames.clone())
     }
 
     fn reusable_frames(&self, status: &LiveStatus) -> Option<u64> {
@@ -751,6 +780,7 @@ mod tests {
                 frames,
                 sample_rate,
                 measured_audio_per_wall: Some(measured),
+                reused_suffix_frames: 0,
             });
             let projection = pass.projection();
             assert_eq!(projection.kind, SpeechPassKind::UnsafeJoin);

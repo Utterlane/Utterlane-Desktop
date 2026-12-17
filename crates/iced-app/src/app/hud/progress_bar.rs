@@ -381,6 +381,7 @@ mod tests {
                     frames: 1_000,
                     sample_rate: 100,
                     measured_audio_per_wall: Some(2.0),
+                    reused_suffix_frames: 0,
                 }),
             },
             start,
