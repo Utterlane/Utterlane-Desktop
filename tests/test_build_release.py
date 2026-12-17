@@ -219,7 +219,8 @@ class PreflightAndPlanTests(unittest.TestCase):
             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
         ):
             code = R.main(["plan", "--output", str(fixture.output), "--scratch", str(fixture.scratch),
-                           "--store", str(fixture.store), "--inputs-root", str(fixture.inputs_root)])
+                           "--store", str(fixture.store), "--inputs-root", str(fixture.inputs_root),
+                           "--peak-bytes", str(4 * 1024 * 1024), "--reserve-bytes", str(4 * 1024 * 1024)])
         self.assertEqual(code, 0, err.getvalue())
         self.assertEqual(json.loads(out.getvalue())["version"], VERSION)
         with contextlib.redirect_stderr(io.StringIO()):
@@ -409,6 +410,44 @@ class BuildValidationTests(unittest.TestCase):
             handle.writestr("Utterlane-Desktop-1.2.3-windows-x64/models/x.gguf", b"x")
         with self.assertRaisesRegex(R.ReleaseError, "model weights"):
             R.verify_no_model_weights_in_package(package, archive)
+
+    def test_zip_extraction_rejects_drive_paths_outside_entries_and_case_collisions(self):
+        fixture = Fixture(self)
+        for index, names in enumerate((
+            ["Utterlane-Desktop-1.2.3-windows-x64/C:/escape.txt"],
+            ["outside/file.txt"],
+            ["Utterlane-Desktop-1.2.3-windows-x64/a", "Utterlane-Desktop-1.2.3-windows-x64/A"],
+            ["Utterlane-Desktop-1.2.3-windows-x64/./alias.txt"],
+        )):
+            archive = fixture.root / f"unsafe-{index}.zip"
+            with zipfile.ZipFile(archive, "w") as handle:
+                for name in names:
+                    handle.writestr(name, b"x")
+            destination = fixture.root / f"extract-{index}"
+            with self.assertRaisesRegex(R.ReleaseError, "unsafe ZIP entry|outside release folder|duplicate or case-colliding"):
+                R.extract_verified_zip(archive, destination, "Utterlane-Desktop-1.2.3-windows-x64")
+            self.assertFalse((fixture.root / "escape.txt").exists())
+
+    def test_release_lane_keeps_exit_unset_and_preserves_historical_peak(self):
+        fixture = Fixture(self)
+        context = fixture.prepare()
+        lane_dir = context.scratch / "lanes" / context.scratch_lane
+        lane_dir.mkdir(parents=True)
+        historical = 20 * 1024**3
+        (lane_dir / "peak.json").write_text(json.dumps({"peak_budget_bytes": historical}), encoding="utf-8")
+        run = R.ReleaseRun(context)
+        with patch.object(R.shutil, "disk_usage", return_value=SimpleNamespace(free=100 * 1024**3)):
+            run.allocate()
+            receipt = json.loads(run.receipt.read_text(encoding="utf-8"))
+            self.assertIsNone(receipt["runs"][-1]["exit_code"])
+            run.run_command("fixture-command", [sys.executable, "-c", "print('ok')"], log_name="fixture")
+            self.assertIsNone(json.loads(run.receipt.read_text(encoding="utf-8"))["runs"][-1]["exit_code"])
+            run.finish(status="unresolved", reason="fixture failure")
+        receipt = json.loads(run.receipt.read_text(encoding="utf-8"))
+        self.assertEqual(receipt["status"], "unresolved")
+        self.assertEqual(receipt["runs"][-1]["exit_code"], 1)
+        self.assertEqual(receipt["steps"][0]["exit_code"], 0)
+        self.assertGreaterEqual(json.loads((lane_dir / "peak.json").read_text())["peak_budget_bytes"], historical)
 
 
 def package_windows_digest(path: Path) -> str:

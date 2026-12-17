@@ -104,6 +104,7 @@ class ReleaseContext:
     reserve_bytes: int = build_scratch.RESERVE
     jobs: int = DEFAULT_JOBS
     variant: str = "default"
+    warnings: list[str] = field(default_factory=list)
 
 
 def now_utc() -> str:
@@ -553,12 +554,23 @@ def prepare(args: argparse.Namespace, *, host_platform: str | None = None) -> Re
             f"{admission['reserve_bytes']}); shortfall {shortfall} bytes"
         ])
 
+    warnings: list[str] = []
+    if platform == "windows-x64":
+        build_path = storage.scratch / "lanes" / lane / ("0" * 32) / "builds" / "speaker-avx512"
+        if len(str(build_path)) > 170:
+            warnings.append(
+                f"Windows scratch path is long ({len(str(build_path))} characters to a native build root); "
+                "the MSVC link step can fail with LNK1104 above the 260-character limit. Use a short local "
+                r"--scratch such as C:\lr-release (see COMMON_PITFALLS.md)."
+            )
+
     return ReleaseContext(
         root=root, platform=platform, host_platform=detected, output=output,
         scratch=storage.scratch, store=storage.store, inputs_root=inputs_root,
         version=version, source_commit=source_commit, source_url=source_url,
         toolchain=toolchain, inputs=inputs, pin=pin, scratch_lane=lane, admission=admission,
         peak_bytes=args.peak_bytes, reserve_bytes=args.reserve_bytes, jobs=args.jobs, variant=args.variant,
+        warnings=warnings,
     )
 
 
@@ -678,6 +690,7 @@ def build_plan(ctx: ReleaseContext) -> dict[str, Any]:
         "tools": ctx.toolchain,
         "inputs": ctx.inputs,
         "jobs": ctx.jobs,
+        "warnings": ctx.warnings,
         **plan,
     }
 
@@ -753,6 +766,7 @@ class ReleaseRun:
         self.baseline_free = 0
         self.minimum_free = 0
         self.started = now_utc()
+        self.peak_budget = self.ctx.peak_bytes
         self.data: dict[str, Any] = {}
 
     @property
@@ -774,6 +788,7 @@ class ReleaseRun:
             target_id = build_scratch.identity(build_scratch.checked_path(self.target))
             self.baseline_free = admission["baseline_free_bytes"]
             self.minimum_free = self.baseline_free
+            self.peak_budget = admission["peak_budget_bytes"]
             self.data = {
                 "schema": 1,
                 "project": str(self.storage.project),
@@ -834,7 +849,7 @@ class ReleaseRun:
         lane_dir.mkdir(parents=True, exist_ok=True)
         build_scratch.write_json(
             lane_dir / "peak.json",
-            {"peak_budget_bytes": max(peak, self.ctx.peak_bytes)},
+            {"peak_budget_bytes": max(peak, self.ctx.peak_bytes, self.peak_budget)},
         )
 
     def set_step(self, name: str, **fields: Any) -> None:
@@ -849,9 +864,17 @@ class ReleaseRun:
         log_path = self.logs / f"{log_name}.log"
         print(f"[release] {name}: {' '.join(map(str, command))}", flush=True)
         started = time.monotonic()
+        temporary = self.target / ".batch-tmp"
+        run_env = dict(os.environ)
+        run_env.update(
+            TMP=str(temporary), TEMP=str(temporary), TMPDIR=str(temporary),
+            CARGO_NET_OFFLINE="true", RUSTUP_AUTO_INSTALL="0", PYTHONDONTWRITEBYTECODE="1",
+        )
+        if env:
+            run_env.update(env)
         with log_path.open("wb") as log:
             process = subprocess.Popen(
-                list(map(str, command)), cwd=cwd or self.ctx.root, env=env,
+                list(map(str, command)), cwd=cwd or self.ctx.root, env=run_env,
                 stdout=log, stderr=subprocess.STDOUT,
             )
             while process.poll() is None:
@@ -863,9 +886,6 @@ class ReleaseRun:
                     pass
         self.sample_free()
         duration = round(time.monotonic() - started, 2)
-        entry = self.data["runs"][-1]
-        entry["exit_code"] = process.returncode
-        entry["finished_at"] = now_utc()
         self.set_step(name, command=list(map(str, command)), exit_code=process.returncode,
                       duration_seconds=duration, log=str(log_path))
         if process.returncode != 0:
@@ -880,12 +900,16 @@ class ReleaseRun:
             "--toolchain", RUST_TOOLCHAIN, "--variant", self.ctx.variant, "--", *cargo_args,
         ]
         log_path = self.logs / f"{log_name}.log"
+        result_path = self.logs / f"{log_name}.stdout.json"
         print(f"[release] {name}: {' '.join(map(str, command))}", flush=True)
         started = time.monotonic()
-        with log_path.open("wb") as log:
+        # Write the result to a file instead of a PIPE. A Windows PIPE blocks the
+        # child at about 4 KiB when this parent waits without draining it, which
+        # is below the size of a build-scratch result with real paths.
+        with log_path.open("wb") as log, result_path.open("wb") as result_file:
             process = subprocess.Popen(
                 command, cwd=self.ctx.root, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
-                stdout=subprocess.PIPE, stderr=log, text=True,
+                stdout=result_file, stderr=log,
             )
             while process.poll() is None:
                 self.sample_free()
@@ -893,19 +917,34 @@ class ReleaseRun:
                     process.wait(timeout=1)
                 except subprocess.TimeoutExpired:
                     pass
-            stdout = process.stdout.read() if process.stdout else ""
         self.sample_free()
         duration = round(time.monotonic() - started, 2)
+        stdout = result_path.read_text(encoding="utf-8", errors="replace")
         try:
             result = json.loads(stdout)
         except json.JSONDecodeError as error:
-            raise ReleaseError(f"{name}: build-scratch returned invalid JSON: {error}; log {log_path}\n{tail_lines(log_path)}") from error
+            raise ReleaseError(
+                f"{name}: build-scratch returned invalid JSON: {error}; stderr {log_path}; stdout {result_path}\n"
+                f"{tail_lines(log_path)}"
+            ) from error
         self.set_step(name, command=command, exit_code=process.returncode,
-                      duration_seconds=duration, log=str(log_path),
+                      duration_seconds=duration, log=str(log_path), result=str(result_path),
                       target=result.get("target"), receipt=result.get("receipt"),
-                      observed_peak_bytes=result.get("observed_peak_bytes"))
+                      observed_peak_bytes=result.get("observed_peak_bytes"),
+                      admitted=result.get("admitted"))
+        if not result.get("admitted", True):
+            required = result.get("required_free_bytes")
+            free = result.get("baseline_free_bytes")
+            shortfall = (required - free) if isinstance(required, int) and isinstance(free, int) else "unknown"
+            raise ReleaseError(
+                f"{name}: Cargo batch admission refused: free {free} bytes, required {required}, "
+                f"shortfall {shortfall} bytes; details {result_path}"
+            )
         if process.returncode != 0 or result.get("exit_code") != 0:
-            raise ReleaseError(f"{name} failed with exit code {process.returncode}; log {log_path}\n{tail_lines(log_path)}")
+            raise ReleaseError(
+                f"{name} failed with exit code {process.returncode}; log {log_path}; result {result_path}\n"
+                f"{tail_lines(log_path)}"
+            )
         self.data.setdefault("cargo_receipts", []).append({
             "name": name, "receipt": result.get("receipt"), "target": result.get("target"),
             "observed_peak_bytes": result.get("observed_peak_bytes"),
@@ -913,8 +952,11 @@ class ReleaseRun:
         return result
 
     def finish(self, *, status: str, reason: str) -> None:
-        if self.data["runs"][-1].get("exit_code") is None:
-            self.data["runs"][-1]["exit_code"] = 0 if status == "open" else 1
+        # The build-scratch receipt's single overall exit_code stays None while
+        # the release lane is live, so close cannot remove a target still in use.
+        # Per-command results remain in steps with their own exit_code fields.
+        self.data["runs"][-1]["exit_code"] = 0 if status == "open" else 1
+        self.data["runs"][-1]["finished_at"] = now_utc()
         self.data.update(status=status, reason=reason)
         self.save()
 
@@ -933,6 +975,7 @@ def stage_windows_crispasr_bundle(ctx: ReleaseContext, run: ReleaseRun, speech_w
         admission = storage.admission(run.lane_dir, run.lane_dir / "peak.json", args)
         if not admission["admitted"]:
             raise ReleaseError(f"scratch admission refused before native builds: free {admission['baseline_free_bytes']}, required {admission['required_free_bytes']}")
+        run.peak_budget = max(run.peak_budget, admission["peak_budget_bytes"])
         build_scratch.write_json(storage.writer, {"receipt": str(run.receipt)})
         written_writer = True
         try:
@@ -1043,16 +1086,27 @@ def verify_no_model_weights_in_package(package: Path, zip_path: Path | None = No
 
 def extract_verified_zip(zip_path: Path, destination: Path, folder_name: str) -> Path:
     destination.mkdir(parents=True)
+    seen: set[str] = set()
     with zipfile.ZipFile(zip_path) as archive:
-        names = archive.namelist()
-        if len(names) != len(set(names)):
-            raise ReleaseError("ZIP contains duplicate entries")
         for info in archive.infolist():
-            name = info.filename
-            if "\\" in name or name.startswith("/") or ".." in name.split("/"):
-                raise ReleaseError(f"unsafe ZIP entry: {name}")
-            target = destination / name
-            if info.is_dir():
+            raw = info.filename
+            if not raw or "\\" in raw or ":" in raw or raw.startswith("/"):
+                raise ReleaseError(f"unsafe ZIP entry: {raw}")
+            is_directory = info.is_dir()
+            name = raw.rstrip("/") if is_directory else raw
+            parts = name.split("/")
+            if not name or any(part in ("", ".", "..") for part in parts):
+                raise ReleaseError(f"unsafe ZIP entry: {raw}")
+            if parts[0] != folder_name or len(parts) < 2:
+                raise ReleaseError(f"ZIP entry outside release folder {folder_name}: {raw}")
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                raise ReleaseError(f"ZIP entry must not be a symbolic link: {raw}")
+            folded = name.casefold()
+            if folded in seen:
+                raise ReleaseError(f"duplicate or case-colliding ZIP entry: {raw}")
+            seen.add(folded)
+            target = destination.joinpath(*parts)
+            if is_directory:
                 target.mkdir(parents=True, exist_ok=True)
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -1221,42 +1275,65 @@ def build_windows(ctx: ReleaseContext) -> dict[str, Any]:
 
 def build_unix(ctx: ReleaseContext) -> dict[str, Any]:
     outputs = expected_release_outputs(ctx.root, ctx.platform, ctx.version, ctx.output)
-    batch = uuid.uuid4().hex
-    work_parent = ctx.scratch / "unix-build" / batch
-    work = work_parent / "work"
-    work_parent.mkdir(parents=True, exist_ok=True)
-    ctx.output.parent.mkdir(parents=True, exist_ok=True)
-    log_dir = ctx.scratch / "unix-logs" / batch
-    log_dir.mkdir(parents=True, exist_ok=True)
-    relocate = ctx.scratch / "unix-verify" / batch / "relocated package"
-    relocate.parent.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, RUSTUP_TOOLCHAIN=RUST_TOOLCHAIN, CARGO_INCREMENTAL="0", PYTHONDONTWRITEBYTECODE="1")
-    build_log = log_dir / "build-unix-release.log"
-    print(f"[release] build-unix-release: {ctx.platform}", flush=True)
-    completed = subprocess.run(
-        [sys.executable, "-B", str(ctx.root / "scripts/build_unix_release.py"),
-         "build", "--platform", ctx.platform, "--scratch", str(work), "--output", str(ctx.output)],
-        cwd=ctx.root, env=env, check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-    )
-    build_log.write_text(completed.stdout, encoding="utf-8")
-    if completed.returncode != 0:
-        raise ReleaseError(f"build-unix-release failed with exit code {completed.returncode}; log {build_log}\n{tail_lines(build_log)}")
-    verify_log = log_dir / "verify-unix-runtime.log"
-    print(f"[release] verify-unix-runtime: {ctx.platform}", flush=True)
-    completed = subprocess.run(
-        [sys.executable, "-B", str(ctx.root / "scripts/verify_unix_runtime.py"),
-         "--platform", ctx.platform, "--archive", str(outputs["archive"]), "--sources", str(outputs["sources"]),
-         "--receipt", str(outputs["receipt"]), "--relocate", str(relocate), "--source-commit", ctx.source_commit],
-        cwd=ctx.root, env=env, check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-    )
-    verify_log.write_text(completed.stdout, encoding="utf-8")
-    if completed.returncode != 0:
-        raise ReleaseError(f"verify-unix-runtime failed with exit code {completed.returncode}; log {verify_log}\n{tail_lines(verify_log)}")
-    missing = [str(path) for path in outputs.values() if not path.is_file()]
-    if missing:
-        raise ReleaseError(f"Unix release outputs missing after verification: {', '.join(missing)}")
-    return {"platform": ctx.platform, "outputs": {key: str(path) for key, path in outputs.items()},
-            "logs": {"build": str(build_log), "verify": str(verify_log)}}
+    run = ReleaseRun(ctx)
+    run.allocate()
+    try:
+        work_parent = run.target / "unix"
+        work = work_parent / "work"
+        work_parent.mkdir(parents=True)
+        ctx.output.parent.mkdir(parents=True, exist_ok=True)
+        relocate_parent = run.target / "unix-verify"
+        relocate = relocate_parent / "relocated package"
+        relocate_parent.mkdir()
+        env = dict(os.environ, RUSTUP_TOOLCHAIN=RUST_TOOLCHAIN, CARGO_INCREMENTAL="0", PYTHONDONTWRITEBYTECODE="1")
+        storage = run.storage
+        args = SimpleNamespace(peak_bytes=ctx.peak_bytes, reserve_bytes=ctx.reserve_bytes)
+        written_writer = False
+        with build_scratch.coordinator(storage.scratch):
+            storage.check_writer()
+            admission = storage.admission(run.lane_dir, run.lane_dir / "peak.json", args)
+            if not admission["admitted"]:
+                raise ReleaseError(
+                    f"scratch admission refused before Unix build: free {admission['baseline_free_bytes']}, "
+                    f"required {admission['required_free_bytes']}"
+                )
+            run.peak_budget = max(run.peak_budget, admission["peak_budget_bytes"])
+            build_scratch.write_json(storage.writer, {"receipt": str(run.receipt)})
+            written_writer = True
+            try:
+                run.run_command(
+                    "build-unix-release",
+                    [sys.executable, "-B", str(ctx.root / "scripts/build_unix_release.py"),
+                     "build", "--platform", ctx.platform, "--scratch", str(work), "--output", str(ctx.output)],
+                    log_name="build-unix-release", env=env,
+                )
+                run.run_command(
+                    "verify-unix-runtime",
+                    [sys.executable, "-B", str(ctx.root / "scripts/verify_unix_runtime.py"),
+                     "--platform", ctx.platform, "--archive", str(outputs["archive"]),
+                     "--sources", str(outputs["sources"]), "--receipt", str(outputs["receipt"]),
+                     "--relocate", str(relocate), "--source-commit", ctx.source_commit],
+                    log_name="verify-unix-runtime", env=env,
+                )
+            finally:
+                if written_writer:
+                    storage.writer.unlink(missing_ok=True)
+        missing = [str(path) for path in outputs.values() if not path.is_file()]
+        if missing:
+            raise ReleaseError(f"Unix release outputs missing after verification: {', '.join(missing)}")
+        run.finish(status="open", reason="Local Unix release built and verified; inspect evidence and retain or close with scripts/build_scratch.py.")
+        return {
+            "platform": ctx.platform, "outputs": {key: str(path) for key, path in outputs.items()},
+            "build_receipt": str(run.receipt), "scratch_target": str(run.target),
+            "logs": {"build": str(run.logs / "build-unix-release.log"),
+                     "verify": str(run.logs / "verify-unix-runtime.log")},
+        }
+    except BaseException as error:
+        try:
+            run.finish(status="unresolved", reason=f"Local Unix release failed: {error}")
+        except Exception:
+            pass
+        raise
 
 
 def build_release(ctx: ReleaseContext) -> dict[str, Any]:
@@ -1331,6 +1408,8 @@ def main(argv: list[str] | None = None) -> int:
     if arguments.command == "plan":
         print(json.dumps(plan, indent=2, sort_keys=True))
         return 0
+    for warning in context.warnings:
+        print(f"Warning: {warning}", file=sys.stderr)
     try:
         result = build_release(context)
     except (ReleaseError, OSError, ValueError, subprocess.SubprocessError,
