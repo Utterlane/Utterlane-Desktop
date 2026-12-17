@@ -46,7 +46,7 @@ fn quiet_windows_preserve_plain_captions_and_stitch_timing_on_the_original_clock
     };
     let mut calls = 0;
     let FinalStream { text: plain, words } = jobs
-        .stream_finalized(&mut take, &observer, true, |pcm, timing| {
+        .stream_finalized(&mut take, &observer, true, |pcm, timing, _events| {
             assert!(timing);
             calls += 1;
             // The middle quiet window never reaches the decoder; the 36-second offset still counts both preceding windows.
@@ -105,6 +105,99 @@ fn quiet_windows_preserve_plain_captions_and_stitch_timing_on_the_original_clock
 }
 
 #[test]
+fn native_window_progress_maps_monotonically_before_captions_and_completion() {
+    let root = tempfile::tempdir().unwrap();
+    let jobs = JobStore::open(root.path()).unwrap();
+    let mut take = sealed_meeting(root.path()).recover(TAKE).unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let observer = {
+        let events = events.clone();
+        move |event| events.lock().unwrap().push(event)
+    };
+    let mut calls = 0;
+    let FinalStream { text, words } = jobs
+        .stream_finalized(&mut take, &observer, false, |_pcm, timing, progress| {
+            assert!(!timing);
+            calls += 1;
+            match calls {
+                1 => {
+                    progress(local_asr::DecodeEvent::Progress(
+                        DecodeProgress { completed: 1, total: 4 },
+                    ));
+                    progress(local_asr::DecodeEvent::Progress(
+                        DecodeProgress { completed: 2, total: 4 },
+                    ));
+                    // A decoder reporting less completed work cannot move the bar backwards.
+                    progress(local_asr::DecodeEvent::Progress(
+                        DecodeProgress { completed: 1, total: 4 },
+                    ));
+                    Ok(("first".into(), None))
+                }
+                2 => {
+                    progress(local_asr::DecodeEvent::Progress(
+                        DecodeProgress { completed: 1, total: 4 },
+                    ));
+                    progress(local_asr::DecodeEvent::Progress(
+                        DecodeProgress { completed: 1, total: 4 },
+                    ));
+                    Ok(("last".into(), None))
+                }
+                _ => panic!("a window was decoded twice"),
+            }
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(text, "first last");
+    assert!(words.is_none());
+    let progress = |completed| {
+        JobProgress::Decoder(DecodeProgress {
+            completed,
+            total: 450,
+        })
+    };
+    assert_eq!(
+        *events.lock().unwrap(),
+        [
+            progress(45),
+            progress(90),
+            JobProgress::Caption("first".into()),
+            progress(180),
+            progress(360),
+            progress(382),
+            JobProgress::Caption("last".into()),
+            progress(450),
+        ]
+    );
+}
+
+#[test]
+fn failed_stream_window_propagates_without_emitting_fake_completion() {
+    let root = tempfile::tempdir().unwrap();
+    let jobs = JobStore::open(root.path()).unwrap();
+    let mut take = sealed_meeting(root.path()).recover(TAKE).unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let observer = {
+        let events = events.clone();
+        move |event| events.lock().unwrap().push(event)
+    };
+    let result = jobs.stream_finalized(&mut take, &observer, false, |_, _, progress| {
+        progress(local_asr::DecodeEvent::Progress(
+            DecodeProgress { completed: 1, total: 4 },
+        ));
+        Err(io::Error::other("decoder failed"))
+    });
+    assert!(result.is_err());
+    assert_eq!(
+        *events.lock().unwrap(),
+        [JobProgress::Decoder(DecodeProgress {
+            completed: 45,
+            total: 450,
+        })]
+    );
+}
+
+#[test]
 fn missing_or_invalid_window_timing_preserves_the_complete_plain_result() {
     let root = tempfile::tempdir().unwrap();
     let jobs = JobStore::open(root.path()).unwrap();
@@ -124,7 +217,7 @@ fn missing_or_invalid_window_timing_preserves_the_complete_plain_result() {
             text,
             words: timing,
         } = jobs
-            .stream_finalized(&mut take, &|_| {}, true, |_, timing| {
+            .stream_finalized(&mut take, &|_| {}, true, |_, timing, _events| {
                 assert_eq!(Some(timing), requests.next());
                 Ok(responses.next().unwrap())
             })
@@ -144,7 +237,7 @@ fn changed_journal_stamp_discards_replay_words_without_discarding_plain() {
     let source = SpeakerSource::read(root.path(), TAKE).unwrap();
     let mut take = store.recover(TAKE).unwrap();
     let FinalStream { text: plain, words } = jobs
-        .stream_finalized(&mut take, &|_| {}, true, |_, _| {
+        .stream_finalized(&mut take, &|_| {}, true, |_, _, _events| {
             Ok(("yes".into(), Some(vec![word(1, Some(2), "yes")])))
         })
         .unwrap()
@@ -179,7 +272,7 @@ fn timing_budget_stops_future_requests_without_changing_plain_windows() {
         let mut take = store.recover(TAKE).unwrap();
         let mut calls = 0;
         let stream = jobs
-            .stream_finalized(&mut take, &|_| {}, true, |_, timing| {
+            .stream_finalized(&mut take, &|_| {}, true, |_, timing, _events| {
                 calls += 1;
                 // First exceed the aggregate budget on the penultimate request, despite every individual window fitting its budget.
                 assert_eq!(timing, calls < windows, "request {calls} of {windows}");
@@ -214,7 +307,7 @@ fn inferred_interval_cannot_cross_the_originating_window_end() {
     let mut take = sealed_meeting(root.path()).recover(TAKE).unwrap();
     let mut starts = [179, 2].into_iter();
     let stream = jobs
-        .stream_finalized(&mut take, &|_| {}, true, |_, _| {
+        .stream_finalized(&mut take, &|_| {}, true, |_, _, _events| {
             Ok((
                 "yes".into(),
                 Some(vec![word(starts.next().unwrap(), None, "yes")]),

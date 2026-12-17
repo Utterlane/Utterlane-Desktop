@@ -139,6 +139,34 @@ pub(crate) fn forward_repair_event(
     }
 }
 
+/// Project one window's native decoder share onto the global source frame clock.
+pub(crate) fn map_stream_progress(
+    sample: DecodeProgress,
+    window: std::ops::Range<u64>,
+    total_frames: u64,
+) -> Option<DecodeProgress> {
+    if sample.completed == 0
+        || sample.total == 0
+        || sample.completed > sample.total
+        || window.start >= window.end
+        || total_frames == 0
+    {
+        return None;
+    }
+    let window_frames = window.end.saturating_sub(window.start);
+    let offset = (u128::from(sample.completed) * u128::from(window_frames)
+        / u128::from(sample.total)) as u64;
+    let completed = window
+        .start
+        .saturating_add(offset)
+        .min(window.end)
+        .min(total_frames);
+    (completed > 0).then_some(DecodeProgress {
+        completed,
+        total: total_frames,
+    })
+}
+
 /// Forward events from a timed suffix decode without changing its word ownership or PCM coverage.
 #[cfg(test)]
 pub(crate) fn forward_timed_event(
@@ -302,6 +330,38 @@ mod tests {
                     }),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn window_progress_maps_to_global_frames_and_rejects_invalid_samples() {
+        assert_eq!(
+            map_stream_progress(
+                DecodeProgress { completed: 1, total: 4 },
+                360..450,
+                450,
+            ),
+            Some(DecodeProgress { completed: 382, total: 450 })
+        );
+        assert_eq!(
+            map_stream_progress(
+                DecodeProgress { completed: 4, total: 4 },
+                360..450,
+                450,
+            ),
+            Some(DecodeProgress { completed: 450, total: 450 })
+        );
+        for sample in [
+            DecodeProgress::RESET,
+            DecodeProgress { completed: 0, total: 4 },
+            DecodeProgress { completed: 5, total: 4 },
+            DecodeProgress { completed: 1, total: 0 },
+        ] {
+            assert_eq!(map_stream_progress(sample, 0..180, 450), None);
+        }
+        assert_eq!(
+            map_stream_progress(DecodeProgress { completed: 1, total: 4 }, 10..10, 450),
+            None
         );
     }
 

@@ -1,6 +1,7 @@
-//! Protocol fixture for one owned timed decode. It holds the response open after real progress so the
-//! parent must forward progress before it can receive the terminal word frame. The model file's
-//! suffix selects success (`GGUFprogress`) or failure (`GGUFfail`).
+//! Protocol fixture for one owned timed decode or one resident PCM timing-with-events decode. It
+//! holds the response open after real progress so the parent must forward progress before it can
+//! receive the terminal word frame. The model file's suffix selects success (`GGUFprogress`) or
+//! failure (`GGUFfail`).
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -69,6 +70,34 @@ fn main() {
             writeln!(output, "TEXT {}", words.len()).expect("write word header");
             output.write_all(words.as_bytes()).expect("write words");
             output.flush().expect("flush words");
+        } else if mode & 8 != 0 || mode == 2 {
+            assert!(mode == 8 || mode == 2, "PCM event mode must request timing or captions without full-source decode");
+            writeln!(output, "PROGRESS 1 4").expect("write first progress");
+            output.flush().expect("flush first progress");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !marker.exists() {
+                if Instant::now() >= deadline {
+                    eprintln!("timed PCM worker was not released after progress");
+                    std::process::exit(3);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if fail {
+                writeln!(output, "ERROR").expect("write failure");
+                output.flush().expect("flush failure");
+                return;
+            }
+            writeln!(output, "PROGRESS 2 4").expect("write second progress");
+            output.flush().expect("flush second progress");
+            if mode & 8 != 0 {
+                let words = "0:160 5\nhello";
+                writeln!(output, "WORDS {}", words.len()).expect("write words header");
+                output.write_all(words.as_bytes()).expect("write words");
+            }
+            let text = "hello";
+            writeln!(output, "TEXT {}", text.len()).expect("write text header");
+            output.write_all(text.as_bytes()).expect("write text");
+            output.flush().expect("flush terminal text");
         } else {
             let text = "fallback";
             writeln!(output, "TEXT {}", text.len()).expect("write fallback header");

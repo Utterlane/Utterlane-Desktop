@@ -246,6 +246,7 @@ enum DecodeObserver<'a> {
     Events(EventObserver<'a>),
     FullTiming {
         events: Option<EventObserver<'a>>,
+        captions: bool,
         words: &'a std::sync::Mutex<Option<Vec<TimedWord>>>,
     },
 }
@@ -267,7 +268,9 @@ impl<'a> DecodeObserver<'a> {
         match self {
             Self::Progress(_) => None,
             Self::Events(events) => Some(events),
-            Self::FullTiming { events, .. } => events,
+            Self::FullTiming {
+                events, captions, ..
+            } => events.filter(|_| captions),
         }
     }
 }
@@ -448,7 +451,12 @@ impl CrispAsr {
         path: impl AsRef<Path>,
         events: Option<EventObserver<'_>>,
     ) -> Result<(String, Option<Vec<TimedWord>>), AsrError> {
-        self.transcribe_with_timing(Input::Wav(open_wav(path.as_ref())?), events, DecodeRoute::AllowCli)
+        self.transcribe_with_timing(
+            Input::Wav(open_wav(path.as_ref())?),
+            events,
+            events.is_some(),
+            DecodeRoute::AllowCli,
+        )
     }
 
     pub fn transcribe_open_wav_with_timing(
@@ -456,13 +464,19 @@ impl CrispAsr {
         file: File,
         events: Option<EventObserver<'_>>,
     ) -> Result<(String, Option<Vec<TimedWord>>), AsrError> {
-        self.transcribe_with_timing(Input::Wav(validate_wav(file)?), events, DecodeRoute::AllowCli)
+        self.transcribe_with_timing(
+            Input::Wav(validate_wav(file)?),
+            events,
+            events.is_some(),
+            DecodeRoute::AllowCli,
+        )
     }
 
     fn transcribe_with_timing(
         &self,
         input: Input<'_>,
         events: Option<EventObserver<'_>>,
+        captions: bool,
         route: DecodeRoute,
     ) -> Result<(String, Option<Vec<TimedWord>>), AsrError> {
         let words = std::sync::Mutex::new(None);
@@ -470,6 +484,7 @@ impl CrispAsr {
             input,
             Some(DecodeObserver::FullTiming {
                 events,
+                captions,
                 words: &words,
             }),
             route,
@@ -532,7 +547,7 @@ impl CrispAsr {
         let input = Input::Pcm { header, samples };
         let route = if self.has_resident_session() { DecodeRoute::ImportResident } else { DecodeRoute::AllowCli };
         if want_timing {
-            self.transcribe_with_timing(input, None, route)
+            self.transcribe_with_timing(input, None, false, route)
         } else {
             self.transcribe_inner(input, None, route).map(|text| (text, None))
         }
@@ -588,7 +603,40 @@ impl CrispAsr {
         channels: u16,
     ) -> Result<(String, Option<Vec<TimedWord>>), AsrError> {
         let header = pcm_header(samples.len(), sample_rate, channels)?;
-        self.transcribe_with_timing(Input::Pcm { header, samples }, None, DecodeRoute::Resident)
+        self.transcribe_with_timing(Input::Pcm { header, samples }, None, false, DecodeRoute::Resident)
+    }
+
+    /// Like [`Self::transcribe_resident_pcm16_with_timing`], forwarding native progress events from the same decode attempt without requesting captions.
+    pub fn transcribe_resident_pcm16_with_timing_events(
+        &self,
+        samples: &[i16],
+        sample_rate: u32,
+        channels: u16,
+        observe: EventObserver<'_>,
+    ) -> Result<(String, Option<Vec<TimedWord>>), AsrError> {
+        let header = pcm_header(samples.len(), sample_rate, channels)?;
+        self.transcribe_with_timing(
+            Input::Pcm { header, samples },
+            Some(observe),
+            false,
+            DecodeRoute::Resident,
+        )
+    }
+
+    /// Queue a durable resident PCM window with best-effort events from that same decode attempt.
+    pub fn transcribe_resident_pcm16_with_events(
+        &self,
+        samples: &[i16],
+        sample_rate: u32,
+        channels: u16,
+        observe: EventObserver<'_>,
+    ) -> Result<String, AsrError> {
+        let header = pcm_header(samples.len(), sample_rate, channels)?;
+        self.transcribe_inner(
+            Input::Pcm { header, samples },
+            Some(DecodeObserver::Events(observe)),
+            DecodeRoute::Resident,
+        )
     }
 
     /// Decode one contextual window and return verified word starts on the source frame clock.
