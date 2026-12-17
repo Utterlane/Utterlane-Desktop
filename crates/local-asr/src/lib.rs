@@ -376,7 +376,7 @@ impl CrispAsr {
                     // that may reject unknown flags are passed to a real decode.
                     let progress_supported =
                         bundled_executable().as_deref() == Some(candidate.as_path())
-                            || supports_print_progress(&candidate, &model, &cancellation);
+                            || supports_print_progress(&candidate, &model, &backend, &cancellation);
                     return Ok(Self {
                         cancellation,
                         executable: candidate,
@@ -960,13 +960,21 @@ fn probe_backend(
 
 /// Probe whether an external CrispASR accepts `--print-progress` without loading or decoding
 /// audio. A rejection or changed resolver response disables the option for real transcriptions.
-fn supports_print_progress(executable: &Path, model: &Path, cancellation: &Cancellation) -> bool {
+fn supports_print_progress(
+    executable: &Path,
+    model: &Path,
+    expected_backend: &str,
+    cancellation: &Cancellation,
+) -> bool {
     let mut probe = command(executable);
     probe
         .args(["--no-prints", "--dry-run-resolve", "--print-progress", "--model"])
         .arg(model);
     match run(probe, Input::None, "progress probe", cancellation) {
-        Ok((_, diagnostic)) => speech_backend(&diagnostic, model).is_ok(),
+        Ok((_, diagnostic)) => matches!(
+            speech_backend(&diagnostic, model),
+            Ok(actual) if actual == expected_backend
+        ),
         Err(_) => false,
     }
 }

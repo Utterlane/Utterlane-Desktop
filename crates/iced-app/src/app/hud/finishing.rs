@@ -767,6 +767,121 @@ mod tests {
     }
 
     #[test]
+    fn speaker_stage_after_completed_speech_pass_ignores_old_decoder_plan_staleness() {
+        use utterlane_desktop::finalization::{ESTIMATE_STALE_AFTER, FinishingPlan, StagePlan};
+        let start = Instant::now();
+        let mut finishing = Finishing::default();
+        finishing.begin_at(
+            "take-review".into(),
+            String::new(),
+            Some(
+                FinishingPlan::new(100, StagePlan::from_seconds(10.0, 10.0, 2.0))
+                    .with_final_asr(Some(StagePlan::from_seconds(10.0, 0.0, 2.0)))
+                    .with_final_speakers(Some(StagePlan::from_seconds(20.0, 0.0, 1.0))),
+            ),
+            start,
+        );
+        let pass = |attempt| SpeechPassEvent {
+            attempt,
+            update: SpeechPassUpdate::Started(SavedSpeechPass {
+                kind: SpeechPassKind::Remainder,
+                frames: 1_000,
+                sample_rate: 100,
+                measured_audio_per_wall: Some(2.0),
+                reused_suffix_frames: 0,
+            }),
+        };
+        finishing.speech("take-review", pass(1), start);
+        finishing.speech(
+            "take-review",
+            SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Decoder { completed: 5, total: 10 },
+            },
+            start + Duration::from_secs(1),
+        );
+        finishing.speech(
+            "take-review",
+            SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Decoder { completed: 10, total: 10 },
+            },
+            start + Duration::from_secs(2),
+        );
+        let speaker_at = start + Duration::from_secs(2);
+        finishing.speaker_started_at("take-review", speaker_at);
+        let take = finishing.visible(false).unwrap();
+        assert_eq!(take.title(), "Labeling speakers");
+        assert!((take.fraction_at(speaker_at).unwrap() - 1.0 / 3.0).abs() < 0.001);
+        assert_eq!(take.measurement_at(speaker_at, false), "≈ 20s left");
+        assert_eq!(
+            take.stale_deadline(speaker_at),
+            Some(speaker_at + ESTIMATE_STALE_AFTER)
+        );
+
+        let half = start + Duration::from_secs(4);
+        finishing.speaker_progress("take-review", 10 * 100, 20 * 100, half);
+        let take = finishing.visible(false).unwrap();
+        assert!((take.fraction_at(half).unwrap() - 2.0 / 3.0).abs() < 0.001);
+        assert_eq!(take.measurement_at(half, false), "≈ 10s left");
+        assert_eq!(take.stale_deadline(half), Some(half + ESTIMATE_STALE_AFTER));
+        // The old speech-plan origin was at +0 and expired at +5; fresh speaker progress
+        // keeps the estimate healthy beyond that old decoder timestamp.
+        let after_old_speech = start + Duration::from_secs(7);
+        assert!(!take.estimate_unavailable_at(after_old_speech));
+        assert_eq!(take.measurement_at(after_old_speech, false), "≈ 10s left");
+        assert_eq!(
+            take.stale_deadline(after_old_speech),
+            Some(half + ESTIMATE_STALE_AFTER)
+        );
+        let stale = half + ESTIMATE_STALE_AFTER;
+        let stale_take = finishing.visible(false).unwrap();
+        assert!(stale_take.estimate_unavailable_at(stale));
+        assert_eq!(stale_take.measurement_at(stale, false), "Estimate unavailable");
+        let retained = stale_take.fraction_at(stale).unwrap();
+
+        let fresh = start + Duration::from_secs(10);
+        finishing.speaker_progress("take-review", 15 * 100, 20 * 100, fresh);
+        let take = finishing.visible(false).unwrap();
+        assert!(!take.estimate_unavailable_at(fresh));
+        assert!(take.fraction_at(fresh).unwrap() > retained);
+        assert!(take.measurement_at(fresh, false).starts_with("≈ "));
+        assert!(take.measurement_at(fresh, false).ends_with(" left"));
+        assert_eq!(take.stale_deadline(fresh), Some(fresh + ESTIMATE_STALE_AFTER));
+        assert!(retained > 0.0);
+    }
+
+    #[test]
+    fn finishing_live_speakers_arms_final_speaker_stale_clock_from_finishing_observation() {
+        use utterlane_desktop::finalization::{ESTIMATE_STALE_AFTER, FinishingPlan, StagePlan};
+        let start = Instant::now();
+        let mut finishing = Finishing::default();
+        finishing.begin_at(
+            "meeting".into(),
+            String::new(),
+            Some(
+                FinishingPlan::new(16_000, StagePlan::from_seconds(20.0, 20.0, 4.0))
+                    .with_live_speakers(Some(StagePlan::from_seconds(20.0, 5.0, 2.0)))
+                    .with_final_speakers(Some(StagePlan::from_seconds(20.0, 0.0, 1.0))),
+            ),
+            start,
+        );
+        let live_at = start + Duration::from_secs(4);
+        finishing.live_speaker("meeting", 160_000, 2.0, false, live_at);
+        let finish_at = start + Duration::from_secs(6);
+        finishing.live_speaker("meeting", 160_000, 2.0, true, finish_at);
+        let take = finishing.visible(false).unwrap();
+        assert!(!take.estimate_unavailable_at(finish_at));
+        assert!(take.measurement_at(finish_at, false).starts_with("≈ "));
+        assert!(take.fraction_at(finish_at).is_some());
+        assert_eq!(
+            take.stale_deadline(finish_at),
+            Some(finish_at + ESTIMATE_STALE_AFTER)
+        );
+        assert!(take.estimate_unavailable_at(finish_at + ESTIMATE_STALE_AFTER));
+    }
+
+    #[test]
     fn completely_reused_speech_keeps_the_live_speaker_drain_measurement() {
         use utterlane_desktop::finalization::StagePlan;
 
@@ -1129,10 +1244,20 @@ impl Finishing {
                 }
             }
             SpeechPassUpdate::Decoder { completed, total } => {
+                let mut completed_now = false;
                 if let Some((attempt, pass)) = &mut take.speech
                     && *attempt == event.attempt
                 {
+                    let was_complete = pass.projection().fraction >= 1.0;
                     pass.observe(completed, total, at);
+                    completed_now = !was_complete && pass.projection().fraction >= 1.0;
+                }
+                if completed_now
+                    && let Some(progress) = &mut take.progress
+                {
+                    // Keep the frozen plan's decoder stage synchronized with the accepted speech
+                    // pass so entering speaker presentation cannot resurrect an unfinished tail.
+                    progress.finish_final_asr_at(at);
                 }
             }
             SpeechPassUpdate::Reused if event.attempt == 0 && take.speech.is_none() => {
@@ -1184,11 +1309,18 @@ impl Finishing {
         if let Some(take) = self.0.as_mut().filter(|take| take.id == id) {
             take.speech = None;
             take.speaker.get_or_insert_with(Fallback::default);
-            take.speaker_uses_live = take
+            let speaker_uses_live = take
                 .progress
                 .as_ref()
                 .is_some_and(|progress| progress.has_live_speakers() && !progress.has_final_speakers());
+            take.speaker_uses_live = speaker_uses_live;
             if let Some(progress) = &mut take.progress {
+                if !speaker_uses_live {
+                    // Entering planned/final speaker presentation retires the decoder and live
+                    // stages from the plan so only the speaker stage can expire or supply ETA.
+                    progress.finish_live();
+                    progress.finish_final_asr_at(at);
+                }
                 progress.start_speakers(at);
             }
         }
@@ -1211,7 +1343,7 @@ impl Finishing {
         {
             progress.observe_live_speaker_snapshot(completed_frames, audio_per_wall, at);
             if finishing {
-                progress.finish_live_speakers();
+                progress.finish_live_speakers(at);
             }
         }
     }

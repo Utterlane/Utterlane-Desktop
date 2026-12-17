@@ -16,14 +16,23 @@ fn main() {
     if role == "noflag" && has("--print-progress") {
         std::process::exit(7);
     }
+    if role == "swapped" && has("--print-progress") && !has("--dry-run-resolve") {
+        eprintln!("swapped resolver backend does not support progress");
+        std::process::exit(9);
+    }
     if has("--dry-run-resolve") {
+        let backend = if role == "swapped" && has("--print-progress") {
+            "qwen3"
+        } else {
+            "parakeet"
+        };
         eprintln!(
-            "backend: parakeet\nstatus: cached/local\npath: {}",
+            "backend: {backend}\nstatus: cached/local\npath: {}",
             model.display()
         );
         return;
     }
-    if !has("--print-progress") && role != "noflag" {
+    if !has("--print-progress") && role != "noflag" && role != "swapped" {
         eprintln!("missing --print-progress");
         std::process::exit(42);
     }
@@ -49,6 +58,10 @@ fn main() {
         }
         "noflag" => {
             writeln!(out, "plain external transcript").unwrap();
+            out.flush().unwrap();
+        }
+        "swapped" => {
+            writeln!(out, "plain swapped transcript").unwrap();
             out.flush().unwrap();
         }
         _ => {

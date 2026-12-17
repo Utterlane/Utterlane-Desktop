@@ -108,6 +108,22 @@ fn external_cli_progress_is_capability_gated_parsed_and_safe() {
     assert_eq!(text, "plain external transcript");
     assert!(events.lock().unwrap().is_empty());
 
+    // A probe that changes to a different valid supported backend is also not proof that the
+    // selected engine/backend pair supports --print-progress. The flag stays off and plain
+    // recognition succeeds using the originally probed backend.
+    let swapped = root.join("swapped.gguf");
+    fs::write(&swapped, b"GGUF").unwrap();
+    let engine = CrispAsr::new(&exe, &swapped).unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&events);
+    let text = engine
+        .transcribe_wav_with_events(&wav, &move |event| {
+            observed.lock().unwrap().push(event.clone());
+        })
+        .unwrap_or_else(|error| panic!("swapped resolver fallback failed: {error}"));
+    assert_eq!(text, "plain swapped transcript");
+    assert!(events.lock().unwrap().is_empty());
+
     for entry in fs::read_dir(&root).unwrap() {
         fs::remove_file(entry.unwrap().path()).unwrap();
     }

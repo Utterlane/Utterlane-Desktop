@@ -688,9 +688,10 @@ fn run(
                 let ready = state.call(timeout, || stream.poll());
                 let elapsed = started.elapsed();
                 if !ready.is_empty() {
-                    metrics.observe_rows(ready.len(), elapsed);
+                    let rows = ready.len();
                     attribution.append(ready, attribution.accepted, capabilities.live_lag_frames)?;
                     attribution.drain(false)?;
+                    metrics.observe_rows(rows, elapsed);
                 }
             }
             Err(RecvTimeoutError::Disconnected) if ended => {}
