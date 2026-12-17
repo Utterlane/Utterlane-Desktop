@@ -1003,6 +1003,7 @@ fn workspace_and_hud_read_the_same_finalization_projection() {
         id: "take-shared".into(),
         caption: "Shared caption".into(),
         plan: Some(plan),
+        at: Instant::now(),
     });
     let display = app.finishing_progress().expect("finalization projection");
     let take = app.hud_finishing.visible(false).expect("visible finishing take");

@@ -762,6 +762,7 @@ impl Finishing {
         plan: Option<FinishingPlan>,
         at: Instant,
     ) {
+        let at = at.min(Instant::now());
         self.0 = Some(Take {
             id,
             caption,

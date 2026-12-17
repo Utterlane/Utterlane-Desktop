@@ -268,7 +268,7 @@ impl FinishingProgress {
 
     pub fn new_at(plan: FinishingPlan, at: Instant) -> Self {
         let mut progress = Self::new(plan);
-        progress.last_measurement = Some(at);
+        progress.last_measurement = Some(at.min(Instant::now()));
         progress
     }
 

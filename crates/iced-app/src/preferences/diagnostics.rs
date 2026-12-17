@@ -174,6 +174,7 @@ struct FinalizationAttemptTrace {
     input_frames: u64,
     sample_rate: u32,
     started_at: Instant,
+    active_at: Option<Instant>,
     last_fraction: f64,
     last_at: Instant,
     last_effective: Option<f64>,
@@ -295,6 +296,7 @@ impl FinalizationTrace {
                     input_frames: pass.frames,
                     sample_rate: pass.sample_rate,
                     started_at: at,
+                    active_at: None,
                     last_fraction: 0.0,
                     last_at: at,
                     last_effective: None,
@@ -322,7 +324,7 @@ impl FinalizationTrace {
                     return;
                 }
                 let input_seconds = pass_seconds(attempt.input_frames, attempt.sample_rate);
-                let elapsed = at.saturating_duration_since(attempt.started_at);
+                let elapsed = at.saturating_duration_since(attempt.active_at.unwrap_or(attempt.started_at));
                 let effective = (!elapsed.is_zero())
                     .then(|| input_seconds * fraction / elapsed.as_secs_f64())
                     .filter(|value| value.is_finite() && *value > 0.0);
@@ -361,7 +363,15 @@ impl FinalizationTrace {
                 };
                 out.push(Cow::Owned(summary));
             }
-            SpeechPassUpdate::Active => {}
+            SpeechPassUpdate::Active => {
+                if let Some(attempt) = self.attempt.as_mut().filter(|attempt| {
+                    attempt.attempt == event.attempt && at >= attempt.started_at
+                }) && attempt.active_at.is_none_or(|previous| at >= previous)
+                {
+                    attempt.active_at = Some(at);
+                    attempt.last_at = attempt.last_at.max(at);
+                }
+            }
             SpeechPassUpdate::Reused => {}
         }
     }
@@ -974,7 +984,8 @@ mod tests {
                 FinishingPlan::new(100, StagePlan::from_seconds(10.0, 3.0, 2.0))
                     .with_final_asr(Some(StagePlan::from_seconds(7.0, 0.0, 2.0))),
             ),
-        });
+                         at: std::time::Instant::now(),
+                     });
         log.observe(&Update::HudSpeechPass {
             id: id.clone(),
             event: SpeechPassEvent {
@@ -1017,6 +1028,63 @@ mod tests {
     }
 
     #[test]
+    fn finalization_trace_uses_decoder_entry_as_effective_rate_origin() {
+        use std::time::Instant;
+        use utterlane_desktop::finalization::{
+            FinishingPlan, SavedSpeechPass, SpeechPassEvent, SpeechPassKind, SpeechPassUpdate,
+            StagePlan,
+        };
+        let mut log = SessionLog::default();
+        let start = Instant::now();
+        let id = "take-private".to_owned();
+        log.observe(&Update::HudFinishing {
+            id: id.clone(),
+            caption: String::new(),
+            plan: Some(FinishingPlan::new(100, StagePlan::from_seconds(10.0, 10.0, 2.0))
+                .with_final_asr(Some(StagePlan::from_seconds(10.0, 0.0, 2.0)))),
+            at: start,
+        });
+        log.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Started(SavedSpeechPass {
+                    kind: SpeechPassKind::UnsafeJoin,
+                    frames: 1_000,
+                    sample_rate: 100,
+                    measured_audio_per_wall: Some(2.0),
+                    reused_suffix_frames: 0,
+                }),
+            },
+            at: start,
+        });
+        // Preparation takes eight seconds; effective work starts only when the decoder enters.
+        log.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Active,
+            },
+            at: start + Duration::from_secs(8),
+        });
+        log.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 1,
+                update: SpeechPassUpdate::Decoder { completed: 1, total: 4 },
+            },
+            at: start + Duration::from_secs(11),
+        });
+        log.observe(&Update::HudFinished(id));
+        let report = log.report();
+        assert!(report.contains(
+            "Finalization attempt 1 progress at +3.000s: 1/4 (25.0% of pass), effective 0.83 audio-s/wall-s"
+        ), "{report}");
+        assert_eq!(report.matches("Finalization attempt 1 progress").count(), 1);
+        assert!(!report.contains("take-") && !report.contains("private"));
+    }
+
+    #[test]
     fn finalization_trace_keeps_attempts_and_saved_audio_progress_bounded_and_numeric() {
         use std::time::Instant;
         use utterlane_desktop::finalization::{
@@ -1033,7 +1101,8 @@ mod tests {
                 FinishingPlan::new(100, StagePlan::from_seconds(10.0, 3.0, 2.0))
                     .with_final_asr(Some(StagePlan::from_seconds(7.0, 0.0, 2.0))),
             ),
-        });
+                         at: std::time::Instant::now(),
+                     });
         log.observe(&Update::HudProgress {
             id: id.clone(),
             progress: local_asr::DecodeProgress { completed: 1, total: 4 },
@@ -1102,7 +1171,8 @@ mod tests {
             id: id.clone(),
             caption: "private caption".into(),
             plan: None,
-        });
+                           at: std::time::Instant::now(),
+                       });
         flood.observe(&Update::HudSpeechPass {
             id: id.clone(),
             event: SpeechPassEvent {
@@ -1152,7 +1222,8 @@ mod tests {
             id: id.clone(),
             caption: "private timed caption".into(),
             plan: Some(plan()),
-        });
+                           at: std::time::Instant::now(),
+                       });
         timed.observe(&Update::HudSpeechPass {
             id: id.clone(),
             event: SpeechPassEvent {
@@ -1184,7 +1255,8 @@ mod tests {
             id: id.clone(),
             caption: "private replay caption".into(),
             plan: Some(plan()),
-        });
+                          at: std::time::Instant::now(),
+                      });
         full.observe(&Update::HudSpeechPass {
             id: id.clone(),
             event: SpeechPassEvent {
@@ -1214,7 +1286,8 @@ mod tests {
             id: id.clone(),
             caption: "private reuse caption".into(),
             plan: Some(plan()),
-        });
+                            at: std::time::Instant::now(),
+                        });
         reused.observe(&Update::HudSpeechPass {
             id: id.clone(),
             event: SpeechPassEvent {
@@ -1241,7 +1314,8 @@ mod tests {
             id: id.clone(),
             caption: "private planless caption".into(),
             plan: None,
-        });
+                              at: std::time::Instant::now(),
+                          });
         planless.observe(&Update::HudSpeechPass {
             id: id.clone(),
             event: SpeechPassEvent {
@@ -1284,7 +1358,8 @@ mod tests {
                 FinishingPlan::new(100, StagePlan::from_frames(2_000, 1_500, 100, 2.0))
                     .with_final_asr(Some(StagePlan::from_frames(500, 0, 100, 2.0))),
             ),
-        });
+                         at: std::time::Instant::now(),
+                     });
         log.observe(&Update::HudSpeechPass {
             id: id.clone(),
             event: SpeechPassEvent {
@@ -1327,7 +1402,8 @@ mod tests {
                 FinishingPlan::new(100, StagePlan::from_frames(2_000, 1_500, 100, 2.0))
                     .with_final_asr(Some(StagePlan::from_frames(500, 0, 100, 2.0))),
             ),
-        });
+                         at: std::time::Instant::now(),
+                     });
         log.observe(&Update::HudSpeechPass {
             id: id.clone(),
             event: SpeechPassEvent {
@@ -1416,7 +1492,8 @@ mod tests {
                 100,
                 StagePlan::from_seconds(10.0, 10.0, 2.0),
             )),
-        });
+                            at: std::time::Instant::now(),
+                        });
         reused.observe(&Update::HudSpeechPass {
             id: id.clone(),
             event: SpeechPassEvent {
@@ -1441,7 +1518,8 @@ mod tests {
             id: id.clone(),
             caption: "private planless caption".into(),
             plan: None,
-        });
+                              at: std::time::Instant::now(),
+                          });
         planless.observe(&Update::HudProgress {
             id: id.clone(),
             progress: local_asr::DecodeProgress {
@@ -1486,7 +1564,7 @@ mod tests {
         for _ in 0..MAX_EVENTS {
             log.failure(DiagnosticFailure::Application);
         }
-        log.observe(&Update::HudFinishing { id: id.clone(), caption: "private".into(), plan: None });
+        log.observe(&Update::HudFinishing { id: id.clone(), caption: "private".into(), plan: None, at: std::time::Instant::now() });
         log.observe(&capture(false));
         log.observe(&Update::HomeFinal { id, text: "private".into(), copied: false });
         let report = log.report();
