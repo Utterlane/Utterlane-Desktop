@@ -155,6 +155,79 @@ fn notes_retry_uses_the_open_result_id_and_is_disabled_while_pending() {
 }
 
 #[test]
+fn general_live_join_radio_activates_with_space_and_stays_disabled_when_read_only() {
+    use crate::preferences::{self, Section};
+    use utterlane_controller::service::Update;
+    use utterlane_controller::service::capture_preferences::{
+        CapturePreference, CapturePreferences,
+    };
+    use utterlane_desktop::settings::LiveJoinMode;
+
+    let mut preferences = preferences::Preferences::default();
+    preferences.show(Section::General);
+    preferences.observe(&Update::Options {
+        writable: true,
+        history: true,
+        job_store: true,
+        engine: None,
+        model: None,
+        mic: None,
+        vocabulary: Vec::new(),
+    });
+    preferences.observe(&Update::CapturePreferences(CapturePreferences::default()));
+    {
+        let mut surface = Surface::at_size(
+            preferences.view().map(Message::Preferences),
+            Size::new(800., 600.),
+        );
+        surface.focus(operation::scope(
+            iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
+            operation::focusable::focus(preferences::LIVE_JOIN_BOUNDARY_SAFE_ID.into()),
+        ));
+        assert!(matches!(
+            surface.press(Named::Enter, false).as_slice(),
+            [Message::Preferences(preferences::Message::Routes(
+                preferences::RouteMessage::Change(CapturePreference::LiveJoinMode(
+                    LiveJoinMode::DesktopBoundarySafe
+                ))
+            ))]
+        ));
+        surface.focus(operation::scope(
+            iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
+            operation::focusable::focus(preferences::LIVE_JOIN_MOBILE_TIMESTAMP_ID.into()),
+        ));
+        assert!(surface.press(Named::Space, true).is_empty());
+        assert!(matches!(
+            surface.press(Named::Space, false).as_slice(),
+            [Message::Preferences(preferences::Message::Routes(
+                preferences::RouteMessage::Change(CapturePreference::LiveJoinMode(
+                    LiveJoinMode::MobileTimestamp
+                ))
+            ))]
+        ));
+    }
+
+    preferences.observe(&Update::Options {
+        writable: false,
+        history: true,
+        job_store: true,
+        engine: None,
+        model: None,
+        mic: None,
+        vocabulary: Vec::new(),
+    });
+    let mut read_only = Surface::at_size(
+        preferences.view().map(Message::Preferences),
+        Size::new(800., 600.),
+    );
+    read_only.focus(operation::scope(
+        iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
+        operation::focusable::focus(preferences::LIVE_JOIN_MOBILE_TIMESTAMP_ID.into()),
+    ));
+    assert!(read_only.press(Named::Space, false).is_empty());
+}
+
+#[test]
 fn narrow_settings_catalog_radio_activates_from_the_keyboard() {
     use crate::preferences::{self, Section};
     let mut preferences = preferences::Preferences::default();

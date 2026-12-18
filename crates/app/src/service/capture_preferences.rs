@@ -44,6 +44,8 @@ pub enum CapturePreference {
     #[cfg(any(test, feature = "workspace-ui"))]
     PreNormalizeLiveAudio(bool),
     #[cfg(any(test, feature = "workspace-ui"))]
+    LiveJoinMode(utterlane_desktop::settings::LiveJoinMode),
+    #[cfg(any(test, feature = "workspace-ui"))]
     ModelIdle(Option<u32>),
     #[cfg(any(test, feature = "workspace-ui"))]
     AutoPaste(bool),
@@ -80,6 +82,8 @@ pub struct CapturePreferences {
     pub final_decode: bool,
     #[cfg(any(test, feature = "workspace-ui"))]
     pub pre_normalize_live_audio: bool,
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub live_join_mode: utterlane_desktop::settings::LiveJoinMode,
     #[cfg(any(test, feature = "workspace-ui"))]
     pub model_idle: Option<u32>,
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -293,6 +297,7 @@ pub(super) struct TakeSnapshot {
     preferences: TakePreferences,
     pub(super) final_decode: bool,
     pub(super) pre_normalize_live_audio: bool,
+    pub(super) live_join_mode: utterlane_desktop::settings::LiveJoinMode,
     pub(super) one_speaker: bool,
     /// Meeting labeling policy frozen at Start, even for a take that starts in another mode.
     pub(super) meeting_speaker_labels: bool,
@@ -383,6 +388,7 @@ impl TakeSnapshot {
         Ok(Self {
             final_decode: settings.final_decode,
             pre_normalize_live_audio: settings.pre_normalize_live_audio,
+            live_join_mode: settings.live_join_mode,
             one_speaker,
             meeting_speaker_labels: settings.meeting_speaker_labels && !settings.meeting_one_speaker,
             meeting_one_speaker: settings.meeting_one_speaker,
@@ -465,6 +471,8 @@ impl Service {
             #[cfg(any(test, feature = "workspace-ui"))]
             pre_normalize_live_audio: self.settings.pre_normalize_live_audio,
             #[cfg(any(test, feature = "workspace-ui"))]
+            live_join_mode: self.settings.live_join_mode,
+            #[cfg(any(test, feature = "workspace-ui"))]
             model_idle: self.settings.speech_model_idle(),
             #[cfg(any(test, feature = "workspace-ui"))]
             auto_paste: self.settings.auto_paste,
@@ -503,6 +511,8 @@ impl Service {
             CapturePreference::FinalDecode(enabled) => next.final_decode = enabled,
             #[cfg(any(test, feature = "workspace-ui"))]
             CapturePreference::PreNormalizeLiveAudio(enabled) => next.pre_normalize_live_audio = enabled,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::LiveJoinMode(mode) => next.live_join_mode = mode,
             #[cfg(any(test, feature = "workspace-ui"))]
             CapturePreference::ModelIdle(limit) => {
                 if !utterlane_desktop::settings::SPEECH_MODEL_IDLE_CHOICES.contains(&limit) {
@@ -640,6 +650,22 @@ mod tests {
         let second = TakeSnapshot::from_settings(&settings, "Dictation", &devices()).unwrap();
         assert!(!first.pre_normalize_live_audio);
         assert!(second.pre_normalize_live_audio);
+    }
+
+    #[test]
+    fn live_join_mode_is_frozen_at_start_and_defaults_to_boundary_safe() {
+        let mut settings = Settings::default();
+        let first = TakeSnapshot::from_settings(&settings, "Dictation", &devices()).unwrap();
+        settings.live_join_mode = utterlane_desktop::settings::LiveJoinMode::MobileTimestamp;
+        let second = TakeSnapshot::from_settings(&settings, "Dictation", &devices()).unwrap();
+        assert_eq!(
+            first.live_join_mode,
+            utterlane_desktop::settings::LiveJoinMode::DesktopBoundarySafe
+        );
+        assert_eq!(
+            second.live_join_mode,
+            utterlane_desktop::settings::LiveJoinMode::MobileTimestamp
+        );
     }
 
     #[test]
@@ -821,6 +847,7 @@ mod tests {
             CapturePreference::LectureAudioTracks(false),
             CapturePreference::MeetingSpeakerLabels(true),
             CapturePreference::FinalDecode(true),
+            CapturePreference::LiveJoinMode(utterlane_desktop::settings::LiveJoinMode::MobileTimestamp),
             CapturePreference::Route {
                 mode: "Lecture".into(),
                 source: output.clone(),
@@ -848,6 +875,10 @@ mod tests {
         );
         let saved = Settings::load(root.path()).unwrap();
         assert!(saved.final_decode);
+        assert_eq!(
+            saved.live_join_mode,
+            utterlane_desktop::settings::LiveJoinMode::MobileTimestamp
+        );
         assert_eq!(selected(&saved, "Lecture"), [output]);
         assert_eq!(selected(&saved, "Meeting"), [AudioRoute::Input(None)]);
         assert_eq!(saved.recognition_language.as_deref(), Some("fr"));

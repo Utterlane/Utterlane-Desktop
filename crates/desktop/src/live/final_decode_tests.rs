@@ -74,6 +74,7 @@ fn final_decode_requires_ordered_commits_and_checks_the_real_stereo_tail() {
             safe_seams: Vec::new(),
             timed_inputs: None,
             window_receipts: Vec::new(),
+            mobile_timestamp_join: false,
         };
         let verified = proof.verified_live(&mut take).unwrap();
         assert_eq!(verified.as_ref().map(|value| value.text.as_str()), expected, "{id}");
@@ -565,6 +566,7 @@ fn repair_proof(
         safe_seams,
         timed_inputs: None,
         window_receipts: Vec::new(),
+        mobile_timestamp_join: false,
     }
 }
 
@@ -1137,6 +1139,7 @@ fn long_multi_gap_recording_decodes_only_local_spans_and_rejects_mismatched_rece
         safe_seams: Vec::new(),
         timed_inputs: None,
         window_receipts: receipts.clone(),
+        mobile_timestamp_join: false,
     };
     let (verified, diagnostics) = proof.verify_live_detailed(&mut take);
     let verified = verified.unwrap().expect("receipts cover the long take outside three gaps");
@@ -1182,6 +1185,232 @@ fn long_multi_gap_recording_decodes_only_local_spans_and_rejects_mismatched_rece
     let (verified, diagnostics) = mismatched.verify_live_detailed(&mut take);
     assert!(verified.unwrap().is_none());
     assert_eq!(diagnostics.rejection, ProofRejection::JournalMismatch);
+}
+
+#[test]
+fn receipt_proof_rejects_identity_timing_and_journal_mismatches_before_full_replay() {
+    const RATE: u32 = 100;
+    const TOTAL: u64 = 1_000;
+    let root = tempfile::tempdir().unwrap();
+    let selection = test_selection(root.path());
+    let format = PcmFormat { sample_rate: RATE, channels: 1 };
+    let source: Vec<i16> = (0..TOTAL)
+        .map(|frame| i16::try_from(1000 + frame / 32).unwrap())
+        .collect();
+    std::fs::write(&selection.model, b"model A").unwrap();
+    let timed_inputs = SpeechInputs::read(vec![selection.model.clone()]).unwrap();
+    seal_take(
+        root.path(),
+        "receipt-proof",
+        format,
+        &source,
+        &[(0, 500, "one"), (500, TOTAL, "two")],
+    );
+    let receipt = |start_frame, end_frame| WindowCommitReceipt {
+        start_frame,
+        end_frame,
+        validation: WindowCommitValidation::SharedWordJoin,
+        first_words: Vec::new(),
+        last_words: Vec::new(),
+    };
+    let proof = StoppedLiveCoverage {
+        take_id: "receipt-proof".into(),
+        selection: selection.clone(),
+        version: ImportVersion::capture(root.path(), "receipt-proof").unwrap(),
+        parts: part_stamps(root.path(), "receipt-proof").unwrap(),
+        frames: TOTAL,
+        segments: 2,
+        decoded_end: 0,
+        checked_joins: false,
+        quiet_join_ms: DEFAULT_QUIET_JOIN_MS,
+        timestamp_owned: true,
+        independent_timed_boundary: true,
+        seam_repair: true,
+        safe_seams: Vec::new(),
+        timed_inputs: Some(timed_inputs),
+        window_receipts: vec![receipt(0, 500), receipt(500, TOTAL)],
+        mobile_timestamp_join: false,
+    };
+    assert!(proof.matches(root.path(), "receipt-proof", &selection));
+    let mut other_route = selection.clone();
+    other_route.language = Some("fr".into());
+    assert!(
+        !proof.matches(root.path(), "receipt-proof", &other_route),
+        "a changed recognition route must fall back to full replay"
+    );
+    let mut other_engine = selection.clone();
+    other_engine.executable = root.path().join("other-engine");
+    assert!(!proof.matches(root.path(), "receipt-proof", &other_engine));
+    std::fs::write(&selection.model, b"model B").unwrap();
+    assert!(
+        !proof.matches(root.path(), "receipt-proof", &selection),
+        "changed model inputs must fall back to full replay"
+    );
+    std::fs::write(&selection.model, b"model A").unwrap();
+    assert!(
+        !proof.matches(root.path(), "receipt-proof", &selection),
+        "the proof stays bound to the exact selected file metadata, not only its path and bytes"
+    );
+    let refreshed = StoppedLiveCoverage {
+        timed_inputs: Some(SpeechInputs::read(vec![selection.model.clone()]).unwrap()),
+        ..proof.clone()
+    };
+    assert!(refreshed.matches(root.path(), "receipt-proof", &selection));
+
+    let store = Store::open(root.path()).unwrap();
+    let mut take = store.recover("receipt-proof").unwrap();
+    let (verified, diagnostics) = proof.verify_live_detailed(&mut take);
+    assert!(verified.unwrap().is_some());
+    assert_eq!(diagnostics.rejection, ProofRejection::None);
+
+    let mut untimed = proof.clone();
+    untimed.timestamp_owned = false;
+    let mut take = store.recover("receipt-proof").unwrap();
+    let (verified, diagnostics) = untimed.verify_live_detailed(&mut take);
+    assert!(verified.unwrap().is_none());
+    assert_eq!(diagnostics.rejection, ProofRejection::UnsupportedTiming);
+
+    // A dropped writer leaves the journal interrupted with the same frame and
+    // segment count, so only the completed-state check rejects its receipts.
+    {
+        let mut recorder = store.start("receipt-interrupted", format).unwrap();
+        recorder.append_pcm(&source).unwrap();
+        recorder.commit_segment(0, 500, "one").unwrap();
+        recorder.commit_segment(500, TOTAL, "two").unwrap();
+    }
+    let interrupted = StoppedLiveCoverage {
+        take_id: "receipt-interrupted".into(),
+        version: ImportVersion::capture(root.path(), "receipt-interrupted").unwrap(),
+        parts: part_stamps(root.path(), "receipt-interrupted").unwrap(),
+        ..proof.clone()
+    };
+    let mut take = store.recover("receipt-interrupted").unwrap();
+    let (verified, diagnostics) = interrupted.verify_live_detailed(&mut take);
+    assert!(verified.unwrap().is_none());
+    assert_eq!(diagnostics.rejection, ProofRejection::JournalMismatch);
+
+    // Without a matching live result or timed monitor proof, Stop cannot nominate reuse.
+    let monitor = LiveMonitor::new(None);
+    assert!(
+        StoppedLiveCoverage::from_stop(
+            root.path(),
+            "receipt-proof",
+            &selection,
+            &monitor,
+            store.recover("receipt-proof").unwrap().summary(),
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn mobile_timestamp_repair_owns_gap_words_by_start_while_boundary_safe_repair_fails_closed() {
+    const RATE: u32 = 16_000;
+    const TOTAL: u64 = 16_000;
+    let root = tempfile::tempdir().unwrap();
+    let selection = test_selection(root.path());
+    let format = PcmFormat { sample_rate: RATE, channels: 1 };
+    let source: Vec<i16> = (0..TOTAL)
+        .map(|frame| i16::try_from(1000 + frame / 32).unwrap())
+        .collect();
+    seal_take(
+        root.path(),
+        "mobile-repair",
+        format,
+        &source,
+        &[(0, 3_200, "alpha"), (11_200, TOTAL, "omega")],
+    );
+    let receipts = vec![
+        WindowCommitReceipt {
+            start_frame: 0,
+            end_frame: 3_200,
+            validation: WindowCommitValidation::TimestampOwned,
+            first_words: Vec::new(),
+            last_words: vec![BoundaryWord {
+                start_frame: 1_000,
+                end_frame: Some(1_120),
+                text: "alpha".into(),
+            }],
+        },
+        WindowCommitReceipt {
+            start_frame: 11_200,
+            end_frame: TOTAL,
+            validation: WindowCommitValidation::TimestampOwned,
+            first_words: vec![BoundaryWord {
+                start_frame: 12_000,
+                end_frame: Some(12_120),
+                text: "omega".into(),
+            }],
+            last_words: Vec::new(),
+        },
+    ];
+    let proof = StoppedLiveCoverage {
+        take_id: "mobile-repair".into(),
+        selection,
+        version: ImportVersion::capture(root.path(), "mobile-repair").unwrap(),
+        parts: part_stamps(root.path(), "mobile-repair").unwrap(),
+        frames: TOTAL,
+        segments: 2,
+        decoded_end: 0,
+        checked_joins: false,
+        quiet_join_ms: DEFAULT_QUIET_JOIN_MS,
+        timestamp_owned: true,
+        independent_timed_boundary: true,
+        seam_repair: true,
+        safe_seams: Vec::new(),
+        timed_inputs: None,
+        window_receipts: receipts,
+        mobile_timestamp_join: true,
+    };
+    let store = Store::open(root.path()).unwrap();
+    let decode = |pcm: &[i16]| {
+        assert_eq!(u64::from((pcm[0] - 1000) as u16) * 32, 0);
+        let mut words = vec![
+            TimedWord { start_frame: 1_000, end_frame: Some(1_120), text: " different".into() },
+            TimedWord { start_frame: 4_000, end_frame: Some(4_120), text: "middle".into() },
+            TimedWord { start_frame: 8_000, end_frame: Some(8_120), text: "after".into() },
+            TimedWord { start_frame: 12_000, end_frame: Some(12_120), text: " other".into() },
+        ];
+        Ok(Some(std::mem::take(&mut words)))
+    };
+    let mut take = store.recover("mobile-repair").unwrap();
+    let verified = proof.verified_live(&mut take).unwrap().unwrap();
+    assert_eq!(verified.text, "alpha");
+    assert_eq!(verified.suffix_text, "omega");
+    assert_eq!(verified.tail_frames, 8_000);
+    let mut published = Vec::new();
+    let tail = verified
+        .decode_repair_streaming(
+            &mut take,
+            RATE,
+            &Cancellation::default(),
+            |pcm, _window| decode(pcm),
+            |text| published.push(text.to_owned()),
+        )
+        .unwrap();
+    assert_eq!(tail, "middle after omega");
+    assert_eq!(
+        published.last().map(String::as_str),
+        Some("alpha middle after omega")
+    );
+
+    let mut strict = proof;
+    strict.mobile_timestamp_join = false;
+    let mut take = store.recover("mobile-repair").unwrap();
+    let strict_verified = strict.verified_live(&mut take).unwrap().unwrap();
+    let error = strict_verified
+        .decode_repair_streaming(
+            &mut take,
+            RATE,
+            &Cancellation::default(),
+            |pcm, _window| decode(pcm),
+            |_| {},
+        )
+        .expect_err("the default boundary-safe repair compares receipt words and fails closed");
+    assert!(
+        error.to_string().contains("boundary disagrees"),
+        "unexpected strict error: {error}"
+    );
 }
 
 #[test]

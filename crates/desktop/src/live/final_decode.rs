@@ -5,7 +5,7 @@ use crate::live_speakers::MAX_INFERRED_WORD_MS;
 use crate::recording::tracks::release::{Stamp, part_stamps};
 use crate::finalization::{ProofDiagnostics, ProofRejection};
 use crate::transcription::{EngineSelection, ImportVersion, SpeechInputs};
-use capture_store::{PcmFormat, Record, Recovered, State, Summary, Tail};
+use capture_store::{Record, Recovered, State, Summary, Tail};
 use local_asr::{Cancellation, TimedWord};
 use serde::{Deserialize, Serialize};
 use std::{io, ops::Range, path::Path};
@@ -33,6 +33,7 @@ pub enum WindowCommitValidation {
     BoundaryFallback,
     ConflictRecovery,
     FinalTail,
+    TimestampOwned,
 }
 
 /// A sealed forward per-window commit contract recorded at commit time and
@@ -65,10 +66,12 @@ pub(crate) struct RepairPlan {
     pub(crate) gaps: Vec<RepairGap>,
     /// Preserved text before the first gap, between consecutive gaps, and after the last gap.
     pub(crate) preserved_text: Vec<String>,
-    pub(crate) preserved_frames: Vec<(u64, u64)>,
     pub(crate) total_gap_frames: u64,
     pub(crate) total_gap_samples: u64,
     pub(crate) windowed_repair: bool,
+    /// When true, local gap decoding assigns words by start timestamp and does
+    /// not compare hypotheses at the preserved-receipt boundaries.
+    pub(crate) timestamp_join: bool,
 }
 
 pub(crate) struct VerifiedLive {
@@ -298,6 +301,7 @@ impl VerifiedLive {
                     pass_offset,
                     sample_rate,
                     self.channels,
+                    plan.timestamp_join,
                     cancellation,
                     &mut decode,
                 )?
@@ -713,6 +717,7 @@ fn reconcile_gap_words(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn decode_reconciled_gap_streaming(
     journal: &mut Recovered,
     gap: &RepairGap,
@@ -720,6 +725,7 @@ fn decode_reconciled_gap_streaming(
     pass_offset: u64,
     sample_rate: u32,
     channels: u16,
+    timestamp_join: bool,
     cancellation: &Cancellation,
     decode: &mut impl FnMut(&[i16], RepairWindow) -> io::Result<Option<Vec<TimedWord>>>,
 ) -> io::Result<String> {
@@ -771,7 +777,7 @@ fn decode_reconciled_gap_streaming(
             false,
             false,
         )?;
-        let words = words
+        let words: Vec<BoundaryWord> = words
             .into_iter()
             .map(|word| BoundaryWord {
                 start_frame: range_start + u64::from(word.start_frame),
@@ -779,6 +785,9 @@ fn decode_reconciled_gap_streaming(
                 text: word.text.trim().to_owned(),
             })
             .collect();
+        if timestamp_join {
+            return Ok(timestamp_owned_text(words, gap));
+        }
         return reconcile_gap_words(words, gap, range_start, range_end, sample_rate);
     }
     let format = InputFormat {
@@ -833,9 +842,14 @@ fn decode_reconciled_gap_streaming(
         cancellation.check()?;
         let mut next = WindowText::new(first, owned, words);
         if let Some(prior) = previous.take() {
-            let (_segment, committed) = prior
-                .join_collect(&mut next, sample_rate)
-                .map_err(|_| io::Error::other("The local seam repair join disagrees."))?;
+            let committed = if timestamp_join {
+                prior.timestamp_owned_collect(sample_rate)
+            } else {
+                let (_segment, committed) = prior
+                    .join_collect(&mut next, sample_rate)
+                    .map_err(|_| io::Error::other("The local seam repair join disagrees."))?;
+                committed
+            };
             all_words.extend(committed.into_iter().map(|word| BoundaryWord {
                 start_frame: range_start + word.start_frame,
                 end_frame: word.end_frame.map(|end| range_start + end),
@@ -898,14 +912,32 @@ fn decode_reconciled_gap_streaming(
     drop(emit);
     cancellation.check()?;
     if let Some(last) = previous.take() {
-        let (_segment, committed) = last.finish_collect(sample_rate);
+        let committed = if timestamp_join {
+            last.timestamp_owned_collect(sample_rate)
+        } else {
+            let (_segment, committed) = last.finish_collect(sample_rate);
+            committed
+        };
         all_words.extend(committed.into_iter().map(|word| BoundaryWord {
             start_frame: range_start + word.start_frame,
             end_frame: word.end_frame.map(|end| range_start + end),
             text: word.text,
         }));
     }
+    if timestamp_join {
+        return Ok(timestamp_owned_text(all_words, gap));
+    }
     reconcile_gap_words(all_words, gap, range_start, range_end, sample_rate)
+}
+
+fn timestamp_owned_text(words: Vec<BoundaryWord>, gap: &RepairGap) -> String {
+    let mut text = String::new();
+    for word in words {
+        if word.start_frame >= gap.start && word.start_frame < gap.end {
+            push_segment_text(&mut text, &word.text);
+        }
+    }
+    text
 }
 
 fn join_prefix_tail(prefix: &str, tail: &str) -> String {
@@ -1024,6 +1056,9 @@ pub struct StoppedLiveCoverage {
     /// Forward per-window commit receipts recorded for each committed journal segment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     window_receipts: Vec<WindowCommitReceipt>,
+    /// True when this take used the opt-in Mobile-style timestamp ownership join.
+    #[serde(default)]
+    mobile_timestamp_join: bool,
 }
 
 fn default_quiet_join_ms() -> u16 {
@@ -1128,6 +1163,8 @@ impl StoppedLiveCoverage {
             safe_seams,
             timed_inputs,
             window_receipts,
+            mobile_timestamp_join: monitor.join_mode()
+                == crate::settings::LiveJoinMode::MobileTimestamp,
         })
     }
 
@@ -1140,6 +1177,7 @@ impl StoppedLiveCoverage {
     }
 
     /// Validate the complete committed prefix and preserve every unprocessed sample in the bounded suffix. Only exact digital zero in every channel can skip decoding that suffix.
+    #[cfg(test)]
     pub(crate) fn verified_live(&self, take: &mut Recovered) -> io::Result<Option<VerifiedLive>> {
         self.verify_live_detailed(take).0
     }
@@ -1497,10 +1535,10 @@ impl StoppedLiveCoverage {
             frames: summary.frames,
             gaps: Vec::with_capacity(holes.len()),
             preserved_text: vec![String::new(); holes.len() + 1],
-            preserved_frames: preserved.clone(),
             total_gap_frames: 0,
             total_gap_samples: 0,
             windowed_repair: false,
+            timestamp_join: false,
         };
         for &(start, end) in &holes {
             let frames = end - start;
@@ -1723,12 +1761,12 @@ impl StoppedLiveCoverage {
             frames: summary.frames,
             gaps: Vec::with_capacity(holes.len()),
             preserved_text: vec![String::new(); holes.len() + 1],
-            preserved_frames: runs.iter().map(|&(start, end, _)| (start, end)).collect(),
             total_gap_frames: 0,
             total_gap_samples: 0,
             windowed_repair: false,
+            timestamp_join: self.mobile_timestamp_join,
         };
-        for (index, &(start, end)) in holes.iter().enumerate() {
+        for &(start, end) in &holes {
             let frames = end - start;
             let Some(samples) = frames.checked_mul(u64::from(format.channels)) else {
                 diagnostics.rejection = ProofRejection::Coverage;
@@ -1774,7 +1812,6 @@ impl StoppedLiveCoverage {
                 left_receipt,
                 right_receipt,
             });
-            let _ = index;
         }
         for &(start, _, ref text) in &runs {
             let slot = holes.partition_point(|&(_, gap_end)| gap_end <= start);

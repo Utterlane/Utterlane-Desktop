@@ -291,6 +291,38 @@ impl WindowText {
         text.trim().to_owned()
     }
 
+    /// Mobile-style timestamp ownership: keep every word whose start lies in
+    /// this window's owned range, with no adjacent-hypothesis word comparison.
+    pub(super) fn timestamp_owned_sealed(
+        self,
+        rate: u32,
+        output: Option<&mut Vec<SpeakerWord>>,
+    ) -> (LiveSegment, WindowCommitReceipt) {
+        let start = self.before_end(self.owned.start);
+        let end = self.before_end(self.owned.end).max(start);
+        let (segment, receipt, _) = self.commit_range(
+            start,
+            end,
+            rate,
+            output,
+            WindowCommitValidation::TimestampOwned,
+        );
+        (segment, receipt)
+    }
+
+    pub(super) fn timestamp_owned_collect(self, rate: u32) -> Vec<BoundaryWord> {
+        let start = self.before_end(self.owned.start);
+        let end = self.before_end(self.owned.end).max(start);
+        let (_, _, words) = self.commit_range(
+            start,
+            end,
+            rate,
+            None,
+            WindowCommitValidation::TimestampOwned,
+        );
+        words
+    }
+
     fn commit_parts(
         self,
         end: usize,
@@ -298,8 +330,22 @@ impl WindowText {
         output: Option<&mut Vec<SpeakerWord>>,
         validation: WindowCommitValidation,
     ) -> (LiveSegment, WindowCommitReceipt, Vec<BoundaryWord>) {
-        let end = end.max(self.start).min(self.words.len());
-        let committed = &self.words[self.start..end];
+        let start = self.start;
+        let end = end.max(start).min(self.words.len());
+        self.commit_range(start, end, rate, output, validation)
+    }
+
+    fn commit_range(
+        self,
+        start: usize,
+        end: usize,
+        rate: u32,
+        output: Option<&mut Vec<SpeakerWord>>,
+        validation: WindowCommitValidation,
+    ) -> (LiveSegment, WindowCommitReceipt, Vec<BoundaryWord>) {
+        let start = start.min(self.words.len());
+        let end = end.max(start).min(self.words.len());
+        let committed = &self.words[start..end];
         let raw: String = committed
             .iter()
             .map(|word| word.text.as_str())

@@ -127,6 +127,8 @@ struct MonitorState {
     timing_unavailable: AtomicBool,
     /// Forward per-window commit contracts, bounded in count.
     window_receipts: Mutex<ReceiptLedger>,
+    /// Frozen boundary-ownership choice for this take.
+    join_mode: Mutex<crate::settings::LiveJoinMode>,
 }
 
 impl LiveMonitor {
@@ -157,6 +159,7 @@ impl LiveMonitor {
             join_diagnostics: Mutex::new(crate::finalization::LiveJoinDiagnostics::default()),
             timing_unavailable: AtomicBool::new(false),
             window_receipts: Mutex::new(ReceiptLedger::default()),
+            join_mode: Mutex::new(crate::settings::LiveJoinMode::DesktopBoundarySafe),
             draft_seconds_per_frame: Mutex::new(None),
             status: Mutex::new(LiveStatus {
                 phase: LivePhase::Preparing,
@@ -247,6 +250,14 @@ impl LiveMonitor {
             measured_audio_per_wall,
             join_diagnostics: self.diagnostics(),
         }
+    }
+
+    pub(crate) fn set_join_mode(&self, mode: crate::settings::LiveJoinMode) {
+        *self.0.join_mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
+    fn join_mode(&self) -> crate::settings::LiveJoinMode {
+        *self.0.join_mode.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Local-only numeric snapshot; never includes transcript, audio or path data.

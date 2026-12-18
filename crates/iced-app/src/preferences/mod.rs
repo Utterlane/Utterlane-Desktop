@@ -10,8 +10,9 @@ mod storage;
 mod tests;
 mod view;
 pub(crate) use view::{
-    DIAGNOSTICS_OPEN_ID, MODEL_CANCEL_ID, MODEL_CONFIRM_SCOPE, SETTINGS_CLOSE_ID,
-    SETTINGS_CONTENT_SCOPE, SETTINGS_FOCUS_SCOPE, catalog_control_id,
+    DIAGNOSTICS_OPEN_ID, LIVE_JOIN_BOUNDARY_SAFE_ID, LIVE_JOIN_MOBILE_TIMESTAMP_ID,
+    MODEL_CANCEL_ID, MODEL_CONFIRM_SCOPE, SETTINGS_CLOSE_ID, SETTINGS_CONTENT_SCOPE,
+    SETTINGS_FOCUS_SCOPE, catalog_control_id,
 };
 
 pub use diagnostics::{DiagnosticFailure, TransferStage};

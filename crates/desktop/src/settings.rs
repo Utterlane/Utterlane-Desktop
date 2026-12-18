@@ -27,6 +27,20 @@ impl DecodeResources {
     }
 }
 
+/// How adjacent timed live windows own boundary words. Desktop's accurate
+/// shared-word join is the default; Mobile-style timestamp ownership is an opt-in fast path.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveJoinMode {
+    #[default]
+    DesktopBoundarySafe,
+    MobileTimestamp,
+}
+
+impl LiveJoinMode {
+    pub const OPTIONS: [Self; 2] = [Self::DesktopBoundarySafe, Self::MobileTimestamp];
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum DiscardKey {
     Off,
@@ -91,6 +105,9 @@ pub struct Settings {
     pub decoder_resources: DecodeResources,
     /// Convert supported timed live speech to mono 16 kHz before submitting overlapping windows.
     pub pre_normalize_live_audio: bool,
+    /// Timed live window boundary ownership. Legacy files default to the Desktop boundary-safe join.
+    #[serde(default)]
+    pub live_join_mode: LiveJoinMode,
     pub discard_key: DiscardKey,
     /// Preserve the original setting name and existing users' transcript opt-out.
     pub keep_history: bool,
@@ -136,6 +153,7 @@ impl Default for Settings {
             background_jobs: 1,
             decoder_resources: DecodeResources::default(),
             pre_normalize_live_audio: false,
+            live_join_mode: LiveJoinMode::default(),
             discard_key: DiscardKey::default(),
             keep_history: true,
             text_retention: RetentionWindow::ThirtyDays,
@@ -320,6 +338,32 @@ mod tests {
         assert!(!settings.auto_copy && settings.auto_paste);
         settings.save(root.path()).unwrap();
         assert!(!Settings::load(root.path()).unwrap().auto_copy);
+    }
+
+    #[test]
+    fn live_join_mode_defaults_to_desktop_boundary_safe_and_persists_mobile_style() {
+        assert_eq!(
+            Settings::default().live_join_mode,
+            LiveJoinMode::DesktopBoundarySafe
+        );
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.live_join_mode, LiveJoinMode::DesktopBoundarySafe);
+        let explicit: Settings =
+            serde_json::from_str(r#"{"live_join_mode":"mobile_timestamp"}"#).unwrap();
+        assert_eq!(explicit.live_join_mode, LiveJoinMode::MobileTimestamp);
+        let root = tempfile::tempdir().unwrap();
+        let chosen = Settings {
+            live_join_mode: LiveJoinMode::MobileTimestamp,
+            ..Default::default()
+        };
+        chosen.save(root.path()).unwrap();
+        assert_eq!(
+            Settings::load(root.path()).unwrap().live_join_mode,
+            LiveJoinMode::MobileTimestamp
+        );
+        let desktop: Settings =
+            serde_json::from_str(r#"{"live_join_mode":"desktop_boundary_safe"}"#).unwrap();
+        assert_eq!(desktop.live_join_mode, LiveJoinMode::DesktopBoundarySafe);
     }
 
     #[test]

@@ -4957,6 +4957,7 @@ impl Service {
             recording::tracks::CaptureBehavior {
                 one_speaker: preferences.one_speaker,
                 pre_normalize_live_audio: preferences.pre_normalize_live_audio,
+                live_join_mode: preferences.live_join_mode,
             },
         );
         let mut handle = match handle {

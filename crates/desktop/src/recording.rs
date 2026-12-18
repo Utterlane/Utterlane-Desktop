@@ -422,6 +422,15 @@ impl PcmSink {
         self
     }
 
+    /// Snapshot the timed window ownership choice before capture starts. Active takes keep it.
+    pub fn with_live_join_mode(mut self, mode: crate::settings::LiveJoinMode) -> Self {
+        if let Some(live) = &mut self.owned_live {
+            live.join_mode = mode;
+            live.monitor.set_join_mode(mode);
+        }
+        self
+    }
+
     fn with_selection(
         root: &Path,
         id: &str,

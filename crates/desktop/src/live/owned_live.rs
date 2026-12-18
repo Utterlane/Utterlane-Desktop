@@ -6,6 +6,7 @@ use super::{
 };
 use crate::transcription::{EngineSelection, SpeechInputs};
 use crate::live_speakers::SpeakerFeed;
+use crate::settings::LiveJoinMode;
 use local_asr::{Cancellation, CrispAsr, TimedWord};
 use std::{
     io::{self, Read},
@@ -28,6 +29,7 @@ pub(crate) struct OwnedLive {
     worker: Option<JoinHandle<bool>>,
     pub(crate) speaker_feed: SpeakerFeed,
     pub(crate) pre_normalize_audio: bool,
+    pub(crate) join_mode: LiveJoinMode,
     /// End of the last accepted or deliberately skipped timed span. This can differ
     /// from the covered-frame total when a disputed join leaves an explicit gap.
     frontier_end: u64,
@@ -63,6 +65,7 @@ impl OwnedLive {
             worker: None,
             speaker_feed,
             pre_normalize_audio: false,
+            join_mode: LiveJoinMode::DesktopBoundarySafe,
             frontier_end: 0,
         }
     }
@@ -353,6 +356,24 @@ fn recognize_windows(
         }
         let seam = owned.start;
         let mut next = WindowText::new(first, owned, decoded);
+        if monitor.join_mode() == LiveJoinMode::MobileTimestamp {
+            // Mobile-style windows own words by start timestamp and commit each
+            // window immediately, with no adjacent-hypothesis comparison or veto.
+            // The draft must not repeat left-context words from before the owned range.
+            next.start_owned();
+            let draft = next.draft();
+            let mut mobile_words = Vec::new();
+            let (segment, receipt) =
+                next.timestamp_owned_sealed(format.sample_rate, Some(&mut mobile_words));
+            frontier = segment.end_frame;
+            commit(segment)?;
+            monitor.record_window_receipt(receipt);
+            send_words(&speakers, mobile_words, frontier);
+            checkpointed = true;
+            monitor.state().tentative = draft;
+            monitor.stage(LivePhase::Ready);
+            return Ok(());
+        }
         if recovering && previous.is_none() {
             // The first window after a dispute starts a fresh chain. Drop its
             // overlap context; those frames are frozen or explicitly skipped.
@@ -1081,6 +1102,67 @@ mod tests {
         assert_eq!(diagnostic.join_conflict_ambiguous_repeat, 0);
         assert_eq!(monitor.speech_context(true).join_diagnostics, diagnostic);
         assert!(!format!("{diagnostic:?}").contains("early"));
+    }
+
+    #[test]
+    fn mobile_timestamp_join_owns_words_by_start_without_seam_veto() {
+        const RATE: usize = 100;
+        let format = InputFormat { sample_rate: RATE as u32, channels: 1 };
+        let source: Vec<i16> = (0..1_200).map(|frame| (1000 + frame) as i16).collect();
+        let bytes: Vec<u8> = source.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        let monitor = LiveMonitor::new(None);
+        monitor.set_join_mode(crate::settings::LiveJoinMode::MobileTimestamp);
+        let mut committed = Vec::new();
+        let mut requests = Vec::new();
+        recognize_windows(
+            bytes.as_slice(),
+            format,
+            OwnedWindows::new(format).unwrap(),
+            &monitor,
+            &Cancellation::default(),
+            SpeakerFeed::default(),
+            false,
+            |pcm, _| {
+                let first = u64::from((pcm[0] - 1000) as u16);
+                requests.push(first);
+                let words = if first == 0 {
+                    vec![
+                        TimedWord { start_frame: 300, end_frame: Some(320), text: " alpha".into() },
+                        TimedWord { start_frame: 480, end_frame: Some(520), text: " boundary".into() },
+                    ]
+                } else {
+                    vec![
+                        TimedWord { start_frame: 80, end_frame: Some(95), text: " other".into() },
+                        TimedWord { start_frame: 90, end_frame: Some(110), text: " leaked".into() },
+                        TimedWord { start_frame: 300, end_frame: Some(320), text: " later".into() },
+                        TimedWord { start_frame: 600, end_frame: Some(620), text: " final".into() },
+                    ]
+                };
+                Ok(Some(words))
+            },
+            |segment| {
+                committed.push(segment);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(requests, vec![0, 400]);
+        assert_eq!(committed.len(), 2);
+        assert_eq!(
+            (committed[0].start_frame, committed[0].end_frame, committed[0].text.trim()),
+            (0, 500, "alpha boundary")
+        );
+        assert_eq!(
+            (committed[1].start_frame, committed[1].end_frame, committed[1].text.trim()),
+            (500, 1_200, "later final"),
+            "Mobile-style ownership keeps only words whose start lies in the window's owned range"
+        );
+        let receipts = monitor.window_receipts().unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert!(receipts.iter().all(|receipt| receipt.validation == WindowCommitValidation::TimestampOwned));
+        let diagnostic = monitor.diagnostics();
+        assert_eq!((diagnostic.join_attempts, diagnostic.join_conflicts), (0, 0));
+        assert_eq!(diagnostic.safe_seam_candidates, 0);
     }
 
     #[test]
