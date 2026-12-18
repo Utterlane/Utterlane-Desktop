@@ -21,6 +21,11 @@ pub(super) const MAX_TAIL_SAMPLES: u64 = 1_048_576;
 const MAX_DIRECT_REPAIR_SAMPLES: u64 = 2 * MAX_TAIL_SAMPLES;
 /// The resident owned timed request accepts at most 12 s of source audio after 16 kHz normalization.
 const TIMED_OWNED_FRAME_LIMIT: u64 = 192_000;
+/// Receipt-reconciled gaps decode with enough context to keep stable interior
+/// anchors well away from the local input edges where CTC/attention edge words
+/// can drift. The guard is excluded from receipt agreement.
+const RECEIPT_REPAIR_CONTEXT_SECONDS: u64 = 2;
+const RECEIPT_REPAIR_EDGE_GUARD_MS: u64 = 500;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BoundaryWord {
@@ -681,10 +686,13 @@ fn decode_gap_streaming(
 }
 
 fn word_identity(text: &str) -> String {
-    text.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
+    // Keep punctuation tokens distinct. Stripping punctuation made "...", "!"
+    // and other changed boundary tokens compare equal; collapse only whitespace
+    // and case so identical decoder tokens still match.
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 fn compare_boundary_context(
@@ -718,38 +726,55 @@ fn reconcile_gap_words(
     rate: u32,
 ) -> io::Result<String> {
     let jitter = (u64::from(rate) * 3 / 10).max(1);
+    // Exclude words close to the local decode input boundaries from receipt
+    // agreement. Attention/CTC decoders can change or drop those edge words
+    // because the local window supplies different context there; stable interior
+    // words still anchor both committed sides without weakening exact ownership.
+    let edge_guard = (u64::from(rate) * RECEIPT_REPAIR_EDGE_GUARD_MS)
+        .div_ceil(1000)
+        .max(1);
+    let left_stable_start = range_start.saturating_add(edge_guard);
+    let right_stable_end = range_end.saturating_sub(edge_guard);
     let left_context: Vec<&BoundaryWord> = words
         .iter()
-        .filter(|word| word.start_frame < gap.start)
+        .filter(|word| {
+            word.start_frame >= left_stable_start && word.start_frame < gap.start
+        })
+        .collect();
+    let expected_left: Vec<&BoundaryWord> = gap
+        .left_receipt
+        .iter()
+        .filter(|word| {
+            word.start_frame >= left_stable_start && word.start_frame < gap.start
+        })
         .collect();
     if gap.leading_guard {
-        let expected: Vec<&BoundaryWord> = gap
-            .left_receipt
-            .iter()
-            .filter(|word| word.start_frame >= range_start && word.start_frame < gap.start)
-            .collect();
-        compare_boundary_context(&left_context, &expected, jitter, "left")?;
-    } else if !left_context.is_empty() {
+        compare_boundary_context(&left_context, &expected_left, jitter, "left")?;
+    } else if !left_context.is_empty() || words.iter().any(|word| word.start_frame < gap.start) {
         return Err(io::Error::other(
             "The local repair decoded text before a missing left receipt.",
         ));
     }
     let right_context: Vec<&BoundaryWord> = words
         .iter()
-        .filter(|word| word.start_frame >= gap.end)
+        .filter(|word| word.start_frame >= gap.end && word.start_frame < right_stable_end)
+        .collect();
+    let expected_right: Vec<&BoundaryWord> = gap
+        .right_receipt
+        .iter()
+        .filter(|word| word.start_frame >= gap.end && word.start_frame < right_stable_end)
         .collect();
     if gap.trailing_guard {
-        let expected: Vec<&BoundaryWord> = gap
-            .right_receipt
-            .iter()
-            .filter(|word| word.start_frame >= gap.end && word.start_frame < range_end)
-            .collect();
-        compare_boundary_context(&right_context, &expected, jitter, "right")?;
-    } else if !right_context.is_empty() {
+        compare_boundary_context(&right_context, &expected_right, jitter, "right")?;
+    } else if !right_context.is_empty() || words.iter().any(|word| word.start_frame >= gap.end) {
         return Err(io::Error::other(
             "The local repair decoded text after a missing right receipt.",
         ));
     }
+    // When both stable interiors are empty there is no context word near the
+    // gap boundaries to mis-own; local gap words remain filtered by their
+    // validated frame range. Any actual interior word would already have failed
+    // the exact list comparison above.
     // A committed right window can own a shared boundary word whose left
     // hypothesis timestamp sits slightly before the gap end. Preserved right
     // text already contains that word, so the local repair must drop it too.
@@ -786,6 +811,11 @@ fn reconcile_gap_words(
         previous_start = word.start_frame;
         push_segment_text(&mut text, &word.text);
     }
+    if !right_owned_before_end.is_empty() {
+        return Err(io::Error::other(
+            "A right-owned boundary word was not reproduced by the local repair.",
+        ));
+    }
     Ok(text)
 }
 
@@ -804,13 +834,14 @@ fn decode_reconciled_gap_streaming(
 ) -> io::Result<String> {
     let rate = u64::from(sample_rate);
     let gap_frames = gap.end - gap.start;
+    let context = rate.saturating_mul(RECEIPT_REPAIR_CONTEXT_SECONDS);
     let left_ctx = if gap.leading_guard {
-        rate.min(gap.start)
+        context.min(gap.start)
     } else {
         0
     };
     let right_ctx = if gap.trailing_guard {
-        rate.min(total_frames.saturating_sub(gap.end))
+        context.min(total_frames.saturating_sub(gap.end))
     } else {
         0
     };

@@ -1094,39 +1094,106 @@ fn long_multi_gap_recording_decodes_only_local_spans_and_rejects_mismatched_rece
     let selection = test_selection(root.path());
     let format = PcmFormat { sample_rate: RATE, channels: 1 };
     let source: Vec<i16> = (0..TOTAL)
-        .map(|frame| i16::try_from(1000 + frame / 32).unwrap())
+        .map(|frame| i16::try_from(1000 + frame / 100).unwrap())
         .collect();
+    let segments = [
+        (0, 20_000, "prefix"),
+        (30_000, 60_000, "middle"),
+        (80_000, 250_000, "later"),
+        (270_000, TOTAL, "suffix"),
+    ];
     seal_take(
         root.path(),
         "long-receipts",
         format,
         &source,
-        &[
-            (0, 20_000, "prefix"),
-            (30_000, 60_000, "middle"),
-            (80_000, 250_000, "later"),
-            (270_000, TOTAL, "suffix"),
-        ],
+        &segments,
     );
+    let mut words: Vec<(u64, String)> = vec![
+        (19_880, "l1a".into()),
+        (19_940, "l1b".into()),
+        (30_060, "r1a".into()),
+        (30_120, "r1b".into()),
+        (59_880, "l2a".into()),
+        (59_940, "l2b".into()),
+        (80_060, "r2a".into()),
+        (80_120, "r2b".into()),
+        (249_880, "l3a".into()),
+        (249_940, "l3b".into()),
+        (270_060, "r3a".into()),
+        (270_120, "r3b".into()),
+    ];
+    for (gap_start, gap_end, label) in [
+        (20_000u64, 30_000u64, "g1"),
+        (60_000, 80_000, "g2"),
+        (250_000, 270_000, "g3"),
+    ] {
+        let mut index = 0;
+        let mut at = gap_start + 500;
+        while at + 10 < gap_end {
+            words.push((at, format!("{label}w{index}")));
+            index += 1;
+            at += 1_000;
+        }
+    }
+    words.sort_by_key(|(frame, _)| *frame);
+    let gap_text = |start: u64, end: u64| {
+        words
+            .iter()
+            .filter(|(frame, _)| *frame >= start && *frame < end)
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let expected_gap1 = gap_text(20_000, 30_000);
+    let expected_gap2 = gap_text(60_000, 80_000);
+    let expected_gap3 = gap_text(250_000, 270_000);
+    assert!(!expected_gap1.is_empty() && !expected_gap2.is_empty() && !expected_gap3.is_empty());
+    let bw = |frame: u64, text: &str| BoundaryWord {
+        start_frame: frame,
+        end_frame: Some(frame + 10),
+        text: text.into(),
+    };
+    let receipts = vec![
+        WindowCommitReceipt {
+            start_frame: 0,
+            end_frame: 20_000,
+            validation: WindowCommitValidation::SharedWordJoin,
+            first_words: Vec::new(),
+            last_words: vec![bw(19_880, "l1a"), bw(19_940, "l1b")],
+            content_sha256: None,
+        }
+        .seal_with_segment_text("prefix"),
+        WindowCommitReceipt {
+            start_frame: 30_000,
+            end_frame: 60_000,
+            validation: WindowCommitValidation::SharedWordJoin,
+            first_words: vec![bw(30_060, "r1a"), bw(30_120, "r1b")],
+            last_words: vec![bw(59_880, "l2a"), bw(59_940, "l2b")],
+            content_sha256: None,
+        }
+        .seal_with_segment_text("middle"),
+        WindowCommitReceipt {
+            start_frame: 80_000,
+            end_frame: 250_000,
+            validation: WindowCommitValidation::SharedWordJoin,
+            first_words: vec![bw(80_060, "r2a"), bw(80_120, "r2b")],
+            last_words: vec![bw(249_880, "l3a"), bw(249_940, "l3b")],
+            content_sha256: None,
+        }
+        .seal_with_segment_text("later"),
+        WindowCommitReceipt {
+            start_frame: 270_000,
+            end_frame: TOTAL,
+            validation: WindowCommitValidation::FinalTail,
+            first_words: vec![bw(270_060, "r3a"), bw(270_120, "r3b")],
+            last_words: Vec::new(),
+            content_sha256: None,
+        }
+        .seal_with_segment_text("suffix"),
+    ];
     let store = Store::open(root.path()).unwrap();
     let mut take = store.recover("long-receipts").unwrap();
-    let receipts: Vec<WindowCommitReceipt> = [
-        (0, 20_000, "prefix"),
-        (30_000, 60_000, "middle"),
-        (80_000, 250_000, "later"),
-        (270_000, TOTAL, "suffix"),
-    ]
-    .into_iter()
-    .map(|(start_frame, end_frame, text)| WindowCommitReceipt {
-        start_frame,
-        end_frame,
-        validation: WindowCommitValidation::SharedWordJoin,
-        first_words: Vec::new(),
-        last_words: Vec::new(),
-        content_sha256: None,
-    }
-    .seal_with_segment_text(text))
-    .collect();
     let proof = StoppedLiveCoverage {
         take_id: "long-receipts".into(),
         selection: selection.clone(),
@@ -1154,6 +1221,7 @@ fn long_multi_gap_recording_decodes_only_local_spans_and_rejects_mismatched_rece
     let mut min_source_first = u64::MAX;
     let mut max_input_frames = 0u64;
     let mut decoded_owned_frames = 0u64;
+    let mut decoded_words = 0usize;
     let mut published = Vec::new();
     let tail = verified
         .decode_repair_streaming(
@@ -1161,28 +1229,49 @@ fn long_multi_gap_recording_decodes_only_local_spans_and_rejects_mismatched_rece
             RATE,
             &local_asr::Cancellation::default(),
             |pcm, window| {
-                let first = u64::from((pcm[0] - 1000) as u16) * 32;
+                assert_eq!(pcm.len() as u64, window.input_frames);
+                let first = u64::from((pcm[0] - 1000) as u16) * 100;
+                assert_eq!(first % 100, 0);
                 min_source_first = min_source_first.min(first);
                 max_input_frames = max_input_frames.max(window.input_frames);
                 decoded_owned_frames = decoded_owned_frames
-                    .max(decoded_owned_frames.saturating_add(window.owned_end - window.owned_start));
-                Ok(Some(Vec::new()))
+                    .saturating_add(window.owned_end - window.owned_start);
+                let end = first + window.input_frames;
+                let decoded: Vec<TimedWord> = words
+                    .iter()
+                    .filter(|(frame, _)| *frame >= first && *frame + 10 <= end)
+                    .map(|(frame, text)| TimedWord {
+                        start_frame: (*frame - first) as u32,
+                        end_frame: Some((*frame + 10 - first) as u32),
+                        text: format!(" {text}"),
+                    })
+                    .collect();
+                decoded_words += decoded.len();
+                Ok(Some(decoded))
             },
             |text| published.push(text.to_owned()),
         )
         .unwrap();
-    assert_eq!(tail, "middle later suffix");
+    let expected_tail = format!(
+        "{expected_gap1} middle {expected_gap2} later {expected_gap3} suffix"
+    );
+    assert_eq!(tail, expected_tail);
+    assert!(decoded_words > 0, "the decoder must return actual words on both sides of long gaps");
     assert_eq!(
         decoded_owned_frames,
         10_000 + 20_000 + 20_000,
         "only local gap spans are decoded"
     );
-    assert!(
-        min_source_first > 15_000,
-        "long multi-gap repair must never restart at frame 0; first decode began near {min_source_first}"
+    assert_eq!(
+        min_source_first, 19_800,
+        "long multi-gap repair starts at the first local contextual span, never frame 0"
     );
     assert!(max_input_frames <= 1_048_576);
-    assert_eq!(published.last().map(String::as_str), Some("prefix middle later suffix"));
+    let full = format!("prefix {expected_tail}");
+    assert_eq!(published.last().map(String::as_str), Some(full.as_str()));
+    for text in &published {
+        assert!(full.starts_with(text), "published unverified text: {text:?}");
+    }
 
     let mut mismatched = proof;
     mismatched.window_receipts[1].start_frame += 1;
@@ -1475,10 +1564,303 @@ fn journal_content_digest_rejects_changed_index_content_independent_of_metadata(
     );
 }
 
+struct AnchorFixture {
+    root: tempfile::TempDir,
+    proof: StoppedLiveCoverage,
+}
+
+fn boundary_word(start_frame: u64, text: &str) -> BoundaryWord {
+    BoundaryWord {
+        start_frame,
+        end_frame: Some(start_frame + 10),
+        text: text.into(),
+    }
+}
+
+fn anchor_fixture(
+    id: &str,
+    left_last_words: Vec<BoundaryWord>,
+    right_first_words: Vec<BoundaryWord>,
+) -> AnchorFixture {
+    const RATE: u32 = 100;
+    const TOTAL: u64 = 2_000;
+    let root = tempfile::tempdir().unwrap();
+    let selection = test_selection(root.path());
+    let format = PcmFormat { sample_rate: RATE, channels: 1 };
+    let source: Vec<i16> = (0..TOTAL)
+        .map(|frame| i16::try_from(1000 + frame).unwrap())
+        .collect();
+    seal_take(
+        root.path(),
+        id,
+        format,
+        &source,
+        &[
+            (0, 800, "anchorL1 boundaryL"),
+            (1_400, TOTAL, "boundaryR anchorR anchorR2 tailR"),
+        ],
+    );
+    let receipts = vec![
+        WindowCommitReceipt {
+            start_frame: 0,
+            end_frame: 800,
+            validation: WindowCommitValidation::SharedWordJoin,
+            first_words: Vec::new(),
+            last_words: left_last_words,
+            content_sha256: None,
+        }
+        .seal_with_segment_text("anchorL1 boundaryL"),
+        WindowCommitReceipt {
+            start_frame: 1_400,
+            end_frame: TOTAL,
+            validation: WindowCommitValidation::FinalTail,
+            first_words: right_first_words,
+            last_words: Vec::new(),
+            content_sha256: None,
+        }
+        .seal_with_segment_text("boundaryR anchorR anchorR2 tailR"),
+    ];
+    let proof = StoppedLiveCoverage {
+        take_id: id.into(),
+        selection,
+        version: ImportVersion::capture(root.path(), id).unwrap(),
+        parts: part_stamps(root.path(), id).unwrap(),
+        frames: TOTAL,
+        segments: 2,
+        decoded_end: 0,
+        checked_joins: false,
+        quiet_join_ms: DEFAULT_QUIET_JOIN_MS,
+        timestamp_owned: true,
+        independent_timed_boundary: true,
+        seam_repair: true,
+        safe_seams: Vec::new(),
+        timed_inputs: None,
+        window_receipts: receipts,
+        mobile_timestamp_join: false,
+        journal_sha256: Some(journal_content_sha256(root.path(), id).unwrap()),
+    };
+    AnchorFixture { root, proof }
+}
+
+fn context_dependent_words(
+    first: u64,
+    input_frames: u64,
+    edge_guard: u64,
+    replace: impl Fn(&'static str) -> Option<&'static str>,
+) -> Vec<TimedWord> {
+    const WORDS: &[(u64, &str)] = &[
+        (610, "edgeLeft"),
+        (700, "anchorL1"),
+        (780, "boundaryL"),
+        (900, "middleA"),
+        (1_100, "middleB"),
+        (1_410, "boundaryR"),
+        (1_480, "anchorR"),
+        (1_520, "anchorR2"),
+        (1_590, "edgeRight"),
+    ];
+    let end = first + input_frames;
+    WORDS
+        .iter()
+        .filter_map(|&(absolute, token)| {
+            let relative_end = absolute + 10;
+            if absolute < first || relative_end > end {
+                return None;
+            }
+            // Context-dependent decoders can change or drop words close to the
+            // local input edges where the new context no longer matches the
+            // adjacent live window context. Stable interior words remain.
+            if absolute < first + edge_guard || absolute >= end.saturating_sub(edge_guard) {
+                return None;
+            }
+            let text = replace(token).unwrap_or(token);
+            Some(TimedWord {
+                start_frame: (absolute - first) as u32,
+                end_frame: Some((relative_end - first) as u32),
+                text: format!(" {text}"),
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn anchored_context_reconciles_edge_word_drift_and_reuses_only_local_span() {
+    let fixture = anchor_fixture(
+        "anchor-drift",
+        vec![
+            boundary_word(700, "anchorL1"),
+            boundary_word(780, "boundaryL"),
+        ],
+        vec![
+            boundary_word(1_410, "boundaryR"),
+            boundary_word(1_480, "anchorR"),
+            boundary_word(1_520, "anchorR2"),
+        ],
+    );
+    let store = Store::open(fixture.root.path()).unwrap();
+    let mut take = store.recover("anchor-drift").unwrap();
+    let verified = fixture
+        .proof
+        .verified_live(&mut take)
+        .unwrap()
+        .expect("receipt proof must be accepted before local repair");
+    let mut requests = Vec::new();
+    let mut published = Vec::new();
+    let tail = verified
+        .decode_repair_streaming(
+            &mut take,
+            100,
+            &Cancellation::default(),
+            |pcm, window| {
+                assert_eq!(pcm.len() as u64, window.input_frames);
+                let first = u64::from((pcm[0] - 1000) as u16);
+                requests.push((first, first + window.input_frames));
+                Ok(Some(context_dependent_words(
+                    first,
+                    window.input_frames,
+                    30,
+                    |_| None,
+                )))
+            },
+            |text| published.push(text.to_owned()),
+        )
+        .unwrap();
+    assert_eq!(requests, vec![(600, 1_600)], "only the local contextual span is decoded");
+    let full = "anchorL1 boundaryL middleA middleB boundaryR anchorR anchorR2 tailR";
+    assert_eq!(tail, "middleA middleB boundaryR anchorR anchorR2 tailR");
+    assert_eq!(
+        format!("{} {tail}", verified.text),
+        full,
+        "edge drift must not duplicate or drop an interior anchored boundary word"
+    );
+    assert_eq!(published.last().map(String::as_str), Some(full));
+}
+
+#[test]
+fn anchored_interior_disagreement_fails_closed_without_publication() {
+    let fixture = anchor_fixture(
+        "anchor-disagree",
+        vec![
+            boundary_word(700, "anchorL1"),
+            boundary_word(780, "boundaryL"),
+        ],
+        vec![
+            boundary_word(1_410, "boundaryR"),
+            boundary_word(1_480, "anchorR"),
+            boundary_word(1_520, "anchorR2"),
+        ],
+    );
+    let store = Store::open(fixture.root.path()).unwrap();
+    let mut take = store.recover("anchor-disagree").unwrap();
+    let verified = fixture.proof.verified_live(&mut take).unwrap().unwrap();
+    let mut published = Vec::new();
+    let result = verified.decode_repair_streaming(
+        &mut take,
+        100,
+        &Cancellation::default(),
+        |pcm, window| {
+            let first = u64::from((pcm[0] - 1000) as u16);
+            Ok(Some(context_dependent_words(
+                first,
+                window.input_frames,
+                30,
+                |token| match token {
+                    "anchorL1" => Some("wrongAnchor"),
+                    _ => None,
+                },
+            )))
+        },
+        |text| published.push(text.to_owned()),
+    );
+    assert!(
+        result.is_err(),
+        "a changed stable interior anchor must not authorize reuse"
+    );
+    assert!(published.is_empty(), "failed reconciliation must not publish text");
+}
+
+#[test]
+fn unmatched_right_owned_boundary_word_fails_closed() {
+    let fixture = anchor_fixture(
+        "unmatched-right-word",
+        vec![
+            boundary_word(700, "anchorL1"),
+            boundary_word(780, "boundaryL"),
+        ],
+        vec![
+            boundary_word(1_390, "nearBoundary"),
+            boundary_word(1_410, "boundaryR"),
+            boundary_word(1_480, "anchorR"),
+        ],
+    );
+    let store = Store::open(fixture.root.path()).unwrap();
+    let mut take = store.recover("unmatched-right-word").unwrap();
+    let verified = fixture.proof.verified_live(&mut take).unwrap().unwrap();
+    let result = verified.decode_repair_streaming(
+        &mut take,
+        100,
+        &Cancellation::default(),
+        |pcm, window| {
+            let first = u64::from((pcm[0] - 1000) as u16);
+            Ok(Some(context_dependent_words(
+                first,
+                window.input_frames,
+                0,
+                |_| None,
+            )))
+        },
+        |_| {},
+    );
+    assert!(
+        result.is_err(),
+        "every right-owned word before the gap boundary must be matched or rejected"
+    );
+}
+
+#[test]
+fn punctuation_only_boundary_tokens_do_not_compare_equal() {
+    let fixture = anchor_fixture(
+        "punctuation-boundary",
+        vec![
+            boundary_word(700, "anchorL1"),
+            boundary_word(780, "..."),
+        ],
+        vec![
+            boundary_word(1_410, "boundaryR"),
+            boundary_word(1_480, "anchorR"),
+        ],
+    );
+    let store = Store::open(fixture.root.path()).unwrap();
+    let mut take = store.recover("punctuation-boundary").unwrap();
+    let verified = fixture.proof.verified_live(&mut take).unwrap().unwrap();
+    let result = verified.decode_repair_streaming(
+        &mut take,
+        100,
+        &Cancellation::default(),
+        |pcm, window| {
+            let first = u64::from((pcm[0] - 1000) as u16);
+            Ok(Some(context_dependent_words(
+                first,
+                window.input_frames,
+                0,
+                |token| match token {
+                    "boundaryL" => Some("!"),
+                    _ => None,
+                },
+            )))
+        },
+        |_| {},
+    );
+    assert!(
+        result.is_err(),
+        "punctuation-only or changed boundary tokens must fail closed instead of matching empty identities"
+    );
+}
+
 #[test]
 fn mobile_timestamp_repair_owns_gap_words_by_start_while_boundary_safe_repair_fails_closed() {
     const RATE: u32 = 16_000;
-    const TOTAL: u64 = 16_000;
+    const TOTAL: u64 = 64_000;
     let root = tempfile::tempdir().unwrap();
     let selection = test_selection(root.path());
     let format = PcmFormat { sample_rate: RATE, channels: 1 };
@@ -1490,31 +1872,28 @@ fn mobile_timestamp_repair_owns_gap_words_by_start_while_boundary_safe_repair_fa
         "mobile-repair",
         format,
         &source,
-        &[(0, 3_200, "alpha"), (11_200, TOTAL, "omega")],
+        &[(0, 16_000, "alpha"), (48_000, TOTAL, "omega")],
     );
+    let bw = |frame: u64, text: &str| BoundaryWord {
+        start_frame: frame,
+        end_frame: Some(frame + 120),
+        text: text.into(),
+    };
     let receipts = vec![
         WindowCommitReceipt {
             start_frame: 0,
-            end_frame: 3_200,
+            end_frame: 16_000,
             validation: WindowCommitValidation::TimestampOwned,
             first_words: Vec::new(),
-            last_words: vec![BoundaryWord {
-                start_frame: 1_000,
-                end_frame: Some(1_120),
-                text: "alpha".into(),
-            }],
+            last_words: vec![bw(10_000, "left1"), bw(13_000, "left2")],
             content_sha256: None,
         }
         .seal_with_segment_text("alpha"),
         WindowCommitReceipt {
-            start_frame: 11_200,
+            start_frame: 48_000,
             end_frame: TOTAL,
             validation: WindowCommitValidation::TimestampOwned,
-            first_words: vec![BoundaryWord {
-                start_frame: 12_000,
-                end_frame: Some(12_120),
-                text: "omega".into(),
-            }],
+            first_words: vec![bw(50_000, "right1"), bw(55_000, "right2")],
             last_words: Vec::new(),
             content_sha256: None,
         }
@@ -1542,19 +1921,21 @@ fn mobile_timestamp_repair_owns_gap_words_by_start_while_boundary_safe_repair_fa
     let store = Store::open(root.path()).unwrap();
     let decode = |pcm: &[i16]| {
         assert_eq!(u64::from((pcm[0] - 1000) as u16) * 32, 0);
-        let mut words = vec![
-            TimedWord { start_frame: 1_000, end_frame: Some(1_120), text: " different".into() },
-            TimedWord { start_frame: 4_000, end_frame: Some(4_120), text: "middle".into() },
-            TimedWord { start_frame: 8_000, end_frame: Some(8_120), text: "after".into() },
-            TimedWord { start_frame: 12_000, end_frame: Some(12_120), text: " other".into() },
+        let words = vec![
+            TimedWord { start_frame: 10_000, end_frame: Some(10_120), text: " left1".into() },
+            TimedWord { start_frame: 13_000, end_frame: Some(13_120), text: " left2".into() },
+            TimedWord { start_frame: 20_000, end_frame: Some(20_120), text: " middle".into() },
+            TimedWord { start_frame: 30_000, end_frame: Some(30_120), text: " after".into() },
+            TimedWord { start_frame: 50_000, end_frame: Some(50_120), text: " right1".into() },
+            TimedWord { start_frame: 55_000, end_frame: Some(55_120), text: " right2".into() },
         ];
-        Ok(Some(std::mem::take(&mut words)))
+        Ok(Some(words))
     };
     let mut take = store.recover("mobile-repair").unwrap();
     let verified = proof.verified_live(&mut take).unwrap().unwrap();
     assert_eq!(verified.text, "alpha");
     assert_eq!(verified.suffix_text, "omega");
-    assert_eq!(verified.tail_frames, 8_000);
+    assert_eq!(verified.tail_frames, 32_000);
     let mut published = Vec::new();
     let tail = verified
         .decode_repair_streaming(
@@ -1573,8 +1954,18 @@ fn mobile_timestamp_repair_owns_gap_words_by_start_while_boundary_safe_repair_fa
 
     let mut strict = proof;
     strict.mobile_timestamp_join = false;
-    for (receipt, text) in strict.window_receipts.iter_mut().zip(["alpha", "omega"]) {
+    for (index, (receipt, text)) in strict
+        .window_receipts
+        .iter_mut()
+        .zip(["alpha", "omega"])
+        .enumerate()
+    {
         receipt.validation = WindowCommitValidation::SharedWordJoin;
+        if index == 0
+            && let Some(word) = receipt.last_words.first_mut()
+        {
+            word.text = "differentAnchor".into();
+        }
         receipt.content_sha256 = Some(receipt.computed_content_sha256(text));
     }
     let mut take = store.recover("mobile-repair").unwrap();
@@ -1587,7 +1978,7 @@ fn mobile_timestamp_repair_owns_gap_words_by_start_while_boundary_safe_repair_fa
             |pcm, _window| decode(pcm),
             |_| {},
         )
-        .expect_err("the default boundary-safe repair compares receipt words and fails closed");
+        .expect_err("the default boundary-safe repair compares interior receipt words and fails closed");
     assert!(
         error.to_string().contains("boundary disagrees"),
         "unexpected strict error: {error}"

@@ -1268,18 +1268,18 @@ mod tests {
                 format.sample_rate,
                 &Cancellation::default(),
                 |pcm, window| {
-                    assert_eq!(pcm, &source[1225..]);
-                    assert_eq!((window.first_frame, window.owned_start, window.owned_end, window.input_frames), (0, 0, 175, 275));
+                    assert_eq!(pcm, &source[1125..]);
+                    assert_eq!((window.first_frame, window.owned_start, window.owned_end, window.input_frames), (0, 0, 175, 375));
                     submitted = pcm.len();
                     let suffix = words.iter().filter(|(at, _, _)| *at >= 1325).map(|&(at, until, word)| TimedWord {
-                        start_frame: at - 1225,
-                        end_frame: Some(until - 1225),
+                        start_frame: at - 1125,
+                        end_frame: Some(until - 1125),
                         text: word.into(),
                     }).collect::<Vec<_>>();
                     let with_source_clock = super::super::final_stream::offset_words(
                         suffix.iter().map(|word| TimedWord {
                             start_frame: word.start_frame, end_frame: word.end_frame, text: word.text.clone(),
-                        }).collect(), "bridge last", 1225..1500, 100, true,
+                        }).collect(), "bridge last", 1125..1500, 100, true,
                     ).unwrap();
                     assert_eq!(with_source_clock, reference[3..]);
                     Ok(Some(suffix))
@@ -1300,7 +1300,7 @@ mod tests {
         );
         let result = format!("{} {}", retained.text, tail.trim());
         assert_eq!(result, "alpha before after bridge last");
-        assert_eq!(submitted, 275);
+        assert_eq!(submitted, 375);
         eprintln!("synthetic final decoder input: {} frames before, {submitted} after; result: {result}", source.len());
     }
 }

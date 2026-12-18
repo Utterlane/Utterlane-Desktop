@@ -341,7 +341,11 @@ fn disputed_stop_reuses_sealed_windows_and_locally_decodes_only_the_conflict_spa
             |text| published.push(text.to_owned()),
         )
         .expect("local repair reconciles boundary receipts and decodes only the conflict span");
-    assert_eq!(decoded_ranges, vec![14 * RATE..26 * RATE]);
+    assert_eq!(
+        decoded_ranges,
+        vec![13 * RATE..19 * RATE, 17 * RATE..27 * RATE],
+        "the conflict span is repaired with two seconds of context in two bounded windows"
+    );
     assert_eq!(tail, phrase(15..SECONDS));
     let full = format!("{} {}", verified.text, tail);
     assert_eq!(full, phrase(0..SECONDS));
