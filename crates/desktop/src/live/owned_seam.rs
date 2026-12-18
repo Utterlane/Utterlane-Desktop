@@ -389,6 +389,7 @@ impl WindowText {
             validation,
             first_words,
             last_words,
+            content_sha256: None,
         };
         (
             LiveSegment {

@@ -75,6 +75,7 @@ fn final_decode_requires_ordered_commits_and_checks_the_real_stereo_tail() {
             timed_inputs: None,
             window_receipts: Vec::new(),
             mobile_timestamp_join: false,
+            journal_sha256: None,
         };
         let verified = proof.verified_live(&mut take).unwrap();
         assert_eq!(verified.as_ref().map(|value| value.text.as_str()), expected, "{id}");
@@ -567,6 +568,7 @@ fn repair_proof(
         timed_inputs: None,
         window_receipts: Vec::new(),
         mobile_timestamp_join: false,
+        journal_sha256: None,
     }
 }
 
@@ -1109,19 +1111,21 @@ fn long_multi_gap_recording_decodes_only_local_spans_and_rejects_mismatched_rece
     let store = Store::open(root.path()).unwrap();
     let mut take = store.recover("long-receipts").unwrap();
     let receipts: Vec<WindowCommitReceipt> = [
-        (0, 20_000),
-        (30_000, 60_000),
-        (80_000, 250_000),
-        (270_000, TOTAL),
+        (0, 20_000, "prefix"),
+        (30_000, 60_000, "middle"),
+        (80_000, 250_000, "later"),
+        (270_000, TOTAL, "suffix"),
     ]
     .into_iter()
-    .map(|(start_frame, end_frame)| WindowCommitReceipt {
+    .map(|(start_frame, end_frame, text)| WindowCommitReceipt {
         start_frame,
         end_frame,
         validation: WindowCommitValidation::SharedWordJoin,
         first_words: Vec::new(),
         last_words: Vec::new(),
-    })
+        content_sha256: None,
+    }
+    .seal_with_segment_text(text))
     .collect();
     let proof = StoppedLiveCoverage {
         take_id: "long-receipts".into(),
@@ -1140,6 +1144,7 @@ fn long_multi_gap_recording_decodes_only_local_spans_and_rejects_mismatched_rece
         timed_inputs: None,
         window_receipts: receipts.clone(),
         mobile_timestamp_join: false,
+        journal_sha256: Some(journal_content_sha256(root.path(), "long-receipts").unwrap()),
     };
     let (verified, diagnostics) = proof.verify_live_detailed(&mut take);
     let verified = verified.unwrap().expect("receipts cover the long take outside three gaps");
@@ -1206,12 +1211,16 @@ fn receipt_proof_rejects_identity_timing_and_journal_mismatches_before_full_repl
         &source,
         &[(0, 500, "one"), (500, TOTAL, "two")],
     );
-    let receipt = |start_frame, end_frame| WindowCommitReceipt {
-        start_frame,
-        end_frame,
-        validation: WindowCommitValidation::SharedWordJoin,
-        first_words: Vec::new(),
-        last_words: Vec::new(),
+    let receipt = |start_frame, end_frame, text| {
+        WindowCommitReceipt {
+            start_frame,
+            end_frame,
+            validation: WindowCommitValidation::SharedWordJoin,
+            first_words: Vec::new(),
+            last_words: Vec::new(),
+            content_sha256: None,
+        }
+        .seal_with_segment_text(text)
     };
     let proof = StoppedLiveCoverage {
         take_id: "receipt-proof".into(),
@@ -1228,8 +1237,9 @@ fn receipt_proof_rejects_identity_timing_and_journal_mismatches_before_full_repl
         seam_repair: true,
         safe_seams: Vec::new(),
         timed_inputs: Some(timed_inputs),
-        window_receipts: vec![receipt(0, 500), receipt(500, TOTAL)],
+        window_receipts: vec![receipt(0, 500, "one"), receipt(500, TOTAL, "two")],
         mobile_timestamp_join: false,
+        journal_sha256: Some(journal_content_sha256(root.path(), "receipt-proof").unwrap()),
     };
     assert!(proof.matches(root.path(), "receipt-proof", &selection));
     let mut other_route = selection.clone();
@@ -1246,11 +1256,18 @@ fn receipt_proof_rejects_identity_timing_and_journal_mismatches_before_full_repl
         !proof.matches(root.path(), "receipt-proof", &selection),
         "changed model inputs must fall back to full replay"
     );
-    std::fs::write(&selection.model, b"model A").unwrap();
+    // Replacing the model with a new file identity must reject the old claim even
+    // when its name and bytes are unchanged; this does not depend on timestamp
+    // granularity.
+    let replacement = root.path().join("replacement-model");
+    std::fs::write(&replacement, b"model B").unwrap();
+    std::fs::remove_file(&selection.model).unwrap();
+    std::fs::rename(&replacement, &selection.model).unwrap();
     assert!(
         !proof.matches(root.path(), "receipt-proof", &selection),
-        "the proof stays bound to the exact selected file metadata, not only its path and bytes"
+        "a replaced model file identity must fall back to full replay"
     );
+    std::fs::write(&selection.model, b"model C").unwrap();
     let refreshed = StoppedLiveCoverage {
         timed_inputs: Some(SpeechInputs::read(vec![selection.model.clone()]).unwrap()),
         ..proof.clone()
@@ -1304,6 +1321,161 @@ fn receipt_proof_rejects_identity_timing_and_journal_mismatches_before_full_repl
 }
 
 #[test]
+fn receipt_binding_rejects_unsealed_content_and_inconsistent_validation_modes() {
+    const RATE: u32 = 100;
+    const TOTAL: u64 = 1_000;
+    let root = tempfile::tempdir().unwrap();
+    let selection = test_selection(root.path());
+    let format = PcmFormat { sample_rate: RATE, channels: 1 };
+    let source: Vec<i16> = (0..TOTAL)
+        .map(|frame| i16::try_from(1000 + frame / 32).unwrap())
+        .collect();
+    seal_take(
+        root.path(),
+        "receipt-binding",
+        format,
+        &source,
+        &[(0, 500, "one"), (500, TOTAL, "two")],
+    );
+    let store = Store::open(root.path()).unwrap();
+    let receipt = |start_frame, end_frame, validation, digest| WindowCommitReceipt {
+        start_frame,
+        end_frame,
+        validation,
+        first_words: Vec::new(),
+        last_words: Vec::new(),
+        content_sha256: digest,
+    };
+    let sealed = |start_frame, end_frame, validation, text| {
+        WindowCommitReceipt {
+            start_frame,
+            end_frame,
+            validation,
+            first_words: Vec::new(),
+            last_words: Vec::new(),
+            content_sha256: None,
+        }
+        .seal_with_segment_text(text)
+    };
+    let proof_with = |receipts, mobile_timestamp_join| StoppedLiveCoverage {
+        take_id: "receipt-binding".into(),
+        selection: selection.clone(),
+        version: ImportVersion::capture(root.path(), "receipt-binding").unwrap(),
+        parts: part_stamps(root.path(), "receipt-binding").unwrap(),
+        frames: TOTAL,
+        segments: 2,
+        decoded_end: 0,
+        checked_joins: false,
+        quiet_join_ms: DEFAULT_QUIET_JOIN_MS,
+        timestamp_owned: true,
+        independent_timed_boundary: true,
+        seam_repair: true,
+        safe_seams: Vec::new(),
+        timed_inputs: None,
+        window_receipts: receipts,
+        mobile_timestamp_join,
+        journal_sha256: Some(journal_content_sha256(root.path(), "receipt-binding").unwrap()),
+    };
+    for (label, receipts, mobile) in [
+        (
+            "unsealed legacy receipt digest",
+            vec![
+                receipt(0, 500, WindowCommitValidation::SharedWordJoin, Some([0; 32])),
+                receipt(500, TOTAL, WindowCommitValidation::SharedWordJoin, Some([0; 32])),
+            ],
+            false,
+        ),
+        (
+            "timestamp-owned receipt in boundary-safe mode",
+            vec![
+                sealed(0, 500, WindowCommitValidation::TimestampOwned, "one"),
+                sealed(500, TOTAL, WindowCommitValidation::SharedWordJoin, "two"),
+            ],
+            false,
+        ),
+        (
+            "shared-word receipt in mobile timestamp mode",
+            vec![
+                sealed(0, 500, WindowCommitValidation::SharedWordJoin, "one"),
+                sealed(500, TOTAL, WindowCommitValidation::TimestampOwned, "two"),
+            ],
+            true,
+        ),
+    ] {
+        let proof = proof_with(receipts, mobile);
+        let mut take = store.recover("receipt-binding").unwrap();
+        let (verified, diagnostics) = proof.verify_live_detailed(&mut take);
+        assert!(
+            verified.unwrap().is_none(),
+            "{label} must not authorize reuse"
+        );
+        assert_eq!(
+            diagnostics.rejection,
+            ProofRejection::JournalMismatch,
+            "{label}"
+        );
+        let rendered = format!("{diagnostics:?}");
+        assert!(!rendered.contains("one") && !rendered.contains("two"));
+    }
+}
+
+#[test]
+fn journal_content_digest_rejects_changed_index_content_independent_of_metadata() {
+    use sha2::{Digest, Sha256};
+    const RATE: u32 = 100;
+    const TOTAL: u64 = 1_000;
+    let root = tempfile::tempdir().unwrap();
+    let selection = test_selection(root.path());
+    std::fs::write(&selection.model, b"model A").unwrap();
+    let timed_inputs = SpeechInputs::read(vec![selection.model.clone()]).unwrap();
+    let format = PcmFormat { sample_rate: RATE, channels: 1 };
+    let source: Vec<i16> = (0..TOTAL)
+        .map(|frame| i16::try_from(1000 + frame / 32).unwrap())
+        .collect();
+    seal_take(
+        root.path(),
+        "digest-proof",
+        format,
+        &source,
+        &[(0, 500, "one"), (500, TOTAL, "two")],
+    );
+    let journal = crate::recording::tracks::release::journal_path(root.path(), "digest-proof");
+    let digest: [u8; 32] = Sha256::digest(std::fs::read(&journal).unwrap()).into();
+    let proof = StoppedLiveCoverage {
+        take_id: "digest-proof".into(),
+        selection: selection.clone(),
+        version: ImportVersion::capture(root.path(), "digest-proof").unwrap(),
+        parts: part_stamps(root.path(), "digest-proof").unwrap(),
+        frames: TOTAL,
+        segments: 2,
+        decoded_end: 0,
+        checked_joins: false,
+        quiet_join_ms: DEFAULT_QUIET_JOIN_MS,
+        timestamp_owned: true,
+        independent_timed_boundary: true,
+        seam_repair: true,
+        safe_seams: Vec::new(),
+        timed_inputs: Some(timed_inputs),
+        window_receipts: Vec::new(),
+        mobile_timestamp_join: false,
+        journal_sha256: Some(digest),
+    };
+    assert!(proof.matches(root.path(), "digest-proof", &selection));
+    let mut changed = std::fs::read(&journal).unwrap();
+    *changed.last_mut().unwrap() ^= 0x01;
+    std::fs::write(&journal, changed).unwrap();
+    let mut candidate = proof;
+    // Refresh metadata-bound fields so only the content digest can detect the
+    // changed journal content; this replaces an mtime-granularity witness.
+    candidate.version = ImportVersion::capture(root.path(), "digest-proof").unwrap();
+    candidate.parts = part_stamps(root.path(), "digest-proof").unwrap();
+    assert!(
+        !candidate.matches(root.path(), "digest-proof", &selection),
+        "changed journal content must invalidate the persisted proof even when metadata matches"
+    );
+}
+
+#[test]
 fn mobile_timestamp_repair_owns_gap_words_by_start_while_boundary_safe_repair_fails_closed() {
     const RATE: u32 = 16_000;
     const TOTAL: u64 = 16_000;
@@ -1331,7 +1503,9 @@ fn mobile_timestamp_repair_owns_gap_words_by_start_while_boundary_safe_repair_fa
                 end_frame: Some(1_120),
                 text: "alpha".into(),
             }],
-        },
+            content_sha256: None,
+        }
+        .seal_with_segment_text("alpha"),
         WindowCommitReceipt {
             start_frame: 11_200,
             end_frame: TOTAL,
@@ -1342,7 +1516,9 @@ fn mobile_timestamp_repair_owns_gap_words_by_start_while_boundary_safe_repair_fa
                 text: "omega".into(),
             }],
             last_words: Vec::new(),
-        },
+            content_sha256: None,
+        }
+        .seal_with_segment_text("omega"),
     ];
     let proof = StoppedLiveCoverage {
         take_id: "mobile-repair".into(),
@@ -1361,6 +1537,7 @@ fn mobile_timestamp_repair_owns_gap_words_by_start_while_boundary_safe_repair_fa
         timed_inputs: None,
         window_receipts: receipts,
         mobile_timestamp_join: true,
+        journal_sha256: Some(journal_content_sha256(root.path(), "mobile-repair").unwrap()),
     };
     let store = Store::open(root.path()).unwrap();
     let decode = |pcm: &[i16]| {
@@ -1396,6 +1573,10 @@ fn mobile_timestamp_repair_owns_gap_words_by_start_while_boundary_safe_repair_fa
 
     let mut strict = proof;
     strict.mobile_timestamp_join = false;
+    for (receipt, text) in strict.window_receipts.iter_mut().zip(["alpha", "omega"]) {
+        receipt.validation = WindowCommitValidation::SharedWordJoin;
+        receipt.content_sha256 = Some(receipt.computed_content_sha256(text));
+    }
     let mut take = store.recover("mobile-repair").unwrap();
     let strict_verified = strict.verified_live(&mut take).unwrap().unwrap();
     let error = strict_verified

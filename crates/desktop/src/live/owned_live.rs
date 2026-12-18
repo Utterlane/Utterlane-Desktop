@@ -366,6 +366,7 @@ fn recognize_windows(
             let (segment, receipt) =
                 next.timestamp_owned_sealed(format.sample_rate, Some(&mut mobile_words));
             frontier = segment.end_frame;
+            let receipt = receipt.seal_with_segment_text(&segment.text);
             commit(segment)?;
             monitor.record_window_receipt(receipt);
             send_words(&speakers, mobile_words, frontier);
@@ -443,6 +444,7 @@ fn recognize_windows(
                         WindowCommitValidation::ConflictRecovery,
                     );
                     let boundary = segment.end_frame;
+                    let receipt = receipt.seal_with_segment_text(&segment.text);
                     commit(segment)?;
                     monitor.record_window_receipt(receipt);
                     frontier = boundary;
@@ -466,6 +468,7 @@ fn recognize_windows(
                 }
             };
             let boundary = segment.end_frame;
+            let receipt = receipt.seal_with_segment_text(&segment.text);
             commit(segment)?;
             monitor.record_window_receipt(receipt);
             frontier = boundary;
@@ -502,6 +505,7 @@ fn recognize_windows(
             WindowCommitValidation::FinalTail,
         );
         let boundary = segment.end_frame;
+        let receipt = receipt.seal_with_segment_text(&segment.text);
         commit(segment)?;
         monitor.record_window_receipt(receipt);
         send_words(&speakers, words, boundary);

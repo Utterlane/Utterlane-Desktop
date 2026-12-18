@@ -2,12 +2,14 @@ use super::{DEFAULT_QUIET_JOIN_MS, LiveMonitor, LivePhase, MAX_SAFE_SEAMS, QUIET
 use super::owned_seam::WindowText;
 use super::owned_windows::OwnedWindows;
 use crate::live_speakers::MAX_INFERRED_WORD_MS;
-use crate::recording::tracks::release::{Stamp, part_stamps};
+use crate::recording::tracks::release::{Stamp, journal_path, part_stamps};
 use crate::finalization::{ProofDiagnostics, ProofRejection};
 use crate::transcription::{EngineSelection, ImportVersion, SpeechInputs};
 use capture_store::{Record, Recovered, State, Summary, Tail};
 use local_asr::{Cancellation, TimedWord};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::{io, ops::Range, path::Path};
 use std::sync::atomic::Ordering;
 use utterlane_audio_input::InputFormat;
@@ -47,6 +49,77 @@ pub struct WindowCommitReceipt {
     pub first_words: Vec<BoundaryWord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub last_words: Vec<BoundaryWord>,
+    /// Binds this receipt's metadata and boundary words to the exact committed
+    /// journal segment text. Legacy receipts without the digest fail closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<[u8; 32]>,
+}
+
+fn validation_tag(validation: WindowCommitValidation) -> u8 {
+    match validation {
+        WindowCommitValidation::SharedWordJoin => 1,
+        WindowCommitValidation::BoundaryFallback => 2,
+        WindowCommitValidation::ConflictRecovery => 3,
+        WindowCommitValidation::FinalTail => 4,
+        WindowCommitValidation::TimestampOwned => 5,
+    }
+}
+
+fn hash_boundary_word(hash: &mut Sha256, word: &BoundaryWord) {
+    hash.update(word.start_frame.to_le_bytes());
+    match word.end_frame {
+        Some(end) => {
+            hash.update([1]);
+            hash.update(end.to_le_bytes());
+        }
+        None => hash.update([0]),
+    }
+    hash.update((word.text.len() as u64).to_le_bytes());
+    hash.update(word.text.as_bytes());
+}
+
+impl WindowCommitReceipt {
+    /// Hash every persisted receipt field except the digest itself together
+    /// with the exact segment text stored in the journal. This prevents a
+    /// receipt from being paired with different committed words or boundary
+    /// metadata, while keeping the digest independent of file timestamps.
+    pub(crate) fn computed_content_sha256(&self, segment_text: &str) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"utterlane-window-receipt-v1\0");
+        hash.update(self.start_frame.to_le_bytes());
+        hash.update(self.end_frame.to_le_bytes());
+        hash.update([validation_tag(self.validation)]);
+        hash.update((self.first_words.len() as u64).to_le_bytes());
+        for word in &self.first_words {
+            hash_boundary_word(&mut hash, word);
+        }
+        hash.update((self.last_words.len() as u64).to_le_bytes());
+        for word in &self.last_words {
+            hash_boundary_word(&mut hash, word);
+        }
+        hash.update((segment_text.len() as u64).to_le_bytes());
+        hash.update(segment_text.as_bytes());
+        hash.finalize().into()
+    }
+
+    pub(crate) fn seal_with_segment_text(mut self, segment_text: &str) -> Self {
+        self.content_sha256 = Some(self.computed_content_sha256(segment_text));
+        self
+    }
+}
+
+fn journal_content_sha256(root: &Path, id: &str) -> io::Result<[u8; 32]> {
+    let mut file = std::fs::File::open(journal_path(root, id))?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+    }
+    Ok(hash.finalize().into())
 }
 
 #[derive(Clone, Debug)]
@@ -1059,6 +1132,9 @@ pub struct StoppedLiveCoverage {
     /// True when this take used the opt-in Mobile-style timestamp ownership join.
     #[serde(default)]
     mobile_timestamp_join: bool,
+    /// Content digest of the sealed journal file, independent of file metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journal_sha256: Option<[u8; 32]>,
 }
 
 fn default_quiet_join_ms() -> u16 {
@@ -1165,11 +1241,21 @@ impl StoppedLiveCoverage {
             window_receipts,
             mobile_timestamp_join: monitor.join_mode()
                 == crate::settings::LiveJoinMode::MobileTimestamp,
+            journal_sha256: journal_content_sha256(root, id).ok(),
         })
     }
 
     pub(crate) fn matches(&self, root: &Path, id: &str, selection: &EngineSelection) -> bool {
-        self.take_id == id
+        let journal_matches = match self.journal_sha256 {
+            Some(expected) => {
+                journal_content_sha256(root, id).is_ok_and(|actual| actual == expected)
+            }
+            // Legacy proofs predate content binding and remain usable only for
+            // their old non-receipt paths; receipt proofs are sealed with a digest.
+            None => self.window_receipts.is_empty(),
+        };
+        journal_matches
+            && self.take_id == id
             && &self.selection == selection
             && (!self.timestamp_owned || self.timed_inputs.as_ref().is_some_and(|inputs| inputs.verify().is_ok()))
             && ImportVersion::capture(root, id).is_ok_and(|version| version == self.version)
@@ -1650,6 +1736,21 @@ impl StoppedLiveCoverage {
             diagnostics.rejection = ProofRejection::JournalMismatch;
             return Ok(None);
         }
+        if self.journal_sha256.is_none() {
+            diagnostics.rejection = ProofRejection::JournalMismatch;
+            return Ok(None);
+        }
+        for receipt in &self.window_receipts {
+            let mode_matches = if self.mobile_timestamp_join {
+                receipt.validation == WindowCommitValidation::TimestampOwned
+            } else {
+                receipt.validation != WindowCommitValidation::TimestampOwned
+            };
+            if !mode_matches {
+                diagnostics.rejection = ProofRejection::JournalMismatch;
+                return Ok(None);
+            }
+        }
         let format = summary.format;
         let rate = u64::from(format.sample_rate);
         if rate == 0 || format.channels == 0 {
@@ -1698,8 +1799,11 @@ impl StoppedLiveCoverage {
             diagnostics.rejection = ProofRejection::JournalMismatch;
             return Ok(None);
         }
-        for ((start, end, _), receipt) in segments.iter().zip(&self.window_receipts) {
-            if *start != receipt.start_frame || *end != receipt.end_frame {
+        for ((start, end, text), receipt) in segments.iter().zip(&self.window_receipts) {
+            if *start != receipt.start_frame
+                || *end != receipt.end_frame
+                || receipt.content_sha256 != Some(receipt.computed_content_sha256(text))
+            {
                 diagnostics.rejection = ProofRejection::JournalMismatch;
                 return Ok(None);
             }
