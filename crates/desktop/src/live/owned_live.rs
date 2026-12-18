@@ -1140,25 +1140,44 @@ mod tests {
         assert!(coverage.is_timed_prefix());
         let retained = coverage.verified_live(&mut recovered).unwrap().unwrap();
         assert_eq!(retained.text, "alpha before");
-        assert_eq!(retained.tail, source[325..]);
+        assert!(retained.tail.is_empty());
         let mut submitted = 0;
-        let tail = retained.decode_timed_tail(format.sample_rate, |pcm| {
-            assert_eq!(pcm, &source[325..]);
-            submitted = pcm.len();
-            let suffix = words.iter().filter(|(at, _, _)| *at >= 325).map(|&(at, until, word)| TimedWord {
-                start_frame: at - 325,
-                end_frame: Some(until - 325),
-                text: word.into(),
-            }).collect::<Vec<_>>();
-            let with_source_clock = super::super::final_stream::offset_words(
-                suffix.iter().map(|word| TimedWord {
-                    start_frame: word.start_frame, end_frame: word.end_frame, text: word.text.clone(),
-                }).collect(), "after bridge last", 325..1500, 100, true,
-            ).unwrap();
-            assert_eq!(with_source_clock, reference[2..]);
-            Ok(Some(suffix))
-        }).unwrap();
-        assert!(retained.decode_timed_tail(format.sample_rate, |_| Ok(None)).is_err());
+        let tail = retained
+            .decode_repair_streaming(
+                &mut recovered,
+                format.sample_rate,
+                &Cancellation::default(),
+                |pcm, window| {
+                    assert_eq!(pcm, &source[325..]);
+                    assert_eq!((window.first_frame, window.owned_start, window.owned_end), (0, 0, 1175));
+                    submitted = pcm.len();
+                    let suffix = words.iter().filter(|(at, _, _)| *at >= 325).map(|&(at, until, word)| TimedWord {
+                        start_frame: at - 325,
+                        end_frame: Some(until - 325),
+                        text: word.into(),
+                    }).collect::<Vec<_>>();
+                    let with_source_clock = super::super::final_stream::offset_words(
+                        suffix.iter().map(|word| TimedWord {
+                            start_frame: word.start_frame, end_frame: word.end_frame, text: word.text.clone(),
+                        }).collect(), "after bridge last", 325..1500, 100, true,
+                    ).unwrap();
+                    assert_eq!(with_source_clock, reference[2..]);
+                    Ok(Some(suffix))
+                },
+                |_| {},
+            )
+            .unwrap();
+        assert!(
+            retained
+                .decode_repair_streaming(
+                    &mut recovered,
+                    format.sample_rate,
+                    &Cancellation::default(),
+                    |_, _| Ok(None),
+                    |_| {},
+                )
+                .is_err()
+        );
         let result = format!("{} {}", retained.text, tail.trim());
         assert_eq!(result, "alpha before after bridge last");
         assert_eq!(submitted, 1175);

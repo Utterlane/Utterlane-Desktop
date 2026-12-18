@@ -323,6 +323,7 @@ fn held_open_timed_suffix_reports_measured_progress_and_eta_before_exact_words()
         leading_guard: true,
         trailing_guard: false,
         windowed_repair: false,
+        plan: None,
     };
     let (reporter, tracker) = tracked_live_progress(Some(2.0));
     let job_progress = std::sync::Mutex::new(Vec::new());
@@ -416,6 +417,7 @@ fn failed_timed_suffix_resets_the_measured_attempt_before_the_full_fallback() {
         leading_guard: true,
         trailing_guard: false,
         windowed_repair: false,
+        plan: None,
     };
     let (reporter, tracker) = tracked_live_progress(Some(2.0));
     let job_progress = std::sync::Mutex::new(Vec::new());
@@ -616,7 +618,10 @@ fn long_take_reuses_committed_prefix_and_suffix_and_repairs_only_the_local_gap()
     assert_eq!(verified.tail_frames, GAP_END - GAP_START);
     assert_eq!(verified.suffix_frames, TOTAL - GAP_END);
     assert!(verified.windowed_repair, "the 25-second continuous gap exceeds one owned timed request");
-    assert_eq!(verified.tail, source[GAP_START as usize..GAP_END as usize]);
+    assert!(
+        verified.tail.is_empty(),
+        "gap PCM must stream from the recovered journal instead of a whole-gap copy"
+    );
 
     let hole_tokens = [
         "again", "repeat", "now", "again", "repeat", "now", "same", "repeat", "now",
@@ -633,8 +638,10 @@ fn long_take_reuses_committed_prefix_and_suffix_and_repairs_only_the_local_gap()
     let mut requests = Vec::new();
     let mut published = Vec::new();
     let tail = verified
-        .decode_repair(
+        .decode_repair_streaming(
+            &mut take,
             RATE,
+            &local_asr::Cancellation::default(),
             |pcm, window| {
                 assert_eq!(pcm.len() as u64, window.input_frames);
                 let source_start = GAP_START + window.first_frame;
@@ -759,14 +766,17 @@ fn progressively_committed_prefix_reuses_more_chunks_and_decodes_only_the_tail()
         );
         let verified = proof.verified_live(&mut take).unwrap().unwrap();
         assert_eq!(verified.text, expected_prefix, "{case}");
-        assert!(!verified.tail.is_empty(), "{case}");
+        assert!(verified.has_repair_work(), "{case}");
+        assert!(verified.tail.is_empty(), "{case}: tail PCM streams from the journal");
         assert_eq!(verified.tail_frames, 1200 - decoded_start, "{case}");
         assert_eq!(verified.suffix_frames, 0, "{case}");
         let mut calls = Vec::new();
         let mut published = Vec::new();
         let tail = verified
-            .decode_repair(
+            .decode_repair_streaming(
+                &mut take,
                 RATE,
+                &local_asr::Cancellation::default(),
                 |pcm, window| {
                     assert_eq!(pcm.len() as u64, window.input_frames);
                     let start = decoded_start + window.first_frame;
@@ -855,8 +865,10 @@ fn windowed_repair_rejects_ambiguous_repeated_or_disagreeing_hard_joins_for_full
         let verified = proof.verified_live(&mut take).unwrap().unwrap();
         assert!(verified.windowed_repair);
         let mut published = 0;
-        let result = verified.decode_repair(
+        let result = verified.decode_repair_streaming(
+            &mut take,
             RATE,
+            &local_asr::Cancellation::default(),
             |_, window| {
                 let words = if window.owned_start == 0 {
                     vec![TimedWord {
@@ -894,6 +906,7 @@ fn repair_words_inside_or_crossing_verified_quiet_guards_are_rejected() {
         leading_guard,
         trailing_guard,
         windowed_repair: false,
+        plan: None,
     };
     let word = |start, end, text: &str| TimedWord {
         start_frame: start,
@@ -978,57 +991,265 @@ fn old_timed_proof_without_seam_fields_keeps_legacy_prefix_behavior() {
 }
 
 #[test]
-fn oversized_or_multiple_disjoint_gaps_fall_back_to_full_replay() {
+fn multiple_disjoint_gaps_plan_reuse_in_order() {
     let root = tempfile::tempdir().unwrap();
     let format = PcmFormat { sample_rate: 100, channels: 1 };
+    let source = test_source(
+        3_000,
+        &[(475, 525), (1_475, 1_525), (1_975, 2_025), (2_475, 2_525)],
+    );
     let selection = test_selection(root.path());
-    let store = Store::open(root.path()).unwrap();
-
-    let total = MAX_REPAIR_SAMPLES + 2_000 + 2;
-    let source = vec![0i16; usize::try_from(total).unwrap()];
-    let suffix_start = total - 1_000;
-    seal_take(
-        root.path(),
-        "oversized-gap",
-        format,
-        &source,
-        &[(0, 1_000, "prefix"), (suffix_start, total, "suffix")],
-    );
-    let mut take = store.recover("oversized-gap").unwrap();
-    let proof = repair_proof(
-        root.path(),
-        "oversized-gap",
-        &selection,
-        total,
-        2,
-        1_000,
-        vec![1_000, suffix_start],
-    );
-    assert!(
-        proof.verified_live(&mut take).unwrap().is_none(),
-        "a repair gap exceeding the 8 MiB PCM copy bound must keep the full replay"
-    );
-
-    let source = vec![0i16; 3_000];
     seal_take(
         root.path(),
         "two-gaps",
         format,
         &source,
-        &[(0, 500, "first"), (1_500, 2_000, "middle")],
+        &[
+            (0, 500, "first"),
+            (1_500, 2_000, "middle"),
+            (2_500, 3_000, "tail"),
+        ],
     );
+    let store = Store::open(root.path()).unwrap();
     let mut take = store.recover("two-gaps").unwrap();
     let proof = repair_proof(
         root.path(),
         "two-gaps",
         &selection,
         3_000,
-        2,
+        3,
         500,
-        vec![500, 1_500, 2_000],
+        vec![500, 1_500, 2_000, 2_500],
     );
+    let (verified, diagnostics) = proof.verify_live_detailed(&mut take);
+    let verified = verified
+        .unwrap()
+        .expect("two disjoint gaps separated by quiet seams must be repairable");
+    assert_eq!(verified.text, "first");
+    assert_eq!(verified.tail_frames, 1_000 + 500);
+    assert_eq!(diagnostics.rejection, ProofRejection::None);
+    assert_eq!(diagnostics.gap_count, 2);
+    assert_eq!(diagnostics.gap_frames, 1_500);
+    assert!(verified.tail.is_empty(), "streaming plan does not copy gap PCM");
+    let mut calls = Vec::new();
+    let mut published = Vec::new();
+    let tail = verified
+        .decode_repair_streaming(
+            &mut take,
+            100,
+            &local_asr::Cancellation::default(),
+            |pcm, window| {
+                calls.push((
+                    window.owned_start,
+                    window.owned_end,
+                    window.first_frame,
+                    window.input_frames,
+                    pcm.len(),
+                ));
+                let words = if window.owned_start == 0 {
+                    vec![TimedWord {
+                        start_frame: 100,
+                        end_frame: Some(120),
+                        text: " gapA".into(),
+                    }]
+                } else {
+                    vec![TimedWord {
+                        start_frame: 120,
+                        end_frame: Some(140),
+                        text: " gapB".into(),
+                    }]
+                };
+                Ok(Some(words))
+            },
+            |text| published.push(text.to_owned()),
+        )
+        .unwrap();
+    assert_eq!(
+        calls,
+        vec![
+            (0, 1_000, 0, 1_000, 1_000),
+            (1_000, 1_500, 0, 500, 500),
+        ],
+        "each disjoint gap streams only its own journal PCM on the global pass clock"
+    );
+    assert_eq!(tail, "gapA middle gapB tail");
+    let full = "first gapA middle gapB tail";
+    for text in &published {
+        assert!(full.starts_with(text), "published unverified text: {text:?}");
+    }
+    assert_eq!(published.last().map(String::as_str), Some(full));
+}
+
+#[test]
+fn oversized_gap_streams_from_the_journal_without_the_8_mib_replay_limit() {
+    const RATE: u32 = 8_000;
+    let root = tempfile::tempdir().unwrap();
+    let selection = test_selection(root.path());
+    let format = PcmFormat { sample_rate: RATE, channels: 1 };
+    let quiet = (u64::from(RATE) * DEFAULT_QUIET_JOIN_MS as u64).div_ceil(1000) as usize;
+    let prefix = 8_000usize;
+    let suffix = 8_000usize;
+    let total = 4_250_000usize; // gap > 4,194,304 samples (> 8 MiB of PCM)
+    let suffix_start = (total - suffix) as u64;
+    let source = vec![0i16; total];
+    seal_take(
+        root.path(),
+        "large-gap",
+        format,
+        &source,
+        &[(0, prefix as u64, "prefix"), (suffix_start, total as u64, "suffix")],
+    );
+    let store = Store::open(root.path()).unwrap();
+    let mut take = store.recover("large-gap").unwrap();
+    let proof = repair_proof(
+        root.path(),
+        "large-gap",
+        &selection,
+        total as u64,
+        2,
+        prefix as u64,
+        vec![prefix as u64, suffix_start],
+    );
+    let verified = proof
+        .verified_live(&mut take)
+        .unwrap()
+        .expect("gap over 8 MiB streams in bounded windows instead of falling back");
+    assert!(verified.windowed_repair);
+    assert!(verified.tail.is_empty());
+    let mut windows = 0usize;
+    let mut max_window_samples = 0usize;
+    let mut published = Vec::new();
+    let tail = verified
+        .decode_repair_streaming(
+            &mut take,
+            RATE,
+            &local_asr::Cancellation::default(),
+            |pcm, window| {
+                windows += 1;
+                max_window_samples = max_window_samples.max(pcm.len());
+                assert_eq!(pcm.len() as u64, window.input_frames);
+                assert!(window.owned_end <= verified.tail_frames);
+                Ok(Some(Vec::new()))
+            },
+            |text| published.push(text.to_owned()),
+        )
+        .unwrap();
+    assert_eq!(tail, "suffix");
+    assert!(windows > 10, "large gap must be decoded in bounded windows, got {windows}");
     assert!(
-        proof.verified_live(&mut take).unwrap().is_none(),
-        "two disjoint gaps must keep the full replay"
+        max_window_samples <= 1_048_576,
+        "one repair window must stay bounded, got {max_window_samples} samples"
     );
+    assert_eq!(published.last().map(String::as_str), Some("prefix suffix"));
+    let _ = quiet;
+}
+
+#[test]
+fn repair_streaming_cancels_between_windows_and_publishes_no_unverified_text() {
+    let root = tempfile::tempdir().unwrap();
+    let format = PcmFormat { sample_rate: 100, channels: 1 };
+    let source = test_source(
+        3_000,
+        &[(475, 525), (1_475, 1_525), (1_975, 2_025), (2_475, 2_525)],
+    );
+    let selection = test_selection(root.path());
+    seal_take(
+        root.path(),
+        "cancel-gaps",
+        format,
+        &source,
+        &[
+            (0, 500, "first"),
+            (1_500, 2_000, "middle"),
+            (2_500, 3_000, "tail"),
+        ],
+    );
+    let store = Store::open(root.path()).unwrap();
+    let mut take = store.recover("cancel-gaps").unwrap();
+    let proof = repair_proof(root.path(), "cancel-gaps", &selection, 3_000, 3, 500, vec![500, 1_500, 2_000, 2_500]);
+    let verified = proof.verified_live(&mut take).unwrap().unwrap();
+    let cancellation = local_asr::Cancellation::default();
+    let cancel_decode = cancellation.clone();
+    let mut calls = 0usize;
+    let mut published = Vec::new();
+    let result = verified.decode_repair_streaming(
+        &mut take,
+        100,
+        &cancellation,
+        |_, _| {
+            calls += 1;
+            cancel_decode.cancel();
+            Ok(Some(vec![TimedWord {
+                start_frame: 100,
+                end_frame: Some(120),
+                text: " gap".into(),
+            }]))
+        },
+        |text| published.push(text.to_owned()),
+    );
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(calls, 1, "cancellation must stop before decoding later gaps");
+    assert!(published.is_empty(), "cancelled repair must not publish unverified text");
+}
+
+#[test]
+fn repair_window_thresholds_follow_48khz_stereo_and_16khz_mono_normalization() {
+    let root = tempfile::tempdir().unwrap();
+    let selection = test_selection(root.path());
+    for (id, rate, channels, gap_frames, expect_windowed) in [
+        ("mono-under", 16_000u32, 1u16, 176_000u64, false),
+        ("mono-over", 16_000, 1, 208_000, true),
+        ("stereo-under", 48_000, 2, 528_000, false),
+        ("stereo-over", 48_000, 2, 580_800, true),
+    ] {
+        let quiet = (u64::from(rate) * DEFAULT_QUIET_JOIN_MS as u64).div_ceil(1000);
+        let prefix = quiet * 4;
+        let suffix = quiet * 4;
+        let total = prefix + gap_frames + suffix;
+        let format = PcmFormat { sample_rate: rate, channels };
+        let mut source = vec![0i16; usize::try_from(total * u64::from(channels)).unwrap()];
+        // Non-zero preserved audio is not needed for quiet proof; the journal
+        // holds a real contiguous frame range for both formats.
+        let _ = &mut source;
+        seal_take(
+            root.path(),
+            id,
+            format,
+            &source,
+            &[
+                (0, prefix, "prefix"),
+                (prefix + gap_frames, total, "suffix"),
+            ],
+        );
+        let store = Store::open(root.path()).unwrap();
+        let mut take = store.recover(id).unwrap();
+        let proof = repair_proof(
+            root.path(),
+            id,
+            &selection,
+            total,
+            2,
+            prefix,
+            vec![prefix, prefix + gap_frames],
+        );
+        let verified = proof
+            .verified_live(&mut take)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{id}: quiet seam proof should validate"));
+        assert_eq!(verified.windowed_repair, expect_windowed, "{id}");
+        let mut calls = 0usize;
+        verified
+            .decode_repair_streaming(
+                &mut take,
+                rate,
+                &local_asr::Cancellation::default(),
+                |_, _| {
+                    calls += 1;
+                    Ok(Some(Vec::new()))
+                },
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(calls == 1, !expect_windowed, "{id}: request count {calls}");
+    }
 }

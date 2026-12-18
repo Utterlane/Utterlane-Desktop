@@ -324,7 +324,10 @@ impl LiveMonitor {
 
     fn safe_seams(&self) -> Option<Vec<u64>> {
         let seams = self.0.safe_seams.lock().unwrap_or_else(|e| e.into_inner());
-        (!seams.overflow).then(|| seams.frames.clone())
+        // Overflow retains the first bounded seam set. Keeping a useful prefix
+        // of quiet seams is safer than discarding the whole ledger; later gaps
+        // still have to pass normal journal and guard validation.
+        Some(seams.frames.clone())
     }
 
     fn reusable_frames(&self, status: &LiveStatus) -> Option<u64> {
@@ -975,6 +978,23 @@ mod tests {
         assert_eq!((only.start, only.end), (0, 120));
         assert_eq!(only.pcm, &pcm[..240]);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn safe_seam_ledger_overflow_retains_the_first_bounded_seam_set() {
+        let monitor = LiveMonitor::new(None);
+        for index in 1..=(MAX_SAFE_SEAMS as u64 + 25) {
+            monitor.record_safe_seam(index * 10);
+        }
+        let retained = monitor
+            .safe_seams()
+            .expect("overflow keeps the useful bounded seam set instead of discarding all");
+        assert_eq!(retained.len(), MAX_SAFE_SEAMS);
+        assert_eq!(retained.first(), Some(&10));
+        assert_eq!(retained.last(), Some(&(MAX_SAFE_SEAMS as u64 * 10)));
+        let diagnostics = monitor.diagnostics();
+        assert!(diagnostics.safe_seam_ledger_overflow);
+        assert_eq!(diagnostics.safe_seams_recorded, MAX_SAFE_SEAMS as u64);
     }
 
     #[test]

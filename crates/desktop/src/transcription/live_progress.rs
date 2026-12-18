@@ -451,6 +451,67 @@ mod tests {
     }
 
     #[test]
+    fn multi_gap_repair_progress_maps_later_gap_windows_on_the_global_pass_clock() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let feed = events.clone();
+        let reporter = LiveProgress::new(
+            LiveSpeechContext {
+                measured_audio_per_wall: Some(2.0),
+                ..Default::default()
+            },
+            move |event| feed.lock().unwrap().push(event),
+        );
+        reporter.start_with_reused_suffix(SpeechPassKind::Remainder, 1_500, 100, 700);
+        let window = crate::live::RepairWindow {
+            first_frame: 0,
+            owned_start: 1_000,
+            owned_end: 1_500,
+            input_frames: 500,
+        };
+        forward_repair_event(
+            local_asr::DecodeEvent::Progress(DecodeProgress {
+                completed: 1,
+                total: 2,
+            }),
+            Some(&reporter),
+            None,
+            window,
+            1_500,
+            100,
+            700,
+        );
+        forward_repair_event(
+            local_asr::DecodeEvent::Progress(DecodeProgress::RESET),
+            Some(&reporter),
+            None,
+            window,
+            1_500,
+            100,
+            700,
+        );
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events[1].update,
+            SpeechPassUpdate::Decoder {
+                completed: 1_250,
+                total: 1_500
+            },
+            "a later disjoint gap must map onto its own global share of the repair pass"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(SpeechPassEvent {
+                attempt: 2,
+                update: SpeechPassUpdate::Started(crate::finalization::SavedSpeechPass {
+                    frames: 1_500,
+                    reused_suffix_frames: 700,
+                    ..
+                })
+            })
+        ));
+    }
+
+    #[test]
     fn window_progress_maps_to_global_frames_and_rejects_invalid_samples() {
         assert_eq!(
             map_stream_progress(

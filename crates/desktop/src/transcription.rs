@@ -1638,7 +1638,7 @@ impl JobStore {
                 }
                 let format = summary.format;
                 let mut failed_remainder = false;
-                if let Some(prefix) = verified.as_mut().filter(|prefix| !prefix.tail.is_empty()) {
+                if let Some(prefix) = verified.as_mut().filter(|prefix| prefix.has_repair_work()) {
                     let frames = if prefix.tail_frames > 0 {
                         prefix.tail_frames
                     } else {
@@ -1661,37 +1661,48 @@ impl JobStore {
                                 observe(JobProgress::Caption(text.to_owned()));
                             }
                         };
-                        prefix.decode_repair(
-                            summary.format.sample_rate,
-                            |pcm, window| {
-                                if let Some(live) = live_progress {
-                                    live.entered_decoder();
-                                }
-                                let observe_timed = |event| {
-                                    live_progress::forward_repair_event(
-                                        event,
-                                        live_progress,
-                                        progress,
-                                        window,
-                                        frames,
-                                        format.sample_rate,
-                                        reused_suffix_frames,
-                                    )
-                                };
-                                let words = decoder.transcribe_timed_pcm16_with_events(
-                                    pcm,
-                                    summary.format.sample_rate,
-                                    summary.format.channels,
-                                    &observe_timed,
+                        let mut repair_decode = |pcm: &[i16], window: crate::live::RepairWindow| {
+                            if let Some(live) = live_progress {
+                                live.entered_decoder();
+                            }
+                            let observe_timed = |event| {
+                                live_progress::forward_repair_event(
+                                    event,
+                                    live_progress,
+                                    progress,
+                                    window,
+                                    frames,
+                                    format.sample_rate,
+                                    reused_suffix_frames,
                                 )
-                                .map_err(io::Error::other)?;
-                                if !proof.matches(&self.root, take_id, &manifest.selection) {
-                                    return Err(invalid("The timed recognition inputs changed while decoding the suffix."));
-                                }
-                                Ok(words)
-                            },
-                            publish,
-                        )
+                            };
+                            let words = decoder.transcribe_timed_pcm16_with_events(
+                                pcm,
+                                summary.format.sample_rate,
+                                summary.format.channels,
+                                &observe_timed,
+                            )
+                            .map_err(io::Error::other)?;
+                            if !proof.matches(&self.root, take_id, &manifest.selection) {
+                                return Err(invalid("The timed recognition inputs changed while decoding the suffix."));
+                            }
+                            Ok(words)
+                        };
+                        if prefix.uses_streaming_plan() {
+                            prefix.decode_repair_streaming(
+                                &mut recovered,
+                                summary.format.sample_rate,
+                                &self.cancellation,
+                                &mut repair_decode,
+                                publish,
+                            )
+                        } else {
+                            prefix.decode_repair(
+                                summary.format.sample_rate,
+                                &mut repair_decode,
+                                publish,
+                            )
+                        }
                     } else {
                         if let Some(live) = live_progress {
                             live.entered_decoder();
