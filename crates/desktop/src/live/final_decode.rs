@@ -14,6 +14,26 @@ use std::{io, ops::Range, path::Path};
 use std::sync::atomic::Ordering;
 use utterlane_audio_input::InputFormat;
 
+/// Internal seam around the recovered journal so repair streaming can use the
+/// capture store's ranged PCM visitor and tests can count delivered ranges.
+pub(crate) trait RepairPcmJournal {
+    fn visit_pcm_ranges(
+        &mut self,
+        ranges: &[Range<u64>],
+        visit: impl FnMut(u64, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()>;
+}
+
+impl RepairPcmJournal for Recovered {
+    fn visit_pcm_ranges(
+        &mut self,
+        ranges: &[Range<u64>],
+        visit: impl FnMut(u64, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        Recovered::visit_pcm_ranges(self, ranges, visit)
+    }
+}
+
 /// Bound the amount of PCM copied into memory for the fast path (2 MiB).
 pub(super) const MAX_TAIL_SAMPLES: u64 = 1_048_576;
 /// Direct repair request copy bound (4 MiB of i16 samples). Larger gaps stream
@@ -335,13 +355,14 @@ impl VerifiedLive {
         Ok(tail)
     }
 
-    /// Stream every uncommitted gap from the sealed journal in bounded windows,
-    /// preserving verified text between gaps and publishing only validated
-    /// cumulative text. Memory is bounded by one owned window or the small direct
-    /// request buffer, independent of recording length or gap count.
+    /// Stream every uncommitted gap from the sealed journal in one ordered
+    /// range-visitor pass and bounded windows, preserving verified text between
+    /// gaps and publishing only validated cumulative text. Memory is bounded by
+    /// one owned window or the small direct request buffer, independent of
+    /// recording length or gap count.
     pub(crate) fn decode_repair_streaming(
         &self,
-        journal: &mut Recovered,
+        journal: &mut impl RepairPcmJournal,
         sample_rate: u32,
         cancellation: &Cancellation,
         mut decode: impl FnMut(&[i16], RepairWindow) -> io::Result<Option<Vec<TimedWord>>>,
@@ -357,61 +378,148 @@ impl VerifiedLive {
                 "The saved suffix has no reliable timed continuation.",
             ));
         }
-        if plan.gaps.iter().any(|gap| gap.start >= gap.end) {
+        if plan.gaps.iter().any(|gap| gap.start >= gap.end)
+            || plan.gaps.windows(2).any(|pair| pair[0].end > pair[1].start)
+        {
             return Err(io::Error::other("The repair gap clock is invalid."));
         }
         if plan.preserved_text.len() != plan.gaps.len() + 1 {
             return Err(io::Error::other("The repair text plan is inconsistent."));
         }
-        let mut decoded_gaps = Vec::<String>::with_capacity(plan.gaps.len());
+        if plan.gaps.is_empty() {
+            let full = streaming_cumulative(plan, &[], None);
+            if full.trim().is_empty() {
+                return Err(io::Error::other("The saved suffix has no qualifying text."));
+            }
+            return Ok(streaming_tail(plan, &[]));
+        }
+        let mut spans: Vec<(u64, u64)> = plan
+            .gaps
+            .iter()
+            .map(|gap| {
+                if gap.receipt_reconciled {
+                    let context = u64::from(sample_rate)
+                        .saturating_mul(RECEIPT_REPAIR_CONTEXT_SECONDS);
+                    let left_ctx = if gap.leading_guard {
+                        context.min(gap.start)
+                    } else {
+                        0
+                    };
+                    let right_ctx = if gap.trailing_guard {
+                        context.min(plan.frames.saturating_sub(gap.end))
+                    } else {
+                        0
+                    };
+                    (gap.start - left_ctx, gap.end + right_ctx)
+                } else {
+                    (gap.start, gap.end)
+                }
+            })
+            .collect();
+        for index in 1..spans.len() {
+            if spans[index].0 < spans[index - 1].1 {
+                let left_gap_end = plan.gaps[index - 1].end;
+                let right_gap_start = plan.gaps[index].start;
+                let boundary = left_gap_end + (right_gap_start - left_gap_end) / 2;
+                spans[index - 1].1 = spans[index - 1].1.min(boundary).max(left_gap_end);
+                spans[index].0 = spans[index].0.max(boundary).min(right_gap_start);
+                if spans[index].0 > spans[index].1 {
+                    return Err(io::Error::other("The repair gap context is invalid."));
+                }
+            }
+        }
+        let mut metas = Vec::<GapMeta>::with_capacity(plan.gaps.len());
         let mut pass_offset = 0u64;
-        for gap in &plan.gaps {
-            cancellation.check()?;
-            let gap_frames = gap.end - gap.start;
-            let next_offset = pass_offset
-                .checked_add(gap_frames)
+        for (index, gap) in plan.gaps.iter().enumerate() {
+            let (range_start, range_end) = spans[index];
+            if range_start >= range_end
+                || range_end > plan.frames
+                || range_start > gap.start
+                || range_end < gap.end
+            {
+                return Err(io::Error::other("The repair gap context is invalid."));
+            }
+            let meta = GapMeta::from_gap(
+                gap,
+                range_start,
+                range_end,
+                pass_offset,
+                sample_rate,
+                self.channels,
+                plan.timestamp_join,
+            )?;
+            pass_offset = pass_offset
+                .checked_add(meta.gap_frames)
                 .ok_or_else(|| io::Error::other("The repair frame clock overflowed."))?;
-            let gap_text = if gap.receipt_reconciled {
-                decode_reconciled_gap_streaming(
-                    journal,
-                    gap,
-                    plan.frames,
-                    pass_offset,
-                    sample_rate,
-                    self.channels,
-                    plan.timestamp_join,
-                    cancellation,
-                    &mut decode,
-                )?
-            } else {
+            metas.push(meta);
+        }
+        if pass_offset != plan.total_gap_frames {
+            return Err(io::Error::other(
+                "The repair plan's decoded frame total does not match its gaps.",
+            ));
+        }
+        let ranges: Vec<Range<u64>> = metas
+            .iter()
+            .map(|meta| meta.range_start..meta.range_end)
+            .collect();
+        let mut decoded_gaps = Vec::<String>::with_capacity(plan.gaps.len());
+        let mut active: Option<ActiveGap> = None;
+        let mut next_gap = 0usize;
+        journal.visit_pcm_ranges(&ranges, |slice_start, bytes| {
+            cancellation.check()?;
+            if active.is_none() {
+                let Some(meta) = metas.get(next_gap).cloned() else {
+                    return Err(io::Error::other("The journal delivered an unexpected repair span."));
+                };
+                if slice_start < meta.range_start || slice_start >= meta.range_end {
+                    return Err(io::Error::other("The journal delivered a repair span out of order."));
+                }
+                active = Some(ActiveGap::new(meta)?);
+            }
+            let complete = {
+                let gap = active.as_mut().expect("active repair gap");
+                if slice_start < gap.meta.range_start || slice_start >= gap.meta.range_end {
+                    return Err(io::Error::other("The journal delivered a repair span out of order."));
+                }
+                {
+                    let mut on_partial = |partial: &str| {
+                        let cumulative = streaming_cumulative(plan, &decoded_gaps, Some(partial));
+                        if !cumulative.is_empty() {
+                            on_verified(&cumulative);
+                        }
+                    };
+                    gap.feed(slice_start, bytes, cancellation, &mut decode, &mut on_partial)?;
+                }
+                gap.consumed == gap.meta.range_frames
+            };
+            if complete {
+                let finished = active.take().expect("completed repair gap");
                 let mut on_partial = |partial: &str| {
                     let cumulative = streaming_cumulative(plan, &decoded_gaps, Some(partial));
                     if !cumulative.is_empty() {
                         on_verified(&cumulative);
                     }
                 };
-                decode_gap_streaming(
-                    journal,
-                    gap,
-                    pass_offset,
-                    sample_rate,
-                    self.channels,
-                    cancellation,
-                    &mut decode,
-                    &mut on_partial,
-                )?
-            };
-            cancellation.check()?;
-            decoded_gaps.push(gap_text);
-            pass_offset = next_offset;
-            let cumulative = streaming_cumulative(plan, &decoded_gaps, None);
-            if !cumulative.is_empty() {
-                on_verified(&cumulative);
+                let gap_text = finished.finish(cancellation, &mut decode, &mut on_partial)?;
+                cancellation.check()?;
+                decoded_gaps.push(gap_text);
+                next_gap += 1;
+                let cumulative = streaming_cumulative(plan, &decoded_gaps, None);
+                if !cumulative.is_empty() {
+                    on_verified(&cumulative);
+                }
             }
+            Ok(())
+        })?;
+        if active.is_some() || next_gap != metas.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "saved PCM does not cover the planned repair gap",
+            ));
         }
-        if pass_offset != plan.total_gap_frames {
+        if decoded_gaps.len() != plan.gaps.len() {
             return Err(io::Error::other(
-                "The repair plan's decoded frame total does not match its gaps.",
+                "The repair plan's decoded gap count does not match its gaps.",
             ));
         }
         let full = streaming_cumulative(plan, &decoded_gaps, None);
@@ -454,150 +562,488 @@ fn streaming_tail(plan: &RepairPlan, decoded: &[String]) -> String {
     out
 }
 
-fn read_journal_pcm_range(
-    journal: &mut Recovered,
-    gap: &RepairGap,
+#[derive(Clone)]
+struct GapMeta {
+    gap: RepairGap,
+    range_start: u64,
+    range_end: u64,
+    range_frames: u64,
+    gap_frames: u64,
+    left_ctx: u64,
+    pass_offset: u64,
+    sample_rate: u32,
     channels: u16,
-    cancellation: &Cancellation,
-) -> io::Result<Vec<i16>> {
-    let frame_bytes = usize::from(channels) * 2;
-    let frames = gap.end - gap.start;
-    let samples = frames
-        .checked_mul(u64::from(channels))
-        .and_then(|samples| usize::try_from(samples).ok())
-        .ok_or_else(|| io::Error::other("The repair copy bound is invalid."))?;
-    let mut pcm = Vec::with_capacity(samples);
-    let mut audio_end = 0u64;
-    let mut copied_frames = 0u64;
-    journal.visit(|record| {
+    timestamp_join: bool,
+}
+
+impl GapMeta {
+    #[allow(clippy::too_many_arguments)]
+    fn from_gap(
+        gap: &RepairGap,
+        range_start: u64,
+        range_end: u64,
+        pass_offset: u64,
+        sample_rate: u32,
+        channels: u16,
+        timestamp_join: bool,
+    ) -> io::Result<Self> {
+        let gap_frames = gap
+            .end
+            .checked_sub(gap.start)
+            .filter(|&frames| frames > 0)
+            .ok_or_else(|| io::Error::other("The repair gap clock is invalid."))?;
+        let range_frames = range_end
+            .checked_sub(range_start)
+            .filter(|&frames| frames > 0)
+            .ok_or_else(|| io::Error::other("The repair gap context is invalid."))?;
+        if gap.start < range_start || gap.end > range_end {
+            return Err(io::Error::other("The repair gap context is invalid."));
+        }
+        Ok(Self {
+            gap: gap.clone(),
+            range_start,
+            range_end,
+            range_frames,
+            gap_frames,
+            left_ctx: gap.start - range_start,
+            pass_offset,
+            sample_rate,
+            channels,
+            timestamp_join: timestamp_join && gap.receipt_reconciled,
+        })
+    }
+}
+
+struct ActiveGap {
+    meta: GapMeta,
+    consumed: u64,
+    state: ActiveGapState,
+}
+
+enum ActiveGapState {
+    Direct { pcm: Vec<i16> },
+    Windowed(WindowedGap),
+}
+
+impl ActiveGap {
+    fn new(meta: GapMeta) -> io::Result<Self> {
+        if gap_needs_windows(meta.range_frames, meta.channels, meta.sample_rate.into()) {
+            let windows = OwnedWindows::new(InputFormat {
+                sample_rate: meta.sample_rate,
+                channels: meta.channels,
+            })
+            .ok_or_else(|| io::Error::other("The saved suffix cannot be bounded into timed windows."))?;
+            let chunk = Vec::with_capacity(960 * usize::from(meta.channels));
+            return Ok(Self {
+                meta,
+                consumed: 0,
+                state: ActiveGapState::Windowed(WindowedGap {
+                    windows,
+                    previous: None,
+                    decoded: String::new(),
+                    all_words: Vec::new(),
+                    chunk,
+                }),
+            });
+        }
+        let samples = meta
+            .range_frames
+            .checked_mul(u64::from(meta.channels))
+            .and_then(|samples| usize::try_from(samples).ok())
+            .ok_or_else(|| io::Error::other("The repair copy bound is invalid."))?;
+        Ok(Self {
+            meta,
+            consumed: 0,
+            state: ActiveGapState::Direct {
+                pcm: Vec::with_capacity(samples),
+            },
+        })
+    }
+
+    fn feed(
+        &mut self,
+        start_frame: u64,
+        bytes: &[u8],
+        cancellation: &Cancellation,
+        decode: &mut impl FnMut(&[i16], RepairWindow) -> io::Result<Option<Vec<TimedWord>>>,
+        on_partial: &mut impl FnMut(&str),
+    ) -> io::Result<()> {
         cancellation.check()?;
-        if let Record::Pcm(bytes) = record {
-            if !bytes.len().is_multiple_of(frame_bytes) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "saved PCM is not frame aligned",
-                ));
-            }
-            let record_frames = bytes.len() as u64 / frame_bytes as u64;
-            let record_start = audio_end;
-            let record_end = audio_end.checked_add(record_frames).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "saved frame clock overflowed")
-            })?;
-            audio_end = record_end;
-            if record_start < gap.end && record_end > gap.start {
-                let from = gap.start.saturating_sub(record_start);
-                let to = record_end.min(gap.end) - record_start;
-                let first = usize::try_from(from)
-                    .ok()
-                    .and_then(|frames| frames.checked_mul(frame_bytes))
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "saved PCM range overflowed"))?;
-                let last = usize::try_from(to)
-                    .ok()
-                    .and_then(|frames| frames.checked_mul(frame_bytes))
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "saved PCM range overflowed"))?;
-                let slice = bytes.get(first..last).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "saved PCM range is incomplete")
-                })?;
+        let channels = usize::from(self.meta.channels);
+        let frame_bytes = channels * 2;
+        if bytes.is_empty() || !bytes.len().is_multiple_of(frame_bytes) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "saved PCM is not frame aligned",
+            ));
+        }
+        let frames = (bytes.len() / frame_bytes) as u64;
+        let expected = self
+            .meta
+            .range_start
+            .checked_add(self.consumed)
+            .ok_or_else(|| io::Error::other("The repair frame clock overflowed."))?;
+        if start_frame != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "saved PCM does not cover the planned repair gap in order",
+            ));
+        }
+        let next = self
+            .consumed
+            .checked_add(frames)
+            .ok_or_else(|| io::Error::other("The repair frame clock overflowed."))?;
+        if next > self.meta.range_frames {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "saved PCM exceeds the planned repair range",
+            ));
+        }
+        match &mut self.state {
+            ActiveGapState::Direct { pcm } => {
                 pcm.extend(
-                    slice
+                    bytes
                         .chunks_exact(2)
                         .map(|pair| i16::from_le_bytes([pair[0], pair[1]])),
                 );
-                copied_frames += to - from;
+            }
+            ActiveGapState::Windowed(windowed) => {
+                windowed.accept_bytes(bytes, &self.meta, cancellation, decode, on_partial)?;
             }
         }
+        self.consumed = next;
         Ok(())
-    })?;
-    if copied_frames != frames || pcm.len() != samples {
+    }
+
+    fn finish(
+        self,
+        cancellation: &Cancellation,
+        decode: &mut impl FnMut(&[i16], RepairWindow) -> io::Result<Option<Vec<TimedWord>>>,
+        on_partial: &mut impl FnMut(&str),
+    ) -> io::Result<String> {
+        let Self { meta, consumed, state } = self;
+        if consumed != meta.range_frames {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "saved PCM does not cover the planned repair gap",
+            ));
+        }
+        match state {
+            ActiveGapState::Direct { pcm } => {
+                finish_direct_gap(pcm, &meta, cancellation, decode)
+            }
+            ActiveGapState::Windowed(windowed) => {
+                windowed.finish(&meta, cancellation, decode, on_partial)
+            }
+        }
+    }
+}
+
+struct WindowedGap {
+    windows: OwnedWindows,
+    previous: Option<WindowText>,
+    decoded: String,
+    all_words: Vec<BoundaryWord>,
+    chunk: Vec<i16>,
+}
+
+impl WindowedGap {
+    fn accept_bytes(
+        &mut self,
+        bytes: &[u8],
+        meta: &GapMeta,
+        cancellation: &Cancellation,
+        decode: &mut impl FnMut(&[i16], RepairWindow) -> io::Result<Option<Vec<TimedWord>>>,
+        on_partial: &mut impl FnMut(&str),
+    ) -> io::Result<()> {
+        let frame_bytes = usize::from(meta.channels) * 2;
+        let Self {
+            windows,
+            previous,
+            decoded,
+            all_words,
+            chunk,
+        } = self;
+        for block in bytes.chunks(960 * frame_bytes) {
+            cancellation.check()?;
+            chunk.clear();
+            chunk.extend(
+                block
+                    .chunks_exact(2)
+                    .map(|pair| i16::from_le_bytes([pair[0], pair[1]])),
+            );
+            let mut emit = |first: u64, owned: Range<u64>, pcm: &[i16]| {
+                emit_window(
+                    meta,
+                    previous,
+                    decoded,
+                    all_words,
+                    first,
+                    owned,
+                    pcm,
+                    cancellation,
+                    decode,
+                    on_partial,
+                )
+            };
+            windows.accept(&chunk[..], &mut emit)?;
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        meta: &GapMeta,
+        cancellation: &Cancellation,
+        decode: &mut impl FnMut(&[i16], RepairWindow) -> io::Result<Option<Vec<TimedWord>>>,
+        on_partial: &mut impl FnMut(&str),
+    ) -> io::Result<String> {
+        let Self {
+            mut windows,
+            mut previous,
+            mut decoded,
+            mut all_words,
+            chunk: _,
+        } = self;
+        {
+            let mut emit = |first: u64, owned: Range<u64>, pcm: &[i16]| {
+                emit_window(
+                    meta,
+                    &mut previous,
+                    &mut decoded,
+                    &mut all_words,
+                    first,
+                    owned,
+                    pcm,
+                    cancellation,
+                    decode,
+                    on_partial,
+                )
+            };
+            windows.finish(&mut emit)?;
+        }
+        cancellation.check()?;
+        if meta.gap.receipt_reconciled {
+            if let Some(last) = previous.take() {
+                let committed = if meta.timestamp_join {
+                    last.timestamp_owned_collect(meta.sample_rate)
+                } else {
+                    last.finish_collect(meta.sample_rate).1
+                };
+                all_words.extend(committed.into_iter().map(|word| BoundaryWord {
+                    start_frame: meta.range_start + word.start_frame,
+                    end_frame: word.end_frame.map(|end| meta.range_start + end),
+                    text: word.text,
+                }));
+            }
+            if meta.timestamp_join {
+                Ok(timestamp_owned_text(all_words, &meta.gap))
+            } else {
+                reconcile_gap_words(
+                    all_words,
+                    &meta.gap,
+                    meta.range_start,
+                    meta.range_end,
+                    meta.sample_rate,
+                )
+            }
+        } else {
+            if let Some(last) = previous.take() {
+                let segment = last.finish(meta.sample_rate, None);
+                let text = segment.text.trim();
+                if !text.is_empty() {
+                    if !decoded.is_empty() {
+                        decoded.push(' ');
+                    }
+                    decoded.push_str(text);
+                    on_partial(&decoded);
+                }
+            }
+            Ok(decoded)
+        }
+    }
+}
+
+fn finish_direct_gap(
+    pcm: Vec<i16>,
+    meta: &GapMeta,
+    cancellation: &Cancellation,
+    decode: &mut impl FnMut(&[i16], RepairWindow) -> io::Result<Option<Vec<TimedWord>>>,
+) -> io::Result<String> {
+    let expected_samples = meta
+        .range_frames
+        .checked_mul(u64::from(meta.channels))
+        .and_then(|samples| usize::try_from(samples).ok());
+    if expected_samples != Some(pcm.len()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "saved PCM does not cover the planned repair gap",
         ));
     }
-    Ok(pcm)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn decode_gap_streaming(
-    journal: &mut Recovered,
-    gap: &RepairGap,
-    pass_offset: u64,
-    sample_rate: u32,
-    channels: u16,
-    cancellation: &Cancellation,
-    decode: &mut impl FnMut(&[i16], RepairWindow) -> io::Result<Option<Vec<TimedWord>>>,
-    on_partial: &mut impl FnMut(&str),
-) -> io::Result<String> {
-    let gap_frames = gap.end - gap.start;
-    let gap_samples = gap_frames
-        .checked_mul(u64::from(channels))
-        .ok_or_else(|| io::Error::other("The repair gap sample count overflowed."))?;
-    let normalized = (u128::from(gap_frames) * 16_000).div_ceil(u128::from(sample_rate));
-    let direct = normalized <= u128::from(TIMED_OWNED_FRAME_LIMIT)
-        && gap_samples <= MAX_DIRECT_REPAIR_SAMPLES;
-    if direct {
-        let pcm = read_journal_pcm_range(journal, gap, channels, cancellation)?;
-        cancellation.check()?;
-        let window = RepairWindow {
-            first_frame: 0,
-            owned_start: pass_offset,
-            owned_end: pass_offset
-                .checked_add(gap_frames)
-                .ok_or_else(|| io::Error::other("The repair frame clock overflowed."))?,
-            input_frames: gap_frames,
-        };
-        let words = decode(&pcm, window)?
-            .ok_or_else(|| io::Error::other("The local seam repair has no reliable timed continuation."))?;
-        cancellation.check()?;
+    cancellation.check()?;
+    let owned_end = meta
+        .pass_offset
+        .checked_add(meta.gap_frames)
+        .ok_or_else(|| io::Error::other("The repair frame clock overflowed."))?;
+    let window = RepairWindow {
+        first_frame: 0,
+        owned_start: meta.pass_offset,
+        owned_end,
+        input_frames: meta.range_frames,
+    };
+    let Some(words) = decode(&pcm, window)? else {
+        return Err(io::Error::other(
+            "The local seam repair has no reliable timed continuation.",
+        ));
+    };
+    cancellation.check()?;
+    if meta.gap.receipt_reconciled {
         validate_words(
             &words,
             0,
-            gap_frames,
-            gap_frames,
-            sample_rate,
-            gap.leading_guard,
-            gap.trailing_guard,
+            meta.range_frames,
+            meta.range_frames,
+            meta.sample_rate,
+            false,
+            false,
+        )?;
+        let words: Vec<BoundaryWord> = words
+            .into_iter()
+            .map(|word| BoundaryWord {
+                start_frame: meta.range_start + u64::from(word.start_frame),
+                end_frame: word.end_frame.map(|end| meta.range_start + u64::from(end)),
+                text: word.text.trim().to_owned(),
+            })
+            .collect();
+        if meta.timestamp_join {
+            Ok(timestamp_owned_text(words, &meta.gap))
+        } else {
+            reconcile_gap_words(
+                words,
+                &meta.gap,
+                meta.range_start,
+                meta.range_end,
+                meta.sample_rate,
+            )
+        }
+    } else {
+        validate_words(
+            &words,
+            0,
+            meta.gap_frames,
+            meta.gap_frames,
+            meta.sample_rate,
+            meta.gap.leading_guard,
+            meta.gap.trailing_guard,
         )?;
         let mut decoded = String::new();
         for word in &words {
             decoded.push_str(&word.text);
         }
-        return Ok(decoded.trim().to_owned());
+        Ok(decoded.trim().to_owned())
     }
+}
 
-    let format = InputFormat {
-        sample_rate,
-        channels,
-    };
-    let mut windows = OwnedWindows::new(format)
-        .ok_or_else(|| io::Error::other("The saved suffix cannot be bounded into timed windows."))?;
-    let channels_usize = usize::from(channels);
-    let mut previous: Option<WindowText> = None;
-    let mut decoded = String::new();
-    let mut emit = |first: u64, owned: Range<u64>, pcm: &[i16]| -> io::Result<()> {
-        cancellation.check()?;
-        let input_frames = (pcm.len() / channels_usize) as u64;
-        let window = RepairWindow {
+#[allow(clippy::too_many_arguments)]
+fn emit_window(
+    meta: &GapMeta,
+    previous: &mut Option<WindowText>,
+    decoded: &mut String,
+    all_words: &mut Vec<BoundaryWord>,
+    first: u64,
+    owned: Range<u64>,
+    pcm: &[i16],
+    cancellation: &Cancellation,
+    decode: &mut impl FnMut(&[i16], RepairWindow) -> io::Result<Option<Vec<TimedWord>>>,
+    on_partial: &mut impl FnMut(&str),
+) -> io::Result<()> {
+    cancellation.check()?;
+    let channels = usize::from(meta.channels);
+    let input_frames = (pcm.len() / channels) as u64;
+    let window = if meta.gap.receipt_reconciled {
+        let gap_local_start = meta.left_ctx;
+        let gap_local_end = meta.left_ctx + meta.gap_frames;
+        let intersect_start = owned.start.max(gap_local_start).min(gap_local_end);
+        let intersect_end = owned.end.min(gap_local_end).max(gap_local_start);
+        let (owned_start, owned_end) = if intersect_start < intersect_end {
+            (
+                meta.pass_offset
+                    .checked_add(intersect_start - gap_local_start)
+                    .ok_or_else(|| io::Error::other("The repair frame clock overflowed."))?,
+                meta.pass_offset
+                    .checked_add(intersect_end - gap_local_start)
+                    .ok_or_else(|| io::Error::other("The repair frame clock overflowed."))?,
+            )
+        } else if owned.end <= gap_local_start {
+            (meta.pass_offset, meta.pass_offset)
+        } else {
+            let end = meta
+                .pass_offset
+                .checked_add(meta.gap_frames)
+                .ok_or_else(|| io::Error::other("The repair frame clock overflowed."))?;
+            (end, end)
+        };
+        RepairWindow {
             first_frame: first,
-            owned_start: pass_offset
+            owned_start,
+            owned_end,
+            input_frames,
+        }
+    } else {
+        RepairWindow {
+            first_frame: first,
+            owned_start: meta
+                .pass_offset
                 .checked_add(owned.start)
                 .ok_or_else(|| io::Error::other("The repair frame clock overflowed."))?,
-            owned_end: pass_offset
+            owned_end: meta
+                .pass_offset
                 .checked_add(owned.end)
                 .ok_or_else(|| io::Error::other("The repair frame clock overflowed."))?,
             input_frames,
-        };
-        let Some(words) = decode(pcm, window)? else {
-            return Err(io::Error::other(
-                "The local seam repair has no reliable timed continuation.",
-            ));
-        };
+        }
+    };
+    let Some(words) = decode(pcm, window)? else {
+        return Err(io::Error::other(
+            "The local seam repair has no reliable timed continuation.",
+        ));
+    };
+    let gap = &meta.gap;
+    if gap.receipt_reconciled {
         validate_words(
             &words,
             first,
             input_frames,
-            gap_frames,
-            sample_rate,
+            meta.range_frames,
+            meta.sample_rate,
+            false,
+            false,
+        )?;
+        cancellation.check()?;
+        let mut next = WindowText::new(first, owned, words);
+        if let Some(prior) = previous.take() {
+            let committed = if meta.timestamp_join {
+                prior.timestamp_owned_collect(meta.sample_rate)
+            } else {
+                let (_segment, committed) = prior
+                    .join_collect(&mut next, meta.sample_rate)
+                    .map_err(|_| io::Error::other("The local seam repair join disagrees."))?;
+                committed
+            };
+            all_words.extend(committed.into_iter().map(|word| BoundaryWord {
+                start_frame: meta.range_start + word.start_frame,
+                end_frame: word.end_frame.map(|end| meta.range_start + end),
+                text: word.text,
+            }));
+        }
+        *previous = Some(next);
+    } else {
+        validate_words(
+            &words,
+            first,
+            input_frames,
+            meta.gap_frames,
+            meta.sample_rate,
             gap.leading_guard,
             gap.trailing_guard,
         )?;
@@ -605,7 +1051,7 @@ fn decode_gap_streaming(
         let mut next = WindowText::new(first, owned, words);
         if let Some(prior) = previous.take() {
             let segment = prior
-                .join(&mut next, sample_rate, None)
+                .join(&mut next, meta.sample_rate, None)
                 .map_err(|_| io::Error::other("The local seam repair join disagrees."))?;
             let text = segment.text.trim();
             if !text.is_empty() {
@@ -613,76 +1059,12 @@ fn decode_gap_streaming(
                     decoded.push(' ');
                 }
                 decoded.push_str(text);
-                on_partial(&decoded);
+                on_partial(decoded);
             }
         }
-        previous = Some(next);
-        Ok(())
-    };
-    let frame_bytes = channels_usize * 2;
-    let mut audio_end = 0u64;
-    let mut consumed = 0u64;
-    let mut chunk = Vec::with_capacity(960 * channels_usize);
-    journal.visit(|record| {
-        cancellation.check()?;
-        if let Record::Pcm(bytes) = record {
-            if !bytes.len().is_multiple_of(frame_bytes) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "saved PCM is not frame aligned",
-                ));
-            }
-            let record_frames = bytes.len() as u64 / frame_bytes as u64;
-            let record_start = audio_end;
-            let record_end = audio_end.checked_add(record_frames).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "saved frame clock overflowed")
-            })?;
-            audio_end = record_end;
-            if record_start < gap.end && record_end > gap.start {
-                let from = gap.start.saturating_sub(record_start);
-                let to = record_end.min(gap.end) - record_start;
-                let first = (from as usize) * frame_bytes;
-                let last = (to as usize) * frame_bytes;
-                let slice = bytes.get(first..last).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "saved PCM range is incomplete")
-                })?;
-                for block in slice.chunks(960 * frame_bytes) {
-                    cancellation.check()?;
-                    chunk.clear();
-                    chunk.extend(
-                        block
-                            .chunks_exact(2)
-                            .map(|pair| i16::from_le_bytes([pair[0], pair[1]])),
-                    );
-                    windows.accept(&chunk, &mut emit)?;
-                }
-                consumed += to - from;
-            }
-        }
-        Ok(())
-    })?;
-    cancellation.check()?;
-    if consumed != gap_frames {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "saved PCM does not cover the planned repair gap",
-        ));
+        *previous = Some(next);
     }
-    windows.finish(&mut emit)?;
-    drop(emit);
-    cancellation.check()?;
-    if let Some(last) = previous.take() {
-        let segment = last.finish(sample_rate, None);
-        let text = segment.text.trim();
-        if !text.is_empty() {
-            if !decoded.is_empty() {
-                decoded.push(' ');
-            }
-            decoded.push_str(text);
-            on_partial(&decoded);
-        }
-    }
-    Ok(decoded)
+    Ok(())
 }
 
 fn word_identity(text: &str) -> String {
@@ -817,221 +1199,6 @@ fn reconcile_gap_words(
         ));
     }
     Ok(text)
-}
-
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-fn decode_reconciled_gap_streaming(
-    journal: &mut Recovered,
-    gap: &RepairGap,
-    total_frames: u64,
-    pass_offset: u64,
-    sample_rate: u32,
-    channels: u16,
-    timestamp_join: bool,
-    cancellation: &Cancellation,
-    decode: &mut impl FnMut(&[i16], RepairWindow) -> io::Result<Option<Vec<TimedWord>>>,
-) -> io::Result<String> {
-    let rate = u64::from(sample_rate);
-    let gap_frames = gap.end - gap.start;
-    let context = rate.saturating_mul(RECEIPT_REPAIR_CONTEXT_SECONDS);
-    let left_ctx = if gap.leading_guard {
-        context.min(gap.start)
-    } else {
-        0
-    };
-    let right_ctx = if gap.trailing_guard {
-        context.min(total_frames.saturating_sub(gap.end))
-    } else {
-        0
-    };
-    let range_start = gap.start - left_ctx;
-    let range_end = gap.end + right_ctx;
-    let range_frames = range_end - range_start;
-    let range = RepairGap {
-        start: range_start,
-        end: range_end,
-        leading_guard: false,
-        trailing_guard: false,
-        receipt_reconciled: false,
-        left_receipt: Vec::new(),
-        right_receipt: Vec::new(),
-    };
-    if !gap_needs_windows(range_frames, channels, rate) {
-        let pcm = read_journal_pcm_range(journal, &range, channels, cancellation)?;
-        cancellation.check()?;
-        let window = RepairWindow {
-            first_frame: 0,
-            owned_start: pass_offset,
-            owned_end: pass_offset
-                .checked_add(gap_frames)
-                .ok_or_else(|| io::Error::other("The repair frame clock overflowed."))?,
-            input_frames: range_frames,
-        };
-        let words = decode(&pcm, window)?.ok_or_else(|| {
-            io::Error::other("The local seam repair has no reliable timed continuation.")
-        })?;
-        cancellation.check()?;
-        validate_words(
-            &words,
-            0,
-            range_frames,
-            range_frames,
-            sample_rate,
-            false,
-            false,
-        )?;
-        let words: Vec<BoundaryWord> = words
-            .into_iter()
-            .map(|word| BoundaryWord {
-                start_frame: range_start + u64::from(word.start_frame),
-                end_frame: word.end_frame.map(|end| range_start + u64::from(end)),
-                text: word.text.trim().to_owned(),
-            })
-            .collect();
-        if timestamp_join {
-            return Ok(timestamp_owned_text(words, gap));
-        }
-        return reconcile_gap_words(words, gap, range_start, range_end, sample_rate);
-    }
-    let format = InputFormat {
-        sample_rate,
-        channels,
-    };
-    let mut windows = OwnedWindows::new(format)
-        .ok_or_else(|| io::Error::other("The saved suffix cannot be bounded into timed windows."))?;
-    let channels_usize = usize::from(channels);
-    let gap_local_start = left_ctx;
-    let gap_local_end = left_ctx + gap_frames;
-    let mut previous: Option<WindowText> = None;
-    let mut all_words: Vec<BoundaryWord> = Vec::new();
-    let mut emit = |first: u64, owned: Range<u64>, pcm: &[i16]| -> io::Result<()> {
-        cancellation.check()?;
-        let input_frames = (pcm.len() / channels_usize) as u64;
-        let intersect_start = owned.start.max(gap_local_start).min(gap_local_end);
-        let intersect_end = owned.end.min(gap_local_end).max(gap_local_start);
-        let (owned_start, owned_end) = if intersect_start < intersect_end {
-            (
-                pass_offset + (intersect_start - gap_local_start),
-                pass_offset + (intersect_end - gap_local_start),
-            )
-        } else if owned.end <= gap_local_start {
-            (pass_offset, pass_offset)
-        } else {
-            (
-                pass_offset + gap_frames,
-                pass_offset + gap_frames,
-            )
-        };
-        let window = RepairWindow {
-            first_frame: first,
-            owned_start,
-            owned_end,
-            input_frames,
-        };
-        let Some(words) = decode(pcm, window)? else {
-            return Err(io::Error::other(
-                "The local seam repair has no reliable timed continuation.",
-            ));
-        };
-        validate_words(
-            &words,
-            first,
-            input_frames,
-            range_frames,
-            sample_rate,
-            false,
-            false,
-        )?;
-        cancellation.check()?;
-        let mut next = WindowText::new(first, owned, words);
-        if let Some(prior) = previous.take() {
-            let committed = if timestamp_join {
-                prior.timestamp_owned_collect(sample_rate)
-            } else {
-                let (_segment, committed) = prior
-                    .join_collect(&mut next, sample_rate)
-                    .map_err(|_| io::Error::other("The local seam repair join disagrees."))?;
-                committed
-            };
-            all_words.extend(committed.into_iter().map(|word| BoundaryWord {
-                start_frame: range_start + word.start_frame,
-                end_frame: word.end_frame.map(|end| range_start + end),
-                text: word.text,
-            }));
-        }
-        previous = Some(next);
-        Ok(())
-    };
-    let frame_bytes = channels_usize * 2;
-    let mut audio_end = 0u64;
-    let mut consumed = 0u64;
-    let mut chunk = Vec::with_capacity(960 * channels_usize);
-    journal.visit(|record| {
-        cancellation.check()?;
-        if let Record::Pcm(bytes) = record {
-            if !bytes.len().is_multiple_of(frame_bytes) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "saved PCM is not frame aligned",
-                ));
-            }
-            let record_frames = bytes.len() as u64 / frame_bytes as u64;
-            let record_start = audio_end;
-            let record_end = audio_end.checked_add(record_frames).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "saved frame clock overflowed")
-            })?;
-            audio_end = record_end;
-            if record_start < range_end && record_end > range_start {
-                let from = range_start.saturating_sub(record_start);
-                let to = record_end.min(range_end) - record_start;
-                let first = (from as usize) * frame_bytes;
-                let last = (to as usize) * frame_bytes;
-                let slice = bytes.get(first..last).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "saved PCM range is incomplete")
-                })?;
-                for block in slice.chunks(960 * frame_bytes) {
-                    cancellation.check()?;
-                    chunk.clear();
-                    chunk.extend(
-                        block
-                            .chunks_exact(2)
-                            .map(|pair| i16::from_le_bytes([pair[0], pair[1]])),
-                    );
-                    windows.accept(&chunk, &mut emit)?;
-                }
-                consumed += to - from;
-            }
-        }
-        Ok(())
-    })?;
-    cancellation.check()?;
-    if consumed != range_frames {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "saved PCM does not cover the planned repair gap",
-        ));
-    }
-    windows.finish(&mut emit)?;
-    drop(emit);
-    cancellation.check()?;
-    if let Some(last) = previous.take() {
-        let committed = if timestamp_join {
-            last.timestamp_owned_collect(sample_rate)
-        } else {
-            let (_segment, committed) = last.finish_collect(sample_rate);
-            committed
-        };
-        all_words.extend(committed.into_iter().map(|word| BoundaryWord {
-            start_frame: range_start + word.start_frame,
-            end_frame: word.end_frame.map(|end| range_start + end),
-            text: word.text,
-        }));
-    }
-    if timestamp_join {
-        return Ok(timestamp_owned_text(all_words, gap));
-    }
-    reconcile_gap_words(all_words, gap, range_start, range_end, sample_rate)
 }
 
 fn timestamp_owned_text(words: Vec<BoundaryWord>, gap: &RepairGap) -> String {

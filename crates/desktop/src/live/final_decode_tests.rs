@@ -1086,6 +1086,253 @@ fn multiple_disjoint_gaps_plan_reuse_in_order() {
     assert_eq!(published.last().map(String::as_str), Some(full));
 }
 
+struct CountingJournal<'a> {
+    inner: &'a mut Recovered,
+    range_calls: Vec<Vec<Range<u64>>>,
+    slices: usize,
+    bytes: usize,
+    max_slice: usize,
+}
+
+impl RepairPcmJournal for CountingJournal<'_> {
+    fn visit_pcm_ranges(
+        &mut self,
+        ranges: &[Range<u64>],
+        mut visit: impl FnMut(u64, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.range_calls.push(ranges.to_vec());
+        let Self { inner, slices, bytes, max_slice, .. } = self;
+        inner.visit_pcm_ranges(ranges, |start, slice| {
+            *slices += 1;
+            *bytes += slice.len();
+            *max_slice = (*max_slice).max(slice.len());
+            visit(start, slice)
+        })
+    }
+}
+
+#[test]
+fn realistic_long_multi_gap_receipt_repair_streams_one_bounded_pass() {
+    const RATE: u32 = 16_000;
+    const SECONDS: u64 = 360; // six minutes at a realistic speech sample rate
+    let s = |seconds: u64| seconds * u64::from(RATE);
+    let total = s(SECONDS);
+    let root = tempfile::tempdir().unwrap();
+    let selection = test_selection(root.path());
+    let format = PcmFormat { sample_rate: RATE, channels: 1 };
+    let source: Vec<i16> = (0..total)
+        .map(|frame| (1_000 + (frame % 20_000)) as i16)
+        .collect();
+    let texts = [
+        "alpha opening anchorL1 boundaryL",
+        "boundaryR anchorR middle one anchorL2 boundaryL2",
+        "boundaryR2 anchorR2 middle two anchorL3 boundaryL3",
+        "boundaryR3 anchorR3 omega closing",
+    ];
+    let segments = [
+        (0, s(4), texts[0]),
+        (s(21), s(40), texts[1]),
+        (s(57), s(100), texts[2]),
+        (s(117), total, texts[3]),
+    ];
+    seal_take(root.path(), "realistic-long", format, &source, &segments);
+    let word = |frame: u64, text: &str| BoundaryWord {
+        start_frame: frame,
+        end_frame: Some(frame + 1_600),
+        text: text.into(),
+    };
+    let receipts = vec![
+        WindowCommitReceipt {
+            start_frame: 0,
+            end_frame: s(4),
+            validation: WindowCommitValidation::SharedWordJoin,
+            first_words: Vec::new(),
+            last_words: vec![word(s(3), "anchorL1"), word(s(3) + 8_000, "boundaryL")],
+            content_sha256: None,
+        }
+        .seal_with_segment_text(texts[0]),
+        WindowCommitReceipt {
+            start_frame: s(21),
+            end_frame: s(40),
+            validation: WindowCommitValidation::SharedWordJoin,
+            first_words: vec![word(s(21) + 4_000, "boundaryR"), word(s(21) + 12_000, "anchorR")],
+            last_words: vec![word(s(39), "anchorL2"), word(s(39) + 8_000, "boundaryL2")],
+            content_sha256: None,
+        }
+        .seal_with_segment_text(texts[1]),
+        WindowCommitReceipt {
+            start_frame: s(57),
+            end_frame: s(100),
+            validation: WindowCommitValidation::SharedWordJoin,
+            first_words: vec![word(s(57) + 4_000, "boundaryR2"), word(s(57) + 12_000, "anchorR2")],
+            last_words: vec![word(s(99), "anchorL3"), word(s(99) + 8_000, "boundaryL3")],
+            content_sha256: None,
+        }
+        .seal_with_segment_text(texts[2]),
+        WindowCommitReceipt {
+            start_frame: s(117),
+            end_frame: total,
+            validation: WindowCommitValidation::FinalTail,
+            first_words: vec![word(s(117) + 4_000, "boundaryR3"), word(s(117) + 12_000, "anchorR3")],
+            last_words: Vec::new(),
+            content_sha256: None,
+        }
+        .seal_with_segment_text(texts[3]),
+    ];
+    let proof = StoppedLiveCoverage {
+        take_id: "realistic-long".into(),
+        selection: selection.clone(),
+        version: ImportVersion::capture(root.path(), "realistic-long").unwrap(),
+        parts: part_stamps(root.path(), "realistic-long").unwrap(),
+        frames: total,
+        segments: 4,
+        decoded_end: 0,
+        checked_joins: false,
+        quiet_join_ms: DEFAULT_QUIET_JOIN_MS,
+        timestamp_owned: true,
+        independent_timed_boundary: true,
+        seam_repair: true,
+        safe_seams: Vec::new(),
+        timed_inputs: None,
+        window_receipts: receipts,
+        mobile_timestamp_join: false,
+        journal_sha256: Some(journal_content_sha256(root.path(), "realistic-long").unwrap()),
+    };
+    let store = Store::open(root.path()).unwrap();
+    let mut take = store.recover("realistic-long").unwrap();
+    let verified = proof
+        .verified_live(&mut take)
+        .unwrap()
+        .expect("sealed receipts authorize reuse across three long gaps");
+    assert_eq!(verified.text, texts[0]);
+    assert_eq!(verified.suffix_text, format!("{} {} {}", texts[1], texts[2], texts[3]));
+    assert_eq!(verified.tail_frames, 3 * s(17));
+    assert!(verified.windowed_repair);
+
+    let gaps = [(s(4), s(21)), (s(40), s(57)), (s(100), s(117))];
+    let mut words = Vec::<(u64, u64, String)>::new();
+    for (frame, text) in [
+        (s(3), "anchorL1"),
+        (s(3) + 8_000, "boundaryL"),
+        (s(21) + 4_000, "boundaryR"),
+        (s(21) + 12_000, "anchorR"),
+        (s(39), "anchorL2"),
+        (s(39) + 8_000, "boundaryL2"),
+        (s(57) + 4_000, "boundaryR2"),
+        (s(57) + 12_000, "anchorR2"),
+        (s(99), "anchorL3"),
+        (s(99) + 8_000, "boundaryL3"),
+        (s(117) + 4_000, "boundaryR3"),
+        (s(117) + 12_000, "anchorR3"),
+    ] {
+        words.push((frame, frame + 1_600, text.to_owned()));
+    }
+    for (gap_index, &(start, end)) in gaps.iter().enumerate() {
+        for (word_index, second) in [2u64, 7, 12, 16].into_iter().enumerate() {
+            let frame = start + second * u64::from(RATE);
+            assert!(frame + 5_000 < end);
+            words.push((frame, frame + 1_600, format!("g{}w{word_index}", gap_index + 1)));
+        }
+    }
+    words.sort_by_key(|(start, _, _)| *start);
+    let expected_gap_text: Vec<String> = (0..3)
+        .map(|gap| {
+            (0..4)
+                .map(|word| format!("g{}w{word}", gap + 1))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    let expected_tail = format!(
+        "{} {} {} {} {} {}",
+        expected_gap_text[0],
+        texts[1],
+        expected_gap_text[1],
+        texts[2],
+        expected_gap_text[2],
+        texts[3]
+    );
+    let expected_full = format!("{} {expected_tail}", texts[0]);
+
+    let gap_offsets = [0u64, s(17), 2 * s(17)];
+    let range_starts = [s(2), s(38), s(98)];
+    let mut published = Vec::new();
+    let mut word_seen = vec![false; words.len()];
+    let mut windows = Vec::new();
+    let mut owned_frames = 0u64;
+    let mut max_window_samples = 0usize;
+    let mut counter = CountingJournal {
+        inner: &mut take,
+        range_calls: Vec::new(),
+        slices: 0,
+        bytes: 0,
+        max_slice: 0,
+    };
+    let tail = verified
+        .decode_repair_streaming(
+            &mut counter,
+            RATE,
+            &local_asr::Cancellation::default(),
+            |pcm, window| {
+                assert_eq!(pcm.len() as u64, window.input_frames);
+                max_window_samples = max_window_samples.max(pcm.len());
+                let gap = gap_offsets
+                    .iter()
+                    .rposition(|&offset| offset <= window.owned_start)
+                    .expect("window progress belongs to a planned gap");
+                let first = range_starts[gap] + window.first_frame;
+                let end = first + window.input_frames;
+                assert!(first >= range_starts[gap] && end <= range_starts[gap] + s(21));
+                assert_eq!(pcm, &source[first as usize..end as usize], "window {gap}");
+                assert!(window.owned_start <= window.owned_end);
+                assert!(window.owned_end <= verified.tail_frames);
+                owned_frames += window.owned_end - window.owned_start;
+                windows.push((gap, first, end));
+                let mut decoded = Vec::new();
+                for (index, (start, word_end, text)) in words.iter().enumerate() {
+                    if *start >= first && *word_end <= end {
+                        word_seen[index] = true;
+                        decoded.push(TimedWord {
+                            start_frame: (*start - first) as u32,
+                            end_frame: Some((*word_end - first) as u32),
+                            text: format!(" {text}"),
+                        });
+                    }
+                }
+                Ok(Some(decoded))
+            },
+            |text| published.push(text.to_owned()),
+        )
+        .unwrap();
+    assert_eq!(tail, expected_tail);
+    assert_eq!(published.last().map(String::as_str), Some(expected_full.as_str()));
+    assert!(
+        published.iter().all(|text| expected_full.starts_with(text)),
+        "every published repair prefix must remain verified: {published:?}"
+    );
+    assert!(word_seen.into_iter().all(|seen| seen), "every context and gap word was decoded");
+    assert_eq!(owned_frames, 3 * s(17), "each gap frame is owned exactly once");
+    assert!(max_window_samples <= 1_048_576);
+    assert!(windows.iter().all(|&(gap, _, _)| gap < 3));
+    assert_eq!(
+        counter.range_calls,
+        vec![vec![s(2)..s(23), s(38)..s(59), s(98)..s(119)]],
+        "all gaps stream through one ordered range-visitor call"
+    );
+    let requested = 3 * s(21) * 2;
+    assert_eq!(counter.bytes as u64, requested, "only local context and gap bytes are visited");
+    assert!(counter.slices >= 3, "ranges are delivered in bounded slices");
+    assert!(
+        counter.max_slice <= 262_144 * 2,
+        "one visited slice is bounded by its capture block, got {}",
+        counter.max_slice
+    );
+    assert!(
+        (counter.bytes as u64) * 5 < total * 2,
+        "visited bytes must remain a small fraction of the six-minute journal"
+    );
+}
+
 #[test]
 fn long_multi_gap_recording_decodes_only_local_spans_and_rejects_mismatched_receipts() {
     const RATE: u32 = 100;
@@ -2047,6 +2294,54 @@ fn oversized_gap_streams_from_the_journal_without_the_8_mib_replay_limit() {
     );
     assert_eq!(published.last().map(String::as_str), Some("prefix suffix"));
     let _ = quiet;
+}
+
+#[test]
+fn windowed_repair_cancellation_after_first_window_publishes_no_text() {
+    const RATE: u32 = 100;
+    let root = tempfile::tempdir().unwrap();
+    let format = PcmFormat { sample_rate: RATE, channels: 1 };
+    let source = test_source(6000, &[(300, 420), (3300, 3420)]);
+    let selection = test_selection(root.path());
+    seal_take(
+        root.path(),
+        "cancel-windowed",
+        format,
+        &source,
+        &[(0, 360, "prefix"), (3360, 6000, "suffix")],
+    );
+    let store = Store::open(root.path()).unwrap();
+    let mut take = store.recover("cancel-windowed").unwrap();
+    let proof = repair_proof(
+        root.path(),
+        "cancel-windowed",
+        &selection,
+        6000,
+        2,
+        360,
+        vec![360, 3360],
+    );
+    let verified = proof.verified_live(&mut take).unwrap().unwrap();
+    assert!(verified.windowed_repair, "the 30-second gap must be decoded in bounded windows");
+    let cancellation = local_asr::Cancellation::default();
+    let cancel_decode = cancellation.clone();
+    let mut calls = 0usize;
+    let mut published = Vec::new();
+    let result = verified.decode_repair_streaming(
+        &mut take,
+        RATE,
+        &cancellation,
+        |pcm, window| {
+            assert_eq!(pcm.len() as u64, window.input_frames);
+            calls += 1;
+            cancel_decode.cancel();
+            Ok(Some(Vec::new()))
+        },
+        |text| published.push(text.to_owned()),
+    );
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(calls, 1, "cancellation stops after the first window request");
+    assert!(published.is_empty(), "cancelled windowed repair must not publish unverified text");
 }
 
 #[test]
