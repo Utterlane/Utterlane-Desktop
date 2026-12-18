@@ -1,5 +1,6 @@
 use crate::finalization::{
-    LiveSpeechContext, SavedSpeechPass, SpeechPassEvent, SpeechPassKind, SpeechPassUpdate,
+    LiveFinalizationDiagnostics, LiveSpeechContext, SavedSpeechPass, SpeechPassEvent,
+    SpeechPassKind, SpeechPassUpdate,
 };
 use local_asr::DecodeProgress;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -103,6 +104,14 @@ impl LiveProgress {
                 },
             });
         }
+    }
+
+    /// Publish bounded numeric diagnostics through the same ordered event stream as speech progress.
+    pub(crate) fn diagnostics(&self, diagnostics: LiveFinalizationDiagnostics) {
+        (self.observe)(SpeechPassEvent {
+            attempt: self.attempt.load(Ordering::Relaxed),
+            update: SpeechPassUpdate::Diagnostics(diagnostics),
+        });
     }
 
     pub(crate) fn finish_reuse(&self) {
@@ -471,6 +480,43 @@ mod tests {
             map_stream_progress(DecodeProgress { completed: 1, total: 4 }, 10..10, 450),
             None
         );
+    }
+
+    #[test]
+    fn diagnostics_event_uses_the_current_attempt_and_keeps_only_local_counters() {
+        use crate::finalization::{
+            LiveFinalizationDiagnostics, LiveJoinDiagnostics, LiveProofOutcome, ProofRejection,
+            SpeechPassKind,
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let feed = events.clone();
+        let reporter = LiveProgress::new(LiveSpeechContext::default(), move |event| {
+            feed.lock().unwrap().push(event)
+        });
+        reporter.start(SpeechPassKind::Remainder, 500, 100);
+        let diagnostic = LiveFinalizationDiagnostics {
+            joins: LiveJoinDiagnostics {
+                join_attempts: 3,
+                join_conflicts: 1,
+                join_conflict_no_shared: 1,
+                safe_seam_candidates: 2,
+                safe_seams_recorded: 1,
+                safe_seam_rejected_words: 1,
+                ..Default::default()
+            },
+            proof: LiveProofOutcome::UnsafeJoin,
+            rejection: ProofRejection::QuietGuard,
+            gap_count: 1,
+            gap_frames: 250,
+            gap_samples: 500,
+            full_pass: Some(SpeechPassKind::UnsafeJoin),
+        };
+        reporter.diagnostics(diagnostic);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].attempt, 1);
+        assert_eq!(events[1].update, SpeechPassUpdate::Diagnostics(diagnostic));
+        assert!(!format!("{diagnostic:?}").contains('/') && !format!("{diagnostic:?}").contains('\\'));
     }
 
     #[test]

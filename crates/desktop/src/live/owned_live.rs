@@ -287,6 +287,7 @@ fn read_and_recognize(
     )?;
     if !timed {
         cancellation.check()?;
+        monitor.note_timing_unavailable();
         send(SavedResult::Untimed(UntimedRecognition(Some(engine))))?;
     }
     Ok(timed)
@@ -337,6 +338,9 @@ fn recognize_windows(
             } else {
                 let Some(mut words) = decode(prepared.pcm, prepared.format)? else {
                     timing_unavailable = !checkpointed;
+                    if timing_unavailable {
+                        monitor.note_timing_unavailable();
+                    }
                     return Err(io::Error::other("This speech result has no verified word timestamps."));
                 };
                 prepared.restore_clock(&mut words);
@@ -355,23 +359,57 @@ fn recognize_windows(
             recovering = false;
         }
         if let Some(prior) = previous.take() {
-            // This proof is deliberately narrower than a successful timed word join. Verify a quiet buffer on both sides, then require both decodes to agree that no nearby word crosses it.
+            // This proof is deliberately narrower than a successful timed word join. Verify a quiet buffer on both sides, then require both decodes to agree that no nearby word crosses it. The PCM and clock checks always use source frames: pre-normalization restores the source clock on the words and never changes the original quiet proof.
             let rate = u64::from(format.sample_rate);
             let quiet = (rate * u64::from(DEFAULT_QUIET_JOIN_MS)).div_ceil(1000);
-            let independently_quiet = !pre_normalize_audio
-                && seam >= first + quiet
-                && pcm.get(((seam - first - quiet) as usize * channels)..((seam - first + quiet) as usize * channels))
-                    .is_some_and(|samples| samples.iter().all(|sample| sample.unsigned_abs() <= QUIET_PEAK))
-                && prior.clears_boundary(seam, quiet, rate / 2)
-                && next.clears_boundary(seam, quiet, rate / 2);
+            monitor.record_safe_seam_candidate();
+            let quiet_samples = (seam >= first + quiet).then(|| {
+                let from = (seam - first - quiet) as usize;
+                let to = (seam - first + quiet) as usize;
+                from.checked_mul(channels)
+                    .zip(to.checked_mul(channels))
+                    .and_then(|(from, to)| pcm.get(from..to))
+            });
+            let rejection = match quiet_samples {
+                None | Some(None) => Some(super::owned_seam::SafeSeamRejection::Timing),
+                Some(Some(samples))
+                    if !samples
+                        .iter()
+                        .all(|sample| sample.unsigned_abs() <= QUIET_PEAK) =>
+                {
+                    Some(super::owned_seam::SafeSeamRejection::Pcm)
+                }
+                Some(Some(_))
+                    if !prior.clears_boundary(
+                        seam,
+                        quiet,
+                        rate / 2,
+                        format.sample_rate,
+                    ) || !next.clears_boundary(
+                        seam,
+                        quiet,
+                        rate / 2,
+                        format.sample_rate,
+                    ) =>
+                {
+                    Some(super::owned_seam::SafeSeamRejection::Words)
+                }
+                Some(Some(_)) => None,
+            };
+            if let Some(reason) = rejection {
+                monitor.record_safe_seam_rejection(reason);
+            }
+            let independently_quiet = rejection.is_none();
             let mut words = Vec::new();
+            monitor.record_join_attempt();
             let segment = match prior.join(&mut next, format.sample_rate, Some(&mut words)) {
                 Ok(segment) => segment,
-                Err(JoinConflict) => {
+                Err(JoinConflict(cause)) => {
                     // Keep the strict verdict, but do not fail capture or the take.
                     // No word from either hypothesis becomes accepted: the frontier
                     // stays where it was, the uncommitted span is reported skipped,
                     // and a later window supplies replaceable drafts and commits.
+                    monitor.record_join_conflict(cause);
                     monitor.0.unsafe_join.store(true, Ordering::Relaxed);
                     if frontier < next.owned_end() {
                         monitor.skip(
@@ -809,6 +847,212 @@ mod tests {
         assert!(result.is_err(), "do not combine existing timed checkpoints with an untimed suffix");
     }
 
+    fn run_seam_witness(
+        format: InputFormat,
+        source: Vec<i16>,
+        marker_div: usize,
+        words: Vec<(u64, u64, &'static str)>,
+        pre_normalize_audio: bool,
+    ) -> (Vec<u64>, Vec<LiveSegment>, Vec<usize>, crate::finalization::LiveJoinDiagnostics) {
+        let bytes: Vec<u8> = source
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        let monitor = LiveMonitor::new(None);
+        let mut segments = Vec::new();
+        let mut requests = Vec::new();
+        let result = recognize_windows(
+            bytes.as_slice(),
+            format,
+            OwnedWindows::new(format).unwrap(),
+            &monitor,
+            &Cancellation::default(),
+            SpeakerFeed::default(),
+            pre_normalize_audio,
+            |pcm, observed_format| {
+                let observed_channels = usize::from(observed_format.channels);
+                requests.push(pcm.len() / observed_channels);
+                let first = ((i64::from(pcm[0]) - 1000) * marker_div as i64) as u64;
+                let end = first + (pcm.len() / observed_channels) as u64;
+                let timed = words
+                    .iter()
+                    .filter(|&&(start, until, _)| start >= first && until <= end)
+                    .map(|&(start, until, text)| TimedWord {
+                        start_frame: (start - first) as u32,
+                        end_frame: Some((until - first) as u32),
+                        text: text.into(),
+                    })
+                    .collect();
+                Ok(Some(timed))
+            },
+            |segment| {
+                segments.push(segment);
+                Ok(())
+            },
+        );
+        result.unwrap();
+        (
+            monitor.safe_seams().unwrap_or_default(),
+            segments,
+            requests,
+            monitor.diagnostics(),
+        )
+    }
+
+    #[test]
+    fn a_realistic_quiet_pause_records_a_safe_seam_centered_in_the_pause() {
+        const RATE: usize = 100;
+        let format = InputFormat { sample_rate: RATE as u32, channels: 1 };
+        // A normal 0.8 s pause after 3 s of speech. The quiet cut must sit inside
+        // the pause so the ±250 ms PCM quiet guard succeeds on both sides.
+        let mut source: Vec<i16> = (0..800).map(|frame| (1000 + frame) as i16).collect();
+        for sample in &mut source[300..380] {
+            *sample = 0;
+        }
+        let words = vec![
+            (100, 130, " alpha"),
+            (240, 260, " before"),
+            (420, 450, " after"),
+            (600, 630, " last"),
+        ];
+        let (seams, segments, _, diagnostics) = run_seam_witness(format, source, 1, words, false);
+        assert_eq!(seams, vec![325], "seam should be 250 ms into the observed quiet run");
+        assert_eq!(diagnostics.join_attempts, 1);
+        assert_eq!(diagnostics.join_conflicts, 0);
+        assert_eq!(diagnostics.safe_seam_candidates, 1);
+        assert_eq!(diagnostics.safe_seams_recorded, 1);
+        assert_eq!(diagnostics.safe_seam_rejected_pcm, 0);
+        assert_eq!(diagnostics.safe_seam_rejected_words, 0);
+        assert_eq!(diagnostics.safe_seam_rejected_timing, 0);
+        let text = segments
+            .iter()
+            .map(|segment| segment.text.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(text, "alpha before after last");
+        for pair in segments.windows(2) {
+            assert_eq!(pair[0].end_frame, pair[1].start_frame);
+        }
+    }
+
+    #[test]
+    fn a_word_inside_the_safe_seam_word_guard_is_not_recorded() {
+        const RATE: usize = 100;
+        let format = InputFormat { sample_rate: RATE as u32, channels: 1 };
+        let mut source: Vec<i16> = (0..800).map(|frame| (1000 + frame) as i16).collect();
+        for sample in &mut source[300..360] {
+            *sample = 0;
+        }
+        for sample in &mut source[380..500] {
+            *sample = 0;
+        }
+        // A word onset 35 frames after the seam center is inside the ±50-frame
+        // word-free guard even though the PCM quiet window itself is clean.
+        let words = vec![
+            (100, 130, " alpha"),
+            (240, 260, " before"),
+            (360, 380, " inside"),
+            (510, 540, " after"),
+            (700, 730, " last"),
+        ];
+        let (seams, segments, _, diagnostics) = run_seam_witness(format, source, 1, words, false);
+        assert!(seams.is_empty(), "a word inside the guard must reject the safe seam");
+        assert_eq!(diagnostics.safe_seam_candidates, 1);
+        assert_eq!(diagnostics.safe_seams_recorded, 0);
+        assert_eq!(diagnostics.safe_seam_rejected_words, 1);
+        let text = segments
+            .iter()
+            .map(|segment| segment.text.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(text, "alpha before inside after last");
+    }
+
+    #[test]
+    fn pre_normalized_stereo_records_safe_seams_on_the_restored_source_clock() {
+        const RATE: usize = 16_000;
+        const TOTAL: usize = 10 * RATE;
+        let format = InputFormat { sample_rate: RATE as u32, channels: 2 };
+        // 32-frame marker buckets survive the 16 kHz mono downmix exactly.
+        let mut source = vec![0i16; TOTAL * 2];
+        for frame in 0..TOTAL {
+            let marker = (1000 + frame / 32) as i16;
+            source[frame * 2] = marker;
+            source[frame * 2 + 1] = marker;
+        }
+        for frame in 3 * RATE..(9 * RATE) / 2 {
+            source[frame * 2] = 0;
+            source[frame * 2 + 1] = 0;
+        }
+        let words: Vec<(u64, u64, &'static str)> = vec![
+            ((RATE / 2) as u64, (RATE / 2 + 400) as u64, " alpha"),
+            ((2 * RATE) as u64, (2 * RATE + 400) as u64, " before"),
+            ((5 * RATE) as u64, (5 * RATE + 400) as u64, " after"),
+            (((15 * RATE) / 2) as u64, ((15 * RATE) / 2 + 400) as u64, " last"),
+        ];
+        let (seams, segments, _, diagnostics) = run_seam_witness(format, source, 32, words, true);
+        assert_eq!(
+            seams,
+            vec![52_000],
+            "pre-normalized live windows must still record a source-clock safe seam"
+        );
+        assert_eq!(diagnostics.safe_seams_recorded, 1);
+        assert_eq!(diagnostics.safe_seam_rejected_words, 0);
+        let text = segments
+            .iter()
+            .map(|segment| segment.text.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(text, "alpha before after last");
+    }
+
+    #[test]
+    fn join_conflicts_record_bounded_local_diagnostics_without_content() {
+        const RATE: usize = 100;
+        let format = InputFormat { sample_rate: RATE as u32, channels: 1 };
+        let source: Vec<i16> = (0..1_200).map(|frame| (1000 + frame) as i16).collect();
+        let bytes: Vec<u8> = source.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        let monitor = LiveMonitor::new(None);
+        let mut committed = Vec::new();
+        recognize_windows(
+            bytes.as_slice(),
+            format,
+            OwnedWindows::new(format).unwrap(),
+            &monitor,
+            &Cancellation::default(),
+            SpeakerFeed::default(),
+            false,
+            |pcm, _| {
+                let first = u64::from((pcm[0] - 1000) as u16);
+                let words = if first == 0 {
+                    vec![
+                        TimedWord { start_frame: 300, end_frame: Some(320), text: " early".into() },
+                        TimedWord { start_frame: 480, end_frame: Some(495), text: " left".into() },
+                    ]
+                } else {
+                    vec![
+                        TimedWord { start_frame: 60, end_frame: Some(75), text: " right".into() },
+                        TimedWord { start_frame: 300, end_frame: Some(320), text: " later".into() },
+                    ]
+                };
+                Ok(Some(words))
+            },
+            |segment| {
+                committed.push(segment);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(committed.is_empty(), "a disputed boundary must not publish guessed text");
+        let diagnostic = monitor.diagnostics();
+        assert_eq!(diagnostic.join_attempts, 1);
+        assert_eq!(diagnostic.join_conflicts, 1);
+        assert_eq!(diagnostic.join_conflict_no_shared, 1);
+        assert_eq!(diagnostic.join_conflict_ambiguous_repeat, 0);
+        assert_eq!(monitor.speech_context(true).join_diagnostics, diagnostic);
+        assert!(!format!("{diagnostic:?}").contains("early"));
+    }
+
     #[test]
     fn a_late_disagreement_keeps_an_independently_safe_timed_prefix() {
         use capture_store::{PcmFormat, Record, Store};
@@ -873,12 +1117,12 @@ mod tests {
             },
         );
         assert!(result.unwrap(), "a disputed live join recovers instead of failing the take");
-        assert_eq!(calls, [460, 1200, 240]);
+        assert_eq!(calls, [425, 1200, 275]);
         let context = monitor.speech_context(true);
         assert!(context.had_live_result);
         assert!(context.unsafe_join, "the later Stop proof must still report the unsafe join");
-        assert_eq!(monitor.state().committed_frames, 360);
-        assert_eq!(monitor.state().skipped_frames, 1140);
+        assert_eq!(monitor.state().committed_frames, 325);
+        assert_eq!(monitor.state().skipped_frames, 1175);
         drop(live);
         recorder.finish().unwrap();
         let mut recovered = store.recover("safe-prefix").unwrap();
@@ -896,20 +1140,20 @@ mod tests {
         assert!(coverage.is_timed_prefix());
         let retained = coverage.verified_live(&mut recovered).unwrap().unwrap();
         assert_eq!(retained.text, "alpha before");
-        assert_eq!(retained.tail, source[360..]);
+        assert_eq!(retained.tail, source[325..]);
         let mut submitted = 0;
         let tail = retained.decode_timed_tail(format.sample_rate, |pcm| {
-            assert_eq!(pcm, &source[360..]);
+            assert_eq!(pcm, &source[325..]);
             submitted = pcm.len();
-            let suffix = words.iter().filter(|(at, _, _)| *at >= 360).map(|&(at, until, word)| TimedWord {
-                start_frame: at - 360,
-                end_frame: Some(until - 360),
+            let suffix = words.iter().filter(|(at, _, _)| *at >= 325).map(|&(at, until, word)| TimedWord {
+                start_frame: at - 325,
+                end_frame: Some(until - 325),
                 text: word.into(),
             }).collect::<Vec<_>>();
             let with_source_clock = super::super::final_stream::offset_words(
                 suffix.iter().map(|word| TimedWord {
                     start_frame: word.start_frame, end_frame: word.end_frame, text: word.text.clone(),
-                }).collect(), "after bridge last", 360..1500, 100, true,
+                }).collect(), "after bridge last", 325..1500, 100, true,
             ).unwrap();
             assert_eq!(with_source_clock, reference[2..]);
             Ok(Some(suffix))
@@ -917,7 +1161,7 @@ mod tests {
         assert!(retained.decode_timed_tail(format.sample_rate, |_| Ok(None)).is_err());
         let result = format!("{} {}", retained.text, tail.trim());
         assert_eq!(result, "alpha before after bridge last");
-        assert_eq!(submitted, 1140);
+        assert_eq!(submitted, 1175);
         eprintln!("synthetic final decoder input: {} frames before, {submitted} after; result: {result}", source.len());
     }
 }

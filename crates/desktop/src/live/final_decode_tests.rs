@@ -1,5 +1,6 @@
 use super::*;
 use capture_store::{PcmFormat, Store};
+use std::sync::atomic::Ordering;
 
 #[test]
 fn final_decode_requires_ordered_commits_and_checks_the_real_stereo_tail() {
@@ -80,6 +81,96 @@ fn final_decode_requires_ordered_commits_and_checks_the_real_stereo_tail() {
             assert_eq!(verified.tail, samples, "{id}");
         }
     }
+}
+
+#[test]
+fn from_stop_compares_absolute_timed_proof_with_absolute_frame_bounds() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    let format = PcmFormat { sample_rate: 100, channels: 1 };
+    let mut recorder = store.start("sparse-proof", format).unwrap();
+    recorder.append_pcm(&[900; 1_000]).unwrap();
+    recorder.commit_segment(0, 200, "prefix").unwrap();
+    recorder.commit_segment(700, 900, "suffix").unwrap();
+    recorder.finish().unwrap();
+    let take = store.recover("sparse-proof").unwrap();
+    let selection = test_selection(root.path());
+    let monitor = LiveMonitor::new(Some(&selection));
+    monitor.0.timestamp_owned.store(true, Ordering::Relaxed);
+    std::fs::write(&selection.model, b"GGUF sparse proof fixture").unwrap();
+    *monitor.0.timed_inputs.lock().unwrap() =
+        Some(SpeechInputs::read(vec![selection.model.clone()]).unwrap());
+    {
+        let mut state = monitor.state();
+        state.phase = LivePhase::Stopped;
+        state.sample_rate = format.sample_rate;
+        state.captured_frames = 1_000;
+        state.committed_frames = 400;
+        state.skipped_frames = 600;
+        state.committed_segments = 2;
+    }
+    monitor.0.quiet_prefix.store(700, Ordering::Relaxed);
+    let proof = StoppedLiveCoverage::from_stop(
+        root.path(),
+        "sparse-proof",
+        &selection,
+        &monitor,
+        take.summary(),
+    )
+    .expect("an absolute quiet boundary inside the journal is not bounded by covered-frame sums");
+    assert!(proof.is_timed_prefix());
+    assert_eq!(proof.decoded_end, 700);
+
+    monitor.0.quiet_prefix.store(1_001, Ordering::Relaxed);
+    assert!(
+        StoppedLiveCoverage::from_stop(
+            root.path(),
+            "sparse-proof",
+            &selection,
+            &monitor,
+            take.summary(),
+        )
+        .is_none(),
+        "an absolute proof position beyond the sealed frame count is rejected"
+    );
+}
+
+#[test]
+fn proof_diagnostics_report_outcome_gap_count_size_and_rejection_reason() {
+    let root = tempfile::tempdir().unwrap();
+    let format = PcmFormat { sample_rate: 100, channels: 1 };
+    let selection = test_selection(root.path());
+    let source = test_source(1200, &[(300, 420)]);
+    seal_take(
+        root.path(),
+        "diagnostic-repair",
+        format,
+        &source,
+        &[(0, 360, "one two")],
+    );
+    let store = Store::open(root.path()).unwrap();
+    let mut take = store.recover("diagnostic-repair").unwrap();
+    let proof = repair_proof(root.path(), "diagnostic-repair", &selection, 1200, 1, 360, vec![360]);
+    let (verified, diagnostics) = proof.verify_live_detailed(&mut take);
+    assert!(verified.unwrap().is_some());
+    assert_eq!(diagnostics.rejection, ProofRejection::None);
+    assert_eq!(diagnostics.gap_count, 1);
+    assert_eq!(diagnostics.gap_frames, 840);
+    assert_eq!(diagnostics.gap_samples, 840);
+
+    let nonquiet = repair_proof(root.path(), "diagnostic-repair", &selection, 1200, 1, 360, vec![360]);
+    let nonquiet_source = test_source(1200, &[]);
+    seal_take(
+        root.path(),
+        "diagnostic-quiet",
+        format,
+        &nonquiet_source,
+        &[(0, 360, "one two")],
+    );
+    let mut quiet_take = store.recover("diagnostic-quiet").unwrap();
+    let (verified, diagnostics) = nonquiet.verify_live_detailed(&mut quiet_take);
+    assert!(verified.unwrap().is_none());
+    assert_eq!(diagnostics.rejection, ProofRejection::QuietGuard);
 }
 
 #[test]
@@ -207,7 +298,9 @@ fn tracked_live_progress(
                         pass.observe(*completed, *total, std::time::Instant::now());
                     }
                 }
-                SpeechPassUpdate::Active | SpeechPassUpdate::Reused => {}
+                SpeechPassUpdate::Active
+                | SpeechPassUpdate::Reused
+                | SpeechPassUpdate::Diagnostics(_) => {}
             }
             tracked.events.push(event);
         },
@@ -577,7 +670,7 @@ fn long_take_reuses_committed_prefix_and_suffix_and_repairs_only_the_local_gap()
             .iter()
             .map(|&(_, _, owned_start, owned_end)| (owned_start, owned_end))
             .collect::<Vec<_>>(),
-        vec![(860, 1360), (1360, 2360), (2360, 3360)],
+        vec![(860, 1360), (1360, 2360), (2360, 3325), (3325, 3360)],
         "only the skipped gap is decoded, in bounded overlapping windows"
     );
     assert!(

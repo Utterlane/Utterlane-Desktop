@@ -15,19 +15,106 @@ pub enum SpeechPassKind {
     SpeakerTiming,
 }
 
+/// Bounded, local-only counters for join and safe-seam decisions. No transcript, audio or path data belongs here.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LiveJoinDiagnostics {
+    pub join_attempts: u64,
+    pub join_conflicts: u64,
+    pub join_conflict_no_shared: u64,
+    pub join_conflict_ambiguous_repeat: u64,
+    pub safe_seam_candidates: u64,
+    pub safe_seams_recorded: u64,
+    pub safe_seam_rejected_timing: u64,
+    pub safe_seam_rejected_pcm: u64,
+    pub safe_seam_rejected_words: u64,
+    pub safe_seam_ledger_overflow: bool,
+}
+
+/// Why a stored or absent live proof could not authorize reuse. Kept separate
+/// from the approved HUD wording so diagnostics and tests can name the real cause.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ProofRejection {
+    #[default]
+    None,
+    UnsupportedTiming,
+    IdentityMismatch,
+    JournalMismatch,
+    QuietGuard,
+    Coverage,
+    UnsupportedGaps,
+    GapTooLarge,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LiveProofOutcome {
+    #[default]
+    Absent,
+    Accepted,
+    IdentityMismatch,
+    RejectedValidation,
+    WorkerOrTimingFailure,
+    UnsafeJoin,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ProofDiagnostics {
+    pub rejection: ProofRejection,
+    pub gap_count: u32,
+    pub gap_frames: u64,
+    pub gap_samples: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LiveFinalizationDiagnostics {
+    pub joins: LiveJoinDiagnostics,
+    pub proof: LiveProofOutcome,
+    pub rejection: ProofRejection,
+    pub gap_count: u32,
+    pub gap_frames: u64,
+    pub gap_samples: u64,
+    pub full_pass: Option<SpeechPassKind>,
+}
+
 /// Snapshot only the information the saved-audio finalizer cannot recover from the journal.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LiveSpeechContext {
     pub requested_full_decode: bool,
     pub had_live_result: bool,
     pub unsafe_join: bool,
+    pub worker_or_timing_failure: bool,
     pub measured_audio_per_wall: Option<f64>,
+    pub join_diagnostics: LiveJoinDiagnostics,
 }
 
 impl LiveSpeechContext {
+    /// Classify observed live proof evidence without conflating a stored proof
+    /// with a rejected one or an absent proof with an unsafe join.
+    pub(crate) fn proof_outcome(
+        self,
+        proof_present: bool,
+        identity_matches: bool,
+        accepted: bool,
+    ) -> LiveProofOutcome {
+        if accepted {
+            LiveProofOutcome::Accepted
+        } else if proof_present {
+            if identity_matches {
+                LiveProofOutcome::RejectedValidation
+            } else {
+                LiveProofOutcome::IdentityMismatch
+            }
+        } else if self.worker_or_timing_failure {
+            LiveProofOutcome::WorkerOrTimingFailure
+        } else if self.unsafe_join {
+            LiveProofOutcome::UnsafeJoin
+        } else {
+            LiveProofOutcome::Absent
+        }
+    }
+
     pub(crate) fn full_pass_kind(
         self,
-        rejected_proof: bool,
+        outcome: LiveProofOutcome,
         failed_remainder: bool,
     ) -> SpeechPassKind {
         if failed_remainder {
@@ -40,7 +127,7 @@ impl LiveSpeechContext {
             }
         } else if !self.had_live_result {
             SpeechPassKind::Initial { requested: false }
-        } else if self.unsafe_join && !rejected_proof {
+        } else if self.unsafe_join && outcome != LiveProofOutcome::WorkerOrTimingFailure {
             SpeechPassKind::UnsafeJoin
         } else {
             SpeechPassKind::MissingProof
@@ -110,6 +197,8 @@ pub enum SpeechPassUpdate {
     Active,
     Decoder { completed: u64, total: u64 },
     Reused,
+    /// Local-only numeric proof/join diagnostics for the session log. HUD surfaces ignore it.
+    Diagnostics(LiveFinalizationDiagnostics),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -442,15 +531,20 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            context.full_pass_kind(false, false),
+            context.full_pass_kind(LiveProofOutcome::UnsafeJoin, false),
             SpeechPassKind::UnsafeJoin
         );
         assert_eq!(
-            context.full_pass_kind(true, false),
+            context.full_pass_kind(LiveProofOutcome::RejectedValidation, false),
+            SpeechPassKind::UnsafeJoin,
+            "a stored proof rejected after a join conflict must not hide the real join cause"
+        );
+        assert_eq!(
+            context.full_pass_kind(LiveProofOutcome::WorkerOrTimingFailure, false),
             SpeechPassKind::MissingProof
         );
         assert_eq!(
-            context.full_pass_kind(false, true),
+            context.full_pass_kind(LiveProofOutcome::Absent, true),
             SpeechPassKind::RemainderFailed
         );
         assert_eq!(
@@ -458,7 +552,7 @@ mod tests {
                 requested_full_decode: true,
                 ..context
             }
-            .full_pass_kind(false, false),
+            .full_pass_kind(LiveProofOutcome::Absent, false),
             SpeechPassKind::Requested,
         );
         assert_eq!(
@@ -466,11 +560,11 @@ mod tests {
                 requested_full_decode: true,
                 ..Default::default()
             }
-            .full_pass_kind(false, false),
+            .full_pass_kind(LiveProofOutcome::Absent, false),
             SpeechPassKind::Initial { requested: true },
         );
         assert_eq!(
-            LiveSpeechContext::default().full_pass_kind(false, false),
+            LiveSpeechContext::default().full_pass_kind(LiveProofOutcome::Absent, false),
             SpeechPassKind::Initial { requested: false }
         );
         assert_eq!(
@@ -478,8 +572,56 @@ mod tests {
                 unsafe_join: true,
                 ..Default::default()
             }
-            .full_pass_kind(false, false),
+            .full_pass_kind(LiveProofOutcome::UnsafeJoin, false),
             SpeechPassKind::Initial { requested: false }
+        );
+    }
+
+    #[test]
+    fn proof_outcome_distinguishes_absence_identity_rejection_worker_and_unsafe_join() {
+        let live = LiveSpeechContext {
+            had_live_result: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            live.proof_outcome(false, false, false),
+            LiveProofOutcome::Absent
+        );
+        assert_eq!(
+            live.proof_outcome(true, false, false),
+            LiveProofOutcome::IdentityMismatch
+        );
+        assert_eq!(
+            live.proof_outcome(true, true, false),
+            LiveProofOutcome::RejectedValidation
+        );
+        assert_eq!(
+            live.proof_outcome(true, true, true),
+            LiveProofOutcome::Accepted
+        );
+        let timed_failure = LiveSpeechContext {
+            had_live_result: true,
+            worker_or_timing_failure: true,
+            unsafe_join: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            timed_failure.proof_outcome(false, false, false),
+            LiveProofOutcome::WorkerOrTimingFailure,
+            "a timed-worker failure is not reported as a join conflict even if an earlier join was unsafe"
+        );
+        let unsafe_join = LiveSpeechContext {
+            had_live_result: true,
+            unsafe_join: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe_join.proof_outcome(false, false, false),
+            LiveProofOutcome::UnsafeJoin
+        );
+        assert_eq!(
+            unsafe_join.proof_outcome(true, true, false),
+            LiveProofOutcome::RejectedValidation
         );
     }
 }

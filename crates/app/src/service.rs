@@ -1747,9 +1747,15 @@ impl Capture {
         let total_seconds = total_frames as f64 / f64::from(sample_rate);
         let total_ms = total_frames.saturating_mul(1000) / u64::from(sample_rate);
         let asr_rate = monitor.speech_context(!preferences.may_reuse_live()).measured_audio_per_wall?;
+        // Skipped frames are finished live work (the final pass owns them), not
+        // pending live ASR. Only the unprocessed/pending frames remain in the
+        // overlapping live stage; the serial final stage covers every frame the
+        // reuse proof does not safely account for.
+        let live_completed = total_frames
+            .saturating_sub(status.pending_frames.min(total_frames));
         let live_asr = StagePlan::from_frames(
             total_frames,
-            status.committed_frames.min(total_frames),
+            live_completed,
             sample_rate,
             asr_rate,
         );
@@ -1804,7 +1810,7 @@ impl Capture {
         // stage exists.
         let reusable = monitor
             .finishing_estimate(preferences.may_reuse_live())
-            .map_or(0, |estimate| estimate.work.completed);
+            .map_or(0, |estimate| estimate.work.completed.min(total_frames));
         let final_asr_frames = if preferences.may_reuse_live() {
             total_frames.saturating_sub(reusable)
         } else {

@@ -3,6 +3,7 @@ use super::owned_seam::WindowText;
 use super::owned_windows::OwnedWindows;
 use crate::live_speakers::MAX_INFERRED_WORD_MS;
 use crate::recording::tracks::release::{Stamp, part_stamps};
+use crate::finalization::{ProofDiagnostics, ProofRejection};
 use crate::transcription::{EngineSelection, ImportVersion, SpeechInputs};
 use capture_store::{PcmFormat, Record, Recovered, State, Summary, Tail};
 use local_asr::TimedWord;
@@ -349,8 +350,11 @@ impl StoppedLiveCoverage {
         } else {
             end > 0
         };
+        // `decoded_end`/`quiet_prefix` are absolute source-frame positions, while
+        // `committed_frames` is the sum of covered spans and excludes skipped gaps.
+        // Compare proof positions with the sealed absolute frame bounds instead.
         if !nominated
-            || end > status.committed_frames
+            || end > journal.frames
             || (independent_timed_boundary && end >= journal.frames)
         {
             return None;
@@ -401,13 +405,28 @@ impl StoppedLiveCoverage {
 
     /// Validate the complete committed prefix and preserve every unprocessed sample in the bounded suffix. Only exact digital zero in every channel can skip decoding that suffix.
     pub(crate) fn verified_live(&self, take: &mut Recovered) -> io::Result<Option<VerifiedLive>> {
-        if self.seam_repair {
-            return self.verified_seam_repair(take);
-        }
-        self.verified_contiguous_live(take)
+        self.verify_live_detailed(take).0
     }
 
-    fn verified_contiguous_live(&self, take: &mut Recovered) -> io::Result<Option<VerifiedLive>> {
+    /// Typed verification outcome and numeric gap diagnostics for the same validation.
+    pub(crate) fn verify_live_detailed(
+        &self,
+        take: &mut Recovered,
+    ) -> (io::Result<Option<VerifiedLive>>, ProofDiagnostics) {
+        let mut diagnostics = ProofDiagnostics::default();
+        let result = if self.seam_repair {
+            self.verified_seam_repair(take, &mut diagnostics)
+        } else {
+            self.verified_contiguous_live(take, &mut diagnostics)
+        };
+        (result, diagnostics)
+    }
+
+    fn verified_contiguous_live(
+        &self,
+        take: &mut Recovered,
+        diagnostics: &mut ProofDiagnostics,
+    ) -> io::Result<Option<VerifiedLive>> {
         let summary = take.summary();
         let valid_join_proof = if self.independent_timed_boundary {
             self.timestamp_owned && !self.checked_joins
@@ -429,6 +448,17 @@ impl StoppedLiveCoverage {
             || self.decoded_end == 0
             || self.decoded_end > summary.frames
         {
+            diagnostics.rejection = if !valid_join_proof {
+                ProofRejection::UnsupportedTiming
+            } else if summary.state != State::Completed
+                || summary.tail != Tail::Clean
+                || summary.frames != self.frames
+                || summary.segments != self.segments
+            {
+                ProofRejection::JournalMismatch
+            } else {
+                ProofRejection::Coverage
+            };
             return Ok(None);
         }
         let frame_bytes = u64::from(summary.format.channels) * 2;
@@ -500,50 +530,81 @@ impl StoppedLiveCoverage {
         } else {
             silent || (quiet_boundary && tail.len() as u64 == tail_samples)
         };
-        Ok((covered && !raw.is_empty() && text_end == self.decoded_end && audio_end == self.frames && safe_tail)
-            .then(|| {
-                let channels = summary.format.channels;
-                let tail_frames = if channels == 0 { 0 } else { tail.len() as u64 / u64::from(channels) };
-                VerifiedLive {
-                    text: raw,
-                    tail,
-                    suffix_text: String::new(),
-                    tail_frames,
-                    suffix_frames: 0,
-                    channels,
-                    leading_guard: self.decoded_end > 0,
-                    trailing_guard: false,
-                    windowed_repair: false,
-                }
-            }))
+        if !(covered
+            && !raw.is_empty()
+            && text_end == self.decoded_end
+            && audio_end == self.frames
+            && safe_tail)
+        {
+            diagnostics.rejection = if audio_end != self.frames {
+                ProofRejection::JournalMismatch
+            } else if !covered || raw.is_empty() || text_end != self.decoded_end {
+                ProofRejection::Coverage
+            } else {
+                ProofRejection::QuietGuard
+            };
+            return Ok(None);
+        }
+        let channels = summary.format.channels;
+        let tail_frames = if channels == 0 { 0 } else { tail.len() as u64 / u64::from(channels) };
+        diagnostics.rejection = ProofRejection::None;
+        diagnostics.gap_count = u32::from(tail_frames > 0);
+        diagnostics.gap_frames = tail_frames;
+        diagnostics.gap_samples = tail.len() as u64;
+        Ok(Some(VerifiedLive {
+            text: raw,
+            tail,
+            suffix_text: String::new(),
+            tail_frames,
+            suffix_frames: 0,
+            channels,
+            leading_guard: self.decoded_end > 0,
+            trailing_guard: false,
+            windowed_repair: false,
+        }))
     }
 
-    fn verified_seam_repair(&self, take: &mut Recovered) -> io::Result<Option<VerifiedLive>> {
+    fn verified_seam_repair(
+        &self,
+        take: &mut Recovered,
+        diagnostics: &mut ProofDiagnostics,
+    ) -> io::Result<Option<VerifiedLive>> {
         let summary = take.summary();
         if !self.timestamp_owned
             || !self.independent_timed_boundary
             || self.checked_joins
             || self.quiet_join_ms != DEFAULT_QUIET_JOIN_MS
-            || summary.state != State::Completed
+        {
+            diagnostics.rejection = ProofRejection::UnsupportedTiming;
+            return Ok(None);
+        }
+        if summary.state != State::Completed
             || summary.tail != Tail::Clean
             || summary.frames != self.frames
             || summary.segments != self.segments
-            || self.segments == 0
+        {
+            diagnostics.rejection = ProofRejection::JournalMismatch;
+            return Ok(None);
+        }
+        if self.segments == 0
             || self.frames == 0
             || self.decoded_end > summary.frames
             || self.safe_seams.len() > MAX_SAFE_SEAMS
             || !self.safe_seams.windows(2).all(|pair| pair[0] < pair[1])
             || self.safe_seams.iter().any(|&frame| frame == 0 || frame >= summary.frames)
         {
+            diagnostics.rejection = ProofRejection::Coverage;
             return Ok(None);
         }
         let format = summary.format;
         let rate = u64::from(format.sample_rate);
         if rate == 0 || format.channels == 0 {
+            diagnostics.rejection = ProofRejection::UnsupportedTiming;
             return Ok(None);
         }
         let quiet_frames = (rate * u64::from(DEFAULT_QUIET_JOIN_MS)).div_ceil(1000);
         if quiet_frames == 0 {
+            diagnostics.rejection = ProofRejection::UnsupportedTiming;
             return Ok(None);
         }
         let frame_bytes = u64::from(format.channels) * 2;
@@ -599,6 +660,11 @@ impl StoppedLiveCoverage {
             Ok(())
         })?;
         if invalid || audio_end != summary.frames || segment_count != self.segments || segments.is_empty() {
+            diagnostics.rejection = if audio_end != summary.frames || segment_count != self.segments {
+                ProofRejection::JournalMismatch
+            } else {
+                ProofRejection::Coverage
+            };
             return Ok(None);
         }
         let has_boundary = |frame: u64| {
@@ -639,13 +705,23 @@ impl StoppedLiveCoverage {
             }
         }
         if preserved.is_empty() {
+            diagnostics.rejection = if !self.safe_seams.is_empty() && quiet.iter().all(|&ok| !ok) {
+                ProofRejection::QuietGuard
+            } else {
+                ProofRejection::Coverage
+            };
             return Ok(None);
         }
         if preserved.len() == 1 && preserved[0] == (0, summary.frames) {
             let combined = collect_complete_text(take)?;
             if combined.trim().is_empty() {
+                diagnostics.rejection = ProofRejection::Coverage;
                 return Ok(None);
             }
+            diagnostics.rejection = ProofRejection::None;
+            diagnostics.gap_count = 0;
+            diagnostics.gap_frames = 0;
+            diagnostics.gap_samples = 0;
             return Ok(Some(VerifiedLive {
                 text: combined,
                 tail: Vec::new(),
@@ -670,10 +746,18 @@ impl StoppedLiveCoverage {
             holes.push((cursor, summary.frames));
         }
         if holes.len() != 1 {
+            diagnostics.rejection = ProofRejection::UnsupportedGaps;
+            diagnostics.gap_count = u32::try_from(holes.len()).unwrap_or(u32::MAX);
+            diagnostics.gap_frames = holes.iter().map(|&(start, end)| end - start).sum();
+            diagnostics.gap_samples = holes
+                .iter()
+                .map(|&(start, end)| (end - start).saturating_mul(u64::from(format.channels)))
+                .sum();
             return Ok(None);
         }
         let (gap_start, gap_end) = holes[0];
         if gap_start >= gap_end {
+            diagnostics.rejection = ProofRejection::Coverage;
             return Ok(None);
         }
         let prefix_range = (gap_start > 0)
@@ -683,13 +767,19 @@ impl StoppedLiveCoverage {
             .then(|| preserved.iter().find(|&&(a, b)| a == gap_end && b == summary.frames).copied())
             .flatten();
         if (gap_start > 0 && prefix_range.is_none()) || (gap_end < summary.frames && suffix_range.is_none()) {
+            diagnostics.rejection = ProofRejection::Coverage;
             return Ok(None);
         }
         let gap_frames = gap_end - gap_start;
         let Some(gap_samples) = gap_frames.checked_mul(u64::from(format.channels)) else {
+            diagnostics.rejection = ProofRejection::Coverage;
             return Ok(None);
         };
         if gap_samples > MAX_REPAIR_SAMPLES {
+            diagnostics.rejection = ProofRejection::GapTooLarge;
+            diagnostics.gap_count = 1;
+            diagnostics.gap_frames = gap_frames;
+            diagnostics.gap_samples = gap_samples;
             return Ok(None);
         }
         let (prefix_text, suffix_text, pcm) = collect_repair_plan(
@@ -701,8 +791,17 @@ impl StoppedLiveCoverage {
             format,
         )?;
         if pcm.len() as u64 != gap_samples || (prefix_text.trim().is_empty() && suffix_text.trim().is_empty()) {
+            diagnostics.rejection = if pcm.len() as u64 != gap_samples {
+                ProofRejection::JournalMismatch
+            } else {
+                ProofRejection::Coverage
+            };
             return Ok(None);
         }
+        diagnostics.rejection = ProofRejection::None;
+        diagnostics.gap_count = 1;
+        diagnostics.gap_frames = gap_frames;
+        diagnostics.gap_samples = gap_samples;
         let normalized = (u128::from(gap_frames) * 16_000).div_ceil(u128::from(rate));
         Ok(Some(VerifiedLive {
             text: prefix_text,

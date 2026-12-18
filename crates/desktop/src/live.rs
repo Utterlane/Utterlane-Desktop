@@ -113,6 +113,10 @@ struct MonitorState {
     timestamp_eof: AtomicBool,
     timestamp_cancel: Mutex<Option<Cancellation>>,
     timed_inputs: Mutex<Option<crate::transcription::SpeechInputs>>,
+    /// Bounded local-only join and safe-seam counters for diagnostics.
+    join_diagnostics: Mutex<crate::finalization::LiveJoinDiagnostics>,
+    /// Set when the timed worker could not supply trusted timestamps.
+    timing_unavailable: AtomicBool,
 }
 
 impl LiveMonitor {
@@ -140,6 +144,8 @@ impl LiveMonitor {
             timestamp_eof: AtomicBool::new(false),
             timestamp_cancel: Mutex::new(None),
             timed_inputs: Mutex::new(None),
+            join_diagnostics: Mutex::new(crate::finalization::LiveJoinDiagnostics::default()),
+            timing_unavailable: AtomicBool::new(false),
             draft_seconds_per_frame: Mutex::new(None),
             status: Mutex::new(LiveStatus {
                 phase: LivePhase::Preparing,
@@ -225,20 +231,95 @@ impl LiveMonitor {
             requested_full_decode,
             had_live_result: status.latest.is_some() || status.tentative.is_some(),
             unsafe_join: self.0.unsafe_join.load(Ordering::Relaxed),
+            worker_or_timing_failure: status.error.is_some()
+                || self.0.timing_unavailable.load(Ordering::Relaxed),
             measured_audio_per_wall,
+            join_diagnostics: self.diagnostics(),
         }
     }
 
-    fn record_safe_seam(&self, frame: u64) {
+    /// Local-only numeric snapshot; never includes transcript, audio or path data.
+    pub fn diagnostics(&self) -> crate::finalization::LiveJoinDiagnostics {
+        *self.0.join_diagnostics.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn update_diagnostics(&self, update: impl FnOnce(&mut crate::finalization::LiveJoinDiagnostics)) {
+        update(&mut self.0.join_diagnostics.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    fn record_join_attempt(&self) {
+        self.update_diagnostics(|diagnostics| {
+            diagnostics.join_attempts = diagnostics.join_attempts.saturating_add(1);
+        });
+    }
+
+    fn record_join_conflict(&self, cause: owned_seam::JoinConflictCause) {
+        use owned_seam::JoinConflictCause;
+        self.update_diagnostics(|diagnostics| {
+            diagnostics.join_conflicts = diagnostics.join_conflicts.saturating_add(1);
+            match cause {
+                JoinConflictCause::NoSharedWord => {
+                    diagnostics.join_conflict_no_shared =
+                        diagnostics.join_conflict_no_shared.saturating_add(1);
+                }
+                JoinConflictCause::AmbiguousRepeat => {
+                    diagnostics.join_conflict_ambiguous_repeat = diagnostics
+                        .join_conflict_ambiguous_repeat
+                        .saturating_add(1);
+                }
+            }
+        });
+    }
+
+    fn record_safe_seam_candidate(&self) {
+        self.update_diagnostics(|diagnostics| {
+            diagnostics.safe_seam_candidates = diagnostics.safe_seam_candidates.saturating_add(1);
+        });
+    }
+
+    fn record_safe_seam_rejection(&self, reason: owned_seam::SafeSeamRejection) {
+        use owned_seam::SafeSeamRejection;
+        self.update_diagnostics(|diagnostics| match reason {
+            SafeSeamRejection::Timing => {
+                diagnostics.safe_seam_rejected_timing =
+                    diagnostics.safe_seam_rejected_timing.saturating_add(1);
+            }
+            SafeSeamRejection::Pcm => {
+                diagnostics.safe_seam_rejected_pcm =
+                    diagnostics.safe_seam_rejected_pcm.saturating_add(1);
+            }
+            SafeSeamRejection::Words => {
+                diagnostics.safe_seam_rejected_words =
+                    diagnostics.safe_seam_rejected_words.saturating_add(1);
+            }
+        });
+    }
+
+    fn record_safe_seam_recorded(&self) {
+        self.update_diagnostics(|diagnostics| {
+            diagnostics.safe_seams_recorded = diagnostics.safe_seams_recorded.saturating_add(1);
+        });
+    }
+
+    pub(super) fn note_timing_unavailable(&self) {
+        self.0.timing_unavailable.store(true, Ordering::Relaxed);
+    }
+
+    fn record_safe_seam(&self, frame: u64) -> bool {
         let mut seams = self.0.safe_seams.lock().unwrap_or_else(|e| e.into_inner());
         if seams.overflow || frame == 0 || seams.frames.last().is_some_and(|last| frame <= *last) {
-            return;
+            return false;
         }
         if seams.frames.len() == MAX_SAFE_SEAMS {
             seams.overflow = true;
-            return;
+            drop(seams);
+            self.update_diagnostics(|diagnostics| diagnostics.safe_seam_ledger_overflow = true);
+            return false;
         }
         seams.frames.push(frame);
+        drop(seams);
+        self.record_safe_seam_recorded();
+        true
     }
 
     fn safe_seams(&self) -> Option<Vec<u64>> {
@@ -253,7 +334,18 @@ impl LiveMonitor {
             return None;
         }
         if self.0.timestamp_owned.load(Ordering::Relaxed) {
-            return Some(completed);
+            let unsafe_join = self.0.unsafe_join.load(Ordering::Relaxed);
+            let no_gaps = status.skipped_frames == 0 && !unsafe_join;
+            if no_gaps && completed == total {
+                return Some(completed);
+            }
+            // A partial or sparse timed take is reusable only up to a proven
+            // independently quiet boundary; covered-frame sums across skipped
+            // gaps or a disputed join are not a reusable prefix. Post-repair
+            // proof validation may still reuse more later, but the estimate must
+            // not promise work that the ordinary proof cannot yet accept.
+            let safe = self.0.quiet_prefix.load(Ordering::Relaxed);
+            return (safe > 0 && safe <= completed).then_some(safe);
         }
         if completed == total && !self.0.unsafe_join.load(Ordering::Relaxed)
             && status.latest.as_ref().is_some_and(|segment| segment.end_frame == completed)
@@ -883,6 +975,70 @@ mod tests {
         assert_eq!((only.start, only.end), (0, 120));
         assert_eq!(only.pcm, &pcm[..240]);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn sparse_timed_commits_are_not_reported_as_reusable_without_a_proven_prefix() {
+        let monitor = LiveMonitor::new(None);
+        monitor.0.timestamp_owned.store(true, Ordering::Relaxed);
+        monitor.measure_decode(100, Duration::from_secs(1));
+        {
+            let mut status = monitor.state();
+            status.sample_rate = 100;
+            status.captured_frames = 1_000;
+            status.committed_frames = 700;
+            status.skipped_frames = 300;
+            status.committed_segments = 2;
+        }
+        let estimate = monitor
+            .finishing_estimate(true)
+            .expect("the live rate still estimates the remaining work");
+        assert_eq!(
+            estimate.work.completed, 0,
+            "sparse covered-frame sums are not a reusable prefix without a proof"
+        );
+        assert_eq!(estimate.work.total, 1_000);
+        assert_eq!(estimate.remaining, Duration::from_secs(10));
+        assert_eq!(monitor.stop_estimate().map(|(work, _)| work.completed), None);
+
+        // Once an earlier contiguous quiet boundary was proven, only that
+        // absolute prefix is reusable; the sparse suffix after the gap is not.
+        monitor.0.quiet_prefix.store(300, Ordering::Relaxed);
+        assert_eq!(
+            monitor.finishing_estimate(true).unwrap().work.completed,
+            300
+        );
+        assert_eq!(monitor.stop_estimate().unwrap().0.completed, 300);
+
+        // An unsafe join with the same covered-frame sum never becomes reusable.
+        monitor.0.unsafe_join.store(true, Ordering::Relaxed);
+        monitor.0.quiet_prefix.store(0, Ordering::Relaxed);
+        assert_eq!(monitor.finishing_estimate(true).unwrap().work.completed, 0);
+    }
+
+    #[test]
+    fn incomplete_timed_prefix_without_a_quiet_boundary_is_not_reusable() {
+        let monitor = LiveMonitor::new(None);
+        monitor.0.timestamp_owned.store(true, Ordering::Relaxed);
+        monitor.measure_decode(100, Duration::from_secs(1));
+        {
+            let mut status = monitor.state();
+            status.sample_rate = 100;
+            status.captured_frames = 1_000;
+            status.committed_frames = 600;
+            status.committed_segments = 1;
+        }
+        assert_eq!(
+            monitor.finishing_estimate(true).unwrap().work.completed,
+            0,
+            "a partial timed prefix without an independently quiet boundary is not reusable yet"
+        );
+        monitor.0.timestamp_eof.store(true, Ordering::Relaxed);
+        monitor.0.quiet_prefix.store(600, Ordering::Relaxed);
+        assert_eq!(
+            monitor.finishing_estimate(true).unwrap().work.completed,
+            600
+        );
     }
 
     #[test]
