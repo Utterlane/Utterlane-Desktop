@@ -20,16 +20,48 @@ const MAX_DIRECT_REPAIR_SAMPLES: u64 = 2 * MAX_TAIL_SAMPLES;
 /// The resident owned timed request accepts at most 12 s of source audio after 16 kHz normalization.
 const TIMED_OWNED_FRAME_LIMIT: u64 = 192_000;
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BoundaryWord {
+    pub start_frame: u64,
+    pub end_frame: Option<u64>,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum WindowCommitValidation {
+    SharedWordJoin,
+    BoundaryFallback,
+    ConflictRecovery,
+    FinalTail,
+}
+
+/// A sealed forward per-window commit contract recorded at commit time and
+/// bound to the journal segment range, route/model proof and local join verdict.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowCommitReceipt {
+    pub start_frame: u64,
+    pub end_frame: u64,
+    pub validation: WindowCommitValidation,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub first_words: Vec<BoundaryWord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_words: Vec<BoundaryWord>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RepairGap {
     pub(crate) start: u64,
     pub(crate) end: u64,
     pub(crate) leading_guard: bool,
     pub(crate) trailing_guard: bool,
+    pub(crate) receipt_reconciled: bool,
+    pub(crate) left_receipt: Vec<BoundaryWord>,
+    pub(crate) right_receipt: Vec<BoundaryWord>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RepairPlan {
+    pub(crate) frames: u64,
     pub(crate) gaps: Vec<RepairGap>,
     /// Preserved text before the first gap, between consecutive gaps, and after the last gap.
     pub(crate) preserved_text: Vec<String>,
@@ -258,7 +290,18 @@ impl VerifiedLive {
             let next_offset = pass_offset
                 .checked_add(gap_frames)
                 .ok_or_else(|| io::Error::other("The repair frame clock overflowed."))?;
-            let gap_text = {
+            let gap_text = if gap.receipt_reconciled {
+                decode_reconciled_gap_streaming(
+                    journal,
+                    gap,
+                    plan.frames,
+                    pass_offset,
+                    sample_rate,
+                    self.channels,
+                    cancellation,
+                    &mut decode,
+                )?
+            } else {
                 let mut on_partial = |partial: &str| {
                     let cumulative = streaming_cumulative(plan, &decoded_gaps, Some(partial));
                     if !cumulative.is_empty() {
@@ -560,6 +603,311 @@ fn decode_gap_streaming(
     Ok(decoded)
 }
 
+fn word_identity(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn compare_boundary_context(
+    actual: &[&BoundaryWord],
+    expected: &[&BoundaryWord],
+    jitter: u64,
+    side: &str,
+) -> io::Result<()> {
+    if actual.len() != expected.len() {
+        return Err(io::Error::other(format!(
+            "The local repair {side} boundary disagrees with the committed window receipt."
+        )));
+    }
+    for (actual, expected) in actual.iter().zip(expected) {
+        if word_identity(&actual.text) != word_identity(&expected.text)
+            || actual.start_frame.abs_diff(expected.start_frame) > jitter
+        {
+            return Err(io::Error::other(format!(
+                "The local repair {side} boundary disagrees with the committed window receipt."
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn reconcile_gap_words(
+    words: Vec<BoundaryWord>,
+    gap: &RepairGap,
+    range_start: u64,
+    range_end: u64,
+    rate: u32,
+) -> io::Result<String> {
+    let jitter = (u64::from(rate) * 3 / 10).max(1);
+    let left_context: Vec<&BoundaryWord> = words
+        .iter()
+        .filter(|word| word.start_frame < gap.start)
+        .collect();
+    if gap.leading_guard {
+        let expected: Vec<&BoundaryWord> = gap
+            .left_receipt
+            .iter()
+            .filter(|word| word.start_frame >= range_start && word.start_frame < gap.start)
+            .collect();
+        compare_boundary_context(&left_context, &expected, jitter, "left")?;
+    } else if !left_context.is_empty() {
+        return Err(io::Error::other(
+            "The local repair decoded text before a missing left receipt.",
+        ));
+    }
+    let right_context: Vec<&BoundaryWord> = words
+        .iter()
+        .filter(|word| word.start_frame >= gap.end)
+        .collect();
+    if gap.trailing_guard {
+        let expected: Vec<&BoundaryWord> = gap
+            .right_receipt
+            .iter()
+            .filter(|word| word.start_frame >= gap.end && word.start_frame < range_end)
+            .collect();
+        compare_boundary_context(&right_context, &expected, jitter, "right")?;
+    } else if !right_context.is_empty() {
+        return Err(io::Error::other(
+            "The local repair decoded text after a missing right receipt.",
+        ));
+    }
+    // A committed right window can own a shared boundary word whose left
+    // hypothesis timestamp sits slightly before the gap end. Preserved right
+    // text already contains that word, so the local repair must drop it too.
+    let mut right_owned_before_end: Vec<&BoundaryWord> = gap
+        .right_receipt
+        .iter()
+        .filter(|word| word.start_frame < gap.end)
+        .collect();
+    let mut previous_start = gap.start;
+    let mut text = String::new();
+    for word in words {
+        if word.start_frame < gap.start || word.start_frame >= gap.end {
+            continue;
+        }
+        if let Some(index) = right_owned_before_end.iter().position(|owned| {
+            word_identity(&owned.text) == word_identity(&word.text)
+                && owned.start_frame.abs_diff(word.start_frame) <= jitter
+        }) {
+            right_owned_before_end.swap_remove(index);
+            continue;
+        }
+        if word.start_frame < previous_start {
+            return Err(io::Error::other(
+                "The local repair words are out of order.",
+            ));
+        }
+        if let Some(end) = word.end_frame
+            && (end <= word.start_frame || end > gap.end)
+        {
+            return Err(io::Error::other(
+                "A local repair word crosses the bounded span boundary.",
+            ));
+        }
+        previous_start = word.start_frame;
+        push_segment_text(&mut text, &word.text);
+    }
+    Ok(text)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_reconciled_gap_streaming(
+    journal: &mut Recovered,
+    gap: &RepairGap,
+    total_frames: u64,
+    pass_offset: u64,
+    sample_rate: u32,
+    channels: u16,
+    cancellation: &Cancellation,
+    decode: &mut impl FnMut(&[i16], RepairWindow) -> io::Result<Option<Vec<TimedWord>>>,
+) -> io::Result<String> {
+    let rate = u64::from(sample_rate);
+    let gap_frames = gap.end - gap.start;
+    let left_ctx = if gap.leading_guard {
+        rate.min(gap.start)
+    } else {
+        0
+    };
+    let right_ctx = if gap.trailing_guard {
+        rate.min(total_frames.saturating_sub(gap.end))
+    } else {
+        0
+    };
+    let range_start = gap.start - left_ctx;
+    let range_end = gap.end + right_ctx;
+    let range_frames = range_end - range_start;
+    let range = RepairGap {
+        start: range_start,
+        end: range_end,
+        leading_guard: false,
+        trailing_guard: false,
+        receipt_reconciled: false,
+        left_receipt: Vec::new(),
+        right_receipt: Vec::new(),
+    };
+    if !gap_needs_windows(range_frames, channels, rate) {
+        let pcm = read_journal_pcm_range(journal, &range, channels, cancellation)?;
+        cancellation.check()?;
+        let window = RepairWindow {
+            first_frame: 0,
+            owned_start: pass_offset,
+            owned_end: pass_offset
+                .checked_add(gap_frames)
+                .ok_or_else(|| io::Error::other("The repair frame clock overflowed."))?,
+            input_frames: range_frames,
+        };
+        let words = decode(&pcm, window)?.ok_or_else(|| {
+            io::Error::other("The local seam repair has no reliable timed continuation.")
+        })?;
+        cancellation.check()?;
+        validate_words(
+            &words,
+            0,
+            range_frames,
+            range_frames,
+            sample_rate,
+            false,
+            false,
+        )?;
+        let words = words
+            .into_iter()
+            .map(|word| BoundaryWord {
+                start_frame: range_start + u64::from(word.start_frame),
+                end_frame: word.end_frame.map(|end| range_start + u64::from(end)),
+                text: word.text.trim().to_owned(),
+            })
+            .collect();
+        return reconcile_gap_words(words, gap, range_start, range_end, sample_rate);
+    }
+    let format = InputFormat {
+        sample_rate,
+        channels,
+    };
+    let mut windows = OwnedWindows::new(format)
+        .ok_or_else(|| io::Error::other("The saved suffix cannot be bounded into timed windows."))?;
+    let channels_usize = usize::from(channels);
+    let gap_local_start = left_ctx;
+    let gap_local_end = left_ctx + gap_frames;
+    let mut previous: Option<WindowText> = None;
+    let mut all_words: Vec<BoundaryWord> = Vec::new();
+    let mut emit = |first: u64, owned: Range<u64>, pcm: &[i16]| -> io::Result<()> {
+        cancellation.check()?;
+        let input_frames = (pcm.len() / channels_usize) as u64;
+        let intersect_start = owned.start.max(gap_local_start).min(gap_local_end);
+        let intersect_end = owned.end.min(gap_local_end).max(gap_local_start);
+        let (owned_start, owned_end) = if intersect_start < intersect_end {
+            (
+                pass_offset + (intersect_start - gap_local_start),
+                pass_offset + (intersect_end - gap_local_start),
+            )
+        } else if owned.end <= gap_local_start {
+            (pass_offset, pass_offset)
+        } else {
+            (
+                pass_offset + gap_frames,
+                pass_offset + gap_frames,
+            )
+        };
+        let window = RepairWindow {
+            first_frame: first,
+            owned_start,
+            owned_end,
+            input_frames,
+        };
+        let Some(words) = decode(pcm, window)? else {
+            return Err(io::Error::other(
+                "The local seam repair has no reliable timed continuation.",
+            ));
+        };
+        validate_words(
+            &words,
+            first,
+            input_frames,
+            range_frames,
+            sample_rate,
+            false,
+            false,
+        )?;
+        cancellation.check()?;
+        let mut next = WindowText::new(first, owned, words);
+        if let Some(prior) = previous.take() {
+            let (_segment, committed) = prior
+                .join_collect(&mut next, sample_rate)
+                .map_err(|_| io::Error::other("The local seam repair join disagrees."))?;
+            all_words.extend(committed.into_iter().map(|word| BoundaryWord {
+                start_frame: range_start + word.start_frame,
+                end_frame: word.end_frame.map(|end| range_start + end),
+                text: word.text,
+            }));
+        }
+        previous = Some(next);
+        Ok(())
+    };
+    let frame_bytes = channels_usize * 2;
+    let mut audio_end = 0u64;
+    let mut consumed = 0u64;
+    let mut chunk = Vec::with_capacity(960 * channels_usize);
+    journal.visit(|record| {
+        cancellation.check()?;
+        if let Record::Pcm(bytes) = record {
+            if !bytes.len().is_multiple_of(frame_bytes) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "saved PCM is not frame aligned",
+                ));
+            }
+            let record_frames = bytes.len() as u64 / frame_bytes as u64;
+            let record_start = audio_end;
+            let record_end = audio_end.checked_add(record_frames).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "saved frame clock overflowed")
+            })?;
+            audio_end = record_end;
+            if record_start < range_end && record_end > range_start {
+                let from = range_start.saturating_sub(record_start);
+                let to = record_end.min(range_end) - record_start;
+                let first = (from as usize) * frame_bytes;
+                let last = (to as usize) * frame_bytes;
+                let slice = bytes.get(first..last).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "saved PCM range is incomplete")
+                })?;
+                for block in slice.chunks(960 * frame_bytes) {
+                    cancellation.check()?;
+                    chunk.clear();
+                    chunk.extend(
+                        block
+                            .chunks_exact(2)
+                            .map(|pair| i16::from_le_bytes([pair[0], pair[1]])),
+                    );
+                    windows.accept(&chunk, &mut emit)?;
+                }
+                consumed += to - from;
+            }
+        }
+        Ok(())
+    })?;
+    cancellation.check()?;
+    if consumed != range_frames {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "saved PCM does not cover the planned repair gap",
+        ));
+    }
+    windows.finish(&mut emit)?;
+    drop(emit);
+    cancellation.check()?;
+    if let Some(last) = previous.take() {
+        let (_segment, committed) = last.finish_collect(sample_rate);
+        all_words.extend(committed.into_iter().map(|word| BoundaryWord {
+            start_frame: range_start + word.start_frame,
+            end_frame: word.end_frame.map(|end| range_start + end),
+            text: word.text,
+        }));
+    }
+    reconcile_gap_words(all_words, gap, range_start, range_end, sample_rate)
+}
+
 fn join_prefix_tail(prefix: &str, tail: &str) -> String {
     match (prefix.is_empty(), tail.is_empty()) {
         (true, _) => tail.to_owned(),
@@ -673,6 +1021,9 @@ pub struct StoppedLiveCoverage {
     safe_seams: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timed_inputs: Option<SpeechInputs>,
+    /// Forward per-window commit receipts recorded for each committed journal segment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    window_receipts: Vec<WindowCommitReceipt>,
 }
 
 fn default_quiet_join_ms() -> u16 {
@@ -716,14 +1067,21 @@ impl StoppedLiveCoverage {
         } else {
             None
         };
-        let seam_repair = independent_timed_boundary && ledger.is_some();
+        let window_receipts = if timestamp_owned {
+            monitor.window_receipts().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let seam_repair = independent_timed_boundary
+            && (ledger.is_some() || !window_receipts.is_empty());
         let safe_seams = ledger
             .unwrap_or_default()
             .into_iter()
             .filter(|&frame| frame > 0 && frame < journal.frames)
             .collect::<Vec<_>>();
         let nominated = if independent_timed_boundary {
-            end > 0 || (seam_repair && !safe_seams.is_empty())
+            end > 0
+                || (seam_repair && (!safe_seams.is_empty() || !window_receipts.is_empty()))
         } else {
             end > 0
         };
@@ -769,6 +1127,7 @@ impl StoppedLiveCoverage {
             seam_repair,
             safe_seams,
             timed_inputs,
+            window_receipts,
         })
     }
 
@@ -791,7 +1150,9 @@ impl StoppedLiveCoverage {
         take: &mut Recovered,
     ) -> (io::Result<Option<VerifiedLive>>, ProofDiagnostics) {
         let mut diagnostics = ProofDiagnostics::default();
-        let result = if self.seam_repair {
+        let result = if !self.window_receipts.is_empty() {
+            self.verified_window_receipts(take, &mut diagnostics)
+        } else if self.seam_repair {
             self.verified_seam_repair(take, &mut diagnostics)
         } else {
             self.verified_contiguous_live(take, &mut diagnostics)
@@ -1133,6 +1494,7 @@ impl StoppedLiveCoverage {
         let mut total_gap_frames = 0u64;
         let mut total_gap_samples = 0u64;
         let mut plan = RepairPlan {
+            frames: summary.frames,
             gaps: Vec::with_capacity(holes.len()),
             preserved_text: vec![String::new(); holes.len() + 1],
             preserved_frames: preserved.clone(),
@@ -1161,6 +1523,9 @@ impl StoppedLiveCoverage {
                 end,
                 leading_guard: start > 0,
                 trailing_guard: end < summary.frames,
+                receipt_reconciled: false,
+                left_receipt: Vec::new(),
+                right_receipt: Vec::new(),
             });
         }
         plan.total_gap_frames = total_gap_frames;
@@ -1187,15 +1552,10 @@ impl StoppedLiveCoverage {
             diagnostics.rejection = ProofRejection::Coverage;
             return Ok(None);
         }
-        plan.windowed_repair = plan.gaps.iter().any(|gap| {
-            let frames = gap.end - gap.start;
-            let normalized =
-                (u128::from(frames) * 16_000).div_ceil(u128::from(rate));
-            normalized > u128::from(TIMED_OWNED_FRAME_LIMIT)
-                || frames
-                    .checked_mul(u64::from(format.channels))
-                    .is_none_or(|samples| samples > MAX_DIRECT_REPAIR_SAMPLES)
-        });
+        plan.windowed_repair = plan
+            .gaps
+            .iter()
+            .any(|gap| gap_needs_windows(gap.end - gap.start, format.channels, rate));
         let prefix_text = plan.preserved_text[0].clone();
         let mut suffix_text = String::new();
         for text in &plan.preserved_text[1..] {
@@ -1227,6 +1587,246 @@ impl StoppedLiveCoverage {
             plan: Some(plan),
         }))
     }
+
+    fn verified_window_receipts(
+        &self,
+        take: &mut Recovered,
+        diagnostics: &mut ProofDiagnostics,
+    ) -> io::Result<Option<VerifiedLive>> {
+        let summary = take.summary();
+        if !self.timestamp_owned {
+            diagnostics.rejection = ProofRejection::UnsupportedTiming;
+            return Ok(None);
+        }
+        if summary.state != State::Completed
+            || summary.tail != Tail::Clean
+            || summary.frames != self.frames
+            || summary.segments != self.segments
+            || self.segments == 0
+            || self.frames == 0
+        {
+            diagnostics.rejection = ProofRejection::JournalMismatch;
+            return Ok(None);
+        }
+        if self.window_receipts.len() as u64 != self.segments {
+            diagnostics.rejection = ProofRejection::JournalMismatch;
+            return Ok(None);
+        }
+        let format = summary.format;
+        let rate = u64::from(format.sample_rate);
+        if rate == 0 || format.channels == 0 {
+            diagnostics.rejection = ProofRejection::UnsupportedTiming;
+            return Ok(None);
+        }
+        let frame_bytes = u64::from(format.channels) * 2;
+        let mut audio_end = 0u64;
+        let mut segment_count = 0u64;
+        let mut segments = Vec::<(u64, u64, String)>::new();
+        let mut invalid = false;
+        take.visit(|record| {
+            match record {
+                Record::Pcm(bytes) => {
+                    if !bytes.len().is_multiple_of(frame_bytes as usize) {
+                        invalid = true;
+                    } else {
+                        audio_end += bytes.len() as u64 / frame_bytes;
+                    }
+                }
+                Record::Segment {
+                    start_frame,
+                    end_frame,
+                    text,
+                } => {
+                    segment_count += 1;
+                    if start_frame >= end_frame
+                        || end_frame > summary.frames
+                        || segments
+                            .last()
+                            .is_some_and(|&(_, prior_end, _)| start_frame < prior_end)
+                    {
+                        invalid = true;
+                    } else {
+                        segments.push((start_frame, end_frame, text.to_owned()));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        if invalid
+            || audio_end != summary.frames
+            || segment_count != self.segments
+            || segments.len() != self.window_receipts.len()
+        {
+            diagnostics.rejection = ProofRejection::JournalMismatch;
+            return Ok(None);
+        }
+        for ((start, end, _), receipt) in segments.iter().zip(&self.window_receipts) {
+            if *start != receipt.start_frame || *end != receipt.end_frame {
+                diagnostics.rejection = ProofRejection::JournalMismatch;
+                return Ok(None);
+            }
+        }
+        // Consecutive committed segment runs are verified chunks; every
+        // remaining hole is a bounded local decode span.
+        let mut runs = Vec::<(u64, u64, String)>::new();
+        for (start, end, text) in &segments {
+            if let Some(last) = runs.last_mut()
+                && last.1 == *start
+            {
+                last.1 = *end;
+                push_segment_text(&mut last.2, text);
+            } else {
+                let mut run_text = String::new();
+                push_segment_text(&mut run_text, text);
+                runs.push((*start, *end, run_text));
+            }
+        }
+        if runs.len() == 1 && runs[0].0 == 0 && runs[0].1 == summary.frames {
+            let combined = &runs[0].2;
+            if combined.trim().is_empty() {
+                diagnostics.rejection = ProofRejection::Coverage;
+                return Ok(None);
+            }
+            diagnostics.rejection = ProofRejection::None;
+            diagnostics.gap_count = 0;
+            diagnostics.gap_frames = 0;
+            diagnostics.gap_samples = 0;
+            return Ok(Some(VerifiedLive {
+                text: combined.clone(),
+                tail: Vec::new(),
+                suffix_text: String::new(),
+                tail_frames: 0,
+                suffix_frames: 0,
+                channels: format.channels,
+                leading_guard: false,
+                trailing_guard: false,
+                windowed_repair: false,
+                plan: None,
+            }));
+        }
+        let mut holes = Vec::<(u64, u64)>::new();
+        let mut cursor = 0u64;
+        for &(start, end, _) in &runs {
+            if cursor < start {
+                holes.push((cursor, start));
+            }
+            cursor = end;
+        }
+        if cursor < summary.frames {
+            holes.push((cursor, summary.frames));
+        }
+        if holes.is_empty() || holes.iter().any(|&(start, end)| start >= end) {
+            diagnostics.rejection = ProofRejection::Coverage;
+            return Ok(None);
+        }
+        let mut plan = RepairPlan {
+            frames: summary.frames,
+            gaps: Vec::with_capacity(holes.len()),
+            preserved_text: vec![String::new(); holes.len() + 1],
+            preserved_frames: runs.iter().map(|&(start, end, _)| (start, end)).collect(),
+            total_gap_frames: 0,
+            total_gap_samples: 0,
+            windowed_repair: false,
+        };
+        for (index, &(start, end)) in holes.iter().enumerate() {
+            let frames = end - start;
+            let Some(samples) = frames.checked_mul(u64::from(format.channels)) else {
+                diagnostics.rejection = ProofRejection::Coverage;
+                return Ok(None);
+            };
+            let Some(next_frames) = plan.total_gap_frames.checked_add(frames) else {
+                diagnostics.rejection = ProofRejection::Coverage;
+                return Ok(None);
+            };
+            let Some(next_samples) = plan.total_gap_samples.checked_add(samples) else {
+                diagnostics.rejection = ProofRejection::Coverage;
+                return Ok(None);
+            };
+            plan.total_gap_frames = next_frames;
+            plan.total_gap_samples = next_samples;
+            let left_receipt = if start > 0 {
+                segments
+                    .iter()
+                    .zip(&self.window_receipts)
+                    .rev()
+                    .find(|((_, e, _), _)| *e == start)
+                    .map(|(_, receipt)| receipt.last_words.clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let right_receipt = if end < summary.frames {
+                segments
+                    .iter()
+                    .zip(&self.window_receipts)
+                    .find(|((s, _, _), _)| *s == end)
+                    .map(|(_, receipt)| receipt.first_words.clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            plan.gaps.push(RepairGap {
+                start,
+                end,
+                leading_guard: start > 0,
+                trailing_guard: end < summary.frames,
+                receipt_reconciled: true,
+                left_receipt,
+                right_receipt,
+            });
+            let _ = index;
+        }
+        for &(start, _, ref text) in &runs {
+            let slot = holes.partition_point(|&(_, gap_end)| gap_end <= start);
+            push_segment_text(&mut plan.preserved_text[slot], text);
+        }
+        if plan.preserved_text.iter().all(|text| text.trim().is_empty()) {
+            diagnostics.rejection = ProofRejection::Coverage;
+            return Ok(None);
+        }
+        plan.windowed_repair = plan
+            .gaps
+            .iter()
+            .any(|gap| gap_needs_windows(gap.end - gap.start, format.channels, rate));
+        let prefix_text = plan.preserved_text[0].clone();
+        let mut suffix_text = String::new();
+        for text in &plan.preserved_text[1..] {
+            push_segment_text(&mut suffix_text, text);
+        }
+        let prefix_frames = runs
+            .first()
+            .filter(|&&(start, _, _)| start == 0)
+            .map_or(0, |&(start, end, _)| end - start);
+        let total_preserved_frames: u64 = runs.iter().map(|&(start, end, _)| end - start).sum();
+        let suffix_frames = total_preserved_frames.saturating_sub(prefix_frames);
+        diagnostics.rejection = ProofRejection::None;
+        diagnostics.gap_count = u32::try_from(plan.gaps.len()).unwrap_or(u32::MAX);
+        diagnostics.gap_frames = plan.total_gap_frames;
+        diagnostics.gap_samples = plan.total_gap_samples;
+        let leading_guard = plan.gaps.first().is_some_and(|gap| gap.leading_guard);
+        let trailing_guard = plan.gaps.last().is_some_and(|gap| gap.trailing_guard);
+        let windowed_repair = plan.windowed_repair;
+        Ok(Some(VerifiedLive {
+            text: prefix_text,
+            tail: Vec::new(),
+            suffix_text,
+            tail_frames: plan.total_gap_frames,
+            suffix_frames,
+            channels: format.channels,
+            leading_guard,
+            trailing_guard,
+            windowed_repair,
+            plan: Some(plan),
+        }))
+    }
+}
+
+fn gap_needs_windows(frames: u64, channels: u16, rate: u64) -> bool {
+    let normalized = (u128::from(frames) * 16_000).div_ceil(u128::from(rate));
+    normalized > u128::from(TIMED_OWNED_FRAME_LIMIT)
+        || frames
+            .checked_mul(u64::from(channels))
+            .is_none_or(|samples| samples > MAX_DIRECT_REPAIR_SAMPLES)
 }
 
 fn push_segment_text(target: &mut String, text: &str) {

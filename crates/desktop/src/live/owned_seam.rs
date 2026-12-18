@@ -1,7 +1,12 @@
 use super::LiveSegment;
+use super::final_decode::{
+    BoundaryWord, WindowCommitReceipt, WindowCommitValidation,
+};
 use crate::live_speakers::{SpeakerWord, speaker_words};
 use local_asr::TimedWord;
 use std::ops::Range;
+
+const MAX_RECEIPT_BOUNDARY_WORDS: usize = 32;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(super) enum JoinConflictCause {
@@ -35,6 +40,25 @@ pub(super) struct WindowText {
     first: u64,
     start: usize,
     words: Vec<TimedWord>,
+}
+
+impl Clone for WindowText {
+    fn clone(&self) -> Self {
+        Self {
+            owned: self.owned.clone(),
+            first: self.first,
+            start: self.start,
+            words: self
+                .words
+                .iter()
+                .map(|word| TimedWord {
+                    start_frame: word.start_frame,
+                    end_frame: word.end_frame,
+                    text: word.text.clone(),
+                })
+                .collect(),
+        }
+    }
 }
 
 impl WindowText {
@@ -100,6 +124,35 @@ impl WindowText {
 
     /// Cut once at a jointly recognized word in the overlap, rather than applying two independent timestamp thresholds.
     pub(super) fn join(self, next: &mut Self, rate: u32, words: Option<&mut Vec<SpeakerWord>>) -> Result<LiveSegment, JoinConflict> {
+        self.join_inner(next, rate, words)
+            .map(|(segment, _, _)| segment)
+    }
+
+    pub(super) fn join_sealed(
+        self,
+        next: &mut Self,
+        rate: u32,
+        words: Option<&mut Vec<SpeakerWord>>,
+    ) -> Result<(LiveSegment, WindowCommitReceipt), JoinConflict> {
+        self.join_inner(next, rate, words)
+            .map(|(segment, receipt, _)| (segment, receipt))
+    }
+
+    pub(super) fn join_collect(
+        self,
+        next: &mut Self,
+        rate: u32,
+    ) -> Result<(LiveSegment, Vec<BoundaryWord>), JoinConflict> {
+        self.join_inner(next, rate, None)
+            .map(|(segment, _, words)| (segment, words))
+    }
+
+    fn join_inner(
+        self,
+        next: &mut Self,
+        rate: u32,
+        words: Option<&mut Vec<SpeakerWord>>,
+    ) -> Result<(LiveSegment, WindowCommitReceipt, Vec<BoundaryWord>), JoinConflict> {
         let seam = self.owned.end;
         let jitter = u64::from(rate) * 3 / 10;
         let radius = u64::from(rate) / 2;
@@ -153,12 +206,12 @@ impl WindowText {
                 }
             }
         }
-        let i = if let Some((_, i, j)) = best {
+        let (i, validation) = if let Some((_, i, j)) = best {
             next.start = j;
-            i
+            (i, WindowCommitValidation::SharedWordJoin)
         } else if near_left.is_empty() && near_right.is_empty() {
             next.start = next.before_end(seam);
-            self.before_end(seam)
+            (self.before_end(seam), WindowCommitValidation::BoundaryFallback)
         } else {
             let cause = if ambiguous_repeat && near_left == near_right {
                 JoinConflictCause::AmbiguousRepeat
@@ -167,7 +220,7 @@ impl WindowText {
             };
             return Err(JoinConflict(cause));
         };
-        Ok(self.commit(i, rate, words))
+        Ok(self.commit_parts(i, rate, words, validation))
     }
 
     /// The end of this window's owned range, exposed to the scheduler for the
@@ -190,7 +243,29 @@ impl WindowText {
 
     pub(super) fn finish(self, rate: u32, words: Option<&mut Vec<SpeakerWord>>) -> LiveSegment {
         let end = self.before_end(self.owned.end);
-        self.commit(end, rate, words)
+        self.commit_parts(end, rate, words, WindowCommitValidation::FinalTail)
+            .0
+    }
+
+    pub(super) fn finish_sealed(
+        self,
+        rate: u32,
+        words: Option<&mut Vec<SpeakerWord>>,
+        validation: WindowCommitValidation,
+    ) -> (LiveSegment, WindowCommitReceipt) {
+        let end = self.before_end(self.owned.end);
+        let (segment, receipt, _) = self.commit_parts(end, rate, words, validation);
+        (segment, receipt)
+    }
+
+    pub(super) fn finish_collect(
+        self,
+        rate: u32,
+    ) -> (LiveSegment, Vec<BoundaryWord>) {
+        let end = self.before_end(self.owned.end);
+        let (segment, _, words) =
+            self.commit_parts(end, rate, None, WindowCommitValidation::FinalTail);
+        (segment, words)
     }
 
     pub(super) fn draft(&self) -> Option<LiveSegment> {
@@ -216,20 +291,68 @@ impl WindowText {
         text.trim().to_owned()
     }
 
-    fn commit(self, end: usize, rate: u32, output: Option<&mut Vec<SpeakerWord>>) -> LiveSegment {
-        let text = self.text(end);
+    fn commit_parts(
+        self,
+        end: usize,
+        rate: u32,
+        output: Option<&mut Vec<SpeakerWord>>,
+        validation: WindowCommitValidation,
+    ) -> (LiveSegment, WindowCommitReceipt, Vec<BoundaryWord>) {
+        let end = end.max(self.start).min(self.words.len());
+        let committed = &self.words[self.start..end];
+        let raw: String = committed
+            .iter()
+            .map(|word| word.text.as_str())
+            .collect();
+        let text = raw.trim().to_owned();
+        let all_words: Vec<BoundaryWord> = committed
+            .iter()
+            .map(|word| BoundaryWord {
+                start_frame: self.first + u64::from(word.start_frame),
+                end_frame: word
+                    .end_frame
+                    .map(|end| self.first + u64::from(end)),
+                text: word.text.trim().to_owned(),
+            })
+            .collect();
         if let Some(output) = output
             && !text.is_empty()
         {
-            let end = end.max(self.start);
-            let limit = if end < self.words.len() { self.at(end) } else { self.owned.end };
-            *output = speaker_words(&self.words[self.start..end], self.first, limit, rate);
+            let limit = if end < self.words.len() {
+                self.at(end)
+            } else {
+                self.owned.end
+            };
+            *output = speaker_words(committed, self.first, limit, rate);
         }
-        LiveSegment {
+        let first_words = all_words
+            .iter()
+            .take(MAX_RECEIPT_BOUNDARY_WORDS)
+            .cloned()
+            .collect();
+        let last_words = all_words
+            .iter()
+            .rev()
+            .take(MAX_RECEIPT_BOUNDARY_WORDS)
+            .rev()
+            .cloned()
+            .collect();
+        let receipt = WindowCommitReceipt {
             start_frame: self.owned.start,
             end_frame: self.owned.end,
-            text: if text.is_empty() { " ".into() } else { text },
-        }
+            validation,
+            first_words,
+            last_words,
+        };
+        (
+            LiveSegment {
+                start_frame: self.owned.start,
+                end_frame: self.owned.end,
+                text: if text.is_empty() { " ".into() } else { text },
+            },
+            receipt,
+            all_words,
+        )
     }
 }
 

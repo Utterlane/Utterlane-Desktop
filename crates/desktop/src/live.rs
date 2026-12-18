@@ -86,6 +86,14 @@ struct SafeSeams {
     overflow: bool,
 }
 
+const MAX_WINDOW_RECEIPTS: usize = 4096;
+
+#[derive(Debug, Default)]
+struct ReceiptLedger {
+    receipts: Vec<final_decode::WindowCommitReceipt>,
+    overflow: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct LiveMonitor(Arc<MonitorState>);
 
@@ -117,6 +125,8 @@ struct MonitorState {
     join_diagnostics: Mutex<crate::finalization::LiveJoinDiagnostics>,
     /// Set when the timed worker could not supply trusted timestamps.
     timing_unavailable: AtomicBool,
+    /// Forward per-window commit contracts, bounded in count.
+    window_receipts: Mutex<ReceiptLedger>,
 }
 
 impl LiveMonitor {
@@ -146,6 +156,7 @@ impl LiveMonitor {
             timed_inputs: Mutex::new(None),
             join_diagnostics: Mutex::new(crate::finalization::LiveJoinDiagnostics::default()),
             timing_unavailable: AtomicBool::new(false),
+            window_receipts: Mutex::new(ReceiptLedger::default()),
             draft_seconds_per_frame: Mutex::new(None),
             status: Mutex::new(LiveStatus {
                 phase: LivePhase::Preparing,
@@ -305,6 +316,31 @@ impl LiveMonitor {
         self.0.timing_unavailable.store(true, Ordering::Relaxed);
     }
 
+    fn record_window_receipt(&self, receipt: final_decode::WindowCommitReceipt) {
+        let mut ledger = self
+            .0
+            .window_receipts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if ledger.overflow {
+            return;
+        }
+        if ledger.receipts.len() == MAX_WINDOW_RECEIPTS {
+            ledger.overflow = true;
+            return;
+        }
+        ledger.receipts.push(receipt);
+    }
+
+    fn window_receipts(&self) -> Option<Vec<final_decode::WindowCommitReceipt>> {
+        let ledger = self
+            .0
+            .window_receipts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (!ledger.overflow).then(|| ledger.receipts.clone())
+    }
+
     fn record_safe_seam(&self, frame: u64) -> bool {
         let mut seams = self.0.safe_seams.lock().unwrap_or_else(|e| e.into_inner());
         if seams.overflow || frame == 0 || seams.frames.last().is_some_and(|last| frame <= *last) {
@@ -337,16 +373,29 @@ impl LiveMonitor {
             return None;
         }
         if self.0.timestamp_owned.load(Ordering::Relaxed) {
+            // Sealed per-window commit receipts are reusable outside any local
+            // unresolved span, even after a join conflict or skipped gap.
+            if let Some(receipts) = self.window_receipts()
+                && !receipts.is_empty()
+                && let Some(reusable) = receipts.iter().try_fold(0u64, |total, receipt| {
+                    receipt
+                        .end_frame
+                        .checked_sub(receipt.start_frame)
+                        .and_then(|frames| total.checked_add(frames))
+                })
+                && reusable > 0
+                && reusable <= total
+            {
+                return Some(reusable);
+            }
             let unsafe_join = self.0.unsafe_join.load(Ordering::Relaxed);
             let no_gaps = status.skipped_frames == 0 && !unsafe_join;
             if no_gaps && completed == total {
                 return Some(completed);
             }
-            // A partial or sparse timed take is reusable only up to a proven
-            // independently quiet boundary; covered-frame sums across skipped
-            // gaps or a disputed join are not a reusable prefix. Post-repair
-            // proof validation may still reuse more later, but the estimate must
-            // not promise work that the ordinary proof cannot yet accept.
+            // Without receipts, a partial or sparse timed take is reusable only
+            // up to a proven independently quiet boundary; covered-frame sums
+            // across skipped gaps or a disputed join are not a reusable prefix.
             let safe = self.0.quiet_prefix.load(Ordering::Relaxed);
             return (safe > 0 && safe <= completed).then_some(safe);
         }

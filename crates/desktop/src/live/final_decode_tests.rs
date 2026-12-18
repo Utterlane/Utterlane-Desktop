@@ -73,6 +73,7 @@ fn final_decode_requires_ordered_commits_and_checks_the_real_stereo_tail() {
             seam_repair: false,
             safe_seams: Vec::new(),
             timed_inputs: None,
+            window_receipts: Vec::new(),
         };
         let verified = proof.verified_live(&mut take).unwrap();
         assert_eq!(verified.as_ref().map(|value| value.text.as_str()), expected, "{id}");
@@ -563,6 +564,7 @@ fn repair_proof(
         seam_repair: true,
         safe_seams,
         timed_inputs: None,
+        window_receipts: Vec::new(),
     }
 }
 
@@ -1078,6 +1080,108 @@ fn multiple_disjoint_gaps_plan_reuse_in_order() {
         assert!(full.starts_with(text), "published unverified text: {text:?}");
     }
     assert_eq!(published.last().map(String::as_str), Some(full));
+}
+
+#[test]
+fn long_multi_gap_recording_decodes_only_local_spans_and_rejects_mismatched_receipts() {
+    const RATE: u32 = 100;
+    const TOTAL: u64 = 310_000; // 3100 s > 5 min
+    let root = tempfile::tempdir().unwrap();
+    let selection = test_selection(root.path());
+    let format = PcmFormat { sample_rate: RATE, channels: 1 };
+    let source: Vec<i16> = (0..TOTAL)
+        .map(|frame| i16::try_from(1000 + frame / 32).unwrap())
+        .collect();
+    seal_take(
+        root.path(),
+        "long-receipts",
+        format,
+        &source,
+        &[
+            (0, 20_000, "prefix"),
+            (30_000, 60_000, "middle"),
+            (80_000, 250_000, "later"),
+            (270_000, TOTAL, "suffix"),
+        ],
+    );
+    let store = Store::open(root.path()).unwrap();
+    let mut take = store.recover("long-receipts").unwrap();
+    let receipts: Vec<WindowCommitReceipt> = [
+        (0, 20_000),
+        (30_000, 60_000),
+        (80_000, 250_000),
+        (270_000, TOTAL),
+    ]
+    .into_iter()
+    .map(|(start_frame, end_frame)| WindowCommitReceipt {
+        start_frame,
+        end_frame,
+        validation: WindowCommitValidation::SharedWordJoin,
+        first_words: Vec::new(),
+        last_words: Vec::new(),
+    })
+    .collect();
+    let proof = StoppedLiveCoverage {
+        take_id: "long-receipts".into(),
+        selection: selection.clone(),
+        version: ImportVersion::capture(root.path(), "long-receipts").unwrap(),
+        parts: part_stamps(root.path(), "long-receipts").unwrap(),
+        frames: TOTAL,
+        segments: 4,
+        decoded_end: 0,
+        checked_joins: false,
+        quiet_join_ms: DEFAULT_QUIET_JOIN_MS,
+        timestamp_owned: true,
+        independent_timed_boundary: true,
+        seam_repair: true,
+        safe_seams: Vec::new(),
+        timed_inputs: None,
+        window_receipts: receipts.clone(),
+    };
+    let (verified, diagnostics) = proof.verify_live_detailed(&mut take);
+    let verified = verified.unwrap().expect("receipts cover the long take outside three gaps");
+    assert_eq!(diagnostics.gap_count, 3);
+    assert_eq!(diagnostics.gap_frames, 10_000 + 20_000 + 20_000);
+    assert!(verified.tail.is_empty());
+    let mut min_source_first = u64::MAX;
+    let mut max_input_frames = 0u64;
+    let mut decoded_owned_frames = 0u64;
+    let mut published = Vec::new();
+    let tail = verified
+        .decode_repair_streaming(
+            &mut take,
+            RATE,
+            &local_asr::Cancellation::default(),
+            |pcm, window| {
+                let first = u64::from((pcm[0] - 1000) as u16) * 32;
+                min_source_first = min_source_first.min(first);
+                max_input_frames = max_input_frames.max(window.input_frames);
+                decoded_owned_frames = decoded_owned_frames
+                    .max(decoded_owned_frames.saturating_add(window.owned_end - window.owned_start));
+                Ok(Some(Vec::new()))
+            },
+            |text| published.push(text.to_owned()),
+        )
+        .unwrap();
+    assert_eq!(tail, "middle later suffix");
+    assert_eq!(
+        decoded_owned_frames,
+        10_000 + 20_000 + 20_000,
+        "only local gap spans are decoded"
+    );
+    assert!(
+        min_source_first > 15_000,
+        "long multi-gap repair must never restart at frame 0; first decode began near {min_source_first}"
+    );
+    assert!(max_input_frames <= 1_048_576);
+    assert_eq!(published.last().map(String::as_str), Some("prefix middle later suffix"));
+
+    let mut mismatched = proof;
+    mismatched.window_receipts[1].start_frame += 1;
+    let mut take = store.recover("long-receipts").unwrap();
+    let (verified, diagnostics) = mismatched.verify_live_detailed(&mut take);
+    assert!(verified.unwrap().is_none());
+    assert_eq!(diagnostics.rejection, ProofRejection::JournalMismatch);
 }
 
 #[test]

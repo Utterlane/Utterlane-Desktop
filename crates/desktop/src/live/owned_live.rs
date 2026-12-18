@@ -1,5 +1,6 @@
 use super::{
     DEFAULT_QUIET_JOIN_MS, Live, LiveMonitor, LivePhase, LiveSegment, QUIET_PEAK, WORDLESS_WINDOW,
+    final_decode::WindowCommitValidation,
     owned_seam::{JoinConflict, WindowText},
     owned_windows::OwnedWindows, preprocessing::Preprocessing,
 };
@@ -402,15 +403,30 @@ fn recognize_windows(
             let independently_quiet = rejection.is_none();
             let mut words = Vec::new();
             monitor.record_join_attempt();
-            let segment = match prior.join(&mut next, format.sample_rate, Some(&mut words)) {
-                Ok(segment) => segment,
+            let conflict_prior = prior.clone();
+            let (segment, receipt) = match prior.join_sealed(
+                &mut next,
+                format.sample_rate,
+                Some(&mut words),
+            ) {
+                Ok(pair) => pair,
                 Err(JoinConflict(cause)) => {
-                    // Keep the strict verdict, but do not fail capture or the take.
-                    // No word from either hypothesis becomes accepted: the frontier
-                    // stays where it was, the uncommitted span is reported skipped,
-                    // and a later window supplies replaceable drafts and commits.
+                    // Commit the already left-validated prior window, keep only
+                    // the conflicting next window's owned span locally unresolved,
+                    // and continue instead of setting a sticky take-wide veto.
                     monitor.record_join_conflict(cause);
-                    monitor.0.unsafe_join.store(true, Ordering::Relaxed);
+                    let mut conflict_words = Vec::new();
+                    let (segment, receipt) = conflict_prior.finish_sealed(
+                        format.sample_rate,
+                        Some(&mut conflict_words),
+                        WindowCommitValidation::ConflictRecovery,
+                    );
+                    let boundary = segment.end_frame;
+                    commit(segment)?;
+                    monitor.record_window_receipt(receipt);
+                    frontier = boundary;
+                    send_words(&speakers, conflict_words, boundary);
+                    checkpointed = true;
                     if frontier < next.owned_end() {
                         monitor.skip(
                             frontier,
@@ -430,6 +446,7 @@ fn recognize_windows(
             };
             let boundary = segment.end_frame;
             commit(segment)?;
+            monitor.record_window_receipt(receipt);
             frontier = boundary;
             if independently_quiet {
                 // The worker has sent this checkpoint. Stop also requires the writer to have committed it and the sealed source to prove the same boundary.
@@ -458,9 +475,14 @@ fn recognize_windows(
     pass?;
     if let Some(last) = previous {
         let mut words = Vec::new();
-        let segment = last.finish(format.sample_rate, Some(&mut words));
+        let (segment, receipt) = last.finish_sealed(
+            format.sample_rate,
+            Some(&mut words),
+            WindowCommitValidation::FinalTail,
+        );
         let boundary = segment.end_frame;
         commit(segment)?;
+        monitor.record_window_receipt(receipt);
         send_words(&speakers, words, boundary);
     }
     Ok(true)
@@ -1043,7 +1065,15 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(committed.is_empty(), "a disputed boundary must not publish guessed text");
+        assert_eq!(
+            committed.len(),
+            1,
+            "the already left-validated prior window commits instead of a take-wide veto"
+        );
+        assert_eq!(
+            (committed[0].start_frame, committed[0].end_frame, committed[0].text.as_str()),
+            (0, 500, "early left")
+        );
         let diagnostic = monitor.diagnostics();
         assert_eq!(diagnostic.join_attempts, 1);
         assert_eq!(diagnostic.join_conflicts, 1);
@@ -1120,9 +1150,13 @@ mod tests {
         assert_eq!(calls, [425, 1200, 275]);
         let context = monitor.speech_context(true);
         assert!(context.had_live_result);
-        assert!(context.unsafe_join, "the later Stop proof must still report the unsafe join");
-        assert_eq!(monitor.state().committed_frames, 325);
-        assert_eq!(monitor.state().skipped_frames, 1175);
+        assert!(
+            !context.unsafe_join,
+            "a local join conflict must not become a sticky take-wide veto"
+        );
+        assert_eq!(context.join_diagnostics.join_conflicts, 1);
+        assert_eq!(monitor.state().committed_frames, 1325);
+        assert_eq!(monitor.state().skipped_frames, 175);
         drop(live);
         recorder.finish().unwrap();
         let mut recovered = store.recover("safe-prefix").unwrap();
@@ -1139,7 +1173,7 @@ mod tests {
         ).expect("the later disputed join must not invalidate an independently verified earlier boundary");
         assert!(coverage.is_timed_prefix());
         let retained = coverage.verified_live(&mut recovered).unwrap().unwrap();
-        assert_eq!(retained.text, "alpha before");
+        assert_eq!(retained.text, "alpha before after");
         assert!(retained.tail.is_empty());
         let mut submitted = 0;
         let tail = retained
@@ -1148,20 +1182,20 @@ mod tests {
                 format.sample_rate,
                 &Cancellation::default(),
                 |pcm, window| {
-                    assert_eq!(pcm, &source[325..]);
-                    assert_eq!((window.first_frame, window.owned_start, window.owned_end), (0, 0, 1175));
+                    assert_eq!(pcm, &source[1225..]);
+                    assert_eq!((window.first_frame, window.owned_start, window.owned_end, window.input_frames), (0, 0, 175, 275));
                     submitted = pcm.len();
-                    let suffix = words.iter().filter(|(at, _, _)| *at >= 325).map(|&(at, until, word)| TimedWord {
-                        start_frame: at - 325,
-                        end_frame: Some(until - 325),
+                    let suffix = words.iter().filter(|(at, _, _)| *at >= 1325).map(|&(at, until, word)| TimedWord {
+                        start_frame: at - 1225,
+                        end_frame: Some(until - 1225),
                         text: word.into(),
                     }).collect::<Vec<_>>();
                     let with_source_clock = super::super::final_stream::offset_words(
                         suffix.iter().map(|word| TimedWord {
                             start_frame: word.start_frame, end_frame: word.end_frame, text: word.text.clone(),
-                        }).collect(), "after bridge last", 325..1500, 100, true,
+                        }).collect(), "bridge last", 1225..1500, 100, true,
                     ).unwrap();
-                    assert_eq!(with_source_clock, reference[2..]);
+                    assert_eq!(with_source_clock, reference[3..]);
                     Ok(Some(suffix))
                 },
                 |_| {},
@@ -1180,7 +1214,7 @@ mod tests {
         );
         let result = format!("{} {}", retained.text, tail.trim());
         assert_eq!(result, "alpha before after bridge last");
-        assert_eq!(submitted, 1175);
+        assert_eq!(submitted, 275);
         eprintln!("synthetic final decoder input: {} frames before, {submitted} after; result: {result}", source.len());
     }
 }
