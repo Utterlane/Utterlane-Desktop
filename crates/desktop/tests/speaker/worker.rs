@@ -528,3 +528,268 @@ fn speaker_worker_only_enriches_its_published_raw_words_and_preserves_both_input
     assert_eq!(reopened.speaker_labels(&timed_job.id, &plain).unwrap(), Some(labels));
     assert_eq!(reopened.result(&timed_job.id).unwrap(), Some(plain));
 }
+
+fn segmented_words(raw: &str, starts: &[u64]) -> Vec<SegmentedSpeakerWord> {
+    let pieces: Vec<_> = raw.split_whitespace().collect();
+    assert_eq!(pieces.len(), starts.len(), "timeline fixture words");
+    pieces
+        .into_iter()
+        .zip(starts)
+        .enumerate()
+        .map(|(index, (text, &start_ms))| SegmentedSpeakerWord {
+            start_ms,
+            text: if index == 0 {
+                text.to_owned()
+            } else {
+                format!(" {text}")
+            },
+        })
+        .collect()
+}
+
+fn segmented_session(
+    origin_ms: u64,
+    end_ms: u64,
+    spans: Vec<SpeakerSegment>,
+) -> SegmentedSpeakerSession {
+    SegmentedSpeakerSession {
+        origin_ms,
+        end_ms: Some(end_ms),
+        spans,
+    }
+}
+
+#[test]
+fn segmented_live_labels_never_retroactively_label_earlier_or_unlabelled_words() {
+    let raw = "earlier words hello middle later trailing";
+    let timeline = segmented_words(raw, &[100, 500, 10_000, 20_000, 42_000, 50_000]);
+    let session_one = vec![SpeakerSegment {
+        start_ms: 10_000,
+        end_ms: 10_500,
+        speaker: Some(1),
+        text: "hello".into(),
+    }];
+    let session_two = vec![SpeakerSegment {
+        start_ms: 42_000,
+        end_ms: 43_000,
+        speaker: Some(2),
+        text: "later".into(),
+    }];
+    let segments = merge_segmented_speaker_spans(
+        raw,
+        vec![
+            segmented_session(0, 20_000, session_one.clone()),
+            segmented_session(40_000, 60_000, session_two.clone()),
+        ],
+        Some(60_000),
+        &timeline,
+    )
+    .unwrap();
+    let summary: Vec<_> = segments
+        .iter()
+        .map(|segment| (segment.speaker, segment.text.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (None, "earlier words"),
+            (Some(1), "hello"),
+            (None, "middle"),
+            (Some(2), "later"),
+            (None, "trailing"),
+        ]
+    );
+    // The first labelled span starts only at the switch instant; earlier text is a gap.
+    assert!(segments[0].start_ms == 0 && segments[0].end_ms <= 10_000);
+    assert_eq!(segments.iter().filter(|s| s.speaker.is_some()).count(), 2);
+    // Monotonic timestamps and exact plain-text reconstruction are required by the receipt.
+    for pair in segments.windows(2) {
+        assert!(pair[0].start_ms <= pair[1].start_ms);
+    }
+    let receipt = SpeakerReceipt::from_segments("take-segmented", &segments);
+    assert_eq!(
+        receipt.restore("take-segmented", raw).unwrap(),
+        segments
+    );
+    // A session whose words do not match the retained plain text is dropped
+    // rather than guessing or reassigning earlier words.
+    let unrelated = "unrelated transcript";
+    assert!(
+        merge_segmented_speaker_spans(
+            unrelated,
+            vec![segmented_session(0, 20_000, session_one)],
+            None,
+            &segmented_words(unrelated, &[100, 500])
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
+fn segmented_merge_anchors_repeated_phrases_and_divergence_to_session_intervals() {
+    let span = |text: &str, speaker: u8, start_ms: u64, end_ms: u64| SpeakerSegment {
+        start_ms,
+        end_ms,
+        speaker: Some(speaker),
+        text: text.into(),
+    };
+    let raw = "first hello gap hello last";
+    let timeline = segmented_words(raw, &[100, 1_000, 2_000, 6_000, 7_000]);
+    let segments = merge_segmented_speaker_spans(
+        raw,
+        vec![
+            segmented_session(500, 1_500, vec![span("hello", 1, 1_000, 1_400)]),
+            segmented_session(5_500, 6_500, vec![span("hello", 2, 6_000, 6_400)]),
+        ],
+        Some(8_000),
+        &timeline,
+    )
+    .unwrap();
+    assert_eq!(
+        segments
+            .iter()
+            .filter_map(|segment| segment.speaker.map(|speaker| (speaker, segment.text.as_str())))
+            .collect::<Vec<_>>(),
+        vec![(1, "hello"), (2, "hello")]
+    );
+    // A unique word outside the session's time interval cannot be claimed.
+    let outside = merge_segmented_speaker_spans(
+        raw,
+        vec![segmented_session(5_000, 6_000, vec![span("first", 1, 5_000, 5_100)])],
+        Some(8_000),
+        &timeline,
+    )
+    .unwrap();
+    assert!(outside.is_empty());
+    // When final words place the phrase outside the live session's interval,
+    // the session is dropped rather than matched by text alone.
+    let diverged = merge_segmented_speaker_spans(
+        "hello final",
+        vec![segmented_session(0, 1_000, vec![span("hello", 1, 100, 400)])],
+        Some(6_000),
+        &segmented_words("hello final", &[5_000, 5_500]),
+    )
+    .unwrap();
+    assert!(diverged.is_empty());
+    // A transcript clock that does not reconstruct the retained text cannot
+    // authorize any alignment.
+    let unverified = merge_segmented_speaker_spans(
+        raw,
+        vec![segmented_session(500, 1_500, vec![span("hello", 1, 1_000, 1_400)])],
+        Some(8_000),
+        &segmented_words("first hello gap", &[100, 1_000, 2_000]),
+    )
+    .unwrap();
+    assert!(unverified.is_empty());
+}
+
+#[test]
+fn segmented_merge_drops_ambiguous_repeats_and_substring_matches() {
+    let span = |text: &str, speaker: u8, start_ms: u64, end_ms: u64| SpeakerSegment {
+        start_ms,
+        end_ms,
+        speaker: Some(speaker),
+        text: text.into(),
+    };
+    // A repeated word within one session interval cannot be assigned by guessing.
+    let ambiguous = merge_segmented_speaker_spans(
+        "hello hello",
+        vec![segmented_session(0, 3_000, vec![span("hello", 1, 1_000, 1_400)])],
+        Some(3_000),
+        &segmented_words("hello hello", &[1_000, 2_000]),
+    )
+    .unwrap();
+    assert!(ambiguous.iter().all(|segment| segment.speaker.is_none()));
+    // A substring inside a longer word is not a valid transcript match.
+    let substring = merge_segmented_speaker_spans(
+        "theater",
+        vec![segmented_session(0, 1_000, vec![span("the", 1, 200, 400)])],
+        Some(1_000),
+        &segmented_words("theater", &[200]),
+    )
+    .unwrap();
+    assert!(substring.is_empty());
+    // An affected session is dropped without discarding a valid earlier session.
+    let raw = "first hello gap hello last";
+    let timeline = segmented_words(raw, &[100, 1_000, 2_000, 5_000, 6_000]);
+    let segments = merge_segmented_speaker_spans(
+        raw,
+        vec![
+            segmented_session(0, 600, vec![span("first", 1, 100, 400)]),
+            // Both repeated occurrences lie in this session's interval.
+            segmented_session(500, 6_000, vec![span("hello", 2, 5_000, 5_500)]),
+        ],
+        Some(9_000),
+        &timeline,
+    )
+    .unwrap();
+    assert_eq!(
+        segments.iter().filter_map(|segment| segment.speaker).collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert!(
+        segments
+            .iter()
+            .any(|segment| segment.speaker.is_none()
+                && segment.text == "hello gap hello last")
+    );
+    let receipt = SpeakerReceipt::from_segments("take-repeated", &segments);
+    assert_eq!(receipt.restore("take-repeated", raw).unwrap(), segments);
+    // Apostrophe contractions are one word, not a boundary for a substring prefix.
+    let contraction = merge_segmented_speaker_spans(
+        "don't stop",
+        vec![segmented_session(0, 1_000, vec![span("don", 1, 100, 300)])],
+        Some(1_000),
+        &segmented_words("don't stop", &[100, 500]),
+    )
+    .unwrap();
+    assert!(contraction.is_empty());
+    let contracted = merge_segmented_speaker_spans(
+        "don't stop",
+        vec![segmented_session(0, 1_000, vec![span("don't", 1, 100, 300)])],
+        Some(1_000),
+        &segmented_words("don't stop", &[100, 500]),
+    )
+    .unwrap();
+    assert_eq!(contracted.len(), 2);
+    assert_eq!(contracted[0].speaker, Some(1));
+    assert_eq!(contracted[0].text, "don't");
+    // A later session with a unique phrase can still be placed after a dropped
+    // session; its earlier mismatched text remains unlabelled.
+    let skipped_raw = "alpha missing gamma later omega";
+    let skipped = merge_segmented_speaker_spans(
+        skipped_raw,
+        vec![
+            segmented_session(0, 500, vec![span("not in transcript", 1, 100, 400)]),
+            segmented_session(4_500, 6_000, vec![span("later", 2, 5_000, 5_500)]),
+        ],
+        Some(8_000),
+        &segmented_words(skipped_raw, &[100, 1_000, 2_000, 5_000, 6_000]),
+    )
+    .unwrap();
+    assert_eq!(
+        skipped.iter().filter_map(|segment| segment.speaker).collect::<Vec<_>>(),
+        vec![2]
+    );
+    assert!(
+        skipped
+            .iter()
+            .any(|segment| segment.speaker.is_none()
+                && segment.text == "alpha missing gamma")
+    );
+    // A session that fails on its second span is dropped transactionally: its
+    // first matched word must not be labelled by itself.
+    let partial = merge_segmented_speaker_spans(
+        "first second trailing",
+        vec![segmented_session(
+            0,
+            3_000,
+            vec![span("first", 1, 100, 400), span("absent", 1, 500, 900)],
+        )],
+        Some(3_000),
+        &segmented_words("first second trailing", &[100, 500, 1_000]),
+    )
+    .unwrap();
+    assert!(partial.is_empty());
+}

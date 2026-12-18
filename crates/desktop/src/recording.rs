@@ -374,6 +374,10 @@ pub struct PcmSink {
     live: Option<Live>,
     owned_live: Option<OwnedLive>,
     speakers: Option<crate::live_speakers::CaptureSpeakers>,
+    /// Switched-away sessions whose audio is bounded at their cutoff but whose
+    /// workers stay alive for late ASR words until this take finishes.
+    draining_speakers: Vec<crate::live_speakers::CaptureSpeakers>,
+    speaker_feed: crate::live_speakers::SpeakerFeed,
     live_text: Option<Sender<String>>,
     words: Arc<WordClock>,
 }
@@ -392,6 +396,8 @@ impl PcmSink {
             live: None,
             owned_live: None,
             speakers: None,
+            draining_speakers: Vec::new(),
+            speaker_feed: crate::live_speakers::SpeakerFeed::default(),
             live_text: None,
             words: Arc::new(WordClock::default()),
         })
@@ -400,7 +406,8 @@ impl PcmSink {
     pub fn new_with_live(root: &Path, id: &str, selection: EngineSelection) -> io::Result<Self> {
         let mut sink = Self::new(root, id)?;
         if OwnedLive::can_try(&selection) {
-            sink.owned_live = Some(OwnedLive::new(selection));
+            let feed = sink.speaker_feed.clone();
+            sink.owned_live = Some(OwnedLive::new(selection, feed));
         } else {
             sink.live = Some(Live::start_recording(selection));
         }
@@ -432,11 +439,75 @@ impl PcmSink {
     }
 
     /// Follow the primary input independently of recognition; timed words are optional display evidence.
+    /// Calling this while capture is already active starts a new bounded session at the current audio clock.
     pub fn attach_live_speakers(&mut self, speakers: crate::live_speakers::CaptureSpeakers) {
-        if let Some(live) = &mut self.owned_live {
-            live.speakers = Some(speakers.word_output());
+        if self.speakers.is_some() {
+            let _ = self.end_live_speakers_at_current();
+        }
+        self.speaker_feed.add(speakers.word_output());
+        if let Some((format, recorder)) = &mut self.active {
+            let input = InputFormat {
+                sample_rate: format.sample_rate,
+                channels: format.channels,
+            };
+            speakers.follow(recorder.follow_pcm_from_current(), input);
         }
         self.speakers = Some(speakers);
+    }
+
+    /// Attach a live speaker session at the exact current committed boundary.
+    /// Origin, word clock and follower start are sampled under one sink lock so
+    /// audio cannot advance between them. Returns the take-clock origin in ms.
+    pub(crate) fn attach_live_speakers_at_current(
+        &mut self,
+        mut speakers: crate::live_speakers::CaptureSpeakers,
+        result: &mut crate::live_speakers::LiveSpeakerResult,
+    ) -> u64 {
+        if self.speakers.is_some() {
+            let _ = self.end_live_speakers_at_current();
+        }
+        let origin_ms = self.live_position_ms();
+        speakers.set_origin(origin_ms);
+        result.set_origin(origin_ms);
+        result.bind_transcript(self.speaker_feed.transcript_clock());
+        self.speaker_feed.add(speakers.word_output());
+        if let Some((format, recorder)) = &mut self.active {
+            let input = InputFormat {
+                sample_rate: format.sample_rate,
+                channels: format.channels,
+            };
+            speakers.follow(recorder.follow_pcm_from_current(), input);
+        }
+        self.speakers = Some(speakers);
+        origin_ms
+    }
+
+    /// Current committed audio-clock position in milliseconds for the primary take.
+    pub fn live_position_ms(&self) -> u64 {
+        let Some((format, _)) = &self.active else {
+            return 0;
+        };
+        let rate = u64::from(format.sample_rate);
+        if rate == 0 {
+            0
+        } else {
+            self.frames.saturating_mul(1000) / rate
+        }
+    }
+
+    /// Stop the active speaker session at the current switch boundary and return
+    /// that exact take-clock cutoff. Audio and word clocks use the same locked frame count.
+    pub(crate) fn end_live_speakers_at_current(&mut self) -> u64 {
+        let cutoff_ms = self.live_position_ms();
+        let Some(speakers) = self.speakers.take() else {
+            return cutoff_ms;
+        };
+        let end_byte = self.active.as_ref().map_or(0, |(format, _)| {
+            self.frames * u64::from(format.channels) * 2
+        });
+        speakers.stop_at(end_byte, cutoff_ms);
+        self.draining_speakers.push(speakers);
+        cutoff_ms
     }
 
     /// Apply already-computed live results on the sole journal writer. This may synchronize a segment to disk; it never waits for inference. Normal audio callbacks drive this automatically via the storage consumer.
@@ -550,6 +621,36 @@ impl PcmSink {
     }
 
     /// Called only after native input successfully stopped and drained. Does not rescan a long recording merely to report this writer's known committed counts.
+    #[cfg(feature = "controller-test-fixtures")]
+    pub fn fixture_attach_live_speakers_at_current(
+        &mut self,
+        speakers: crate::live_speakers::CaptureSpeakers,
+        result: &mut crate::live_speakers::LiveSpeakerResult,
+    ) -> u64 {
+        self.attach_live_speakers_at_current(speakers, result)
+    }
+
+    #[cfg(feature = "controller-test-fixtures")]
+    pub fn fixture_end_live_speakers_at_current(&mut self) -> u64 {
+        self.end_live_speakers_at_current()
+    }
+
+    #[cfg(feature = "controller-test-fixtures")]
+    pub fn fixture_words(&self, boundary: u64, words: Vec<(u64, u64, String)>) {
+        self.speaker_feed.words(
+            words
+                .into_iter()
+                .map(|(start_ms, end_ms, text)| crate::live_speakers::SpeakerWord {
+                    start_ms,
+                    end_ms,
+                    text,
+                    journal_boundary: boundary,
+                })
+                .collect(),
+            boundary,
+        );
+    }
+
     pub fn finish(mut self) -> io::Result<Take> {
         self.end_pcm_followers();
         if let Some(live) = self.owned_live.take() {
@@ -569,6 +670,9 @@ impl PcmSink {
             .ok_or_else(|| io::Error::other("capture stopped before the first block"))?;
         recorder.finish()?;
         if let Some(speakers) = self.speakers.take() {
+            speakers.finish();
+        }
+        for speakers in self.draining_speakers.drain(..) {
             speakers.finish();
         }
         Ok(Take::from_summary(
@@ -746,6 +850,43 @@ impl RunningTake {
             .commit_segment(start_frame, end_frame, text)
     }
 
+    pub(crate) fn attach_live_speakers_at_current(
+        &self,
+        speakers: crate::live_speakers::CaptureSpeakers,
+        result: &mut crate::live_speakers::LiveSpeakerResult,
+    ) -> io::Result<u64> {
+        Ok(self
+            .sink
+            .lock()
+            .map_err(|_| worker_failed())?
+            .attach_live_speakers_at_current(speakers, result))
+    }
+
+    pub(crate) fn end_live_speakers_at_current(&self) -> io::Result<u64> {
+        Ok(self
+            .sink
+            .lock()
+            .map_err(|_| worker_failed())?
+            .end_live_speakers_at_current())
+    }
+
+    pub(crate) fn live_position_ms(&self) -> io::Result<u64> {
+        Ok(self
+            .sink
+            .lock()
+            .map_err(|_| worker_failed())?
+            .live_position_ms())
+    }
+
+    pub(crate) fn bind_live_speaker_transcript(
+        &self,
+        result: &mut crate::live_speakers::LiveSpeakerResult,
+    ) {
+        if let Ok(sink) = self.sink.lock() {
+            result.bind_transcript(sink.speaker_feed.transcript_clock());
+        }
+    }
+
     pub fn stop(self) -> io::Result<Take> {
         self.stop_sink()?.finish()
     }
@@ -879,5 +1020,328 @@ mod awareness_tests {
         assert_eq!(reminder.poll(secs(5 * 3600), false), None);
         assert_eq!(reminder.poll(secs(5 * 3600 + 1), true), None);
         assert_eq!(HourlyReminder::default().poll(secs(2), true), None);
+    }
+}
+
+#[cfg(test)]
+mod speaker_lifecycle_tests {
+    use super::*;
+    use crate::live_speakers::{
+        CaptureSpeakers, LiveSpeakerResult, SpeakerWord,
+        backend::{Backend, Capabilities, Delivery, Factory},
+    };
+    use std::sync::Arc;
+
+    struct VoiceBackend {
+        frames: usize,
+        flushed: usize,
+    }
+
+    struct VoiceFactory;
+
+    impl Factory for VoiceFactory {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                delivery: Delivery::Streaming,
+                live_lag_frames: 159,
+                final_lag_frames: 159,
+            }
+        }
+
+        fn start(
+            &self,
+            _: &Path,
+            _: local_asr::Cancellation,
+        ) -> io::Result<Box<dyn Backend + Send>> {
+            Ok(Box::new(VoiceBackend { frames: 0, flushed: 0 }))
+        }
+    }
+
+    impl Backend for VoiceBackend {
+        fn push(&mut self, pcm: &[i16]) -> io::Result<()> {
+            self.frames += pcm.len();
+            Ok(())
+        }
+
+        fn poll(&mut self) -> Vec<crate::live_speakers::backend::Observation> {
+            let end = self.frames / 160;
+            (std::mem::replace(&mut self.flushed, end)..end)
+                .map(|_| {
+                    let mut row = [0.0; local_asr::speaker_stream::SPEAKER_CHANNELS];
+                    row[0] = 0.95;
+                    row
+                })
+                .collect()
+        }
+
+        fn finish(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn cancel(&mut self) {}
+    }
+
+    fn await_caption(result: &LiveSpeakerResult, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if result
+                .caption()
+                .is_some_and(|caption| caption.text.contains(needle))
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {needle:?}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn word(start_ms: u64, end_ms: u64, text: &str) -> SpeakerWord {
+        SpeakerWord {
+            start_ms,
+            end_ms,
+            text: text.into(),
+            journal_boundary: 0,
+        }
+    }
+
+    struct DeferredVoiceBackend {
+        frames: usize,
+        released: bool,
+    }
+
+    struct DeferredVoiceFactory;
+
+    impl Factory for DeferredVoiceFactory {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                delivery: Delivery::Streaming,
+                live_lag_frames: u64::MAX,
+                final_lag_frames: 0,
+            }
+        }
+
+        fn start(
+            &self,
+            _: &Path,
+            _: local_asr::Cancellation,
+        ) -> io::Result<Box<dyn Backend + Send>> {
+            Ok(Box::new(DeferredVoiceBackend {
+                frames: 0,
+                released: false,
+            }))
+        }
+    }
+
+    impl Backend for DeferredVoiceBackend {
+        fn push(&mut self, pcm: &[i16]) -> io::Result<()> {
+            self.frames += pcm.len();
+            Ok(())
+        }
+
+        fn poll(&mut self) -> Vec<crate::live_speakers::backend::Observation> {
+            if !self.released {
+                return Vec::new();
+            }
+            let rows = std::mem::take(&mut self.frames) / 160;
+            (0..rows)
+                .map(|_| {
+                    let mut row = [0.0; local_asr::speaker_stream::SPEAKER_CHANNELS];
+                    row[0] = 0.95;
+                    row
+                })
+                .collect()
+        }
+
+        fn finish(&mut self) -> io::Result<()> {
+            self.released = true;
+            Ok(())
+        }
+
+        fn cancel(&mut self) {}
+    }
+
+    #[test]
+    fn switched_away_session_finishes_with_final_rows_and_completed_progress_on_stop() {
+        use crate::finalization::{ESTIMATE_STALE_AFTER, FinishingPlan, FinishingProgress, StagePlan};
+
+        let _serial = crate::live_speakers::backend_tests::SERIAL.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = PcmSink::new(dir.path(), "switch-finish").unwrap();
+        let format = InputFormat {
+            sample_rate: 16_000,
+            channels: 1,
+        };
+        let (speakers, mut old_result) = CaptureSpeakers::start_segment_with_factory(
+            "switch-finish",
+            PathBuf::new(),
+            0,
+            Arc::new(DeferredVoiceFactory),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(
+            sink.attach_live_speakers_at_current(speakers, &mut old_result),
+            0
+        );
+        sink.accept(format, &vec![1; 16_000]).unwrap();
+        assert_eq!(sink.end_live_speakers_at_current(), 1_000);
+
+        // The worker flushes its deferred backend rows at cutoff and remains
+        // draining words until Stop sends End.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let progress = old_result.progress();
+            assert!(
+                !progress.finishing,
+                "only Stop closes a switched-away session: {progress:?}"
+            );
+            if progress.processed_frames == 16_000 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "old session did not observe its final rows at cutoff: {progress:?}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        sink.speaker_feed.words(vec![word(800, 950, " late")], 0);
+        await_caption(&old_result, "late");
+        let draining = old_result.progress();
+        assert_eq!(draining.consumed_frames, 16_000);
+        assert_eq!(draining.processed_frames, 16_000);
+        assert!(!draining.finishing);
+
+        sink.finish().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if old_result.progress().finishing {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "old session never entered the finishing phase on Stop: {:?}",
+                old_result.progress()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let snapshot = old_result.progress();
+        assert!(snapshot.finishing);
+        assert_eq!(snapshot.consumed_frames, 16_000);
+        assert_eq!(snapshot.processed_frames, 16_000);
+
+        // The service plan freezes the bounded session span; the finishing
+        // observation must complete it without leaving a sub-100% stale stage.
+        let start = Instant::now();
+        let mut finishing = FinishingProgress::new_at(
+            FinishingPlan::new(16_000, StagePlan::from_seconds(1.0, 1.0, 4.0)).with_live_speakers(
+                Some(StagePlan::from_seconds(1.0, 0.0, snapshot.audio_per_wall)),
+            ),
+            start,
+        );
+        finishing.observe_live_speaker_snapshot(
+            snapshot.processed_frames,
+            snapshot.audio_per_wall,
+            start,
+        );
+        let observed = finishing.live_speaker_projection().unwrap();
+        assert_eq!(observed.fraction, 1.0);
+        assert_eq!(observed.remaining, Duration::ZERO);
+        finishing.finish_live_speakers(start);
+        let projection = finishing.projection();
+        assert_eq!(projection.fraction, 1.0);
+        assert_eq!(projection.remaining, Duration::ZERO);
+        assert_eq!(finishing.stale_at(), None);
+        assert!(!finishing.estimate_unavailable_at(start + ESTIMATE_STALE_AFTER * 2));
+        let live = finishing.live_speaker_projection().unwrap();
+        assert_eq!(live.fraction, 1.0);
+        assert_eq!(live.remaining, Duration::ZERO);
+
+        let segments = old_result.wait(&local_asr::Cancellation::default()).unwrap();
+        let text: String = segments.iter().map(|segment| segment.text.as_str()).collect();
+        assert!(text.contains("late"), "{text}");
+    }
+
+    #[test]
+    fn switching_sessions_keeps_old_audio_cutoff_but_waits_for_late_words_before_finishing() {
+        let _serial = crate::live_speakers::backend_tests::SERIAL.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = PcmSink::new(dir.path(), "switch").unwrap();
+        let format = InputFormat {
+            sample_rate: 16_000,
+            channels: 1,
+        };
+        let start = |origin: u64| {
+            CaptureSpeakers::start_segment_with_factory(
+                "switch",
+                PathBuf::new(),
+                origin,
+                Arc::new(VoiceFactory),
+                Duration::from_secs(2),
+            )
+            .unwrap()
+        };
+        let (first, mut old_result) = start(0);
+        sink.speaker_feed.add(first.word_output());
+        assert_eq!(sink.attach_live_speakers_at_current(first, &mut old_result), 0);
+        sink.accept(format, &vec![1; 16_000]).unwrap();
+        sink.speaker_feed.words(vec![word(200, 400, " early")], 0);
+        await_caption(&old_result, "early");
+
+        assert_eq!(sink.end_live_speakers_at_current(), 1_000);
+        // Let an implementation that ends the speaker worker at the audio cutoff
+        // finish it before the delayed ASR batch arrives.
+        std::thread::sleep(Duration::from_millis(700));
+        // This late word was committed after the switch but starts inside the old
+        // session's audio cutoff; it must still reach that session.
+        sink.speaker_feed.words(vec![word(800, 950, " late")], 0);
+        await_caption(&old_result, "late");
+
+        let (mut second, mut new_result) = start(0);
+        second.set_origin(1_000);
+        sink.speaker_feed.add(second.word_output());
+        assert_eq!(sink.attach_live_speakers_at_current(second, &mut new_result), 1_000);
+        sink.accept(format, &vec![2; 16_000]).unwrap();
+        sink.speaker_feed.words(
+            vec![
+                word(1_100, 1_180, " dropped"),
+                word(1_200, 1_400, " new"),
+            ],
+            0,
+        );
+        await_caption(&new_result, "new");
+        assert!(
+            !old_result
+                .caption()
+                .is_some_and(|caption| caption.text.contains("new")),
+            "the old session must not receive words at or after its cutoff"
+        );
+        assert!(!old_result.progress().finishing);
+        assert!(!new_result.progress().finishing);
+
+        sink.finish().unwrap();
+        for (label, result) in [("old", &old_result), ("new", &new_result)] {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !result.progress().finishing {
+                assert!(
+                    Instant::now() < deadline,
+                    "{label} session never entered finishing: {:?}",
+                    result.progress()
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let old = old_result.wait(&local_asr::Cancellation::default()).unwrap();
+        let new = new_result.wait(&local_asr::Cancellation::default()).unwrap();
+        let text = |segments: &[local_asr::SpeakerSegment]| {
+            segments.iter().map(|segment| segment.text.as_str()).collect::<String>()
+        };
+        let old_text = text(&old);
+        let new_text = text(&new);
+        assert!(old_text.contains("early"), "{old_text}");
+        assert!(old_text.contains("late"), "{old_text}");
+        assert!(!old_text.contains("dropped"), "{old_text}");
+        assert!(!old_text.contains("new"), "{old_text}");
+        assert!(new_text.contains("new"), "{new_text}");
+        assert!(!new_text.contains("late"), "{new_text}");
     }
 }

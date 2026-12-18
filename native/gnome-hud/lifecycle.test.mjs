@@ -277,7 +277,7 @@ delete globalThis.stage;
         }
         get_transformed_size() { return [this.width, this.height]; }
         set_text(text) { this.text = text; }
-        queue_repaint() {}
+        queue_repaint() { this.repaints = (this.repaints ?? 0) + 1; }
         set_clip_to_allocation() {}
     }
     for (const type of ['Widget', 'Button', 'DrawingArea', 'Label', 'BoxLayout'])
@@ -628,7 +628,11 @@ delete globalThis.stage;
     assert.equal(focus, accessible.keyboardButton);
     accessible.present({...request, capture: 'requesting'}, {reveal: 1});
     tab();
+    assert.equal(focus, accessible.modeButton, 'the focusable recording mode control stays in the tab order');
+    tab();
     assert.equal(focus, accessible.actions[0], 'the inert Record control is skipped without leaving the visit');
+    back();
+    assert.equal(focus, accessible.modeButton);
     back();
     assert.equal(focus, accessible.keyboardButton);
     back();
@@ -660,6 +664,126 @@ delete globalThis.stage;
     assert.equal(focus, editor, 'direct activation does not move the editor focus');
     assert.deepEqual(commands, []);
     accessible.destroy();
+
+    {
+        const controls = new Hud();
+        const calls = [];
+        const reports = [];
+        controls.peer = {
+            report(...args) { reports.push(args); },
+            async command(...call) { calls.push(call); },
+        };
+        const base = {
+            visible: true, epoch: 12, revision: 1, mode: 'Dictation', scale: 100, theme: 'light',
+            capture: 'recording', status: 'Recording', elapsed: 5, progressKind: 'unavailable',
+            keyboardWanted: false, keyboardSerial: 0, cancelArmed: false,
+        };
+        controls.present(base, {reveal: 1});
+        assert.equal(controls.cancel.visible, true);
+        assert.equal(controls.cancel.reactive, true);
+        assert.equal(controls.cancel.accessible_name, 'Cancel recording');
+        assert.equal(controls.actions.at(-1).accessible_name, 'Hide controls — recording continues');
+        assert.equal(controls.record.style_class.includes('utterlane-recording'), true);
+        assert.equal(controls.record.accessible_name, 'Stop recording');
+        stockClick(controls.cancel);
+        assert.deepEqual(calls.splice(0), [[12, 'CancelRecording', {}]]);
+        // Armed state is announced by the publisher and leaving the control disarms it.
+        controls.present({...base, revision: 2, cancelArmed: true, warning: 'Click again to cancel recording within 2 s'}, {reveal: 1});
+        assert.equal(controls.cancel.style_class.includes('utterlane-cancel-armed'), true);
+        controls.cancel.handlers.get('leave-event')();
+        assert.deepEqual(calls.splice(0), [[12, 'CancelRecordingDisarm', {}]]);
+        controls.present({...base, revision: 3}, {reveal: 1});
+        // The mode label opens the same live list and disables Lecture with a reason.
+        controls.toggleModes();
+        assert.equal(controls.modeMenu.visible, true);
+        assert.equal(reports.at(-1)[3], true, 'an open mode menu holds the HUD through the publisher report');
+        const lecture = controls.modeButtons[3];
+        assert.equal(lecture.reactive, false);
+        assert.equal(lecture.label, 'Lecture — stop first');
+        assert.match(lecture.accessible_name, /Stop recording first/);
+        assert.equal(controls.modeReason.visible, true);
+        controls.hover(false, {get_related: () => null});
+        assert.equal(controls.modeMenu.visible, false, 'leaving the HUD closes a pointer-opened mode menu');
+        controls.toggleModes();
+        assert.equal(controls.modeMenu.visible, true);
+        stockClick(controls.modeButtons[1]);
+        assert.deepEqual(calls.splice(0), [[12, 'Mode', {index: 1}]]);
+        assert.equal(controls.modeMenu.visible, false);
+        assert.equal(reports.at(-1)[3], false, 'closing the mode menu releases the hold');
+        // Opening and closing the mode menu through the grip relayouts both ways, so its
+        // reserved output row never survives a hidden menu.
+        const closedHeight = controls.box.h;
+        controls.toggleModes();
+        assert.ok(controls.box.h > closedHeight, 'opening the mode menu reserves a row');
+        controls.toggleScale();
+        assert.equal(controls.modeMenu.visible, false);
+        assert.equal(controls.scaleMenu.visible, true);
+        assert.equal(controls.box.h, closedHeight, 'closing the mode menu with the grip relayouts the HUD');
+        controls.toggleScale();
+        assert.equal(controls.scaleMenu.visible, false);
+        // The drawn Cancel glyph follows theme and armed ink and clears stale hover on hide.
+        const cancelGlyph = controls.cancel.get_child();
+        assert.ok(cancelGlyph, 'Cancel uses a painted icon');
+        cancelGlyph.repaints = 0;
+        controls.present({...base, revision: 10, theme: 'dark', cancelArmed: true}, {reveal: 1});
+        assert.ok(cancelGlyph.repaints > 0, 'a theme or armed transition repaints the Cancel glyph');
+        const settled = cancelGlyph.repaints;
+        controls.present({...base, revision: 11, theme: 'dark', cancelArmed: true}, {reveal: 1});
+        assert.equal(cancelGlyph.repaints, settled, 'unrelated state updates do not repaint the Cancel glyph');
+        controls.present({...base, revision: 12, theme: 'dark', cancelArmed: false}, {reveal: 1});
+        assert.ok(cancelGlyph.repaints > settled, 'disarming repaints the Cancel glyph');
+        controls.cancelHovered = true;
+        const beforeHide = cancelGlyph.repaints;
+        controls.present({...base, revision: 13, visible: false, theme: 'dark'}, null);
+        assert.equal(controls.cancelHovered, false, 'hiding the HUD clears Cancel hover state');
+        assert.ok(cancelGlyph.repaints > beforeHide, 'hiding repaints the Cancel glyph without its hover tint');
+        // Keyboard visit: Tab reaches the mode button, Return/Space opens the list, focus
+        // stays within the list and returns to the mode button when it closes.
+        const keyboardState = {...base, revision: 14, keyboardWanted: true, keyboardSerial: 41};
+        controls.present(keyboardState, {reveal: 1});
+        assert.equal(controls.keyboard, 'focused');
+        assert.equal(focus, controls.keyboardButton);
+        tab();
+        assert.equal(focus, controls.record);
+        tab();
+        assert.equal(focus, controls.modeButton, 'Tab reaches the focusable mode button');
+        assert.equal(controls.modeButton.can_focus, true);
+        dispatch(Clutter.KEY_Return);
+        releaseKey(Clutter.KEY_Return);
+        assert.equal(controls.modeMenu.visible, true, 'Return activates the mode button');
+        assert.equal(reports.at(-1)[3], true);
+        tab();
+        assert.equal(focus, controls.modeButtons[0]);
+        tab();
+        assert.equal(focus, controls.modeButtons[1]);
+        tab();
+        assert.equal(focus, controls.modeButtons[2]);
+        tab();
+        assert.equal(focus, controls.modeButtons[4], 'the disabled Lecture entry is skipped in keyboard traversal');
+        dispatch(Clutter.KEY_Escape);
+        assert.equal(controls.modeMenu.visible, false);
+        assert.equal(focus, controls.modeButton, 'closing the mode menu returns focus to its trigger');
+        assert.equal(controls.keyboard, 'focused', 'closing the menu keeps the keyboard visit alive');
+        dispatch(Clutter.KEY_space);
+        releaseKey(Clutter.KEY_space);
+        assert.equal(controls.modeMenu.visible, true, 'Space activates the mode button');
+        tab();
+        tab();
+        assert.equal(focus, controls.modeButtons[1]);
+        const modeCalls = calls.length;
+        dispatch(Clutter.KEY_Return);
+        releaseKey(Clutter.KEY_Return);
+        assert.equal(controls.modeMenu.visible, false);
+        assert.equal(focus, controls.modeButton, 'selecting a mode returns focus to the trigger');
+        assert.deepEqual(calls.slice(modeCalls), [[12, 'Mode', {index: 1}]]);
+        assert.equal(controls.keyboard, 'focused');
+        // Idle uses the amber token and hides Cancel; the collapsed dot keeps its own CSS token.
+        controls.present({...base, revision: 15, capture: 'idle', mode: 'Meeting'}, {reveal: 1});
+        assert.equal(controls.cancel.visible, false);
+        assert.equal(controls.record.style_class.includes('utterlane-recording'), false);
+        assert.equal(controls.record.style_class.includes('utterlane-record'), true);
+        controls.destroy();
+    }
 
     Main.layoutManager.monitors = originalMonitors;
     delete globalThis.get_pointer;
@@ -712,6 +836,8 @@ const layout = Object.assign(Object.create(Hud.prototype), {
     sizes: {compact: {w: 400, h: 40}, lecture: {w: 540, h: 40}},
     root: hudRoot, panel: actor(), dot: actor(), dotGlyph: actor(), grip: actor(), record: actor(),
     keyboardButton: actor(), meter: actor(), status: actor(), actions: Array.from({length: 4}, actor),
+    cancel: actor(), modeButton: actor(), modeMenu: actor(), modeButtons: [], modeReason: actor(),
+    cancelActive: false, capturing: false,
     detail: actor(), progressReason: actor(), caption: actor(), speaker: actor(), warning: actor(),
     scaleMenu: actor(), edges: new Map(), ownsFocus: () => false, report() {},
 });
@@ -742,8 +868,8 @@ assert.equal(layout.status.text, 'Reprocessing audio');
 assert.equal(layout.detail.text, '50% · ≈ 12s left');
 assert.equal(layout.progressReason.text, reason);
 assert.equal(layout.progressReason.visible, true);
-assert.equal(layout.status.y, 7, 'replay reason keeps a separate status row inside the control bar');
-assert.ok(layout.progressReason.y > layout.status.y, 'reason wraps below the control row rather than overlapping the bar');
+assert.equal(layout.modeButton.y, 7, 'replay reason keeps the mode label in a separate status row inside the control bar');
+assert.ok(layout.progressReason.y > layout.modeButton.y, 'reason wraps below the control row rather than overlapping the bar');
 layout.present({...layout.state, capture: 'idle', progressKind: 'stale', fraction: 0.5,
     eta: undefined, progressTitle: 'Transcribing', progressReason: undefined, replay: false,
     status: 'Working'}, null);

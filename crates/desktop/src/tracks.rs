@@ -856,6 +856,48 @@ impl MultiTrackTake {
         self.group.take_archives()
     }
 
+    /// Attach an optional live speaker session to the primary recognition route
+    /// at the exact current committed audio boundary.
+    pub fn attach_live_speakers_at_current(
+        &mut self,
+        speakers: crate::live_speakers::CaptureSpeakers,
+        result: &mut crate::live_speakers::LiveSpeakerResult,
+    ) -> io::Result<u64> {
+        let primary = self
+            .handles
+            .first_mut()
+            .and_then(|handle| handle.as_mut().ok())
+            .ok_or_else(|| io::Error::other("The primary capture route is unavailable."))?;
+        primary.attach_live_speakers_at_current(speakers, result)
+    }
+
+    /// Stop feeding speaker audio at the current switch boundary and return the
+    /// exact take-clock cutoff used for both audio and words.
+    pub fn end_live_speakers_at_current(&mut self) -> io::Result<u64> {
+        let primary = self
+            .handles
+            .first_mut()
+            .and_then(|handle| handle.as_mut().ok())
+            .ok_or_else(|| io::Error::other("The primary capture route is unavailable."))?;
+        primary.end_live_speakers_at_current()
+    }
+
+    /// Share the primary take's committed live word clock with a live speaker
+    /// result so segmented finalization can align labels to verified positions.
+    pub fn bind_live_speaker_transcript(
+        &mut self,
+        result: &mut crate::live_speakers::LiveSpeakerResult,
+    ) {
+        if let Some(primary) = self.primary() {
+            primary.bind_live_speaker_transcript(result);
+        }
+    }
+
+    pub fn live_position_ms(&self) -> Option<u64> {
+        self.primary()
+            .and_then(|primary| primary.live_position_ms().ok())
+    }
+
     pub fn primary(&self) -> Option<&RunningTake> {
         self.handles.first()?.as_ref().ok()
     }

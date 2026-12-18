@@ -6,6 +6,52 @@ pub use presence::{
 };
 use std::time::{Duration, Instant};
 
+/// Shared HUD color tokens. `record_button_color` is the expanded HUD's
+/// pre-recording circle and live recording square; each platform renderer maps
+/// these RGB bytes onto its own drawing API.
+pub mod tokens {
+    pub const RECORD_IDLE_LIGHT: [u8; 3] = [0xA9, 0x75, 0x0B];
+    pub const RECORD_IDLE_DARK: [u8; 3] = [0xF4, 0xCC, 0x75];
+    pub const RECORDING_LIGHT: [u8; 3] = [0xB3, 0x26, 0x1E];
+    pub const RECORDING_DARK: [u8; 3] = [0xF2, 0xB8, 0xB5];
+    pub const IDLE_DOT: [u8; 3] = [0x23, 0x87, 0x63];
+
+    pub fn record_button_color(dark: bool, recording: bool) -> [u8; 3] {
+        match (dark, recording) {
+            (false, false) => RECORD_IDLE_LIGHT,
+            (true, false) => RECORD_IDLE_DARK,
+            (false, true) => RECORDING_LIGHT,
+            (true, true) => RECORDING_DARK,
+        }
+    }
+}
+pub use tokens::record_button_color;
+
+/// Shared live mode-switch policy for the workspace and every HUD surface.
+pub mod live_modes {
+    pub const MODES: [&str; 5] = ["Dictation", "Notes", "Meeting", "Lecture", "Agentic"];
+    pub const LECTURE_SWITCH_REASON: &str =
+        "Stop recording first to switch to Lecture. Lecture uses computer playback audio and cannot switch live without cutting capture.";
+    pub const LECTURE_CAPTURE_SWITCH_REASON: &str =
+        "Stop this Lecture recording before changing capture mode.";
+
+    pub fn switch_block_reason(
+        current: &str,
+        target: &str,
+        capturing: bool,
+    ) -> Option<&'static str> {
+        if !capturing {
+            None
+        } else if current == "Lecture" {
+            Some(LECTURE_CAPTURE_SWITCH_REASON)
+        } else if target == "Lecture" {
+            Some(LECTURE_SWITCH_REASON)
+        } else {
+            None
+        }
+    }
+}
+
 /// The meter publishes one RMS level per 25 ms of audio.
 const SAMPLE: Duration = Duration::from_millis(25);
 /// Keep this many measured samples ahead of the painted scroll so it can keep moving through the service's roughly 100 ms meter batches and delays from live transcription.
@@ -360,5 +406,34 @@ mod tests {
         waveform.observe(69, &varied, next);
         assert_eq!(waveform.frame(next).point, 63.0);
         assert!(waveform.request_frame(next).is_some());
+    }
+
+    #[test]
+    fn hud_color_tokens_use_amber_only_before_recording_and_keep_the_idle_dot_green() {
+        assert_eq!(tokens::IDLE_DOT, [0x23, 0x87, 0x63]);
+        assert_eq!(record_button_color(false, false), [0xA9, 0x75, 0x0B]);
+        assert_eq!(record_button_color(true, false), [0xF4, 0xCC, 0x75]);
+        assert_eq!(record_button_color(false, true), [0xB3, 0x26, 0x1E]);
+        assert_eq!(record_button_color(true, true), [0xF2, 0xB8, 0xB5]);
+        assert_ne!(record_button_color(false, false), tokens::IDLE_DOT);
+        assert_ne!(record_button_color(true, false), tokens::IDLE_DOT);
+    }
+
+    #[test]
+    fn live_mode_policy_blocks_lecture_only_while_capturing() {
+        for target in ["Dictation", "Notes", "Meeting", "Agentic"] {
+            assert!(live_modes::switch_block_reason("Meeting", target, true).is_none());
+            assert!(live_modes::switch_block_reason("Meeting", target, false).is_none());
+        }
+        let reason = live_modes::switch_block_reason("Meeting", "Lecture", true).unwrap();
+        assert!(reason.contains("Stop recording first"));
+        assert!(reason.contains("computer playback"));
+        assert!(live_modes::switch_block_reason("Meeting", "Lecture", false).is_none());
+        assert!(
+            live_modes::switch_block_reason("Lecture", "Notes", true)
+                .unwrap()
+                .contains("Stop this Lecture recording")
+        );
+        assert!(live_modes::switch_block_reason("Lecture", "Lecture", true).is_some());
     }
 }

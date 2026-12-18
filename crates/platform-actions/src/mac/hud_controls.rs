@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 pub enum HudAction {
     Record,
     Stop,
+    CancelRecording,
+    CancelRecordingDisarm,
     Recents,
     Settings,
     Restore,
@@ -30,16 +32,18 @@ impl HudCaptureState {
         match action {
             HudAction::Record => self == Self::Idle,
             HudAction::Stop => self == Self::Recording,
+            HudAction::CancelRecording => self == Self::Recording,
             _ => true,
         }
     }
 }
 
-pub(super) fn announcement(
+pub(super) fn announcement<'a>(
     capture: HudCaptureState,
     finishing: bool,
-    status: &str,
-) -> &'static str {
+    status: &'a str,
+    warning: Option<&'a str>,
+) -> &'a str {
     if capture != HudCaptureState::Recording {
         return if finishing {
             "Transcribing"
@@ -48,6 +52,11 @@ pub(super) fn announcement(
         } else {
             "Recording unavailable"
         };
+    }
+    if let Some(warning) = warning
+        && warning.starts_with("Click again to cancel recording")
+    {
+        return warning;
     }
     let status = status.strip_prefix("Draft caption · ").unwrap_or(status);
     if status.starts_with("Preparing live") {
@@ -162,9 +171,10 @@ impl Edge {
 
 pub(super) const INSET: f64 = 10.;
 pub(super) const UTILITY_HEIGHT: f64 = 26.;
-/// Recents, Settings, Show main window and Hide, in display order. The keyboard control moved into
-/// the primary row, so these four always fit on one band even at the 260-point minimum.
-pub(super) const UTILITY_WIDTHS: [f64; 4] = [60., 66., 38., 42.];
+/// Cancel recording (visible during capture), Recents, Settings, Show main window and Hide, in
+/// display order. The keyboard control moved into the primary row; these five fit on one band
+/// even at the 260-point minimum width.
+pub(super) const UTILITY_WIDTHS: [f64; 5] = [34., 56., 62., 34., 38.];
 pub(super) const MIN_BAR: [f64; 2] = [260., 40.];
 
 /// Top-row columns in HUD points, left to right: move grip and its scale menu, the icon-only
@@ -206,7 +216,7 @@ pub(super) struct HudGeometry {
     pub width: f64,
     pub bar: f64,
     pub height: f64,
-    pub utilities: [[f64; 2]; 4],
+    pub utilities: [[f64; 2]; 5],
     pub output_top: f64,
     area: [f64; 4],
     pub center: [f64; 2],
@@ -236,7 +246,7 @@ impl HudGeometry {
         let mut scale = preferred.min(aw / size[0].max(MIN_BAR[0]));
         loop {
             let width = size[0].max(MIN_BAR[0]).min(aw / scale);
-            let mut utilities = [[0.; 2]; 4];
+            let mut utilities = [[0.; 2]; 5];
             let mut x = INSET;
             let mut depth = 0.;
             for (position, button) in utilities.iter_mut().zip(UTILITY_WIDTHS) {
@@ -463,6 +473,9 @@ mod tests {
         assert!(!HudCaptureState::Unavailable.allows(HudAction::Record));
         assert!(!HudCaptureState::Unavailable.allows(HudAction::Stop));
         assert!(HudCaptureState::Idle.allows(HudAction::Record));
+        assert!(HudCaptureState::Recording.allows(HudAction::CancelRecording));
+        assert!(!HudCaptureState::Idle.allows(HudAction::CancelRecording));
+        assert!(!HudCaptureState::Unavailable.allows(HudAction::CancelRecording));
         for action in [
             HudAction::Hide,
             HudAction::Restore,
@@ -470,6 +483,7 @@ mod tests {
             HudAction::Settings,
             HudAction::StepScale(true),
             HudAction::StepScale(false),
+            HudAction::CancelRecordingDisarm,
         ] {
             assert!(HudCaptureState::Recording.allows(action));
             assert!(HudCaptureState::Unavailable.allows(action));
@@ -504,6 +518,20 @@ mod tests {
             assert!(x >= INSET && x + width <= panel.width - INSET);
             assert_eq!(y, panel.utilities[0][1], "one utility band");
             assert!(y > 18.);
+        }
+        for width in [260., 280., 400.] {
+            let panel = HudGeometry::fit(
+                [-1600., 150., 1600., 950.],
+                [-800., 152.],
+                [width, 40.],
+                1.,
+                18.,
+            )
+            .unwrap();
+            for ([x, y], button) in panel.utilities.into_iter().zip(UTILITY_WIDTHS) {
+                assert!(x >= INSET && x + button <= panel.width - INSET);
+                assert_eq!(y, panel.utilities[0][1], "one utility band at width {width}");
+            }
         }
     }
 

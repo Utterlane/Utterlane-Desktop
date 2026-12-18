@@ -78,6 +78,25 @@ impl Writer {
             receiver,
             consumed: 0,
             part: 0,
+            offset: 0,
+            file: None,
+        };
+        (Watermark { bytes, wake }, reader)
+    }
+
+    /// Follow only bytes committed from this instant onward. A live mode
+    /// switch uses this so an optional speaker worker never receives earlier
+    /// audio from the journal.
+    pub(super) fn follow_current(&self, committed: u64) -> (Watermark, Follower) {
+        let bytes = Arc::new(AtomicU64::new(committed));
+        let (wake, receiver) = mpsc::sync_channel(1);
+        let reader = Follower {
+            dir: self.dir.clone(),
+            bytes: bytes.clone(),
+            receiver,
+            consumed: committed,
+            part: self.number,
+            offset: self.size,
             file: None,
         };
         (Watermark { bytes, wake }, reader)
@@ -156,6 +175,7 @@ pub struct Follower {
     receiver: mpsc::Receiver<()>,
     consumed: u64,
     part: u32,
+    offset: u64,
     file: Option<File>,
 }
 
@@ -166,6 +186,13 @@ impl Read for Follower {
 }
 
 impl Follower {
+    /// Absolute byte position in the concatenated part payload. Starts at zero
+    /// for `follow_pcm()` and at the current committed byte count for a
+    /// current-position follower.
+    pub fn position(&self) -> u64 {
+        self.consumed
+    }
+
     /// `None` means the recorder is still open but has no further acknowledged bytes. `Some(0)` means end of input.
     pub fn read_ready(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
         self.read_pcm(buf, false)
@@ -199,7 +226,8 @@ impl Follower {
                 }
                 check_file(&path)?;
                 let mut file = File::open(path)?;
-                file.seek(SeekFrom::Start(WAV_HEADER))?;
+                file.seek(SeekFrom::Start(WAV_HEADER + self.offset))?;
+                self.offset = 0;
                 self.file = Some(file);
             }
             let limit = available.min(buf.len() as u64) as usize;

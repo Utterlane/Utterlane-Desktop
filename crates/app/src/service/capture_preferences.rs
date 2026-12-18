@@ -17,6 +17,12 @@ use utterlane_desktop::{
 use utterlane_desktop::settings::{DecodeResources, DiscardKey};
 
 pub const MODES: [&str; 5] = ["Dictation", "Notes", "Meeting", "Lecture", "Agentic"];
+/// Shared copy for the live mode switch refusal. The workspace and HUD
+/// surfaces use the same reason before sending a blocked target.
+pub const LECTURE_SWITCH_REASON: &str =
+    "Stop recording first to switch to Lecture. Lecture uses computer playback audio and cannot switch live without cutting capture.";
+pub const LECTURE_CAPTURE_SWITCH_REASON: &str =
+    "Stop this Lecture recording before changing capture mode.";
 
 #[cfg(any(test, feature = "workspace-ui"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -288,6 +294,11 @@ pub(super) struct TakeSnapshot {
     pub(super) final_decode: bool,
     pub(super) pre_normalize_live_audio: bool,
     pub(super) one_speaker: bool,
+    /// Meeting labeling policy frozen at Start, even for a take that starts in another mode.
+    pub(super) meeting_speaker_labels: bool,
+    pub(super) meeting_one_speaker: bool,
+    /// Verified speaker model frozen at Start for live mode switches.
+    pub(super) speaker_model: Option<std::path::PathBuf>,
 }
 
 impl std::ops::Deref for TakeSnapshot {
@@ -373,6 +384,9 @@ impl TakeSnapshot {
             final_decode: settings.final_decode,
             pre_normalize_live_audio: settings.pre_normalize_live_audio,
             one_speaker,
+            meeting_speaker_labels: settings.meeting_speaker_labels && !settings.meeting_one_speaker,
+            meeting_one_speaker: settings.meeting_one_speaker,
+            speaker_model: None,
             preferences: TakePreferences {
                 mode: mode.into(),
                 routes,
@@ -564,7 +578,9 @@ impl Service {
     }
 
     pub(super) fn take_preferences(&self) -> io::Result<TakeSnapshot> {
-        TakeSnapshot::from_settings(&self.settings, &self.mode, &self.route_devices())
+        let mut snapshot = TakeSnapshot::from_settings(&self.settings, &self.mode, &self.route_devices())?;
+        snapshot.speaker_model = self.speaker_model.clone();
+        Ok(snapshot)
     }
 
     pub(super) fn route_status(&self) -> (String, bool) {
@@ -757,6 +773,10 @@ mod tests {
         );
         assert!(take.retention.text.is_none() && take.retention.audio.is_some());
         assert!(!take.speaker_labels);
+        assert!(
+            take.meeting_speaker_labels && !take.meeting_one_speaker,
+            "a non-Meeting start must still freeze the future-take Meeting policy for live mode switches"
+        );
         let meeting = TakeSnapshot::from_settings(&settings, "Meeting", &devices).unwrap();
         assert!(!take.final_decode && meeting.final_decode);
         assert!(meeting.selection.is_none() && meeting.speaker_labels);
@@ -840,6 +860,67 @@ mod tests {
         );
         assert!(updates.iter().any(|update| matches!(update, Update::Capture { mode, can_start: true, .. } if mode == "Lecture")));
         assert!(updates.iter().any(|update| matches!(update, Update::Notice(text) if text.contains("shared retention settings"))));
+    }
+
+    #[test]
+    fn meeting_speaker_switch_persists_explicit_off_automatic_and_one_speaker_choices() {
+        use super::super::{Request, run_with_platform};
+        use std::sync::mpsc;
+        use utterlane_desktop::app_data::AppData;
+
+        for (steps, expected) in [
+            (vec![CapturePreference::MeetingSpeakerLabels(true)], (true, false)),
+            (
+                vec![
+                    CapturePreference::MeetingSpeakerLabels(true),
+                    CapturePreference::MeetingSpeakerLabels(false),
+                ],
+                (false, false),
+            ),
+            (
+                vec![
+                    CapturePreference::MeetingOneSpeaker,
+                ],
+                (false, true),
+            ),
+            (
+                vec![
+                    CapturePreference::MeetingOneSpeaker,
+                    CapturePreference::MeetingSpeakerLabels(false),
+                ],
+                (false, false),
+            ),
+            (
+                vec![
+                    CapturePreference::MeetingOneSpeaker,
+                    CapturePreference::MeetingSpeakerLabels(true),
+                ],
+                (true, false),
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = AppData::open(root.path()).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let (ui, _events) = mpsc::channel();
+            for change in steps {
+                tx.send(Request::CapturePreference(change)).unwrap();
+            }
+            tx.send(Request::Quit).unwrap();
+            run_with_platform(
+                workspace,
+                rx,
+                tx,
+                ui,
+                || Ok(vec![]),
+                || Ok(vec![]),
+                |_| panic!("no clipboard action requested"),
+            );
+            let saved = Settings::load(root.path()).unwrap();
+            assert_eq!(
+                (saved.meeting_speaker_labels, saved.meeting_one_speaker),
+                expected
+            );
+        }
     }
 
     #[test]

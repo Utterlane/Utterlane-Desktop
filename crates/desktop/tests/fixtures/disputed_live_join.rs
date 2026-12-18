@@ -85,7 +85,7 @@ fn witness(dispute: bool) -> Observation {
             OwnedWindows::new(format).unwrap(),
             &worker_monitor,
             &Cancellation::default(),
-            None,
+            crate::live_speakers::SpeakerFeed::default(),
             false,
             |samples, observed_format| {
                 assert_eq!(observed_format, format);

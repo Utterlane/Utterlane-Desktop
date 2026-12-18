@@ -3,7 +3,7 @@
 use crate::{
     finalization::{LiveSpeechContext, SpeechPassEvent, SpeechPassKind},
     live::final_stream,
-    live_speakers::{ReplayEvidence, ReplayWords, SpeakerSource, changed_source},
+    live_speakers::{LiveSpeakerResult, ReplayEvidence, ReplayWords, SpeakerSource, changed_source},
     retention::{self, RetentionPolicy},
     settings::{DecodeResources, Settings},
     vocabulary::Vocabulary,
@@ -413,6 +413,217 @@ impl Manifest {
             JobSource::Take(_) | JobSource::RecoveredTake(_) => None,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SegmentedSpeakerWord {
+    start_ms: u64,
+    text: String,
+}
+
+#[derive(Clone, Debug)]
+struct SegmentedSpeakerSession {
+    origin_ms: u64,
+    end_ms: Option<u64>,
+    spans: Vec<SpeakerSegment>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AlignedTranscriptWord {
+    start_ms: u64,
+    byte_start: usize,
+    byte_end: usize,
+}
+
+/// Map verified timed transcript words onto byte positions in `raw`. The
+/// concatenated pieces must reconstruct the exact retained text; any mismatch
+/// returns `None` so callers drop labels instead of guessing by substring.
+fn align_transcript_words(
+    raw: &str,
+    words: &[SegmentedSpeakerWord],
+) -> Option<Vec<AlignedTranscriptWord>> {
+    let mut rendered = String::new();
+    let mut pieces = Vec::with_capacity(words.len());
+    for word in words {
+        let start = rendered.len();
+        rendered.push_str(&word.text);
+        pieces.push((start, rendered.len(), word.start_ms));
+    }
+    let rendered_trimmed = rendered.trim();
+    if rendered_trimmed.is_empty() || rendered_trimmed != raw.trim() {
+        return None;
+    }
+    let rendered_lead = rendered.len() - rendered.trim_start().len();
+    let raw_lead = raw.len() - raw.trim_start().len();
+    let base = raw_lead as isize - rendered_lead as isize;
+    let mut aligned = Vec::with_capacity(words.len());
+    let mut previous_end = 0usize;
+    for (start, end, start_ms) in pieces {
+        let piece = &rendered[start..end];
+        if piece.trim().is_empty() {
+            continue;
+        }
+        let lead = piece.len() - piece.trim_start().len();
+        let trimmed_end = piece.trim_end().len();
+        let raw_start = (start + lead) as isize + base;
+        let raw_end = (start + trimmed_end) as isize + base;
+        if raw_start < 0 || raw_end <= raw_start || raw_end as usize > raw.len() {
+            return None;
+        }
+        let (byte_start, byte_end) = (raw_start as usize, raw_end as usize);
+        if !raw.is_char_boundary(byte_start)
+            || !raw.is_char_boundary(byte_end)
+            || byte_start < previous_end
+        {
+            return None;
+        }
+        if aligned
+            .last()
+            .is_some_and(|previous: &AlignedTranscriptWord| previous.start_ms > start_ms)
+        {
+            return None;
+        }
+        aligned.push(AlignedTranscriptWord {
+            start_ms,
+            byte_start,
+            byte_end,
+        });
+        previous_end = byte_end;
+    }
+    (!aligned.is_empty()).then_some(aligned)
+}
+
+/// Merge chronologically ordered bounded speaker sessions into one plain-text
+/// receipt. Positions are anchored to the verified transcript word clock and
+/// restricted to each session's audio interval; ambiguous repeated words or
+/// divergent words drop only the affected session instead of guessing or
+/// retroactively assigning earlier words.
+fn merge_segmented_speaker_spans(
+    raw: &str,
+    mut sessions: Vec<SegmentedSpeakerSession>,
+    duration_ms: Option<u64>,
+    transcript: &[SegmentedSpeakerWord],
+) -> io::Result<Vec<SpeakerSegment>> {
+    let Some(aligned) = align_transcript_words(raw, transcript) else {
+        return Ok(Vec::new());
+    };
+    sessions.sort_by_key(|session| session.origin_ms);
+    for session in &mut sessions {
+        session.spans.sort_by_key(|span| (span.start_ms, span.end_ms));
+    }
+    let mut segments: Vec<SpeakerSegment> = Vec::new();
+    let mut cursor = 0usize;
+    let mut previous_start = 0u64;
+    let mut next_word = 0usize;
+    for session in sessions {
+        let end_limit = session.end_ms.or(duration_ms).unwrap_or(u64::MAX);
+        if end_limit <= session.origin_ms {
+            continue;
+        }
+        let interval_start = aligned.partition_point(|word| word.start_ms < session.origin_ms);
+        let interval_end = aligned.partition_point(|word| word.start_ms < end_limit);
+        if interval_start >= interval_end {
+            continue;
+        }
+        // Match each session transactionally inside its own word-position window;
+        // an ambiguous repeated phrase, a mismatch, or a phrase outside the
+        // session interval drops only that session.
+        let mut local_floor = next_word.max(interval_start);
+        let mut matched = Vec::new();
+        let mut matched_word_end = 0usize;
+        let mut valid = true;
+        for span in &session.spans {
+            let Some(speaker) = span.speaker else {
+                continue;
+            };
+            let trimmed = span.text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut found = None;
+            let mut count = 0usize;
+            for (offset, _) in raw.match_indices(trimmed) {
+                let start = offset;
+                let end = offset + trimmed.len();
+                let first = aligned.partition_point(|word| word.byte_start < start);
+                let last = aligned.partition_point(|word| word.byte_end < end);
+                let Some(first_word) = aligned.get(first) else {
+                    continue;
+                };
+                let Some(last_word) = aligned.get(last) else {
+                    continue;
+                };
+                if first_word.byte_start != start
+                    || last_word.byte_end != end
+                    || first < local_floor
+                    || first < interval_start
+                    || last >= interval_end
+                    || last < first
+                {
+                    continue;
+                }
+                found = Some((first, last, start, end));
+                count += 1;
+            }
+            if count != 1 {
+                valid = false;
+                break;
+            }
+            let (_first, last, start, end) = found.expect("unique match");
+            matched.push((start, end, speaker, span.start_ms, span.end_ms));
+            matched_word_end = last + 1;
+            local_floor = last + 1;
+        }
+        if !valid || matched.is_empty() {
+            continue;
+        }
+        for (start, end, speaker, span_start, span_end) in matched {
+            let gap = raw[cursor..start].trim();
+            if !gap.is_empty() {
+                let last_end = segments.last().map_or(0, |segment| segment.end_ms);
+                let gap_start = last_end.max(previous_start);
+                let gap_end = span_start.max(gap_start.saturating_add(1));
+                let gap_segment = SpeakerSegment {
+                    start_ms: gap_start,
+                    end_ms: gap_end,
+                    speaker: None,
+                    text: gap.to_owned(),
+                };
+                previous_start = gap_segment.start_ms;
+                segments.push(gap_segment);
+            }
+            let start_ms = span_start.max(previous_start);
+            let end_ms = span_end.max(start_ms.saturating_add(1));
+            let segment = SpeakerSegment {
+                start_ms,
+                end_ms,
+                speaker: Some(speaker),
+                text: raw[start..end].to_owned(),
+            };
+            previous_start = segment.start_ms;
+            segments.push(segment);
+            cursor = end;
+        }
+        next_word = matched_word_end.max(next_word);
+    }
+    let trailing = raw[cursor..].trim();
+    if !trailing.is_empty() && segments.iter().any(|segment| segment.speaker.is_some()) {
+        let last_end = segments.last().map_or(0, |segment| segment.end_ms);
+        let gap_start = last_end.max(previous_start);
+        let gap_end = duration_ms
+            .map_or(gap_start.saturating_add(1000), |duration| duration)
+            .max(gap_start.saturating_add(1));
+        segments.push(SpeakerSegment {
+            start_ms: gap_start,
+            end_ms: gap_end,
+            speaker: None,
+            text: trailing.to_owned(),
+        });
+    }
+    if !segments.iter().any(|segment| segment.speaker.is_some()) {
+        return Ok(Vec::new());
+    }
+    Ok(segments)
 }
 
 fn single_speaker_segment(duration: Option<Duration>, plain: &JobResult) -> io::Result<SpeakerSegment> {
@@ -1990,6 +2201,131 @@ impl JobStore {
         let duration = job.recorded_duration.filter(|_| matches!(job.source, JobSource::Take(_)));
         let segments = vec![single_speaker_segment(duration, plain)?];
         let receipt = SpeakerReceipt::from_segments(id, &segments);
+        self.publish_speaker_segments(id, plain, &dir, receipt, segments)
+    }
+
+    /// Finalize a take whose live Meeting labels were switched on or off during
+    /// capture. Each bounded session contributes labels only for its own audio
+    /// interval; intervals without a successful session remain unlabelled in
+    /// the receipt. No full-take relabel or retroactive annotation is allowed.
+    pub fn run_speaker_labels_segmented(
+        &self,
+        id: &str,
+        plain: &JobResult,
+        live: Vec<crate::live_speakers::LiveSpeakerResult>,
+        live_progress: Option<std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>>,
+    ) -> io::Result<Vec<SpeakerSegment>> {
+        self.cancellation.check()?;
+        let dir = self.directory(id)?;
+        let _lock = lock_worker(&dir, "speaker.lock")?;
+        if let Some(existing) = self.speaker_labels(id, plain)? {
+            return Ok(existing);
+        }
+        self.check_plain(id, plain)?;
+        let mut replay_words = None;
+        let mut source_changed = false;
+        for live in &live {
+            match live.take_replay(id) {
+                ReplayEvidence::Timed(replay) if !replay.words.is_empty() => {
+                    replay_words = Some(replay.words);
+                }
+                ReplayEvidence::SourceChanged => source_changed = true,
+                _ => {}
+            }
+        }
+        if source_changed {
+            for live in live {
+                live.cancel();
+            }
+            return Err(changed_source());
+        }
+        let rate = serde_json::from_reader::<_, Manifest>(
+            io::BufReader::new(regular_file(&dir.join("job.json"))?),
+        )
+        .ok()
+        .and_then(|manifest| manifest.primary_timing)
+        .map(|timing| timing.sample_rate)
+        .filter(|rate| *rate > 0);
+        let transcript = if let Some(words) = replay_words {
+            // The final timed decode owns the clock when it exists. A missing
+            // rate or divergent pieces leave the transcript unalignable so the
+            // merge drops labels instead of substituting another clock.
+            match rate {
+                Some(rate) => words
+                    .into_iter()
+                    .map(|word| SegmentedSpeakerWord {
+                        start_ms: u64::from(word.start_frame).saturating_mul(1000)
+                            / u64::from(rate),
+                        text: word.text,
+                    })
+                    .collect(),
+                None => Vec::new(),
+            }
+        } else {
+            live.iter()
+                .map(LiveSpeakerResult::transcript_words)
+                .find(|words| !words.is_empty())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|word| SegmentedSpeakerWord {
+                    start_ms: word.start_ms,
+                    text: word.text,
+                })
+                .collect()
+        };
+        let mut sessions = Vec::new();
+        let mut cumulative = 0u64;
+        for live in live {
+            let origin_ms = live.origin_ms;
+            let end_ms = live.end_ms();
+            let reached = std::sync::atomic::AtomicU64::new(cumulative);
+            let observe = |completed: u64, _total: u64| {
+                let total = cumulative.saturating_add(completed);
+                reached.fetch_max(total, std::sync::atomic::Ordering::AcqRel);
+                if let Some(observe) = live_progress.as_deref() {
+                    observe(total, 0);
+                }
+            };
+            let outcome = live.wait_observed(&self.cancellation, Some(&observe));
+            cumulative = reached.load(std::sync::atomic::Ordering::Acquire);
+            match outcome {
+                Ok(segments) if segments.iter().any(|segment| segment.speaker.is_some()) => {
+                    sessions.push(SegmentedSpeakerSession {
+                        origin_ms,
+                        end_ms,
+                        spans: segments,
+                    });
+                }
+                Ok(_) => {}
+                Err(error) if self.cancellation.check().is_err() => return Err(error),
+                // Speaker labeling is optional. A failed session contributes no
+                // labels while successful sessions and the plain take survive.
+                Err(_) => {}
+            }
+        }
+        if sessions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let duration_ms = self
+            .get(id)
+            .ok()
+            .and_then(|job| job.recorded_duration)
+            .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64);
+        let segments = merge_segmented_speaker_spans(
+            &plain.raw,
+            sessions,
+            duration_ms,
+            &transcript,
+        )?;
+        if !segments.iter().any(|segment| segment.speaker.is_some()) {
+            return Ok(Vec::new());
+        }
+        let receipt = SpeakerReceipt::from_segments(id, &segments);
+        if receipt.restore(id, &plain.raw)? != segments {
+            return Err(invalid(
+                "The segmented speaker evidence does not match the retained transcript.",
+            ));
+        }
         self.publish_speaker_segments(id, plain, &dir, receipt, segments)
     }
 

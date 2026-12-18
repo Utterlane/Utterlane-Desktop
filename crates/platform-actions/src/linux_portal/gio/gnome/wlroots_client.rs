@@ -447,6 +447,14 @@ fn command_args(command: Command) -> (&'static str, String) {
     let opcode = match command {
         Command::Record => "Record",
         Command::Stop => "Stop",
+        Command::CancelRecording => "CancelRecording",
+        Command::CancelRecordingDisarm => "CancelRecordingDisarm",
+        Command::Mode(index) => {
+            return (
+                "Mode",
+                format!("{{'index': <int32 {index}>}}"),
+            );
+        }
         Command::Recents => "Recents",
         Command::Settings => "Settings",
         Command::Restore => "Restore",
@@ -562,6 +570,11 @@ fn decode_snapshot(value: &Variant<'_>) -> io::Result<Snapshot> {
         estimate_deadline: None,
         keyboard_wanted: wire::boolean(&field(c"keyboardWanted")?)?,
         keyboard_serial: counter(&field(c"keyboardSerial")?)?,
+        cancel_armed: field(c"cancelArmed")
+            .ok()
+            .map(|value| wire::boolean(&value))
+            .transpose()?
+            .unwrap_or(false),
         raise: field(c"raise")
             .ok()
             .map(|value| counter(&value))

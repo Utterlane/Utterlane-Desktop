@@ -56,7 +56,7 @@ pub(crate) fn snapshot(state: &Snapshot) -> String {
         "{{'instance': <{}>, 'revision': <uint64 {}>, 'epoch': <uint64 {}>, 'generation': <uint64 {}>, \
         'mode': <{}>, 'visible': <{}>, 'collapse': <{}>, 'theme': <'{theme}'>, 'scale': <uint32 {}>, \
         'capture': <'{capture}'>, 'status': <{}>, 'elapsed': <uint32 {}>, 'progressKind': <'{progress}'>, \
-        'keyboardWanted': <{}>, 'keyboardSerial': <uint64 {}>, 'raise': <uint64 {}>",
+        'keyboardWanted': <{}>, 'keyboardSerial': <uint64 {}>, 'cancelArmed': <{}>, 'raise': <uint64 {}>",
         quote(&state.instance),
         state.revision,
         state.epoch,
@@ -69,6 +69,7 @@ pub(crate) fn snapshot(state: &Snapshot) -> String {
         state.elapsed,
         state.keyboard_wanted,
         state.keyboard_serial,
+        state.cancel_armed,
         state.raise,
     );
     if let Some(take) = state.take {

@@ -85,6 +85,8 @@ enum Hit {
     Edge(Edges),
     Action(usize),
     Scale(bool),
+    ModeLabel,
+    Mode(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -111,7 +113,16 @@ impl Extent {
         Rectangle::with_size(Size::new(self.width as f32, self.height as f32)).contains(point)
     }
 
-    fn hit(self, point: Point, bar_height: f32, zoom: f32, reveal: f32, menu: bool) -> Option<Hit> {
+    fn hit(
+        self,
+        point: Point,
+        bar_height: f32,
+        zoom: f32,
+        reveal: f32,
+        menu: bool,
+        modes: bool,
+        cancel: bool,
+    ) -> Option<Hit> {
         if !self.contains(point) {
             return None;
         }
@@ -127,8 +138,17 @@ impl Extent {
             .contains(point)
             .then_some(Hit::Capture);
         }
-        if menu && point.y >= height - ROW * zoom {
-            return Some(Hit::Scale(point.x < width / 2.));
+        if menu {
+            if point.y >= height - ROW * zoom {
+                return Some(Hit::Scale(point.x < width / 2.));
+            }
+        } else if modes {
+            let bounds = Rectangle::with_size(Size::new(width, height));
+            for index in 0..platform_actions::live_modes::MODES.len() {
+                if mode_label_box(bounds, index, zoom).contains(point) {
+                    return Some(Hit::Mode(index));
+                }
+            }
         }
         let edge = |position, end| {
             if position < 5. * zoom {
@@ -147,10 +167,11 @@ impl Extent {
             return None;
         }
         let (grip, keyboard, capture, tools) = columns(width, zoom);
+        let count = tool_count(cancel);
         // The utility strip is painted after Record and can overlap its column during reveal.
         if point.x >= width - tools {
-            return CONTROLS.iter().enumerate().find_map(|(index, _)| {
-                let (left, size) = tool_box(width, tools, index);
+            return (0..count).find_map(|index| {
+                let (left, size) = tool_box(width, tools, index, count);
                 (point.x >= left && point.x < left + size).then_some(Hit::Action(index))
             });
         }
@@ -162,6 +183,9 @@ impl Extent {
         }
         if point.x < grip + keyboard + capture {
             return Some(Hit::Capture);
+        }
+        if point.x < width - tools {
+            return Some(Hit::ModeLabel);
         }
         None
     }
@@ -186,6 +210,8 @@ struct App {
     keyboard: Interactivity,
     focus: usize,
     menu: bool,
+    modes: bool,
+    cancel_hover: bool,
     deadline: Option<Instant>,
 }
 
@@ -235,6 +261,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         keyboard: Interactivity::None,
         focus: 0,
         menu: false,
+        modes: false,
+        cancel_hover: false,
         deadline: None,
     };
     // The first commit only establishes the layer role. Private drawing and input wait for the real display check.
@@ -325,6 +353,7 @@ impl App {
                 Event::Window(window::Event::Unfocused) => {
                     self.focus = 0;
                     self.menu = false;
+                    self.modes = false;
                     self.cancel();
                     if let Some(action) = self.host.release_keyboard() {
                         if !self.client.command(action) {
@@ -349,11 +378,21 @@ impl App {
                 }
                 Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     self.pointer = Some(position);
+                    let over_cancel = self.hit(position) == Some(Hit::Action(0))
+                        && self.cancel_visible();
+                    if self.cancel_hover && !over_cancel {
+                        self.disarm_cancel();
+                    }
+                    self.cancel_hover = over_cancel;
                     self.host.pointer_hover(self.inside(position), now);
                     self.moved(Pointer::Mouse, position, now);
                 }
                 Event::Mouse(mouse::Event::CursorLeft) => {
                     self.pointer = None;
+                    if self.cancel_hover {
+                        self.disarm_cancel();
+                    }
+                    self.cancel_hover = false;
                     self.host.pointer_hover(false, now);
                 }
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
@@ -369,6 +408,7 @@ impl App {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
                     if self.pointer.and_then(|point| self.hit(point)) == Some(Hit::Grip) {
                         self.menu = !self.menu;
+                        self.modes = false;
                     }
                 }
                 Event::Touch(touch::Event::FingerPressed { id, position }) => {
@@ -465,7 +505,9 @@ impl App {
             )));
         }
         let mut view = self.host.view(self.meter_width());
-        view.held |= self.menu || self.gesture.is_some_and(|gesture| !gesture.dot);
+        view.held |= self.menu
+            || self.modes
+            || self.gesture.is_some_and(|gesture| !gesture.dot);
         if self.last_view != Some(view) {
             self.last_view = Some(view);
             self.client.report(view);
@@ -546,7 +588,7 @@ impl App {
             .into_iter()
             .filter(|present| *present)
             .count() as f32
-        }) + if self.menu { ROW } else { 0. };
+        }) + if self.menu || self.modes { ROW } else { 0. };
         let height = (bar + extra * scale * reveal).min(self.work.height);
         let x = (full.x + (full.width - width) / 2.).clamp(0., (self.work.width - width).max(0.));
         let y = (full.y + (full.height - bar) / 2.).clamp(0., (self.work.height - height).max(0.));
@@ -563,6 +605,21 @@ impl App {
         self.extent.contains(point)
     }
 
+    fn cancel_visible(&self) -> bool {
+        self.host.presentation().is_some_and(|(state, _)| {
+            matches!(
+                state.capture,
+                Capture::Starting | Capture::Recording | Capture::StopTail
+            )
+        })
+    }
+
+    fn disarm_cancel(&mut self) {
+        if self.host.presentation().is_some_and(|(state, _)| state.cancel_armed) {
+            let _ = self.host.command(Command::CancelRecordingDisarm);
+        }
+    }
+
     fn hit(&self, point: Point) -> Option<Hit> {
         self.extent.hit(
             point,
@@ -570,6 +627,8 @@ impl App {
             self.zoom(),
             self.reveal(),
             self.menu,
+            self.modes,
+            self.cancel_visible(),
         )
     }
 
@@ -661,6 +720,33 @@ impl App {
     }
 
     fn activate(&mut self, hit: Hit) -> Option<Invocation> {
+        if hit == Hit::ModeLabel {
+            if self.host.presentation().is_some() {
+                self.modes = !self.modes;
+                self.menu = false;
+            }
+            return None;
+        }
+        if let Hit::Mode(index) = hit {
+            let (mode, capture) = {
+                let state = &self.host.presentation()?.0;
+                (state.mode.clone(), state.capture)
+            };
+            let target = *platform_actions::live_modes::MODES.get(index)?;
+            let capturing = matches!(
+                capture,
+                Capture::Starting | Capture::Recording | Capture::StopTail
+            );
+            if platform_actions::live_modes::switch_block_reason(&mode, target, capturing)
+                .is_some()
+                || mode == target
+            {
+                return None;
+            }
+            self.modes = false;
+            return self.host.command(Command::Mode(index as u8));
+        }
+        let cancel = self.cancel_visible();
         let command = match hit {
             Hit::Capture => {
                 if self.host.presentation()?.0.capture == Capture::Idle {
@@ -670,15 +756,31 @@ impl App {
                 }
             }
             Hit::Keyboard => Command::KeyboardEnter,
-            Hit::Action(index) => CONTROLS.get(index)?.1,
+            Hit::Action(index) => {
+                if cancel && index == 0 {
+                    Command::CancelRecording
+                } else {
+                    CONTROLS.get(index - usize::from(cancel))?.1
+                }
+            }
             Hit::Scale(increase) => Command::StepScale(increase),
             _ => return None,
         };
         if matches!(
             command,
-            Command::Recents | Command::Settings | Command::Restore | Command::Hide
+            Command::Recents
+                | Command::Settings
+                | Command::Restore
+                | Command::Hide
+                | Command::CancelRecording
         ) {
             self.menu = false;
+            self.modes = false;
+        }
+        if matches!(
+            command,
+            Command::Recents | Command::Settings | Command::Restore | Command::Hide
+        ) {
             if let Some(leave) = self.host.release_keyboard() {
                 let _ = self.client.command(leave);
             }
@@ -690,10 +792,17 @@ impl App {
         if self.host.view(0).keyboard != Keyboard::Focused {
             return true;
         }
-        let count = if self.menu { 2 } else { CONTROLS.len() + 3 };
+        let count = if self.menu {
+            2
+        } else if self.modes {
+            5
+        } else {
+            tool_count(self.cancel_visible()) + 4
+        };
         match key.as_ref() {
-            Key::Named(Named::Escape) if self.menu => {
+            Key::Named(Named::Escape) if self.menu || self.modes => {
                 self.menu = false;
+                self.modes = false;
                 self.focus = 0;
             }
             Key::Named(Named::Escape) => {
@@ -706,24 +815,28 @@ impl App {
                 self.focus = (self.focus + if modifiers.shift() { count - 1 } else { 1 }) % count
             }
             Key::Named(Named::ContextMenu | Named::F10) if self.focus == 0 => {
-                self.menu = !self.menu
+                self.menu = !self.menu;
+                self.modes = false;
             }
             Key::Named(Named::Enter | Named::Space) => {
                 let hit = if self.menu {
                     Hit::Scale(self.focus == 0)
+                } else if self.modes {
+                    Hit::Mode(self.focus.min(4))
                 } else {
                     match self.focus {
                         0 => Hit::Grip,
                         1 => Hit::Keyboard,
                         2 => Hit::Capture,
-                        index => Hit::Action(index - 3),
+                        3 => Hit::ModeLabel,
+                        index => Hit::Action(index - 4),
                     }
                 };
                 return self
                     .activate(hit)
                     .is_none_or(|action| self.client.command(action));
             }
-            Key::Named(key) if self.focus == 0 && !self.menu => {
+            Key::Named(key) if self.focus == 0 && !self.menu && !self.modes => {
                 let (x, y) = match key {
                     Named::ArrowLeft => (-1, 0),
                     Named::ArrowRight => (1, 0),
@@ -773,10 +886,65 @@ fn columns(width: f32, scale: f32) -> (f32, f32, f32, f32) {
     )
 }
 
+fn tool_count(cancel: bool) -> usize {
+    CONTROLS.len() + usize::from(cancel)
+}
+
+fn tool_entry(index: usize, cancel: bool) -> Option<(&'static str, Command)> {
+    if cancel && index == 0 {
+        Some(("Cancel", Command::CancelRecording))
+    } else {
+        CONTROLS.get(index - usize::from(cancel)).copied()
+    }
+}
+
 /// The utility controls share the strip evenly now that the keyboard control has left it.
-fn tool_box(width: f32, tools: f32, index: usize) -> (f32, f32) {
-    let slot = tools / CONTROLS.len() as f32;
+fn tool_box(width: f32, tools: f32, index: usize, count: usize) -> (f32, f32) {
+    let slot = tools / count.max(1) as f32;
     (width - tools + slot * index as f32, slot)
+}
+
+fn mode_label_box(bounds: Rectangle, index: usize, zoom: f32) -> Rectangle {
+    let slot = bounds.width / 5.;
+    Rectangle {
+        x: slot * index as f32,
+        y: bounds.height - 36. * zoom,
+        width: slot,
+        height: 18. * zoom,
+    }
+}
+
+fn mode_reason_box(bounds: Rectangle, zoom: f32) -> Rectangle {
+    Rectangle {
+        x: 0.,
+        y: bounds.height - 18. * zoom,
+        width: bounds.width,
+        height: 18. * zoom,
+    }
+}
+
+/// The focus ring follows the visible entries of an open menu instead of the
+/// underlying control bar that keyboard indices normally address.
+fn menu_focus_box(
+    bounds: Rectangle,
+    focus: usize,
+    menu: bool,
+    modes: bool,
+    zoom: f32,
+) -> Option<Rectangle> {
+    if menu {
+        let width = bounds.width / 2.;
+        Some(Rectangle {
+            x: if focus == 0 { 0. } else { width },
+            y: bounds.height - ROW * zoom,
+            width,
+            height: ROW * zoom,
+        })
+    } else if modes {
+        Some(mode_label_box(bounds, focus.min(4), zoom))
+    } else {
+        None
+    }
 }
 
 fn adjust(rect: Rectangle, work: Size, minimum: Size, dx: f32, dy: f32, edge: Edges) -> Rectangle {
@@ -892,6 +1060,15 @@ impl canvas::Program<Message> for App {
             Color::from_rgb8(179, 38, 30)
         };
         let green = Color::from_rgb8(37, 143, 89);
+        let amber = if state.dark {
+            Color::from_rgb8(244, 204, 117)
+        } else {
+            Color::from_rgb8(169, 117, 11)
+        };
+        let cancel = matches!(
+            state.capture,
+            Capture::Starting | Capture::Recording | Capture::StopTail
+        );
         let dot = if live { red } else { green };
         let blend = Color {
             r: dot.r + (color.r - dot.r) * reveal,
@@ -936,7 +1113,13 @@ impl canvas::Program<Message> for App {
                 },
                 grip + keyboard,
                 y,
-                if live { red } else { blue },
+                if live {
+                    red
+                } else if state.capture == Capture::Starting {
+                    blue
+                } else {
+                    amber
+                },
             );
             let meter_x = grip + keyboard + capture;
             let meter_width = (bounds.width - meter_x - tools - 8. * zoom).max(0.);
@@ -975,8 +1158,19 @@ impl canvas::Program<Message> for App {
                     }
                 },
             );
-            for (index, (name, _)) in CONTROLS.iter().enumerate() {
-                let (x, width) = tool_box(bounds.width, tools, index);
+            let count = tool_count(cancel);
+            let cancel_hover = cancel
+                && self
+                    .pointer
+                    .and_then(|point| self.hit(point))
+                    == Some(Hit::Action(0));
+            for index in 0..count {
+                let Some((name, _)) = tool_entry(index, cancel) else {
+                    continue;
+                };
+                let (x, width) = tool_box(bounds.width, tools, index, count);
+                let is_cancel = cancel && index == 0;
+                let armed = is_cancel && state.cancel_armed;
                 frame.with_clip(
                     Rectangle {
                         x,
@@ -986,22 +1180,48 @@ impl canvas::Program<Message> for App {
                     },
                     |frame| {
                         frame.translate(Vector::new(x, 0.));
-                        label(frame, name, 2. * zoom, y, ink);
+                        if armed {
+                            frame.fill_rectangle(
+                                Point::new(2. * zoom, 5. * zoom),
+                                Size::new((width - 4. * zoom).max(1.), (bar - 10. * zoom).max(1.)),
+                                Color { a: 0.18, ..red },
+                            );
+                        }
+                        let color = if is_cancel && (armed || cancel_hover) {
+                            red
+                        } else {
+                            ink
+                        };
+                        label(frame, name, 2. * zoom, y, color);
                     },
                 );
             }
             if self.host.view(0).keyboard == Keyboard::Focused {
-                let (x, width) = match self.focus {
-                    0 => (4. * zoom, grip - 4. * zoom),
-                    1 => (grip, keyboard),
-                    2 => (grip + keyboard, capture),
-                    index => tool_box(bounds.width, tools, index - 3),
+                let path = if let Some(rect) =
+                    menu_focus_box(bounds, self.focus, self.menu, self.modes, zoom)
+                {
+                    Path::rounded_rectangle(
+                        Point::new(rect.x + 2. * zoom, rect.y + 2. * zoom),
+                        Size::new(
+                            (rect.width - 4. * zoom).max(1.),
+                            (rect.height - 4. * zoom).max(1.),
+                        ),
+                        (4. * zoom).into(),
+                    )
+                } else {
+                    let (x, width) = match self.focus {
+                        0 => (4. * zoom, grip - 4. * zoom),
+                        1 => (grip, keyboard),
+                        2 => (grip + keyboard, capture),
+                        3 => (meter_x, meter_width),
+                        index => tool_box(bounds.width, tools, index - 4, count),
+                    };
+                    Path::rounded_rectangle(
+                        Point::new(x, 4. * zoom),
+                        Size::new(width, (bar - 8. * zoom).max(1.)),
+                        (4. * zoom).into(),
+                    )
                 };
-                let path = Path::rounded_rectangle(
-                    Point::new(x, 4. * zoom),
-                    Size::new(width, (bar - 8. * zoom).max(1.)),
-                    (4. * zoom).into(),
-                );
                 frame.stroke(
                     &path,
                     Stroke::default().with_width(2. * zoom).with_color(blue),
@@ -1047,6 +1267,55 @@ impl canvas::Program<Message> for App {
                     bounds.height - 25. * zoom,
                     blue,
                 );
+            } else if self.modes {
+                let capturing = matches!(
+                    state.capture,
+                    Capture::Starting | Capture::Recording | Capture::StopTail
+                );
+                for (index, target) in platform_actions::live_modes::MODES.iter().enumerate() {
+                    let blocked =
+                        platform_actions::live_modes::switch_block_reason(&state.mode, target, capturing);
+                    let label_box = mode_label_box(bounds, index, zoom);
+                    frame.with_clip(
+                        label_box,
+                        |frame| {
+                            label(
+                                frame,
+                                target,
+                                label_box.x + 4. * zoom,
+                                label_box.y,
+                                if blocked.is_some() { ink } else { blue },
+                            );
+                        },
+                    );
+                }
+                let reason = platform_actions::live_modes::switch_block_reason(
+                    &state.mode,
+                    "Lecture",
+                    capturing,
+                )
+                .or_else(|| {
+                    platform_actions::live_modes::switch_block_reason(
+                        &state.mode,
+                        &state.mode,
+                        capturing,
+                    )
+                });
+                if let Some(reason) = reason {
+                    let reason_box = mode_reason_box(bounds, zoom);
+                    frame.with_clip(
+                        reason_box,
+                        |frame| {
+                            label(
+                                frame,
+                                reason,
+                                8. * zoom,
+                                reason_box.y,
+                                ink,
+                            );
+                        },
+                    );
+                }
             }
         }
         vec![frame.into_geometry()]
@@ -1168,7 +1437,7 @@ mod tests {
             radius: 14,
         };
         assert_eq!(
-            extent.hit(Point::new(238., 18.), 40., 1., 0.6, false),
+            extent.hit(Point::new(238., 18.), 40., 1., 0.6, false, false, false),
             Some(Hit::Action(3)),
         );
         let compact = Extent {
@@ -1176,9 +1445,107 @@ mod tests {
             ..extent
         };
         assert_eq!(
-            compact.hit(Point::new(80., 18.), 40., 1., 0.48, false),
+            compact.hit(Point::new(80., 18.), 40., 1., 0.48, false, false, false),
             Some(Hit::Action(0)),
         );
+        assert_eq!(
+            extent.hit(Point::new(140., 18.), 40., 1., 0.6, false, false, true),
+            Some(Hit::Action(0)),
+        );
+        assert_eq!(
+            extent.hit(Point::new(110., 18.), 40., 1., 0.6, false, false, true),
+            Some(Hit::ModeLabel),
+        );
+    }
+
+    #[test]
+    fn mode_menu_hit_testing_uses_only_the_visible_label_boxes() {
+        let bounds = Rectangle {
+            x: 0.,
+            y: 0.,
+            width: 300.,
+            height: 100.,
+        };
+        let extent = Extent {
+            x: 0,
+            y: 0,
+            width: 300,
+            height: 100,
+            radius: 14,
+        };
+        for index in 0..platform_actions::live_modes::MODES.len() {
+            let label = mode_label_box(bounds, index, 1.);
+            let point = Point::new(label.x + label.width / 2., label.y + label.height / 2.);
+            assert_eq!(
+                extent.hit(point, 40., 1., 1., false, true, false),
+                Some(Hit::Mode(index)),
+                "label {index} at {point:?}"
+            );
+        }
+        let reason = mode_reason_box(bounds, 1.);
+        assert_eq!(
+            extent.hit(
+                Point::new(reason.x + reason.width / 2., reason.y + reason.height / 2.),
+                40.,
+                1.,
+                1.,
+                false,
+                true,
+                false,
+            ),
+            None,
+            "the Lecture reason row is informational, not a mode button"
+        );
+        let label = mode_label_box(bounds, 0, 1.);
+        assert_eq!(
+            extent.hit(
+                Point::new(label.x + 2., label.y - 2.),
+                40.,
+                1.,
+                1.,
+                false,
+                true,
+                false,
+            ),
+            None,
+            "gaps around the visible label boxes do not activate a mode"
+        );
+    }
+
+    #[test]
+    fn open_menu_focus_rings_follow_visible_menu_entries() {
+        let bounds = Rectangle {
+            x: 0.,
+            y: 0.,
+            width: 300.,
+            height: 100.,
+        };
+        for index in 0..platform_actions::live_modes::MODES.len() {
+            assert_eq!(
+                menu_focus_box(bounds, index, false, true, 1.),
+                Some(mode_label_box(bounds, index, 1.)),
+                "mode entry {index}"
+            );
+        }
+        assert_eq!(
+            menu_focus_box(bounds, 0, true, false, 1.),
+            Some(Rectangle {
+                x: 0.,
+                y: bounds.height - ROW,
+                width: 150.,
+                height: ROW,
+            })
+        );
+        assert_eq!(
+            menu_focus_box(bounds, 1, true, false, 1.),
+            Some(Rectangle {
+                x: 150.,
+                y: bounds.height - ROW,
+                width: 150.,
+                height: ROW,
+            })
+        );
+        assert_eq!(menu_focus_box(bounds, 3, false, false, 1.), None);
     }
 
     #[test]
@@ -1190,10 +1557,41 @@ mod tests {
             height: 32,
             radius: 14,
         };
-        assert_eq!(extent.hit(Point::new(125., 16.), 40., 1., 0.3, false), None);
         assert_eq!(
-            extent.hit(Point::new(70., 16.), 40., 1., 0.3, false),
+            extent.hit(Point::new(125., 16.), 40., 1., 0.3, false, false, false),
+            None
+        );
+        assert_eq!(
+            extent.hit(Point::new(70., 16.), 40., 1., 0.3, false, false, false),
             Some(Hit::Capture),
+        );
+    }
+
+    #[test]
+    fn mode_menu_titles_and_reason_stay_inside_their_clipped_slots() {
+        let bounds = Rectangle {
+            x: 0.,
+            y: 0.,
+            width: 260.,
+            height: 100.,
+        };
+        let mut previous_right = -1.;
+        for index in 0..5 {
+            let label_box = mode_label_box(bounds, index, 1.);
+            assert!(label_box.x >= 0.);
+            assert!(label_box.width > 0. && label_box.width < bounds.width);
+            assert!(label_box.x >= previous_right - 0.001);
+            assert!(label_box.x + label_box.width <= bounds.width + 0.001);
+            assert!(label_box.y >= 0. && label_box.y + label_box.height <= bounds.height);
+            previous_right = label_box.x + label_box.width;
+        }
+        let reason_box = mode_reason_box(bounds, 1.);
+        assert_eq!(reason_box.x, 0.);
+        assert!(reason_box.width <= bounds.width);
+        assert!(reason_box.y >= 0. && reason_box.y + reason_box.height <= bounds.height);
+        assert_eq!(
+            tool_entry(0, true),
+            Some(("Cancel", Command::CancelRecording)),
         );
     }
 

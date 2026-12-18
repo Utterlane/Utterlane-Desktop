@@ -287,6 +287,20 @@ impl Preferences {
         self.routes.home_mode.is_some()
     }
 
+    /// Confirmed Meeting speaker-label choice: (switch on for automatic
+    /// detection or One speaker, one-speaker fixed attribution active).
+    pub(crate) fn meeting_speaker_choice(&self) -> Option<(bool, bool)> {
+        let prefs = self.routes.confirmed.as_ref()?;
+        Some((
+            prefs.meeting_speaker_labels || prefs.meeting_one_speaker,
+            prefs.meeting_one_speaker,
+        ))
+    }
+
+    pub(crate) fn capture_preferences_writable(&self) -> bool {
+        self.writable == Some(true) && self.routes.confirmed.is_some()
+    }
+
     pub(super) fn apply_routes(&mut self, msg: RouteMessage) -> io::Result<Effect> {
         match msg {
             RouteMessage::EditMode(mode) => {
@@ -565,6 +579,172 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
+
+    #[test]
+    fn home_meeting_switch_maps_off_automatic_and_one_speaker_without_silent_retargeting() {
+        let mut prefs = Preferences {
+            writable: Some(true),
+            ..Default::default()
+        };
+        let state = |prefs: &Preferences| prefs.meeting_speaker_choice();
+        assert_eq!(state(&prefs), None);
+        prefs.routes.observe(&CapturePreferences {
+            meeting_speaker_labels: false,
+            meeting_one_speaker: false,
+            ..Default::default()
+        });
+        assert_eq!(state(&prefs), Some((false, false)));
+        prefs.routes.observe(&CapturePreferences {
+            meeting_speaker_labels: true,
+            meeting_one_speaker: false,
+            ..Default::default()
+        });
+        assert_eq!(state(&prefs), Some((true, false)));
+        prefs.routes.observe(&CapturePreferences {
+            meeting_speaker_labels: false,
+            meeting_one_speaker: true,
+            ..Default::default()
+        });
+        assert_eq!(state(&prefs), Some((true, true)));
+        assert!(prefs.capture_preferences_writable());
+        for flag in [true, false] {
+            let change = CapturePreference::MeetingSpeakerLabels(flag);
+            let effect = prefs
+                .apply_routes(RouteMessage::Change(change))
+                .unwrap();
+            assert!(matches!(
+                effect,
+                Effect::Request(Request::CapturePreference(
+                    CapturePreference::MeetingSpeakerLabels(enabled)
+                )) if enabled == flag
+            ));
+        }
+        // Turning the two-state switch Off explicitly clears One speaker; turning it
+        // On selects Automatic rather than preserving a hidden three-way state.
+        prefs.writable = Some(false);
+        assert!(!prefs.capture_preferences_writable());
+    }
+
+    #[test]
+    fn home_meeting_speaker_controls_show_off_ready_missing_model_and_one_speaker_states() {
+        let mut view = crate::workspace::ViewState {
+            page: crate::workspace::Page::Home,
+            mode: "Meeting".into(),
+            ..Default::default()
+        };
+        let mut prefs = Preferences {
+            writable: Some(true),
+            ..Default::default()
+        };
+        let words = |prefs: &Preferences, model_ready: bool, view: &crate::workspace::ViewState| {
+            crate::surfaces::surface_words(
+                crate::workspace::home_page(view, prefs, model_ready, false)
+                    .map(crate::app::Message::Workspace),
+            )
+        };
+        prefs.routes.observe(&CapturePreferences {
+            meeting_speaker_labels: false,
+            meeting_one_speaker: false,
+            ..Default::default()
+        });
+        let off = words(&prefs, false, &view);
+        for expected in ["Speaker labels", "Off", "Plain transcription only"] {
+            assert!(off.iter().any(|word| word == expected), "{expected}: {off:?}");
+        }
+        prefs.routes.observe(&CapturePreferences {
+            meeting_speaker_labels: true,
+            meeting_one_speaker: false,
+            ..Default::default()
+        });
+        let ready = words(&prefs, true, &view);
+        for expected in ["Speaker labels", "On", "Speaker model ready"] {
+            assert!(ready.iter().any(|word| word == expected), "{expected}: {ready:?}");
+        }
+        let missing = words(&prefs, false, &view);
+        for expected in [
+            "Speaker labels",
+            "On",
+            "Speaker model unavailable",
+            "Set up speaker model",
+        ] {
+            assert!(
+                missing.iter().any(|word| word == expected),
+                "{expected}: {missing:?}"
+            );
+        }
+        prefs.routes.observe(&CapturePreferences {
+            meeting_speaker_labels: false,
+            meeting_one_speaker: true,
+            ..Default::default()
+        });
+        let one = words(&prefs, false, &view);
+        for expected in ["Speaker labels", "On", "One speaker (no speaker model)"] {
+            assert!(one.iter().any(|word| word == expected), "{expected}: {one:?}");
+        }
+        // The switch stays available during recording while the Meeting mode is shown.
+        view.can_stop = true;
+        view.active = true;
+        let active = words(&prefs, false, &view);
+        assert!(active.iter().any(|word| word == "Speaker labels"));
+        assert!(active.iter().any(|word| word == "One speaker (no speaker model)"));
+        assert!(
+            active
+                .iter()
+                .any(|word| word.contains("Stop recording first to switch to Lecture")),
+            "{active:?}"
+        );
+    }
+
+    #[test]
+    fn home_speaker_setup_button_exposes_its_settings_invoker_focus_target() {
+        use iced::advanced::{
+            Layout, layout::Limits,
+            widget::{Id, Operation, Tree, operation},
+        };
+        use iced::{Font, Pixels, Renderer, Size};
+
+        let view = crate::workspace::ViewState {
+            page: crate::workspace::Page::Home,
+            mode: "Meeting".into(),
+            ..Default::default()
+        };
+        let mut prefs = Preferences {
+            writable: Some(true),
+            ..Default::default()
+        };
+        prefs.routes.observe(&CapturePreferences {
+            meeting_speaker_labels: true,
+            meeting_one_speaker: false,
+            ..Default::default()
+        });
+        let renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+        let mut ui = crate::workspace::home_page(&view, &prefs, false, false);
+        let mut tree = Tree::new(ui.as_widget());
+        let node = ui.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(Size::ZERO, Size::new(1200., 720.)),
+        );
+        let target = Id::from("home-meeting-speaker-setup");
+        let mut focus = operation::focusable::focus(target.clone());
+        ui.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut focus,
+        );
+        let mut query = operation::focusable::is_focused(target);
+        ui.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::black_box(&mut query),
+        );
+        assert!(
+            matches!(query.finish(), operation::Outcome::Some(true)),
+            "Settings must be able to restore focus to Set up speaker model"
+        );
+    }
 
     #[test]
     fn home_routes_are_pinned_to_the_opening_mode_without_overwriting_general_routes() {

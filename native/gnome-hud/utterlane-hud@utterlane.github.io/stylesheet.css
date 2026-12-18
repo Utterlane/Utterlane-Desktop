@@ -76,3 +76,64 @@
   background-color: #233954;
   color: #e9effc;
 }
+
+.utterlane-button.utterlane-record {
+  color: #a9750b;
+  font-weight: bold;
+}
+.utterlane-dark .utterlane-button.utterlane-record {
+  color: #f4cc75;
+}
+.utterlane-button.utterlane-record.utterlane-recording {
+  color: #b3261e;
+}
+.utterlane-dark .utterlane-button.utterlane-record.utterlane-recording {
+  color: #f2b8b5;
+}
+.utterlane-button.utterlane-cancel {
+  color: #15263f;
+}
+.utterlane-dark .utterlane-button.utterlane-cancel {
+  color: #e9effc;
+}
+.utterlane-button.utterlane-cancel:hover,
+.utterlane-button.utterlane-cancel:focus {
+  color: #b3261e;
+}
+.utterlane-dark .utterlane-button.utterlane-cancel:hover,
+.utterlane-dark .utterlane-button.utterlane-cancel:focus {
+  color: #f2b8b5;
+}
+.utterlane-button.utterlane-cancel-armed {
+  color: #b3261e;
+  border: 1px solid #b3261e;
+  background-color: rgba(179, 38, 30, 0.16);
+}
+.utterlane-dark .utterlane-button.utterlane-cancel-armed {
+  color: #f2b8b5;
+  border-color: #f2b8b5;
+  background-color: rgba(242, 184, 181, 0.16);
+}
+.utterlane-mode-button {
+  padding: 0;
+  border: none;
+  background-color: transparent;
+}
+.utterlane-mode-menu {
+  spacing: 2px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  background-color: #eaf1ff;
+  color: #15263f;
+}
+.utterlane-dark .utterlane-mode-menu {
+  background-color: #233954;
+  color: #e9effc;
+}
+.utterlane-mode-row {
+  spacing: 4px;
+}
+.utterlane-mode-reason {
+  font-size: 9pt;
+  font-weight: normal;
+}

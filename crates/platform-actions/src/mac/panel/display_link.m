@@ -231,6 +231,13 @@ void utterlane_hud_track(NSView *view) {
     [view addTrackingArea:tracking];
 }
 
+void utterlane_hud_track_control(NSView *view, NSObject *owner) {
+    NSTrackingArea *tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+        owner:owner userInfo:nil];
+    [view addTrackingArea:tracking];
+}
+
 void utterlane_hud_appearance(NSView *view, bool dark) {
     view.appearance = [NSAppearance appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
 }
@@ -239,9 +246,56 @@ void utterlane_hud_capture_tint(NSButton *button, bool active, bool dark) {
     NSColor *color = active
         ? (dark ? [NSColor colorWithSRGBRed:0.95 green:0.72 blue:0.71 alpha:1.]
                 : [NSColor colorWithSRGBRed:0.70 green:0.15 blue:0.12 alpha:1.])
-        : NSColor.labelColor;
+        : (dark ? [NSColor colorWithSRGBRed:244.0 / 255.0 green:204.0 / 255.0 blue:117.0 / 255.0 alpha:1.]
+                : [NSColor colorWithSRGBRed:169.0 / 255.0 green:117.0 / 255.0 blue:11.0 / 255.0 alpha:1.]);
     button.attributedTitle = [[NSAttributedString alloc] initWithString:button.title
         attributes:@{NSForegroundColorAttributeName: color}];
+}
+
+void utterlane_hud_cancel_tint(NSButton *button, bool armed, bool dark) {
+    NSColor *color = armed
+        ? (dark ? [NSColor colorWithSRGBRed:0.95 green:0.72 blue:0.71 alpha:1.]
+                : [NSColor colorWithSRGBRed:0.70 green:0.15 blue:0.12 alpha:1.])
+        : NSColor.labelColor;
+    if (@available(macOS 10.14, *)) button.contentTintColor = color;
+    button.attributedTitle = [[NSAttributedString alloc] initWithString:button.title
+        attributes:@{NSForegroundColorAttributeName: color}];
+}
+
+void utterlane_hud_cancel_icon(NSButton *button) {
+    NSImage *image = [NSImage imageWithSize:NSMakeSize(16, 16) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+        [NSGraphicsContext saveGraphicsState];
+        NSAffineTransform *transform = [NSAffineTransform transform];
+        [transform scaleBy:16. / 24.];
+        [transform concat];
+        NSBezierPath *path = [NSBezierPath bezierPath];
+        [path moveToPoint:NSMakePoint(4, 17)];
+        [path lineToPoint:NSMakePoint(20, 17)];
+        [path moveToPoint:NSMakePoint(9, 17)];
+        [path lineToPoint:NSMakePoint(9, 20)];
+        [path lineToPoint:NSMakePoint(15, 20)];
+        [path lineToPoint:NSMakePoint(15, 17)];
+        [path moveToPoint:NSMakePoint(6, 17)];
+        [path lineToPoint:NSMakePoint(7, 4)];
+        [path lineToPoint:NSMakePoint(17, 4)];
+        [path lineToPoint:NSMakePoint(18, 17)];
+        [path moveToPoint:NSMakePoint(10, 13)];
+        [path lineToPoint:NSMakePoint(10, 7)];
+        [path moveToPoint:NSMakePoint(14, 13)];
+        [path lineToPoint:NSMakePoint(14, 7)];
+        path.lineWidth = 1.65;
+        path.lineCapStyle = NSLineCapStyleRound;
+        path.lineJoinStyle = NSLineJoinStyleRound;
+        [NSColor.blackColor setStroke];
+        [path stroke];
+        [NSGraphicsContext restoreGraphicsState];
+        return YES;
+    }];
+    image.template = YES;
+    button.title = @"";
+    button.image = image;
+    button.imagePosition = NSImageOnly;
+    button.imageScaling = NSImageScaleNone;
 }
 
 void utterlane_hud_keyboard_icon(NSButton *button) {

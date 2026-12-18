@@ -47,6 +47,16 @@ function applyRead(view, snapshot, frame) {
     return { snapshot: current, frame: painted, frameSequence: sequence };
 }
 
+function switchBlockReason(current, target, capturing) {
+    if (!capturing)
+        return null;
+    if (current === "Lecture")
+        return "Stop this Lecture recording before changing capture mode.";
+    if (target === "Lecture")
+        return "Stop recording first to switch to Lecture. Lecture uses computer playback audio and cannot switch live without cutting capture.";
+    return null;
+}
+
 function captureIntent(snapshot) {
     if (!snapshot || !snapshot.visible || !isCounter(snapshot.captureEpoch))
         return null;
@@ -86,4 +96,4 @@ function resizeBar(bar, bounds, edge, dx, dy, minWidth, minHeight) {
 
 // Qt Quick imports the functions above directly; Node exercises the same file without Qt.
 if (typeof module !== "undefined")
-    module.exports = { emptyView, applyRead, captureIntent, dotRelease, clamp, resizeBar };
+    module.exports = { emptyView, applyRead, captureIntent, dotRelease, clamp, resizeBar, switchBlockReason };

@@ -4,7 +4,7 @@ use super::{
     owned_windows::OwnedWindows, preprocessing::Preprocessing,
 };
 use crate::transcription::{EngineSelection, SpeechInputs};
-use crate::live_speakers::SpeakerWords;
+use crate::live_speakers::SpeakerFeed;
 use local_asr::{Cancellation, CrispAsr, TimedWord};
 use std::{
     io::{self, Read},
@@ -25,7 +25,7 @@ pub(crate) struct OwnedLive {
     cancellation: Cancellation,
     results: Option<Receiver<SavedResult>>,
     worker: Option<JoinHandle<bool>>,
-    pub(crate) speakers: Option<SpeakerWords>,
+    pub(crate) speaker_feed: SpeakerFeed,
     pub(crate) pre_normalize_audio: bool,
     /// End of the last accepted or deliberately skipped timed span. This can differ
     /// from the covered-frame total when a disputed join leaves an explicit gap.
@@ -49,7 +49,7 @@ impl OwnedLive {
             })
     }
 
-    pub(crate) fn new(selection: EngineSelection) -> Self {
+    pub(crate) fn new(selection: EngineSelection, speaker_feed: SpeakerFeed) -> Self {
         let monitor = LiveMonitor::for_recording(&selection);
         monitor.0.timestamp_owned.store(true, Ordering::Relaxed);
         let cancellation = Cancellation::default();
@@ -60,7 +60,7 @@ impl OwnedLive {
             cancellation,
             results: None,
             worker: None,
-            speakers: None,
+            speaker_feed,
             pre_normalize_audio: false,
             frontier_end: 0,
         }
@@ -79,7 +79,7 @@ impl OwnedLive {
         let cancellation = self.cancellation.clone();
         let pre_normalize_audio = self.pre_normalize_audio;
         let (send, results) = mpsc::sync_channel(2);
-        let speakers = self.speakers.clone();
+        let speakers = self.speaker_feed.clone();
         match thread::Builder::new()
             .name("utterlane-saved-asr".into())
             .spawn(move || {
@@ -208,9 +208,7 @@ impl OwnedLive {
         // Covered frames stay a sum: the scheduler reports the gap as skipped, so a
         // later timestamp proof cannot mistake a sparse journal for a complete one.
         status.committed_frames += segment.end_frame - segment.start_frame;
-        if let Some(speakers) = &self.speakers {
-            speakers.committed(segment.end_frame);
-        }
+        self.speaker_feed.committed(segment.end_frame);
         status.committed_segments += 1;
         if status
             .tentative
@@ -250,7 +248,7 @@ fn read_and_recognize(
     monitor: &LiveMonitor,
     cancellation: &Cancellation,
     selection: EngineSelection,
-    speakers: Option<SpeakerWords>,
+    speakers: SpeakerFeed,
     pre_normalize_audio: bool,
     mut send: impl FnMut(SavedResult) -> io::Result<()>,
 ) -> io::Result<bool> {
@@ -300,7 +298,7 @@ fn recognize_windows(
     mut windows: OwnedWindows,
     monitor: &LiveMonitor,
     cancellation: &Cancellation,
-    mut speakers: Option<SpeakerWords>,
+    speakers: SpeakerFeed,
     pre_normalize_audio: bool,
     mut decode: impl FnMut(&[i16], InputFormat) -> io::Result<Option<Vec<TimedWord>>>,
     mut commit: impl FnMut(LiveSegment) -> io::Result<()>,
@@ -317,19 +315,14 @@ fn recognize_windows(
     // bounded window starts a fresh chain at its own boundary.
     let mut frontier = 0_u64;
     let mut recovering = false;
-    let mut send_words = |speaker: &mut Option<SpeakerWords>, mut words: Vec<crate::live_speakers::SpeakerWord>, boundary| {
+    let mut send_words = |speakers: &SpeakerFeed, mut words: Vec<crate::live_speakers::SpeakerWord>, boundary| {
         if let Some(first) = words.first_mut() {
             if have_speaker_text {
                 first.text.insert(0, ' ');
             }
             have_speaker_text = true;
         }
-        for word in &mut words {
-            word.journal_boundary = boundary;
-        }
-        if speaker.as_ref().is_some_and(|speaker| !speaker.words(words)) {
-            speaker.take();
-        }
+        speakers.words(words, boundary);
     };
     let mut emit = |first: u64, owned: Range<u64>, pcm: &[i16], eof: bool| {
         cancellation.check()?;
@@ -337,7 +330,7 @@ fn recognize_windows(
         let started = Instant::now();
         let submitted = pcm.iter().any(|&sample| sample != 0);
         let decoded = {
-            let _priority = speakers.as_ref().map(SpeakerWords::prioritize_speech);
+            let _priority = speakers.has_feeds().then(|| speakers.prioritize_speech());
             let prepared = preprocessing.prepare(first, pcm, eof, cancellation)?;
             if !submitted {
                 Vec::new()
@@ -372,7 +365,7 @@ fn recognize_windows(
                 && prior.clears_boundary(seam, quiet, rate / 2)
                 && next.clears_boundary(seam, quiet, rate / 2);
             let mut words = Vec::new();
-            let segment = match prior.join(&mut next, format.sample_rate, speakers.is_some().then_some(&mut words)) {
+            let segment = match prior.join(&mut next, format.sample_rate, Some(&mut words)) {
                 Ok(segment) => segment,
                 Err(JoinConflict) => {
                     // Keep the strict verdict, but do not fail capture or the take.
@@ -405,12 +398,12 @@ fn recognize_windows(
                 monitor.0.quiet_prefix.store(boundary, Ordering::Relaxed);
                 monitor.record_safe_seam(boundary);
             }
-            send_words(&mut speakers, words, boundary);
+            send_words(&speakers, words, boundary);
             checkpointed = true;
         }
         // The current hypothesis can paint immediately without launching a second decode.
-        if !eof && let Some(speaker) = &speakers {
-            speaker.draft(next.speaker_draft(format.sample_rate));
+        if !eof && speakers.has_feeds() {
+            speakers.draft(next.speaker_draft(format.sample_rate));
         }
         monitor.state().tentative = next.draft();
         previous = Some(next);
@@ -427,10 +420,10 @@ fn recognize_windows(
     pass?;
     if let Some(last) = previous {
         let mut words = Vec::new();
-        let segment = last.finish(format.sample_rate, speakers.is_some().then_some(&mut words));
+        let segment = last.finish(format.sample_rate, Some(&mut words));
         let boundary = segment.end_frame;
         commit(segment)?;
-        send_words(&mut speakers, words, boundary);
+        send_words(&speakers, words, boundary);
     }
     Ok(true)
 }
@@ -558,7 +551,7 @@ mod tests {
                 OwnedWindows::new(format).unwrap(),
                 &monitor,
                 &Cancellation::default(),
-                speaker_input.as_ref().map(CaptureSpeakers::word_output),
+                speaker_input.as_ref().map(CaptureSpeakers::word_output).into(),
                 false,
                 |window, _| {
                     let first = u64::try_from(window[0] - 1000).unwrap() * 32;
@@ -674,7 +667,7 @@ mod tests {
                 let mut requests = Vec::new();
                 let complete = recognize_windows(
                     input, format, OwnedWindows::new(format).unwrap(), &LiveMonitor::new(None),
-                    &Cancellation::default(), Some(words), false,
+                    &Cancellation::default(), Some(words).into(), false,
                     |samples, _| {
                         let start = (samples[0] as u64 - 1000) * 32;
                         let end = start + samples.len() as u64;
@@ -768,7 +761,7 @@ mod tests {
             language: None,
             resources: Default::default(),
         };
-        let live = OwnedLive::new(selection);
+        let live = OwnedLive::new(selection, SpeakerFeed::default());
         live.monitor.cancel_saved_audio_drain();
         let fallback = live.into_untimed(UntimedRecognition(None));
         assert_eq!(fallback.cancellation.check().unwrap_err().kind(), io::ErrorKind::Interrupted);
@@ -784,7 +777,7 @@ mod tests {
             OwnedWindows::new(format).unwrap(),
             &LiveMonitor::new(None),
             &Cancellation::default(),
-            None,
+            SpeakerFeed::default(),
             false,
             |_, _| Ok(None),
             |_| panic!("never checkpoint a result that has no native timing"),
@@ -804,7 +797,7 @@ mod tests {
             OwnedWindows::new(format).unwrap(),
             &LiveMonitor::new(None),
             &Cancellation::default(),
-            None,
+            SpeakerFeed::default(),
             false,
             |_, _| {
                 calls += 1;
@@ -838,7 +831,7 @@ mod tests {
             resources: Default::default(),
         };
         std::fs::write(&selection.model, b"synthetic model identity").unwrap();
-        let mut live = OwnedLive::new(selection.clone());
+        let mut live = OwnedLive::new(selection.clone(), SpeakerFeed::default());
         *live.monitor.0.timed_inputs.lock().unwrap() =
             Some(SpeechInputs::read(vec![selection.model.clone()]).unwrap());
         live.captured(source.len() as u64);
@@ -866,7 +859,7 @@ mod tests {
         let monitor = live.monitor.clone();
         let result = recognize_windows(
             bytes.as_slice(), format, OwnedWindows::new(format).unwrap(), &monitor,
-            &Cancellation::default(), None, false,
+            &Cancellation::default(), SpeakerFeed::default(), false,
             |pcm, _| {
                 calls.push(pcm.len());
                 Ok(Some(decode(pcm, calls.len() == 3)))
