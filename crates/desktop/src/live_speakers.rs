@@ -129,7 +129,8 @@ pub struct SpeakerProgressSnapshot {
     /// 16 kHz frames the adaptive schedule deliberately skipped. They are the only live audio a
     /// later speaker pass must revisit. The fixed schedule reports zero.
     pub skipped_frames: u64,
-    /// True once input has closed and the worker is draining the backend tail in `finish`.
+    /// True once Stop closes the input and the worker is finishing audio or
+    /// draining the remaining late words.
     pub finishing: bool,
     pub audio_per_wall: f64,
 }
@@ -917,7 +918,10 @@ fn run(
                 Ok(Request::Draft(_)) | Ok(Request::Source(..)) => {}
                 #[cfg(test)]
                 Ok(Request::Audio(_)) => {}
-                Ok(Request::End) => ended = true,
+                Ok(Request::End) => {
+                    ended = true;
+                    metrics.begin_finish();
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) if ended => {}
                 Err(RecvTimeoutError::Disconnected) => return Err(unavailable()),
@@ -984,7 +988,7 @@ fn run(
             }
             state.call(timeout, || {
                 let active = stream.as_mut().expect("active speaker stream");
-                attribution.finish_audio(&mut **active, capabilities)
+                attribution.finish_audio(&mut **active, capabilities, Some(metrics))
             })?;
             // Drop the backend and release the single streaming slot before waiting
             // for delayed ASR words that still start inside this session's cutoff.
@@ -1366,11 +1370,20 @@ impl Attribution {
         &mut self,
         stream: &mut dyn Backend,
         capabilities: Capabilities,
+        metrics: Option<&SpeakerMetrics>,
     ) -> io::Result<()> {
+        let started = Instant::now();
         stream.finish()?;
-        self.append(stream.poll(), self.accepted, capabilities.final_lag_frames)?;
+        let rows = stream.poll();
+        let elapsed = started.elapsed();
+        let emitted = rows.len();
+        self.append(rows, self.accepted, capabilities.final_lag_frames)?;
         self.finish_clock(self.accepted);
-        self.drain(true)
+        self.drain(true)?;
+        if let Some(metrics) = metrics {
+            metrics.observe_rows(emitted, elapsed);
+        }
+        Ok(())
     }
 
     fn into_spans(self) -> Vec<SpeakerSegment> {
@@ -1382,7 +1395,7 @@ impl Attribution {
         stream: &mut dyn Backend,
         capabilities: Capabilities,
     ) -> io::Result<Vec<SpeakerSegment>> {
-        self.finish_audio(stream, capabilities)?;
+        self.finish_audio(stream, capabilities, None)?;
         Ok(self.into_spans())
     }
     fn append(

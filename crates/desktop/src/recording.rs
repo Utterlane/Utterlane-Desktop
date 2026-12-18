@@ -1104,6 +1104,163 @@ mod speaker_lifecycle_tests {
         }
     }
 
+    struct DeferredVoiceBackend {
+        frames: usize,
+        released: bool,
+    }
+
+    struct DeferredVoiceFactory;
+
+    impl Factory for DeferredVoiceFactory {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                delivery: Delivery::Streaming,
+                live_lag_frames: u64::MAX,
+                final_lag_frames: 0,
+            }
+        }
+
+        fn start(
+            &self,
+            _: &Path,
+            _: local_asr::Cancellation,
+        ) -> io::Result<Box<dyn Backend + Send>> {
+            Ok(Box::new(DeferredVoiceBackend {
+                frames: 0,
+                released: false,
+            }))
+        }
+    }
+
+    impl Backend for DeferredVoiceBackend {
+        fn push(&mut self, pcm: &[i16]) -> io::Result<()> {
+            self.frames += pcm.len();
+            Ok(())
+        }
+
+        fn poll(&mut self) -> Vec<crate::live_speakers::backend::Observation> {
+            if !self.released {
+                return Vec::new();
+            }
+            let rows = std::mem::take(&mut self.frames) / 160;
+            (0..rows)
+                .map(|_| {
+                    let mut row = [0.0; local_asr::speaker_stream::SPEAKER_CHANNELS];
+                    row[0] = 0.95;
+                    row
+                })
+                .collect()
+        }
+
+        fn finish(&mut self) -> io::Result<()> {
+            self.released = true;
+            Ok(())
+        }
+
+        fn cancel(&mut self) {}
+    }
+
+    #[test]
+    fn switched_away_session_finishes_with_final_rows_and_completed_progress_on_stop() {
+        use crate::finalization::{ESTIMATE_STALE_AFTER, FinishingPlan, FinishingProgress, StagePlan};
+
+        let _serial = crate::live_speakers::backend_tests::SERIAL.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = PcmSink::new(dir.path(), "switch-finish").unwrap();
+        let format = InputFormat {
+            sample_rate: 16_000,
+            channels: 1,
+        };
+        let (speakers, mut old_result) = CaptureSpeakers::start_segment_with_factory(
+            "switch-finish",
+            PathBuf::new(),
+            0,
+            Arc::new(DeferredVoiceFactory),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(
+            sink.attach_live_speakers_at_current(speakers, &mut old_result),
+            0
+        );
+        sink.accept(format, &vec![1; 16_000]).unwrap();
+        assert_eq!(sink.end_live_speakers_at_current(), 1_000);
+
+        // The worker flushes its deferred backend rows at cutoff and remains
+        // draining words until Stop sends End.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let progress = old_result.progress();
+            assert!(
+                !progress.finishing,
+                "only Stop closes a switched-away session: {progress:?}"
+            );
+            if progress.processed_frames == 16_000 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "old session did not observe its final rows at cutoff: {progress:?}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        sink.speaker_feed.words(vec![word(800, 950, " late")], 0);
+        await_caption(&old_result, "late");
+        let draining = old_result.progress();
+        assert_eq!(draining.consumed_frames, 16_000);
+        assert_eq!(draining.processed_frames, 16_000);
+        assert!(!draining.finishing);
+
+        sink.finish().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if old_result.progress().finishing {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "old session never entered the finishing phase on Stop: {:?}",
+                old_result.progress()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let snapshot = old_result.progress();
+        assert!(snapshot.finishing);
+        assert_eq!(snapshot.consumed_frames, 16_000);
+        assert_eq!(snapshot.processed_frames, 16_000);
+
+        // The service plan freezes the bounded session span; the finishing
+        // observation must complete it without leaving a sub-100% stale stage.
+        let start = Instant::now();
+        let mut finishing = FinishingProgress::new_at(
+            FinishingPlan::new(16_000, StagePlan::from_seconds(1.0, 1.0, 4.0)).with_live_speakers(
+                Some(StagePlan::from_seconds(1.0, 0.0, snapshot.audio_per_wall)),
+            ),
+            start,
+        );
+        finishing.observe_live_speaker_snapshot(
+            snapshot.processed_frames,
+            snapshot.audio_per_wall,
+            start,
+        );
+        let observed = finishing.live_speaker_projection().unwrap();
+        assert_eq!(observed.fraction, 1.0);
+        assert_eq!(observed.remaining, Duration::ZERO);
+        finishing.finish_live_speakers(start);
+        let projection = finishing.projection();
+        assert_eq!(projection.fraction, 1.0);
+        assert_eq!(projection.remaining, Duration::ZERO);
+        assert_eq!(finishing.stale_at(), None);
+        assert!(!finishing.estimate_unavailable_at(start + ESTIMATE_STALE_AFTER * 2));
+        let live = finishing.live_speaker_projection().unwrap();
+        assert_eq!(live.fraction, 1.0);
+        assert_eq!(live.remaining, Duration::ZERO);
+
+        let segments = old_result.wait(&local_asr::Cancellation::default()).unwrap();
+        let text: String = segments.iter().map(|segment| segment.text.as_str()).collect();
+        assert!(text.contains("late"), "{text}");
+    }
+
     #[test]
     fn switching_sessions_keeps_old_audio_cutoff_but_waits_for_late_words_before_finishing() {
         let _serial = crate::live_speakers::backend_tests::SERIAL.lock().unwrap();
@@ -1158,8 +1315,21 @@ mod speaker_lifecycle_tests {
                 .is_some_and(|caption| caption.text.contains("new")),
             "the old session must not receive words at or after its cutoff"
         );
+        assert!(!old_result.progress().finishing);
+        assert!(!new_result.progress().finishing);
 
         sink.finish().unwrap();
+        for (label, result) in [("old", &old_result), ("new", &new_result)] {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !result.progress().finishing {
+                assert!(
+                    Instant::now() < deadline,
+                    "{label} session never entered finishing: {:?}",
+                    result.progress()
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
         let old = old_result.wait(&local_asr::Cancellation::default()).unwrap();
         let new = new_result.wait(&local_asr::Cancellation::default()).unwrap();
         let text = |segments: &[local_asr::SpeakerSegment]| {
