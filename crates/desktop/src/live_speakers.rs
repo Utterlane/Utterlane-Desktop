@@ -770,6 +770,73 @@ impl From<Option<SpeakerWords>> for SpeakerFeed {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TestSpeakerEvent {
+    Words { boundary: u64, texts: Vec<String> },
+    Draft { texts: Vec<String> },
+}
+
+/// Observe the exact word/draft request order sent by the live recognizer
+/// without starting a speaker worker.
+#[cfg(test)]
+pub(crate) struct TestSpeakerObserver {
+    feed: SpeakerFeed,
+    requests: Receiver<Request>,
+}
+
+#[cfg(test)]
+impl TestSpeakerObserver {
+    pub(crate) fn new(capacity: usize) -> Self {
+        let (send, requests) = mpsc::sync_channel(capacity);
+        let words = SpeakerWords {
+            requests: send,
+            committed: Arc::new(AtomicU64::new(0)),
+            speech_busy: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(WorkerState {
+                failed: AtomicBool::new(false),
+                word_gap: AtomicBool::new(false),
+                deadline: Mutex::new(None),
+            }),
+            origin_ms: 0,
+            word_end_ms: Arc::new(AtomicU64::new(u64::MAX)),
+        };
+        let feed = SpeakerFeed::default();
+        feed.add(words);
+        Self { feed, requests }
+    }
+
+    pub(crate) fn feed(&self) -> SpeakerFeed {
+        self.feed.clone()
+    }
+
+    pub(crate) fn events(&self) -> Vec<TestSpeakerEvent> {
+        let texts = |words: Vec<SpeakerWord>| -> Vec<String> {
+            words
+                .into_iter()
+                .map(|word| word.text.trim().to_owned())
+                .collect()
+        };
+        let mut events = Vec::new();
+        while let Ok(request) = self.requests.try_recv() {
+            match request {
+                Request::Words(words) => {
+                    let boundary = words.first().map_or(0, |word| word.journal_boundary);
+                    events.push(TestSpeakerEvent::Words {
+                        boundary,
+                        texts: texts(words),
+                    });
+                }
+                Request::Draft(words) => events.push(TestSpeakerEvent::Draft { texts: texts(words) }),
+                Request::Source(..) | Request::End => {}
+                #[cfg(test)]
+                Request::Audio(_) => {}
+            }
+        }
+        events
+    }
+}
+
 impl SpeakerFeed {
     pub(crate) fn has_feeds(&self) -> bool {
         !self

@@ -362,11 +362,16 @@ fn recognize_windows(
             // The draft must not repeat left-context words from before the owned range.
             next.start_owned();
             let draft = next.draft();
+            let speaker_draft = (!eof && speakers.has_feeds())
+                .then(|| next.speaker_draft(format.sample_rate));
             let mut mobile_words = Vec::new();
             let (segment, receipt) =
                 next.timestamp_owned_sealed(format.sample_rate, Some(&mut mobile_words));
             frontier = segment.end_frame;
             let receipt = receipt.seal_with_segment_text(&segment.text);
+            if let Some(speaker_draft) = speaker_draft {
+                speakers.draft(speaker_draft);
+            }
             commit(segment)?;
             monitor.record_window_receipt(receipt);
             send_words(&speakers, mobile_words, frontier);
@@ -1167,6 +1172,69 @@ mod tests {
         let diagnostic = monitor.diagnostics();
         assert_eq!((diagnostic.join_attempts, diagnostic.join_conflicts), (0, 0));
         assert_eq!(diagnostic.safe_seam_candidates, 0);
+    }
+
+    #[test]
+    fn mobile_timestamp_join_sends_a_provisional_speaker_draft_before_committed_words() {
+        use crate::live_speakers::{TestSpeakerEvent, TestSpeakerObserver};
+        const RATE: usize = 100;
+        let format = InputFormat { sample_rate: RATE as u32, channels: 1 };
+        let source: Vec<i16> = (0..1_200).map(|frame| (1000 + frame) as i16).collect();
+        let bytes: Vec<u8> = source.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        let monitor = LiveMonitor::new(None);
+        monitor.set_join_mode(crate::settings::LiveJoinMode::MobileTimestamp);
+        let observer = TestSpeakerObserver::new(64);
+        let mut committed = Vec::new();
+        recognize_windows(
+            bytes.as_slice(),
+            format,
+            OwnedWindows::new(format).unwrap(),
+            &monitor,
+            &Cancellation::default(),
+            observer.feed(),
+            false,
+            |pcm, _| {
+                let first = u64::from((pcm[0] - 1000) as u16);
+                let words = if first == 0 {
+                    vec![
+                        TimedWord { start_frame: 300, end_frame: Some(320), text: " alpha".into() },
+                        TimedWord { start_frame: 480, end_frame: Some(520), text: " boundary".into() },
+                    ]
+                } else {
+                    vec![
+                        TimedWord { start_frame: 80, end_frame: Some(95), text: " other".into() },
+                        TimedWord { start_frame: 90, end_frame: Some(110), text: " leaked".into() },
+                        TimedWord { start_frame: 300, end_frame: Some(320), text: " later".into() },
+                        TimedWord { start_frame: 600, end_frame: Some(620), text: " final".into() },
+                    ]
+                };
+                Ok(Some(words))
+            },
+            |segment| {
+                committed.push(segment);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(committed.len(), 2);
+        let events = observer.events();
+        assert_eq!(
+            events,
+            vec![
+                TestSpeakerEvent::Draft {
+                    texts: vec!["alpha".into(), "boundary".into()],
+                },
+                TestSpeakerEvent::Words {
+                    boundary: 500,
+                    texts: vec!["alpha".into(), "boundary".into()],
+                },
+                TestSpeakerEvent::Words {
+                    boundary: 1_200,
+                    texts: vec!["later".into(), "final".into()],
+                },
+            ],
+            "Mobile-style ownership must show a provisional speaker draft before its committed words"
+        );
     }
 
     #[test]

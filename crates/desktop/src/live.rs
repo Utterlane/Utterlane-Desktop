@@ -352,6 +352,29 @@ impl LiveMonitor {
         (!ledger.overflow).then(|| ledger.receipts.clone())
     }
 
+    /// Sum reusable receipt-owned frames under the ledger lock without cloning
+    /// the full receipt list on each estimate update.
+    fn reusable_receipt_frames(&self) -> Option<u64> {
+        let ledger = self
+            .0
+            .window_receipts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if ledger.overflow || ledger.receipts.is_empty() {
+            return None;
+        }
+        ledger
+            .receipts
+            .iter()
+            .try_fold(0u64, |total, receipt| {
+                receipt
+                    .end_frame
+                    .checked_sub(receipt.start_frame)
+                    .and_then(|frames| total.checked_add(frames))
+            })
+            .filter(|&frames| frames > 0)
+    }
+
     fn record_safe_seam(&self, frame: u64) -> bool {
         let mut seams = self.0.safe_seams.lock().unwrap_or_else(|e| e.into_inner());
         if seams.overflow || frame == 0 || seams.frames.last().is_some_and(|last| frame <= *last) {
@@ -386,15 +409,7 @@ impl LiveMonitor {
         if self.0.timestamp_owned.load(Ordering::Relaxed) {
             // Sealed per-window commit receipts are reusable outside any local
             // unresolved span, even after a join conflict or skipped gap.
-            if let Some(receipts) = self.window_receipts()
-                && !receipts.is_empty()
-                && let Some(reusable) = receipts.iter().try_fold(0u64, |total, receipt| {
-                    receipt
-                        .end_frame
-                        .checked_sub(receipt.start_frame)
-                        .and_then(|frames| total.checked_add(frames))
-                })
-                && reusable > 0
+            if let Some(reusable) = self.reusable_receipt_frames()
                 && reusable <= total
             {
                 return Some(reusable);

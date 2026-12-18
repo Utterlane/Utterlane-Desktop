@@ -213,7 +213,7 @@ impl WindowText {
             next.start = next.before_end(seam);
             (self.before_end(seam), WindowCommitValidation::BoundaryFallback)
         } else {
-            let cause = if ambiguous_repeat && near_left == near_right {
+            let cause = if ambiguous_repeat {
                 JoinConflictCause::AmbiguousRepeat
             } else {
                 JoinConflictCause::NoSharedWord
@@ -453,6 +453,20 @@ mod tests {
         let previous = WindowText::new(0, 0..1000, words(&[(990, "very")]));
         let mut next = WindowText::new(900, 1000..1500, words(&[(110, "very")]));
         assert!(previous.join(&mut next, 100, None).is_err());
+    }
+
+    #[test]
+    fn ambiguous_repeat_cause_is_independent_of_relative_word_indices() {
+        let previous = WindowText::new(
+            0,
+            0..1000,
+            words(&[(900, " other"), (990, " very")]),
+        );
+        let mut next = WindowText::new(900, 1000..1500, words(&[(110, " very")]));
+        let conflict = previous
+            .join(&mut next, 100, None)
+            .expect_err("a widely separated repeated word is ambiguous");
+        assert_eq!(conflict.0, JoinConflictCause::AmbiguousRepeat);
     }
 
     #[test]
