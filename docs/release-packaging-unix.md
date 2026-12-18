@@ -1,6 +1,6 @@
 # Native Unix release packaging
 
-These are candidate recipes. Synthetic tests exercise package layout, hash and mode checks, provenance and release-set admission. They do not prove a native build, a minimum OS, a usable Wayland HUD, or a signed application. The same tag continues to build the established Windows ZIP and its three separate CPU tiers.
+These are candidate recipes. Synthetic tests exercise package layout, hash and mode checks, provenance and release-set admission. They do not prove a native build, a minimum OS, a usable Wayland HUD, or a signed application. The same tag continues to build the established Windows ZIP and its three separate CPU tiers. On a matching native Linux or macOS host, the [local release entry point](release-build.md) dispatches to these recipes and their runtime verifier.
 
 ## Artifacts and activation
 

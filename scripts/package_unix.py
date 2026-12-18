@@ -15,10 +15,16 @@ import sys
 import tarfile
 import tomllib
 
-from package_windows import (
-    REPOSITORY_ROOT, VERSION_PATTERN, PackagerError,
-    is_model_weight, is_safe_relative,
-)
+if __package__:
+    from .package_windows import (
+        REPOSITORY_ROOT, VERSION_PATTERN, PackagerError,
+        is_model_weight, is_safe_relative,
+    )
+else:
+    from package_windows import (
+        REPOSITORY_ROOT, VERSION_PATTERN, PackagerError,
+        is_model_weight, is_safe_relative,
+    )
 
 
 PLATFORMS = ("linux-x64", "macos-arm64", "macos-x64")

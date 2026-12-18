@@ -2,7 +2,7 @@
 
 `scripts/package_windows.py` turns a built Windows x64 release into one self-contained folder, then verifies that folder against a byte-for-byte manifest. It exists because the application and its speech engine locate helpers by exact filename beside the executable: a package that contains only `utterlane.exe` starts, but silently loses transcription, speaker labels and compressed imports.
 
-The script uses only the Python standard library and never downloads anything.
+The script uses only the Python standard library and never downloads anything. To run the whole local build, staging, packaging and verification from a clean checkout in one command, use the [local release entry point](release-build.md) instead of assembling the inputs by hand.
 
 ## What the package must contain
 

@@ -5,7 +5,7 @@ Utterlane Desktop is a public, local-first desktop transcription application. It
 Download the latest packages for Windows, Linux and macOS from [GitHub Releases](https://github.com/Utterlane/Utterlane-Desktop/releases/latest). Windows has the broadest testing. Linux X11, Linux Wayland and macOS remain experimental, with the limits below.
 
 - [Run the native graphical workspace](#run-the-native-graphical-workspace) from an Iced source checkout, or use the separate [recorder CLI](#native-recorder-and-recovery-cli).
-- [Windows release packaging](docs/release-packaging.md). Assemble and verify the complete runtime folder before publishing a release.
+- [Local end-to-end release build](docs/release-build.md) and [Windows release packaging](docs/release-packaging.md). Build, stage, package and verify a complete release for the current host from a clean checkout; the packaging page records the folder layout and licensing boundary.
 - [Run the approved desktop mockup](docs/mockup-design/README.md#run-the-mockup). Open `docs/mockup-design/index.html` locally to try the Blue Harmony workspace, floating controls and searchable transcript history. No build is required.
 - [Desktop design kit](docs/design-kit/README.md). Use this reference when building a screen, a dialog or an overlay.
 - [Core values](CORE_VALUES.md). These are requirements, including preserving recoverable audio and text after interruption.
