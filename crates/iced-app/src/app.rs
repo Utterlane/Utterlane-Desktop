@@ -4679,6 +4679,9 @@ impl App {
                 if let Some(task) = self.dismiss_message_menu(id) {
                     return task;
                 }
+                if let Some(task) = self.dismiss_hud_modes(id) {
+                    return task;
+                }
                 if let Some(task) = self.dismiss_hud_scale_menu(id) {
                     return task;
                 }

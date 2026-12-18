@@ -138,14 +138,17 @@ impl Extent {
             .contains(point)
             .then_some(Hit::Capture);
         }
-        if (menu || modes) && point.y >= height - ROW * zoom {
-            if menu {
+        if menu {
+            if point.y >= height - ROW * zoom {
                 return Some(Hit::Scale(point.x < width / 2.));
             }
-            let slot = width / 5.;
-            return Some(Hit::Mode(
-                ((point.x / slot).floor() as usize).min(4),
-            ));
+        } else if modes {
+            let bounds = Rectangle::with_size(Size::new(width, height));
+            for index in 0..platform_actions::live_modes::MODES.len() {
+                if mode_label_box(bounds, index, zoom).contains(point) {
+                    return Some(Hit::Mode(index));
+                }
+            }
         }
         let edge = |position, end| {
             if position < 5. * zoom {
@@ -920,6 +923,30 @@ fn mode_reason_box(bounds: Rectangle, zoom: f32) -> Rectangle {
     }
 }
 
+/// The focus ring follows the visible entries of an open menu instead of the
+/// underlying control bar that keyboard indices normally address.
+fn menu_focus_box(
+    bounds: Rectangle,
+    focus: usize,
+    menu: bool,
+    modes: bool,
+    zoom: f32,
+) -> Option<Rectangle> {
+    if menu {
+        let width = bounds.width / 2.;
+        Some(Rectangle {
+            x: if focus == 0 { 0. } else { width },
+            y: bounds.height - ROW * zoom,
+            width,
+            height: ROW * zoom,
+        })
+    } else if modes {
+        Some(mode_label_box(bounds, focus.min(4), zoom))
+    } else {
+        None
+    }
+}
+
 fn adjust(rect: Rectangle, work: Size, minimum: Size, dx: f32, dy: f32, edge: Edges) -> Rectangle {
     fn axis(
         start: f32,
@@ -1170,18 +1197,31 @@ impl canvas::Program<Message> for App {
                 );
             }
             if self.host.view(0).keyboard == Keyboard::Focused {
-                let (x, width) = match self.focus {
-                    0 => (4. * zoom, grip - 4. * zoom),
-                    1 => (grip, keyboard),
-                    2 => (grip + keyboard, capture),
-                    3 => (meter_x, meter_width),
-                    index => tool_box(bounds.width, tools, index - 4, count),
+                let path = if let Some(rect) =
+                    menu_focus_box(bounds, self.focus, self.menu, self.modes, zoom)
+                {
+                    Path::rounded_rectangle(
+                        Point::new(rect.x + 2. * zoom, rect.y + 2. * zoom),
+                        Size::new(
+                            (rect.width - 4. * zoom).max(1.),
+                            (rect.height - 4. * zoom).max(1.),
+                        ),
+                        (4. * zoom).into(),
+                    )
+                } else {
+                    let (x, width) = match self.focus {
+                        0 => (4. * zoom, grip - 4. * zoom),
+                        1 => (grip, keyboard),
+                        2 => (grip + keyboard, capture),
+                        3 => (meter_x, meter_width),
+                        index => tool_box(bounds.width, tools, index - 4, count),
+                    };
+                    Path::rounded_rectangle(
+                        Point::new(x, 4. * zoom),
+                        Size::new(width, (bar - 8. * zoom).max(1.)),
+                        (4. * zoom).into(),
+                    )
                 };
-                let path = Path::rounded_rectangle(
-                    Point::new(x, 4. * zoom),
-                    Size::new(width, (bar - 8. * zoom).max(1.)),
-                    (4. * zoom).into(),
-                );
                 frame.stroke(
                     &path,
                     Stroke::default().with_width(2. * zoom).with_color(blue),
@@ -1416,6 +1456,96 @@ mod tests {
             extent.hit(Point::new(110., 18.), 40., 1., 0.6, false, false, true),
             Some(Hit::ModeLabel),
         );
+    }
+
+    #[test]
+    fn mode_menu_hit_testing_uses_only_the_visible_label_boxes() {
+        let bounds = Rectangle {
+            x: 0.,
+            y: 0.,
+            width: 300.,
+            height: 100.,
+        };
+        let extent = Extent {
+            x: 0,
+            y: 0,
+            width: 300,
+            height: 100,
+            radius: 14,
+        };
+        for index in 0..platform_actions::live_modes::MODES.len() {
+            let label = mode_label_box(bounds, index, 1.);
+            let point = Point::new(label.x + label.width / 2., label.y + label.height / 2.);
+            assert_eq!(
+                extent.hit(point, 40., 1., 1., false, true, false),
+                Some(Hit::Mode(index)),
+                "label {index} at {point:?}"
+            );
+        }
+        let reason = mode_reason_box(bounds, 1.);
+        assert_eq!(
+            extent.hit(
+                Point::new(reason.x + reason.width / 2., reason.y + reason.height / 2.),
+                40.,
+                1.,
+                1.,
+                false,
+                true,
+                false,
+            ),
+            None,
+            "the Lecture reason row is informational, not a mode button"
+        );
+        let label = mode_label_box(bounds, 0, 1.);
+        assert_eq!(
+            extent.hit(
+                Point::new(label.x + 2., label.y - 2.),
+                40.,
+                1.,
+                1.,
+                false,
+                true,
+                false,
+            ),
+            None,
+            "gaps around the visible label boxes do not activate a mode"
+        );
+    }
+
+    #[test]
+    fn open_menu_focus_rings_follow_visible_menu_entries() {
+        let bounds = Rectangle {
+            x: 0.,
+            y: 0.,
+            width: 300.,
+            height: 100.,
+        };
+        for index in 0..platform_actions::live_modes::MODES.len() {
+            assert_eq!(
+                menu_focus_box(bounds, index, false, true, 1.),
+                Some(mode_label_box(bounds, index, 1.)),
+                "mode entry {index}"
+            );
+        }
+        assert_eq!(
+            menu_focus_box(bounds, 0, true, false, 1.),
+            Some(Rectangle {
+                x: 0.,
+                y: bounds.height - ROW,
+                width: 150.,
+                height: ROW,
+            })
+        );
+        assert_eq!(
+            menu_focus_box(bounds, 1, true, false, 1.),
+            Some(Rectangle {
+                x: 150.,
+                y: bounds.height - ROW,
+                width: 150.,
+                height: ROW,
+            })
+        );
+        assert_eq!(menu_focus_box(bounds, 3, false, false, 1.), None);
     }
 
     #[test]

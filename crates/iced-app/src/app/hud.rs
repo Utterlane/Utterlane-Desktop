@@ -40,6 +40,7 @@ fn recording_clock_uses_two_units_and_supports_days() {
 mod tests;
 
 const GRIP: &str = "floating-controls-grip";
+pub(super) const MODE_ID: &str = "floating-controls-mode";
 /// The icon-only keyboard control keeps an explicit named tab stop between the grip and Record.
 const KEYBOARD: &str = "floating-controls-keyboard";
 const SCALE_UP: &str = "floating-controls-scale-up";
@@ -808,6 +809,7 @@ impl App {
             }
             Event::DismissMenus => {
                 s.scale_menu = false;
+                s.modes = false;
                 if self.message_menu.as_ref().is_some_and(|menu| menu.surface == super::MenuSurface::Hud) {
                     self.message_menu = None;
                 }
@@ -939,6 +941,13 @@ impl App {
         (self.hud == Some(id) && self.hud_state.scale_menu).then(|| {
             self.hud_event(id, Event::DismissScaleMenu)
                 .chain(iced::widget::operation::focus(GRIP))
+        })
+    }
+
+    pub(super) fn dismiss_hud_modes(&mut self, id: window::Id) -> Option<Task<Message>> {
+        (self.hud == Some(id) && self.hud_state.modes).then(|| {
+            self.hud_event(id, Event::DismissMenus)
+                .chain(iced::widget::operation::focus(MODE_ID))
         })
     }
 }

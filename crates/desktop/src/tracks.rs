@@ -882,6 +882,17 @@ impl MultiTrackTake {
         primary.end_live_speakers_at_current()
     }
 
+    /// Share the primary take's committed live word clock with a live speaker
+    /// result so segmented finalization can align labels to verified positions.
+    pub fn bind_live_speaker_transcript(
+        &mut self,
+        result: &mut crate::live_speakers::LiveSpeakerResult,
+    ) {
+        if let Some(primary) = self.primary() {
+            primary.bind_live_speaker_transcript(result);
+        }
+    }
+
     pub fn live_position_ms(&self) -> Option<u64> {
         self.primary()
             .and_then(|primary| primary.live_position_ms().ok())

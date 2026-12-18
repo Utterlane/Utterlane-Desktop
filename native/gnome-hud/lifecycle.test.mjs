@@ -710,6 +710,17 @@ delete globalThis.stage;
         assert.deepEqual(calls.splice(0), [[12, 'Mode', {index: 1}]]);
         assert.equal(controls.modeMenu.visible, false);
         assert.equal(reports.at(-1)[3], false, 'closing the mode menu releases the hold');
+        // Opening and closing the mode menu through the grip relayouts both ways, so its
+        // reserved output row never survives a hidden menu.
+        const closedHeight = controls.box.h;
+        controls.toggleModes();
+        assert.ok(controls.box.h > closedHeight, 'opening the mode menu reserves a row');
+        controls.toggleScale();
+        assert.equal(controls.modeMenu.visible, false);
+        assert.equal(controls.scaleMenu.visible, true);
+        assert.equal(controls.box.h, closedHeight, 'closing the mode menu with the grip relayouts the HUD');
+        controls.toggleScale();
+        assert.equal(controls.scaleMenu.visible, false);
         // The drawn Cancel glyph follows theme and armed ink and clears stale hover on hide.
         const cancelGlyph = controls.cancel.get_child();
         assert.ok(cancelGlyph, 'Cancel uses a painted icon');

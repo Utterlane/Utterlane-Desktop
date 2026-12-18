@@ -164,6 +164,7 @@ impl App {
         self.hud_state.keyboard = false;
         self.hud_state.focus_grip_when_open = false;
         self.hud_state.scale_menu = false;
+        self.hud_state.modes = false;
         self.hud_state.linger_until = std::time::Instant::now() + super::GRACE;
         // Keep the visit registered until the OS-thread action acknowledges it. Further Escapes queued for this window must not arm recording discard.
         let returning = visit.clone();

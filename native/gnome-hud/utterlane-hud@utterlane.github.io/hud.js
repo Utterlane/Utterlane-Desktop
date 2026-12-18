@@ -838,6 +838,7 @@ export class Hud {
             this.modeMenu.hide();
         }
         this.scaleMenu.visible = !this.scaleMenu.visible;
+        this.layout();
         this.report();
     }
 

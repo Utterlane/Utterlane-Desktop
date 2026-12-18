@@ -180,10 +180,12 @@ pub(crate) struct SpeakerWords {
 
 /// Live speaker word feeds for the active capture. A mode switch can leave an
 /// earlier session draining words up to its cutoff while a new session receives
-/// audio and words from the switch instant.
+/// audio and words from the switch instant. The committed stream also records
+/// the take's verified live word clock for bounded segmented alignment.
 #[derive(Clone, Default)]
 pub(crate) struct SpeakerFeed {
     feeds: Arc<Mutex<Vec<SpeakerWords>>>,
+    transcript: Arc<Mutex<Vec<SpeakerWord>>>,
 }
 
 pub(crate) struct SpeechPriority(Vec<Arc<AtomicBool>>);
@@ -207,6 +209,8 @@ pub struct LiveSpeakerResult {
     state: Arc<WorkerState>,
     metrics: Arc<SpeakerMetrics>,
     pub(crate) origin_ms: u64,
+    word_end_ms: Arc<AtomicU64>,
+    transcript: Option<Arc<Mutex<Vec<SpeakerWord>>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -324,6 +328,8 @@ impl LiveSpeakerResult {
             state: Arc::default(),
             metrics: Arc::new(SpeakerMetrics::new()),
             origin_ms: 0,
+            word_end_ms: Arc::new(AtomicU64::new(u64::MAX)),
+            transcript: None,
         }
     }
 
@@ -372,6 +378,29 @@ impl LiveSpeakerResult {
     /// Take-clock origin of this bounded live speaker session in milliseconds.
     pub fn origin_ms(&self) -> u64 {
         self.origin_ms
+    }
+
+    /// Take-clock audio cutoff for a session switched away while capture kept
+    /// running. `None` means the session remains open until Stop.
+    pub fn end_ms(&self) -> Option<u64> {
+        let end = self.word_end_ms.load(Ordering::Acquire);
+        (end != u64::MAX).then_some(end)
+    }
+
+    pub(crate) fn bind_transcript(&mut self, transcript: Arc<Mutex<Vec<SpeakerWord>>>) {
+        self.transcript = Some(transcript);
+    }
+
+    pub(crate) fn transcript_words(&self) -> Vec<SpeakerWord> {
+        self.transcript
+            .as_ref()
+            .map(|transcript| {
+                transcript
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone()
+            })
+            .unwrap_or_default()
     }
 
     pub(crate) fn set_origin(&mut self, origin_ms: u64) {
@@ -606,7 +635,7 @@ impl CaptureSpeakers {
                 state: Arc::clone(&state),
                 speech_busy,
                 origin_ms,
-                word_end_ms,
+                word_end_ms: Arc::clone(&word_end_ms),
                 end_bytes,
             },
             LiveSpeakerResult {
@@ -619,6 +648,8 @@ impl CaptureSpeakers {
                 state,
                 metrics,
                 origin_ms,
+                word_end_ms,
+                transcript: None,
                 proof: LiveSpeakerProof {
                     job_id: format!("take-{take_id}"),
                     published: Arc::new(AtomicBool::new(false)),
@@ -640,7 +671,9 @@ impl CaptureSpeakers {
     }
 
     /// Bound this session to audio already committed at the switch instant and
-    /// stop accepting later words. The caller sends `finish` next.
+    /// stop accepting later words. The worker finalizes its audio at that
+    /// boundary and releases the shared backend slot, but stays alive for words
+    /// committed late up to the cutoff until `finish` sends `End`.
     pub(crate) fn stop_at(&self, end_byte: u64, end_ms: u64) {
         self.end_bytes.store(end_byte, Ordering::Release);
         self.word_end_ms.store(end_ms, Ordering::Release);
@@ -761,7 +794,22 @@ impl SpeakerFeed {
             .clone()
     }
 
+    pub(crate) fn transcript_clock(&self) -> Arc<Mutex<Vec<SpeakerWord>>> {
+        Arc::clone(&self.transcript)
+    }
+
     pub(crate) fn words(&self, words: Vec<SpeakerWord>, boundary: u64) {
+        {
+            let mut transcript = self
+                .transcript
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for word in &words {
+                let mut word = word.clone();
+                word.journal_boundary = boundary;
+                transcript.push(word);
+            }
+        }
         let mut failed = Vec::new();
         for feed in self.snapshot() {
             let mut batch = words.clone();
@@ -834,32 +882,58 @@ fn run(
     end_bytes: Arc<AtomicU64>,
 ) -> io::Result<Vec<SpeakerSegment>> {
     let admission = Instant::now() + Duration::from_secs(1);
-    let _slot = loop {
+    let mut slot = Some(loop {
         cancel.check()?;
         match speaker_slot() {
             Ok(slot) => break slot,
             Err(error) if Instant::now() >= admission => return Err(error),
             Err(_) => thread::sleep(Duration::from_millis(10)),
         }
-    };
-    let (capabilities, mut stream) = state.call(timeout, || {
+    });
+    let (capabilities, stream) = state.call(timeout, || {
         let capabilities = factory.capabilities();
         if capabilities.delivery != Delivery::Streaming {
             return Err(unavailable());
         }
         factory.start(model, cancel.clone()).map(|stream| (capabilities, stream))
     })?;
+    let mut stream = Some(stream);
     let mut attribution = Attribution { presentation: Some(presentation), ..Attribution::default() };
     let mut source = None;
     let mut ended = false;
-    let outcome = (|| loop {
+    let mut draining_words = false;
+    let outcome: io::Result<()> = (|| {
+        loop {
         cancel.check()?;
+        if draining_words {
+            match receive.recv_timeout(Duration::from_millis(10)) {
+                Ok(Request::Words(words)) => {
+                    if words.len() > 2048 - attribution.pending.len() {
+                        return Err(unavailable());
+                    }
+                    attribution.pending.extend(words);
+                    attribution.drain(true)?;
+                }
+                Ok(Request::Draft(_)) | Ok(Request::Source(..)) => {}
+                #[cfg(test)]
+                Ok(Request::Audio(_)) => {}
+                Ok(Request::End) => ended = true,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) if ended => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(unavailable()),
+            }
+            if ended {
+                break;
+            }
+            continue;
+        }
         match receive.recv_timeout(Duration::from_millis(10)) {
             Ok(Request::Source(reader, format)) => source = Some(AudioFollower::new(reader, format, metrics, Arc::clone(&end_bytes))),
             #[cfg(test)]
             Ok(Request::Audio(pcm)) => {
+                let active = stream.as_mut().expect("active speaker stream");
                 state.call(timeout, || {
-                    push_measured(&mut attribution, &mut *stream, capabilities, &pcm, metrics)
+                    push_measured(&mut attribution, &mut **active, capabilities, &pcm, metrics)
                 })?;
                 metrics.consumed_frames.fetch_add(pcm.len() as u64, Ordering::AcqRel);
             }
@@ -877,7 +951,7 @@ fn run(
             Ok(Request::End) => ended = true,
             Err(RecvTimeoutError::Timeout) => {
                 let started = Instant::now();
-                let ready = state.call(timeout, || stream.poll());
+                let ready = state.call(timeout, || stream.as_mut().expect("active speaker stream").poll());
                 let elapsed = started.elapsed();
                 if !ready.is_empty() {
                     let rows = ready.len();
@@ -891,25 +965,48 @@ fn run(
         }
         if !speech_busy.load(Ordering::Acquire)
             && let Some(audio) = &mut source
-            && !state.call(timeout, || audio.read(&mut attribution, &mut *stream, capabilities))?
+            && !state.call(timeout, || {
+                let active = stream.as_mut().expect("active speaker stream");
+                audio.read(&mut attribution, &mut **active, capabilities)
+            })?
         {
             source = None;
         }
-        if ended && source.is_none() {
+        let cutoff = end_bytes.load(Ordering::Acquire) != u64::MAX;
+        if source.is_none() && (ended || cutoff) {
             if state.word_gap.load(Ordering::Acquire) {
                 return Err(io::Error::other("Speaker word updates were incomplete."));
             }
-            // Publish the tail-flush phase before the backend can block in finish so
-            // surfaces show Finishing without an ETA instead of a stalled countdown.
-            metrics.begin_finish();
-            return state.call(timeout, || attribution.finish(&mut *stream, capabilities));
+            if ended {
+                // Publish the tail-flush phase before the backend can block in finish so
+                // surfaces show Finishing without an ETA instead of a stalled countdown.
+                metrics.begin_finish();
+            }
+            state.call(timeout, || {
+                let active = stream.as_mut().expect("active speaker stream");
+                attribution.finish_audio(&mut **active, capabilities)
+            })?;
+            // Drop the backend and release the single streaming slot before waiting
+            // for delayed ASR words that still start inside this session's cutoff.
+            stream = None;
+            slot = None;
+            if ended {
+                break;
+            }
+            draining_words = true;
         }
+        }
+        Ok(())
     })();
-    if outcome.is_err() {
+    let spans = attribution.into_spans();
+    if let Err(error) = outcome {
         state.failed.store(true, Ordering::Release);
-        stream.cancel();
+        if let Some(stream) = stream.as_mut() {
+            stream.cancel();
+        }
+        return Err(error);
     }
-    outcome
+    Ok(spans)
 }
 
 struct AudioFollower<'a> {
@@ -1265,16 +1362,28 @@ impl Attribution {
         Ok(emitted)
     }
 
+    fn finish_audio(
+        &mut self,
+        stream: &mut dyn Backend,
+        capabilities: Capabilities,
+    ) -> io::Result<()> {
+        stream.finish()?;
+        self.append(stream.poll(), self.accepted, capabilities.final_lag_frames)?;
+        self.finish_clock(self.accepted);
+        self.drain(true)
+    }
+
+    fn into_spans(self) -> Vec<SpeakerSegment> {
+        self.spans
+    }
+
     fn finish(
         mut self,
         stream: &mut dyn Backend,
         capabilities: Capabilities,
     ) -> io::Result<Vec<SpeakerSegment>> {
-        stream.finish()?;
-        self.append(stream.poll(), self.accepted, capabilities.final_lag_frames)?;
-        self.finish_clock(self.accepted);
-        self.drain(true)?;
-        Ok(self.spans)
+        self.finish_audio(stream, capabilities)?;
+        Ok(self.into_spans())
     }
     fn append(
         &mut self,

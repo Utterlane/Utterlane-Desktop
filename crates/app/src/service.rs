@@ -31,7 +31,7 @@ use std::{
 use utterlane_desktop::{
     app_data::AppData,
     live::{LivePhase, LiveStatus},
-    live_speakers::{CaptureSpeakers, LiveSpeakerResult},
+    live_speakers::{CaptureSpeakers, LiveSpeakerProof, LiveSpeakerResult},
     notes::{self, Destination, NotesPreferences},
     recording::{
         self, Evidence, InputStatus, RecordingAwareness, Take,
@@ -106,6 +106,12 @@ pub enum Request {
     CancelTake { generation: u32 },
     #[cfg(test)]
     FixtureRoute(Sender<()>, Receiver<()>, Option<Receiver<()>>),
+    #[cfg(test)]
+    FixtureSinkRoute(Sender<()>, Receiver<()>, String),
+    #[cfg(test)]
+    FixtureSinkAudio(usize, i16),
+    #[cfg(test)]
+    FixtureSinkWords(u64, Vec<(u64, u64, String)>),
     #[cfg(test)]
     FixturePendingRoute(Sender<()>, Receiver<()>, Arc<AtomicBool>, Option<Sender<()>>),
     #[cfg(test)]
@@ -1043,6 +1049,16 @@ impl LiveSpeakerTrack {
         }
     }
 
+    /// A switched-away request that never had a live session contributes no
+    /// labels and no notice; it must not schedule a full-take relabel later.
+    fn stopped_without_live() -> Self {
+        Self {
+            sessions: Vec::new(),
+            active: None,
+            notice: None,
+        }
+    }
+
     fn push(&mut self, origin_ms: u64, result: LiveSpeakerResult, notice: String) {
         self.sessions.push(LiveSpeakerSession {
             origin_ms,
@@ -1129,6 +1145,10 @@ impl LiveSpeakerTrack {
             }
             None => notice.map(str::to_owned),
         }
+    }
+
+    fn proof(&self) -> Option<LiveSpeakerProof> {
+        self.sessions.last().map(|session| session.result.proof())
     }
 
     fn into_results(self) -> Vec<LiveSpeakerResult> {
@@ -1218,6 +1238,30 @@ impl SpeakerRequest {
             Self::Automatic { live: Some(live), .. } => vec![live],
             Self::Segmented { track } => track.into_results(),
             _ => Vec::new(),
+        }
+    }
+    /// Switching away from Meeting ends only the active live session. A request
+    /// with no live evidence must never become a fresh full-take relabel later.
+    fn leave_meeting(self, cutoff_ms: u64) -> Self {
+        match self {
+            Self::Automatic { live: Some(live), .. } => Self::Segmented {
+                track: LiveSpeakerTrack::from_single(
+                    live,
+                    Some(cutoff_ms),
+                    "Speaker labels stopped - earlier labels kept".into(),
+                ),
+            },
+            Self::Automatic { live: None, .. } => Self::Segmented {
+                track: LiveSpeakerTrack::stopped_without_live(),
+            },
+            Self::Segmented { mut track } => {
+                track.end_active(
+                    Some(cutoff_ms),
+                    "Speaker labels stopped - earlier labels kept".into(),
+                );
+                Self::Segmented { track }
+            }
+            other => other,
         }
     }
 }
@@ -1367,6 +1411,8 @@ struct FixtureCapture {
     ready: Option<Arc<AtomicBool>>,
     entered_finalization: Option<Sender<()>>,
     route_statuses: Option<Arc<std::sync::Mutex<Vec<InputStatus>>>>,
+    sink_capture_id: Option<String>,
+    sink: Option<utterlane_desktop::recording::PcmSink>,
 }
 
 struct StopTail {
@@ -1470,12 +1516,23 @@ impl StopWork {
                 return done;
             }
             #[cfg(test)]
-            Capture::Fixture(fixture) => {
+            Capture::Fixture(mut fixture) => {
                 if let Some(entered) = fixture.entered_finalization {
                     let _ = entered.send(());
                 }
                 let _ = fixture.drain.recv();
-                if fixture.route_statuses.is_some() && let Ok(take) = recording::inspect(root, &done.id) {
+                if let Some(sink) = fixture.sink.take() {
+                    match sink.finish() {
+                        Ok(take) => {
+                            done.primary_ready = take.can_export();
+                            done.takes.push(take);
+                        }
+                        Err(error) => done.notices.push(format!(
+                            "Track {} stopped: {error}. Any committed prefix remains available.",
+                            done.id
+                        )),
+                    }
+                } else if fixture.route_statuses.is_some() && let Ok(take) = recording::inspect(root, &done.id) {
                     done.takes.push(take);
                 }
                 return done;
@@ -2316,36 +2373,17 @@ impl Service {
                 Some((_, Capture::Durable(handle))) => {
                     handle.end_live_speakers_at_current().unwrap_or(0)
                 }
+                #[cfg(test)]
+                Some((_, Capture::Fixture(fixture))) => fixture.sink.as_mut().map_or(0, |sink| {
+                    sink.fixture_end_live_speakers_at_current()
+                }),
                 _ => 0,
             };
             if let Some(job) = active.as_deref()
                 && let Some(request) = self.job_speakers.remove(job)
             {
-                let replacement = match request {
-                    SpeakerRequest::Automatic { live: Some(live), .. } => {
-                        Some(SpeakerRequest::Segmented {
-                            track: LiveSpeakerTrack::from_single(
-                                live,
-                                Some(cutoff_ms),
-                                "Speaker labels stopped — earlier labels kept".into(),
-                            ),
-                        })
-                    }
-                    SpeakerRequest::Automatic { model, live: None } => {
-                        Some(SpeakerRequest::Automatic { model, live: None })
-                    }
-                    SpeakerRequest::Segmented { mut track } => {
-                        track.end_active(
-                            Some(cutoff_ms),
-                            "Speaker labels stopped — earlier labels kept".into(),
-                        );
-                        Some(SpeakerRequest::Segmented { track })
-                    }
-                    other => Some(other),
-                };
-                if let Some(request) = replacement {
-                    self.job_speakers.insert(job.to_owned(), request);
-                }
+                let replacement = request.leave_meeting(cutoff_ms);
+                self.job_speakers.insert(job.to_owned(), replacement);
             }
         }
         if !was_meeting && now_meeting {
@@ -2369,6 +2407,19 @@ impl Service {
                                     Some((_, Capture::Durable(handle))) => handle
                                         .attach_live_speakers_at_current(capture, &mut result)
                                         .ok(),
+                                    #[cfg(test)]
+                                    Some((_, Capture::Fixture(fixture))) if fixture.sink.is_some() => {
+                                        Some(
+                                            fixture
+                                                .sink
+                                                .as_mut()
+                                                .expect("checked fixture sink")
+                                                .fixture_attach_live_speakers_at_current(
+                                                    capture,
+                                                    &mut result,
+                                                ),
+                                        )
+                                    }
                                     Some(_) => {
                                         drop(capture);
                                         Some(0)
@@ -4080,11 +4131,14 @@ impl Service {
                         Some(SpeakerRequest::Automatic { live: Some(live), .. }) => {
                             Some(live_speaker_caption(live))
                         }
-                        Some(SpeakerRequest::Automatic { .. }) => Some("Speaker labels unavailable".into()),
+                        Some(SpeakerRequest::Automatic { .. }) => {
+                            (self.mode == "Meeting").then(|| "Speaker labels unavailable".into())
+                        }
                         Some(SpeakerRequest::Segmented { track }) => {
                             segmented_speaker_caption(&self.active_speaker_notice, &job, track)
                         }
-                        _ if self.active_preferences.as_ref().is_some_and(|preferences| preferences.speaker_labels) => {
+                        _ if self.mode == "Meeting"
+                            && self.active_preferences.as_ref().is_some_and(|preferences| preferences.speaker_labels) => {
                             Some("Speaker labels unavailable".into())
                         }
                         _ => self
@@ -4251,8 +4305,13 @@ impl Service {
                     if let Some(import) = &import {
                         store = store.with_import_attempt(import.clone());
                     }
-                    if let Some(SpeakerRequest::Automatic { live: Some(speaker), .. }) = self.job_speakers.get(&id) {
-                        store = store.with_live_speaker_proof(speaker.proof());
+                    let live_proof = match self.job_speakers.get(&id) {
+                        Some(SpeakerRequest::Automatic { live: Some(speaker), .. }) => Some(speaker.proof()),
+                        Some(SpeakerRequest::Segmented { track }) => track.proof(),
+                        _ => None,
+                    };
+                    if let Some(proof) = live_proof {
+                        store = store.with_live_speaker_proof(proof);
                     }
                     if !self.live_jobs.contains_key(&id) {
                         let label_import = import.as_ref().and_then(|attempt| attempt.meeting_model()).is_some();
@@ -4818,7 +4877,16 @@ impl Service {
             .as_nanos();
         let id = format!("{mode}-v2-{now}");
         #[cfg(test)]
-        if let Some(capture) = self.fixture_routes.pop_front() {
+        if let Some(mut capture) = self.fixture_routes.pop_front() {
+            let id = match &capture {
+                Capture::Fixture(fixture) => fixture.sink_capture_id.clone().unwrap_or(id),
+                _ => id,
+            };
+            if let Capture::Fixture(fixture) = &mut capture
+                && fixture.sink_capture_id.is_some()
+            {
+                fixture.sink = Some(utterlane_desktop::recording::PcmSink::new(self.root(), &id)?);
+            }
             if transcribing {
                 self.delivery.started(&id, &self.mode, origin, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
             }
@@ -4868,7 +4936,7 @@ impl Service {
         };
         #[cfg(not(any(test, feature = "workspace-ui")))]
         let live_text = None;
-        let (speaker_capture, speaker_result) = model_for_speakers
+        let (speaker_capture, mut speaker_result) = model_for_speakers
             .and_then(|model| self.start_live_speaker_session(&id, model.clone()))
             .map_or((None, None), |(capture, result)| (Some(capture), Some(result)));
         let handle = MultiTrackTake::start_with_behavior(
@@ -4885,7 +4953,7 @@ impl Service {
                 pre_normalize_live_audio: preferences.pre_normalize_live_audio,
             },
         );
-        let handle = match handle {
+        let mut handle = match handle {
             Ok(handle) => handle,
             Err(e) => {
                 if planned
@@ -4899,6 +4967,9 @@ impl Service {
                 return Ok(());
             }
         };
+        if let Some(result) = speaker_result.as_mut() {
+            handle.bind_live_speaker_transcript(result);
+        }
         let speaker_job_eligible = transcribing && model_for_speakers.is_some() && preferences.retention.text.is_some();
         match release::register(self.root(),&handle,preferences.keep_audio_tracks,speaker_job_eligible) {
             Ok(key) => { self.release_keys.insert(format!("take-{id}"),key); }
@@ -4979,12 +5050,40 @@ impl Service {
             Request::FixtureRoute(released, drain, gate) => {
                 self.fixture_routes.push_back(Capture::Fixture(FixtureCapture {
                     released, drain, release_gate: gate, ready: None, entered_finalization: None, route_statuses: None,
+                    sink_capture_id: None, sink: None,
                 }));
+            }
+            #[cfg(test)]
+            Request::FixtureSinkRoute(released, drain, id) => {
+                self.fixture_routes.push_back(Capture::Fixture(FixtureCapture {
+                    released, drain, release_gate: None, ready: None, entered_finalization: None, route_statuses: None,
+                    sink_capture_id: Some(id), sink: None,
+                }));
+            }
+            #[cfg(test)]
+            Request::FixtureSinkAudio(frames, sample) => {
+                if let Some((_, Capture::Fixture(fixture))) = &mut self.capture
+                    && let Some(sink) = &mut fixture.sink
+                {
+                    sink.accept(
+                        recording::InputFormat { sample_rate: 16_000, channels: 1 },
+                        &vec![sample; frames],
+                    )?;
+                }
+            }
+            #[cfg(test)]
+            Request::FixtureSinkWords(boundary, words) => {
+                if let Some((_, Capture::Fixture(fixture))) = &mut self.capture
+                    && let Some(sink) = &fixture.sink
+                {
+                    sink.fixture_words(boundary, words);
+                }
             }
             #[cfg(test)]
             Request::FixturePendingRoute(released, drain, ready, entered) => {
                 self.fixture_routes.push_back(Capture::Fixture(FixtureCapture {
                     released, drain, release_gate: None, ready: Some(ready), entered_finalization: entered, route_statuses: None,
+                    sink_capture_id: None, sink: None,
                 }));
             }
             #[cfg(test)]
@@ -4992,6 +5091,7 @@ impl Service {
                 let (_, drain) = mpsc::channel();
                 self.fixture_routes.push_back(Capture::Fixture(FixtureCapture {
                     released, drain, release_gate: Some(gate), ready: None, entered_finalization: None, route_statuses: Some(routes),
+                    sink_capture_id: None, sink: None,
                 }));
             }
             #[cfg(test)]
@@ -5005,6 +5105,7 @@ impl Service {
             }
             #[cfg(test)]
             Request::FixtureCompleted(id, result) => {
+                self.live_jobs.remove(&id);
                 self.finish_transcription(id, result, true);
                 self.publish_catalog();
             }
@@ -5726,6 +5827,20 @@ mod segmented_track_tests {
         assert!((total - 9.0).abs() < 1e-9, "ended sessions cover 0..5s and 8..12s: {total}");
         assert!(track.live_progress().is_some(), "inactive switched-away sessions still report drain work");
         assert!(!track.live_progress().unwrap().3);
+    }
+
+    #[test]
+    fn leaving_meeting_without_live_evidence_never_retains_a_full_take_relabel() {
+        let model = PathBuf::from("speaker.gguf");
+        let stopped = SpeakerRequest::Automatic { model, live: None }.leave_meeting(1_500);
+        match &stopped {
+            SpeakerRequest::Segmented { track } => {
+                assert!(track.sessions.is_empty(), "no live session existed to keep");
+                assert!(track.caption().is_none(), "switching away clears the unavailable caption");
+                assert!(matches!(stopped.intent(), SpeakerIntent::LiveAttempt));
+            }
+            _ => panic!("switch-away retained a full-take Automatic relabel request"),
+        }
     }
 
     #[test]

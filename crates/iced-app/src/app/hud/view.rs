@@ -491,8 +491,11 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
                 .padding(0).width(width).height(28).style(button::text),
             action,
         ), label);
-        let mode=action_button(button(text(&w.mode).size(12).color(Color::WHITE)).padding([1,3]).style(button::text),
-             Some(event(Event::ToggleModes)));
+        let mode=named_action_button(
+            super::MODE_ID,
+            button(text(&w.mode).size(12).color(Color::WHITE)).padding([1,3]).style(button::text),
+            Some(event(Event::ToggleModes)),
+        );
         let signal = if w.active {
             Signal { sequence: app.meter_sequence, levels: &app.levels }
         } else {
@@ -507,7 +510,8 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
                 let clock = container(text(elapsed).size(11).wrapping(text::Wrapping::None).color(color!(0xD6E5FF)))
                     .padding([0, 4]).style(|_| shape(color!(0x233954), 5.));
                 if size.width - 16. - wave_slots * width < 145. {
-                    let narrow_mode = action_button(
+                    let narrow_mode = named_action_button(
+                        super::MODE_ID,
                         button(text(&w.mode).size(11).line_height(iced::widget::text::LineHeight::Absolute(12.0.into())).color(Color::WHITE))
                             .padding([0, 2]).style(button::text),
                         Some(event(Event::ToggleModes)),
@@ -704,7 +708,7 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
             return container(paper).width(Fill).height(Fill).padding(inset).clip(true).into();
         }
         let mut paper = mouse_area(paper);
-        if state.scale_menu || app.hud_message_menu().is_some() {
+        if state.scale_menu || state.modes || app.hud_message_menu().is_some() {
             paper = paper.on_press(event(Event::DismissMenus));
         }
         let mut layers=stack![paper];

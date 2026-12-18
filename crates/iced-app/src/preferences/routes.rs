@@ -696,6 +696,57 @@ mod tests {
     }
 
     #[test]
+    fn home_speaker_setup_button_exposes_its_settings_invoker_focus_target() {
+        use iced::advanced::{
+            Layout, layout::Limits,
+            widget::{Id, Operation, Tree, operation},
+        };
+        use iced::{Font, Pixels, Renderer, Size};
+
+        let view = crate::workspace::ViewState {
+            page: crate::workspace::Page::Home,
+            mode: "Meeting".into(),
+            ..Default::default()
+        };
+        let mut prefs = Preferences {
+            writable: Some(true),
+            ..Default::default()
+        };
+        prefs.routes.observe(&CapturePreferences {
+            meeting_speaker_labels: true,
+            meeting_one_speaker: false,
+            ..Default::default()
+        });
+        let renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+        let mut ui = crate::workspace::home_page(&view, &prefs, false, false);
+        let mut tree = Tree::new(ui.as_widget());
+        let node = ui.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(Size::ZERO, Size::new(1200., 720.)),
+        );
+        let target = Id::from("home-meeting-speaker-setup");
+        let mut focus = operation::focusable::focus(target.clone());
+        ui.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut focus,
+        );
+        let mut query = operation::focusable::is_focused(target);
+        ui.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::black_box(&mut query),
+        );
+        assert!(
+            matches!(query.finish(), operation::Outcome::Some(true)),
+            "Settings must be able to restore focus to Set up speaker model"
+        );
+    }
+
+    #[test]
     fn home_routes_are_pinned_to_the_opening_mode_without_overwriting_general_routes() {
         let mut prefs = Preferences::default();
         prefs.apply_routes(RouteMessage::EditMode("Lecture".into())).unwrap();

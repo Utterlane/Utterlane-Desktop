@@ -1,5 +1,5 @@
 use super::artwork::{self, Glyph};
-use super::controls::{activate, body, command, heading, hint, line, link, panel};
+use super::controls::{activate, body, command, heading, hint, line, link, panel, workspace_action_button};
 use super::style::{Colors, Look, border, semibold, surface};
 use super::{
     Action, HOME_RECORD_ID, Page, ViewState, animated_switch, keyboard_choice,
@@ -170,7 +170,7 @@ fn hero(s: &ViewState, c: Colors, meeting: MeetingSpeakerControls) -> Element<'_
                 text("Speaker model unavailable")
                     .size(12)
                     .color(color!(0xFFD7A8)),
-                activate(
+                workspace_action_button(
                     button(text("Set up speaker model").size(12).color(c.ink))
                         .padding([4, 8])
                         .style(Look::Command.style()),

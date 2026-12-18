@@ -570,6 +570,78 @@ fn expanded_record_circle_uses_amber_tokens_and_becomes_a_red_square_while_recor
 }
 
 #[test]
+fn escape_dismisses_open_mode_menu_before_discard_during_capture() {
+    let blocked = tempfile::NamedTempFile::new().unwrap();
+    let (mut app, _unexecuted) = App::boot(&crate::launch::Options {
+        root: Some(blocked.path().to_owned()),
+        tray: false, shortcuts: false, startup: false, help: false,
+    });
+    let id = window::Id::unique();
+    app.hud = Some(id);
+    app.hud_state.ready = true;
+    app.workspace.mode = "Meeting".into();
+    app.workspace.active = true;
+    app.workspace.can_stop = true;
+    app.capture_generation = Some(7);
+    app.hud_state.modes = true;
+    let _ = app.update(Message::Escape(id, Instant::now()));
+    assert!(!app.hud_state.modes, "Escape closes the mode menu before keyboard leave or discard");
+    assert_eq!(app.hud, Some(id));
+    assert!(
+        app.discard_confirmation.deadline().is_none() && app.workspace.discard_warning.is_none(),
+        "closing the mode menu must not arm discard for the active capture"
+    );
+}
+
+#[test]
+fn hud_mode_control_has_a_named_focus_target_during_capture() {
+    use iced::advanced::{
+        Layout, layout,
+        widget::{Id, Operation, Tree, operation},
+    };
+    use iced::{Font, Pixels, Renderer};
+
+    let blocked = tempfile::NamedTempFile::new().unwrap();
+    let (mut app, _unexecuted) = App::boot(&crate::launch::Options {
+        root: Some(blocked.path().to_owned()),
+        tray: false, shortcuts: false, startup: false, help: false,
+    });
+    app.hud = Some(window::Id::unique());
+    app.hud_state.ready = true;
+    app.workspace.mode = "Meeting".into();
+    app.workspace.active = true;
+    app.workspace.can_stop = true;
+    let renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+    let mut ui = view(&app);
+    let mut tree = Tree::new(ui.as_widget());
+    let size = Size::new(400., 60.);
+    let node = ui.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, size),
+    );
+    let target = Id::from("floating-controls-mode");
+    let mut focus = operation::focusable::focus(target.clone());
+    ui.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut focus,
+    );
+    let mut query = operation::focusable::is_focused(target);
+    ui.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut operation::black_box(&mut query),
+    );
+    assert!(
+        matches!(query.finish(), operation::Outcome::Some(true)),
+        "the waveform mode control keeps a stable focus target for menu dismissal"
+    );
+}
+
+#[test]
 fn mode_menu_during_capture_lists_live_modes_and_explains_the_disabled_lecture_tile() {
     let blocked = tempfile::NamedTempFile::new().unwrap();
     let (mut app, _unexecuted) = App::boot(&crate::launch::Options {
