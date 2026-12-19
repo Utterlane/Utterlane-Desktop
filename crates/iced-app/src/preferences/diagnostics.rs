@@ -373,6 +373,49 @@ impl FinalizationTrace {
                 }
             }
             SpeechPassUpdate::Reused => {}
+            SpeechPassUpdate::Diagnostics(diagnostics) => {
+                use utterlane_desktop::finalization::{
+                    LiveProofOutcome, ProofRejection,
+                };
+                let kind = diagnostics
+                    .full_pass
+                    .map_or("none", speech_kind_label);
+                let proof = match diagnostics.proof {
+                    LiveProofOutcome::Absent => "absent",
+                    LiveProofOutcome::Accepted => "accepted",
+                    LiveProofOutcome::IdentityMismatch => "identity-mismatch",
+                    LiveProofOutcome::RejectedValidation => "rejected-validation",
+                    LiveProofOutcome::WorkerOrTimingFailure => "worker-or-timing-failure",
+                    LiveProofOutcome::UnsafeJoin => "unsafe-join",
+                };
+                let rejection = match diagnostics.rejection {
+                    ProofRejection::None => "none",
+                    ProofRejection::UnsupportedTiming => "unsupported-timing",
+                    ProofRejection::IdentityMismatch => "identity-mismatch",
+                    ProofRejection::JournalMismatch => "journal-mismatch",
+                    ProofRejection::QuietGuard => "quiet-guard",
+                    ProofRejection::Coverage => "coverage",
+                    ProofRejection::BoundaryOwnership => "boundary-ownership",
+                    ProofRejection::UnsupportedGaps => "unsupported-gaps",
+                    ProofRejection::GapTooLarge => "gap-too-large",
+                };
+                out.push(Cow::Owned(format!(
+                    "Finalization diagnostics: full-pass {kind}, proof {proof}, rejection {rejection}, gaps {} ({} frames, {} samples), joins {} attempts, {} conflicts (no-shared {}, ambiguous-repeat {}), safe seams {}/{} recorded/candidates (timing {}, pcm {}, words {}, overflow {})",
+                    diagnostics.gap_count,
+                    diagnostics.gap_frames,
+                    diagnostics.gap_samples,
+                    diagnostics.joins.join_attempts,
+                    diagnostics.joins.join_conflicts,
+                    diagnostics.joins.join_conflict_no_shared,
+                    diagnostics.joins.join_conflict_ambiguous_repeat,
+                    diagnostics.joins.safe_seams_recorded,
+                    diagnostics.joins.safe_seam_candidates,
+                    diagnostics.joins.safe_seam_rejected_timing,
+                    diagnostics.joins.safe_seam_rejected_pcm,
+                    diagnostics.joins.safe_seam_rejected_words,
+                    diagnostics.joins.safe_seam_ledger_overflow,
+                )));
+            }
         }
     }
 
@@ -463,6 +506,19 @@ impl FinalizationTrace {
             self.progress_updates,
             effective_text(effective),
         )
+    }
+}
+
+fn speech_kind_label(kind: utterlane_desktop::finalization::SpeechPassKind) -> &'static str {
+    use utterlane_desktop::finalization::SpeechPassKind;
+    match kind {
+        SpeechPassKind::Remainder => "remainder",
+        SpeechPassKind::Initial { .. } => "initial",
+        SpeechPassKind::Requested => "requested",
+        SpeechPassKind::UnsafeJoin => "unsafe-join",
+        SpeechPassKind::MissingProof => "missing-proof",
+        SpeechPassKind::RemainderFailed => "remainder-failed",
+        SpeechPassKind::SpeakerTiming => "speaker-timing",
     }
 }
 
@@ -1549,6 +1605,68 @@ mod tests {
             "Finalization finished: passes 0, progress updates 0, effective unavailable audio-s/wall-s, reused unavailable, cut frame unavailable, tail unavailable"
         ), "{report}");
         assert!(!report.contains("private") && !report.contains("take-"));
+    }
+
+    #[test]
+    fn finalization_diagnostics_are_numeric_private_and_distinguish_fallback_causes() {
+        use std::time::Instant;
+        use utterlane_desktop::finalization::{
+            LiveFinalizationDiagnostics, LiveJoinDiagnostics, LiveProofOutcome, ProofRejection,
+            SpeechPassEvent, SpeechPassKind, SpeechPassUpdate,
+        };
+        let mut log = SessionLog::default();
+        let start = Instant::now();
+        let id = "take-private-path".to_owned();
+        log.observe(&Update::HudFinishing {
+            id: id.clone(),
+            caption: "private words".into(),
+            plan: None,
+            at: start,
+        });
+        let diagnostic = LiveFinalizationDiagnostics {
+            joins: LiveJoinDiagnostics {
+                join_attempts: 4,
+                join_conflicts: 2,
+                join_conflict_no_shared: 1,
+                join_conflict_ambiguous_repeat: 1,
+                safe_seam_candidates: 3,
+                safe_seams_recorded: 1,
+                safe_seam_rejected_timing: 1,
+                safe_seam_rejected_pcm: 0,
+                safe_seam_rejected_words: 1,
+                safe_seam_ledger_overflow: true,
+            },
+            proof: LiveProofOutcome::RejectedValidation,
+            rejection: ProofRejection::QuietGuard,
+            gap_count: 2,
+            gap_frames: 480,
+            gap_samples: 960,
+            full_pass: Some(SpeechPassKind::MissingProof),
+        };
+        log.observe(&Update::HudSpeechPass {
+            id: id.clone(),
+            event: SpeechPassEvent {
+                attempt: 0,
+                update: SpeechPassUpdate::Diagnostics(diagnostic),
+            },
+            at: start,
+        });
+        log.observe(&Update::HudFinished(id));
+        let report = log.report();
+        for expected in [
+            "Finalization diagnostics:",
+            "full-pass missing-proof",
+            "proof rejected-validation",
+            "rejection quiet-guard",
+            "gaps 2 (480 frames, 960 samples)",
+            "joins 4 attempts, 2 conflicts (no-shared 1, ambiguous-repeat 1)",
+            "safe seams 1/3 recorded/candidates (timing 1, pcm 0, words 1, overflow true)",
+        ] {
+            assert!(report.contains(expected), "missing {expected:?} in:\n{report}");
+        }
+        for private in ["private", "take-", "C:\\"] {
+            assert!(!report.contains(private), "content leaked into diagnostics:\n{report}");
+        }
     }
 
     #[test]

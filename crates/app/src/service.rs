@@ -109,6 +109,10 @@ pub enum Request {
     #[cfg(test)]
     FixtureSinkRoute(Sender<()>, Receiver<()>, String),
     #[cfg(test)]
+    FixtureLiveSinkRoute(Sender<()>, Receiver<()>, String),
+    #[cfg(test)]
+    FixtureLiveJoinModes(Sender<Option<(utterlane_desktop::settings::LiveJoinMode, utterlane_desktop::settings::LiveJoinMode)>>),
+    #[cfg(test)]
     FixtureSinkAudio(usize, i16),
     #[cfg(test)]
     FixtureSinkWords(u64, Vec<(u64, u64, String)>),
@@ -1412,6 +1416,7 @@ struct FixtureCapture {
     entered_finalization: Option<Sender<()>>,
     route_statuses: Option<Arc<std::sync::Mutex<Vec<InputStatus>>>>,
     sink_capture_id: Option<String>,
+    live_sink: bool,
     sink: Option<utterlane_desktop::recording::PcmSink>,
 }
 
@@ -1747,9 +1752,15 @@ impl Capture {
         let total_seconds = total_frames as f64 / f64::from(sample_rate);
         let total_ms = total_frames.saturating_mul(1000) / u64::from(sample_rate);
         let asr_rate = monitor.speech_context(!preferences.may_reuse_live()).measured_audio_per_wall?;
+        // Skipped frames are finished live work (the final pass owns them), not
+        // pending live ASR. Only the unprocessed/pending frames remain in the
+        // overlapping live stage; the serial final stage covers every frame the
+        // reuse proof does not safely account for.
+        let live_completed = total_frames
+            .saturating_sub(status.pending_frames.min(total_frames));
         let live_asr = StagePlan::from_frames(
             total_frames,
-            status.committed_frames.min(total_frames),
+            live_completed,
             sample_rate,
             asr_rate,
         );
@@ -1804,7 +1815,7 @@ impl Capture {
         // stage exists.
         let reusable = monitor
             .finishing_estimate(preferences.may_reuse_live())
-            .map_or(0, |estimate| estimate.work.completed);
+            .map_or(0, |estimate| estimate.work.completed.min(total_frames));
         let final_asr_frames = if preferences.may_reuse_live() {
             total_frames.saturating_sub(reusable)
         } else {
@@ -4885,7 +4896,20 @@ impl Service {
             if let Capture::Fixture(fixture) = &mut capture
                 && fixture.sink_capture_id.is_some()
             {
-                fixture.sink = Some(utterlane_desktop::recording::PcmSink::new(self.root(), &id)?);
+                let mut sink = utterlane_desktop::recording::PcmSink::new(self.root(), &id)?;
+                if fixture.live_sink {
+                    let selection = preferences.selection.clone().unwrap_or_else(|| EngineSelection {
+                        executable: self.root().join("unused-engine"),
+                        model: self.root().join("unused-model.gguf"),
+                        language: None,
+                        resources: Default::default(),
+                    });
+                    sink = sink
+                        .fixture_with_owned_live(selection)
+                        .with_pre_normalized_live_audio(preferences.pre_normalize_live_audio)
+                        .with_live_join_mode(preferences.live_join_mode);
+                }
+                fixture.sink = Some(sink);
             }
             if transcribing {
                 self.delivery.started(&id, &self.mode, origin, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
@@ -4951,6 +4975,7 @@ impl Service {
             recording::tracks::CaptureBehavior {
                 one_speaker: preferences.one_speaker,
                 pre_normalize_live_audio: preferences.pre_normalize_live_audio,
+                live_join_mode: preferences.live_join_mode,
             },
         );
         let mut handle = match handle {
@@ -5050,15 +5075,33 @@ impl Service {
             Request::FixtureRoute(released, drain, gate) => {
                 self.fixture_routes.push_back(Capture::Fixture(FixtureCapture {
                     released, drain, release_gate: gate, ready: None, entered_finalization: None, route_statuses: None,
-                    sink_capture_id: None, sink: None,
+                    sink_capture_id: None, live_sink: false, sink: None,
                 }));
             }
             #[cfg(test)]
             Request::FixtureSinkRoute(released, drain, id) => {
                 self.fixture_routes.push_back(Capture::Fixture(FixtureCapture {
                     released, drain, release_gate: None, ready: None, entered_finalization: None, route_statuses: None,
-                    sink_capture_id: Some(id), sink: None,
+                    sink_capture_id: Some(id), live_sink: false, sink: None,
                 }));
+            }
+            #[cfg(test)]
+            Request::FixtureLiveSinkRoute(released, drain, id) => {
+                self.fixture_routes.push_back(Capture::Fixture(FixtureCapture {
+                    released, drain, release_gate: None, ready: None, entered_finalization: None, route_statuses: None,
+                    sink_capture_id: Some(id), live_sink: true, sink: None,
+                }));
+            }
+            #[cfg(test)]
+            Request::FixtureLiveJoinModes(reply) => {
+                let modes = match &self.capture {
+                    Some((_, Capture::Fixture(fixture))) => fixture
+                        .sink
+                        .as_ref()
+                        .and_then(|sink| sink.fixture_live_join_modes()),
+                    _ => None,
+                };
+                let _ = reply.send(modes);
             }
             #[cfg(test)]
             Request::FixtureSinkAudio(frames, sample) => {
@@ -5083,7 +5126,7 @@ impl Service {
             Request::FixturePendingRoute(released, drain, ready, entered) => {
                 self.fixture_routes.push_back(Capture::Fixture(FixtureCapture {
                     released, drain, release_gate: None, ready: Some(ready), entered_finalization: entered, route_statuses: None,
-                    sink_capture_id: None, sink: None,
+                    sink_capture_id: None, live_sink: false, sink: None,
                 }));
             }
             #[cfg(test)]
@@ -5091,7 +5134,7 @@ impl Service {
                 let (_, drain) = mpsc::channel();
                 self.fixture_routes.push_back(Capture::Fixture(FixtureCapture {
                     released, drain, release_gate: Some(gate), ready: None, entered_finalization: None, route_statuses: Some(routes),
-                    sink_capture_id: None, sink: None,
+                    sink_capture_id: None, live_sink: false, sink: None,
                 }));
             }
             #[cfg(test)]

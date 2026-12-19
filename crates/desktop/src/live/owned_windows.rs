@@ -1,4 +1,4 @@
-use super::InputFormat;
+use super::{DEFAULT_QUIET_JOIN_MS, InputFormat, QUIET_PEAK};
 use std::{io, ops::Range};
 
 pub(super) struct OwnedWindows {
@@ -9,6 +9,12 @@ pub(super) struct OwnedWindows {
     due: Option<Cut>,
     quiet: u64,
     max_owned: u64,
+    /// Consecutive quiet frames required before a pause is eligible for a cut.
+    quiet_required: u64,
+    /// Quiet frames required on each side of an independently reusable seam;
+    /// placing the seam this far after the pause starts leaves the same guard
+    /// inside the observed `quiet_required` run.
+    quiet_guard: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -22,6 +28,11 @@ impl OwnedWindows {
         let rate = u64::from(format.sample_rate);
         let max_frames = 1_048_576_u64.checked_div(u64::from(format.channels))?;
         let max_owned = (10 * rate).min(max_frames.saturating_sub(2 * rate));
+        let quiet_required = (rate * 3).div_ceil(5).max(1);
+        let quiet_guard = (rate * u64::from(DEFAULT_QUIET_JOIN_MS))
+            .div_ceil(1000)
+            .max(1)
+            .min(quiet_required);
         (rate > 0 && max_owned >= 3 * rate).then(|| Self {
             format,
             pcm: Vec::new(),
@@ -30,6 +41,8 @@ impl OwnedWindows {
             due: None,
             quiet: 0,
             max_owned,
+            quiet_required,
+            quiet_guard,
         })
     }
 
@@ -50,14 +63,43 @@ impl OwnedWindows {
             self.pcm.extend_from_slice(frame);
             let end = self.end();
             if self.due.is_none() {
-                self.observe(frame.iter().all(|sample| sample.unsigned_abs() < 200));
+                self.observe(frame.iter().all(|sample| sample.unsigned_abs() <= QUIET_PEAK));
                 let owned = end - self.owned_start;
-                let regular_cut = owned >= self.max_owned
-                    || (owned >= 3 * rate && self.quiet >= (rate * 3).div_ceil(5));
+                // A quiet run becomes a safe seam only when the seam lies inside
+                // the observed pause with a quiet guard on both sides. The old
+                // end-of-run cut had no right-side quiet left for the ±250 ms
+                // original-PCM proof. Keep the 3 s minimum owned length and let
+                // the seam slide later while the pause continues.
+                let min_cut = self.owned_start.saturating_add(3 * rate);
+                let quiet_cut = (self.quiet >= self.quiet_required).then(|| {
+                    let offset = self.quiet_required.saturating_sub(self.quiet_guard);
+                    let centered = end.saturating_sub(offset);
+                    // If the pause began too early in this window for a centered
+                    // seam to keep the 3 s minimum owned span, keep the previous
+                    // end-of-run boundary once the minimum span is reached.
+                    if centered >= min_cut {
+                        Some(centered)
+                    } else if end >= min_cut {
+                        Some(end)
+                    } else {
+                        None
+                    }
+                });
+                let regular_cut = owned >= self.max_owned;
                 let early_cut = self.owned_start == 0 && owned >= 5 * rate;
-                if regular_cut || early_cut {
-                    self.due = Some(Cut { end, early_only: !regular_cut });
-                }
+                self.due = if let Some(Some(seam)) = quiet_cut {
+                    Some(Cut { end: seam, early_only: false })
+                } else if let Some(None) = quiet_cut {
+                    // Quiet run has not yet reached the minimum owned span; keep
+                    // observing so a later frame can still schedule the cut.
+                    None
+                } else if regular_cut {
+                    Some(Cut { end, early_only: false })
+                } else if early_cut {
+                    Some(Cut { end, early_only: true })
+                } else {
+                    None
+                };
             }
             if let Some(cut) = self.due.filter(|cut| end >= cut.end + rate) {
                 self.emit(cut.end, emit)?;
@@ -109,7 +151,7 @@ impl OwnedWindows {
         let owned = (end - self.first) as usize * channels;
         self.quiet = self.pcm[owned..]
             .rchunks_exact(channels)
-            .take_while(|frame| frame.iter().all(|sample| sample.unsigned_abs() < 200))
+            .take_while(|frame| frame.iter().all(|sample| sample.unsigned_abs() <= QUIET_PEAK))
             .count() as u64;
         Ok(())
     }

@@ -7,7 +7,7 @@ use iced::keyboard::{
     self, Key,
     key::{Code, Named, Physical},
 };
-use iced::{Event, Font, Pixels, Rectangle, Renderer, Size};
+use iced::{Event, Font, Pixels, Point, Rectangle, Renderer, Size};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -77,18 +77,80 @@ impl<'a> Surface<'a> {
     }
 
     fn event(&mut self, event: &Event, clipboard: &mut dyn iced::advanced::Clipboard) -> Vec<Message> {
+        self.update_event(event, mouse::Cursor::Unavailable, clipboard)
+    }
+
+    fn update_event(
+        &mut self,
+        event: &Event,
+        cursor: mouse::Cursor,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+    ) -> Vec<Message> {
         let mut messages = Vec::new();
         self.view.as_widget_mut().update(
             &mut self.tree,
             event,
             Layout::new(&self.node),
-            mouse::Cursor::Unavailable,
+            cursor,
             &self.renderer,
             clipboard,
             &mut Shell::new(&mut messages),
             &Rectangle::with_size(self.node.size()),
         );
         messages
+    }
+
+    fn click(&mut self, point: Point) -> Vec<Message> {
+        let mut messages = Vec::new();
+        let mut clipboard = clipboard::Null;
+        for event in [
+            Event::Mouse(mouse::Event::CursorMoved { position: point }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            messages.extend(self.update_event(
+                &event,
+                mouse::Cursor::Available(point),
+                &mut clipboard,
+            ));
+        }
+        messages
+    }
+
+    fn bounds_of(&mut self, id: &str) -> Rectangle {
+        use iced::advanced::widget::{Id, operation::Focusable};
+        struct Find {
+            id: Id,
+            bounds: Option<Rectangle>,
+        }
+        impl Operation for Find {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+
+            fn focusable(
+                &mut self,
+                current: Option<&Id>,
+                bounds: Rectangle,
+                _: &mut dyn Focusable,
+            ) {
+                if current == Some(&self.id) {
+                    self.bounds = Some(bounds);
+                }
+            }
+        }
+        let mut find = Find {
+            id: Id::from(id.to_owned()),
+            bounds: None,
+        };
+        self.view.as_widget_mut().operate(
+            &mut self.tree,
+            Layout::new(&self.node),
+            &self.renderer,
+            &mut find,
+        );
+        find.bounds
+            .unwrap_or_else(|| panic!("control {id} has no layout bounds"))
     }
 }
 
@@ -152,6 +214,163 @@ fn notes_retry_uses_the_open_result_id_and_is_disabled_while_pending() {
     for dark in [false, true] {
         check_selectable_text(library::note_detail(&result, prepared, false), prepared, dark);
     }
+}
+
+#[test]
+fn general_live_join_radio_activates_with_space_and_stays_disabled_when_read_only() {
+    use crate::preferences::{self, Section};
+    use utterlane_controller::service::Update;
+    use utterlane_controller::service::capture_preferences::{
+        CapturePreference, CapturePreferences,
+    };
+    use utterlane_desktop::settings::LiveJoinMode;
+
+    let mut preferences = preferences::Preferences::default();
+    preferences.show(Section::General);
+    preferences.observe(&Update::Options {
+        writable: true,
+        history: true,
+        job_store: true,
+        engine: None,
+        model: None,
+        mic: None,
+        vocabulary: Vec::new(),
+    });
+    preferences.observe(&Update::CapturePreferences(CapturePreferences::default()));
+    {
+        let mut surface = Surface::at_size(
+            preferences.view().map(Message::Preferences),
+            Size::new(800., 600.),
+        );
+        surface.focus(operation::scope(
+            iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
+            operation::focusable::focus(preferences::LIVE_JOIN_BOUNDARY_SAFE_ID.into()),
+        ));
+        assert!(matches!(
+            surface.press(Named::Enter, false).as_slice(),
+            [Message::Preferences(preferences::Message::Routes(
+                preferences::RouteMessage::Change(CapturePreference::LiveJoinMode(
+                    LiveJoinMode::DesktopBoundarySafe
+                ))
+            ))]
+        ));
+        surface.focus(operation::scope(
+            iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
+            operation::focusable::focus(preferences::LIVE_JOIN_MOBILE_TIMESTAMP_ID.into()),
+        ));
+        assert!(surface.press(Named::Space, true).is_empty());
+        assert!(matches!(
+            surface.press(Named::Space, false).as_slice(),
+            [Message::Preferences(preferences::Message::Routes(
+                preferences::RouteMessage::Change(CapturePreference::LiveJoinMode(
+                    LiveJoinMode::MobileTimestamp
+                ))
+            ))]
+        ));
+    }
+
+    preferences.observe(&Update::Options {
+        writable: false,
+        history: true,
+        job_store: true,
+        engine: None,
+        model: None,
+        mic: None,
+        vocabulary: Vec::new(),
+    });
+    let mut read_only = Surface::at_size(
+        preferences.view().map(Message::Preferences),
+        Size::new(800., 600.),
+    );
+    read_only.focus(operation::scope(
+        iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
+        operation::focusable::focus(preferences::LIVE_JOIN_MOBILE_TIMESTAMP_ID.into()),
+    ));
+    assert!(read_only.press(Named::Space, false).is_empty());
+}
+
+#[test]
+fn general_live_join_radio_activates_with_pointer_and_blocks_pointer_when_read_only() {
+    use crate::preferences::{self, Section};
+    use utterlane_controller::service::Update;
+    use utterlane_controller::service::capture_preferences::{
+        CapturePreference, CapturePreferences,
+    };
+    use utterlane_desktop::settings::LiveJoinMode;
+
+    let mut preferences = preferences::Preferences::default();
+    preferences.show(Section::General);
+    preferences.observe(&Update::Options {
+        writable: true,
+        history: true,
+        job_store: true,
+        engine: None,
+        model: None,
+        mic: None,
+        vocabulary: Vec::new(),
+    });
+    preferences.observe(&Update::CapturePreferences(CapturePreferences::default()));
+    let (boundary_bounds, mobile_bounds) = {
+        let mut surface = Surface::at_size(
+            preferences.view().map(Message::Preferences),
+            Size::new(1200., 4000.),
+        );
+        let boundary = surface.bounds_of(preferences::LIVE_JOIN_BOUNDARY_SAFE_ID);
+        let mobile = surface.bounds_of(preferences::LIVE_JOIN_MOBILE_TIMESTAMP_ID);
+        let active = surface.click(mobile.center());
+        assert!(active.iter().any(|message| matches!(
+            message,
+            Message::Preferences(preferences::Message::Routes(
+                preferences::RouteMessage::Change(CapturePreference::LiveJoinMode(
+                    LiveJoinMode::MobileTimestamp
+                ))
+            ))
+        )), "pointer activation must request Mobile-style join: {active:?}");
+        let active = surface.click(boundary.center());
+        assert!(active.iter().any(|message| matches!(
+            message,
+            Message::Preferences(preferences::Message::Routes(
+                preferences::RouteMessage::Change(CapturePreference::LiveJoinMode(
+                    LiveJoinMode::DesktopBoundarySafe
+                ))
+            ))
+        )), "pointer activation must request Boundary-safe join: {active:?}");
+        (boundary, mobile)
+    };
+
+    preferences.observe(&Update::Options {
+        writable: false,
+        history: true,
+        job_store: true,
+        engine: None,
+        model: None,
+        mic: None,
+        vocabulary: Vec::new(),
+    });
+    let mut read_only = Surface::at_size(
+        preferences.view().map(Message::Preferences),
+        Size::new(1200., 4000.),
+    );
+    assert!(
+        read_only.click(boundary_bounds.center()).is_empty(),
+        "a read-only Boundary-safe radio must ignore pointer activation"
+    );
+    assert!(
+        read_only.click(mobile_bounds.center()).is_empty(),
+        "a read-only Mobile-style radio must ignore pointer activation"
+    );
+    let mut keyboard = Surface::at_size(
+        preferences.view().map(Message::Preferences),
+        Size::new(1200., 4000.),
+    );
+    keyboard.focus(operation::scope(
+        iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
+        operation::focusable::focus(preferences::LIVE_JOIN_MOBILE_TIMESTAMP_ID.into()),
+    ));
+    assert!(
+        keyboard.press(Named::Enter, false).is_empty(),
+        "read-only radios must also ignore Enter activation"
+    );
 }
 
 #[test]

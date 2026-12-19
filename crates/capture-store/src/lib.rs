@@ -36,6 +36,7 @@ mod parts;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 fn invalid(message: &'static str) -> io::Error {
@@ -544,6 +545,44 @@ impl Recovered {
         Ok(())
     }
 
+    /// Visit only validated PCM bytes intersecting sorted, non-overlapping frame ranges.
+    /// Callbacks receive the exact clipped s16le bytes and absolute start frame for each
+    /// intersecting range slice. Index records through the last requested span are
+    /// checksummed, returned PCM blocks are checksummed, and unrequested WAV part payloads
+    /// are skipped without being read; use `visit` when whole-journal verification is needed.
+    pub fn visit_pcm_ranges(
+        &mut self,
+        ranges: &[Range<u64>],
+        visit: impl FnMut(u64, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut previous_end = 0u64;
+        for (index, range) in ranges.iter().enumerate() {
+            if range.start >= range.end {
+                return Err(invalid("PCM ranges must be nonempty"));
+            }
+            if index > 0 && range.start < previous_end {
+                return Err(invalid("PCM ranges must be sorted and non-overlapping"));
+            }
+            if range.end > self.summary.frames {
+                return Err(invalid("PCM range exceeds the verified frame count"));
+            }
+            previous_end = range.end;
+        }
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        journal::scan_pcm_ranges(
+            &mut self.file,
+            self.summary.format,
+            self.valid_end,
+            self.parts_dir
+                .as_deref()
+                .map_or(journal::Audio::Inline, journal::Audio::WavParts),
+            ranges,
+            visit,
+        )
+    }
+
     /// Stream the recoverable PCM to a caller-owned WAV destination (classic RIFF, or RF64 when the 32-bit RIFF size would overflow). Write and flush errors may leave partial output but never alter the journal. The caller owns final file synchronization and publication.
     pub fn write_wav(&mut self, destination: &mut impl Write) -> io::Result<()> {
         destination.write_all(&journal::wav_header(self.summary)?)?;
@@ -670,6 +709,43 @@ mod tests {
         let summary = store.recover("sync-failure").unwrap().summary();
         assert_eq!((summary.frames, summary.state), (1, State::Interrupted));
     }
+    #[test]
+    fn ranged_pcm_visitor_verifies_index_records_and_stops_at_last_range() {
+        let sandbox = common::Sandbox::new();
+        let store = Store::open(&sandbox.0).unwrap();
+        let format = PcmFormat { sample_rate: 10, channels: 1 };
+        let mut recorder = store.start("range-index", format).unwrap();
+        for sample in 1..=4i16 {
+            recorder.append_pcm(&[sample]).unwrap();
+        }
+        recorder.finish().unwrap();
+        let summary = store.recover("range-index").unwrap().summary();
+        assert_eq!(summary.frames, 4);
+        let journal_path = sandbox.0.join("capture-range-index.ulc");
+        let mut bytes = fs::read(&journal_path).unwrap();
+        // Header (18) plus one 21-byte WAV-checkpoint PCM record; flip the second record's trailer.
+        bytes[18 + 21 + 17] ^= 0x01;
+        fs::write(&journal_path, &bytes).unwrap();
+        let mut recovered = Recovered {
+            file: File::open(&journal_path).unwrap(),
+            parts_dir: Some(sandbox.0.join("capture-range-index.parts")),
+            summary,
+            valid_end: bytes.len() as u64,
+        };
+        let mut visited = Vec::new();
+        recovered
+            .visit_pcm_ranges(&[0..1], |start, pcm| {
+                visited.push((start, pcm.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(visited, vec![(0, 1i16.to_le_bytes().to_vec())]);
+        let error = recovered
+            .visit_pcm_ranges(&[1..2], |_, _| Ok(()))
+            .expect_err("an index checksum mismatch before the requested block must fail closed");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
     #[test]
     fn failed_write_never_advances_the_capture_or_accepts_a_later_commit() {
         let sandbox = common::Sandbox::new();

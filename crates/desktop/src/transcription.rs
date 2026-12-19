@@ -1,7 +1,10 @@
 //! Explicit, local speech jobs. A durable manifest is pending until a separately published, immutable result exists. Listing jobs never starts recognition.
 
 use crate::{
-    finalization::{LiveSpeechContext, SpeechPassEvent, SpeechPassKind},
+    finalization::{
+        LiveFinalizationDiagnostics, LiveSpeechContext, ProofDiagnostics, ProofRejection,
+        SpeechPassEvent, SpeechPassKind,
+    },
     live::final_stream,
     live_speakers::{LiveSpeakerResult, ReplayEvidence, ReplayWords, SpeakerSource, changed_source},
     retention::{self, RetentionPolicy},
@@ -1596,11 +1599,36 @@ impl JobStore {
                     (State::Interrupted, _) => Some("Transcribed an interrupted take up to its last saved frame.".into()),
                     _ => None,
                 };
+                let proof_present = manifest.live_coverage.is_some();
                 let matched_proof = manifest
                     .live_coverage
                     .as_ref()
                     .filter(|proof| proof.matches(&self.root, take_id, &manifest.selection));
-                let mut verified = matched_proof.and_then(|proof| proof.verified_live(&mut recovered).ok().flatten());
+                let mut proof_diagnostics = ProofDiagnostics::default();
+                let mut verified = if let Some(proof) = matched_proof {
+                    let (result, diagnostics) = proof.verify_live_detailed(&mut recovered);
+                    proof_diagnostics = diagnostics;
+                    match result {
+                        Ok(verified) => verified,
+                        Err(_) => {
+                            proof_diagnostics.rejection = ProofRejection::JournalMismatch;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let proof_accepted = verified.is_some();
+                let proof_outcome = live_progress.map_or(
+                    crate::finalization::LiveProofOutcome::Absent,
+                    |live| {
+                        live.context.proof_outcome(
+                            proof_present,
+                            matched_proof.is_some(),
+                            proof_accepted,
+                        )
+                    },
+                );
                 // Only bypass an otherwise valid prefix if the existing label path can receive the replacement clock. A persisted intent by itself cannot consume that clock.
                 let speakers_need_full_pass = verified.is_some()
                     && matched_proof.is_some_and(|proof| proof.is_timed_prefix())
@@ -1610,7 +1638,7 @@ impl JobStore {
                 }
                 let format = summary.format;
                 let mut failed_remainder = false;
-                if let Some(prefix) = verified.as_mut().filter(|prefix| !prefix.tail.is_empty()) {
+                if let Some(prefix) = verified.as_mut().filter(|prefix| prefix.has_repair_work()) {
                     let frames = if prefix.tail_frames > 0 {
                         prefix.tail_frames
                     } else {
@@ -1633,37 +1661,48 @@ impl JobStore {
                                 observe(JobProgress::Caption(text.to_owned()));
                             }
                         };
-                        prefix.decode_repair(
-                            summary.format.sample_rate,
-                            |pcm, window| {
-                                if let Some(live) = live_progress {
-                                    live.entered_decoder();
-                                }
-                                let observe_timed = |event| {
-                                    live_progress::forward_repair_event(
-                                        event,
-                                        live_progress,
-                                        progress,
-                                        window,
-                                        frames,
-                                        format.sample_rate,
-                                        reused_suffix_frames,
-                                    )
-                                };
-                                let words = decoder.transcribe_timed_pcm16_with_events(
-                                    pcm,
-                                    summary.format.sample_rate,
-                                    summary.format.channels,
-                                    &observe_timed,
+                        let mut repair_decode = |pcm: &[i16], window: crate::live::RepairWindow| {
+                            if let Some(live) = live_progress {
+                                live.entered_decoder();
+                            }
+                            let observe_timed = |event| {
+                                live_progress::forward_repair_event(
+                                    event,
+                                    live_progress,
+                                    progress,
+                                    window,
+                                    frames,
+                                    format.sample_rate,
+                                    reused_suffix_frames,
                                 )
-                                .map_err(io::Error::other)?;
-                                if !proof.matches(&self.root, take_id, &manifest.selection) {
-                                    return Err(invalid("The timed recognition inputs changed while decoding the suffix."));
-                                }
-                                Ok(words)
-                            },
-                            publish,
-                        )
+                            };
+                            let words = decoder.transcribe_timed_pcm16_with_events(
+                                pcm,
+                                summary.format.sample_rate,
+                                summary.format.channels,
+                                &observe_timed,
+                            )
+                            .map_err(io::Error::other)?;
+                            if !proof.matches(&self.root, take_id, &manifest.selection) {
+                                return Err(invalid("The timed recognition inputs changed while decoding the suffix."));
+                            }
+                            Ok(words)
+                        };
+                        if prefix.uses_streaming_plan() {
+                            prefix.decode_repair_streaming(
+                                &mut recovered,
+                                summary.format.sample_rate,
+                                &self.cancellation,
+                                &mut repair_decode,
+                                publish,
+                            )
+                        } else {
+                            prefix.decode_repair(
+                                summary.format.sample_rate,
+                                &mut repair_decode,
+                                publish,
+                            )
+                        }
                     } else {
                         if let Some(live) = live_progress {
                             live.entered_decoder();
@@ -1712,6 +1751,15 @@ impl JobStore {
                 let raw = if let Some(prefix) = verified {
                     used_timed_words = matched_proof.is_some_and(|proof| proof.is_timed() && !proof.is_timed_prefix());
                     if let Some(live) = live_progress {
+                        live.diagnostics(LiveFinalizationDiagnostics {
+                            joins: live.context.join_diagnostics,
+                            proof: proof_outcome,
+                            rejection: proof_diagnostics.rejection,
+                            gap_count: proof_diagnostics.gap_count,
+                            gap_frames: proof_diagnostics.gap_frames,
+                            gap_samples: proof_diagnostics.gap_samples,
+                            full_pass: None,
+                        });
                         live.finish_reuse();
                     }
                     if let Some(observe) = progress {
@@ -1723,11 +1771,20 @@ impl JobStore {
                         if speakers_need_full_pass {
                             SpeechPassKind::SpeakerTiming
                         } else {
-                            live.context.full_pass_kind(manifest.live_coverage.is_some(), failed_remainder)
+                            live.context.full_pass_kind(proof_outcome, failed_remainder)
                         }
                     });
                     if let Some((live, kind)) = live_progress.zip(pass_kind) {
                         live.start(kind, summary.frames, format.sample_rate);
+                        live.diagnostics(LiveFinalizationDiagnostics {
+                            joins: live.context.join_diagnostics,
+                            proof: proof_outcome,
+                            rejection: proof_diagnostics.rejection,
+                            gap_count: proof_diagnostics.gap_count,
+                            gap_frames: proof_diagnostics.gap_frames,
+                            gap_samples: proof_diagnostics.gap_samples,
+                            full_pass: Some(kind),
+                        });
                     }
                     let forward_sample = |sample| {
                         if let Some((live, kind)) = live_progress.zip(pass_kind) {

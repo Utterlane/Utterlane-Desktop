@@ -262,6 +262,75 @@ pub(super) fn checkpoint(record: &[u8], align: u16) -> Option<(u32, usize)> {
         .then_some((number, size))
 }
 
+/// Reads only the checkpointed WAV blocks a ranged PCM visitor actually needs.
+/// Unrequested payloads are neither opened nor read; requested blocks must be
+/// present and match the durable checksum in their index checkpoint.
+pub(super) struct RangeReader<'a> {
+    dir: &'a Path,
+    current: Option<(u32, File)>,
+}
+
+impl<'a> RangeReader<'a> {
+    pub(super) fn new(dir: &'a Path) -> Self {
+        Self {
+            dir,
+            current: None,
+        }
+    }
+
+    pub(super) fn read_verified(
+        &mut self,
+        number: u32,
+        offset: u64,
+        size: usize,
+        expected_checksum: u32,
+        pcm: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        if self.current.as_ref().map(|(n, _)| *n) != Some(number) {
+            let path = self.dir.join(part_name(number));
+            let file = match check_file(&path).and_then(|()| File::open(&path)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "a requested capture WAV part is missing",
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "a requested capture WAV part is not a regular file",
+                    ));
+                }
+                result => result?,
+            };
+            self.current = Some((number, file));
+        }
+        let position = WAV_HEADER
+            .checked_add(offset)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "capture WAV part offset overflowed"))?;
+        let file = &mut self.current.as_mut().unwrap().1;
+        file.seek(SeekFrom::Start(position))?;
+        pcm.resize(size, 0);
+        match file.read_exact(pcm) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a requested capture WAV block is truncated",
+                ));
+            }
+            Err(e) => return Err(e),
+            Ok(()) => {}
+        }
+        if journal::checksum(&[pcm]) != expected_checksum {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a requested capture WAV block fails its checksum",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl<'a> Reader<'a> {
     pub(super) fn new(dir: &'a Path) -> Self {
         Self {

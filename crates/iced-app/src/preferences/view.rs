@@ -32,6 +32,8 @@ pub(crate) const SETTINGS_CONTENT_SCOPE: &str = "settings-content";
 pub(crate) const DIAGNOSTICS_OPEN_ID: &str = "settings-diagnostics-open";
 pub(crate) const MODEL_CONFIRM_SCOPE: &str = "model-confirmation";
 pub(crate) const MODEL_CANCEL_ID: &str = "model-confirmation-cancel";
+pub(crate) const LIVE_JOIN_BOUNDARY_SAFE_ID: &str = "live-join-boundary-safe";
+pub(crate) const LIVE_JOIN_MOBILE_TIMESTAMP_ID: &str = "live-join-mobile-timestamp";
 pub(super) const CORRECTION_HEARD: &str = "correction-heard";
 pub(super) const CORRECTION_WRITTEN: &str = "correction-written";
 
@@ -427,6 +429,15 @@ impl Preferences {
                     hint("Auto-paste sends the final shortcut dictation to the field focused when transcription finishes."),
                     action("Keyboard shortcuts", Message::Navigate(Section::Hotkeys), true),
                     action("Microphone and audio routes", Message::Navigate(Section::Audio), true)
+                ]
+            ),
+            card(
+                "Live transcription",
+                column![
+                    heading("Window boundary join", 14),
+                    self.live_join_mode_control(),
+                    hint("Boundary-safe join requires neighboring live windows to agree on shared boundary words, so each word is committed once. Mobile-style fast join assigns each word by start timestamp as Utterlane Mobile does; it is faster but can duplicate or omit a boundary word on continuous speech."),
+                    hint("Changes apply to new recordings. A recording in progress keeps the join mode chosen when it started.")
                 ]
             ),
             card(

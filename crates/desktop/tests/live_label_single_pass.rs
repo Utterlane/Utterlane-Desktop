@@ -383,3 +383,192 @@ fn single_decode_supplies_only_journal_committed_speaker_labels() {
         "speaker inference consumed the owned audio exactly once"
     );
 }
+
+#[test]
+fn mobile_timestamp_pre_normalized_take_preserves_source_clock_and_full_speaker_labels() {
+    let _serial = SERIAL.lock().unwrap();
+    let source_format = InputFormat {
+        sample_rate: RATE,
+        channels: 2,
+    };
+    let mono = ramp(TOTAL_SECONDS);
+    let pcm: Vec<i16> = mono.iter().flat_map(|&sample| [sample, sample]).collect();
+    let bytes: Vec<u8> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+    let (mut capture, speakers, _) = speaker_fixture("mobile-normalized-labels");
+    assert!(capture.audio(0, source_format, &pcm));
+    let words = capture.word_output();
+    let acknowledged = words.clone();
+    let monitor = LiveMonitor::new(None);
+    monitor.set_join_mode(crate::settings::LiveJoinMode::MobileTimestamp);
+    let table = word_table();
+    let mut decode_formats = Vec::new();
+    let mut requests = Vec::new();
+    let mut segments = Vec::new();
+    let complete = recognize_windows(
+        Cursor::new(bytes),
+        source_format,
+        OwnedWindows::new(source_format).unwrap(),
+        &monitor,
+        &Cancellation::default(),
+        Some(words).into(),
+        true,
+        |window, input| {
+            decode_formats.push(input);
+            let first = (u64::try_from(window[0]).unwrap() - 1000) * 32;
+            let frames = (window.len() / usize::from(input.channels)) as u64;
+            let end = first + frames;
+            requests.push((first, end));
+            Ok(Some(
+                table
+                    .iter()
+                    .filter_map(|(start, finish, text)| {
+                        (*start >= first && *finish <= end).then(|| TimedWord {
+                            start_frame: (start - first) as u32,
+                            end_frame: Some((finish - first) as u32),
+                            text: format!(" {text}"),
+                        })
+                    })
+                    .collect(),
+            ))
+        },
+        |segment| {
+            acknowledged.committed(segment.end_frame);
+            segments.push(segment);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(complete);
+    capture.finish();
+    let labels = speakers.wait(&Cancellation::default()).unwrap();
+    assert!(!requests.is_empty());
+    assert!(
+        decode_formats.iter().all(|format| *format
+            == InputFormat {
+                sample_rate: RATE,
+                channels: 1,
+            }),
+        "pre-normalized decoding must receive 16 kHz mono windows: {decode_formats:?}"
+    );
+    let committed: Vec<_> = segments
+        .iter()
+        .flat_map(|segment| segment.text.split_whitespace())
+        .collect();
+    let expected: Vec<_> = (0..TOTAL_WORDS).map(|index| format!("w{index}")).collect();
+    assert_eq!(committed, expected, "Mobile-style ownership keeps every source word once");
+    assert_eq!((segments[0].start_frame, segments[0].end_frame), (0, 5 * u64::from(RATE)));
+    assert_eq!(
+        (segments.last().unwrap().start_frame, segments.last().unwrap().end_frame),
+        (5 * u64::from(RATE), TOTAL_SECONDS * u64::from(RATE)),
+        "restored source clock keeps Mobile-style segment bounds on the stereo source"
+    );
+    assert_eq!(labels.len(), committed.len(), "each committed word receives one full-take label");
+    for (index, (label, word)) in labels.iter().zip(&committed).enumerate() {
+        assert_eq!(label.text.trim(), *word);
+        assert_eq!(
+            label.speaker,
+            Some((index % 2 + 1) as u8),
+            "word {index} label {label:?}"
+        );
+    }
+}
+
+#[test]
+fn receipt_conflict_full_take_preserves_committed_speaker_labels() {
+    const SECONDS: u64 = 18;
+    let _serial = SERIAL.lock().unwrap();
+    let format = format();
+    let pcm = ramp(SECONDS);
+    let source: Vec<u8> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+    let (mut capture, speakers, _) = speaker_fixture("receipt-conflict-labels");
+    assert!(capture.audio(0, format, &pcm));
+    let words = capture.word_output();
+    let acknowledged = words.clone();
+    let table: Vec<(u64, u64, String)> = (0..SECONDS * 2)
+        .map(|index| {
+            let start = index * 8_000;
+            (start, start + 4_800, format!("w{index}"))
+        })
+        .collect();
+    let monitor = LiveMonitor::new(None);
+    monitor.state().captured_frames = pcm.len() as u64;
+    let mut segments = Vec::new();
+    let mut saw_conflict_window = false;
+    let complete = recognize_windows(
+        Cursor::new(source),
+        format,
+        OwnedWindows::new(format).unwrap(),
+        &monitor,
+        &Cancellation::default(),
+        Some(words).into(),
+        false,
+        |window, input| {
+            let first = (u64::try_from(window[0]).unwrap() - 1000) * 32;
+            let frames = (window.len() / usize::from(input.channels)) as u64;
+            let end = first + frames;
+            let conflict = first == 4 * u64::from(RATE) && end == 16 * u64::from(RATE);
+            if conflict {
+                saw_conflict_window = true;
+            }
+            Ok(Some(
+                table
+                    .iter()
+                    .filter_map(|(start, finish, text)| {
+                        if *start < first || *finish > end {
+                            return None;
+                        }
+                        let text = if conflict && (72_000..=88_000).contains(start) {
+                            format!(" different{start}")
+                        } else {
+                            format!(" {text}")
+                        };
+                        Some(TimedWord {
+                            start_frame: (start - first) as u32,
+                            end_frame: Some((finish - first) as u32),
+                            text,
+                        })
+                    })
+                    .collect(),
+            ))
+        },
+        |segment| {
+            acknowledged.committed(segment.end_frame);
+            segments.push(segment);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(complete);
+    assert!(saw_conflict_window, "fixture must decode the disputed window");
+    capture.finish();
+    let labels = speakers.wait(&Cancellation::default()).unwrap();
+    assert_eq!(segments.len(), 2, "conflict recovery commits the prior and recovered windows");
+    assert_eq!(
+        (segments[0].start_frame, segments[0].end_frame),
+        (0, 5 * u64::from(RATE))
+    );
+    assert_eq!(
+        (segments[1].start_frame, segments[1].end_frame),
+        (15 * u64::from(RATE), SECONDS * u64::from(RATE))
+    );
+    let expected_indices: Vec<usize> = (0..10).chain(30..36).collect();
+    let expected: Vec<_> = expected_indices.iter().map(|index| format!("w{index}")).collect();
+    let committed: Vec<_> = segments
+        .iter()
+        .flat_map(|segment| segment.text.split_whitespace())
+        .collect();
+    assert_eq!(committed, expected, "skipped conflicting words never enter committed text");
+    assert_eq!(labels.len(), expected.len(), "every committed word receives exactly one label");
+    for (label, (index, word)) in labels.iter().zip(expected_indices.iter().zip(&expected)) {
+        assert_eq!(label.text.trim(), *word);
+        assert_eq!(
+            label.speaker,
+            Some((index % 2 + 1) as u8),
+            "word {word} label {label:?}"
+        );
+    }
+    let diagnostics = monitor.diagnostics();
+    assert_eq!(diagnostics.join_conflicts, 1);
+    assert_eq!(diagnostics.join_conflict_no_shared, 1);
+    assert_eq!(monitor.snapshot().skipped_frames, 10 * u64::from(RATE));
+}

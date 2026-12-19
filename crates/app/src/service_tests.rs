@@ -4430,3 +4430,102 @@ fn hud_cancel_request_discards_only_the_matching_take_without_history_or_results
     assert!(recording::discover(root).unwrap().is_empty());
     assert!(JobStore::open(root).unwrap().list().unwrap().is_empty());
 }
+
+#[test]
+fn mid_take_live_join_setting_save_keeps_active_owned_live_sink_on_its_start_mode() {
+    use utterlane_desktop::settings::LiveJoinMode;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let engine = root.join("fixture-crispasr.exe");
+    let model = root.join("fixture.gguf");
+    fs::write(&engine, b"not executed by the fixture route").unwrap();
+    fs::write(&model, b"not loaded by the fixture route").unwrap();
+    Settings {
+        engine: Some(engine),
+        model: Some(model),
+        keep_history: true,
+        keep_audio: false,
+        auto_copy: false,
+        auto_paste: false,
+        live_join_mode: LiveJoinMode::DesktopBoundarySafe,
+        ..Default::default()
+    }
+    .save(root)
+    .unwrap();
+    let session = Session::with_inputs(root, || Ok(vec!["Fixture mic".into()]), |_| {
+        panic!("live join mode changes must not deliver text")
+    });
+    session.until(|event| matches!(event, Update::Ready));
+    let query = |session: &Session| {
+        let (reply, answer) = mpsc::channel();
+        session.tx.send(Request::FixtureLiveJoinModes(reply)).unwrap();
+        answer
+            .recv_timeout(Duration::from_secs(2))
+            .expect("fixture join mode reply")
+            .expect("fixture capture owns a live sink")
+    };
+    let start_live_fixture = |id: &str| {
+        let (released_tx, released_rx) = mpsc::channel();
+        let (done_tx, drain_rx) = mpsc::channel();
+        session
+            .tx
+            .send(Request::FixtureLiveSinkRoute(released_tx, drain_rx, id.into()))
+            .unwrap();
+        session
+            .tx
+            .send(Request::StartFrom(service::CaptureOrigin::Home))
+            .unwrap();
+        session.until(|event| matches!(event, Update::FixtureCaptureOpened(opened) if opened == id));
+        session.until(|event| matches!(event, Update::Capture { active: true, can_stop: true, .. }));
+        (released_rx, done_tx)
+    };
+    let stop_live_fixture = |released_rx: mpsc::Receiver<()>, done_tx: mpsc::Sender<()>| {
+        session.tx.send(Request::Stop).unwrap();
+        released_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        done_tx.send(()).unwrap();
+        session.until(|event| matches!(
+            event,
+            Update::Capture { active: false, can_start: true, .. }
+        ));
+    };
+
+    let (released, done) = start_live_fixture("active-live-mode");
+    assert_eq!(
+        query(&session),
+        (LiveJoinMode::DesktopBoundarySafe, LiveJoinMode::DesktopBoundarySafe),
+        "the active OwnedLive sink and monitor start from the frozen take snapshot"
+    );
+    session
+        .tx
+        .send(Request::CapturePreference(
+            crate::service::capture_preferences::CapturePreference::LiveJoinMode(
+                LiveJoinMode::MobileTimestamp,
+            ),
+        ))
+        .unwrap();
+    session.tx.send(Request::RefreshInputs).unwrap();
+    session.until(|event| matches!(
+        event,
+        Update::CapturePreferences(preferences)
+            if preferences.live_join_mode == LiveJoinMode::MobileTimestamp
+    ));
+    assert_eq!(
+        Settings::load(root).unwrap().live_join_mode,
+        LiveJoinMode::MobileTimestamp,
+        "the mid-take setting change must still be saved for future takes"
+    );
+    assert_eq!(
+        query(&session),
+        (LiveJoinMode::DesktopBoundarySafe, LiveJoinMode::DesktopBoundarySafe),
+        "saving a mid-take setting must not rewrite the active OwnedLive sink or its monitor"
+    );
+    stop_live_fixture(released, done);
+
+    let (released, done) = start_live_fixture("next-live-mode");
+    assert_eq!(
+        query(&session),
+        (LiveJoinMode::MobileTimestamp, LiveJoinMode::MobileTimestamp),
+        "the next take snapshots the saved Mobile-style join mode"
+    );
+    stop_live_fixture(released, done);
+}

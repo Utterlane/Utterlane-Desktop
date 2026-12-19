@@ -33,7 +33,7 @@ pub use chrome::shell;
 pub(crate) use controls::{
     action_button, covered, focusable_tooltip, keyboard_choice, keyboard_pick_list,
     keyboard_toggle, message_menu_panel, named_action_button, named_keyboard_choice,
-    standard_button, standard_button_widget,
+    named_keyboard_radio, standard_button, standard_button_widget,
 };
 pub(crate) use crate::message_menu::message_area;
 pub(crate) use focus::{cycle_focus, focus_first_in, focus_in, focus_target_exists, reveal_focus};

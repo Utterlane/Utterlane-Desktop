@@ -385,6 +385,48 @@ pub(crate) fn keyboard_toggle<'a, M: Clone + 'a>(
     keyboard_choice(widget.into(), action)
 }
 
+fn keyboard_radio_with_id<'a, T, M>(
+    id: Option<iced::widget::Id>,
+    label: impl Into<String>,
+    value: T,
+    selected: Option<T>,
+    enabled: bool,
+    on_select: impl Fn(T) -> M + 'a,
+) -> Element<'a, M>
+where
+    T: Eq + Copy + 'a,
+    M: Clone + 'a,
+{
+    let action = enabled.then(|| on_select(value));
+    let widget = iced::widget::radio(label, value, selected, on_select)
+        .size(16)
+        .spacing(8)
+        .text_size(16)
+        .text_wrapping(text::Wrapping::WordOrGlyph);
+    Element::new(KeyButton {
+        inner: widget.into(),
+        action: action.map(KeyAction::Activate),
+        ring: None,
+        id,
+    })
+}
+
+/// Native Iced radio with the shared keyboard focus and activation recipe and a stable name for focus traversal and tests.
+pub(crate) fn named_keyboard_radio<'a, T, M>(
+    id: &'static str,
+    label: impl Into<String>,
+    value: T,
+    selected: Option<T>,
+    enabled: bool,
+    on_select: impl Fn(T) -> M + 'a,
+) -> Element<'a, M>
+where
+    T: Eq + Copy + 'a,
+    M: Clone + 'a,
+{
+    keyboard_radio_with_id(Some(id.into()), label, value, selected, enabled, on_select)
+}
+
 /// Give a passive information icon a tab stop that reveals the same tooltip as hover.
 pub(crate) fn focusable_tooltip<'a, M: Clone + 'a>(
     info: tooltip::Tooltip<'a, M, Theme, Renderer>,

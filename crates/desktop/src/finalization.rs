@@ -31,8 +31,9 @@ pub fn estimate_expiry(observed: Instant) -> Option<Instant> {
 #[path = "finalization/speech_pass.rs"]
 mod speech_pass;
 pub use speech_pass::{
-    LiveSpeechContext, SavedSpeechPass, SpeechPassEvent, SpeechPassKind, SpeechPassProgress,
-    SpeechPassProjection, SpeechPassUpdate,
+    LiveFinalizationDiagnostics, LiveJoinDiagnostics, LiveProofOutcome, LiveSpeechContext,
+    ProofDiagnostics, ProofRejection, SavedSpeechPass, SpeechPassEvent, SpeechPassKind,
+    SpeechPassProgress, SpeechPassProjection, SpeechPassUpdate,
 };
 
 /// Conservative speech throughput until a real window is measured (audio seconds per wall second).

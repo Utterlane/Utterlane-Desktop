@@ -422,6 +422,15 @@ impl PcmSink {
         self
     }
 
+    /// Snapshot the timed window ownership choice before capture starts. Active takes keep it.
+    pub fn with_live_join_mode(mut self, mode: crate::settings::LiveJoinMode) -> Self {
+        if let Some(live) = &mut self.owned_live {
+            live.join_mode = mode;
+            live.monitor.set_join_mode(mode);
+        }
+        self
+    }
+
     fn with_selection(
         root: &Path,
         id: &str,
@@ -633,6 +642,22 @@ impl PcmSink {
     #[cfg(feature = "controller-test-fixtures")]
     pub fn fixture_end_live_speakers_at_current(&mut self) -> u64 {
         self.end_live_speakers_at_current()
+    }
+
+    #[cfg(feature = "controller-test-fixtures")]
+    pub fn fixture_with_owned_live(mut self, selection: EngineSelection) -> Self {
+        let feed = self.speaker_feed.clone();
+        self.owned_live = Some(OwnedLive::new(selection, feed));
+        self
+    }
+
+    #[cfg(feature = "controller-test-fixtures")]
+    pub fn fixture_live_join_modes(
+        &self,
+    ) -> Option<(crate::settings::LiveJoinMode, crate::settings::LiveJoinMode)> {
+        self.owned_live
+            .as_ref()
+            .map(|live| (live.join_mode, live.monitor.join_mode()))
     }
 
     #[cfg(feature = "controller-test-fixtures")]

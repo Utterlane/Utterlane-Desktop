@@ -5,6 +5,7 @@
 use crate::{PcmFormat, Record, State, Summary, Tail, invalid};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::Path;
 
 pub(super) const HEADER_LEN: u64 = 18;
@@ -217,6 +218,254 @@ pub(super) fn scan(
         position += record_size;
     }
     Ok((summary, position))
+}
+
+struct WavRanges<'a> {
+    reader: crate::parts::RangeReader<'a>,
+    part: Option<u32>,
+    offset: u64,
+}
+
+fn changed_range(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// Replay only index records required to cover sorted, non-overlapping PCM
+/// frame ranges. Every traversed index record is checksummed and structurally
+/// validated; requested WAV blocks are read and checksummed individually while
+/// unrequested payloads are skipped. Stops as soon as the last requested frame
+/// has been delivered, and propagates visitor errors (including cancellation)
+/// unchanged.
+pub(super) fn scan_pcm_ranges(
+    file: &mut File,
+    format: PcmFormat,
+    end: u64,
+    audio: Audio<'_>,
+    ranges: &[Range<u64>],
+    mut visit: impl FnMut(u64, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    if ranges.is_empty() {
+        return Ok(());
+    }
+    let align = usize::from(format.block_align());
+    let frame_bytes = align;
+    let total_requested: u64 = ranges
+        .iter()
+        .map(|range| range.end - range.start)
+        .try_fold(0u64, |total, frames| total.checked_add(frames))
+        .ok_or_else(|| changed_range("requested PCM frame count overflowed"))?;
+    let mut position = HEADER_LEN;
+    file.seek(SeekFrom::Start(HEADER_LEN))?;
+    let mut audio_frames = 0u64;
+    let mut delivered_frames = 0u64;
+    let mut range_index = 0usize;
+    let mut data = Vec::new();
+    let mut pcm = Vec::new();
+    let mut wav = match audio {
+        Audio::WavParts(dir) => Some(WavRanges {
+            reader: crate::parts::RangeReader::new(dir),
+            part: None,
+            offset: 0,
+        }),
+        Audio::Inline => None,
+        Audio::CheckpointsOnly => {
+            return Err(changed_range("ranged PCM reads require verified audio"));
+        }
+    };
+    while position < end {
+        let remaining = end - position;
+        if remaining < 5 {
+            return Err(changed_range(
+                "capture journal ended before the requested PCM range",
+            ));
+        }
+        let mut prefix = [0; 5];
+        file.read_exact(&mut prefix)?;
+        let size = u32::from_le_bytes(prefix[1..].try_into().unwrap()) as usize;
+        if size > MAX_PAYLOAD || !matches!(prefix[0], PCM | SEGMENT | STOP) {
+            return Err(changed_range("capture journal record changed during ranged replay"));
+        }
+        let record_size = 5 + size as u64 + 4;
+        if remaining < record_size {
+            return Err(changed_range(
+                "capture journal ended inside a requested PCM range",
+            ));
+        }
+        data.resize(size, 0);
+        file.read_exact(&mut data)?;
+        let mut trailer = [0; 4];
+        file.read_exact(&mut trailer)?;
+        if checksum(&[&prefix, &data]).to_le_bytes() != trailer {
+            return Err(changed_range(
+                "capture journal record fails its checksum during ranged replay",
+            ));
+        }
+        position += record_size;
+        match prefix[0] {
+            STOP => {
+                if !data.is_empty() {
+                    return Err(changed_range("capture stop record changed during ranged replay"));
+                }
+            }
+            SEGMENT => {
+                if data.len() < 16 {
+                    return Err(changed_range("capture segment record changed during ranged replay"));
+                }
+                let start_frame = u64::from_le_bytes(data[..8].try_into().unwrap());
+                let end_frame = u64::from_le_bytes(data[8..16].try_into().unwrap());
+                let Ok(text) = std::str::from_utf8(&data[16..]) else {
+                    return Err(changed_range("capture segment text changed during ranged replay"));
+                };
+                if !valid_segment(start_frame, end_frame, audio_frames, text) {
+                    return Err(changed_range("capture segment record changed during ranged replay"));
+                }
+            }
+            PCM => {
+                if let Some(wav) = &mut wav {
+                    let Some((number, size)) = crate::parts::checkpoint(&data, format.block_align()) else {
+                        return Err(changed_range("capture WAV checkpoint changed during ranged replay"));
+                    };
+                    let offset = match wav.part {
+                        Some(previous) if number == previous => {
+                            let offset = wav.offset;
+                            wav.offset = offset
+                                .checked_add(size as u64)
+                                .ok_or_else(|| changed_range("capture WAV part offset overflowed"))?;
+                            offset
+                        }
+                        Some(previous) if previous.checked_add(1) == Some(number) => {
+                            wav.part = Some(number);
+                            wav.offset = size as u64;
+                            0
+                        }
+                        None if number == 0 => {
+                            wav.part = Some(number);
+                            wav.offset = size as u64;
+                            0
+                        }
+                        _ => {
+                            return Err(changed_range(
+                                "capture WAV checkpoint part sequence changed during ranged replay",
+                            ));
+                        }
+                    };
+                    let block_start = audio_frames;
+                    let block_frames = (size / align) as u64;
+                    let block_end = block_start
+                        .checked_add(block_frames)
+                        .ok_or_else(|| changed_range("capture PCM frame clock overflowed"))?;
+                    if range_index >= ranges.len()
+                        || ranges[range_index].end <= block_start
+                    {
+                        if range_index < ranges.len() {
+                            return Err(changed_range(
+                                "requested PCM range was not covered by the journal",
+                            ));
+                        }
+                        return Ok(());
+                    }
+                    if ranges[range_index].start < block_end {
+                        let expected_checksum = u32::from_le_bytes(data[8..12].try_into().unwrap());
+                        wav.reader.read_verified(number, offset, size, expected_checksum, &mut pcm)?;
+                        deliver_pcm(
+                            ranges,
+                            &mut range_index,
+                            block_start,
+                            block_end,
+                            &pcm[..size],
+                            frame_bytes,
+                            &mut delivered_frames,
+                            &mut visit,
+                        )?;
+                    }
+                    audio_frames = block_end;
+                } else {
+                    if data.is_empty() || !data.len().is_multiple_of(align) {
+                        return Err(changed_range("capture inline PCM changed during ranged replay"));
+                    }
+                    let block_start = audio_frames;
+                    let block_frames = (data.len() / align) as u64;
+                    let block_end = block_start
+                        .checked_add(block_frames)
+                        .ok_or_else(|| changed_range("capture PCM frame clock overflowed"))?;
+                    if range_index < ranges.len() && ranges[range_index].end <= block_start {
+                        return Err(changed_range(
+                            "requested PCM range was not covered by the journal",
+                        ));
+                    }
+                    if range_index < ranges.len() && ranges[range_index].start < block_end {
+                        deliver_pcm(
+                            ranges,
+                            &mut range_index,
+                            block_start,
+                            block_end,
+                            &data,
+                            frame_bytes,
+                            &mut delivered_frames,
+                            &mut visit,
+                        )?;
+                    }
+                    audio_frames = block_end;
+                }
+                if range_index >= ranges.len() {
+                    if delivered_frames != total_requested {
+                        return Err(changed_range("requested PCM ranges were only partially delivered"));
+                    }
+                    return Ok(());
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    Err(changed_range(
+        "capture journal ended before the requested PCM range",
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_pcm(
+    ranges: &[Range<u64>],
+    range_index: &mut usize,
+    block_start: u64,
+    block_end: u64,
+    bytes: &[u8],
+    frame_bytes: usize,
+    delivered_frames: &mut u64,
+    visit: &mut impl FnMut(u64, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    while *range_index < ranges.len() && ranges[*range_index].start < block_end {
+        let range = &ranges[*range_index];
+        if range.end <= block_start {
+            return Err(changed_range(
+                "requested PCM range was not covered by the journal",
+            ));
+        }
+        let from = range.start.max(block_start);
+        let to = range.end.min(block_end);
+        if from < to {
+            let first = usize::try_from(from - block_start)
+                .ok()
+                .and_then(|frames| frames.checked_mul(frame_bytes))
+                .ok_or_else(|| changed_range("requested PCM range offset overflowed"))?;
+            let last = usize::try_from(to - block_start)
+                .ok()
+                .and_then(|frames| frames.checked_mul(frame_bytes))
+                .ok_or_else(|| changed_range("requested PCM range offset overflowed"))?;
+            let slice = bytes
+                .get(first..last)
+                .ok_or_else(|| changed_range("requested PCM block is incomplete"))?;
+            *delivered_frames = delivered_frames
+                .checked_add(to - from)
+                .ok_or_else(|| changed_range("requested PCM frame count overflowed"))?;
+            visit(from, slice)?;
+        }
+        if range.end <= block_end {
+            *range_index += 1;
+        } else {
+            break;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn wav_header(s: Summary) -> io::Result<Vec<u8>> {

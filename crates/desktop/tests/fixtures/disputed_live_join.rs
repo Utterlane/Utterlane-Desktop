@@ -1,6 +1,8 @@
 //! The decoder supplies deterministic timed words. The real scheduler follows the real PCM journal.
 use super::{Cancellation, InputFormat, LiveMonitor, OwnedWindows, TimedWord, recognize_windows};
-use capture_store::{PcmFollower, PcmFormat, Record, State, Store};
+use crate::live::StoppedLiveCoverage;
+use crate::transcription::{EngineSelection, SpeechInputs};
+use capture_store::{PcmFollower, PcmFormat, Record, State, Store, Summary};
 use std::{
     fs,
     io::{self, Read},
@@ -39,6 +41,8 @@ impl Read for ObservedFollower {
 
 struct Observation {
     root: PathBuf,
+    monitor: LiveMonitor,
+    summary: Summary,
     live_word_before_stop: bool,
     worker_running_before_stop: bool,
     words_after_stop: Vec<String>,
@@ -46,6 +50,21 @@ struct Observation {
     decode_error: Option<String>,
     requests: Vec<(usize, usize)>,
     saved_segments: Vec<(u64, u64, String)>,
+}
+
+fn selection_paths(root: &PathBuf) -> EngineSelection {
+    EngineSelection {
+        executable: root.join("unused-engine"),
+        model: root.join("synthetic-model"),
+        language: None,
+        resources: Default::default(),
+    }
+}
+
+fn synthetic_selection(root: &PathBuf) -> EngineSelection {
+    let selection = selection_paths(root);
+    fs::write(&selection.model, b"synthetic model identity").unwrap();
+    selection
 }
 
 fn set_captured(monitor: &LiveMonitor, frames: usize) {
@@ -65,7 +84,11 @@ fn witness(dispute: bool) -> Observation {
     let source: Arc<[i16]> = (0..SECONDS * RATE)
         .map(|frame| i16::try_from(1000 + frame / 32).unwrap())
         .collect();
-    let monitor = LiveMonitor::new(None);
+    let selection = synthetic_selection(&root);
+    let monitor = LiveMonitor::new(Some(&selection));
+    monitor.0.timestamp_owned.store(true, Ordering::Relaxed);
+    *monitor.0.timed_inputs.lock().unwrap() =
+        Some(SpeechInputs::read(vec![selection.model.clone()]).unwrap());
     let worker_monitor = monitor.clone();
     let input = ObservedFollower {
         reader: recorder.follow_pcm(),
@@ -180,6 +203,8 @@ fn witness(dispute: bool) -> Observation {
     );
     Observation {
         root,
+        monitor,
+        summary,
         live_word_before_stop,
         worker_running_before_stop,
         words_after_stop,
@@ -237,25 +262,116 @@ fn disputed_join_allows_later_drafts_but_does_not_extend_the_checkpoint() {
         observed.saved_segments,
         [
             (0, FIRST_COMMIT, phrase(0..5)),
+            (5 * RATE as u64, 15 * RATE as u64, phrase(5..15)),
             (25 * RATE as u64, 35 * RATE as u64, phrase(25..35)),
             (35 * RATE as u64, (SECONDS * RATE) as u64, phrase(35..SECONDS)),
         ],
-        "the frontier freezes at the last good checkpoint; the disputed window is skipped, not accepted",
+        "the already left-validated window is committed; only the conflicting next window is locally unresolved",
     );
     assert_eq!(
         observed.words_after_stop,
-        phrase((0..5).chain(25..SECONDS)).split_whitespace().map(str::to_owned).collect::<Vec<_>>(),
-        "live words stay ordered and unique across the recovery boundary",
+        phrase((0..15).chain(25..SECONDS)).split_whitespace().map(str::to_owned).collect::<Vec<_>>(),
+        "live words stay ordered and unique around the bounded local dispute",
     );
     assert!(
         !observed.words_after_stop.iter().any(|word| word == "word15"),
-        "the disputed token must never become accepted text",
+        "the disputed hypothesis must never become accepted text",
     );
     assert_eq!(
         observed.skipped_frames,
-        ((SECONDS - 22) * RATE) as u64,
-        "the uncommitted span must be reported explicitly, not silently dropped",
+        (10 * RATE) as u64,
+        "only the discarded local window span is reported skipped",
     );
+}
+
+#[test]
+fn disputed_stop_reuses_sealed_windows_and_locally_decodes_only_the_conflict_span() {
+    let observed = witness(true);
+    let selection = selection_paths(&observed.root);
+    {
+        let mut state = observed.monitor.state();
+        state.phase = crate::live::LivePhase::Stopped;
+        state.captured_frames = (SECONDS * RATE) as u64;
+        state.committed_frames = (32 * RATE) as u64;
+        state.committed_segments = 4;
+    }
+    let store = Store::open(&observed.root).unwrap();
+    let mut recovered = store.recover("take").unwrap();
+    let proof = StoppedLiveCoverage::from_stop(
+        &observed.root,
+        "take",
+        &selection,
+        &observed.monitor,
+        observed.summary,
+    )
+    .expect("forward per-window receipts authorize reuse without quiet coverage");
+    assert!(proof.is_timed_prefix());
+    let verified = proof
+        .verified_live(&mut recovered)
+        .unwrap()
+        .expect("sealed window receipts preserve both sides of the conflict");
+    assert_eq!(verified.text, phrase(0..15));
+    assert!(verified.tail.is_empty());
+    assert_eq!(verified.tail_frames, (10 * RATE) as u64);
+    let mut decoded_ranges = Vec::new();
+    let mut edge_drift = Vec::new();
+    let mut published = Vec::new();
+    let tail = verified
+        .decode_repair_streaming(
+            &mut recovered,
+            RATE as u32,
+            &Cancellation::default(),
+            |pcm, window| {
+                let first = usize::try_from(pcm[0] - 1000).unwrap() * 32;
+                let end = first + pcm.len();
+                decoded_ranges.push(first..end);
+                assert!(window.input_frames > 0 && window.input_frames == pcm.len() as u64);
+                let edge = RATE / 2;
+                let words = (0..SECONDS)
+                    .filter_map(|ordinal| {
+                        let start = ordinal * RATE + RATE / 4;
+                        let finish = start + RATE / 10;
+                        if !(first <= start && finish <= end) {
+                            return None;
+                        }
+                        // Context-dependent CTC/attention behavior on continuous
+                        // speech: words near the local input edges can drift or
+                        // disappear when local context differs from the live
+                        // window context. Stable interior words remain anchored.
+                        if start < first + edge || finish > end - edge {
+                            edge_drift.push(ordinal);
+                            return None;
+                        }
+                        Some(TimedWord {
+                            start_frame: (start - first) as u32,
+                            end_frame: Some((finish - first) as u32),
+                            text: format!(" word{ordinal:02}"),
+                        })
+                    })
+                    .collect();
+                Ok(Some(words))
+            },
+            |text| published.push(text.to_owned()),
+        )
+        .expect("local repair reconciles anchored receipts and decodes only the conflict span");
+    assert_eq!(
+        decoded_ranges,
+        vec![13 * RATE..19 * RATE, 17 * RATE..27 * RATE],
+        "the conflict span is repaired with two seconds of context in two bounded windows"
+    );
+    assert_eq!(
+        edge_drift,
+        vec![13, 17],
+        "the context-dependent witness must exercise drift at both local input edges"
+    );
+    assert_eq!(tail, phrase(15..SECONDS));
+    let full = format!("{} {}", verified.text, tail);
+    assert_eq!(full, phrase(0..SECONDS));
+    for text in &published {
+        assert!(full.starts_with(text), "published unverified text: {text:?}");
+    }
+    assert_eq!(published.last().map(String::as_str), Some(full.as_str()));
+    assert_eq!(observed.monitor.snapshot().skipped_frames, (10 * RATE) as u64);
 }
 
 /// The live scheduler is journal-only here; this asserts the recovery invariant at
@@ -284,6 +400,6 @@ fn a_failed_final_engine_keeps_audio_and_the_committed_prefix() {
     let after = store.recover("take").unwrap().summary();
     assert_eq!(before, after);
     assert_eq!((after.frames, after.state), ((SECONDS * RATE) as u64, State::Completed));
-    assert_eq!(after.segments, 3);
+    assert_eq!(after.segments, 4);
     assert_eq!(observed.saved_segments.first().unwrap().0, 0);
 }

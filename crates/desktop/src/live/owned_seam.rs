@@ -1,13 +1,31 @@
 use super::LiveSegment;
+use super::final_decode::{
+    BoundaryWord, WindowCommitReceipt, WindowCommitValidation,
+};
 use crate::live_speakers::{SpeakerWord, speaker_words};
 use local_asr::TimedWord;
 use std::ops::Range;
+
+const MAX_RECEIPT_BOUNDARY_WORDS: usize = 32;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(super) enum JoinConflictCause {
+    NoSharedWord,
+    AmbiguousRepeat,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(super) enum SafeSeamRejection {
+    Timing,
+    Pcm,
+    Words,
+}
 
 /// A strict join found no shared word at the seam. This is a scheduling
 /// disagreement, not an audio or capture failure: the caller freezes the accepted
 /// frontier and resumes from a later window with its own words.
 #[derive(Debug)]
-pub(super) struct JoinConflict;
+pub(super) struct JoinConflict(pub(super) JoinConflictCause);
 
 impl std::fmt::Display for JoinConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -22,6 +40,25 @@ pub(super) struct WindowText {
     first: u64,
     start: usize,
     words: Vec<TimedWord>,
+}
+
+impl Clone for WindowText {
+    fn clone(&self) -> Self {
+        Self {
+            owned: self.owned.clone(),
+            first: self.first,
+            start: self.start,
+            words: self
+                .words
+                .iter()
+                .map(|word| TimedWord {
+                    start_frame: word.start_frame,
+                    end_frame: word.end_frame,
+                    text: word.text.clone(),
+                })
+                .collect(),
+        }
+    }
 }
 
 impl WindowText {
@@ -48,25 +85,88 @@ impl WindowText {
     }
 
     /// An independent resume point needs the two hypotheses to place all nearby words on the same side of the quiet interval. A shared word is enough for the ordinary live join, but not for throwing away the right-hand hypothesis and decoding afresh.
-    pub(super) fn clears_boundary(&self, seam: u64, quiet: u64, radius: u64) -> bool {
-        if !self.bounds(seam, radius).is_empty() {
+    pub(super) fn clears_boundary(
+        &self,
+        seam: u64,
+        quiet: u64,
+        radius: u64,
+        rate: u32,
+    ) -> bool {
+        if !self.bounds(seam, radius).is_empty() || seam < quiet {
             return false;
         }
-        let previous = &self.words[..self.before_end(seam)];
-        previous.last().is_none_or(|word| word.end_frame.is_some())
-            && previous.iter().all(|word| {
-                word.end_frame.is_none_or(|end| self.first + u64::from(end) <= seam - quiet)
+        let boundary = seam - quiet;
+        let max_inferred = (u64::from(rate) * crate::live_speakers::MAX_INFERRED_WORD_MS)
+            .div_ceil(1000);
+        self.words[..self.before_end(seam)]
+            .iter()
+            .enumerate()
+            .all(|(index, word)| {
+                let start = self.at(index);
+                let end = match word.end_frame {
+                    Some(end) => self.first + u64::from(end),
+                    None => {
+                        // The worker may omit native ends. As in speaker word clocks,
+                        // infer at most MAX_INFERRED_WORD_MS but never past the next word.
+                        let cap = start.saturating_add(max_inferred);
+                        self.words
+                            .get(index + 1)
+                            .map_or(cap, |next| {
+                                self.first
+                                    .saturating_add(u64::from(next.start_frame))
+                                    .min(cap)
+                            })
+                    }
+                };
+                end > start && end <= boundary
             })
     }
 
     /// Cut once at a jointly recognized word in the overlap, rather than applying two independent timestamp thresholds.
     pub(super) fn join(self, next: &mut Self, rate: u32, words: Option<&mut Vec<SpeakerWord>>) -> Result<LiveSegment, JoinConflict> {
+        self.join_inner(next, rate, words)
+            .map(|(segment, _, _)| segment)
+    }
+
+    pub(super) fn join_sealed(
+        self,
+        next: &mut Self,
+        rate: u32,
+        words: Option<&mut Vec<SpeakerWord>>,
+    ) -> Result<(LiveSegment, WindowCommitReceipt), JoinConflict> {
+        self.join_inner(next, rate, words)
+            .map(|(segment, receipt, _)| (segment, receipt))
+    }
+
+    pub(super) fn join_collect(
+        self,
+        next: &mut Self,
+        rate: u32,
+    ) -> Result<(LiveSegment, Vec<BoundaryWord>), JoinConflict> {
+        self.join_inner(next, rate, None)
+            .map(|(segment, _, words)| (segment, words))
+    }
+
+    fn join_inner(
+        self,
+        next: &mut Self,
+        rate: u32,
+        words: Option<&mut Vec<SpeakerWord>>,
+    ) -> Result<(LiveSegment, WindowCommitReceipt, Vec<BoundaryWord>), JoinConflict> {
         let seam = self.owned.end;
-        let radius = u64::from(rate) / 2;
         let jitter = u64::from(rate) * 3 / 10;
-        let left = self.bounds(seam, radius);
-        let right = next.bounds(seam, radius);
+        let radius = u64::from(rate) / 2;
+        // A pair may sit up to jitter apart across the ±radius window boundary.
+        // Search that reach, but keep the join anchored to at least one word
+        // inside the original seam radius so a phrase far from the cut is not
+        // pulled across the ownership boundary.
+        let reach = radius + jitter;
+        let left = self.bounds(seam, reach);
+        let right = next.bounds(seam, reach);
+        let near_left = self.bounds(seam, radius);
+        let near_right = next.bounds(seam, radius);
         let mut best = None;
+        let mut ambiguous_repeat = false;
         for i in left.clone().filter(|&i| i >= self.start) {
             let key = identity(&self.words[i].text);
             if key.is_empty() {
@@ -75,6 +175,11 @@ impl WindowText {
             for j in right.clone() {
                 let gap = self.at(i).abs_diff(next.at(j));
                 if gap > jitter || key != identity(&next.words[j].text) {
+                    continue;
+                }
+                if self.at(i).abs_diff(seam) > radius
+                    && next.at(j).abs_diff(seam) > radius
+                {
                     continue;
                 }
                 // Prefer a whole matching phrase over a coincidental repeat of one word.
@@ -88,6 +193,7 @@ impl WindowText {
                     && identity(&self.words[i + 1].text) == identity(&next.words[j + 1].text);
                 // A lone word at two different times can be two genuine repetitions.
                 if gap != 0 && !before && !after {
+                    ambiguous_repeat = true;
                     continue;
                 }
                 let score = (
@@ -100,16 +206,21 @@ impl WindowText {
                 }
             }
         }
-        let i = if let Some((_, i, j)) = best {
+        let (i, validation) = if let Some((_, i, j)) = best {
             next.start = j;
-            i
-        } else if left.is_empty() && right.is_empty() {
+            (i, WindowCommitValidation::SharedWordJoin)
+        } else if near_left.is_empty() && near_right.is_empty() {
             next.start = next.before_end(seam);
-            self.before_end(seam)
+            (self.before_end(seam), WindowCommitValidation::BoundaryFallback)
         } else {
-            return Err(JoinConflict);
+            let cause = if ambiguous_repeat {
+                JoinConflictCause::AmbiguousRepeat
+            } else {
+                JoinConflictCause::NoSharedWord
+            };
+            return Err(JoinConflict(cause));
         };
-        Ok(self.commit(i, rate, words))
+        Ok(self.commit_parts(i, rate, words, validation))
     }
 
     /// The end of this window's owned range, exposed to the scheduler for the
@@ -132,7 +243,29 @@ impl WindowText {
 
     pub(super) fn finish(self, rate: u32, words: Option<&mut Vec<SpeakerWord>>) -> LiveSegment {
         let end = self.before_end(self.owned.end);
-        self.commit(end, rate, words)
+        self.commit_parts(end, rate, words, WindowCommitValidation::FinalTail)
+            .0
+    }
+
+    pub(super) fn finish_sealed(
+        self,
+        rate: u32,
+        words: Option<&mut Vec<SpeakerWord>>,
+        validation: WindowCommitValidation,
+    ) -> (LiveSegment, WindowCommitReceipt) {
+        let end = self.before_end(self.owned.end);
+        let (segment, receipt, _) = self.commit_parts(end, rate, words, validation);
+        (segment, receipt)
+    }
+
+    pub(super) fn finish_collect(
+        self,
+        rate: u32,
+    ) -> (LiveSegment, Vec<BoundaryWord>) {
+        let end = self.before_end(self.owned.end);
+        let (segment, _, words) =
+            self.commit_parts(end, rate, None, WindowCommitValidation::FinalTail);
+        (segment, words)
     }
 
     pub(super) fn draft(&self) -> Option<LiveSegment> {
@@ -158,20 +291,115 @@ impl WindowText {
         text.trim().to_owned()
     }
 
-    fn commit(self, end: usize, rate: u32, output: Option<&mut Vec<SpeakerWord>>) -> LiveSegment {
-        let text = self.text(end);
+    /// Mobile-style timestamp ownership: keep every word whose start lies in
+    /// this window's owned range, with no adjacent-hypothesis word comparison.
+    pub(super) fn timestamp_owned_sealed(
+        self,
+        rate: u32,
+        output: Option<&mut Vec<SpeakerWord>>,
+    ) -> (LiveSegment, WindowCommitReceipt) {
+        let start = self.before_end(self.owned.start);
+        let end = self.before_end(self.owned.end).max(start);
+        let (segment, receipt, _) = self.commit_range(
+            start,
+            end,
+            rate,
+            output,
+            WindowCommitValidation::TimestampOwned,
+        );
+        (segment, receipt)
+    }
+
+    pub(super) fn timestamp_owned_collect(self, rate: u32) -> Vec<BoundaryWord> {
+        let start = self.before_end(self.owned.start);
+        let end = self.before_end(self.owned.end).max(start);
+        let (_, _, words) = self.commit_range(
+            start,
+            end,
+            rate,
+            None,
+            WindowCommitValidation::TimestampOwned,
+        );
+        words
+    }
+
+    fn commit_parts(
+        self,
+        end: usize,
+        rate: u32,
+        output: Option<&mut Vec<SpeakerWord>>,
+        validation: WindowCommitValidation,
+    ) -> (LiveSegment, WindowCommitReceipt, Vec<BoundaryWord>) {
+        let start = self.start;
+        let end = end.max(start).min(self.words.len());
+        self.commit_range(start, end, rate, output, validation)
+    }
+
+    fn commit_range(
+        self,
+        start: usize,
+        end: usize,
+        rate: u32,
+        output: Option<&mut Vec<SpeakerWord>>,
+        validation: WindowCommitValidation,
+    ) -> (LiveSegment, WindowCommitReceipt, Vec<BoundaryWord>) {
+        let start = start.min(self.words.len());
+        let end = end.max(start).min(self.words.len());
+        let committed = &self.words[start..end];
+        let raw: String = committed
+            .iter()
+            .map(|word| word.text.as_str())
+            .collect();
+        let text = raw.trim().to_owned();
+        let all_words: Vec<BoundaryWord> = committed
+            .iter()
+            .map(|word| BoundaryWord {
+                start_frame: self.first + u64::from(word.start_frame),
+                end_frame: word
+                    .end_frame
+                    .map(|end| self.first + u64::from(end)),
+                text: word.text.trim().to_owned(),
+            })
+            .collect();
         if let Some(output) = output
             && !text.is_empty()
         {
-            let end = end.max(self.start);
-            let limit = if end < self.words.len() { self.at(end) } else { self.owned.end };
-            *output = speaker_words(&self.words[self.start..end], self.first, limit, rate);
+            let limit = if end < self.words.len() {
+                self.at(end)
+            } else {
+                self.owned.end
+            };
+            *output = speaker_words(committed, self.first, limit, rate);
         }
-        LiveSegment {
+        let first_words = all_words
+            .iter()
+            .take(MAX_RECEIPT_BOUNDARY_WORDS)
+            .cloned()
+            .collect();
+        let last_words = all_words
+            .iter()
+            .rev()
+            .take(MAX_RECEIPT_BOUNDARY_WORDS)
+            .rev()
+            .cloned()
+            .collect();
+        let receipt = WindowCommitReceipt {
             start_frame: self.owned.start,
             end_frame: self.owned.end,
-            text: if text.is_empty() { " ".into() } else { text },
-        }
+            validation,
+            first_words,
+            last_words,
+            content_sha256: None,
+        };
+        (
+            LiveSegment {
+                start_frame: self.owned.start,
+                end_frame: self.owned.end,
+                text: if text.is_empty() { " ".into() } else { text },
+            },
+            receipt,
+            all_words,
+        )
     }
 }
 
@@ -225,5 +453,79 @@ mod tests {
         let previous = WindowText::new(0, 0..1000, words(&[(990, "very")]));
         let mut next = WindowText::new(900, 1000..1500, words(&[(110, "very")]));
         assert!(previous.join(&mut next, 100, None).is_err());
+    }
+
+    #[test]
+    fn ambiguous_repeat_cause_is_independent_of_relative_word_indices() {
+        let previous = WindowText::new(
+            0,
+            0..1000,
+            words(&[(900, " other"), (990, " very")]),
+        );
+        let mut next = WindowText::new(900, 1000..1500, words(&[(110, " very")]));
+        let conflict = previous
+            .join(&mut next, 100, None)
+            .expect_err("a widely separated repeated word is ambiguous");
+        assert_eq!(conflict.0, JoinConflictCause::AmbiguousRepeat);
+    }
+
+    #[test]
+    fn seam_matches_a_phrase_inside_the_shared_overlap_beyond_the_old_radius() {
+        // At 100 frames/s the old ±50-frame candidate window omitted both sides,
+        // although each pair is within the 30-frame jitter and repeats as a phrase.
+        let previous = WindowText::new(
+            0,
+            0..1000,
+            words(&[(900, " alpha"), (940, " beta")]),
+        );
+        let mut next = WindowText::new(
+            800,
+            1000..1500,
+            words(&[(110, " alpha"), (170, " beta"), (300, " gamma")]),
+        );
+        let first = previous.join(&mut next, 100, None).unwrap();
+        let second = next.finish(100, None);
+        assert_eq!(format!("{} {}", first.text, second.text), "alpha beta gamma");
+    }
+
+    #[test]
+    fn boundary_clearance_infers_bounded_missing_word_ends_and_rejects_crossing() {
+        let missing_end = |start_frame, text: &str| TimedWord {
+            start_frame,
+            end_frame: None,
+            text: text.into(),
+        };
+        // A final left-context word without an end is safe when its bounded
+        // inference (MAX_INFERRED_WORD_MS = 400 ms = 40 frames at 100 Hz) ends
+        // before the 25-frame quiet guard.
+        let safe = WindowText::new(0, 0..500, vec![missing_end(400, " safe")]);
+        assert!(safe.clears_boundary(500, 25, 50, 100));
+        // The same missing end starting 60 frames before the seam is outside the
+        // ±50-frame start window but its inferred end (480) crosses the quiet
+        // boundary (475) and must be rejected.
+        let crossing = WindowText::new(0, 0..500, vec![missing_end(440, " crossing")]);
+        assert!(!crossing.clears_boundary(500, 25, 50, 100));
+        // An earlier missing end followed by a later word is bounded by the next
+        // word's start as well as the inferred cap.
+        let bounded = WindowText::new(
+            0,
+            0..500,
+            vec![missing_end(380, " early"), TimedWord {
+                start_frame: 440,
+                end_frame: Some(448),
+                text: " later".into(),
+            }],
+        );
+        assert!(bounded.clears_boundary(500, 25, 50, 100));
+        let unsafe_earlier = WindowText::new(
+            0,
+            0..500,
+            vec![missing_end(430, " early"), TimedWord {
+                start_frame: 470,
+                end_frame: Some(490),
+                text: " later".into(),
+            }],
+        );
+        assert!(!unsafe_earlier.clears_boundary(500, 25, 50, 100));
     }
 }

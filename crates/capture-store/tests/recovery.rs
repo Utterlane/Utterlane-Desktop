@@ -172,6 +172,211 @@ fn original_v1_inline_pcm_and_explicit_stop_still_open_without_conversion() {
 }
 
 #[test]
+fn ranged_pcm_visitor_reads_only_requested_blocks_and_counts_bounded_bytes() {
+    use capture_store::Record as StoredRecord;
+    let root = Sandbox::new();
+    let store = Store::open(&root.0).unwrap();
+    let format = PcmFormat { sample_rate: 10, channels: 2 };
+    let frames_per_block = 50usize;
+    let blocks = 24usize;
+    let source: Vec<i16> = (0..blocks * frames_per_block * 2)
+        .map(|sample| (sample % 20_000) as i16 - 10_000)
+        .collect();
+    let mut capture = store.start("ranges", format).unwrap();
+    for block in source.chunks(frames_per_block * 2) {
+        capture.append_pcm(block).unwrap();
+    }
+    capture.finish().unwrap();
+    let mut saved = store.recover("ranges").unwrap();
+    let mut visited = Vec::<(u64, Vec<u8>)>::new();
+    saved
+        .visit_pcm_ranges(&[250..350, 700..760], |start, bytes| {
+            visited.push((start, bytes.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+    let source_bytes: Vec<u8> = source.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+    let frame_bytes = 4usize;
+    assert_eq!(visited.len(), 4, "only requested block intersections are delivered");
+    assert_eq!(
+        visited.iter().map(|(_, bytes)| bytes.len()).sum::<usize>(),
+        (100 + 60) * frame_bytes,
+        "visited bytes are bounded by the requested ranges, not the whole journal"
+    );
+    for (start, bytes) in &visited {
+        let begin = *start as usize * frame_bytes;
+        assert_eq!(bytes, &source_bytes[begin..begin + bytes.len()], "start {start}");
+    }
+    assert_eq!(visited.iter().map(|(start, _)| *start).collect::<Vec<_>>(), [250, 300, 700, 750]);
+    assert_eq!(
+        saved.summary(),
+        capture_store::Summary {
+            format,
+            frames: (blocks * frames_per_block) as u64,
+            segments: 0,
+            state: State::Completed,
+            tail: Tail::Clean,
+        }
+    );
+    // Even a full visit still works after a ranged read and sees every block once.
+    let mut blocks_seen = 0usize;
+    saved.visit(|record| {
+        if let StoredRecord::Pcm(_) = record {
+            blocks_seen += 1;
+        }
+        Ok(())
+    }).unwrap();
+    assert_eq!(blocks_seen, blocks);
+}
+
+#[test]
+fn ranged_pcm_visitor_skips_unrequested_part_payloads_and_checks_returned_parts() {
+    let root = Sandbox::new();
+    let store = Store::open(&root.0).unwrap();
+    let format = PcmFormat { sample_rate: 10, channels: 2 };
+    let mut capture = store.start("partial-ranges", format).unwrap();
+    for block in 0..24i16 {
+        let samples = [block; 100];
+        capture.append_pcm(&samples).unwrap();
+    }
+    capture.finish().unwrap();
+    let mut saved = store.recover("partial-ranges").unwrap();
+    assert_eq!(saved.summary().frames, 1_200);
+    let dir = root.0.join("capture-partial-ranges.parts");
+    let later = dir.join("part-1.wav");
+    fs::remove_file(&later).unwrap();
+    let mut visited = 0usize;
+    // Frames 0..50 live in part 0. Skipping unrequested later payloads must not
+    // open the removed part the store had already validated at recover() time.
+    saved
+        .visit_pcm_ranges(&[0..50], |_, bytes| {
+            assert_eq!(bytes.len(), 50 * 4);
+            visited += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(visited, 1);
+    assert!(
+        saved.visit_pcm_ranges(&[700..750], |_, _| Ok(())).is_err(),
+        "a requested block in a missing part must fail closed"
+    );
+
+    // A tampered requested block fails checksum validation after recovery.
+    let root = Sandbox::new();
+    let store = Store::open(&root.0).unwrap();
+    let mut capture = store.start("tampered-range", format).unwrap();
+    for block in 0..12i16 {
+        capture.append_pcm(&[block; 100]).unwrap();
+    }
+    capture.finish().unwrap();
+    let mut saved = store.recover("tampered-range").unwrap();
+    let part = root.0.join("capture-tampered-range.parts/part-0.wav");
+    let mut bytes = fs::read(&part).unwrap();
+    let target = 44 + 250 * 4;
+    bytes[target] ^= 0x01;
+    fs::write(&part, bytes).unwrap();
+    let error = saved
+        .visit_pcm_ranges(&[250..300], |_, _| Ok(()))
+        .expect_err("checksum mismatch in a returned block must fail");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn ranged_pcm_visitor_validates_ranges_and_honors_cancellation() {
+    let root = Sandbox::new();
+    let store = Store::open(&root.0).unwrap();
+    let format = PcmFormat { sample_rate: 10, channels: 1 };
+    let mut capture = store.start("range-validation", format).unwrap();
+    for block in 0..6i16 {
+        capture.append_pcm(&[block; 100]).unwrap();
+    }
+    capture.finish().unwrap();
+    let mut saved = store.recover("range-validation").unwrap();
+    let mut calls = 0usize;
+    saved.visit_pcm_ranges(&[], |_, _| {
+        calls += 1;
+        Ok(())
+    }).unwrap();
+    assert_eq!(calls, 0);
+    for invalid in [
+        vec![250..300, 200..220],
+        vec![300..300],
+        vec![590..601],
+        vec![250..300, 280..320],
+    ] {
+        let error = saved
+            .visit_pcm_ranges(&invalid, |_, _| Ok(()))
+            .expect_err("invalid ranges must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{invalid:?}");
+    }
+    let error = saved
+        .visit_pcm_ranges(&[250..350], |_, _| {
+            calls += 1;
+            Err(io::ErrorKind::Interrupted.into())
+        })
+        .expect_err("cancellation must propagate from the visitor");
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(calls, 1, "cancellation stops before the next block intersection");
+}
+
+#[test]
+fn ranged_pcm_visitor_bounds_bytes_for_a_long_multi_gap_recording() {
+    const RATE: u32 = 16_000;
+    const SECONDS: u32 = 360; // six minutes at a realistic speech sample rate
+    const CHUNK_FRAMES: usize = RATE as usize * 8;
+    let root = Sandbox::new();
+    let store = Store::open(&root.0).unwrap();
+    let format = PcmFormat { sample_rate: RATE, channels: 1 };
+    let total_frames = u64::from(RATE) * u64::from(SECONDS);
+    let mut capture = store.start("long-ranges", format).unwrap();
+    let mut frame = 0u64;
+    while frame < total_frames {
+        let frames = CHUNK_FRAMES.min((total_frames - frame) as usize);
+        let samples: Vec<i16> = (0..frames)
+            .map(|offset| (((frame + offset as u64) % 20_000) as i16) - 10_000)
+            .collect();
+        capture.append_pcm(&samples).unwrap();
+        frame += frames as u64;
+    }
+    capture.finish().unwrap();
+    let mut saved = store.recover("long-ranges").unwrap();
+    assert_eq!(saved.summary().frames, total_frames);
+    let ranges: Vec<std::ops::Range<u64>> = [30u64, 100, 160, 230, 310]
+        .into_iter()
+        .map(|second| {
+            let start = second * u64::from(RATE);
+            start..start + 2 * u64::from(RATE)
+        })
+        .collect();
+    let requested_frames: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+    let mut slices = 0usize;
+    let mut emitted_frames = 0u64;
+    let mut max_slice = 0usize;
+    saved
+        .visit_pcm_ranges(&ranges, |start, bytes| {
+            slices += 1;
+            assert_eq!(bytes.len() % 2, 0);
+            max_slice = max_slice.max(bytes.len());
+            for (index, pair) in bytes.chunks_exact(2).enumerate() {
+                let absolute = start + index as u64;
+                let expected = ((absolute % 20_000) as i16) - 10_000;
+                assert_eq!(i16::from_le_bytes([pair[0], pair[1]]), expected);
+            }
+            emitted_frames += (bytes.len() / 2) as u64;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(emitted_frames, requested_frames);
+    assert!(slices >= ranges.len());
+    assert!(max_slice <= CHUNK_FRAMES * 2);
+    assert!(
+        emitted_frames * 20 < total_frames,
+        "the visitor delivered {} requested frames out of {total_frames} total",
+        emitted_frames
+    );
+}
+
+#[test]
 fn unknown_entry_preserves_verified_export_but_blocks_discard() {
     let root = Sandbox::new();
     let store = Store::open(&root.0).unwrap();

@@ -714,6 +714,7 @@ pub struct MultiTrackTake {
 pub struct CaptureBehavior {
     pub one_speaker: bool,
     pub pre_normalize_live_audio: bool,
+    pub live_join_mode: crate::settings::LiveJoinMode,
 }
 
 impl MultiTrackTake {
@@ -730,7 +731,15 @@ impl MultiTrackTake {
             &sources,
             selection.as_ref().and_then(|s| s.language.as_deref()),
         )?;
-        Self::open_group(root, group, selection, None, None, false)
+        Self::open_group(
+            root,
+            group,
+            selection,
+            None,
+            None,
+            false,
+            crate::settings::LiveJoinMode::DesktopBoundarySafe,
+        )
     }
 
     /// Publish retention and the ordered routes in the same create-only operation, before any device can deliver a frame. The language is frozen even when no model is ready.
@@ -800,7 +809,15 @@ impl MultiTrackTake {
     ) -> io::Result<Self> {
         let group = Prepared::new_with_capture_choices(root, id, &sources, language, Some(retention), behavior.one_speaker)?;
         let speakers = if behavior.one_speaker { None } else { speakers };
-        Self::open_group(root, group, selection, live_text, speakers, behavior.pre_normalize_live_audio)
+        Self::open_group(
+            root,
+            group,
+            selection,
+            live_text,
+            speakers,
+            behavior.pre_normalize_live_audio,
+            behavior.live_join_mode,
+        )
     }
 
     fn open_group(
@@ -810,6 +827,7 @@ impl MultiTrackTake {
         live_text: Option<std::sync::mpsc::Sender<String>>,
         speakers: Option<crate::live_speakers::CaptureSpeakers>,
         pre_normalize_live_audio: bool,
+        live_join_mode: crate::settings::LiveJoinMode,
     ) -> io::Result<Self> {
         let speakers = std::sync::Mutex::new(speakers);
         let handles = group.open(|index, route, mut timeline| {
@@ -817,7 +835,9 @@ impl MultiTrackTake {
             let selection = if index == 0 { selection.clone() } else { None };
             let mut sink = group.sink(root, index, selection)?;
             if index == 0 {
-                sink = sink.with_pre_normalized_live_audio(pre_normalize_live_audio);
+                sink = sink
+                    .with_pre_normalized_live_audio(pre_normalize_live_audio)
+                    .with_live_join_mode(live_join_mode);
                 sink.live_text = live_text.clone();
                 if let Some(speakers) = speakers.lock().unwrap().take() {
                     sink.attach_live_speakers(speakers);
