@@ -256,7 +256,7 @@ impl LiveMonitor {
         *self.0.join_mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
     }
 
-    fn join_mode(&self) -> crate::settings::LiveJoinMode {
+    pub(crate) fn join_mode(&self) -> crate::settings::LiveJoinMode {
         *self.0.join_mode.lock().unwrap_or_else(|e| e.into_inner())
     }
 

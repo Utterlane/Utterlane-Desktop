@@ -645,6 +645,22 @@ impl PcmSink {
     }
 
     #[cfg(feature = "controller-test-fixtures")]
+    pub fn fixture_with_owned_live(mut self, selection: EngineSelection) -> Self {
+        let feed = self.speaker_feed.clone();
+        self.owned_live = Some(OwnedLive::new(selection, feed));
+        self
+    }
+
+    #[cfg(feature = "controller-test-fixtures")]
+    pub fn fixture_live_join_modes(
+        &self,
+    ) -> Option<(crate::settings::LiveJoinMode, crate::settings::LiveJoinMode)> {
+        self.owned_live
+            .as_ref()
+            .map(|live| (live.join_mode, live.monitor.join_mode()))
+    }
+
+    #[cfg(feature = "controller-test-fixtures")]
     pub fn fixture_words(&self, boundary: u64, words: Vec<(u64, u64, String)>) {
         self.speaker_feed.words(
             words

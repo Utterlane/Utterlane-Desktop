@@ -314,6 +314,7 @@ fn disputed_stop_reuses_sealed_windows_and_locally_decodes_only_the_conflict_spa
     assert!(verified.tail.is_empty());
     assert_eq!(verified.tail_frames, (10 * RATE) as u64);
     let mut decoded_ranges = Vec::new();
+    let mut edge_drift = Vec::new();
     let mut published = Vec::new();
     let tail = verified
         .decode_repair_streaming(
@@ -325,11 +326,23 @@ fn disputed_stop_reuses_sealed_windows_and_locally_decodes_only_the_conflict_spa
                 let end = first + pcm.len();
                 decoded_ranges.push(first..end);
                 assert!(window.input_frames > 0 && window.input_frames == pcm.len() as u64);
+                let edge = RATE / 2;
                 let words = (0..SECONDS)
                     .filter_map(|ordinal| {
                         let start = ordinal * RATE + RATE / 4;
                         let finish = start + RATE / 10;
-                        (first <= start && finish <= end).then(|| TimedWord {
+                        if !(first <= start && finish <= end) {
+                            return None;
+                        }
+                        // Context-dependent CTC/attention behavior on continuous
+                        // speech: words near the local input edges can drift or
+                        // disappear when local context differs from the live
+                        // window context. Stable interior words remain anchored.
+                        if start < first + edge || finish > end - edge {
+                            edge_drift.push(ordinal);
+                            return None;
+                        }
+                        Some(TimedWord {
                             start_frame: (start - first) as u32,
                             end_frame: Some((finish - first) as u32),
                             text: format!(" word{ordinal:02}"),
@@ -340,11 +353,16 @@ fn disputed_stop_reuses_sealed_windows_and_locally_decodes_only_the_conflict_spa
             },
             |text| published.push(text.to_owned()),
         )
-        .expect("local repair reconciles boundary receipts and decodes only the conflict span");
+        .expect("local repair reconciles anchored receipts and decodes only the conflict span");
     assert_eq!(
         decoded_ranges,
         vec![13 * RATE..19 * RATE, 17 * RATE..27 * RATE],
         "the conflict span is repaired with two seconds of context in two bounded windows"
+    );
+    assert_eq!(
+        edge_drift,
+        vec![13, 17],
+        "the context-dependent witness must exercise drift at both local input edges"
     );
     assert_eq!(tail, phrase(15..SECONDS));
     let full = format!("{} {}", verified.text, tail);

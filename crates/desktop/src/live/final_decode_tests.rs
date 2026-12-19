@@ -1334,6 +1334,219 @@ fn realistic_long_multi_gap_receipt_repair_streams_one_bounded_pass() {
 }
 
 #[test]
+fn receipt_proof_runs_end_to_end_through_pcm_sink_job_store_and_hud_fallback_progress() {
+    use crate::finalization::{
+        LiveFinalizationDiagnostics, LiveProofOutcome, LiveSpeechContext, ProofRejection,
+        SpeechPassKind, SpeechPassUpdate,
+    };
+    use crate::recording::{InputFormat, PcmSink};
+    use crate::settings::Settings;
+    use crate::transcription::JobStore;
+    use crate::vocabulary::Vocabulary;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::{Arc, Mutex};
+
+    let root = tempfile::tempdir().unwrap();
+    let selection = test_selection(root.path());
+    std::fs::write(&selection.model, b"GGUF").unwrap();
+    let format = InputFormat {
+        sample_rate: 10,
+        channels: 1,
+    };
+    let mut sink = PcmSink::new(root.path(), "receipt-e2e").unwrap();
+    sink.accept(format, &[10, 20]).unwrap();
+    sink.accept(format, &[30, 40]).unwrap();
+    sink.commit_segment(0, 2, "one").unwrap();
+    sink.commit_segment(2, 4, "two").unwrap();
+    sink.finish().unwrap();
+    let receipts = vec![
+        WindowCommitReceipt {
+            start_frame: 0,
+            end_frame: 2,
+            validation: WindowCommitValidation::SharedWordJoin,
+            first_words: Vec::new(),
+            last_words: Vec::new(),
+            content_sha256: None,
+        }
+        .seal_with_segment_text("one"),
+        WindowCommitReceipt {
+            start_frame: 2,
+            end_frame: 4,
+            validation: WindowCommitValidation::FinalTail,
+            first_words: Vec::new(),
+            last_words: Vec::new(),
+            content_sha256: None,
+        }
+        .seal_with_segment_text("two"),
+    ];
+    let proof = StoppedLiveCoverage {
+        take_id: "receipt-e2e".into(),
+        selection: selection.clone(),
+        version: ImportVersion::capture(root.path(), "receipt-e2e").unwrap(),
+        parts: part_stamps(root.path(), "receipt-e2e").unwrap(),
+        frames: 4,
+        segments: 2,
+        decoded_end: 0,
+        checked_joins: false,
+        quiet_join_ms: DEFAULT_QUIET_JOIN_MS,
+        timestamp_owned: true,
+        independent_timed_boundary: true,
+        seam_repair: true,
+        safe_seams: Vec::new(),
+        timed_inputs: Some(SpeechInputs::read(vec![selection.model.clone()]).unwrap()),
+        window_receipts: receipts,
+        mobile_timestamp_join: false,
+        journal_sha256: Some(journal_content_sha256(root.path(), "receipt-e2e").unwrap()),
+    };
+    assert!(proof.matches(root.path(), "receipt-e2e", &selection));
+    let jobs = JobStore::open(root.path()).unwrap();
+    let policy = Settings::default().retention_policy();
+    let job = jobs
+        .enqueue_stopped_take("receipt-e2e", &selection, policy, Some(proof))
+        .unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&events);
+    let handle = jobs
+        .spawn_with_live_progress(
+            &job.id,
+            Vocabulary::new(&[]).unwrap(),
+            None,
+            LiveSpeechContext {
+                had_live_result: true,
+                ..Default::default()
+            },
+            move |event| seen.lock().unwrap().push(event),
+            |_| {},
+        )
+        .unwrap();
+    let result = handle.join().unwrap().unwrap();
+    assert_eq!(result.raw, "one two");
+    let events = events.lock().unwrap().clone();
+    assert!(
+        events.iter().any(|event| matches!(event.update, SpeechPassUpdate::Reused)),
+        "complete receipt reuse reports HUD reuse instead of replay: {events:?}"
+    );
+    assert!(events.iter().any(|event| matches!(
+        event.update,
+        SpeechPassUpdate::Diagnostics(LiveFinalizationDiagnostics {
+            proof: LiveProofOutcome::Accepted,
+            rejection: ProofRejection::None,
+            gap_count: 0,
+            ..
+        })
+    )));
+
+    let cli = root
+        .path()
+        .join(format!("synthetic{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        Command::new("rustc")
+            .args(["--edition=2024", "-o"])
+            .arg(&cli)
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recording/volatile_cli.rs"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let model = root.path().join("count-frames.gguf");
+    std::fs::write(&model, b"GGUF").unwrap();
+    let fallback_selection = EngineSelection {
+        executable: cli,
+        model: model.clone(),
+        language: None,
+        resources: Default::default(),
+    };
+    let mut sink = PcmSink::new(root.path(), "receipt-fallback").unwrap();
+    sink.accept(format, &[1, 2, 3, 4]).unwrap();
+    sink.commit_segment(0, 4, "stale live").unwrap();
+    sink.finish().unwrap();
+    let mut receipt = WindowCommitReceipt {
+        start_frame: 0,
+        end_frame: 4,
+        validation: WindowCommitValidation::FinalTail,
+        first_words: Vec::new(),
+        last_words: Vec::new(),
+        content_sha256: None,
+    }
+    .seal_with_segment_text("stale live");
+    receipt.content_sha256 = Some([0; 32]);
+    let proof = StoppedLiveCoverage {
+        take_id: "receipt-fallback".into(),
+        selection: fallback_selection.clone(),
+        version: ImportVersion::capture(root.path(), "receipt-fallback").unwrap(),
+        parts: part_stamps(root.path(), "receipt-fallback").unwrap(),
+        frames: 4,
+        segments: 1,
+        decoded_end: 0,
+        checked_joins: false,
+        quiet_join_ms: DEFAULT_QUIET_JOIN_MS,
+        timestamp_owned: true,
+        independent_timed_boundary: true,
+        seam_repair: true,
+        safe_seams: Vec::new(),
+        timed_inputs: Some(SpeechInputs::read(vec![fallback_selection.model.clone()]).unwrap()),
+        window_receipts: vec![receipt],
+        mobile_timestamp_join: false,
+        journal_sha256: Some(journal_content_sha256(root.path(), "receipt-fallback").unwrap()),
+    };
+    assert!(proof.matches(root.path(), "receipt-fallback", &fallback_selection));
+    let job = jobs
+        .enqueue_stopped_take("receipt-fallback", &fallback_selection, policy, Some(proof))
+        .unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&events);
+    let captions = Arc::new(Mutex::new(Vec::new()));
+    let observed_caption = Arc::clone(&captions);
+    let handle = jobs
+        .spawn_with_live_progress(
+            &job.id,
+            Vocabulary::new(&[]).unwrap(),
+            None,
+            LiveSpeechContext {
+                had_live_result: true,
+                ..Default::default()
+            },
+            move |event| seen.lock().unwrap().push(event),
+            move |caption| observed_caption.lock().unwrap().push(caption),
+        )
+        .unwrap();
+    let result = handle.join().unwrap().unwrap();
+    assert_eq!(result.raw, "4 frames ending in 4");
+    let events = events.lock().unwrap().clone();
+    let started = events
+        .iter()
+        .find_map(|event| match event.update {
+            SpeechPassUpdate::Started(pass) => Some(pass),
+            _ => None,
+        })
+        .expect("fallback starts a HUD speech pass");
+    assert_eq!(started.kind, SpeechPassKind::MissingProof);
+    assert_eq!(started.frames, 4);
+    assert_eq!(started.sample_rate, 10);
+    assert_eq!(
+        started.kind.reason(),
+        Some("Reprocessing audio: live coverage could not be verified.")
+    );
+    assert!(events.iter().any(|event| matches!(
+        event.update,
+        SpeechPassUpdate::Diagnostics(LiveFinalizationDiagnostics {
+            proof: LiveProofOutcome::RejectedValidation,
+            rejection: ProofRejection::JournalMismatch,
+            full_pass: Some(SpeechPassKind::MissingProof),
+            ..
+        })
+    )), "{events:?}");
+    assert!(
+        events.iter().any(|event| matches!(
+            event.update,
+            SpeechPassUpdate::Decoder { completed: 1, total: 1 }
+        )),
+        "fallback completion advances HUD progress: {events:?}"
+    );
+}
+
+#[test]
 fn long_multi_gap_recording_decodes_only_local_spans_and_rejects_mismatched_receipts() {
     const RATE: u32 = 100;
     const TOTAL: u64 = 310_000; // 3100 s > 5 min
