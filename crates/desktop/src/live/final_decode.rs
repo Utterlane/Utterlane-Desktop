@@ -2095,6 +2095,22 @@ impl StoppedLiveCoverage {
             } else {
                 Vec::new()
             };
+            // A boundary-safe shared-word join can commit the words before a
+            // match selected after owned.end, so the preserved left text can
+            // already contain words whose start_frame is inside this repaired
+            // hole. Local reconciliation only subtracts right-owned crossing
+            // words and filters local output by the hole range; letting a
+            // left-owned crossing word through could duplicate it when the
+            // local decoder emits it, or silently accept a missing receipt word
+            // when the local decoder omits it. Reject the proof conservatively
+            // and fall back to full replay instead of guessing ownership.
+            if left_receipt
+                .iter()
+                .any(|word| word.start_frame >= start)
+            {
+                diagnostics.rejection = ProofRejection::BoundaryOwnership;
+                return Ok(None);
+            }
             let right_receipt = if end < summary.frames {
                 segments
                     .iter()

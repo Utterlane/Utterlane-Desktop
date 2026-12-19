@@ -1741,6 +1741,211 @@ fn long_multi_gap_recording_decodes_only_local_spans_and_rejects_mismatched_rece
     assert_eq!(diagnostics.rejection, ProofRejection::JournalMismatch);
 }
 
+fn joined_left_crossing_receipt_fixture(root: &Path, id: &str) -> StoppedLiveCoverage {
+    const RATE: u32 = 100;
+    const OWNED_END: u64 = 400;
+    const TOTAL: u64 = 1_000;
+    let format = PcmFormat {
+        sample_rate: RATE,
+        channels: 1,
+    };
+    // A real boundary-safe join selects the shared "bar" after owned.end and
+    // commits the preceding left-window words, including "foo" starting at 410
+    // which is already beyond the segment's owned end 400.
+    let left = WindowText::new(
+        0,
+        0..OWNED_END,
+        vec![
+            TimedWord {
+                start_frame: 300,
+                end_frame: Some(320),
+                text: " before".into(),
+            },
+            TimedWord {
+                start_frame: 410,
+                end_frame: Some(420),
+                text: " foo".into(),
+            },
+            TimedWord {
+                start_frame: 430,
+                end_frame: Some(440),
+                text: " bar".into(),
+            },
+        ],
+    );
+    let mut next = WindowText::new(
+        300,
+        OWNED_END..800,
+        vec![
+            TimedWord {
+                start_frame: 120,
+                end_frame: Some(130),
+                text: " other".into(),
+            },
+            TimedWord {
+                start_frame: 130,
+                end_frame: Some(140),
+                text: " bar".into(),
+            },
+        ],
+    );
+    let (segment, receipt) = left
+        .join_sealed(&mut next, RATE, None)
+        .expect("the shared after-seam word commits the joined left window");
+    assert_eq!((segment.start_frame, segment.end_frame), (0, OWNED_END));
+    assert_eq!(segment.text, "before foo");
+    assert_eq!(receipt.validation, WindowCommitValidation::SharedWordJoin);
+    assert!(
+        receipt
+            .last_words
+            .iter()
+            .any(|word| word.text == "foo" && word.start_frame >= OWNED_END),
+        "fixture must have an actual joined-left receipt word crossing the segment end: {:?}",
+        receipt.last_words
+    );
+    let source = vec![1_000i16; TOTAL as usize];
+    seal_take(
+        root,
+        id,
+        format,
+        &source,
+        &[(0, OWNED_END, segment.text.as_str())],
+    );
+    let selection = test_selection(root);
+    std::fs::write(&selection.model, b"crossing-boundary model").unwrap();
+    StoppedLiveCoverage {
+        take_id: id.into(),
+        selection: selection.clone(),
+        version: ImportVersion::capture(root, id).unwrap(),
+        parts: part_stamps(root, id).unwrap(),
+        frames: TOTAL,
+        segments: 1,
+        decoded_end: 0,
+        checked_joins: false,
+        quiet_join_ms: DEFAULT_QUIET_JOIN_MS,
+        timestamp_owned: true,
+        independent_timed_boundary: true,
+        seam_repair: true,
+        safe_seams: Vec::new(),
+        timed_inputs: Some(SpeechInputs::read(vec![selection.model]).unwrap()),
+        window_receipts: vec![receipt.seal_with_segment_text(&segment.text)],
+        mobile_timestamp_join: false,
+        journal_sha256: Some(journal_content_sha256(root, id).unwrap()),
+    }
+}
+
+#[test]
+fn joined_left_receipt_word_crossing_trailing_gap_start_forces_full_replay() {
+    use crate::finalization::{LiveProofOutcome, LiveSpeechContext, SpeechPassKind};
+    const RATE: u32 = 100;
+    let root = tempfile::tempdir().unwrap();
+    let proof = joined_left_crossing_receipt_fixture(root.path(), "crossing-join");
+    let store = Store::open(root.path()).unwrap();
+    let mut take = store.recover("crossing-join").unwrap();
+    let (verified, diagnostics) = proof.verify_live_detailed(&mut take);
+    match verified.unwrap() {
+        None => {
+            assert_eq!(
+                diagnostics.rejection,
+                ProofRejection::BoundaryOwnership,
+                "a joined-left receipt word starting in the trailing repair hole must reject reuse with a typed reason"
+            );
+            let context = LiveSpeechContext {
+                had_live_result: true,
+                worker_or_timing_failure: true,
+                ..Default::default()
+            };
+            let outcome = context.proof_outcome(true, true, false);
+            assert_eq!(outcome, LiveProofOutcome::RejectedValidation);
+            assert_eq!(
+                context.full_pass_kind(outcome, false),
+                SpeechPassKind::MissingProof,
+                "rejected receipt ownership must classify as a full-replay verification fallback"
+            );
+            assert_eq!(
+                SpeechPassKind::MissingProof.reason(),
+                Some("Reprocessing audio: live coverage could not be verified.")
+            );
+        }
+        Some(verified) => {
+            let mut published = Vec::new();
+            let tail = verified
+                .decode_repair_streaming(
+                    &mut take,
+                    RATE,
+                    &Cancellation::default(),
+                    |_pcm, _window| {
+                        Ok(Some(vec![
+                            TimedWord {
+                                start_frame: 100,
+                                end_frame: Some(120),
+                                text: " before".into(),
+                            },
+                            TimedWord {
+                                start_frame: 210,
+                                end_frame: Some(220),
+                                text: " foo".into(),
+                            },
+                            TimedWord {
+                                start_frame: 400,
+                                end_frame: Some(420),
+                                text: " tail".into(),
+                            },
+                        ]))
+                    },
+                    |text| published.push(text.to_owned()),
+                )
+                .expect("direct reconciled repair decodes the trailing hole");
+            let combined = format!("{} {}", verified.text, tail);
+            assert_eq!(
+                combined
+                    .split_whitespace()
+                    .filter(|word| *word == "foo")
+                    .count(),
+                1,
+                "a left-owned word crossing into the repair gap must not be duplicated: {combined:?} (published {published:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn joined_left_receipt_word_crossing_gap_start_fails_closed_when_local_decoder_omits_it() {
+    const RATE: u32 = 100;
+    let root = tempfile::tempdir().unwrap();
+    let proof = joined_left_crossing_receipt_fixture(root.path(), "crossing-disagree");
+    let store = Store::open(root.path()).unwrap();
+    let mut take = store.recover("crossing-disagree").unwrap();
+    let (verified, diagnostics) = proof.verify_live_detailed(&mut take);
+    match verified.unwrap() {
+        None => assert_eq!(
+            diagnostics.rejection,
+            ProofRejection::BoundaryOwnership,
+            "crossing left-owned receipt words must fail closed even when the local decoder omits them"
+        ),
+        Some(verified) => {
+            let mut published = Vec::new();
+            let result = verified.decode_repair_streaming(
+                &mut take,
+                RATE,
+                &Cancellation::default(),
+                |_pcm, _window| {
+                    Ok(Some(vec![TimedWord {
+                        start_frame: 100,
+                        end_frame: Some(120),
+                        text: " before".into(),
+                    }]))
+                },
+                |text| published.push(text.to_owned()),
+            );
+            assert!(
+                result.is_err(),
+                "omitting the crossing left-owned boundary word must not silently authorize reuse: {result:?}, published {published:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn receipt_proof_rejects_identity_timing_and_journal_mismatches_before_full_replay() {
     const RATE: u32 = 100;

@@ -395,6 +395,7 @@ impl FinalizationTrace {
                     ProofRejection::JournalMismatch => "journal-mismatch",
                     ProofRejection::QuietGuard => "quiet-guard",
                     ProofRejection::Coverage => "coverage",
+                    ProofRejection::BoundaryOwnership => "boundary-ownership",
                     ProofRejection::UnsupportedGaps => "unsupported-gaps",
                     ProofRejection::GapTooLarge => "gap-too-large",
                 };

@@ -41,6 +41,7 @@ pub enum ProofRejection {
     JournalMismatch,
     QuietGuard,
     Coverage,
+    BoundaryOwnership,
     UnsupportedGaps,
     GapTooLarge,
 }
