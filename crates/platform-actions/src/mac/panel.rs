@@ -218,7 +218,7 @@ struct Panel {
     display: Cell<u32>,
     painted: Cell<Option<f64>>,
     motion: RefCell<Motion>,
-    stage: Cell<Option<String>>,
+    stage: RefCell<Option<String>>,
     top_most_check: Cell<Option<Instant>>,
 }
 
@@ -407,7 +407,7 @@ impl MacHudPanel {
             display: Cell::new(0),
             painted: Cell::new(None),
             motion: RefCell::default(),
-            stage: Cell::new(None),
+            stage: RefCell::new(None),
             top_most_check: Cell::new(None),
         });
         for owner in [
@@ -667,7 +667,7 @@ impl Panel {
         }
         self.busy.set(busy);
         self.collapse.set(collapse_idle);
-        if self.dark.replace(dark) != dark || self.stage.get().is_none() {
+        if self.dark.replace(dark) != dark || self.stage.borrow().is_none() {
             unsafe { utterlane_hud_appearance(&self.surface, dark) };
             self.meter_view.theme(dark);
             self.surface.setNeedsDisplay(true);
