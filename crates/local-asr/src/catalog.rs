@@ -34,15 +34,15 @@ pub struct ModelArtifact {
     /// Lowercase, hexadecimal SHA-256 of the complete publisher artifact.
     pub sha256: &'static str,
     pub license: &'static str,
-    /// Offline RAM recommendation in MiB, or `None` when Utterlane has not measured a number for this entry.
+    /// Optional offline RAM recommendation in MiB. `None` means Utterlane has not measured or adopted a numeric recommendation for this entry; the shared card displays that unmeasured state honestly.
     pub ram_mib: Option<u32>,
-    /// True when `ram_mib` is measured worker RSS; false when it is the documented estimate.
+    /// Meaningful only when `ram_mib` is `Some`: true when that value is measured worker RSS; false when it is a documented estimate.
     pub ram_measured: bool,
     /// Optional family-level guidance rendered once on the shared model card; user-added entries leave this unset.
     pub guidance: Option<&'static str>,
 }
 
-/// Pinned acquisition information only. Display before explicit acquisition, and verify the resulting file before claiming a successful import. Compatibility with the selected engine is a separate check. Every entry carries its download URL, license and RAM recommendation so readiness, the quant selector and acquisition work without the network.
+/// Pinned acquisition information only. Display before explicit acquisition, and verify the resulting file before claiming a successful import. Compatibility with the selected engine is a separate check. Every entry carries its download URL and license, and may carry a RAM recommendation and shared-card guidance, so readiness, the quant selector and acquisition work without the network.
 pub const MODEL_CATALOG: &[ModelArtifact] = &[
     // The workspace's chosen Ultra artifact. Publisher size and SHA-256 are the LFS size and oid from /api/models/cstr/parakeet-ultra-GGUF/tree/252cd632a21e98ba5edbdeb61c7274d01c54cb73 (not the Git blob oid or Xet hash).
     ModelArtifact {
@@ -247,7 +247,7 @@ pub const MODEL_CATALOG: &[ModelArtifact] = &[
         ram_mib: None,
         ram_measured: false,
         guidance: Some(
-            "14 languages with automatic detection. Upstream reports roughly 1.7–2.7 GB working memory depending on quantization; not measured by Utterlane.",
+            "14 languages with automatic detection. Working memory is not measured by Utterlane; choose a quantization by its listed file size and available memory.",
         ),
     },
     ModelArtifact {
@@ -267,7 +267,7 @@ pub const MODEL_CATALOG: &[ModelArtifact] = &[
         ram_mib: None,
         ram_measured: false,
         guidance: Some(
-            "14 languages with automatic detection. Upstream reports roughly 1.7–2.7 GB working memory depending on quantization; not measured by Utterlane.",
+            "14 languages with automatic detection. Working memory is not measured by Utterlane; choose a quantization by its listed file size and available memory.",
         ),
     },
     ModelArtifact {
@@ -287,7 +287,7 @@ pub const MODEL_CATALOG: &[ModelArtifact] = &[
         ram_mib: None,
         ram_measured: false,
         guidance: Some(
-            "14 languages with automatic detection. Upstream reports roughly 1.7–2.7 GB working memory depending on quantization; not measured by Utterlane.",
+            "14 languages with automatic detection. Working memory is not measured by Utterlane; choose a quantization by its listed file size and available memory.",
         ),
     },
     ModelArtifact {
@@ -307,7 +307,7 @@ pub const MODEL_CATALOG: &[ModelArtifact] = &[
         ram_mib: None,
         ram_measured: false,
         guidance: Some(
-            "14 languages with automatic detection. Upstream reports roughly 1.7–2.7 GB working memory depending on quantization; not measured by Utterlane.",
+            "14 languages with automatic detection. Working memory is not measured by Utterlane; choose a quantization by its listed file size and available memory.",
         ),
     },
     ModelArtifact {
@@ -327,7 +327,7 @@ pub const MODEL_CATALOG: &[ModelArtifact] = &[
         ram_mib: None,
         ram_measured: false,
         guidance: Some(
-            "14 languages with automatic detection. Lighter and faster than the 2B model; upstream reports roughly 0.5–0.7 GB working memory and modestly lower accuracy; not measured by Utterlane.",
+            "14 languages with automatic detection. Smaller and lighter than the 2B model; working memory is not measured by Utterlane.",
         ),
     },
     ModelArtifact {
@@ -347,7 +347,7 @@ pub const MODEL_CATALOG: &[ModelArtifact] = &[
         ram_mib: None,
         ram_measured: false,
         guidance: Some(
-            "14 languages with automatic detection. Lighter and faster than the 2B model; upstream reports roughly 0.5–0.7 GB working memory and modestly lower accuracy; not measured by Utterlane.",
+            "14 languages with automatic detection. Smaller and lighter than the 2B model; working memory is not measured by Utterlane.",
         ),
     },
     ModelArtifact {
@@ -367,7 +367,7 @@ pub const MODEL_CATALOG: &[ModelArtifact] = &[
         ram_mib: None,
         ram_measured: false,
         guidance: Some(
-            "14 languages with automatic detection. Lighter and faster than the 2B model; upstream reports roughly 0.5–0.7 GB working memory and modestly lower accuracy; not measured by Utterlane.",
+            "14 languages with automatic detection. Smaller and lighter than the 2B model; working memory is not measured by Utterlane.",
         ),
     },
     ModelArtifact {
@@ -387,7 +387,7 @@ pub const MODEL_CATALOG: &[ModelArtifact] = &[
         ram_mib: None,
         ram_measured: false,
         guidance: Some(
-            "14 languages with automatic detection. Lighter and faster than the 2B model; upstream reports roughly 0.5–0.7 GB working memory and modestly lower accuracy; not measured by Utterlane.",
+            "14 languages with automatic detection. Smaller and lighter than the 2B model; working memory is not measured by Utterlane.",
         ),
     },
     // Desktop design kit, "Speaker model": the upstream Q8_0 is accepted directly by CrispASR's Sortformer post-step. Keep this publisher file for the q8_0 slot; the larger re-quant is not used.

@@ -95,8 +95,8 @@ fn options_with_model(writable: bool, model: Option<PathBuf>, words: &[(&str, &s
     }
 }
 
-const COHERE_2B_GUIDANCE: &str = "14 languages with automatic detection. Upstream reports roughly 1.7–2.7 GB working memory depending on quantization; not measured by Utterlane.";
-const COHERE_NANO_GUIDANCE: &str = "14 languages with automatic detection. Lighter and faster than the 2B model; upstream reports roughly 0.5–0.7 GB working memory and modestly lower accuracy; not measured by Utterlane.";
+const COHERE_2B_GUIDANCE: &str = "14 languages with automatic detection. Working memory is not measured by Utterlane; choose a quantization by its listed file size and available memory.";
+const COHERE_NANO_GUIDANCE: &str = "14 languages with automatic detection. Smaller and lighter than the 2B model; working memory is not measured by Utterlane.";
 
 fn guide_model_words(prefs: &Preferences) -> Vec<String> {
     let mut state = crate::workspace::ViewState {

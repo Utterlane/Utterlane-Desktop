@@ -522,9 +522,12 @@ fn cohere_catalog_entries_match_pinned_publishers_in_family_order() {
                 model.ram_mib, None,
                 "{id} must not invent a measured RAM figure"
             );
+            let guidance = model
+                .guidance
+                .expect("each Cohere entry must carry one family guidance line");
             assert!(
-                model.guidance.is_some(),
-                "{id} must carry one family guidance line"
+                !guidance.contains("GB") && !guidance.to_ascii_lowercase().contains("roughly"),
+                "{id} must not claim an unsupported numeric memory range"
             );
         }
     }
