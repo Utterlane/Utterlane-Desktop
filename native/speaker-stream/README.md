@@ -10,7 +10,7 @@ The worker runs the same Sortformer `low_latency` stream as [Utterlane Mobile](h
 
 ## Build and stage
 
-Use the [Desktop CrispASR source pin `1e244ee`](https://github.com/lrq3000/CrispASR/tree/1e244ee905dcd9dd4153fc8d1078bcaf9f798ce2) with the `ggml` submodule at `7c0a9284329b168cf29642b5c6b4b47abf6094b2`. Preserve CrispASR's and ggml's license and attribution notices when distributing the worker. From the Desktop repository, with the existing C/C++ toolchain and Python:
+Use the [Desktop CrispASR source pin `c6f65f1`](https://github.com/lrq3000/CrispASR/tree/c6f65f1146d8f15b048b9ad1db02d5889ce4f7f9) with the `ggml` submodule at `b2c04a757044b418009c9ec7b36485429f0b714e`. Preserve CrispASR's and ggml's license and attribution notices when distributing the worker. From the Desktop repository, with the existing C/C++ toolchain and Python:
 
 ```shell
 cmake -S native/speaker-stream -B <build-directory> -A x64 -DCMAKE_BUILD_TYPE=Release -DCRISPASR_SOURCE=<crispasr-source> -DUTTERLANE_CPU_TIER=baseline
@@ -31,7 +31,7 @@ The worker takes the explicit local speaker model and batch cap (`1`–`16`). Af
 python native/speaker-stream/tests/protocol.py <worker> <speaker-gguf> <public-multispeaker.wav>
 ```
 
-With the 31.5 s CrispASR [multi-voice smoke clip](https://github.com/CrispStrobe/CrispASR/blob/1e244ee905dcd9dd4153fc8d1078bcaf9f798ce2/samples/multispeaker.wav) and the catalog Nemotron-3-Diarization Q8_0 on Windows x64, 12-second feed blocks produced 3,149 probability rows. Batch 1 ran 44 forwards in 15.19 s; batch 16 ran four forwards in 2.36 s. With 40 ms blocks, batch 16 still ran 44 forwards: it did not delay ready steps to manufacture a batch. All modes detected multiple active voices. These are native worker timings, including model startup, and do not establish end-to-end label accuracy or Stop latency.
+With the 31.5 s CrispASR [multi-voice smoke clip](https://github.com/CrispStrobe/CrispASR/blob/c6f65f1146d8f15b048b9ad1db02d5889ce4f7f9/samples/multispeaker.wav) and the catalog Nemotron-3-Diarization Q8_0 on Windows x64, 12-second feed blocks produced 3,149 probability rows. Batch 1 ran 44 forwards in 15.19 s; batch 16 ran four forwards in 2.36 s. With 40 ms blocks, batch 16 still ran 44 forwards: it did not delay ready steps to manufacture a batch. All modes detected multiple active voices. These are native worker timings, including model startup, and do not establish end-to-end label accuracy or Stop latency.
 
 Add `--reference-mix` for a diagnostic comparison on a deterministic 52-second composition of two excerpts from the pinned input. It measures **exact active-speaker sets** on speech frames against the two isolated stems; it assigns IDs on the first two turns and does not remap IDs for the return. In one Windows x64 run, batch 1 took 34.82 s (72 forwards), and batch 16 took 6.16 s (8 forwards). Both matched 43/43 frames of a short isolated utterance, 143/161 isolated return frames after a gap of over 40 seconds, and 46/46 overlap frames. Other isolated speech matched 1,506/1,536 frames at batch 1 and 1,505/1,536 at batch 16. This is a controlled comparison of model rows, with a fixed energy threshold for the stem reference. It does not score false positives during silence or establish real-meeting word attribution.
 

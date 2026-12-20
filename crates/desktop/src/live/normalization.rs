@@ -1,4 +1,4 @@
-// This filter mirrors CrispASR's core/audio_resample.cpp at 1e244ee905dcd9dd4153fc8d1078bcaf9f798ce2.
+// This filter mirrors CrispASR's core/audio_resample.cpp at c6f65f1146d8f15b048b9ad1db02d5889ce4f7f9.
 // Upstream license notice: see licenses/CrispASR-MIT.txt.
 
 use std::{collections::VecDeque, f64::consts::PI};

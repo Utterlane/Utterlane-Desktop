@@ -50,8 +50,8 @@ env:
   RUSTUP_TOOLCHAIN: "1.100.1"
   # Must match the Desktop CrispASR source pin in native/speaker-stream/README.md.
   CRISPASR_REPOSITORY: https://github.com/lrq3000/CrispASR.git
-  CRISPASR_REVISION: 1e244ee905dcd9dd4153fc8d1078bcaf9f798ce2
-  CRISPASR_GGML_REVISION: 7c0a9284329b168cf29642b5c6b4b47abf6094b2
+  CRISPASR_REVISION: c6f65f1146d8f15b048b9ad1db02d5889ce4f7f9
+  CRISPASR_GGML_REVISION: b2c04a757044b418009c9ec7b36485429f0b714e
 
 jobs:
   build:
