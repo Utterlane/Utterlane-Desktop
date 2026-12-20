@@ -77,17 +77,207 @@ fn diagnostics_report_excludes_private_event_payloads_and_keeps_the_reviewed_sna
 }
 
 fn options(writable: bool, words: &[(&str, &str)]) -> Update {
+    options_with_model(writable, None, words)
+}
+
+fn options_with_model(writable: bool, model: Option<PathBuf>, words: &[(&str, &str)]) -> Update {
     Update::Options {
         writable,
         history: true,
         job_store: true,
         engine: None,
-        model: None,
+        model,
         mic: None,
         vocabulary: words
             .iter()
             .map(|(h, w)| (h.to_string(), w.to_string()))
             .collect(),
+    }
+}
+
+const COHERE_2B_GUIDANCE: &str = "14 languages with automatic detection. Upstream reports roughly 1.7–2.7 GB working memory depending on quantization; not measured by Utterlane.";
+const COHERE_NANO_GUIDANCE: &str = "14 languages with automatic detection. Lighter and faster than the 2B model; upstream reports roughly 0.5–0.7 GB working memory and modestly lower accuracy; not measured by Utterlane.";
+
+fn guide_model_words(prefs: &Preferences) -> Vec<String> {
+    let mut state = crate::workspace::ViewState {
+        page: crate::workspace::Page::Guide,
+        width: 1200.,
+        ..Default::default()
+    };
+    state.guide.go_to(2);
+    let view = crate::workspace::page_with_preferences(&state, Some(prefs), false)
+        .map(crate::app::Message::Workspace);
+    crate::surfaces::surface_words(view)
+}
+
+#[test]
+fn settings_and_guide_render_both_cohere_families_with_guidance_and_unknown_ram() {
+    let root = tempdir().unwrap();
+    let rows = crate::models::catalog(root.path()).unwrap();
+    let mut prefs = Preferences::default();
+    prefs.observe(&options(true, &[]));
+    prefs.set_model_catalog(rows.clone());
+    prefs.show(Section::Models);
+    let settings =
+        crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    for (title, family, guidance) in [
+        (
+            "Cohere Transcribe 2",
+            "cohere-transcribe-2",
+            COHERE_2B_GUIDANCE,
+        ),
+        (
+            "Cohere Transcribe 2 Nano",
+            "cohere-transcribe-2-nano",
+            COHERE_NANO_GUIDANCE,
+        ),
+    ] {
+        assert!(
+            settings.iter().any(|word| word == title),
+            "{title} missing from Settings: {settings:?}"
+        );
+        assert_eq!(
+            settings.iter().filter(|word| *word == guidance).count(),
+            1,
+            "one guidance line for {title}"
+        );
+        let card = prefs
+            .model_cards()
+            .into_iter()
+            .find(|card| card.key == family)
+            .unwrap();
+        assert_eq!(card.guidance.as_deref(), Some(guidance));
+        assert_eq!(card.enabled, None);
+        assert_eq!(card.selected, format!("{family}-q4_k"));
+        assert!(card.variants.iter().all(|variant| !variant.ready));
+        assert!(
+            card.variants
+                .iter()
+                .all(|variant| variant.ram_mib.is_none() && !variant.ram_measured)
+        );
+    }
+    assert!(
+        settings
+            .iter()
+            .filter(|word| word.contains("RAM not measured"))
+            .count()
+            >= 2
+    );
+    let cards = prefs.model_cards();
+    assert_eq!(cards.first().unwrap().key, "parakeet-ultra");
+    assert_eq!(cards.first().unwrap().title, "Moondream Parakeet Ultra");
+    let mut default = Preferences::default();
+    default.observe(&options(true, &[]));
+    default.set_model_catalog(rows.clone());
+    let default_guide = guide_model_words(&default);
+    assert!(
+        default_guide
+            .iter()
+            .any(|word| word == "Moondream Parakeet Ultra")
+    );
+    assert!(
+        !default_guide
+            .iter()
+            .any(|word| word == "Cohere Transcribe 2" || word == "Cohere Transcribe 2 Nano")
+    );
+
+    for (id, title, guidance, other) in [
+        (
+            "cohere-transcribe-2-q4_k",
+            "Cohere Transcribe 2",
+            COHERE_2B_GUIDANCE,
+            "Cohere Transcribe 2 Nano",
+        ),
+        (
+            "cohere-transcribe-2-nano-q6_k",
+            "Cohere Transcribe 2 Nano",
+            COHERE_NANO_GUIDANCE,
+            "Cohere Transcribe 2",
+        ),
+    ] {
+        let path = rows
+            .iter()
+            .find(|row| row.id == id)
+            .unwrap()
+            .expected_path
+            .clone();
+        let mut selected = Preferences::default();
+        selected.observe(&options_with_model(true, Some(path), &[]));
+        selected.set_model_catalog(rows.clone());
+        selected.show(Section::Models);
+        let settings =
+            crate::surfaces::surface_words(selected.view().map(crate::app::Message::Preferences));
+        let guide = guide_model_words(&selected);
+        for words in [&settings, &guide] {
+            assert!(
+                words.iter().any(|word| word == title),
+                "{title} missing: {words:?}"
+            );
+            assert_eq!(
+                words.iter().filter(|word| *word == guidance).count(),
+                1,
+                "{title} must show one shared guidance line"
+            );
+            assert!(words.iter().any(|word| word.contains("RAM not measured")));
+        }
+        assert!(!guide.iter().any(|word| word == other));
+    }
+}
+
+#[test]
+fn synthetic_catalog_family_flows_to_settings_and_guide_without_a_second_list() {
+    let root = tempdir().unwrap();
+    let mut rows = crate::models::catalog(root.path()).unwrap();
+    let expected_path = root.path().join("models/synthetic-family-q4_k.gguf");
+    rows.push(CatalogEntry {
+        id: "synthetic-family-q4_k".into(),
+        label: "Synthetic Test Family Q4_K".into(),
+        family: "synthetic-family".into(),
+        family_name: "Synthetic Test Family".into(),
+        quant: "q4_k".into(),
+        remote_name: "synthetic-family-q4_k.gguf".into(),
+        bytes: Some(1_000_000),
+        sha256: Some("a".repeat(64)),
+        source:
+            "https://huggingface.co/synthetic/family/resolve/0123456/synthetic-family-q4_k.gguf"
+                .into(),
+        license: Some("Test-License".into()),
+        ram_mib: None,
+        ram_measured: false,
+        guidance: Some("Synthetic family guidance from the shared catalog.".into()),
+        kind: Some(local_asr::ModelKind::Speech),
+        user_added: false,
+        repo_id: Some("synthetic/family".into()),
+        revision: Some("0123456789abcdef0123456789abcdef01234567".into()),
+        expected_path: expected_path.clone(),
+        architecture: None,
+        preferred: false,
+    });
+    let mut prefs = Preferences::default();
+    prefs.observe(&options_with_model(true, Some(expected_path), &[]));
+    prefs.set_model_catalog(rows);
+    prefs.show(Section::Models);
+    let settings =
+        crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    let guide = guide_model_words(&prefs);
+    for words in [&settings, &guide] {
+        assert!(
+            words.iter().any(|word| word == "Synthetic Test Family"),
+            "{words:?}"
+        );
+        assert!(
+            words
+                .iter()
+                .any(|word| word == "Speech recognition · Test-License")
+        );
+        assert_eq!(
+            words
+                .iter()
+                .filter(|word| *word == "Synthetic family guidance from the shared catalog.")
+                .count(),
+            1
+        );
+        assert!(words.iter().any(|word| word.contains("RAM not measured")));
     }
 }
 
@@ -606,6 +796,7 @@ fn model_cards_report_ready_enabled_and_selected_quant_transitions() {
         license: Some("test".into()),
         ram_mib: Some(1),
         ram_measured: false,
+        guidance: None,
         kind: Some(local_asr::ModelKind::Speech),
         user_added: false,
         repo_id: Some("fixture/repo".into()),
@@ -653,6 +844,7 @@ fn only_explicit_catalog_actions_request_a_transfer_and_speaker_selection_is_sep
         license: Some("test".into()),
         ram_mib: Some(1),
         ram_measured: false,
+        guidance: None,
         kind: Some(local_asr::ModelKind::Speaker),
         user_added: false,
         repo_id: Some("test/catalog".into()),

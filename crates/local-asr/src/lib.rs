@@ -37,7 +37,14 @@ pub fn supported_architecture(kind: ModelKind, architecture: &str) -> bool {
     match kind {
         ModelKind::Speech => matches!(
             architecture.as_str(),
-            "parakeet" | "qwen3" | "qwen3-asr" | "qwen3_asr" | "qwen3-1.7b" | "r2t2" | "confucius4-r2t2"
+            "parakeet"
+                | "qwen3"
+                | "qwen3-asr"
+                | "qwen3_asr"
+                | "qwen3-1.7b"
+                | "r2t2"
+                | "confucius4-r2t2"
+                | "cohere-transcribe-v2"
         ),
         ModelKind::Speaker => matches!(architecture.as_str(), "sortformer" | "nemotron"),
     }
@@ -1034,13 +1041,13 @@ fn speech_backend<'a>(probe: &'a str, selected: &Path) -> Result<&'a str, AsrErr
         }
     }
     match backend {
-        Some(name @ ("parakeet" | "qwen3" | "qwen3-1.7b" | "confucius4-r2t2" | "r2t2"))
+        Some(name @ ("parakeet" | "qwen3" | "qwen3-1.7b" | "confucius4-r2t2" | "r2t2" | "cohere_v2"))
             if local && exact_path =>
         {
             Ok(name)
         }
         _ => Err(AsrError::InvalidSelection(
-            "CrispASR did not resolve a local Parakeet or Qwen3-ASR/R2T2 GGUF; check the model format and CLI version.",
+            "CrispASR did not resolve a supported local speech GGUF; check the model format and CLI version.",
         )),
     }
 }

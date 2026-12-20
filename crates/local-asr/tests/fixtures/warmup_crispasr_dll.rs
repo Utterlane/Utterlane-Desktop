@@ -63,13 +63,18 @@ unsafe fn release_sentinel(handle: *mut c_void) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn crispasr_session_open_explicit(
     model: *const c_char,
-    _backend: *const c_char,
+    backend: *const c_char,
     _threads: c_int,
 ) -> *mut c_void {
-    if model.is_null() {
+    if model.is_null() || backend.is_null() {
         return ptr::null_mut();
     }
-    let path = unsafe { CStr::from_ptr(model) }.to_string_lossy().into_owned();
+    let path = unsafe { CStr::from_ptr(model) }
+        .to_string_lossy()
+        .into_owned();
+    let backend = unsafe { CStr::from_ptr(backend) }
+        .to_string_lossy()
+        .into_owned();
     let bytes = fs::read(&path).unwrap_or_default();
     let mut state = state().lock().unwrap_or_else(|error| error.into_inner());
     *state = State::default();
@@ -77,6 +82,7 @@ pub unsafe extern "C" fn crispasr_session_open_explicit(
     let log = format!("{path}.warmup-calls");
     let _ = OpenOptions::new().create(true).write(true).truncate(true).open(&log);
     state.log = Some(log);
+    let _ = fs::write(format!("{path}.open-backend"), backend);
     handle_sentinel()
 }
 

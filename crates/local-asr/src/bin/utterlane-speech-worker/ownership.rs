@@ -124,4 +124,57 @@ mod tests {
         let valid = tied.into_iter().chain([(&b"third"[..], 24)]);
         assert!(select("first second third", valid, 16_000, 16_000, 0..16_000).is_ok());
     }
+
+    #[test]
+    fn cohere_complete_word_frames_reconstruct_each_owned_span_once() {
+        // Window A owns frames 0..8,000 with a 10,000-frame input. Its complete
+        // native words (centiseconds scaled to 16 kHz frames) are both owned.
+        let first = select_with_ends(
+            " hola mundo",
+            [(&b"hola"[..], 20, Some(25)), (&b"mundo"[..], 45, Some(50))],
+            16_000,
+            10_000,
+            0..8_000,
+        )
+        .unwrap();
+        assert_eq!(first, "3200:4000 5\n hola7200:8000 6\n mundo");
+        // Window B starts with one second of context at frame 6,400. The
+        // repeated "mundo" belongs to window A and must not be emitted again.
+        let second = select_with_ends(
+            " mundo again fin",
+            [
+                (&b"mundo"[..], 5, Some(10)),
+                (&b"again"[..], 40, Some(45)),
+                (&b"fin"[..], 70, Some(75)),
+            ],
+            16_000,
+            17_600,
+            1_600..13_600,
+        )
+        .unwrap();
+        assert_eq!(second, "6400:7200 6\n again11200:12000 4\n fin");
+        let mut words = Vec::new();
+        for mut frames in [first.as_str(), second.as_str()] {
+            while !frames.is_empty() {
+                let (header, rest) = frames.split_once('\n').unwrap();
+                let (_, length) = header.rsplit_once(' ').unwrap();
+                let length: usize = length.parse().unwrap();
+                words.push(rest[..length].trim().to_owned());
+                frames = &rest[length..];
+            }
+        }
+        assert_eq!(words, ["hola", "mundo", "again", "fin"]);
+    }
+
+    #[test]
+    fn cohere_missing_or_incomplete_word_timing_fails_closed() {
+        for (raw, pieces) in [
+            (" hola mundo", vec![(&b"hola"[..], 20, Some(25))]),
+            (" hola mundo", vec![(&b"mundo"[..], 45, Some(50))]),
+        ] {
+            let error = select_with_ends(raw, pieces, 16_000, 10_000, 0..8_000).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "Incomplete native word timing");
+        }
+    }
 }

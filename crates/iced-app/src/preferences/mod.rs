@@ -202,6 +202,8 @@ pub struct CatalogEntry {
     pub license: Option<String>,
     pub ram_mib: Option<u32>,
     pub ram_measured: bool,
+    /// One optional native family guidance line; user-added entries leave this unset.
+    pub guidance: Option<String>,
     pub kind: Option<local_asr::ModelKind>,
     pub user_added: bool,
     pub repo_id: Option<String>,
@@ -452,6 +454,7 @@ impl Preferences {
                         title: entry.family_name.clone(),
                         subtitle,
                         license: entry.license.clone(),
+                        guidance: entry.guidance.clone(),
                         user_added: entry.user_added,
                         speaker: entry.speaker(),
                         variants: Vec::new(),

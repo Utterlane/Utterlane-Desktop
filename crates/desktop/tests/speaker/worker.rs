@@ -99,8 +99,9 @@ fn speaker_fixture(root: &Path) -> (EngineSelection, ModelArtifact) {
         bytes: 4,
         sha256: "b83633aa785344791618f2fddf131b010ea04912a60430760b070bad293f65bd",
         license: "test",
-        ram_mib: 1,
+        ram_mib: Some(1),
         ram_measured: false,
+        guidance: None,
     };
     let selection = EngineSelection {
         executable,

@@ -53,10 +53,14 @@ struct RunningWorker {
 
 impl RunningWorker {
     fn start(dll: &Path, model: &Path) -> Self {
+        Self::start_with_backend(dll, model, "parakeet")
+    }
+
+    fn start_with_backend(dll: &Path, model: &Path, backend: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_utterlane-speech-worker"))
             .arg(dll)
             .arg(model)
-            .arg("parakeet")
+            .arg(backend)
             .env_remove("UTTERLANE_SPEECH_CAPTION_PROTOCOL")
             .env_remove("UTTERLANE_SPEECH_OWNERSHIP_PROTOCOL")
             .env_remove("UTTERLANE_SPEECH_WORD_ENDS")
@@ -161,6 +165,58 @@ fn resident_worker_warms_up_once_with_silent_pcm_before_ready_and_discards_outpu
         "warm-up must not repeat for subsequent requests"
     );
     assert!(stderr.is_empty(), "unexpected worker stderr: {stderr}");
+}
+
+#[test]
+fn resident_worker_accepts_cohere_v2_and_passes_it_to_session_open() {
+    let root = tempfile::tempdir().unwrap();
+    let dll = compile_fixture(root.path());
+    let model = root.path().join("cohere.gguf");
+    fs::write(&model, b"GGUFok").unwrap();
+    let mut worker = RunningWorker::start_with_backend(&dll, &model, "cohere_v2");
+    let ready = worker.next_line();
+    assert_eq!(ready, "READY 1\n");
+    let backend = fs::read_to_string(format!("{}.open-backend", model.display())).unwrap();
+    assert_eq!(backend, "cohere_v2");
+    worker.write(&request(&[100, -200, 300, 0]));
+    let (status, rest, stderr) = worker.finish();
+    assert!(status.success(), "worker failed: {stderr}");
+    assert_eq!(ready + &rest, "READY 1\nTEXT 5\nhello");
+    assert!(stderr.is_empty(), "unexpected worker stderr: {stderr}");
+}
+
+#[test]
+fn resident_worker_rejects_unlisted_backends_before_loading_the_library() {
+    let root = tempfile::tempdir().unwrap();
+    let dll = compile_fixture(root.path());
+    let model = root.path().join("rejected.gguf");
+    fs::write(&model, b"GGUFok").unwrap();
+    for backend in [
+        "cohere",
+        "cohere-transcribe",
+        "cohere_translate",
+        "arbitrary",
+    ] {
+        let worker = RunningWorker::start_with_backend(&dll, &model, backend);
+        let ready = worker.next_line();
+        assert_eq!(
+            ready, "ERROR\n",
+            "backend {backend} must be rejected before READY"
+        );
+        let (status, rest, stderr) = worker.finish();
+        assert!(!status.success(), "backend {backend} must fail");
+        assert_eq!(ready + &rest, "ERROR\n");
+        assert!(
+            stderr.contains("usage:")
+                && stderr.contains("parakeet")
+                && stderr.contains("cohere_v2"),
+            "backend {backend} diagnostic: {stderr}"
+        );
+        assert!(
+            !root.path().join("rejected.gguf.open-backend").exists(),
+            "backend {backend} must not load the native library"
+        );
+    }
 }
 
 #[test]

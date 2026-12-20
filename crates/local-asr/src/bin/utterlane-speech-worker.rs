@@ -582,7 +582,7 @@ mod native {
         }
     }
 
-    // Signatures are from CrispASR 1e244ee include/crispasr_session.h and include/crispasr.h; Win32 loader functions use the separate system ABI.
+    // Signatures are from CrispASR c6f65f1 include/crispasr_session.h and include/crispasr.h; Win32 loader functions use the separate system ABI.
     macro_rules! crispasr_api {
         ($($name:ident: $signature:ty),+ $(,)?) => {
             struct Api {
@@ -663,6 +663,13 @@ mod native {
     }
     unsafe extern "C" fn ignore_token(_: *const c_char, _: c_int, _: *mut c_void) {}
 
+    fn checked_backend(backend: &str) -> io::Result<CString> {
+        if !super::speech_protocol::resident_backend_supported(backend) {
+            return Err(invalid_input("unsupported speech backend"));
+        }
+        CString::new(backend).map_err(|_| invalid_input("invalid speech backend"))
+    }
+
     struct Session<'a> {
         handle: Native<c_void>,
         api: &'a Api,
@@ -670,7 +677,8 @@ mod native {
     }
 
     impl<'a> Session<'a> {
-        fn open(api: &'a Api, model: &Path, threads: u16) -> io::Result<Self> {
+        fn open(api: &'a Api, model: &Path, backend: &str, threads: u16) -> io::Result<Self> {
+            let backend = checked_backend(backend)?;
             let mut file = open_model(model)?;
             let mut magic = [0; 4];
             if !file.metadata()?.is_file()
@@ -685,14 +693,14 @@ mod native {
             let model = CString::new(model).map_err(io::Error::other)?;
             // A checked explicit local path cannot trigger an automatic model selection or download. Zero threads selects CrispASR's existing default.
             let raw =
-                unsafe { (api.session_open_explicit)(model.as_ptr(), c"parakeet".as_ptr(), i32::from(threads)) };
+                unsafe { (api.session_open_explicit)(model.as_ptr(), backend.as_ptr(), i32::from(threads)) };
             let handle = Native::new(raw, api.session_close).ok_or_else(|| {
-                io::Error::other("CrispASR could not open the local Parakeet model")
+                io::Error::other("CrispASR could not open the local speech model")
             })?;
             let rate = unsafe { (api.session_input_sample_rate)(handle.as_ptr()) };
             if rate != PARAKEET_RATE as c_int {
                 return Err(io::Error::other(format!(
-                    "unsupported Parakeet input rate: {rate} Hz"
+                    "unsupported speech input rate: {rate} Hz"
                 )));
             }
             unsafe {
@@ -902,21 +910,39 @@ mod native {
         }
     }
 
-    fn paths() -> io::Result<(std::path::PathBuf, std::path::PathBuf, u16)> {
+    const USAGE: &str = "usage: utterlane-speech-worker <absolute bundled library> <absolute checked local GGUF> <parakeet|cohere_v2> [threads]";
+
+    fn paths() -> io::Result<(std::path::PathBuf, std::path::PathBuf, String, u16)> {
         let mut args = env::args_os().skip(1);
-        match (args.next(), args.next(), args.next(), args.next(), args.next()) {
-            (Some(dll), Some(model), Some(backend), threads, None) if backend == "parakeet" => {
+        match (
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+        ) {
+            (Some(dll), Some(model), Some(backend), threads, None) => {
+                let backend = backend
+                    .to_str()
+                    .filter(|value| super::speech_protocol::resident_backend_supported(value))
+                    .ok_or_else(|| invalid_input(USAGE))?
+                    .to_owned();
                 let threads = match threads {
                     None => 0,
-                    Some(value) => value.to_str().and_then(|value| value.parse::<u16>().ok())
+                    Some(value) => value
+                        .to_str()
+                        .and_then(|value| value.parse::<u16>().ok())
                         .filter(|threads| *threads > 0)
                         .ok_or_else(|| invalid_input("invalid thread count"))?,
                 };
-                Ok((checked_path(Path::new(&dll))?, checked_path(Path::new(&model))?, threads))
+                Ok((
+                    checked_path(Path::new(&dll))?,
+                    checked_path(Path::new(&model))?,
+                    backend,
+                    threads,
+                ))
             }
-            _ => Err(invalid_input(
-                "usage: utterlane-speech-worker <absolute bundled library> <absolute checked local GGUF> parakeet [threads]",
-            )),
+            _ => Err(invalid_input(USAGE)),
         }
     }
 
@@ -929,17 +955,17 @@ mod native {
             }
         };
         let startup = (|| {
-            let (dll, model, threads) = paths()?;
-            Ok((Api::load(Library::load(&dll)?)?, model, threads))
+            let (dll, model, backend, threads) = paths()?;
+            Ok((Api::load(Library::load(&dll)?)?, model, backend, threads))
         })();
-        let (api, model, threads) = match startup {
+        let (api, model, backend, threads) = match startup {
             Ok(value) => value,
             Err(error) => {
                 let _ = report_error(&mut output, &error);
                 return ExitCode::FAILURE;
             }
         };
-        let session = match Session::open(&api, &model, threads) {
+        let session = match Session::open(&api, &model, &backend, threads) {
             Ok(session) => session,
             Err(error) => {
                 let _ = report_error(&mut output, &error);
@@ -983,6 +1009,24 @@ mod native {
     mod tests {
         use super::*;
         use std::{io::Write, process::Command};
+
+        #[test]
+        fn internal_session_open_accepts_only_the_shared_backend_allowlist() {
+            for backend in ["parakeet", "cohere_v2"] {
+                assert_eq!(checked_backend(backend).unwrap().to_str().unwrap(), backend);
+            }
+            for backend in [
+                "",
+                "cohere",
+                "cohere-transcribe",
+                "cohere-translate",
+                "cohere_v2\0extra",
+                "arbitrary",
+                "qwen3",
+            ] {
+                assert!(checked_backend(backend).is_err(), "{backend:?}");
+            }
+        }
 
         #[test]
         fn protocol_pipe_isolates_native_stdout() {

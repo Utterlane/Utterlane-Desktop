@@ -42,6 +42,83 @@ fn will_not_dispatch_a_download_a_companion_or_a_non_speech_backend() {
 }
 
 #[test]
+fn accepts_cohere_v2_probe_only_with_local_exact_checked_model_and_rejects_legacy_or_other_backends()
+ {
+    let cohere = "model:\n  backend: cohere_v2\n  status: cached/local\n  path: /chosen\n";
+    assert_eq!(
+        speech_backend(cohere, Path::new("/chosen")).unwrap(),
+        "cohere_v2"
+    );
+    let crlf =
+        "model:\r\n  backend:   cohere_v2\r\n  status:    cached/local\r\n  path:      /chosen\r\n";
+    assert_eq!(
+        speech_backend(crlf, Path::new("/chosen")).unwrap(),
+        "cohere_v2"
+    );
+    assert!(speech_backend(cohere, Path::new("/elsewhere")).is_err());
+    for name in [
+        "cohere",
+        "cohere-transcribe",
+        "cohere_v2_translate",
+        "cohere-translate",
+        "arbitrary",
+        "confucius4-tts",
+        "whisper",
+        "auto",
+    ] {
+        let probe = format!("model:\n  backend: {name}\n  status: cached/local\n  path: /chosen\n");
+        assert!(
+            speech_backend(&probe, Path::new("/chosen")).is_err(),
+            "{name}"
+        );
+    }
+    for probe in [
+        "model:\n  backend: cohere_v2\n  status: would download\n  path: /chosen\n",
+        "model:\n  backend: cohere_v2\n  status: cached/local\n  path: /elsewhere\n",
+        "model:\n  backend: cohere_v2\n  status: cached/local\n",
+        "model:\n  backend: cohere_v2\n  status: cached/local\n  path: /chosen\ncompanion:\n  status: cached/local\n",
+        "model:\n  status: cached/local\n  path: /chosen\n",
+    ] {
+        assert!(
+            speech_backend(probe, Path::new("/chosen")).is_err(),
+            "{probe:?}"
+        );
+    }
+}
+
+#[test]
+fn cohere_architecture_is_speech_only_and_rejects_legacy_names() {
+    assert!(supported_architecture(
+        ModelKind::Speech,
+        "cohere-transcribe-v2"
+    ));
+    assert!(supported_architecture(
+        ModelKind::Speech,
+        "  Cohere-Transcribe-V2 "
+    ));
+    assert!(!supported_architecture(
+        ModelKind::Speaker,
+        "cohere-transcribe-v2"
+    ));
+    for legacy in [
+        "cohere",
+        "cohere-transcribe",
+        "cohere_v2",
+        "cohere-translate-v2",
+        "cohere-transcribe-2",
+    ] {
+        assert!(
+            !supported_architecture(ModelKind::Speech, legacy),
+            "{legacy}"
+        );
+        assert!(
+            !supported_architecture(ModelKind::Speaker, legacy),
+            "{legacy}"
+        );
+    }
+}
+
+#[test]
 fn reports_failed_process_status_even_if_the_child_closes_the_pcm_pipe() {
     // The native Rust test harness rejects an unknown option with a diagnostic and nonzero exit. It never reads stdin, like a backend whose model failed to load.
     let mut cmd = command(&std::env::current_exe().unwrap());
@@ -271,6 +348,190 @@ fn redux_q2_0_catalog_entry_pins_the_smaller_standard_quantization() {
 }
 
 #[test]
+fn existing_ram_recommendations_remain_available_and_unchanged() {
+    let expected = [
+        ("parakeet-ultra-q8_0", 1_155),
+        ("parakeet-ultra-q4_k", 896),
+        ("parakeet-ultra-f16", 1_709),
+        ("parakeet-redux-q2_0", 719),
+        ("parakeet-redux-q4_k", 896),
+        ("parakeet-redux-q8_0", 1_155),
+        ("parakeet-redux-f16", 1_709),
+        ("r2t2-q4_k", 1_934),
+        ("r2t2-q8_0", 2_903),
+        ("r2t2-f16", 4_998),
+        ("nemotron-3-diarization-q8_0", 126),
+        ("nemotron-3-diarization-q3_k", 72),
+        ("nemotron-3-diarization-iq4_xs", 81),
+        ("nemotron-3-diarization-iq4_nl", 82),
+        ("nemotron-3-diarization-q4_0", 82),
+        ("nemotron-3-diarization-q4_k", 85),
+        ("nemotron-3-diarization-q4_1", 88),
+        ("nemotron-3-diarization-q5_0", 93),
+        ("nemotron-3-diarization-q5_1", 100),
+        ("nemotron-3-diarization-q5_k", 96),
+        ("nemotron-3-diarization-q6_k", 108),
+    ];
+    for (id, ram) in expected {
+        let model = MODEL_CATALOG
+            .iter()
+            .find(|model| model.id == id)
+            .unwrap_or_else(|| panic!("missing catalog entry {id}"));
+        assert_eq!(model.ram_mib, Some(ram), "{id}");
+        assert_eq!(model.guidance, None, "{id}");
+    }
+}
+
+#[test]
+fn cohere_catalog_entries_match_pinned_publishers_in_family_order() {
+    let families = [
+        (
+            "cohere-transcribe-2",
+            "Cohere Transcribe 2",
+            "cstr/cohere-transcribe-2.0-GGUF",
+            "22225efed010d41d55c7b6e188111088fab07be4",
+            [
+                (
+                    "q4_k",
+                    "cohere-transcribe-2-q4_k.gguf",
+                    1_251_917_792_u64,
+                    "1d20179c4e6a1025b88be8b688e0fd3889064d81e78ba035c5dc9d1e1a722960",
+                ),
+                (
+                    "q5_k",
+                    "cohere-transcribe-2-q5_k.gguf",
+                    1_517_371_360,
+                    "f13ebce25f139a2cff7055b185a54238bc63f47f849ca41cedc5592a9761bb41",
+                ),
+                (
+                    "q6_k",
+                    "cohere-transcribe-2-q6_k.gguf",
+                    1_799_415_776,
+                    "ec82474c15aaa0b071b58fdb94fb989224fd4d44b1916dbcd0038b8d11a35fc9",
+                ),
+                (
+                    "q8_0",
+                    "cohere-transcribe-2-q8_0.gguf",
+                    2_313_732_064,
+                    "4f9e7fa9b5af1f4f993d6984f2218ffa38502a8578dc821f99aecefbea561820",
+                ),
+            ],
+        ),
+        (
+            "cohere-transcribe-2-nano",
+            "Cohere Transcribe 2 Nano",
+            "cstr/cohere-transcribe-2.0-nano-GGUF",
+            "e6ea048e799a67d0d41085ccb48d72f34a6aaecb",
+            [
+                (
+                    "q4_k",
+                    "cohere-transcribe-2-nano-q4_k.gguf",
+                    283_641_920,
+                    "8371a9b6f043166d2775094de78bf070f949959abb5739be247c5300b8deb3b6",
+                ),
+                (
+                    "q5_k",
+                    "cohere-transcribe-2-nano-q5_k.gguf",
+                    338_856_000,
+                    "3382370e11f8bc6bf69e98873af20fc8fdb04f30bdc57521640f740405f5acbe",
+                ),
+                (
+                    "q6_k",
+                    "cohere-transcribe-2-nano-q6_k.gguf",
+                    397_520_960,
+                    "77919e89a45e898e34c73c91a2cecf1d7376ff7aed42422776596a3b3753a968",
+                ),
+                (
+                    "q8_0",
+                    "cohere-transcribe-2-nano-q8_0.gguf",
+                    504_498_240,
+                    "190d17c4cc5eb57cea55d4b8dae41ec1c033c6f7e8a7bd1efcd526d0cc4e9037",
+                ),
+            ],
+        ),
+    ];
+    let is_cohere =
+        |family: &str| family == "cohere-transcribe-2" || family == "cohere-transcribe-2-nano";
+    let positions: Vec<_> = MODEL_CATALOG
+        .iter()
+        .enumerate()
+        .filter(|(_, model)| is_cohere(model.family))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        positions.len(),
+        8,
+        "both Cohere families must offer four quants"
+    );
+    assert!(
+        positions.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "Cohere entries must be contiguous"
+    );
+    let r2t2_end = MODEL_CATALOG
+        .iter()
+        .rposition(|model| model.family == "r2t2")
+        .expect("existing r2t2 speech entries");
+    let speaker_start = MODEL_CATALOG
+        .iter()
+        .position(|model| model.kind == ModelKind::Speaker)
+        .expect("existing speaker entries");
+    assert_eq!(
+        positions[0],
+        r2t2_end + 1,
+        "Cohere follows existing speech entries"
+    );
+    assert_eq!(
+        positions[positions.len() - 1] + 1,
+        speaker_start,
+        "Cohere precedes speaker entries"
+    );
+    let ids: Vec<_> = MODEL_CATALOG
+        .iter()
+        .filter(|model| is_cohere(model.family))
+        .map(|model| model.id)
+        .collect();
+    let mut expected_ids = Vec::new();
+    for (family, family_name, repo_id, revision, quants) in families {
+        for (quant, filename, bytes, sha256) in quants {
+            let id = filename.strip_suffix(".gguf").unwrap();
+            expected_ids.push(id);
+            let model = MODEL_CATALOG
+                .iter()
+                .find(|model| model.id == id)
+                .unwrap_or_else(|| panic!("missing Cohere catalog entry {id}"));
+            assert_eq!(
+                model.name,
+                format!("{family_name} {}", quant.to_ascii_uppercase())
+            );
+            assert_eq!(model.family, family);
+            assert_eq!(model.family_name, family_name);
+            assert_eq!(model.quant, quant);
+            assert_eq!(model.kind, ModelKind::Speech);
+            assert_eq!(model.filename, filename);
+            assert_eq!(model.repo_id, repo_id);
+            assert_eq!(model.revision, revision);
+            assert_eq!(
+                model.url,
+                format!("https://huggingface.co/{repo_id}/resolve/{revision}/{filename}")
+            );
+            assert_eq!(model.bytes, bytes);
+            assert_eq!(model.sha256, sha256);
+            assert_eq!(model.license, "Apache-2.0");
+            assert!(!model.ram_measured);
+            assert_eq!(
+                model.ram_mib, None,
+                "{id} must not invent a measured RAM figure"
+            );
+            assert!(
+                model.guidance.is_some(),
+                "{id} must carry one family guidance line"
+            );
+        }
+    }
+    assert_eq!(ids, expected_ids);
+}
+
+#[test]
 fn catalog_ladders_cover_the_published_quant_sets() {
     let speaker: Vec<_> = MODEL_CATALOG
         .iter()
@@ -303,7 +564,8 @@ fn catalog_ladders_cover_the_published_quant_sets() {
         }
     }
     for model in MODEL_CATALOG {
-        assert!(!model.url.is_empty() && !model.license.is_empty() && model.ram_mib > 0);
+        assert!(!model.url.is_empty() && !model.license.is_empty());
+        assert!(model.ram_mib.is_none_or(|mib| mib > 0));
         assert_eq!(
             model.url,
             format!(
@@ -333,8 +595,9 @@ fn catalog_verifies_all_bytes_including_after_the_first_buffer() {
         bytes: 130004,
         sha256: "e68ad29d28d4403db22913f19409be91d5adec2d13943cd892be5f05cbf093c5",
         license: "test",
-        ram_mib: 1,
+        ram_mib: Some(1),
         ram_measured: false,
+        guidance: None,
     };
     let mut bytes = b"GGUF".to_vec();
     bytes.resize(130004, b'a');

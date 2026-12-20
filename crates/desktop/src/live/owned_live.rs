@@ -899,6 +899,139 @@ mod tests {
         assert!(result.is_err(), "do not combine existing timed checkpoints with an untimed suffix");
     }
 
+    #[test]
+    fn cohere_complete_word_frames_reuse_each_owned_span_once_and_missing_timing_fails_closed() {
+        const RATE: usize = 100;
+        let format = InputFormat {
+            sample_rate: RATE as u32,
+            channels: 1,
+        };
+        let source: Vec<i16> = (0..1_200).map(|frame| (1000 + frame) as i16).collect();
+        let bytes: Vec<u8> = source
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        let words = [
+            (100_u64, 140_u64, " cohere"),
+            (420, 450, " overlap"),
+            (600, 650, " once"),
+            (900, 950, " final"),
+        ];
+        let mut committed = Vec::new();
+        let monitor = LiveMonitor::new(None);
+        let result = recognize_windows(
+            bytes.as_slice(),
+            format,
+            OwnedWindows::new(format).unwrap(),
+            &monitor,
+            &Cancellation::default(),
+            SpeakerFeed::default(),
+            false,
+            |pcm, _| {
+                let first = u64::from((pcm[0] - 1000) as u16);
+                let end = first + pcm.len() as u64;
+                Ok(Some(
+                    words
+                        .iter()
+                        .filter(|&&(start, until, _)| start >= first && until <= end)
+                        .map(|&(start, until, text)| TimedWord {
+                            start_frame: (start - first) as u32,
+                            end_frame: Some((until - first) as u32),
+                            text: text.into(),
+                        })
+                        .collect(),
+                ))
+            },
+            |segment| {
+                committed.push(segment);
+                Ok(())
+            },
+        );
+        assert!(result.unwrap());
+        assert_eq!(
+            committed
+                .iter()
+                .map(|segment| (segment.start_frame, segment.end_frame))
+                .collect::<Vec<_>>(),
+            vec![(0, 500), (500, 1_200)]
+        );
+        assert_eq!(
+            committed
+                .iter()
+                .map(|segment| segment.text.trim())
+                .collect::<Vec<_>>()
+                .join(" "),
+            "cohere overlap once final"
+        );
+        assert_eq!(
+            committed
+                .iter()
+                .map(|segment| segment.text.matches("overlap").count())
+                .sum::<usize>(),
+            1
+        );
+
+        let source: Vec<i16> = (0..3_100).map(|frame| (1000 + frame) as i16).collect();
+        let bytes: Vec<u8> = source
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        let all = [
+            (100_u64, 140_u64, " cohere"),
+            (420, 450, " overlap"),
+            (700, 740, " next"),
+            (1100, 1140, " again"),
+        ];
+        let mut calls = 0;
+        let mut committed = Vec::new();
+        let result = recognize_windows(
+            bytes.as_slice(),
+            format,
+            OwnedWindows::new(format).unwrap(),
+            &LiveMonitor::new(None),
+            &Cancellation::default(),
+            SpeakerFeed::default(),
+            false,
+            |pcm, _| {
+                calls += 1;
+                if calls == 3 {
+                    return Ok(None);
+                }
+                let first = u64::from((pcm[0] - 1000) as u16);
+                let end = first + pcm.len() as u64;
+                Ok(Some(
+                    all.iter()
+                        .filter(|&&(start, until, _)| start >= first && until <= end)
+                        .map(|&(start, until, text)| TimedWord {
+                            start_frame: (start - first) as u32,
+                            end_frame: Some((until - first) as u32),
+                            text: text.into(),
+                        })
+                        .collect(),
+                ))
+            },
+            |segment| {
+                committed.push(segment);
+                Ok(())
+            },
+        );
+        assert_eq!(calls, 3);
+        assert!(
+            result.is_err(),
+            "missing timing after a checkpoint must fail closed instead of using raw overlapping text"
+        );
+        assert_eq!(committed.len(), 1);
+        assert_eq!((committed[0].start_frame, committed[0].end_frame), (0, 500));
+        assert_eq!(committed[0].text.trim(), "cohere overlap");
+        assert_eq!(committed[0].text.matches("overlap").count(), 1);
+        assert!(
+            committed
+                .iter()
+                .all(|segment| !segment.text.contains("next") && !segment.text.contains("again")),
+            "missing timing must not emit raw text for the unresolved window"
+        );
+    }
+
     fn run_seam_witness(
         format: InputFormat,
         source: Vec<i16>,
