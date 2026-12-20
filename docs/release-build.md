@@ -10,6 +10,10 @@ Windows x64 uses the already approved pinned inputs: the CrispASR checkout at re
 
 Resolution is offline and read-only. `--crispasr-source` selects the pinned CrispASR checkout; otherwise every `crispasr-*` directory under `--inputs-root` (default `<store parent>/build-inputs`) is checked. `--codec-runtime-zip` and `--codec-source-bundle` select archives explicitly; otherwise the script searches the established release store (`--store`) for the exact pinned filenames and verifies each candidate against its pinned byte count and SHA-256. A missing or changed input stops preflight with the expected name, size, digest and searched location; pass the explicit path to reuse a verified local copy from another location. Pins are never weakened or silently downloaded.
 
+## Engine pin gate
+
+The local build entry point carries the engine-pin gate: `python -B scripts/build_release.py plan` must preflight the exact current CrispASR/ggml pins and the engine build steps, and `build` must compile, bundle and verify the engine from those exact pinned revisions. A change to a bundled engine pin requires a built new-pin engine from those exact revisions on the primary native host lane (Windows x64: all three packaged CPU tiers and the speaker worker), with verified binaries, license notices and pin identity, before merge or release; a source-only or fixture-only pin bump is never ready. The release output and receipt must show that the bundled tiers came from those pins, and the release build must compile, bundle and verify the same pins for every published target before publication. Model-dependent recognition and live speaker label qualification after a model is selected or downloaded remains a separate manual gate.
+
 ## Use
 
 Create a fresh output directory path outside the checkout, scratch and release store:
