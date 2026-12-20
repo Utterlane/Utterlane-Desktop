@@ -14,6 +14,12 @@ fn main() {
         return;
     }
     let model = PathBuf::from(&args[2]);
+    let backend = args
+        .get(3)
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    std::fs::write(format!("{}.backend", model.display()), backend)
+        .expect("record backend argument");
     let behavior = std::fs::read(&model).unwrap_or_default();
     let fail = behavior.ends_with(b"fail");
     let legacy = behavior.ends_with(b"legacy");

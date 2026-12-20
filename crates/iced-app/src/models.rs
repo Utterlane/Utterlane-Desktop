@@ -149,8 +149,9 @@ pub(crate) fn catalog(root: &Path) -> io::Result<Vec<CatalogEntry>> {
             sha256: Some(entry.sha256.into()),
             source: entry.url.into(),
             license: Some(entry.license.into()),
-            ram_mib: Some(entry.ram_mib),
+            ram_mib: entry.ram_mib,
             ram_measured: entry.ram_measured,
+            guidance: entry.guidance.map(str::to_owned),
             kind: Some(entry.kind),
             user_added: false,
             repo_id: Some(entry.repo_id.into()),
@@ -190,6 +191,7 @@ fn custom_catalog_entries(root: &Path) -> io::Result<Vec<CatalogEntry>> {
                     None
                 },
                 ram_measured: false,
+                guidance: None,
                 kind: catalog.kind,
                 user_added: true,
                 repo_id: Some(catalog.repo_id.clone()),
@@ -899,6 +901,7 @@ fn verify_custom_variant(
         license: catalog.license.clone(),
         ram_mib: None,
         ram_measured: false,
+        guidance: None,
         kind: catalog.kind,
         user_added: true,
         repo_id: Some(catalog.repo_id.clone()),
@@ -1330,6 +1333,182 @@ mod tests {
     }
 
     #[test]
+    fn native_cohere_entries_are_pinned_offline_and_never_preferred_by_default() {
+        let root = tempdir().unwrap();
+        let rows = catalog(root.path()).unwrap();
+        let cohere: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                row.family == "cohere-transcribe-2" || row.family == "cohere-transcribe-2-nano"
+            })
+            .collect();
+        assert_eq!(cohere.len(), 8);
+        let expected = [
+            (
+                "cohere-transcribe-2-q4_k",
+                "cohere-transcribe-2",
+                "Cohere Transcribe 2",
+                "q4_k",
+                "cohere-transcribe-2-q4_k.gguf",
+                "cstr/cohere-transcribe-2.0-GGUF",
+                "22225efed010d41d55c7b6e188111088fab07be4",
+                1_251_917_792_u64,
+                "1d20179c4e6a1025b88be8b688e0fd3889064d81e78ba035c5dc9d1e1a722960",
+            ),
+            (
+                "cohere-transcribe-2-q5_k",
+                "cohere-transcribe-2",
+                "Cohere Transcribe 2",
+                "q5_k",
+                "cohere-transcribe-2-q5_k.gguf",
+                "cstr/cohere-transcribe-2.0-GGUF",
+                "22225efed010d41d55c7b6e188111088fab07be4",
+                1_517_371_360,
+                "f13ebce25f139a2cff7055b185a54238bc63f47f849ca41cedc5592a9761bb41",
+            ),
+            (
+                "cohere-transcribe-2-q6_k",
+                "cohere-transcribe-2",
+                "Cohere Transcribe 2",
+                "q6_k",
+                "cohere-transcribe-2-q6_k.gguf",
+                "cstr/cohere-transcribe-2.0-GGUF",
+                "22225efed010d41d55c7b6e188111088fab07be4",
+                1_799_415_776,
+                "ec82474c15aaa0b071b58fdb94fb989224fd4d44b1916dbcd0038b8d11a35fc9",
+            ),
+            (
+                "cohere-transcribe-2-q8_0",
+                "cohere-transcribe-2",
+                "Cohere Transcribe 2",
+                "q8_0",
+                "cohere-transcribe-2-q8_0.gguf",
+                "cstr/cohere-transcribe-2.0-GGUF",
+                "22225efed010d41d55c7b6e188111088fab07be4",
+                2_313_732_064,
+                "4f9e7fa9b5af1f4f993d6984f2218ffa38502a8578dc821f99aecefbea561820",
+            ),
+            (
+                "cohere-transcribe-2-nano-q4_k",
+                "cohere-transcribe-2-nano",
+                "Cohere Transcribe 2 Nano",
+                "q4_k",
+                "cohere-transcribe-2-nano-q4_k.gguf",
+                "cstr/cohere-transcribe-2.0-nano-GGUF",
+                "e6ea048e799a67d0d41085ccb48d72f34a6aaecb",
+                283_641_920,
+                "8371a9b6f043166d2775094de78bf070f949959abb5739be247c5300b8deb3b6",
+            ),
+            (
+                "cohere-transcribe-2-nano-q5_k",
+                "cohere-transcribe-2-nano",
+                "Cohere Transcribe 2 Nano",
+                "q5_k",
+                "cohere-transcribe-2-nano-q5_k.gguf",
+                "cstr/cohere-transcribe-2.0-nano-GGUF",
+                "e6ea048e799a67d0d41085ccb48d72f34a6aaecb",
+                338_856_000,
+                "3382370e11f8bc6bf69e98873af20fc8fdb04f30bdc57521640f740405f5acbe",
+            ),
+            (
+                "cohere-transcribe-2-nano-q6_k",
+                "cohere-transcribe-2-nano",
+                "Cohere Transcribe 2 Nano",
+                "q6_k",
+                "cohere-transcribe-2-nano-q6_k.gguf",
+                "cstr/cohere-transcribe-2.0-nano-GGUF",
+                "e6ea048e799a67d0d41085ccb48d72f34a6aaecb",
+                397_520_960,
+                "77919e89a45e898e34c73c91a2cecf1d7376ff7aed42422776596a3b3753a968",
+            ),
+            (
+                "cohere-transcribe-2-nano-q8_0",
+                "cohere-transcribe-2-nano",
+                "Cohere Transcribe 2 Nano",
+                "q8_0",
+                "cohere-transcribe-2-nano-q8_0.gguf",
+                "cstr/cohere-transcribe-2.0-nano-GGUF",
+                "e6ea048e799a67d0d41085ccb48d72f34a6aaecb",
+                504_498_240,
+                "190d17c4cc5eb57cea55d4b8dae41ec1c033c6f7e8a7bd1efcd526d0cc4e9037",
+            ),
+        ];
+        assert_eq!(
+            cohere.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            expected.iter().map(|row| row.0).collect::<Vec<_>>()
+        );
+        for (id, family, family_name, quant, filename, repo, revision, bytes, sha) in expected {
+            let row = cohere.iter().find(|row| row.id == id).unwrap();
+            assert_eq!(
+                row.label,
+                format!("{family_name} {}", quant.to_ascii_uppercase())
+            );
+            assert_eq!(row.family, family);
+            assert_eq!(row.family_name, family_name);
+            assert_eq!(row.quant, quant);
+            assert_eq!(row.remote_name, filename);
+            assert_eq!(row.kind, Some(ModelKind::Speech));
+            assert!(!row.user_added);
+            assert_eq!(row.license.as_deref(), Some("Apache-2.0"));
+            assert_eq!(row.bytes, Some(bytes));
+            assert_eq!(row.sha256.as_deref(), Some(sha));
+            assert_eq!(row.repo_id.as_deref(), Some(repo));
+            assert_eq!(row.revision.as_deref(), Some(revision));
+            assert_eq!(
+                row.source,
+                format!("https://huggingface.co/{repo}/resolve/{revision}/{filename}")
+            );
+            assert_eq!(row.ram_mib, None);
+            assert!(!row.ram_measured);
+            assert!(!row.preferred);
+            assert!(row.installable());
+            assert!(row.guidance.is_some());
+        }
+        let first = rows
+            .iter()
+            .find(|row| row.kind == Some(ModelKind::Speech) && !row.user_added)
+            .unwrap();
+        assert_eq!(first.id, "parakeet-ultra-q8_0");
+        assert!(!first.preferred);
+        assert!(rows.iter().all(|row| !row.preferred));
+        assert!(ready_ids(root.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn custom_cohere_architecture_is_accepted_as_speech_and_legacy_names_rejected() {
+        let root = tempdir().unwrap();
+        let accepted = fixture("cohere-transcribe-v2");
+        add_custom(root.path(), &preview(&accepted)).unwrap();
+        let entry = added_entry(root.path());
+        let downloaded =
+            download_model(root.path(), &entry, &FakeHub::new(accepted), sink()).unwrap();
+        assert!(matches!(downloaded, AcquiredModel::Speech(_)));
+        let rows = catalog(root.path()).unwrap();
+        let row = rows.iter().find(|row| row.id == entry.id).unwrap();
+        assert_eq!(row.kind, Some(ModelKind::Speech));
+        assert_eq!(row.architecture.as_deref(), Some("cohere-transcribe-v2"));
+        assert!(row.installable());
+        assert!(row.guidance.is_none());
+        for legacy in ["cohere", "cohere-transcribe"] {
+            let root = tempdir().unwrap();
+            let bytes = fixture(legacy);
+            add_custom(root.path(), &preview(&bytes)).unwrap();
+            let entry = added_entry(root.path());
+            let error =
+                download_model(root.path(), &entry, &FakeHub::new(bytes), sink()).unwrap_err();
+            assert!(
+                error.to_string().contains("architecture"),
+                "{legacy}: {error}"
+            );
+            let rows = catalog(root.path()).unwrap();
+            let row = rows.iter().find(|row| row.id == entry.id).unwrap();
+            assert_eq!(row.architecture.as_deref(), Some(legacy));
+            assert!(!row.installable(), "{legacy} must stay unavailable");
+            assert!(row.guidance.is_none());
+        }
+    }
+
+    #[test]
     fn hf_url_parsing_is_strict() {
         assert_eq!(
             parse_hf_repo_url("https://huggingface.co/owner/repo").unwrap(),
@@ -1409,7 +1588,7 @@ mod tests {
         assert!(
             added
                 .iter()
-                .all(|row| row.kind.is_none() && row.ram_mib.is_none())
+                .all(|row| row.kind.is_none() && row.ram_mib.is_none() && row.guidance.is_none())
         );
         let q6 = added.iter().find(|row| row.quant == "q6_k").unwrap();
         assert!(q6.bytes.is_some() && q6.sha256.is_none() && !q6.installable());
@@ -1463,8 +1642,9 @@ mod tests {
             bytes: bytes.len() as u64,
             sha256: "0000000000000000000000000000000000000000000000000000000000000000",
             license: "test",
-            ram_mib: 1,
+            ram_mib: Some(1),
             ram_measured: false,
+            guidance: None,
         };
         let correct = ModelArtifact {
             id: "correct",
@@ -1506,8 +1686,9 @@ mod tests {
             bytes: bytes.len() as u64,
             sha256: Box::leak(sha(&bytes).into_boxed_str()),
             license: "test",
-            ram_mib: 1,
+            ram_mib: Some(1),
             ram_measured: false,
+            guidance: None,
         };
         let installed = install_artifact(
             root.path(),

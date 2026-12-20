@@ -65,9 +65,9 @@ class UnixPackageTests(unittest.TestCase):
             "platform": platform, "source_commit": SOURCE, "runner": "fixture",
             "inputs": {
                 "desktop": {"revision": SOURCE, "source": "https://example.invalid/desktop"},
-                "crispasr": {"revision": "1e244ee905dcd9dd4153fc8d1078bcaf9f798ce2",
+                "crispasr": {"revision": "c6f65f1146d8f15b048b9ad1db02d5889ce4f7f9",
                              "source": "https://github.com/lrq3000/CrispASR.git"},
-                "ggml": {"revision": "7c0a9284329b168cf29642b5c6b4b47abf6094b2",
+                "ggml": {"revision": "b2c04a757044b418009c9ec7b36485429f0b714e",
                          "source": "https://github.com/CrispStrobe/ggml.git"},
                 "ffmpeg": {"revision": "8524289d26289716f667e3386378a02c69272332",
                            "tree": "6b5e1ed4f7e98e6a6d017fb28be968fb7d06e682",

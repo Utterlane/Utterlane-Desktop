@@ -64,6 +64,7 @@ pub(crate) struct CardData {
     pub title: String,
     pub subtitle: String,
     pub license: Option<String>,
+    pub guidance: Option<String>,
     pub user_added: bool,
     pub speaker: bool,
     pub variants: Vec<VariantData>,
@@ -227,6 +228,14 @@ pub(crate) fn card<M: Clone + 'static>(
     body = body.push(title);
     let license = data.license.as_deref().unwrap_or("License not stated");
     body = body.push(hint(format!("{} · {license}", data.subtitle)));
+    if let Some(guidance) = data
+        .guidance
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        body = body.push(hint(guidance).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
+    }
 
     let choices: Vec<QuantChoice> = data
         .variants

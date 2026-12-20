@@ -21,3 +21,11 @@ pub(super) const MAX_TIMING_BYTES: usize = 128 * 1024;
 pub(super) fn supports_optional_timing(version: u8, full_source: bool) -> bool {
     version >= if full_source { FULL_TIMING_PROTOCOL } else { PCM_TIMING_PROTOCOL }
 }
+
+/// The resident speech worker is deliberately narrower than the CLI backend list: only
+/// families whose complete native word timing and owned-frame filtering are qualified may
+/// open a bundled session. Both the library lease and the worker argument parser use this
+/// single allowlist so a resolved CLI backend cannot drift from worker admission.
+pub(super) fn resident_backend_supported(backend: &str) -> bool {
+    matches!(backend, "parakeet" | "cohere_v2")
+}

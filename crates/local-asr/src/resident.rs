@@ -3,7 +3,7 @@ use super::speech_protocol::{
     CAPTION_PROTOCOL_ENV, CAPTIONS, FULL_SOURCE, FULL_TIMING, FULL_TIMING_ENV,
     MAX_CAPTION_BYTES, MAX_TIMING_BYTES, OWNED_FRAMES, OWNERSHIP_PROTOCOL_ENV, PCM_PROGRESS,
     PCM_PROGRESS_ENV, PCM_PROGRESS_PROTOCOL, PCM_TIMING_ENV, TIMED_WORD_PROTOCOL, WORD_ENDS_ENV,
-    supports_optional_timing,
+    resident_backend_supported, supports_optional_timing,
 };
 use super::{
     AsrError, Cancellation, DecodeEvent, DecodeObserver, DecodeProgress, Input, OwnedChild,
@@ -123,7 +123,7 @@ impl Drop for ChildControl {
 pub fn available() -> bool {
     ADMISSION.is_enabled()
         && bundled_executable()
-            .and_then(|engine| paths(&engine))
+            .and_then(|engine| bundle_paths(&engine))
             .is_some()
 }
 
@@ -204,13 +204,22 @@ struct AdmittedSession {
 
 impl Lease {
     pub(super) fn for_engine(executable: &Path, backend: &str) -> Option<Self> {
-        if backend != "parakeet"
-            || !ADMISSION.is_enabled()
+        if !ADMISSION.is_enabled()
             || bundled_executable().as_deref() != Some(executable)
         {
             return None;
         }
-        let paths = paths(executable)?;
+        Self::for_resolved_bundle(executable, backend)
+    }
+
+    /// Build a lease for a bundle whose worker, library and resolved backend have already
+    /// been selected. The bundled-engine admission check stays in `for_engine`; tests use
+    /// this seam with the synthetic worker fixture instead of a real GPU or model.
+    fn for_resolved_bundle(executable: &Path, backend: &str) -> Option<Self> {
+        if !resident_backend_supported(backend) {
+            return None;
+        }
+        let paths = paths(executable, backend)?;
         Some(Self {
             state: Arc::new(LeaseState {
                 paths,
@@ -375,6 +384,8 @@ impl Drop for LeaseState {
 struct Paths {
     worker: PathBuf,
     dll: PathBuf,
+    /// Resolved CrispASR backend passed to the worker argv, session open call and reuse identity.
+    backend: String,
 }
 
 #[cfg(unix)]
@@ -384,7 +395,7 @@ impl Paths {
     }
 }
 
-fn paths(engine: &Path) -> Option<Paths> {
+fn bundle_paths(engine: &Path) -> Option<(PathBuf, PathBuf)> {
     let basename = match std::env::consts::OS {
         "windows" => "crispasr.dll",
         "linux" => "libcrispasr.so",
@@ -397,7 +408,16 @@ fn paths(engine: &Path) -> Option<Paths> {
     // POSIX shared-library version aliases may resolve within their own bundle. Never look outside it.
     let library_local = if cfg!(windows) { dll == expected } else { dll.parent() == engine.parent() };
     (library_local && dll.is_file() && worker.is_file() && worker.canonicalize().ok()? == worker)
-        .then_some(Paths { worker, dll })
+        .then_some((worker, dll))
+}
+
+fn paths(engine: &Path, backend: &str) -> Option<Paths> {
+    let (worker, dll) = bundle_paths(engine)?;
+    Some(Paths {
+        worker,
+        dll,
+        backend: backend.to_owned(),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -548,7 +568,7 @@ impl Session {
         cmd.args([
             paths.dll.as_os_str(),
             model.as_os_str(),
-            std::ffi::OsStr::new("parakeet"),
+            std::ffi::OsStr::new(&paths.backend),
         ])
         .env(CAPTION_PROTOCOL_ENV, "1")
         .env(OWNERSHIP_PROTOCOL_ENV, "2")
@@ -942,7 +962,72 @@ mod tests {
             progress_supported: false,
             resident: Some(Lease {
                 state: Arc::new(LeaseState {
-                    paths: Paths { worker: root.join("no-worker.exe"), dll: PathBuf::new() },
+                    paths: Paths {
+                        worker: root.join("no-worker.exe"),
+                        dll: PathBuf::new(),
+                        backend: "parakeet".into(),
+                    },
+                    active: AtomicBool::new(false),
+                    usable: AtomicBool::new(true),
+                }),
+                recording: None,
+            }),
+        }
+    }
+
+    fn compile_timed_worker(root: &Path, name: &str) -> PathBuf {
+        use std::process::Command;
+
+        let worker = root.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        assert!(
+            Command::new("rustc")
+                .args(["--edition=2024", "-C", "debuginfo=0"])
+                .arg(
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("tests/fixtures/timed_suffix_worker.rs"),
+                )
+                .arg("-o")
+                .arg(&worker)
+                .status()
+                .unwrap()
+                .success()
+        );
+        worker
+    }
+
+    fn timed_worker_bundle(root: &Path, behavior: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let worker = compile_timed_worker(root, "timed-suffix-worker");
+        let dll = root.join("dummy-library");
+        std::fs::write(&dll, b"fixture").unwrap();
+        let model = root.join("timed.gguf");
+        std::fs::write(&model, format!("GGUF{behavior}")).unwrap();
+        (worker, dll, model)
+    }
+
+    fn timed_engine_from_bundle(
+        worker: &Path,
+        dll: &Path,
+        model: &Path,
+        backend: &str,
+    ) -> super::super::CrispAsr {
+        super::super::CrispAsr {
+            cancellation: Cancellation::default(),
+            executable: model.with_file_name("unused-cli"),
+            model: model.to_owned(),
+            backend: backend.into(),
+            language: None,
+            background_paused: None,
+            live: false,
+            threads: None,
+            processors: None,
+            progress_supported: false,
+            resident: Some(Lease {
+                state: Arc::new(LeaseState {
+                    paths: Paths {
+                        worker: worker.to_owned(),
+                        dll: dll.to_owned(),
+                        backend: backend.into(),
+                    },
                     active: AtomicBool::new(false),
                     usable: AtomicBool::new(true),
                 }),
@@ -952,44 +1037,80 @@ mod tests {
     }
 
     fn timed_worker_engine(root: &Path, behavior: &str) -> (super::super::CrispAsr, PathBuf) {
-        use std::process::Command;
-
-        let worker = root.join(format!("timed-suffix-worker{}", std::env::consts::EXE_SUFFIX));
-        assert!(
-            Command::new("rustc")
-                .args(["--edition=2024", "-C", "debuginfo=0"])
-                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/timed_suffix_worker.rs"))
-                .arg("-o")
-                .arg(&worker)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let dll = root.join("dummy-library");
-        std::fs::write(&dll, b"fixture").unwrap();
-        let model = root.join("timed.gguf");
-        std::fs::write(&model, format!("GGUF{behavior}")).unwrap();
-        let engine = super::super::CrispAsr {
-            cancellation: Cancellation::default(),
-            executable: root.join("unused-cli"),
-            model: model.clone(),
-            backend: "parakeet".into(),
-            language: None,
-            background_paused: None,
-            live: false,
-            threads: None,
-            processors: None,
-            progress_supported: false,
-            resident: Some(Lease {
-                state: Arc::new(LeaseState {
-                    paths: Paths { worker, dll },
-                    active: AtomicBool::new(false),
-                    usable: AtomicBool::new(true),
-                }),
-                recording: None,
-            }),
-        };
+        let (worker, dll, model) = timed_worker_bundle(root, behavior);
+        let engine = timed_engine_from_bundle(&worker, &dll, &model, "parakeet");
         (engine, model)
+    }
+
+    #[test]
+    fn cohere_v2_lease_is_admitted_only_through_the_shared_resident_allowlist() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let _worker = compile_timed_worker(&root, "utterlane-speech-worker");
+        let dll_name = match std::env::consts::OS {
+            "windows" => "crispasr.dll",
+            "linux" => "libcrispasr.so",
+            "macos" => "libcrispasr.dylib",
+            other => panic!("unsupported test platform {other}"),
+        };
+        std::fs::write(root.join(dll_name), b"fixture").unwrap();
+        let executable = root.join(format!("crispasr{}", std::env::consts::EXE_SUFFIX));
+        let cohere = Lease::for_resolved_bundle(&executable, "cohere_v2")
+            .expect("cohere_v2 must receive a resident lease for the synthetic bundle");
+        assert_eq!(cohere.state.paths.backend, "cohere_v2");
+        assert_eq!(
+            Lease::for_resolved_bundle(&executable, "parakeet")
+                .expect("parakeet remains admitted")
+                .state
+                .paths
+                .backend,
+            "parakeet"
+        );
+        for backend in [
+            "",
+            "cohere",
+            "cohere-transcribe",
+            "cohere-translate",
+            "arbitrary",
+            "qwen3",
+        ] {
+            assert!(
+                Lease::for_resolved_bundle(&executable, backend).is_none(),
+                "{backend:?} must not receive a resident lease"
+            );
+        }
+    }
+
+    #[test]
+    fn cohere_v2_session_passes_backend_into_worker_and_reopens_when_backend_changes() {
+        let _resident = admission_tests::Resident::enabled();
+        let root = tempfile::tempdir().unwrap();
+        let (worker, dll, model) = timed_worker_bundle(root.path(), "progress");
+        let cohere = timed_engine_from_bundle(&worker, &dll, &model, "cohere_v2");
+        let parakeet = timed_engine_from_bundle(&worker, &dll, &model, "parakeet");
+        let backend_log = PathBuf::from(format!("{}.backend", model.display()));
+        assert!(cohere.supports_timed_words().unwrap());
+        assert_eq!(std::fs::read_to_string(&backend_log).unwrap(), "cohere_v2");
+        let first = SESSION
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("cohere session remains open")
+            .child
+            .id();
+        assert!(parakeet.supports_timed_words().unwrap());
+        assert_eq!(std::fs::read_to_string(&backend_log).unwrap(), "parakeet");
+        let second = SESSION
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("parakeet session replaces cohere")
+            .child
+            .id();
+        assert_ne!(
+            first, second,
+            "resident session reuse identity must include the resolved backend"
+        );
     }
 
     #[test]
@@ -1430,6 +1551,7 @@ mod tests {
             let paths = Paths {
                 dll: worker.clone(), // The stalled fixture ignores the library argument.
                 worker,
+                backend: "parakeet".into(),
             };
             let cancel = Cancellation::default();
             let lease = Lease {
