@@ -291,6 +291,43 @@ fn main() {
         )
         self.assert_no_backup_or_outside_changes(fixture, staged_remains=True)
 
+    def test_real_helper_locked_install_file_rolls_back_and_preserves_original_data(self):
+        fixture = self.make_fixture(self.new_app, "locked-file")
+        locked_file = fixture["install_root"] / "manifest.json"
+        with locked_file.open("rb") as handle:
+            self.assertEqual(handle.read(), b'{"schema":1,"old":true}')
+            result = self.run_helper(fixture)
+        self.assertEqual(result.returncode, 1, f"stdout={result.stdout}\nstderr={result.stderr}")
+        self.wait_for(fixture["markers"] / "old-launched.txt")
+        self.wait_for(fixture["markers"] / "old-args.txt")
+        self.assertEqual(
+            (fixture["markers"] / "old-args.txt").read_text(encoding="utf-8"),
+            "--fixture-arg|value with spaces",
+        )
+        self.assertEqual((fixture["markers"] / "old-launched.txt").read_bytes(), b"old")
+        self.assertFalse((fixture["markers"] / "new-launched.txt").exists())
+        self.assertFalse(fixture["handshake"].exists(), "new-app handshake must not appear after rollback")
+        restored = {
+            path.relative_to(fixture["install_root"]).as_posix(): path.read_bytes()
+            for path in fixture["install_root"].rglob("*") if path.is_file()
+        }
+        self.assertEqual(restored, fixture["old_install"], "old installation was not preserved byte-for-byte")
+        staged = {
+            path.relative_to(fixture["staged_root"]).as_posix(): path.read_bytes()
+            for path in fixture["staged_root"].rglob("*") if path.is_file()
+        }
+        self.assertEqual(staged, fixture["staged_install"], "staged payload changed during locked-file rollback")
+        self.assertEqual(
+            json.loads(fixture["result"].read_text(encoding="utf-8")),
+            {
+                "schema": 1, "outcome": "rolled_back", "reason": "rename_failed",
+                "from_version": OLD_VERSION, "to_version": NEW_VERSION,
+            },
+        )
+        self.assert_no_backup_or_outside_changes(fixture, staged_remains=True)
+        for path in (fixture["install_root"], fixture["backup_root"], fixture["staged_root"]):
+            self.assertTrue(path.is_relative_to(self.root), f"helper path escaped temp root: {path}")
+
 
 if __name__ == "__main__":
     unittest.main()

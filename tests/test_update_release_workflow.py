@@ -18,6 +18,11 @@ ASSET_SCRIPT = (ROOT / "scripts" / "release_asset_set.py").read_text(encoding="u
 
 
 class UpdateReleaseWorkflowTests(unittest.TestCase):
+    def workflow_step(self, workflow: str, name: str) -> str:
+        marker = f"      - name: {name}\n"
+        self.assertIn(marker, workflow)
+        return workflow.split(marker, 1)[1].split("\n      - ", 1)[0]
+
     def test_engine_pins_stay_unchanged_across_scripts_and_release_workflow(self):
         self.assertEqual(PINS.CRISPASR_REVISION, "c6f65f1146d8f15b048b9ad1db02d5889ce4f7f9")
         self.assertEqual(PINS.GGML_REVISION, "b2c04a757044b418009c9ec7b36485429f0b714e")
@@ -86,10 +91,38 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         ):
             self.assertIn(module, CI)
             self.assertIn(module, RELEASE)
+        for workflow in (CI, RELEASE):
+            fixture_step = self.workflow_step(workflow, "Test build scratch and Windows packaging fixtures")
+            self.assertIn("UTTERLANE_UPDATER:", fixture_step)
         # Existing per-test-process gates for app/headless and iced-app stay intact.
         self.assertIn("--exact $test --test-threads=1", CI)
         self.assertIn("Ran $($tests.Count) app/headless test cases in separate processes", CI)
         self.assertIn("Ran $($tests.Count) iced-app test cases in separate processes", CI)
+
+    def test_fixture_swap_receives_built_updater_after_build_in_ci_and_release(self):
+        cases = (
+            (
+                "desktop-ci.yml", CI, "debug",
+                "cargo build --locked --manifest-path crates/updater/Cargo.toml --bin utterlane-updater",
+            ),
+            (
+                "desktop-release.yml", RELEASE, "release",
+                "cargo build --release --locked --manifest-path crates/updater/Cargo.toml --bin utterlane-updater",
+            ),
+        )
+        for name, workflow, profile, build_command in cases:
+            with self.subTest(workflow=name):
+                step = self.workflow_step(workflow, "Test build scratch and Windows packaging fixtures")
+                self.assertIn("tests.test_update_fixture_swap", step)
+                self.assertIn(
+                    f"UTTERLANE_UPDATER: ${{{{ env.CARGO_TARGET_DIR }}}}/{profile}/utterlane-updater.exe",
+                    step,
+                )
+                self.assertLess(
+                    workflow.index(build_command),
+                    workflow.index("- name: Test build scratch and Windows packaging fixtures"),
+                    f"{name} must build utterlane-updater before the fixture swap test",
+                )
 
     def test_scripts_expose_generate_manifest_and_update_metadata_options(self):
         self.assertIn('"generate"', METADATA_SCRIPT)
