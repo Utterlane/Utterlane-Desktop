@@ -4692,17 +4692,19 @@ impl App {
     }
 
     fn sync_update_view(&mut self) -> Task<Message> {
-        let (view, confirmation) = match self.updates.as_ref() {
+        let (view, confirmation, notice) = match self.updates.as_ref() {
             Some(center) => {
                 let view = center.view();
                 let confirmation = view.confirmation.clone();
-                (Some(view), confirmation)
+                let notice = center.notice().map(str::to_owned);
+                (Some(view), confirmation, notice)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         let Some(view) = view else {
             return Task::none();
         };
+        self.prefs.set_update_notice(notice);
         self.workspace.update_banners = view.banners.clone();
         if let Some(confirmation) = confirmation {
             self.prefs.set_update_view(view);

@@ -300,6 +300,11 @@ impl Preferences {
         if let Some(error) = &self.error {
             feedback = feedback.push(hint(format!("Not saved: {error}")));
         }
+        if self.section == Section::Updates
+            && let Some(notice) = self.update_notice.as_deref()
+        {
+            feedback = feedback.push(hint(notice.to_owned()));
+        }
         if self.service_sync_warning {
             feedback = feedback.push(hint("Preferences are published. Their survival after a power failure could not be confirmed."));
         }

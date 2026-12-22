@@ -942,6 +942,13 @@ fn updates_section_is_before_about_advanced_stays_last_and_preferences_default_t
         Effect::Update(crate::update_center::UpdateUserAction::CheckNow)
     ));
     assert_eq!((prefs.automatic_update_checks(), prefs.native_update_notifications()), before);
+    prefs.show(Section::Updates);
+    prefs.set_update_notice(Some("Could not reach GitHub Releases to check for updates.".into()));
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    assert!(words.iter().any(|word| word == "Could not reach GitHub Releases to check for updates."));
+    prefs.set_update_notice(None);
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    assert!(!words.iter().any(|word| word == "Could not reach GitHub Releases to check for updates."));
     prefs.ui_draft = Some(super::storage::UiSettings::default());
     assert!(prefs
         .update(

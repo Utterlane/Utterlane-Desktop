@@ -303,6 +303,7 @@ pub struct Preferences {
     pending_custom_removal: Option<String>,
     notice: String,
     error: Option<String>,
+    update_notice: Option<String>,
     update_view: crate::update_center::UpdateView,
 }
 
@@ -406,6 +407,10 @@ impl Preferences {
 
     pub fn update_view(&self) -> &crate::update_center::UpdateView {
         &self.update_view
+    }
+
+    pub fn set_update_notice(&mut self, notice: Option<String>) {
+        self.update_notice = notice;
     }
 
     pub fn set_model_catalog(&mut self, catalog: Vec<CatalogEntry>) {
