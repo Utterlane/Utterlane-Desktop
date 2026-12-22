@@ -104,6 +104,127 @@ fn update_banners_fill_fixed_slots_and_keep_guide_focus_both_themes() {
 }
 
 #[test]
+fn update_banners_expose_component_version_accessible_names_in_both_themes() {
+    use crate::update_center::UpdateComponent;
+    use crate::workspace::chrome::update_banner_accessible_name;
+    use iced::advanced::{
+        Layout,
+        layout::Limits,
+        widget::{Id, Operation, Tree, operation},
+    };
+    use iced::{Font, Pixels, Rectangle, Renderer, Size};
+    assert_eq!(
+        update_banner_accessible_name("Review", UpdateComponent::App, "0.52.0"),
+        "Review Utterlane Desktop update 0.52.0"
+    );
+    assert_eq!(
+        update_banner_accessible_name("Dismiss", UpdateComponent::App, "0.52.0"),
+        "Dismiss Utterlane Desktop update 0.52.0"
+    );
+    assert_eq!(
+        update_banner_accessible_name("Review", UpdateComponent::Engine, "CrispASR 2.0"),
+        "Review CrispASR engine update CrispASR 2.0"
+    );
+    assert_eq!(
+        update_banner_accessible_name("Dismiss", UpdateComponent::Engine, "CrispASR 2.0"),
+        "Dismiss CrispASR engine update CrispASR 2.0"
+    );
+    let banners = crate::update_center::BannerDisplay {
+        app_version: Some("0.52.0".into()),
+        engine_version: Some("CrispASR 2.0".into()),
+    };
+    let state = ViewState {
+        update_banners: banners,
+        ..Default::default()
+    };
+    let renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
+    let limits = Limits::new(Size::ZERO, Size::new(1200., 720.));
+    for dark in [false, true] {
+        let mut element = view(&state, None, dark).map(crate::app::Message::Workspace);
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let words = crate::surfaces::surface_words(
+            view(&state, None, dark).map(crate::app::Message::Workspace),
+        );
+        assert_eq!(
+            words.iter().filter(|word| *word == "Review update").count(),
+            2,
+            "visible labels stay concise in dark = {dark}: {words:?}"
+        );
+        assert_eq!(
+            words.iter().filter(|word| *word == "Dismiss").count(),
+            2,
+            "visible labels stay concise in dark = {dark}: {words:?}"
+        );
+        let names = [
+            update_banner_accessible_name("Review", UpdateComponent::App, "0.52.0"),
+            update_banner_accessible_name("Dismiss", UpdateComponent::App, "0.52.0"),
+            update_banner_accessible_name("Review", UpdateComponent::Engine, "CrispASR 2.0"),
+            update_banner_accessible_name("Dismiss", UpdateComponent::Engine, "CrispASR 2.0"),
+        ];
+        for name in &names {
+            assert!(
+                name.contains("Utterlane Desktop") && name.contains("0.52.0")
+                    || name.contains("CrispASR engine") && name.contains("CrispASR 2.0"),
+                "accessible name must include component and version: {name}"
+            );
+        }
+        assert_eq!(
+            names.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            4,
+            "every banner action has a distinct accessible name"
+        );
+        // Every banner action is keyboard-focusable and reveals its attached
+        // tooltip/accessible-name overlay in both schemes.
+        for id in [
+            crate::update_center_view::UPDATE_BANNER_APP_REVIEW_ID,
+            crate::update_center_view::UPDATE_BANNER_APP_DISMISS_ID,
+            crate::update_center_view::UPDATE_BANNER_ENGINE_REVIEW_ID,
+            crate::update_center_view::UPDATE_BANNER_ENGINE_DISMISS_ID,
+        ] {
+            let mut op: Box<dyn Operation> = Box::new(operation::focusable::focus(Id::from(id)));
+            loop {
+                element.as_widget_mut().operate(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &mut *op,
+                );
+                match op.finish() {
+                    operation::Outcome::Chain(next) => op = next,
+                    _ => break,
+                }
+            }
+            let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            ));
+            let mut messages = Vec::new();
+            let mut shell = iced::advanced::Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &redraw,
+                Layout::new(&node),
+                iced::advanced::mouse::Cursor::Unavailable,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &Rectangle::with_size(Size::new(1200., 720.)),
+            );
+            assert!(
+                element.as_widget_mut().overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &Rectangle::with_size(Size::new(1200., 720.)),
+                    iced::Vector::ZERO,
+                ).is_some(),
+                "focused banner action {id} must reveal its accessible tooltip (dark = {dark})"
+            );
+        }
+    }
+}
+
+#[test]
 fn background_notice_keeps_the_focused_guide_heading() {
     use iced::advanced::{Layout, layout::Limits, widget::{Id, Operation, Tree, operation}};
     use iced::{Font, Pixels, Renderer, Size};
