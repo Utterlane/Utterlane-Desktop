@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "engine_min_app_version": "0.51.0",
+  "platforms": {
+    "windows-x64": {
+      "app": [],
+      "engine": []
+    },
+    "linux-x64": {
+      "app": [],
+      "engine": []
+    },
+    "macos-arm64": {
+      "app": [],
+      "engine": []
+    },
+    "macos-x64": {
+      "app": [],
+      "engine": []
+    }
+  }
+}

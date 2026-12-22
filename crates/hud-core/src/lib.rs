@@ -27,6 +27,43 @@ pub mod tokens {
 }
 pub use tokens::record_button_color;
 
+/// Progress-bar appearance shared by the Iced workspace and every native HUD renderer.
+/// Persisted UI preferences and native HUD protocols map the same two wire values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProgressBarStyle {
+    #[default]
+    BarberPole,
+    Simplified,
+}
+
+impl ProgressBarStyle {
+    pub const ALL: [Self; 2] = [Self::BarberPole, Self::Simplified];
+
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::BarberPole => "barber_pole",
+            Self::Simplified => "simplified",
+        }
+    }
+
+    pub fn from_wire_name(value: &str) -> Option<Self> {
+        match value {
+            "barber_pole" => Some(Self::BarberPole),
+            "simplified" => Some(Self::Simplified),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ProgressBarStyle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::BarberPole => "Barber pole",
+            Self::Simplified => "Simplified",
+        })
+    }
+}
+
 /// Shared live mode-switch policy for the workspace and every HUD surface.
 pub mod live_modes {
     pub const MODES: [&str; 5] = ["Dictation", "Notes", "Meeting", "Lecture", "Agentic"];
@@ -435,5 +472,16 @@ mod tests {
                 .contains("Stop this Lecture recording")
         );
         assert!(live_modes::switch_block_reason("Lecture", "Lecture", true).is_some());
+    }
+
+    #[test]
+    fn progress_bar_style_wire_names_round_trip_and_default_to_barber_pole() {
+        assert_eq!(ProgressBarStyle::default(), ProgressBarStyle::BarberPole);
+        assert_eq!(ProgressBarStyle::BarberPole.wire_name(), "barber_pole");
+        assert_eq!(ProgressBarStyle::Simplified.wire_name(), "simplified");
+        for style in ProgressBarStyle::ALL {
+            assert_eq!(ProgressBarStyle::from_wire_name(style.wire_name()), Some(style));
+        }
+        assert_eq!(ProgressBarStyle::from_wire_name("striped"), None);
     }
 }

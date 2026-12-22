@@ -11,6 +11,8 @@ mod queue;
 pub use queue::{ActiveImport, ImportQueue, ImportStage};
 #[cfg(test)]
 pub(crate) mod shutdown_tests;
+#[cfg(test)]
+mod update_tests;
 use crate::{
     history::{self, Entry, ReadRequest},
     recovery::RecoveryList,
@@ -257,6 +259,15 @@ pub enum Request {
     ReviewInterrupted(String),
     Discard(String),
     ExportAudio(String, PathBuf),
+    InstallEngine {
+        request_id: u64,
+        staged_root: PathBuf,
+        identity: local_asr::engine::EngineIdentity,
+        migrations: Vec<utterlane_desktop::migration::MigrationNotice>,
+    },
+    UseBundledEngine {
+        request_id: u64,
+    },
     Quit,
 }
 
@@ -489,7 +500,78 @@ pub enum Update {
         busy: bool,
         deferred: usize,
     },
+    UpdateReadiness(UpdateReadiness),
+    EngineSummary(EngineSummary),
+    EngineInstallFinished {
+        request_id: u64,
+        result: Result<EngineSummary, EngineOperationError>,
+    },
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateBusyReason {
+    Recording,
+    Finalization,
+    Speaker,
+    Import,
+}
+
+impl UpdateBusyReason {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Recording => "Stop the active recording before updating.",
+            Self::Finalization => "Wait for active finalization to finish before updating.",
+            Self::Speaker => "Wait for speaker labeling to finish before updating.",
+            Self::Import => "Wait for background imports to finish before updating.",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpdateReadiness {
+    pub busy: bool,
+    pub reason: Option<UpdateBusyReason>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineSummary {
+    pub status: local_asr::engine::ActiveEngineStatus,
+}
+
+impl EngineSummary {
+    pub fn active(explicit_engine: Option<&Path>) -> Self {
+        Self {
+            status: local_asr::engine::active_engine_status(explicit_engine),
+        }
+    }
+
+    pub fn source(&self) -> &local_asr::engine::EngineSource {
+        &self.status.source
+    }
+
+    pub fn version(&self) -> Option<&str> {
+        self.status.identity.as_ref().map(|identity| identity.version.as_str())
+    }
+
+    pub fn engine_id(&self) -> Option<&str> {
+        self.status.identity.as_ref().map(|identity| identity.engine_id.as_str())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineOperationError {
+    Busy(UpdateBusyReason),
+    Failed(String),
+}
+
+impl std::fmt::Display for EngineOperationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy(reason) => f.write_str(reason.message()),
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -709,6 +791,7 @@ pub(crate) fn run_with_platform(
     list_playback: fn() -> io::Result<Vec<String>>,
     copy: fn(&str) -> io::Result<()>,
 ) {
+    local_asr::engine::configure_managed_root(Some(&workspace.root.join("engines")));
     let (read_tx, read_rx) = mpsc::channel();
     let stopped = Arc::new(AtomicBool::new(false));
     let reader = {
@@ -891,6 +974,11 @@ pub(crate) fn run_with_platform(
         helpers: vec![],
         configuring: false,
         importing: None,
+        reported_readiness: None,
+        #[cfg(test)]
+        engine_migrations: utterlane_desktop::migration::ENGINE_MIGRATIONS,
+        #[cfg(test)]
+        bundled_package_executable: None,
     };
     service.startup();
     service.startup_complete = true;
@@ -908,7 +996,9 @@ pub(crate) fn run_with_platform(
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
+        service.sync_update_readiness();
         service.tick();
+        service.sync_update_readiness();
     }
     stopped.store(true, Ordering::Relaxed);
     let _ = service.archive_shutdown.set(Instant::now() + Duration::from_secs(3));
@@ -1391,6 +1481,11 @@ struct Service {
     helpers: Vec<JoinHandle<()>>,
     configuring: bool,
     importing: Option<ImportSelection>,
+    reported_readiness: Option<UpdateReadiness>,
+    #[cfg(test)]
+    engine_migrations: &'static [utterlane_desktop::migration::Migration],
+    #[cfg(test)]
+    bundled_package_executable: Option<PathBuf>,
 }
 
 struct ImportSelection {
@@ -2077,7 +2172,47 @@ impl Service {
             self.notice(e);
         }
         self.publish_capture();
+        self.sync_update_readiness();
         self.send(Update::Ready);
+    }
+    fn update_readiness(&self) -> UpdateReadiness {
+        use UpdateBusyReason::*;
+        let reason = if self.capture.is_some() || self.releasing_input || self.stop_tail.is_some() {
+            Some(Recording)
+        } else if self.finalizing != 0
+            || !self.saved_audio_drains.is_empty()
+            || !self.archiving.is_empty()
+            || !self.releasing.is_empty()
+            || !self.release_keys.is_empty()
+        {
+            Some(Finalization)
+        } else if self.label_worker.is_some()
+            || !self.label_queue.is_empty()
+            || !self.job_speakers.is_empty()
+            || !self.speakers_running.is_empty()
+        {
+            Some(Speaker)
+        } else if self.importing.is_some()
+            || !self.running.is_empty()
+            || !self.waiting.is_empty()
+            || !self.import_runs.is_empty()
+            || !self.pending_imports.is_empty()
+        {
+            Some(Import)
+        } else {
+            None
+        };
+        UpdateReadiness {
+            busy: reason.is_some(),
+            reason,
+        }
+    }
+    fn sync_update_readiness(&mut self) {
+        let readiness = self.update_readiness();
+        if self.reported_readiness.as_ref() != Some(&readiness) {
+            self.reported_readiness = Some(readiness);
+            self.send(Update::UpdateReadiness(readiness));
+        }
     }
     fn selection(&self) -> Option<EngineSelection> {
         if !self.writable || self.jobs.is_none() {
@@ -2103,7 +2238,7 @@ impl Service {
         let cancellation = self.recognition.clone();
         self.helpers.push(thread::spawn(move || {
             // Validate the requested file even if missing. A missing unchanged counterpart must not make setup impossible to repair one choice at a time.
-            let engine = paths.engine.clone().or_else(local_asr::bundled_executable)
+            let engine = paths.engine.clone().or_else(local_asr::active_executable)
                 .filter(|path| !matches!(change, SpeechChange::Model) || path.is_file());
             let model = paths.staged_model.as_deref().or(paths.model.as_deref())
                 .filter(|path| !matches!(change, SpeechChange::Engine) || path.is_file());
@@ -2186,6 +2321,9 @@ impl Service {
         self.send(Update::RetentionPolicy(
             self.settings.retention_policy(),
         ));
+        self.send(Update::EngineSummary(EngineSummary::active(
+            self.settings.engine.as_deref(),
+        )));
         self.publish_capture_preferences();
     }
     fn save(&mut self, next: Settings) -> io::Result<()> {
@@ -5059,6 +5197,321 @@ impl Service {
         Ok(())
     }
 
+    fn install_engine(
+        &mut self,
+        request_id: u64,
+        staged_root: PathBuf,
+        identity: local_asr::engine::EngineIdentity,
+        migrations: Vec<utterlane_desktop::migration::MigrationNotice>,
+    ) {
+        let result = self.install_engine_result(&staged_root, &identity, &migrations);
+        self.send(Update::EngineInstallFinished { request_id, result });
+    }
+
+    fn install_engine_result(
+        &mut self,
+        staged_root: &Path,
+        identity: &local_asr::engine::EngineIdentity,
+        migrations: &[utterlane_desktop::migration::MigrationNotice],
+    ) -> Result<EngineSummary, EngineOperationError> {
+        let engines_root = self.root().join("engines");
+        let engines_metadata = fs::symlink_metadata(&engines_root).map_err(|_| {
+            EngineOperationError::Failed("The managed engine directory is unavailable.".into())
+        })?;
+        if engines_metadata.file_type().is_symlink() || !engines_metadata.is_dir() {
+            return Err(EngineOperationError::Failed(
+                "The managed engine directory is unavailable.".into(),
+            ));
+        }
+        let canonical_staged =
+            local_asr::engine::validate_staged_engine_root(&engines_root, staged_root).map_err(
+                |_| {
+                    EngineOperationError::Failed(
+                        "The staged engine is outside the managed engine store.".into(),
+                    )
+                },
+            )?;
+        let read_identity = local_asr::engine::read_identity(&canonical_staged)
+            .map_err(|_| EngineOperationError::Failed("The staged engine could not be verified.".into()))?;
+        if &read_identity != identity
+            || local_asr::engine::verify_inventory(&canonical_staged, identity).is_err()
+        {
+            return Err(EngineOperationError::Failed(
+                "The staged engine could not be verified.".into(),
+            ));
+        }
+        if let Some(reason) = self.update_readiness().reason {
+            return Err(EngineOperationError::Busy(reason));
+        }
+        let store = local_asr::engine::ManagedEngines::new(self.root());
+        store.preflight_install(&canonical_staged, identity).map_err(|_| {
+            EngineOperationError::Failed(
+                "The managed engine could not be activated; the previous engine remains active."
+                    .into(),
+            )
+        })?;
+        let mut guard = local_asr::engine::begin_engine_switch()
+            .map_err(|_| EngineOperationError::Failed("An engine switch is already in progress.".into()))?;
+        guard.stop_resident().map_err(|_| {
+            EngineOperationError::Failed(
+                "The resident speech worker could not be stopped; the previous engine remains active.".into(),
+            )
+        })?;
+        let timestamp = utterlane_desktop::migration::timestamp_now();
+        let registry = {
+            #[cfg(test)]
+            {
+                self.engine_migrations
+            }
+            #[cfg(not(test))]
+            {
+                utterlane_desktop::migration::ENGINE_MIGRATIONS
+            }
+        };
+        utterlane_desktop::migration::run_engine_migrations_for_engine(
+            self.root(),
+            &identity.version,
+            &identity.engine_id,
+            migrations,
+            &timestamp,
+            registry,
+        )
+        .map_err(|error| {
+            use utterlane_desktop::migration::MigrationError;
+            let message = match error {
+                MigrationError::Recovery(_) => {
+                    "The engine update migration failed and original data restoration is still pending; the previous engine remains active."
+                }
+                MigrationError::InterruptedRestored(_) => {
+                    "The interrupted engine update migration was restored from backup; retry the engine installation. The previous engine remains active."
+                }
+                _ => {
+                    "The engine update migration could not be applied; original data was restored."
+                }
+            };
+            EngineOperationError::Failed(message.into())
+        })?;
+        let previous_pointer = store.active_pointer().ok();
+        if guard
+            .activate(&store, &canonical_staged, identity)
+            .is_err()
+        {
+            let restored = utterlane_desktop::migration::rollback_engine_migration_batch(
+                self.root(),
+                &identity.version,
+                &timestamp,
+            )
+            .is_ok();
+            return Err(EngineOperationError::Failed(if restored {
+                "The managed engine could not be activated; the previous engine remains active and migration data was restored."
+                    .into()
+            } else {
+                "The managed engine could not be activated; the previous engine remains active and migration data restoration is pending."
+                    .into()
+            }));
+        }
+        if utterlane_desktop::migration::commit_engine_migrations(
+            self.root(),
+            &identity.version,
+            &timestamp,
+        )
+        .is_err()
+        {
+            let pointer_restored = match &previous_pointer {
+                Some(pointer) => store.restore_active_pointer(pointer).is_ok(),
+                None => store.use_bundled().is_ok(),
+            };
+            let restored = pointer_restored
+                && utterlane_desktop::migration::rollback_engine_migration_batch(
+                    self.root(),
+                    &identity.version,
+                    &timestamp,
+                )
+                .is_ok();
+            drop(guard);
+            return Err(EngineOperationError::Failed(if restored {
+                "The engine update migration could not be committed; the previous engine remains active and migration data was restored."
+                    .into()
+            } else if pointer_restored {
+                "The engine update migration could not be committed; the previous engine remains active and migration data restoration is pending."
+                    .into()
+            } else {
+                "The engine update migration could not be committed and the previous engine pointer could not be restored; restart Utterlane before switching engines."
+                    .into()
+            }));
+        }
+        drop(guard);
+        local_asr::resident::select(
+            self.settings.engine.is_none().then(|| self.settings.model.clone()).flatten(),
+        );
+        let summary = EngineSummary::active(self.settings.engine.as_deref());
+        self.send(Update::EngineSummary(summary.clone()));
+        Ok(summary)
+    }
+
+    fn use_bundled_engine(&mut self, request_id: u64) {
+        let result = self.use_bundled_engine_result();
+        self.send(Update::EngineInstallFinished { request_id, result });
+    }
+
+    fn bundled_engine_executable(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        let package = self.bundled_package_executable.clone()?;
+        #[cfg(not(test))]
+        let package = std::env::current_exe().ok()?;
+        let resolved =
+            local_asr::engine::resolve_bundled_engine(&package, local_asr::CpuFeatures::detect())?;
+        matches!(resolved.source, local_asr::engine::EngineSource::Bundled)
+            .then_some(resolved.executable)
+    }
+
+    /// Validate the package engine that will actually become active instead of
+    /// the managed engine that `active_executable` would resolve while the
+    /// pointer still exists.
+    fn validate_bundled_engine_for_switch(&self) -> Result<(), EngineOperationError> {
+        let rejected = || {
+            EngineOperationError::Failed(
+                "The bundled CrispASR engine is unavailable or incompatible with the selected speech model; the current engine selection was kept."
+                    .into(),
+            )
+        };
+        let executable = self.bundled_engine_executable().ok_or_else(rejected)?;
+        match self.settings.model.as_deref() {
+            Some(model) if model.is_file() => {
+                local_asr::CrispAsr::new_with_cancellation(
+                    &executable,
+                    model,
+                    self.recognition.clone(),
+                )
+                .map(drop)
+                .map_err(|_| rejected())
+            }
+            Some(_) => Err(rejected()),
+            None => local_asr::validate_executable(&executable)
+                .map(drop)
+                .map_err(|_| rejected()),
+        }
+    }
+
+    fn use_bundled_engine_result(&mut self) -> Result<EngineSummary, EngineOperationError> {
+        if let Some(reason) = self.update_readiness().reason {
+            return Err(EngineOperationError::Busy(reason));
+        }
+        self.validate_bundled_engine_for_switch()?;
+        let before = EngineSummary::active(self.settings.engine.as_deref());
+        let engines_root = self.root().join("engines");
+        let pointer_path = engines_root.join(local_asr::engine::ACTIVE_POINTER_FILE);
+        let pointer_present = fs::symlink_metadata(&pointer_path).is_ok();
+        if self.settings.engine.is_none()
+            && !matches!(before.source(), local_asr::engine::EngineSource::Managed { .. })
+            && !pointer_present
+        {
+            return Err(EngineOperationError::Failed(
+                "The bundled engine is already active.".into(),
+            ));
+        }
+        let switching_external = self.settings.engine.is_some();
+        let canonical_engines = engines_root.canonicalize().ok();
+        let mut referenced = BTreeSet::new();
+        let raw_references = match self.store() {
+            Ok(store) => match store.referenced_engine_paths() {
+                Ok(paths) => Some(paths),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        };
+        let cleanup_skipped = raw_references.is_none();
+        if let Some(paths) = raw_references {
+            for path in paths {
+                let canonical = path.canonicalize().ok().or_else(|| {
+                    path.parent()
+                        .and_then(|parent| parent.canonicalize().ok())
+                        .and_then(|parent| path.file_name().map(|name| parent.join(name)))
+                });
+                let relevant = canonical_engines.as_ref().is_some_and(|root| {
+                    path.starts_with(root)
+                        || canonical
+                            .as_ref()
+                            .is_some_and(|canonical| canonical.starts_with(root))
+                });
+                if relevant {
+                    referenced.insert(path);
+                    if let Some(canonical) = canonical {
+                        referenced.insert(canonical);
+                    }
+                }
+            }
+        }
+        let store = local_asr::engine::ManagedEngines::new(self.root());
+        if let Ok(pointer) = store.active_pointer() {
+            referenced.insert(engines_root.join(&pointer.directory));
+            if let Some(previous) = &pointer.previous_directory {
+                referenced.insert(engines_root.join(previous));
+            }
+        }
+        if let Some(root) = before.status.root.clone() {
+            referenced.insert(root.clone());
+            if let Ok(canonical) = root.canonicalize() {
+                referenced.insert(canonical);
+            }
+        }
+        let pointer_snapshot = pointer_present.then(|| store.active_pointer().ok()).flatten();
+        let mut guard = local_asr::engine::begin_engine_switch()
+            .map_err(|_| EngineOperationError::Failed("An engine switch is already in progress.".into()))?;
+        guard.stop_resident().map_err(|_| {
+            EngineOperationError::Failed(
+                "The resident speech worker could not be stopped; the previous engine remains active.".into(),
+            )
+        })?;
+        guard.use_bundled(&store).map_err(|_| {
+            EngineOperationError::Failed(
+                "The managed engine pointer could not be cleared; the previous engine remains active.".into(),
+            )
+        })?;
+        if switching_external {
+            let mut next = self.settings.clone();
+            next.engine = None;
+            if self.save(next).is_err() {
+                let pointer_restored = if pointer_present {
+                    pointer_snapshot
+                        .as_ref()
+                        .is_some_and(|pointer| store.restore_active_pointer(pointer).is_ok())
+                } else {
+                    true
+                };
+                drop(guard);
+                return Err(EngineOperationError::Failed(if pointer_restored {
+                    "The bundled engine selection could not be saved; the previous engine selection was kept."
+                        .into()
+                } else {
+                    "The bundled engine selection could not be saved and the managed engine pointer could not be restored; restart Utterlane before switching engines."
+                        .into()
+                }));
+            }
+        }
+        drop(guard);
+        if !switching_external {
+            local_asr::resident::select(
+                self.settings.engine.is_none().then(|| self.settings.model.clone()).flatten(),
+            );
+        }
+        let cleanup_error = if cleanup_skipped {
+            None
+        } else {
+            store.cleanup_unreferenced(&referenced).err()
+        };
+        let summary = EngineSummary::active(self.settings.engine.as_deref());
+        self.send(Update::EngineSummary(summary.clone()));
+        if cleanup_skipped {
+            self.notice(
+                "Engine switched to bundled; old managed engine cleanup was skipped because the job store could not be read.",
+            );
+        } else if cleanup_error.is_some() {
+            self.notice("Engine switched to bundled; old managed engine cleanup was incomplete.");
+        }
+        Ok(summary)
+    }
+
     fn handle(&mut self, request: Request) -> io::Result<()> {
         let include_audio = matches!(&request, Request::SearchLibrary { .. });
         let queued_result = matches!(
@@ -5806,6 +6259,13 @@ impl Service {
                 }
                 self.publish_recovery();
             }
+            Request::InstallEngine {
+                request_id,
+                staged_root,
+                identity,
+                migrations,
+            } => self.install_engine(request_id, staged_root, identity, migrations),
+            Request::UseBundledEngine { request_id } => self.use_bundled_engine(request_id),
             Request::Quit => unreachable!(),
         }
         Ok(())

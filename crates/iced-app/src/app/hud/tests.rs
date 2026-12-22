@@ -1459,3 +1459,248 @@ mod message_menu {
         }
     }
 }
+
+#[cfg(test)]
+mod shared_progress_tests {
+    use super::*;
+    use crate::progress::{
+        ProgressBarStyle, hud_finishing, hud_finishing_background,
+    };
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::{Layout, layout, mouse, renderer, widget::Tree};
+    use iced::{Color, Font, Pixels, Rectangle, Size};
+
+    fn shot(mut element: iced::Element<'_, Message>, dark: bool, size: Size) -> Vec<u8> {
+        let mut renderer = iced::Renderer::new(Font::DEFAULT, Pixels(15.));
+        let mut tree = Tree::new(element.as_widget());
+        let layout = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        let bounds = Rectangle::with_size(size);
+        let theme = super::super::theme(dark);
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &renderer::Style { text_color: theme.palette().text },
+            Layout::new(&layout),
+            mouse::Cursor::Unavailable,
+            &bounds,
+        );
+        renderer.screenshot(
+            Size::new((size.width * 2.) as u32, (size.height * 2.) as u32),
+            2.,
+            Color::WHITE,
+        )
+    }
+
+    fn contrast_ratio(foreground: [u8; 4], background: [u8; 4]) -> f64 {
+        fn luminance(color: [u8; 4]) -> f64 {
+            let channel = |value: u8| {
+                let value = f64::from(value) / 255.;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(color[0])
+                + 0.7152 * channel(color[1])
+                + 0.0722 * channel(color[2])
+        }
+        let first = luminance(foreground);
+        let second = luminance(background);
+        (first.max(second) + 0.05) / (first.min(second) + 0.05)
+    }
+
+    fn pixel(pixels: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+        let index = (y * width + x) * 4;
+        [
+            pixels[index],
+            pixels[index + 1],
+            pixels[index + 2],
+            pixels[index + 3],
+        ]
+    }
+
+    fn completed_finishing() -> Finishing {
+        let mut finishing = Finishing::default();
+        finishing.start("fixture".into(), String::new());
+        finishing.progress(
+            "fixture",
+            local_asr::DecodeProgress {
+                completed: 4,
+                total: 4,
+            },
+            Instant::now(),
+        );
+        finishing
+    }
+
+    #[test]
+    fn inline_labels_keep_strong_contrast_in_both_styles_and_themes() {
+        for style in ProgressBarStyle::ALL {
+            for dark in [false, true] {
+                for width in [100., 200.] {
+                    let finishing = completed_finishing();
+                    let take = finishing.visible(false).unwrap();
+                    assert_eq!(take.fraction_at(Instant::now()), Some(1.0));
+                    let foreground = shot(
+                        hud_finishing(take, width, style),
+                        dark,
+                        Size::new(width, 28.),
+                    );
+                    let background = shot(
+                        hud_finishing_background(take, style),
+                        dark,
+                        Size::new(width, 28.),
+                    );
+                    let physical_width = (width * 2.) as usize;
+                    assert_eq!(foreground.len(), background.len());
+                    assert_eq!(foreground.len(), physical_width * 56 * 4);
+                    for (name, start, end) in [
+                        ("left title", 0, physical_width / 2),
+                        ("right measurement", physical_width / 2, physical_width),
+                    ] {
+                        let mut strongest: f64 = 0.;
+                        let mut strong_pixels = 0usize;
+                        for y in 0..56 {
+                            for x in start..end {
+                                let ratio = contrast_ratio(
+                                    pixel(&foreground, physical_width, x, y),
+                                    pixel(&background, physical_width, x, y),
+                                );
+                                strongest = strongest.max(ratio);
+                                if ratio >= 4.5 {
+                                    strong_pixels += 1;
+                                }
+                            }
+                        }
+                        assert!(
+                            strongest >= 4.5 && strong_pixels >= 8,
+                            "{name} contrast {strongest:.2} with {strong_pixels} pixels >= 4.5 for {style:?} dark={dark} width={width}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stale_finalization_hud_shows_estimate_unavailable_for_both_styles() {
+        use utterlane_desktop::finalization::{
+            SavedSpeechPass, SpeechPassEvent, SpeechPassKind, SpeechPassUpdate,
+        };
+        for style in ProgressBarStyle::ALL {
+            let start = Instant::now() - Duration::from_secs(8);
+            let mut finishing = Finishing::default();
+            finishing.begin_at("fixture".into(), String::new(), None, start);
+            finishing.speech(
+                "fixture",
+                SpeechPassEvent {
+                    attempt: 1,
+                    update: SpeechPassUpdate::Started(SavedSpeechPass {
+                        kind: SpeechPassKind::UnsafeJoin,
+                        frames: 1_000,
+                        sample_rate: 100,
+                        measured_audio_per_wall: Some(2.0),
+                        reused_suffix_frames: 0,
+                    }),
+                },
+                start,
+            );
+            finishing.speech(
+                "fixture",
+                SpeechPassEvent {
+                    attempt: 1,
+                    update: SpeechPassUpdate::Decoder { completed: 1, total: 4 },
+                },
+                start + Duration::from_secs(2),
+            );
+            let take = finishing.visible(false).unwrap();
+            assert!(take.estimate_unavailable_at(Instant::now()));
+            let ui = hud_finishing(take, 200., style);
+            let words = crate::surfaces::surface_words(ui);
+            assert!(words.iter().any(|word| word == "Estimate unavailable"), "{style:?}: {words:?}");
+            assert!(words.iter().all(|word| !word.starts_with('~')), "{style:?}: {words:?}");
+            assert!(
+                words.iter().any(|word| word == "25%"),
+                "the measured percentage remains visible ({style:?}): {words:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hud_view_renders_the_reason_row_and_measured_track_for_both_styles_and_themes() {
+        use utterlane_desktop::finalization::{
+            SavedSpeechPass, SpeechPassEvent, SpeechPassKind, SpeechPassUpdate,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::boot(&crate::launch::Options {
+            root: Some(directory.path().to_owned()),
+            tray: false,
+            shortcuts: false,
+            startup: false,
+            help: false,
+        });
+        app.hud = Some(iced::window::Id::unique());
+        app.workspace.active = false;
+        app.workspace.can_stop = false;
+        const REASON: &str = "Reprocessing audio: live segments could not be joined reliably.";
+        for style in ProgressBarStyle::ALL {
+            let _ = app.update(Message::Preferences(
+                crate::preferences::Message::ProgressBarStyle(style)
+            ));
+            assert_eq!(app.prefs.progress_bar_style(), style);
+            for dark in [false, true] {
+                app.system_dark = dark;
+                app.hud_finishing = Finishing::default();
+                let start = Instant::now() - Duration::from_secs(2);
+                app.hud_finishing
+                    .begin_at("fixture".into(), String::new(), None, start);
+                app.hud_finishing.speech(
+                    "fixture",
+                    SpeechPassEvent {
+                        attempt: 1,
+                        update: SpeechPassUpdate::Started(SavedSpeechPass {
+                            kind: SpeechPassKind::UnsafeJoin,
+                            frames: 1_000,
+                            sample_rate: 100,
+                            measured_audio_per_wall: Some(2.0),
+                            reused_suffix_frames: 0,
+                        }),
+                    },
+                    start,
+                );
+                app.hud_finishing.speech(
+                    "fixture",
+                    SpeechPassEvent {
+                        attempt: 1,
+                        update: SpeechPassUpdate::Decoder { completed: 1, total: 4 },
+                    },
+                    start + Duration::from_secs(1),
+                );
+                assert!(app.hud_has_output(), "reason makes the HUD output row visible");
+                let words = crate::surfaces::surface_words(crate::app::hud::view(&app));
+                assert!(
+                    words.iter().any(|word| word == REASON),
+                    "reason row must be rendered for {style:?} dark={dark}: {words:?}"
+                );
+                assert!(
+                    words.iter().any(|word| word == "25%"),
+                    "percentage label must accompany the separate track for {style:?} dark={dark}: {words:?}"
+                );
+                let take = app.hud_finishing.visible(false).unwrap();
+                assert!(take.reason().is_some());
+                let track = shot(
+                    hud_finishing(take, 220., style),
+                    dark,
+                    Size::new(220., 28.),
+                );
+                assert!(track.iter().any(|channel| *channel != 255));
+            }
+        }
+    }
+}

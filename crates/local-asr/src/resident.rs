@@ -7,7 +7,7 @@ use super::speech_protocol::{
 };
 use super::{
     AsrError, Cancellation, DecodeEvent, DecodeObserver, DecodeProgress, Input, OwnedChild,
-    RecordingPriority, bundled_executable, command, parse_timed_words, transcript, write_pcm,
+    RecordingPriority, command, parse_timed_words, transcript, write_pcm,
 };
 use std::{
     fs::File,
@@ -68,6 +68,58 @@ pub fn select(model: Option<PathBuf>) {
     reap_idle();
 }
 
+pub(crate) fn stop_for_switch() -> Result<(), crate::engine::EngineError> {
+    interrupt_child();
+    let mut slot = match SESSION.try_lock() {
+        Ok(slot) => slot,
+        Err(TryLockError::WouldBlock) => {
+            return Err(crate::engine::EngineError::ResidentBusy(
+                "The resident speech worker is still busy.".into(),
+            ));
+        }
+        Err(TryLockError::Poisoned(error)) => error.into_inner(),
+    };
+    if let Some(session) = slot.take() {
+        session
+            .child
+            .terminate_and_reap()
+            .map_err(|_| {
+                crate::engine::EngineError::ResidentBusy(
+                    "The resident speech worker could not be stopped.".into(),
+                )
+            })?;
+    } else {
+        let child = CONTROL
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(child) = child {
+            child
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .terminate_and_reap()
+                .map_err(|_| {
+                    crate::engine::EngineError::ResidentBusy(
+                        "The resident speech worker could not be stopped.".into(),
+                    )
+                })?;
+        }
+    }
+    let still_attached = CONTROL
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .and_then(Weak::upgrade)
+        .is_some();
+    if still_attached {
+        return Err(crate::engine::EngineError::ResidentBusy(
+            "The resident speech worker is still attached.".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn shutdown() {
     ADMISSION.set_enabled(false);
     WORK_PENDING.store(false, Ordering::Release);
@@ -122,7 +174,7 @@ impl Drop for ChildControl {
 
 pub fn available() -> bool {
     ADMISSION.is_enabled()
-        && bundled_executable()
+        && crate::engine::active_executable()
             .and_then(|engine| bundle_paths(&engine))
             .is_some()
 }
@@ -205,7 +257,7 @@ struct AdmittedSession {
 impl Lease {
     pub(super) fn for_engine(executable: &Path, backend: &str) -> Option<Self> {
         if !ADMISSION.is_enabled()
-            || bundled_executable().as_deref() != Some(executable)
+            || !crate::engine::is_packaged_or_managed_executable(executable)
         {
             return None;
         }
@@ -402,12 +454,18 @@ fn bundle_paths(engine: &Path) -> Option<(PathBuf, PathBuf)> {
         "macos" => "libcrispasr.dylib",
         _ => return None,
     };
+    let canonical_engine = engine.canonicalize().ok()?;
     let expected = engine.with_file_name(basename);
-    let worker = engine.with_file_name(format!("utterlane-speech-worker{}", std::env::consts::EXE_SUFFIX));
+    let expected_worker = engine.with_file_name(format!("utterlane-speech-worker{}", std::env::consts::EXE_SUFFIX));
+    let worker = expected_worker.canonicalize().ok()?;
     let dll = expected.canonicalize().ok()?;
+    let parent = canonical_engine.parent()?;
     // POSIX shared-library version aliases may resolve within their own bundle. Never look outside it.
-    let library_local = if cfg!(windows) { dll == expected } else { dll.parent() == engine.parent() };
-    (library_local && dll.is_file() && worker.is_file() && worker.canonicalize().ok()? == worker)
+    let library_local = dll.parent() == Some(parent);
+    (library_local
+        && dll.is_file()
+        && worker.is_file()
+        && worker.parent() == Some(parent))
         .then_some((worker, dll))
 }
 
@@ -562,6 +620,8 @@ impl Session {
     }
 
     fn open(paths: &Paths, model: &Path, handle: &File, cancel: &Cancellation, threads: Option<u16>) -> io::Result<Self> {
+        let _engine_gate = crate::engine::engine_use_gate()
+            .map_err(|_| io::Error::other("The CrispASR engine is being updated."))?;
         #[cfg(unix)]
         let (identity, bundle_identity) = (file_identity(handle)?, paths.identity()?);
         let mut cmd = command(&paths.worker);
@@ -865,6 +925,7 @@ mod admission_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bundled_executable;
 
     #[test]
     fn idle_expiry_follows_the_last_use_and_never_needs_a_synthetic_deadline() {
@@ -1055,6 +1116,7 @@ mod tests {
         };
         std::fs::write(root.join(dll_name), b"fixture").unwrap();
         let executable = root.join(format!("crispasr{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&executable, b"fixture").unwrap();
         let cohere = Lease::for_resolved_bundle(&executable, "cohere_v2")
             .expect("cohere_v2 must receive a resident lease for the synthetic bundle");
         assert_eq!(cohere.state.paths.backend, "cohere_v2");

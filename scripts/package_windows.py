@@ -22,19 +22,24 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import uuid
 import zipfile
 
 if __package__:
-    from . import windows_codec_release
+    from . import release_update_metadata, windows_codec_release
 else:
+    import release_update_metadata
     import windows_codec_release
 
 
 # The application resolves this exact filename beside itself in crates/local-asr/src/media.rs.
 APP_EXE_NAME = "utterlane.exe"
+# The portable update helper is staged beside the application and copied out by
+# the runtime to a runner directory under app data before an update is applied.
+UPDATER_EXE_NAME = "utterlane-updater.exe"
 # The same module resolves this exact worker name; the loader then needs the shared FFmpeg DLLs beside it.
 CODEC_EXE_NAME = "utterlane-audio-codec.exe"
 # The Windows loader resolves these names when the codec worker starts.
@@ -78,6 +83,7 @@ PACKAGE_PREFIX = "Utterlane-Desktop"
 PLATFORM = "windows-x64"
 SCHEMA = 1
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_UPDATE_METADATA = REPOSITORY_ROOT / "native" / "release-update.json"
 GPL_LICENSE_SOURCE = REPOSITORY_ROOT / "licenses" / "GPL-3.0-only.txt"
 # Copy notices from the same verified stage as the worker, never from a different SDK.
 FFMPEG_NOTICE_FILES = (
@@ -136,6 +142,11 @@ class PackageSpec:
     source_url: str
     source_dirty: bool
     make_zip: bool
+    updater: Path | None = None
+    engine_version: str = ""
+    crispasr_revision: str = ""
+    ggml_revision: str = ""
+    update_metadata: Path = DEFAULT_UPDATE_METADATA
 
     @property
     def folder_name(self) -> str:
@@ -158,6 +169,10 @@ class BuildResult:
     total_bytes: int
     zip_path: Path | None
     zip_sha256: str | None
+    engine_archive_path: Path | None = None
+    engine_archive_bytes: int = 0
+    engine_archive_sha256: str | None = None
+    engine_identity: dict | None = None
 
 
 def sha256_file(path: Path) -> str:
@@ -186,6 +201,25 @@ def is_model_weight(name: str) -> bool:
     an unrelated file renamed to a non-weight name is not a model-weight case.
     """
     return name.lower().endswith(MODEL_WEIGHT_SUFFIX)
+
+
+def is_link_or_reparse(path: Path) -> bool:
+    try:
+        metadata = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(metadata.st_mode):
+        return True
+    return bool(getattr(metadata, "st_file_attributes", 0) & 0x400)
+
+
+def canonical_engine_pins() -> tuple[str, str]:
+    """Read the canonical Unix/workflow engine pins without weakening them locally."""
+    if __package__:
+        from . import package_unix
+    else:
+        import package_unix
+    return package_unix.CRISPASR_REVISION, package_unix.GGML_REVISION
 
 
 def write_utf8(path: Path, text: str) -> None:
@@ -246,6 +280,11 @@ def required_sources(spec: PackageSpec) -> list[SourceFile]:
     """Describe every file the release must contain, in stable order."""
     sources = [
         SourceFile(spec.exe, APP_EXE_NAME, "Windows application executable"),
+        SourceFile(
+            spec.updater if spec.updater is not None else Path("--updater"),
+            UPDATER_EXE_NAME,
+            "portable update helper",
+        ),
         SourceFile(spec.codec, CODEC_EXE_NAME, "FFmpeg audio codec worker"),
     ]
     sources.extend(
@@ -285,12 +324,72 @@ def preflight(spec: PackageSpec, sources: list[SourceFile]) -> None:
         if not item.source.exists():
             problems.append(f"{item.destination}: missing ({item.source})")
             continue
+        if is_link_or_reparse(item.source):
+            problems.append(f"{item.destination}: links or reparse points are not regular files ({item.source})")
+            continue
         if not item.source.is_file():
             problems.append(f"{item.destination}: not a regular file ({item.source})")
             continue
         if item.source.stat().st_size == 0:
             problems.append(f"{item.destination}: empty file ({item.source})")
             continue
+
+    metadata = None
+    try:
+        metadata = release_update_metadata.load_release_metadata(Path(spec.update_metadata))
+        release_update_metadata.validate_release_compatibility(metadata, spec.version)
+    except (OSError, ValueError) as error:
+        problems.append(f"release metadata {spec.update_metadata}: {error}")
+    try:
+        normalized_engine_version = release_update_metadata.normalize_engine_version(spec.engine_version)
+        if normalized_engine_version != spec.engine_version:
+            problems.append("--engine-version must be normalized to one line")
+    except ValueError as error:
+        problems.append(f"--engine-version: {error}")
+    try:
+        expected_crispasr, expected_ggml = canonical_engine_pins()
+    except Exception as error:
+        expected_crispasr = expected_ggml = ""
+        problems.append(f"cannot read the canonical engine pins: {error}")
+    for label, value, expected in (
+        ("--crispasr-revision", spec.crispasr_revision, expected_crispasr),
+        ("--ggml-revision", spec.ggml_revision, expected_ggml),
+    ):
+        if not re.fullmatch(r"[0-9a-f]{40}", value or ""):
+            problems.append(f"{label} must be a full 40-character lowercase Git revision")
+        elif expected and value != expected:
+            problems.append(f"{label} differs from the pinned release revision {expected}")
+    if (
+        spec.crispasr_revision
+        and spec.ggml_revision
+        and re.fullmatch(r"[0-9a-f]{40}", spec.crispasr_revision)
+        and re.fullmatch(r"[0-9a-f]{40}", spec.ggml_revision)
+    ):
+        try:
+            engine_identity_id = release_update_metadata.engine_id(spec.crispasr_revision, spec.ggml_revision)
+            expected_engine_archive = (
+                spec.output_root
+                / release_update_metadata.engine_archive_name(engine_identity_id, PLATFORM)
+            )
+        except ValueError:
+            expected_engine_archive = None
+        if expected_engine_archive is not None and (
+            expected_engine_archive.exists() or expected_engine_archive.is_symlink()
+        ):
+            problems.append(
+                f"output archive already exists; choose another --out or remove it explicitly: "
+                f"{expected_engine_archive}"
+            )
+
+    if spec.crispasr_dir.is_dir():
+        for path in sorted(spec.crispasr_dir.rglob("*")):
+            relative = path.relative_to(spec.crispasr_dir).as_posix()
+            if path.is_dir():
+                continue
+            if is_model_weight(relative) or is_model_weight(path.name):
+                problems.append(f"crispasr/{relative}: model weights are never packaged")
+            if is_link_or_reparse(path):
+                problems.append(f"crispasr/{relative}: links are not allowed in the engine tree")
 
     for item in sources:
         if item.destination in destinations:
@@ -431,6 +530,18 @@ def build(spec: PackageSpec) -> BuildResult:
 
         write_utf8(temporary / "NOTICE", notice_text(spec))
         write_utf8(temporary / "README.txt", readme_text(spec))
+        metadata = release_update_metadata.load_release_metadata(Path(spec.update_metadata))
+        identity = release_update_metadata.build_engine_identity(
+            temporary,
+            PLATFORM,
+            release_update_metadata.normalize_engine_version(spec.engine_version),
+            spec.crispasr_revision,
+            spec.ggml_revision,
+            metadata,
+        )
+        release_update_metadata.write_engine_identity(temporary, identity)
+        release_update_metadata.verify_engine_identity(temporary, identity)
+
         entries = []
         total_bytes = 0
         packaged = (path for path in temporary.rglob("*") if path.is_file() and path.name != "manifest.json")
@@ -458,10 +569,25 @@ def build(spec: PackageSpec) -> BuildResult:
             write_zip(temporary, temporary_zip, spec.folder_name)
             zip_sha256 = sha256_file(temporary_zip)
 
-        # Publish only after the folder and optional archive are complete. A rename on the same volume leaves no partially populated package directory.
-        os.replace(temporary, spec.package_dir)
-        if spec.make_zip:
-            os.replace(temporary_zip, spec.zip_path)
+        # Build and verify the engine-only archive from the same staged tree before publishing anything.
+        engine_temporary = spec.output_root / f".{spec.folder_name}.engine-{uuid.uuid4().hex}"
+        engine_temporary.mkdir()
+        try:
+            staged_engine_archive, engine_archive_bytes, engine_archive_sha256 = (
+                release_update_metadata.create_engine_archive(temporary, engine_temporary)
+            )
+            engine_archive_final = spec.output_root / staged_engine_archive.name
+            if engine_archive_final.exists() or engine_archive_final.is_symlink():
+                raise PackagerError(
+                    f"output archive already exists; choose another --out or remove it explicitly: {engine_archive_final}"
+                )
+            # Publish only after the folder, optional archive and engine archive are complete. A rename on the same volume leaves no partially populated package directory.
+            os.replace(temporary, spec.package_dir)
+            if spec.make_zip:
+                os.replace(temporary_zip, spec.zip_path)
+            os.replace(staged_engine_archive, engine_archive_final)
+        finally:
+            shutil.rmtree(engine_temporary, ignore_errors=True)
 
         return BuildResult(
             package_dir=spec.package_dir,
@@ -470,6 +596,10 @@ def build(spec: PackageSpec) -> BuildResult:
             total_bytes=total_bytes,
             zip_path=spec.zip_path if spec.make_zip else None,
             zip_sha256=zip_sha256,
+            engine_archive_path=engine_archive_final,
+            engine_archive_bytes=engine_archive_bytes,
+            engine_archive_sha256=engine_archive_sha256,
+            engine_identity=identity,
         )
     except BaseException:
         shutil.rmtree(temporary, ignore_errors=True)
@@ -503,10 +633,10 @@ def is_safe_relative(value: object) -> bool:
     return all(part not in ("", ".", "..") for part in parts)
 
 
-def verify(root: Path) -> tuple[dict, int, int]:
+def verify(root: Path, metadata_path: Path | None = None) -> tuple[dict, int, int]:
     """Compare every manifest entry with the folder and reject unlisted files."""
     manifest_path = root / "manifest.json"
-    if not manifest_path.is_file():
+    if not manifest_path.is_file() or is_link_or_reparse(manifest_path):
         raise VerificationError([f"manifest.json: missing from {root}"])
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -531,6 +661,9 @@ def verify(root: Path) -> tuple[dict, int, int]:
         if is_model_weight(relative):
             problems.append(f"{relative}: model weights are never packaged")
             continue
+        if is_link_or_reparse(path):
+            problems.append(f"{relative}: links or reparse points are not allowed in a package")
+            continue
         if not path.is_file():
             problems.append(f"{relative}: missing")
             continue
@@ -547,13 +680,43 @@ def verify(root: Path) -> tuple[dict, int, int]:
             continue
         verified_bytes += size
 
-    present = (path for path in root.rglob("*") if path.is_file())
+    present = (path for path in root.rglob("*") if path.is_file() or path.is_symlink())
     for path in sorted(present, key=lambda item: item.relative_to(root).as_posix()):
         relative = path.relative_to(root).as_posix()
         if is_model_weight(relative):
             problems.append(f"{relative}: model weights are never packaged")
         elif relative not in expected:
             problems.append(f"{relative}: unexpected file not listed in manifest.json")
+
+    for required in (UPDATER_EXE_NAME, "engine.json"):
+        if required not in expected:
+            problems.append(f"manifest.json: missing required package entry {required}")
+
+    identity = None
+    if "engine.json" in expected and not is_link_or_reparse(root / "engine.json") and (root / "engine.json").is_file():
+        try:
+            identity = json.loads((root / "engine.json").read_text(encoding="utf-8"))
+            release_update_metadata.verify_engine_identity(root, identity)
+        except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as error:
+            problems.append(f"engine.json: {error}")
+            identity = None
+    if identity is not None:
+        if identity.get("platform") != PLATFORM:
+            problems.append("engine.json: platform differs from windows-x64")
+        metadata_file = Path(metadata_path) if metadata_path is not None else DEFAULT_UPDATE_METADATA
+        try:
+            metadata = release_update_metadata.load_release_metadata(metadata_file)
+            release_update_metadata.validate_release_compatibility(metadata, str(manifest.get("version", "")))
+            if identity.get("min_app_version") != metadata["engine_min_app_version"]:
+                problems.append("engine.json: min_app_version differs from release metadata")
+        except (OSError, ValueError) as error:
+            problems.append(f"engine.json: release metadata {error}")
+        try:
+            expected_crispasr, expected_ggml = canonical_engine_pins()
+            if (identity.get("crispasr_revision"), identity.get("ggml_revision")) != (expected_crispasr, expected_ggml):
+                problems.append("engine.json: revisions differ from the pinned release revisions")
+        except Exception as error:
+            problems.append(f"engine.json: cannot read canonical engine pins ({error})")
 
     if problems:
         raise VerificationError(problems)
@@ -566,9 +729,15 @@ def parser() -> argparse.ArgumentParser:
         epilog="Preflight checks every runtime file before writing anything; a failed run leaves no package directory.",
     )
     result.add_argument("--exe", type=Path, help="release utterlane.exe to package")
+    result.add_argument("--updater", type=Path, help="built portable utterlane-updater.exe helper")
     result.add_argument("--codec", type=Path, help="staged utterlane-audio-codec.exe beside its matching four DLLs and licenses/ directory")
     result.add_argument("--crispasr-dir", type=Path, help="working CrispASR bundle: the generic engine beside its avx2/ and avx512/ engine directories")
     result.add_argument("--version", help="release version, for example 0.30.0")
+    result.add_argument("--engine-version", help="normalized baseline CrispASR --version output")
+    result.add_argument("--crispasr-revision", help="pinned CrispASR source revision")
+    result.add_argument("--ggml-revision", help="pinned ggml source revision")
+    result.add_argument("--update-metadata", type=Path, default=DEFAULT_UPDATE_METADATA,
+                        help="release update migration metadata JSON (default native/release-update.json)")
     result.add_argument("--out", type=Path, help="directory that receives Utterlane-Desktop-<version>-windows-x64")
     result.add_argument("--zip", action="store_true", help="also write and hash the release ZIP")
     result.add_argument("--source-commit", help="source commit for the binaries; defaults to Git HEAD")
@@ -582,9 +751,13 @@ def resolve_spec(arguments: argparse.Namespace) -> PackageSpec:
         name
         for name, value in (
             ("--exe", arguments.exe),
+            ("--updater", arguments.updater),
             ("--codec", arguments.codec),
             ("--crispasr-dir", arguments.crispasr_dir),
             ("--version", arguments.version),
+            ("--engine-version", arguments.engine_version),
+            ("--crispasr-revision", arguments.crispasr_revision),
+            ("--ggml-revision", arguments.ggml_revision),
             ("--out", arguments.out),
         )
         if value is None
@@ -604,6 +777,7 @@ def resolve_spec(arguments: argparse.Namespace) -> PackageSpec:
     return PackageSpec(
         version=arguments.version,
         exe=arguments.exe.expanduser().resolve(),
+        updater=arguments.updater.expanduser().resolve(),
         codec=arguments.codec.expanduser().resolve(),
         crispasr_dir=arguments.crispasr_dir.expanduser().resolve(),
         output_root=arguments.out.expanduser().resolve(),
@@ -612,6 +786,10 @@ def resolve_spec(arguments: argparse.Namespace) -> PackageSpec:
         # An explicit --source-commit names the binaries' source, but it must not hide packaging from a dirty worktree.
         source_dirty=source_is_dirty(),
         make_zip=arguments.zip,
+        engine_version=arguments.engine_version,
+        crispasr_revision=arguments.crispasr_revision,
+        ggml_revision=arguments.ggml_revision,
+        update_metadata=arguments.update_metadata.expanduser().resolve(),
     )
 
 
@@ -635,12 +813,20 @@ def main(argv: list[str] | None = None) -> int:
     if arguments.verify_only is not None:
         packaging_arguments = [
             arguments.exe,
+            arguments.updater,
             arguments.codec,
             arguments.crispasr_dir,
             arguments.version,
+            arguments.engine_version,
+            arguments.crispasr_revision,
+            arguments.ggml_revision,
             arguments.out,
         ]
-        if any(value is not None for value in packaging_arguments) or arguments.zip:
+        metadata_changed = (
+            arguments.update_metadata.expanduser().resolve()
+            != DEFAULT_UPDATE_METADATA.expanduser().resolve()
+        )
+        if any(value is not None for value in packaging_arguments) or arguments.zip or metadata_changed:
             parser().error("--verify-only cannot be combined with packaging inputs")
         try:
             manifest, count, total = verify(arguments.verify_only.expanduser().resolve())
@@ -677,6 +863,10 @@ def main(argv: list[str] | None = None) -> int:
     if result.zip_path is not None:
         print(f"  zip {result.zip_path}")
         print(f"  ZIP SHA-256: {result.zip_sha256}")
+    if result.engine_archive_path is not None:
+        print(f"  engine archive {result.engine_archive_path}")
+        print(f"  engine archive bytes {result.engine_archive_bytes}")
+        print(f"  Engine archive SHA-256: {result.engine_archive_sha256}")
     return 0
 
 

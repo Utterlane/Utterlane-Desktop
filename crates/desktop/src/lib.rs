@@ -5,6 +5,7 @@ pub mod app_data;
 pub mod finalization;
 pub mod live;
 pub mod live_speakers;
+pub mod migration;
 pub mod notes;
 pub mod recording;
 pub mod retention;

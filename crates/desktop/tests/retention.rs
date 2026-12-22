@@ -30,6 +30,7 @@ fn wav_receipt_never_adopts_or_expires_compressed_names() {
     let dir = job(root.path(), id).join("retention-v1");
     let policy = Settings {
         audio_retention: RetentionWindow::OneHour,
+        audio_format: retention::AudioFormat::Wav,
         ..Default::default()
     }.retention_policy();
     retention::publish_result(root.path(), id, policy, 1, &result()).unwrap();

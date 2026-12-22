@@ -69,7 +69,11 @@ fn open_windows(destination: &std::ffi::OsStr) -> bool {
 }
 
 pub(super) async fn open_about_link(link: crate::preferences::AboutLink) -> Result<(), String> {
-    let url = link.url();
+    open_url(link.url().to_owned()).await
+}
+
+pub(super) async fn open_url(url: String) -> Result<(), String> {
+    let url = url.as_str();
     #[cfg(windows)]
     let launched = open_windows(url.as_ref());
     #[cfg(target_os = "linux")]

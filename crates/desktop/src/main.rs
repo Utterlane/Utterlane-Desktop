@@ -272,8 +272,57 @@ fn notes_command(root: &Path, args: &[String]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn engine_diagnostic() -> String {
+    use std::fmt::Write;
+
+    // Support and QA entry point: name the engine this exact CPU will launch,
+    // without starting it. Active resolution makes the same decision for real
+    // transcription, the resident decoder and speaker labels, so this output is
+    // the truth for those paths too.
+    let features = local_asr::CpuFeatures::detect();
+    let status = local_asr::active_engine_status(None);
+    let source = match &status.source {
+        local_asr::EngineSource::Bundled => "bundled",
+        local_asr::EngineSource::Managed { .. } => "managed",
+        local_asr::EngineSource::External => "external",
+    };
+    let mut output = String::new();
+    let _ = writeln!(output, "CPU instruction sets: {}", describe_features(features));
+    let _ = writeln!(output, "Active engine: {source}");
+    let _ = writeln!(
+        output,
+        "Engine version: {}",
+        status.identity.as_ref().map_or("unknown", |identity| identity.version.as_str())
+    );
+    let _ = writeln!(
+        output,
+        "Engine ID: {}",
+        status.identity.as_ref().map_or("unknown", |identity| identity.engine_id.as_str())
+    );
+    let _ = writeln!(
+        output,
+        "Source path: {}",
+        status.root.as_deref().map_or_else(|| "none".into(), display_path)
+    );
+    let _ = writeln!(
+        output,
+        "Executable: {}",
+        status.executable.as_deref().map_or_else(|| "none".into(), display_path)
+    );
+    match local_asr::active_engine() {
+        Some(choice) => {
+            let _ = writeln!(output, "Engine CPU tier: {}", choice.tier.label());
+        }
+        None => output.push_str("Engine CPU tier: none\n"),
+    }
+    output
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
-    let mut args = env::args().skip(1).collect::<Vec<_>>();
+    run_with_args(env::args().skip(1).collect())
+}
+
+fn run_with_args(mut args: Vec<String>) -> Result<(), Box<dyn Error>> {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!("{USAGE}");
         return Ok(());
@@ -301,6 +350,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     let data = AppData::open(&root)?;
     let root = data.root.as_path();
+    local_asr::engine::configure_managed_root(Some(&root.join("engines")));
     // Recovery and export stay available even if the preferences are damaged.
     match (command, rest) {
         ("list", []) => list(root)?,
@@ -321,21 +371,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         })?,
         ("export", [id, dest]) => recording::export_audio(root, id, Path::new(dest))?,
         ("discard", [id, confirm]) if confirm == "--confirm" => recording::discard(root, id)?,
-        ("engine", []) => {
-            // Support and QA entry point: name the engine this exact CPU will
-            // launch, without starting it. `bundled_executable` makes the same
-            // decision for real transcription, the resident decoder and speaker
-            // labels, so this output is the truth for those paths too.
-            let features = local_asr::CpuFeatures::detect();
-            println!("CPU instruction sets: {}", describe_features(features));
-            match local_asr::bundled_engine_choice() {
-                Some(choice) => {
-                    println!("Bundled engine: {}", display_path(&choice.executable));
-                    println!("Engine CPU tier: {}", choice.tier.label());
-                }
-                None => println!("Bundled engine: none beside this executable"),
-            }
-        }
+        ("engine", []) => print!("{}", engine_diagnostic()),
         ("configure", [binary, model]) => {
             let (binary, model) = (
                 Path::new(binary).canonicalize()?,
@@ -366,5 +402,91 @@ fn main() -> ExitCode {
             eprintln!("Utterlane: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::fs;
+
+    fn sha256(bytes: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        format!("{:x}", hasher.finalize())
+    }
+
+    #[test]
+    fn cli_engine_diagnostic_uses_the_configured_managed_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let engines = base.join("engines");
+        let crispasr_revision = "a".repeat(40);
+        let ggml_revision = "b".repeat(40);
+        let engine_id =
+            local_asr::engine::derive_engine_id(&crispasr_revision, &ggml_revision).unwrap();
+        let engine_root = engines.join(&engine_id);
+        fs::create_dir_all(engine_root.join("crispasr")).unwrap();
+        let rel = format!("crispasr/crispasr{}", std::env::consts::EXE_SUFFIX);
+        let data = b"managed-engine";
+        fs::write(engine_root.join(&rel), data).unwrap();
+        let identity = local_asr::engine::EngineIdentity {
+            schema: 1,
+            engine_id: engine_id.clone(),
+            version: "CrispASR 2.0".into(),
+            crispasr_revision,
+            ggml_revision,
+            platform: local_asr::engine::current_platform().into(),
+            min_app_version: "0.50.0".into(),
+            files: vec![local_asr::engine::EngineFile {
+                path: rel.clone(),
+                bytes: data.len() as u64,
+                sha256: sha256(data),
+                mode: None,
+            }],
+        };
+        fs::write(
+            engine_root.join("engine.json"),
+            serde_json::to_vec_pretty(&identity).unwrap(),
+        )
+        .unwrap();
+        let pointer = local_asr::engine::ActiveEnginePointer {
+            schema: 1,
+            engine_id: engine_id.clone(),
+            directory: engine_id.clone(),
+            manifest_digest: local_asr::engine::manifest_digest(&engine_root).unwrap(),
+            previous_directory: None,
+        };
+        fs::write(
+            engines.join("active.json"),
+            serde_json::to_vec_pretty(&pointer).unwrap(),
+        )
+        .unwrap();
+
+        run_with_args(vec![
+            "--data-dir".into(),
+            base.to_string_lossy().into_owned(),
+            "engine".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            local_asr::engine::configured_managed_root()
+                .map(|path| path.canonicalize().unwrap()),
+            Some(engines.canonicalize().unwrap())
+        );
+        let report = engine_diagnostic();
+        assert!(report.contains("Active engine: managed"), "{report}");
+        assert!(report.contains("Engine version: CrispASR 2.0"), "{report}");
+        assert!(report.contains(&format!("Engine ID: {engine_id}")), "{report}");
+        let expected_executable = engine_root.join(&rel);
+        assert_eq!(
+            Settings::default()
+                .speech_engine()
+                .map(|path| path.canonicalize().unwrap()),
+            Some(expected_executable.canonicalize().unwrap()),
+            "settings and transcription resolve the active managed engine"
+        );
+        local_asr::engine::configure_managed_root(None);
     }
 }

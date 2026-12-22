@@ -157,6 +157,7 @@ impl Motion {
             || state.estimate_deadline.is_some_and(|deadline| now >= deadline);
         let mut stripe_phase = 0.;
         if state.finishing
+            && state.progress_style == crate::progress::ProgressBarStyle::BarberPole
             && !stale
             && state
                 .fraction
@@ -281,6 +282,7 @@ impl App {
                 progress_title: finishing.map(|take| take.title().into()),
                 progress_reason: finishing.and_then(|take| take.reason().map(str::to_owned)),
                 replay: finishing.is_some_and(|take| take.replay()),
+                progress_style: self.prefs.progress_bar_style(),
                 fraction: finishing.and_then(|take| take.fraction_at(now)),
                 eta: finishing.and_then(|take| take.eta_seconds_at(now)),
                 estimate_unavailable: finishing.is_some_and(|take| take.estimate_unavailable_at(now)),

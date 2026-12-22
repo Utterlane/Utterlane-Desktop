@@ -357,6 +357,35 @@ where
     T: ToString + PartialEq + Clone + 'a,
     M: Clone + 'a,
 {
+    pick_list_with_id(None, options, selected, placeholder, on_select)
+}
+
+/// Same shared keyboard pick list with a stable name for dialog focus traversal and tests.
+pub(crate) fn named_keyboard_pick_list<'a, T, M>(
+    id: &'static str,
+    options: impl Borrow<[T]> + 'a,
+    selected: Option<T>,
+    placeholder: &str,
+    on_select: impl Fn(T) -> M + 'a,
+) -> Element<'a, M>
+where
+    T: ToString + PartialEq + Clone + 'a,
+    M: Clone + 'a,
+{
+    pick_list_with_id(Some(id.into()), options, selected, placeholder, on_select)
+}
+
+fn pick_list_with_id<'a, T, M>(
+    id: Option<iced::widget::Id>,
+    options: impl Borrow<[T]> + 'a,
+    selected: Option<T>,
+    placeholder: &str,
+    on_select: impl Fn(T) -> M + 'a,
+) -> Element<'a, M>
+where
+    T: ToString + PartialEq + Clone + 'a,
+    M: Clone + 'a,
+{
     let choices = options.borrow();
     let index = selected.as_ref().and_then(|current| choices.iter().position(|choice| choice == current));
     let previous = index.and_then(|index| index.checked_sub(1)).and_then(|index| choices.get(index));
@@ -368,7 +397,7 @@ where
     let picker = iced::widget::pick_list(options, selected, on_select)
         .width(Fill)
         .placeholder(placeholder);
-    Element::new(KeyButton { inner: picker.into(), action, ring: None, id: None })
+    Element::new(KeyButton { inner: picker.into(), action, ring: None, id })
 }
 
 pub(crate) fn keyboard_toggle<'a, M: Clone + 'a>(

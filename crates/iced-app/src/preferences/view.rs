@@ -1,5 +1,5 @@
 use super::*;
-use crate::workspace::{keyboard_pick_list, keyboard_toggle};
+use crate::workspace::{keyboard_pick_list, keyboard_toggle, named_keyboard_pick_list};
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Theme, color, font, gradient,
     widget::{
@@ -8,10 +8,11 @@ use iced::{
     },
 };
 use std::fmt;
-use utterlane_desktop::retention::RetentionWindow;
+use utterlane_desktop::retention::{AudioFormat, RetentionWindow};
 
-pub(super) const SECTIONS: [(Section, &str); 12] = [
+pub(super) const SECTIONS: [(Section, &str); 14] = [
     (Section::General, "General"),
+    (Section::Appearance, "Appearance"),
     (Section::Hotkeys, "Hotkeys"),
     (Section::Floating, "Floating controls"),
     (Section::Reminders, "Recording reminders"),
@@ -21,14 +22,17 @@ pub(super) const SECTIONS: [(Section, &str); 12] = [
     (Section::Audio, "Audio routes"),
     (Section::Engine, "Engine"),
     (Section::Storage, "Storage & privacy"),
+    (Section::Updates, "Updates"),
     (Section::About, "About"),
     (Section::Advanced, "Advanced"),
 ];
 
-type Pane<'a> = Element<'a, Message>;
+pub(crate) type Pane<'a> = Element<'a, Message>;
 pub(crate) const SETTINGS_FOCUS_SCOPE: &str = "settings-focus-scope";
 pub(crate) const SETTINGS_CLOSE_ID: &str = "settings-close";
 pub(crate) const SETTINGS_CONTENT_SCOPE: &str = "settings-content";
+pub(crate) const THEME_PICKER_ID: &str = "settings-theme";
+pub(crate) const PROGRESS_BAR_STYLE_PICKER_ID: &str = "settings-progress-bar-style";
 pub(crate) const DIAGNOSTICS_OPEN_ID: &str = "settings-diagnostics-open";
 pub(crate) const MODEL_CONFIRM_SCOPE: &str = "model-confirmation";
 pub(crate) const MODEL_CANCEL_ID: &str = "model-confirmation-cancel";
@@ -37,14 +41,14 @@ pub(crate) const LIVE_JOIN_MOBILE_TIMESTAMP_ID: &str = "live-join-mobile-timesta
 pub(super) const CORRECTION_HEARD: &str = "correction-heard";
 pub(super) const CORRECTION_WRITTEN: &str = "correction-written";
 
-pub(super) fn heading(label: &str, size: u16) -> Text<'_> {
+pub(crate) fn heading(label: &str, size: u16) -> Text<'_> {
     text(label).size(f32::from(size)).font(Font {
         weight: font::Weight::Semibold,
         ..Font::DEFAULT
     })
 }
 
-pub(super) fn hint<'a>(value: impl Into<std::borrow::Cow<'a, str>>) -> Pane<'a> {
+pub(crate) fn hint<'a>(value: impl Into<std::borrow::Cow<'a, str>>) -> Pane<'a> {
     text(value.into())
         .size(14)
         .style(|theme: &Theme| iced::widget::text::Style {
@@ -85,7 +89,7 @@ fn paper(theme: &Theme) -> container::Style {
         .background(pair(theme, Color::WHITE, color!(0x182438)))
 }
 
-pub(super) fn card<'a>(title: &'a str, content: Column<'a, Message>) -> Pane<'a> {
+pub(crate) fn card<'a>(title: &'a str, content: Column<'a, Message>) -> Pane<'a> {
     container(column![heading(title, 18), content.spacing(9)].spacing(10))
         .width(Fill)
         .padding(15)
@@ -99,7 +103,7 @@ pub(super) fn card<'a>(title: &'a str, content: Column<'a, Message>) -> Pane<'a>
         .into()
 }
 
-pub(super) fn action<'a>(label: &'a str, message: Message, enabled: bool) -> Pane<'a> {
+pub(crate) fn action<'a>(label: &'a str, message: Message, enabled: bool) -> Pane<'a> {
     let id = message.picker_invoker();
     let button = crate::workspace::standard_button_widget(label, crate::workspace::Look::Command, false);
     let action = enabled.then_some(message);
@@ -299,6 +303,11 @@ impl Preferences {
         if let Some(error) = &self.error {
             feedback = feedback.push(hint(format!("Not saved: {error}")));
         }
+        if self.section == Section::Updates
+            && let Some(notice) = self.update_notice.as_deref()
+        {
+            feedback = feedback.push(hint(notice.to_owned()));
+        }
         if self.service_sync_warning {
             feedback = feedback.push(hint("Preferences are published. Their survival after a power failure could not be confirmed."));
         }
@@ -334,6 +343,7 @@ impl Preferences {
         .spacing(12);
         body = body.push(match self.section {
             Section::General => self.general(),
+            Section::Appearance => self.appearance_page(),
             Section::Hotkeys => self.hotkeys(),
             Section::Floating => self.floating(),
             Section::Reminders => self.reminders_view(),
@@ -344,6 +354,7 @@ impl Preferences {
             Section::Engine => self.engine(),
             Section::Advanced => self.advanced(),
             Section::Storage => self.storage(),
+            Section::Updates => self.updates(),
             Section::About => self.about(),
         });
         let content = scrollable(body.padding(if compact { 10 } else { 20 }))
@@ -363,6 +374,10 @@ impl Preferences {
         } else {
             row![nav, pane].height(Fill).into()
         }
+    }
+
+    fn updates(&self) -> Pane<'_> {
+        crate::update_center_view::updates_section(self.update_view())
     }
 
     fn about(&self) -> Pane<'_> {
@@ -387,19 +402,16 @@ impl Preferences {
         ].spacing(12).into()
     }
 
-    fn general(&self) -> Pane<'_> {
-        let startup = keyboard_toggle(
-            self.system_startup.unwrap_or_default(),
-            "Start at system startup",
-            self.system_startup.is_some(),
-            Message::StartAtSystemStartup,
-        );
+    fn appearance_page(&self) -> Pane<'_> {
+        let style = self.progress_bar_style();
+        let selected_style = self.progress_bar_style_choice();
         column![
             card(
                 "Appearance",
                 column![
                     heading("Theme", 14),
-                    keyboard_pick_list(
+                    named_keyboard_pick_list(
+                        THEME_PICKER_ID,
                         [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark],
                         Some(self.ui_choice().appearance),
                         "",
@@ -408,6 +420,35 @@ impl Preferences {
                     hint("System follows your device’s light or dark appearance.")
                 ]
             ),
+            card(
+                "Progress bars",
+                column![
+                    heading("Progress bar style", 14),
+                    named_keyboard_pick_list(
+                        PROGRESS_BAR_STYLE_PICKER_ID,
+                        ProgressBarStyle::ALL,
+                        Some(selected_style),
+                        "",
+                        Message::ProgressBarStyle
+                    ),
+                    hint("Barber pole uses animated stripes and a gradient fill. Simplified uses one plain solid fill and no moving stripes."),
+                    hint(crate::progress::style_hint(style)),
+                    hint("Applies to floating controls (including native HUDs), the workspace, imports, Statistics and model downloads. Changes apply immediately.")
+                ]
+            ),
+        ]
+        .spacing(12)
+        .into()
+    }
+
+    fn general(&self) -> Pane<'_> {
+        let startup = keyboard_toggle(
+            self.system_startup.unwrap_or_default(),
+            "Start at system startup",
+            self.system_startup.is_some(),
+            Message::StartAtSystemStartup,
+        );
+        column![
             card(
                 "Startup",
                 column![
@@ -816,7 +857,22 @@ impl Preferences {
             Some(TransferStage::Preparing) => "Preparing local model setup…",
             Some(TransferStage::Transferring) => {
                 if let Some((bytes, total)) = self.model_bytes {
-                    return hint(format!("Transferring model · {} of {}", model_size(bytes), model_size(total)));
+                    let mut status = column![hint(format!(
+                        "Transferring model · {} of {}",
+                        model_size(bytes),
+                        model_size(total)
+                    ))]
+                    .spacing(4);
+                    if total > 0 {
+                        status = status.push(crate::progress::bar::<Message>(
+                            self.progress_bar_style(),
+                            Some(bytes as f64 / total as f64),
+                            6.,
+                            false,
+                            bytes < total,
+                        ));
+                    }
+                    return status.into();
                 }
                 "Transferring model…"
             }
@@ -865,13 +921,47 @@ impl Preferences {
             }
             Some(true) => "An engine and speech model are selected. The decoder loads when needed.",
         };
-        let path = self
-            .engine
-            .as_deref()
-            .map(|p| format!("External · {}", p.display()))
-            .unwrap_or_else(|| {
-                if self.bundled_engine { "Utterlane’s bundled CrispASR" } else { "No engine available" }.into()
-            });
+        let path = if let Some(path) = &self.engine {
+            format!("External · {}", path.display())
+        } else {
+            match self.engine_summary.as_ref().map(EngineSummary::source) {
+                Some(local_asr::engine::EngineSource::Managed { .. }) => {
+                    let version = self
+                        .engine_summary
+                        .as_ref()
+                        .and_then(EngineSummary::version)
+                        .unwrap_or("Version unavailable");
+                    match self
+                        .engine_summary
+                        .as_ref()
+                        .and_then(|summary| summary.status.root.as_ref())
+                    {
+                        Some(root) => format!("Installed separately · {version} · {}", root.display()),
+                        None => format!("Installed separately · {version}"),
+                    }
+                }
+                Some(local_asr::engine::EngineSource::External) => self
+                    .engine_summary
+                    .as_ref()
+                    .and_then(|summary| summary.status.executable.as_deref())
+                    .map(|path| format!("External · {}", path.display()))
+                    .unwrap_or_else(|| "External engine".into()),
+                Some(local_asr::engine::EngineSource::Bundled) if self.bundled_engine => {
+                    "Utterlane’s bundled CrispASR".into()
+                }
+                _ if self.bundled_engine => "Utterlane’s bundled CrispASR".into(),
+                _ => "No engine available".into(),
+            }
+        };
+        let managed_active = matches!(
+            self.engine_summary.as_ref().map(EngineSummary::source),
+            Some(local_asr::engine::EngineSource::Managed { .. })
+        );
+        let bundled_action_enabled = self.model_controls_enabled()
+            && self.bundled_engine
+            && (self.engine.is_some()
+                || managed_active
+                || self.managed_engine_present);
         card(
             "Local CrispASR engine",
             column![
@@ -883,7 +973,7 @@ impl Preferences {
                 row![
                     action("Choose external CrispASR…", Message::PickEngine, self.model_controls_enabled()),
                     action("Use Utterlane’s CrispASR", Message::UseBundledEngine,
-                         self.model_controls_enabled() && self.bundled_engine && self.engine.is_some()
+                         bundled_action_enabled
                     ),
                 ].spacing(8).wrap(),
                 hint("Changing engines keeps the selected speech model. Only choose an executable you trust."),
@@ -1052,22 +1142,38 @@ impl Preferences {
         let summarize = |window: Option<RetentionWindow>| {
             window.map_or_else(|| "Off".into(), |w| WindowChoice(w).to_string())
         };
+        let effective_audio_format = if saved.audio_format == AudioFormat::M4aAacLc
+            && !editor.can_compress
+        {
+            AudioFormat::Wav
+        } else {
+            saved.audio_format
+        };
         let audio_description = saved.audio.map_or_else(
             || "Off".into(),
-            |window| format!("{} · {}", WindowChoice(window), saved.audio_format.extension().to_ascii_uppercase()),
+            |window| {
+                format!(
+                    "{} · {}",
+                    WindowChoice(window),
+                    effective_audio_format.extension().to_ascii_uppercase()
+                )
+            },
         );
-        let edit_compression = writable && editor.audio && (editor.can_compress || editor.compress);
+        let compress_shown = editor.effective_compress();
+        let edit_compression = editor.compression_editable(writable);
         column![
             card("History retention", column![
                 hint(format!("Saved policy · Text: {} · Audio: {audio_description}", summarize(saved.text))),
                 history_asset("Keep transcripts in History", editor.text, editor.text_window, writable, RetentionMessage::Text, RetentionMessage::TextWindow),
                 history_asset("Keep audio from live recordings", editor.audio, editor.audio_window, writable, RetentionMessage::Audio, RetentionMessage::AudioWindow),
                 keyboard_toggle(
-                    editor.compress, "Compress retained live audio (M4A / AAC-LC)", edit_compression,
+                    compress_shown, "Compress retained live audio (M4A / AAC-LC)", edit_compression,
                     |on| Message::Retention(RetentionMessage::Compress(on)),
                 ),
                 hint(if editor.can_compress {
                     "New recordings only. The audio retention window starts at Stop. Capture uses lossless WAV, which History keeps if compression fails."
+                } else if editor.compress {
+                    "M4A unavailable in this installation. New recordings use WAV; your stored compression choice is kept."
                 } else {
                     "M4A unavailable in this installation. New recordings use WAV."
                 }),
@@ -1104,6 +1210,7 @@ fn glyph(section: Section) -> iced::widget::Svg<'static> {
     static HANDLES: std::sync::LazyLock<[svg::Handle; SECTIONS.len()]> = std::sync::LazyLock::new(|| {
         SECTIONS.map(|(section, _)| svg::Handle::from_memory(match section {
             Section::General => source!("settings"),
+            Section::Appearance => paths!(r#"<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16m0-16v16"/>"#),
             Section::Hotkeys => paths!(r#"<rect x="2" y="6" width="20" height="13" rx="2"/><path d="M5 10h1m3 0h1m3 0h1m3 0h1M6 14h1m3 0h7"/>"#),
             Section::Floating => source!("overlay"),
             Section::Reminders => paths!(r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#),
@@ -1114,6 +1221,7 @@ fn glyph(section: Section) -> iced::widget::Svg<'static> {
             Section::Engine => source!("monitor"),
             Section::Advanced => paths!(r#"<path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2" fill="white"/><circle cx="16" cy="12" r="2" fill="white"/><circle cx="10" cy="18" r="2" fill="white"/>"#),
             Section::Storage => source!("shield"),
+            Section::Updates => paths!(r#"<path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v4h-4"/>"#),
             Section::About => paths!(r#"<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>"#),
         }))
     });

@@ -558,6 +558,16 @@ fn decode_snapshot(value: &Variant<'_>) -> io::Result<Snapshot> {
         progress_title: optional_text(c"progressTitle")?,
         progress_reason: optional_text(c"progressReason")?,
         replay: field(c"replay").ok().map(|value| wire::boolean(&value)).transpose()?.unwrap_or(false),
+        progress_style: match field(c"progressStyle")
+            .ok()
+            .map(|value| string(&value, 16))
+            .transpose()?
+        {
+            None => crate::ProgressBarStyle::BarberPole,
+            Some("barber_pole") => crate::ProgressBarStyle::BarberPole,
+            Some("simplified") => crate::ProgressBarStyle::Simplified,
+            Some(_) => return Err(bad()),
+        },
         fraction: field(c"fraction")
             .ok()
             .map(|value| unit(&value))
@@ -618,6 +628,7 @@ mod tests {
             progress_title: Some("Reprocessing audio".into()),
             progress_reason: Some("Reprocessing audio: live segments could not be joined reliably.".into()),
             replay: true,
+            progress_style: crate::ProgressBarStyle::Simplified,
             fraction: Some(0.0),
             eta: Some(11),
             keyboard_wanted: true,

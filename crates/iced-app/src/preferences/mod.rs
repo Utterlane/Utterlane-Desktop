@@ -8,11 +8,11 @@ mod routes;
 mod storage;
 #[cfg(test)]
 mod tests;
-mod view;
+pub(crate) mod view;
 pub(crate) use view::{
     DIAGNOSTICS_OPEN_ID, LIVE_JOIN_BOUNDARY_SAFE_ID, LIVE_JOIN_MOBILE_TIMESTAMP_ID,
-    MODEL_CANCEL_ID, MODEL_CONFIRM_SCOPE, SETTINGS_CLOSE_ID, SETTINGS_CONTENT_SCOPE,
-    SETTINGS_FOCUS_SCOPE, catalog_control_id,
+    MODEL_CANCEL_ID, MODEL_CONFIRM_SCOPE, PROGRESS_BAR_STYLE_PICKER_ID, SETTINGS_CLOSE_ID,
+    SETTINGS_CONTENT_SCOPE, SETTINGS_FOCUS_SCOPE, THEME_PICKER_ID, catalog_control_id,
 };
 
 pub use diagnostics::{DiagnosticFailure, TransferStage};
@@ -27,8 +27,9 @@ use std::{
     path::{Path, PathBuf},
 };
 pub use storage::ThemeChoice;
+pub(crate) use crate::progress::ProgressBarStyle;
 use storage::UiSettings;
-use utterlane_controller::service::{Request, Update};
+use utterlane_controller::service::{EngineSummary, Request, Update};
 use utterlane_desktop::{
     notes::{Destination, NotesPreferences},
     vocabulary::Vocabulary,
@@ -38,6 +39,7 @@ use utterlane_desktop::{
 pub enum Section {
     #[default]
     General,
+    Appearance,
     Hotkeys,
     Floating,
     Reminders,
@@ -46,9 +48,10 @@ pub enum Section {
     Vocabulary,
     Audio,
     Engine,
-    Advanced,
     Storage,
+    Updates,
     About,
+    Advanced,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -85,6 +88,7 @@ pub enum Message {
     CopyDiagnostics,
     ExportDiagnostics,
     Theme(ThemeChoice),
+    ProgressBarStyle(ProgressBarStyle),
     HudScale(u16),
     CollapseHud(bool),
     OpenHudAtLaunch(bool),
@@ -135,6 +139,7 @@ pub enum Message {
     CancelCorrection,
     SaveCorrection,
     RemoveCorrection(String),
+    Update(crate::update_center::UpdateUserAction),
 }
 
 impl Message {
@@ -183,6 +188,7 @@ pub enum Effect {
     Rebind(Shortcut, Chord),
     PickNotebook,
     PickFolder,
+    Update(crate::update_center::UpdateUserAction),
 }
 
 /// Display metadata and a stable ID from the host's pinned local model catalog or one persisted Hugging Face catalog. The transfer layer resolves the ID; a view never supplies its own URL or destination.
@@ -257,6 +263,9 @@ pub struct Preferences {
     engine: Option<PathBuf>,
     bundled_engine: bool,
     bundled_resident: bool,
+    engine_summary: Option<EngineSummary>,
+    managed_engine_present: bool,
+    engine_request_id: u64,
     model: Option<PathBuf>,
     speech_pair_checked: bool,
     microphone: Option<String>,
@@ -300,14 +309,21 @@ pub struct Preferences {
     pending_custom_removal: Option<String>,
     notice: String,
     error: Option<String>,
+    update_notice: Option<String>,
+    update_view: crate::update_center::UpdateView,
 }
 
 impl Preferences {
     pub fn load(root: &Path) -> io::Result<Self> {
+        let engine = local_asr::engine::active_engine_status(None);
+        let managed_engine_present =
+            matches!(engine.source, local_asr::engine::EngineSource::Managed { .. });
         Ok(Self {
             saved: UiSettings::read(root)?,
             bundled_engine: local_asr::bundled_executable().is_some(),
             bundled_resident: local_asr::resident::available(),
+            engine_summary: Some(EngineSummary { status: engine }),
+            managed_engine_present,
             ..Self::default()
         })
     }
@@ -322,6 +338,23 @@ impl Preferences {
 
     pub fn hud_scale(&self) -> f32 {
         f32::from(self.saved.unwrap_or_default().hud_percent) / 100.0
+    }
+
+    pub fn progress_bar_style(&self) -> ProgressBarStyle {
+        self.saved.unwrap_or_default().progress_bar_style
+    }
+
+    /// The selector may preview an unsaved draft; applied rendering always uses the saved style.
+    pub(crate) fn progress_bar_style_choice(&self) -> ProgressBarStyle {
+        self.ui_choice().progress_bar_style
+    }
+
+    pub(crate) fn transfer_progress(&self) -> Option<(u64, u64)> {
+        if self.model_stage == Some(TransferStage::Transferring) {
+            self.model_bytes.filter(|(_, total)| *total > 0)
+        } else {
+            None
+        }
     }
 
     pub fn next_hud_scale(&self, increase: bool) -> Option<u16> {
@@ -386,6 +419,26 @@ impl Preferences {
 
     pub fn hourly_reminders(&self) -> bool {
         self.saved.unwrap_or_default().hourly_reminders
+    }
+
+    pub fn automatic_update_checks(&self) -> bool {
+        self.saved.unwrap_or_default().automatic_update_checks
+    }
+
+    pub fn native_update_notifications(&self) -> bool {
+        self.saved.unwrap_or_default().native_update_notifications
+    }
+
+    pub fn set_update_view(&mut self, view: crate::update_center::UpdateView) {
+        self.update_view = view;
+    }
+
+    pub fn update_view(&self) -> &crate::update_center::UpdateView {
+        &self.update_view
+    }
+
+    pub fn set_update_notice(&mut self, notice: Option<String>) {
+        self.update_notice = notice;
     }
 
     pub fn set_model_catalog(&mut self, catalog: Vec<CatalogEntry>) {
@@ -543,9 +596,27 @@ impl Preferences {
     }
 
     pub fn has_speech_engine(&self) -> bool {
-        self.engine
-            .as_deref()
-            .map_or(self.bundled_engine, Path::is_file)
+        if let Some(engine) = self.engine.as_deref() {
+            return engine.is_file();
+        }
+        match self.engine_summary.as_ref().map(EngineSummary::source) {
+            Some(local_asr::engine::EngineSource::Managed { .. }) => true,
+            Some(local_asr::engine::EngineSource::Bundled) => self.bundled_engine,
+            Some(local_asr::engine::EngineSource::External) => self
+                .engine_summary
+                .as_ref()
+                .and_then(|summary| summary.status.executable.as_deref())
+                .is_some_and(Path::is_file),
+            None => self.bundled_engine,
+        }
+    }
+
+    pub(crate) fn managed_engine_present(&self) -> bool {
+        self.managed_engine_present
+            || matches!(
+                self.engine_summary.as_ref().map(EngineSummary::source),
+                Some(local_asr::engine::EngineSource::Managed { .. })
+            )
     }
 
     /// Pass only a speaker selection confirmed by the controller, never a picker result or an in-flight download.
@@ -653,6 +724,15 @@ impl Preferences {
             Update::ArchiveCapability(ready) => self.retention.can_compress = *ready,
             Update::SettingsSyncWarning(warning) => self.service_sync_warning = *warning,
             Update::SpeechPairChecked(checked) => self.speech_pair_checked = *checked,
+            Update::EngineSummary(summary) => {
+                self.engine_summary = Some(summary.clone());
+                self.managed_engine_present =
+                    matches!(summary.source(), local_asr::engine::EngineSource::Managed { .. })
+                        || matches!(
+                            local_asr::engine::active_engine_status(None).source,
+                            local_asr::engine::EngineSource::Managed { .. }
+                        );
+            }
             // An unreadable settings file makes the service publish fallback defaults. They do not establish the user's saved consent.
             Update::RetentionPolicy(policy) if self.writable == Some(true) => {
                 self.retention.observe(*policy)
@@ -771,6 +851,7 @@ impl Preferences {
 
     fn apply(&mut self, msg: Message, root: &Path) -> io::Result<Effect> {
         match msg {
+            Message::Update(action) => return self.update_action(action, root),
             Message::Reminder(action) => return self.reminder_action(action, root),
             Message::ReviewDiagnostics => {
                 if self.section == Section::Engine {
@@ -854,6 +935,11 @@ impl Preferences {
                 next.appearance = theme;
                 return self.save_ui(next, root);
             }
+            Message::ProgressBarStyle(style) => {
+                let mut next = self.ui_choice();
+                next.progress_bar_style = style;
+                return self.save_ui(next, root);
+            }
             Message::CollapseHud(enabled) => {
                 let mut next = self.ui_choice();
                 next.collapse_hud = enabled;
@@ -934,6 +1020,12 @@ impl Preferences {
             Message::UseBundledEngine => {
                 self.require_write()?;
                 if !self.model_selection_busy() {
+                    if self.managed_engine_present() {
+                        self.engine_request_id = self.engine_request_id.wrapping_add(1);
+                        return Ok(Effect::Request(Request::UseBundledEngine {
+                            request_id: self.engine_request_id,
+                        }));
+                    }
                     return Ok(Effect::Request(Request::SelectEngine(None)));
                 }
             }
@@ -1183,6 +1275,43 @@ impl Preferences {
             }
         }
         Ok(Effect::None)
+    }
+
+    fn update_action(
+        &mut self,
+        action: crate::update_center::UpdateUserAction,
+        root: &Path,
+    ) -> io::Result<Effect> {
+        use crate::update_center::UpdateUserAction;
+        let change: Option<fn(&mut UiSettings, bool)> = match action {
+            UpdateUserAction::SetAutomaticChecks(_) => {
+                Some(|settings, enabled| settings.automatic_update_checks = enabled)
+            }
+            UpdateUserAction::SetNativeNotifications(_) => {
+                Some(|settings, enabled| settings.native_update_notifications = enabled)
+            }
+            _ => None,
+        };
+        let enabled = match action {
+            UpdateUserAction::SetAutomaticChecks(enabled)
+            | UpdateUserAction::SetNativeNotifications(enabled) => Some(enabled),
+            _ => None,
+        };
+        if let (Some(change), Some(enabled)) = (change, enabled) {
+            if self.ui_draft.is_some() {
+                return Err(io::Error::other(
+                    "Retry or revert the unsaved preference before changing update settings.",
+                ));
+            }
+            let mut settings = self.saved.unwrap_or_default();
+            change(&mut settings, enabled);
+            if Some(settings) != self.saved {
+                let warning = settings.save(root, self.saved)?;
+                self.saved = Some(settings);
+                self.report_sync_warning(warning);
+            }
+        }
+        Ok(Effect::Update(action))
     }
 
     fn has_correction_draft(&self) -> bool {

@@ -2,6 +2,61 @@ use super::*;
 use std::fs;
 use tempfile::tempdir;
 
+fn render_onboarding_guide(preferences: &Preferences) -> (Vec<String>, Vec<u8>) {
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::{Layout, layout, mouse, renderer, widget::Tree};
+
+    let mut state = crate::workspace::ViewState {
+        page: crate::workspace::Page::Guide,
+        width: 1200.,
+        ..Default::default()
+    };
+    state.guide.go_to(2);
+    let words = crate::surfaces::surface_words(
+        crate::workspace::page_with_preferences(&state, Some(preferences), false)
+            .map(crate::app::Message::Workspace),
+    );
+    let mut element = crate::workspace::page_with_preferences(&state, Some(preferences), false)
+        .map(crate::app::Message::Workspace);
+    let size = iced::Size::new(1200., 900.);
+    let mut renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(15.));
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, size),
+    );
+    let theme = crate::workspace::theme(false);
+    element.as_widget().draw(
+        &tree,
+        &mut renderer,
+        &theme,
+        &renderer::Style { text_color: theme.palette().text },
+        Layout::new(&node),
+        mouse::Cursor::Unavailable,
+        &iced::Rectangle::with_size(size),
+    );
+    let pixels = renderer.screenshot(iced::Size::new(1200, 900), 1., iced::Color::WHITE);
+    (words, pixels)
+}
+
+fn prepare_onboarding_transfer(preferences: &mut Preferences, root: &std::path::Path) {
+    preferences.observe(&options(true, &[]));
+    preferences.set_model_catalog(crate::models::catalog(root).unwrap());
+    assert!(!preferences.model_cards().is_empty(), "fixture needs a model card");
+    preferences.record_transfer(TransferStage::Preparing);
+    preferences.record_model_progress(crate::models::Progress::Transferring { bytes: 4, total: 4 });
+}
+
+fn differing_pixels(first: &[u8], second: &[u8]) -> usize {
+    assert_eq!(first.len(), second.len());
+    first
+        .chunks_exact(4)
+        .zip(second.chunks_exact(4))
+        .filter(|(left, right)| left != right)
+        .count()
+}
+
 #[test]
 fn diagnostics_report_excludes_private_event_payloads_and_keeps_the_reviewed_snapshot() {
     let mut prefs = Preferences::default();
@@ -279,6 +334,102 @@ fn synthetic_catalog_family_flows_to_settings_and_guide_without_a_second_list() 
         );
         assert!(words.iter().any(|word| word.contains("RAM not measured")));
     }
+}
+
+#[test]
+fn managed_engine_source_uses_actual_source_and_clears_pointer_with_use_bundled_engine() {
+    use utterlane_controller::service::{EngineSummary, Update};
+
+    let root = Path::new(".");
+    let mut prefs = Preferences::default();
+    prefs.bundled_engine = true;
+    prefs.observe(&options(true, &[]));
+    prefs.observe(&Update::EngineSummary(EngineSummary {
+        status: local_asr::engine::ActiveEngineStatus {
+            source: local_asr::engine::EngineSource::Managed {
+                engine_id: "engine-managed".into(),
+            },
+            identity: Some(local_asr::engine::EngineIdentity {
+                schema: 1,
+                engine_id: "engine-managed".into(),
+                version: "CrispASR 2.0".into(),
+                crispasr_revision: "a".repeat(40),
+                ggml_revision: "b".repeat(40),
+                platform: local_asr::engine::current_platform().into(),
+                min_app_version: "0.50.0".into(),
+                files: Vec::new(),
+            }),
+            root: Some(PathBuf::from("C:/Data/engines/engine-managed")),
+            executable: Some(PathBuf::from("C:/Data/engines/engine-managed/crispasr/crispasr.exe")),
+        },
+    }));
+    prefs.show(Section::Engine);
+    let words = crate::surfaces::surface_words(
+        prefs.view().map(crate::app::Message::Preferences),
+    );
+    assert!(
+        words.iter().any(|word| word.contains("Installed separately")),
+        "managed engine source must be labeled as installed separately: {words:?}"
+    );
+    assert!(
+        words.iter().any(|word| word.contains("CrispASR 2.0")),
+        "managed engine version must remain visible: {words:?}"
+    );
+    assert!(
+        !words.iter().any(|word| word == "Utterlane’s bundled CrispASR"),
+        "managed engine must not be mislabeled as the packaged engine: {words:?}"
+    );
+    assert!(
+        matches!(
+            prefs.update(Message::UseBundledEngine, root),
+            Ok(Effect::Request(Request::UseBundledEngine { request_id: 1 }))
+        ),
+        "active managed engine must clear the managed pointer through UseBundledEngine"
+    );
+}
+
+#[test]
+fn external_engine_with_managed_pointer_bundled_action_still_clears_pointer() {
+    use utterlane_controller::service::{EngineSummary, Update};
+
+    let root = Path::new(".");
+    let external = PathBuf::from("C:/External/crispasr.exe");
+    let mut prefs = Preferences::default();
+    prefs.bundled_engine = true;
+    let mut external_options = options(true, &[]);
+    if let Update::Options { engine, .. } = &mut external_options {
+        *engine = Some(external.clone());
+    }
+    prefs.observe(&external_options);
+    prefs.observe(&Update::EngineSummary(EngineSummary {
+        status: local_asr::engine::ActiveEngineStatus {
+            source: local_asr::engine::EngineSource::External,
+            identity: None,
+            root: Some(external.parent().unwrap().to_path_buf()),
+            executable: Some(external.clone()),
+        },
+    }));
+    // A managed engine directory remains installed behind the external selection.
+    prefs.managed_engine_present = true;
+    prefs.show(Section::Engine);
+    let words = crate::surfaces::surface_words(
+        prefs.view().map(crate::app::Message::Preferences),
+    );
+    assert!(
+        words.iter().any(|word| word.starts_with("External ·")),
+        "external engine selection must be labeled external: {words:?}"
+    );
+    assert!(
+        !words.iter().any(|word| word == "Utterlane’s bundled CrispASR"),
+        "external engine must not be mislabeled as the packaged engine: {words:?}"
+    );
+    assert!(
+        matches!(
+            prefs.update(Message::UseBundledEngine, root),
+            Ok(Effect::Request(Request::UseBundledEngine { request_id: 1 }))
+        ),
+        "bundled action with an installed managed pointer must route through pointer clearing"
+    );
 }
 
 #[test]
@@ -905,6 +1056,61 @@ fn model_setup_blocks_new_choices_until_the_controller_replies() {
 }
 
 #[test]
+fn updates_section_is_before_about_advanced_stays_last_and_preferences_default_true() {
+    let labels: Vec<_> = crate::preferences::view::SECTIONS.iter().map(|(_, label)| *label).collect();
+    assert_eq!(&labels[labels.len()-3..], ["Updates", "About", "Advanced"]);
+    assert_eq!(&labels[labels.len()-4..labels.len()-3], ["Storage & privacy"]);
+    let prefs = Preferences::default();
+    assert!(prefs.automatic_update_checks() && prefs.native_update_notifications());
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("ui-preferences.json"), r#"{"appearance":"system","hud_percent":100}"#).unwrap();
+    let prefs = Preferences::load(root.path()).unwrap();
+    assert!(prefs.automatic_update_checks() && prefs.native_update_notifications());
+    let mut prefs = Preferences::load(root.path()).unwrap();
+    let action = crate::update_center::UpdateUserAction::SetAutomaticChecks(false);
+    assert!(matches!(
+        prefs
+            .update(Message::Update(action.clone()), root.path())
+            .unwrap(),
+        Effect::Update(crate::update_center::UpdateUserAction::SetAutomaticChecks(false))
+    ));
+    let reloaded = Preferences::load(root.path()).unwrap();
+    assert!(!reloaded.automatic_update_checks() && reloaded.native_update_notifications());
+    let mut prefs = reloaded;
+    prefs
+        .update(
+            Message::Update(crate::update_center::UpdateUserAction::SetNativeNotifications(false)),
+            root.path(),
+        )
+        .unwrap();
+    let reloaded = Preferences::load(root.path()).unwrap();
+    assert!(!reloaded.automatic_update_checks() && !reloaded.native_update_notifications());
+    let before = (reloaded.automatic_update_checks(), reloaded.native_update_notifications());
+    let mut prefs = reloaded;
+    let check = crate::update_center::UpdateUserAction::CheckNow;
+    assert!(matches!(
+        prefs.update(Message::Update(check.clone()), root.path()).unwrap(),
+        Effect::Update(crate::update_center::UpdateUserAction::CheckNow)
+    ));
+    assert_eq!((prefs.automatic_update_checks(), prefs.native_update_notifications()), before);
+    prefs.show(Section::Updates);
+    prefs.set_update_notice(Some("Could not reach GitHub Releases to check for updates.".into()));
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    assert!(words.iter().any(|word| word == "Could not reach GitHub Releases to check for updates."));
+    prefs.set_update_notice(None);
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    assert!(!words.iter().any(|word| word == "Could not reach GitHub Releases to check for updates."));
+    prefs.ui_draft = Some(super::storage::UiSettings::default());
+    assert!(prefs
+        .update(
+            Message::Update(crate::update_center::UpdateUserAction::SetAutomaticChecks(true)),
+            root.path(),
+        )
+        .is_err());
+    assert_eq!((prefs.automatic_update_checks(), prefs.native_update_notifications()), before);
+}
+
+#[test]
 fn settings_lists_about_in_its_navigation() {
     let prefs = Preferences::default();
     let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
@@ -995,4 +1201,363 @@ fn retention_form_waits_for_confirmed_consent_and_emits_only_one_policy_request(
     assert_eq!(prefs.retention.audio_window, SixHours);
     assert_eq!(fs::read(source).unwrap(), b"fixture original");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn progress_bar_style_defaults_to_barber_pole_and_loads_from_legacy_ui_preferences() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    assert_eq!(ProgressBarStyle::default(), ProgressBarStyle::BarberPole);
+    assert_eq!(ProgressBarStyle::BarberPole.to_string(), "Barber pole");
+    assert_eq!(ProgressBarStyle::Simplified.to_string(), "Simplified");
+    assert_eq!(
+        Preferences::load(root).unwrap().progress_bar_style(),
+        ProgressBarStyle::BarberPole
+    );
+    fs::write(
+        root.join(storage::FILE),
+        br#"{"appearance":"dark","hud_percent":120}"#,
+    )
+    .unwrap();
+    let legacy = Preferences::load(root).unwrap();
+    assert_eq!(legacy.appearance(), Some(true));
+    assert_eq!(legacy.hud_scale(), 1.2);
+    assert_eq!(legacy.progress_bar_style(), ProgressBarStyle::BarberPole);
+}
+
+#[test]
+fn progress_bar_style_persists_immediately_without_touching_other_preferences() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let service = root.join("settings.json");
+    fs::write(&service, b"service owns this file").unwrap();
+    let mut prefs = Preferences::load(root).unwrap();
+    prefs.update(Message::Theme(ThemeChoice::Dark), root).unwrap();
+    prefs.update(Message::HudScale(175), root).unwrap();
+    prefs.update(Message::CollapseHud(false), root).unwrap();
+    assert!(matches!(
+        prefs
+            .update(
+                Message::ProgressBarStyle(ProgressBarStyle::Simplified),
+                root
+            )
+            .unwrap(),
+        Effect::None
+    ));
+    let reopened = Preferences::load(root).unwrap();
+    assert_eq!(reopened.progress_bar_style(), ProgressBarStyle::Simplified);
+    assert_eq!(reopened.appearance(), Some(true));
+    assert_eq!(reopened.hud_scale(), 1.75);
+    assert!(!reopened.collapse_hud());
+    assert_eq!(fs::read(&service).unwrap(), b"service owns this file");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join(storage::FILE)).unwrap()).unwrap();
+    assert_eq!(saved["progress_bar_style"], "simplified");
+
+    prefs.update(Message::Theme(ThemeChoice::Light), root).unwrap();
+    let reopened = Preferences::load(root).unwrap();
+    assert_eq!(reopened.appearance(), Some(false));
+    assert_eq!(reopened.progress_bar_style(), ProgressBarStyle::Simplified);
+
+    let mut stale = Preferences::load(root).unwrap();
+    let mut current = Preferences::load(root).unwrap();
+    current
+        .update(
+            Message::ProgressBarStyle(ProgressBarStyle::BarberPole),
+            root,
+        )
+        .unwrap();
+    assert!(stale.update(Message::Theme(ThemeChoice::Dark), root).is_err());
+    assert_eq!(
+        Preferences::load(root).unwrap().progress_bar_style(),
+        ProgressBarStyle::BarberPole
+    );
+}
+
+#[test]
+fn appearance_section_owns_theme_and_progress_bar_style_selectors() {
+    let labels: Vec<&str> = super::view::SECTIONS.iter().map(|(_, label)| *label).collect();
+    assert_eq!(labels.first(), Some(&"General"));
+    assert_eq!(labels.iter().filter(|label| **label == "Appearance").count(), 1);
+    assert_eq!(labels.last(), Some(&"Advanced"));
+
+    let mut prefs = Preferences::default();
+    prefs.observe(&options(true, &[]));
+    prefs.show(Section::General);
+    let general = crate::surfaces::surface_words(
+        prefs.view().map(crate::app::Message::Preferences),
+    );
+    assert!(
+        general
+            .iter()
+            .all(|word| word != "Theme" && word != "Barber pole" && word != "Simplified"),
+        "the theme selector moved out of General: {general:?}"
+    );
+    assert!(general.iter().any(|word| word == "Startup"), "{general:?}");
+    assert!(general.iter().any(|word| word == "Live transcription"), "{general:?}");
+
+    prefs.show(Section::Appearance);
+    let appearance = crate::surfaces::surface_words(
+        prefs.view().map(crate::app::Message::Preferences),
+    );
+    for expected in [
+        "Appearance",
+        "Theme",
+        "Progress bars",
+        "Progress bar style",
+    ] {
+        assert!(
+            appearance.iter().any(|word| word == expected),
+            "missing {expected}: {appearance:?}"
+        );
+    }
+    assert!(
+        appearance.iter().any(|word| word.contains("System follows your device")),
+        "{appearance:?}"
+    );
+    assert!(
+        appearance.iter().any(|word| word.contains("Simplified uses one plain solid fill")),
+        "{appearance:?}"
+    );
+    assert!(
+        appearance.iter().any(|word| word.contains("Barber pole uses animated stripes")),
+        "{appearance:?}"
+    );
+
+    let dir = tempdir().unwrap();
+    prefs.update(Message::Theme(ThemeChoice::Dark), dir.path()).unwrap();
+    assert_eq!(Preferences::load(dir.path()).unwrap().appearance(), Some(true));
+    assert_eq!(prefs.progress_bar_style(), ProgressBarStyle::BarberPole);
+}
+
+#[test]
+fn settings_and_onboarding_render_model_transfer_progress_with_the_shared_bar() {
+    let dir = tempdir().unwrap();
+    let mut prefs = Preferences::default();
+    prefs.observe(&options(true, &[]));
+    prefs.set_model_catalog(crate::models::catalog(dir.path()).unwrap());
+    assert!(!prefs.model_cards().is_empty(), "fixture needs a model card");
+    prefs.record_transfer(TransferStage::Preparing);
+    assert_eq!(prefs.transfer_progress(), None);
+    prefs.record_model_progress(crate::models::Progress::Transferring { bytes: 4, total: 4 });
+    assert_eq!(prefs.transfer_progress(), Some((4, 4)));
+
+    prefs.show(Section::Models);
+    let settings = crate::surfaces::surface_words(
+        prefs.view().map(crate::app::Message::Preferences),
+    );
+    assert!(
+        settings
+            .iter()
+            .any(|word| word.starts_with("Transferring model · ")),
+        "{settings:?}"
+    );
+
+    let mut screenshots = Vec::new();
+    for style in ProgressBarStyle::ALL {
+        let _ = prefs.update(Message::ProgressBarStyle(style), dir.path()).unwrap();
+        assert_eq!(prefs.progress_bar_style(), style);
+        let (words, pixels) = render_onboarding_guide(&prefs);
+        assert!(
+            words.iter().any(|word| word == "Moondream Parakeet Ultra"),
+            "{words:?}"
+        );
+        screenshots.push(pixels);
+    }
+    let differing = differing_pixels(&screenshots[0], &screenshots[1]);
+    assert!(
+        differing >= 20,
+        "the onboarding transfer bar must visibly change between styles, got {differing} differing pixels"
+    );
+    prefs.record_model_progress(crate::models::Progress::Verifying);
+    assert_eq!(prefs.transfer_progress(), None);
+}
+
+#[test]
+fn failed_progress_style_save_keeps_applied_style_on_previous_saved_value() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut prefs = Preferences::load(root).unwrap();
+    prefs.update(Message::Theme(ThemeChoice::Dark), root).unwrap();
+    let mut saved_barber = Preferences::load(root).unwrap();
+    let mut stale = Preferences::load(root).unwrap();
+    prefs
+        .update(Message::ProgressBarStyle(ProgressBarStyle::Simplified), root)
+        .unwrap();
+    assert!(
+        stale
+            .update(Message::ProgressBarStyle(ProgressBarStyle::Simplified), root)
+            .is_err(),
+        "stale writer must fail instead of overwriting newer preferences"
+    );
+    assert_eq!(stale.progress_bar_style(), ProgressBarStyle::BarberPole);
+    assert_eq!(stale.progress_bar_style_choice(), ProgressBarStyle::Simplified);
+    assert_eq!(
+        stale.ui_draft.as_ref().map(|draft| draft.progress_bar_style),
+        Some(ProgressBarStyle::Simplified)
+    );
+    assert_eq!(
+        Preferences::load(root).unwrap().progress_bar_style(),
+        ProgressBarStyle::Simplified,
+        "failed draft must not overwrite the newer saved file"
+    );
+    for preferences in [&mut stale, &mut saved_barber] {
+        prepare_onboarding_transfer(preferences, root);
+    }
+    let mut saved_simplified = Preferences::load(root).unwrap();
+    prepare_onboarding_transfer(&mut saved_simplified, root);
+    let (_, rendered_saved_barber) = render_onboarding_guide(&saved_barber);
+    let (_, rendered_saved_simplified) = render_onboarding_guide(&saved_simplified);
+    let (_, rendered_stale) = render_onboarding_guide(&stale);
+    assert!(
+        differing_pixels(&rendered_saved_barber, &rendered_saved_simplified) >= 20,
+        "the rendering fixture must distinguish the two saved styles"
+    );
+    assert_eq!(
+        rendered_stale, rendered_saved_barber,
+        "the failed draft must render the previous saved Barber pole style"
+    );
+    stale.show(Section::Appearance);
+    let words = crate::surfaces::surface_words(stale.view().map(crate::app::Message::Preferences));
+    assert!(words.iter().any(|word| word == "Unsaved local preference"), "{words:?}");
+    assert!(
+        words
+            .iter()
+            .any(|word| word.contains("The previous settings are in use.")),
+        "{words:?}"
+    );
+    assert!(
+        words
+            .iter()
+            .any(|word| word == crate::progress::style_hint(ProgressBarStyle::BarberPole)),
+        "hint must describe the applied saved style: {words:?}"
+    );
+    assert!(
+        !words
+            .iter()
+            .any(|word| word == crate::progress::style_hint(ProgressBarStyle::Simplified)),
+        "draft style must not be described as applied: {words:?}"
+    );
+}
+
+#[test]
+fn unavailable_codec_shows_effective_wav_and_disables_compression_toggle() {
+    use utterlane_desktop::retention::{AudioFormat, RetentionPolicy, RetentionWindow::*};
+    use utterlane_desktop::settings::Settings;
+
+    let mut prefs = Preferences::default();
+    prefs.observe(&options(true, &[]));
+    let policy = Settings::default().retention_policy();
+    assert_eq!(policy.audio_format, AudioFormat::M4aAacLc);
+    let stored = RetentionPolicy {
+        text: Some(SevenDays),
+        audio: Some(OneDay),
+        ..policy
+    };
+    prefs.observe(&Update::RetentionPolicy(stored));
+    prefs.observe(&Update::ArchiveCapability(false));
+    prefs.show(Section::Storage);
+    assert!(!prefs.retention.effective_compress());
+    assert!(!prefs.retention.compression_editable(true));
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    assert!(
+        words.iter().any(|word| word.starts_with("Saved policy · Text: 7 days · Audio: 1 day · WAV")),
+        "{words:?}"
+    );
+    assert!(
+        !words.iter().any(|word| word.starts_with("Saved policy") && word.contains("M4A")),
+        "{words:?}"
+    );
+    assert!(
+        words
+            .iter()
+            .any(|word| word.contains("M4A unavailable in this installation") && word.contains("New recordings use WAV")),
+        "{words:?}"
+    );
+    // Saving another retention edit keeps the stored M4A preference for when the codec returns.
+    prefs.retention.edit(RetentionMessage::TextWindow(SixHours));
+    let submitted = prefs.retention.submit().unwrap();
+    assert_eq!(submitted.text, Some(SixHours));
+    assert_eq!(submitted.audio_format, AudioFormat::M4aAacLc);
+    prefs.observe(&Update::RetentionPolicy(submitted));
+    assert!(!prefs.retention.dirty);
+
+    prefs.observe(&Update::ArchiveCapability(true));
+    assert!(prefs.retention.effective_compress());
+    assert!(prefs.retention.compression_editable(true));
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    assert!(
+        words.iter().any(|word| word.starts_with("Saved policy · Text: 6 hours · Audio: 1 day · M4A")),
+        "{words:?}"
+    );
+
+    // An explicit WAV choice remains WAV and is not shown as enabled compression.
+    let explicit_wav = RetentionPolicy {
+        audio_format: AudioFormat::Wav,
+        ..stored
+    };
+    prefs.observe(&Update::RetentionPolicy(explicit_wav));
+    assert!(!prefs.retention.compress);
+    assert!(!prefs.retention.effective_compress());
+    assert!(prefs.retention.compression_editable(true));
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    assert!(
+        words.iter().any(|word| word.starts_with("Saved policy · Text: 7 days · Audio: 1 day · WAV")),
+        "{words:?}"
+    );
+}
+
+
+#[test]
+fn explicit_wav_choice_stays_wav_when_codec_is_unavailable() {
+    use utterlane_desktop::retention::{AudioFormat, RetentionPolicy, RetentionWindow::*};
+    use utterlane_desktop::settings::Settings;
+
+    let mut prefs = Preferences::default();
+    prefs.observe(&options(true, &[]));
+    let stored_wav = RetentionPolicy {
+        audio_format: AudioFormat::Wav,
+        text: Some(SevenDays),
+        audio: Some(OneDay),
+        ..Settings::default().retention_policy()
+    };
+    prefs.observe(&Update::RetentionPolicy(stored_wav));
+    prefs.observe(&Update::ArchiveCapability(false));
+    prefs.show(Section::Storage);
+    assert!(!prefs.retention.compress);
+    assert!(!prefs.retention.effective_compress());
+    assert!(!prefs.retention.compression_editable(true));
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    assert!(
+        words.iter().any(|word| word.starts_with("Saved policy · Text: 7 days · Audio: 1 day · WAV")),
+        "{words:?}"
+    );
+    assert!(
+        words.iter().any(|word| word.contains("M4A unavailable in this installation") && word.contains("New recordings use WAV")),
+        "{words:?}"
+    );
+    assert!(
+        !words.iter().any(|word| word.contains("stored compression choice is kept")),
+        "an explicit WAV choice must not be described as stored M4A compression: {words:?}"
+    );
+    prefs.retention.edit(RetentionMessage::TextWindow(SixHours));
+    let submitted = prefs.retention.submit().unwrap();
+    assert_eq!(submitted.text, Some(SixHours));
+    assert_eq!(submitted.audio_format, AudioFormat::Wav);
+    prefs.observe(&Update::RetentionPolicy(submitted));
+    assert!(!prefs.retention.dirty);
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    assert!(
+        words.iter().any(|word| word.starts_with("Saved policy · Text: 6 hours · Audio: 1 day · WAV")),
+        "{words:?}"
+    );
+
+    prefs.observe(&Update::ArchiveCapability(true));
+    assert!(!prefs.retention.effective_compress());
+    assert!(prefs.retention.compression_editable(true));
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    assert!(
+        words.iter().any(|word| word.starts_with("Saved policy · Text: 6 hours · Audio: 1 day · WAV")),
+        "explicit WAV stays effective after the codec becomes available: {words:?}"
+    );
 }

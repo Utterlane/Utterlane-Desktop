@@ -459,6 +459,293 @@ fn settings_storage_is_reachable_by_keyboard() {
 }
 
 #[test]
+fn update_confirmation_scrolls_every_migration_at_minimum_window_height() {
+    use crate::preferences::Message as PreferencesMessage;
+    use crate::update_center::{UpdateComponent, UpdateConfirmation, UpdateUserAction};
+    use crate::update_center_view::{
+        update_confirmation_dialog, UPDATE_DIALOG_CANCEL_ID, UPDATE_DIALOG_CONFIRM_ID,
+        UPDATE_DIALOG_SCOPE, UPDATE_DIALOG_SCROLL_ID,
+    };
+    use iced::advanced::widget::{
+        Id,
+        operation::{Focusable, Scrollable, scrollable::AbsoluteOffset},
+    };
+    let window = iced::window::Id::unique();
+    let migrations: Vec<_> = (0..28)
+        .map(|index| update::DataMigration {
+            id: format!("migration-{index:02}"),
+            summary: format!("Apply local data migration step {index:02} after installing"),
+        })
+        .collect();
+    let confirmation = UpdateConfirmation {
+        component: UpdateComponent::App,
+        current_version: "0.50.0".into(),
+        target_version: "0.52.0".into(),
+        download_bytes: Some(12_300_000),
+        effect: "Utterlane will quit, replace its files in the current folder and restart.",
+        migrations: migrations.clone(),
+        release_url: "https://github.com/Utterlane/Utterlane-Desktop/releases/tag/v0.52.0".into(),
+    };
+    let size = Size::new(360., 280.);
+    let mut surface = Surface::at_size(
+        ordered_dialog(
+            update_confirmation_dialog(&confirmation).map(Message::Preferences),
+            window,
+            true,
+            false,
+        ),
+        size,
+    );
+
+    struct Geometry {
+        text: Vec<(String, Rectangle)>,
+        cancel: Option<Rectangle>,
+        confirm: Option<Rectangle>,
+        viewport: Option<Rectangle>,
+        content: Option<Rectangle>,
+        offset: f32,
+    }
+    impl Geometry {
+        fn collect(surface: &mut Surface<'_>) -> Self {
+            let mut result = Self {
+                text: Vec::new(),
+                cancel: None,
+                confirm: None,
+                viewport: None,
+                content: None,
+                offset: 0.,
+            };
+            {
+                struct Read<'a>(&'a mut Geometry);
+                impl Operation for Read<'_> {
+                    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                        visit(self);
+                    }
+                    fn text(&mut self, _: Option<&Id>, bounds: Rectangle, value: &str) {
+                        self.0.text.push((value.to_owned(), bounds));
+                    }
+                    fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, _: &mut dyn Focusable) {
+                        if id == Some(&Id::from(UPDATE_DIALOG_CANCEL_ID)) {
+                            self.0.cancel = Some(bounds);
+                        }
+                        if id == Some(&Id::from(UPDATE_DIALOG_CONFIRM_ID)) {
+                            self.0.confirm = Some(bounds);
+                        }
+                    }
+                    fn scrollable(
+                        &mut self,
+                        id: Option<&Id>,
+                        bounds: Rectangle,
+                        content: Rectangle,
+                        offset: iced::Vector,
+                        _: &mut dyn Scrollable,
+                    ) {
+                        if id == Some(&Id::from(UPDATE_DIALOG_SCROLL_ID)) {
+                            self.0.viewport = Some(bounds);
+                            self.0.content = Some(content);
+                            self.0.offset = offset.y;
+                        }
+                    }
+                }
+                let mut read = Read(&mut result);
+                surface.view.as_widget_mut().operate(
+                    &mut surface.tree,
+                    Layout::new(&surface.node),
+                    &surface.renderer,
+                    &mut read,
+                );
+            }
+            result
+        }
+    }
+
+    let initial = Geometry::collect(&mut surface);
+    let words: Vec<_> = initial.text.iter().map(|(word, _)| word.as_str()).collect();
+    for migration in &migrations {
+        assert!(
+            words.iter().any(|word| word.contains(&migration.summary)),
+            "missing migration summary {}",
+            migration.summary
+        );
+    }
+    let last_migration = words
+        .iter()
+        .position(|word| word.contains(&migrations.last().unwrap().summary))
+        .unwrap();
+    let backup = words.iter().position(|word| word.contains("will be backed up")).unwrap();
+    let cancel = words.iter().rposition(|word| *word == "Cancel").unwrap();
+    let confirm = words.iter().rposition(|word| *word == "Update Utterlane Desktop").unwrap();
+    assert!(last_migration < backup && backup < cancel && cancel < confirm);
+    let viewport = initial.viewport.expect("dialog body scroll viewport");
+    let content = initial.content.expect("dialog body scroll content");
+    assert!(
+        content.height > viewport.height + 20.,
+        "many migration summaries must overflow the scrollable body: {content:?} vs {viewport:?}"
+    );
+    assert_eq!(initial.offset, 0.);
+    let bounds = iced::Rectangle::with_size(size);
+    let inside = |rect: Rectangle| {
+        rect.width > 0.
+            && rect.height > 0.
+            && rect.x >= bounds.x
+            && rect.y >= bounds.y
+            && rect.x + rect.width <= bounds.x + bounds.width + 0.5
+            && rect.y + rect.height <= bounds.y + bounds.height + 0.5
+    };
+    assert!(
+        inside(initial.cancel.expect("cancel bounds")),
+        "Cancel must remain visible at minimum height: {:?}",
+        initial.cancel
+    );
+    assert!(
+        inside(initial.confirm.expect("confirm bounds")),
+        "Confirm must remain visible at minimum height: {:?}",
+        initial.confirm
+    );
+
+    // Scroll to the end of the dialog body; the last summary remains in the
+    // scrollable content, while the fixed action row stays inside the viewport.
+    {
+        struct ScrollEnd;
+        impl Operation for ScrollEnd {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn scrollable(
+                &mut self,
+                id: Option<&Id>,
+                _: Rectangle,
+                _: Rectangle,
+                _: iced::Vector,
+                state: &mut dyn Scrollable,
+            ) {
+                if id == Some(&Id::from(UPDATE_DIALOG_SCROLL_ID)) {
+                    state.scroll_to(AbsoluteOffset {
+                        x: None,
+                        y: Some(1_000_000.),
+                    });
+                }
+            }
+        }
+        let mut scroll = ScrollEnd;
+        surface.view.as_widget_mut().operate(
+            &mut surface.tree,
+            Layout::new(&surface.node),
+            &surface.renderer,
+            &mut scroll,
+        );
+    }
+    surface.node = surface.view.as_widget_mut().layout(
+        &mut surface.tree,
+        &surface.renderer,
+        &iced::advanced::layout::Limits::new(Size::ZERO, size),
+    );
+    let scrolled = Geometry::collect(&mut surface);
+    assert!(
+        scrolled.offset > initial.offset,
+        "wheel/scroll action must move the dialog body: {}",
+        scrolled.offset
+    );
+    let last_summary = &migrations.last().unwrap().summary;
+    let (_, last_bounds) = scrolled
+        .text
+        .iter()
+        .find(|(word, _)| word.contains(last_summary))
+        .expect("last migration summary laid out");
+    let scrolled_viewport = scrolled.viewport.expect("scroll viewport after layout");
+    let visible_top = last_bounds.y - scrolled.offset;
+    assert!(
+        visible_top >= scrolled_viewport.y - 1.
+            && visible_top + last_bounds.height
+                <= scrolled_viewport.y + scrolled_viewport.height + 1.,
+        "last migration summary must be reachable at the end of the scrollable body: {last_bounds:?} at offset {} in {scrolled_viewport:?}",
+        scrolled.offset
+    );
+    assert!(
+        inside(scrolled.cancel.expect("cancel bounds after scroll"))
+            && inside(scrolled.confirm.expect("confirm bounds after scroll")),
+        "fixed action row must remain visible after scrolling"
+    );
+
+    // Cancel remains the default focused action and activation still routes.
+    surface.focus(operation::scope(
+        UPDATE_DIALOG_SCOPE.into(),
+        operation::focusable::focus(UPDATE_DIALOG_CANCEL_ID.into()),
+    ));
+    assert!(matches!(
+        surface.press(Named::Enter, false).as_slice(),
+        [Message::Preferences(PreferencesMessage::Update(UpdateUserAction::CancelConfirmation))]
+    ));
+}
+
+#[test]
+fn update_confirmation_contains_focus_cancels_on_escape_and_restores_scope() {
+    use crate::update_center::{UpdateComponent, UpdateConfirmation, UpdateUserAction};
+    use crate::update_center_view::{
+        update_confirmation_dialog, UPDATE_DIALOG_CANCEL_ID, UPDATE_DIALOG_CONFIRM_ID,
+        UPDATE_DIALOG_SCOPE,
+    };
+    use crate::preferences::Message as PreferencesMessage;
+    let window = iced::window::Id::unique();
+    let confirmation = UpdateConfirmation {
+        component: UpdateComponent::App,
+        current_version: "0.50.0".into(),
+        target_version: "0.52.0".into(),
+        download_bytes: Some(12_300_000),
+        effect: "Utterlane will quit, replace its files in the current folder and restart.",
+        migrations: vec![update::DataMigration {
+            id: "settings-v2".into(),
+            summary: "Update settings layout".into(),
+        }],
+        release_url: "https://github.com/Utterlane/Utterlane-Desktop/releases/tag/v0.52.0".into(),
+    };
+    let mut view = Surface::at_size(
+        ordered_dialog(
+            update_confirmation_dialog(&confirmation).map(Message::Preferences),
+            window,
+            true,
+            false,
+        ),
+        Size::new(520., 620.),
+    );
+    view.focus(operation::scope(
+        UPDATE_DIALOG_SCOPE.into(),
+        operation::focusable::focus(UPDATE_DIALOG_CANCEL_ID.into()),
+    ));
+    assert!(matches!(
+        view.press(Named::Enter, false).as_slice(),
+        [Message::Preferences(PreferencesMessage::Update(UpdateUserAction::CancelConfirmation))]
+    ));
+    view.focus(operation::scope(
+        UPDATE_DIALOG_SCOPE.into(),
+        operation::focusable::focus(UPDATE_DIALOG_CONFIRM_ID.into()),
+    ));
+    assert!(matches!(
+        view.press(Named::Enter, false).as_slice(),
+        [Message::Preferences(PreferencesMessage::Update(UpdateUserAction::Confirm))]
+    ));
+    view.focus(crate::workspace::cycle_operation(UPDATE_DIALOG_SCOPE, false));
+    assert!(matches!(
+        view.press(Named::Enter, false).as_slice(),
+        [Message::Preferences(PreferencesMessage::Update(UpdateUserAction::OpenRelease(_)))]
+    ));
+    for _ in 0..3 {
+        view.focus(crate::workspace::cycle_operation(UPDATE_DIALOG_SCOPE, false));
+        assert!(
+            matches!(
+                view.press(Named::Enter, false).as_slice(),
+                [Message::Preferences(PreferencesMessage::Update(_))]
+            ),
+            "focus escaped the confirmation controls"
+        );
+    }
+    assert!(matches!(
+        view.press(Named::Escape, false).as_slice(),
+        [Message::Escape(id, _)] if *id == window
+    ));
+}
+
+#[test]
 fn narrow_settings_model_confirmation_contains_focus_and_starts_on_cancel() {
     use crate::preferences::{self, Section};
     use crate::workspace::cycle_operation;
@@ -1169,4 +1456,64 @@ fn focused_primary_has_a_visible_ring_in_both_blue_harmony_themes() {
             "Focus did not produce a distinguishable ring: dark={dark}, pixels={changed}"
         );
     }
+}
+
+#[test]
+fn appearance_progress_style_picker_changes_with_arrow_keys_and_persists() {
+    use crate::preferences::{self, Section};
+    use crate::progress::ProgressBarStyle;
+    let dir = tempfile::tempdir().unwrap();
+    let mut preferences = preferences::Preferences::load(dir.path()).unwrap();
+    preferences.show(Section::Appearance);
+    let messages = {
+        let mut surface = Surface::at_size(
+            preferences.view().map(Message::Preferences),
+            Size::new(800., 600.),
+        );
+        surface.focus(operation::scope(
+            iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
+            operation::focusable::focus(preferences::PROGRESS_BAR_STYLE_PICKER_ID.into()),
+        ));
+        surface.press(Named::ArrowRight, false)
+    };
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::Preferences(preferences::Message::ProgressBarStyle(
+                ProgressBarStyle::Simplified
+            ))]
+        ),
+        "{messages:?}"
+    );
+    let Message::Preferences(message) = messages.into_iter().next().unwrap() else {
+        unreachable!()
+    };
+    assert!(matches!(
+        preferences.update(message, dir.path()).unwrap(),
+        preferences::Effect::None
+    ));
+    assert_eq!(preferences.progress_bar_style(), ProgressBarStyle::Simplified);
+    assert_eq!(
+        preferences::Preferences::load(dir.path())
+            .unwrap()
+            .progress_bar_style(),
+        ProgressBarStyle::Simplified
+    );
+
+    let mut themed = preferences::Preferences::load(dir.path()).unwrap();
+    themed.show(Section::Appearance);
+    let mut theme_surface = Surface::at_size(
+        themed.view().map(Message::Preferences),
+        Size::new(800., 600.),
+    );
+    theme_surface.focus(operation::scope(
+        iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
+        operation::focusable::focus(preferences::THEME_PICKER_ID.into()),
+    ));
+    assert!(matches!(
+        theme_surface.press(Named::ArrowRight, false).as_slice(),
+        [Message::Preferences(preferences::Message::Theme(
+            preferences::ThemeChoice::Light
+        ))]
+    ));
 }

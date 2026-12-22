@@ -77,6 +77,18 @@ pub enum AudioRoute {
     Playback(Option<String>),
 }
 
+fn default_text_retention() -> RetentionWindow {
+    RetentionWindow::SevenDays
+}
+
+fn default_audio_retention() -> RetentionWindow {
+    RetentionWindow::OneDay
+}
+
+fn default_audio_format() -> AudioFormat {
+    AudioFormat::M4aAacLc
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -111,13 +123,14 @@ pub struct Settings {
     pub discard_key: DiscardKey,
     /// Preserve the original setting name and existing users' transcript opt-out.
     pub keep_history: bool,
-    #[serde(default)]
+    #[serde(default = "default_text_retention")]
     pub text_retention: RetentionWindow,
-    /// Fields missing in legacy files retain their original defaults. `Settings::default` is for a fresh workspace.
+    /// Missing keep_audio in legacy files stays off so audio remains opt-in; explicit choices are preserved. `Settings::default` is for a fresh workspace.
     #[serde(default)]
     pub keep_audio: bool,
-    #[serde(default)]
+    #[serde(default = "default_audio_retention")]
     pub audio_retention: RetentionWindow,
+    #[serde(default = "default_audio_format")]
     pub audio_format: AudioFormat,
     pub import_max_seconds: Option<f64>,
     pub import_max_mb: Option<f64>,
@@ -156,10 +169,10 @@ impl Default for Settings {
             live_join_mode: LiveJoinMode::default(),
             discard_key: DiscardKey::default(),
             keep_history: true,
-            text_retention: RetentionWindow::ThirtyDays,
+            text_retention: default_text_retention(),
             keep_audio: true,
-            audio_retention: RetentionWindow::SevenDays,
-            audio_format: AudioFormat::Wav,
+            audio_retention: default_audio_retention(),
+            audio_format: default_audio_format(),
             import_max_seconds: None,
             import_max_mb: None,
             idle_unload_minutes: Some(20),
@@ -193,7 +206,7 @@ impl Settings {
     }
 
     pub fn speech_engine(&self) -> Option<PathBuf> {
-        self.engine.clone().or_else(local_asr::bundled_executable)
+        self.engine.clone().or_else(local_asr::active_executable)
     }
 
     /// The CLI recorder and Notes command create a durable recovery journal. Respect the legacy opt-out before opening a device or creating a pending speech job.
@@ -370,8 +383,9 @@ mod tests {
     fn lecture_uses_global_retention_even_with_old_lecture_settings() {
         let root = tempfile::tempdir().unwrap();
         let fresh = Settings::load(root.path()).unwrap();
-        assert_eq!(fresh.retention_policy().text, Some(RetentionWindow::ThirtyDays));
-        assert_eq!(fresh.retention_policy().audio, Some(RetentionWindow::SevenDays));
+        assert_eq!(fresh.retention_policy().text, Some(RetentionWindow::SevenDays));
+        assert_eq!(fresh.retention_policy().audio, Some(RetentionWindow::OneDay));
+        assert_eq!(fresh.retention_policy().audio_format, AudioFormat::M4aAacLc);
         let path = root.path().join("settings.json");
         for (settings, text, audio) in [
             (
@@ -386,7 +400,7 @@ mod tests {
             ),
             (
                 br#"{"keep_history":true,"keep_audio":false,"lecture_keep_transcript":false,"lecture_keep_audio_tracks":true}"#,
-                Some(RetentionWindow::OneHour),
+                Some(RetentionWindow::SevenDays),
                 None,
             ),
             (
@@ -406,8 +420,9 @@ mod tests {
     fn fresh_workspaces_use_separate_text_and_audio_retention_defaults() {
         let root = tempfile::tempdir().unwrap();
         let policy = Settings::load(root.path()).unwrap().retention_policy();
-        assert_eq!(policy.text, Some(RetentionWindow::ThirtyDays));
-        assert_eq!(policy.audio, Some(RetentionWindow::SevenDays));
+        assert_eq!(policy.text, Some(RetentionWindow::SevenDays));
+        assert_eq!(policy.audio, Some(RetentionWindow::OneDay));
+        assert_eq!(policy.audio_format, AudioFormat::M4aAacLc);
     }
 
     #[test]
@@ -416,18 +431,32 @@ mod tests {
         let path = root.path().join("settings.json");
         fs::write(
             &path,
-            br#"{"keep_history":true,"text_retention":"OneHour","keep_audio":false,"audio_retention":"OneDay"}"#,
+            br#"{"keep_history":true,"text_retention":"OneHour","keep_audio":false,"audio_retention":"OneDay","audio_format":"Wav"}"#,
         )
         .unwrap();
         let saved = Settings::load(root.path()).unwrap();
         assert_eq!(saved.retention_policy().text, Some(RetentionWindow::OneHour));
         assert_eq!(saved.retention_policy().audio, None);
+        assert_eq!(saved.retention_policy().audio_format, AudioFormat::Wav);
         assert_eq!(saved.audio_retention, RetentionWindow::OneDay);
 
+        // Missing retention fields in legacy files now receive the new defaults, while the
+        // missing keep_audio opt-in stays off and explicit values above remain untouched.
         fs::write(&path, br#"{"keep_history":true,"keep_audio":true}"#).unwrap();
         let legacy = Settings::load(root.path()).unwrap().retention_policy();
-        assert_eq!(legacy.text, Some(RetentionWindow::OneHour));
-        assert_eq!(legacy.audio, Some(RetentionWindow::OneHour));
+        assert_eq!(legacy.text, Some(RetentionWindow::SevenDays));
+        assert_eq!(legacy.audio, Some(RetentionWindow::OneDay));
+        assert_eq!(legacy.audio_format, AudioFormat::M4aAacLc);
+
+        fs::write(
+            &path,
+            br#"{"keep_history":true,"text_retention":"ThirtyDays","keep_audio":true,"audio_retention":"SevenDays","audio_format":"Wav"}"#,
+        )
+        .unwrap();
+        let explicit = Settings::load(root.path()).unwrap().retention_policy();
+        assert_eq!(explicit.text, Some(RetentionWindow::ThirtyDays));
+        assert_eq!(explicit.audio, Some(RetentionWindow::SevenDays));
+        assert_eq!(explicit.audio_format, AudioFormat::Wav);
 
         fs::write(&path, br#"{"keep_history":false}"#).unwrap();
         let legacy = Settings::load(root.path()).unwrap().retention_policy();

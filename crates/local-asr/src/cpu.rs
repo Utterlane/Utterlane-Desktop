@@ -193,28 +193,70 @@ pub struct BundledEngine {
 /// This function runs no process and caches nothing; callers that need a stable
 /// choice for the life of the process take the host from
 /// [`std::env::current_exe`].
-pub fn bundled_engine(host: &Path, features: CpuFeatures) -> Option<BundledEngine> {
-    let host = host.canonicalize().ok()?;
-    let root = host.with_file_name("crispasr");
+pub fn engine_in_root(engine_root: &Path, features: CpuFeatures) -> Option<BundledEngine> {
+    let root_metadata = std::fs::symlink_metadata(engine_root).ok()?;
+    if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
+        return None;
+    }
+    let canonical_root = engine_root.canonicalize().ok()?;
     for tier in CpuTier::PREFERENCE {
         if !features.supports(tier) {
             continue;
         }
-        let expected = match tier.directory() {
-            Some(directory) => root.join(directory).join(engine_file_name()),
-            None => root.join(engine_file_name()),
-        };
-        // `local_selection` canonicalizes and rejects a non-file; the equality
-        // test then rejects a directory entry that resolves somewhere else.
-        if let Ok(executable) = crate::local_selection(&expected)
-            && executable == expected
-        {
-            return Some(BundledEngine { tier, executable });
+        if let Some(engine) = engine_tier_in_root(engine_root, tier) {
+            // The canonical file must resolve inside this exact engine tree.
+            let canonical = engine.executable.canonicalize().ok()?;
+            let relative = tier_path(tier);
+            if canonical == canonical_root.join(&relative) {
+                return Some(engine);
+            }
         }
     }
-    // Never claim the baseline works: `CpuTier::Baseline` is supported by every
-    // x86-64 CPU but the file still has to be there.
     None
+}
+
+pub fn engine_tier_in_root(engine_root: &Path, tier: CpuTier) -> Option<BundledEngine> {
+    let expected = engine_root.join(tier_path(tier));
+    let selected = crate::local_selection(&expected).ok()?;
+    let canonical_root = engine_root.canonicalize().ok()?;
+    (selected == canonical_root.join(tier_path(tier)))
+        .then_some(BundledEngine { tier, executable: expected })
+}
+
+fn tier_path(tier: CpuTier) -> PathBuf {
+    let base = Path::new("crispasr");
+    match tier.directory() {
+        Some(directory) => base.join(directory).join(engine_file_name()),
+        None => base.join(engine_file_name()),
+    }
+}
+
+/// Installed engines below `failed` that this CPU supports, most capable first.
+pub fn fallback_in_root(engine_root: &Path, failed: &Path) -> Vec<BundledEngine> {
+    let Ok(canonical_root) = engine_root.canonicalize() else {
+        return Vec::new();
+    };
+    let Ok(failed) = failed.canonicalize() else {
+        return Vec::new();
+    };
+    let Some(failed_tier) = CpuTier::PREFERENCE.iter().copied().find(|tier| {
+        failed == canonical_root.join(tier_path(*tier))
+    }) else {
+        return Vec::new();
+    };
+    let features = CpuFeatures::detect();
+    CpuTier::PREFERENCE
+        .iter()
+        .copied()
+        .filter(|tier| *tier < failed_tier && features.supports(*tier))
+        .filter_map(|tier| engine_tier_in_root(engine_root, tier))
+        .collect()
+}
+
+pub fn bundled_engine(host: &Path, features: CpuFeatures) -> Option<BundledEngine> {
+    let host = host.canonicalize().ok()?;
+    let root = host.parent()?;
+    engine_in_root(root, features)
 }
 
 /// [`bundled_engine`] for the running application.
@@ -235,25 +277,13 @@ pub fn fallback_engines(failed: &Path) -> Vec<BundledEngine> {
     let Ok(failed) = failed.canonicalize() else {
         return Vec::new();
     };
-    let Some((root, failed_tier)) = bundled_tier(&failed) else {
+    let Some((crispasr_root, _failed_tier)) = bundled_tier(&failed) else {
         return Vec::new();
     };
-    let features = CpuFeatures::detect();
-    CpuTier::PREFERENCE
-        .iter()
-        .copied()
-        .filter(|tier| *tier < failed_tier && features.supports(*tier))
-        .filter_map(|tier| {
-            let directory = tier
-                .directory()
-                .map_or_else(|| root.clone(), |name| root.join(name));
-            let expected = directory.join(engine_file_name());
-            crate::local_selection(&expected)
-                .ok()
-                .filter(|executable| *executable == expected)
-                .map(|executable| BundledEngine { tier, executable })
-        })
-        .collect()
+    let Some(engine_root) = crispasr_root.parent() else {
+        return Vec::new();
+    };
+    fallback_in_root(engine_root, &failed)
 }
 
 /// Where an executable sits in the package's engine layout, if it does at all.

@@ -46,10 +46,7 @@ impl OwnedLive {
     pub(crate) fn can_try(selection: &EngineSelection) -> bool {
         selection.resources.processors.is_none_or(|count| count <= 1)
             && local_asr::resident::available()
-            && local_asr::bundled_executable().is_some_and(|bundled| {
-                selection.executable == bundled
-                    || selection.executable.canonicalize().is_ok_and(|selected| selected == bundled)
-            })
+            && local_asr::engine::is_packaged_or_managed_executable(&selection.executable)
     }
 
     pub(crate) fn new(selection: EngineSelection, speaker_feed: SpeakerFeed) -> Self {

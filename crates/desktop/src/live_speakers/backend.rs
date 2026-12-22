@@ -3,7 +3,7 @@
 use crate::transcription::PinnedSpeaker;
 use local_asr::{
     Cancellation, speaker_pin_for,
-    speaker_stream::{SPEAKER_CHANNELS, SpeakerStream, bundled_speaker_stream},
+    speaker_stream::{SPEAKER_CHANNELS, SpeakerStream, active_speaker_stream},
     verify_file_bytes,
 };
 use std::{
@@ -47,7 +47,7 @@ pub trait Factory: Send + Sync {
 }
 
 pub fn selected() -> Option<impl Factory> {
-    bundled_speaker_stream().map(|worker| SortformerFactory { worker })
+    active_speaker_stream().map(|worker| SortformerFactory { worker })
 }
 
 struct SortformerFactory {

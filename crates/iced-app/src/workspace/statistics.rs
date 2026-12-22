@@ -1,7 +1,8 @@
 use super::controls::{activate, body, heading, panel};
 use super::style::{Look, surface};
 use super::{Action, Colors, ViewState};
-use iced::widget::{button, column, container, progress_bar, responsive, row, space, text};
+use crate::progress::ProgressBarStyle;
+use iced::widget::{button, column, container, responsive, row, space, text};
 use iced::{Center, Color, Element, Fill};
 use utterlane_desktop::statistics::{Activity, Counts, Day, Days, Kind, Period, Report, today};
 
@@ -206,7 +207,11 @@ fn activity(report: &Report, pad: f32, c: Colors) -> Element<'static, Action> {
     panel(content, pad, c)
 }
 
-pub(super) fn page(s: &ViewState, c: Colors) -> Element<'_, Action> {
+pub(super) fn page(
+    s: &ViewState,
+    c: Colors,
+    progress_style: ProgressBarStyle,
+) -> Element<'_, Action> {
     let pad = s.layout().panel_padding;
     let filters = s.statistics_filters;
     let mut sources = row![].spacing(6);
@@ -270,7 +275,13 @@ pub(super) fn page(s: &ViewState, c: Colors) -> Element<'_, Action> {
     let (milestone, progress): (&str, Element<'_, Action>) = if let Some(target) = next {
         ("Next word milestone", column![
             body(format!("{} of {target} words", report.all_words), c.ink),
-            progress_bar(0.0..=target as f32, report.all_words as f32).girth(8),
+            crate::progress::bar::<Action>(
+                progress_style,
+                Some(report.all_words as f64 / target as f64),
+                8.,
+                false,
+                false,
+            ),
         ].spacing(6).into())
     } else {
         ("All word milestones reached", body(format!("{} words", report.all_words), c.ink).into())

@@ -52,10 +52,12 @@ pub(crate) fn snapshot(state: &Snapshot) -> String {
         (true, _, _) => "measured",
     };
     let theme = if state.dark { "dark" } else { "light" };
+    let progress_style = state.progress_style.wire_name();
     let mut rows = format!(
         "{{'instance': <{}>, 'revision': <uint64 {}>, 'epoch': <uint64 {}>, 'generation': <uint64 {}>, \
         'mode': <{}>, 'visible': <{}>, 'collapse': <{}>, 'theme': <'{theme}'>, 'scale': <uint32 {}>, \
         'capture': <'{capture}'>, 'status': <{}>, 'elapsed': <uint32 {}>, 'progressKind': <'{progress}'>, \
+        'progressStyle': <'{progress_style}'>, \
         'keyboardWanted': <{}>, 'keyboardSerial': <uint64 {}>, 'cancelArmed': <{}>, 'raise': <uint64 {}>",
         quote(&state.instance),
         state.revision,

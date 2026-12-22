@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::wayland;
+use platform_actions::ProgressBarStyle;
 use iced::{
     Color, Element, Event, Length, Pixels, Point, Rectangle, Size, Subscription, Task, Vector,
     keyboard::{self, Key, key::Named},
@@ -1398,7 +1399,11 @@ fn draw_progress(
         height: (height - 8. * zoom).max(0.),
     };
     frame.fill_rectangle(rect.position(), rect.size(), Color { a: 0.2, ..color });
-    if let Some(shared) = shared.filter(|_| fraction > 0. && fraction < 1.) {
+    if let Some(shared) = shared.filter(|_| {
+        state.progress_style != ProgressBarStyle::Simplified
+            && fraction > 0.
+            && fraction < 1.
+    }) {
         frame.with_clip(rect, |frame| {
             let pitch = 8. * zoom;
             let phase = if state.estimate_unavailable { 0. } else { shared.stripe_phase };

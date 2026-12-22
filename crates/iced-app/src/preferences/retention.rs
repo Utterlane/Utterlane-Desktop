@@ -56,6 +56,15 @@ impl RetentionEditor {
         }
     }
 
+    /// Effective appearance for a display that only has a WAV writer right now.
+    pub fn effective_compress(&self) -> bool {
+        self.compress && self.can_compress
+    }
+
+    pub fn compression_editable(&self, writable: bool) -> bool {
+        writable && self.audio && self.can_compress
+    }
+
     pub fn edit(&mut self, message: RetentionMessage) {
         match message {
             RetentionMessage::Text(on) => self.text = on,

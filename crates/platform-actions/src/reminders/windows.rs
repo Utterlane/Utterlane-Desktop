@@ -5,9 +5,17 @@ use windows_sys::Win32::{
     UI::{Shell::*, WindowsAndMessaging::GetWindowThreadProcessId},
 };
 
+const REMINDER_TITLE: &str = "Utterlane · Recording reminder";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoticeSlot {
+    Reminder,
+    Update,
+}
+
 #[derive(Default)]
 pub(super) struct Backend {
-    shown: Option<usize>,
+    shown: Option<(NoticeSlot, usize)>,
 }
 
 fn permitted(window: usize) -> Outcome {
@@ -41,7 +49,7 @@ fn wide<const N: usize>(text: &str) -> [u16; N] {
     result
 }
 
-fn modify(window: usize, body: &str) -> bool {
+fn modify(window: usize, title: &str, body: &str) -> bool {
     if !ours(window) {
         return false;
     }
@@ -56,7 +64,7 @@ fn modify(window: usize, body: &str) -> bool {
             NIF_INFO | NIF_REALTIME
         },
         dwInfoFlags: NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME,
-        szInfoTitle: wide("Utterlane · Recording reminder"),
+        szInfoTitle: wide(title),
         szInfo: wide(body),
         ..Default::default()
     };
@@ -65,7 +73,7 @@ fn modify(window: usize, body: &str) -> bool {
 
 impl Backend {
     pub fn run(&mut self, command: Command, window: usize) -> Outcome {
-        if command == Command::OpenSystemSettings {
+        if matches!(command, Command::OpenSystemSettings) {
             // Only a separate, explicit user gesture may foreground Windows Settings. Do not modify registry or notification policy.
             use std::ptr::{null, null_mut};
             use windows_sys::{Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL, core::w};
@@ -85,23 +93,47 @@ impl Backend {
                 Outcome::Unavailable
             };
         }
+        if matches!(command, Command::RequestPermission) {
+            return permitted(window);
+        }
         let status = permitted(window);
-        if command == Command::RequestPermission || status != Outcome::Managed {
+        if status != Outcome::Managed {
             return status;
         }
-        let Command::Show(reminder) = command else {
-            unreachable!()
-        };
-        if modify(window, &reminder.body()) {
-            self.shown = Some(window);
-            Outcome::Submitted
-        } else {
-            Outcome::Failed
+        match command {
+            Command::Show(reminder) => {
+                if modify(window, REMINDER_TITLE, &reminder.body()) {
+                    self.shown = Some((NoticeSlot::Reminder, window));
+                    Outcome::Submitted
+                } else {
+                    Outcome::Failed
+                }
+            }
+            Command::ShowUpdate(notice) => {
+                if modify(window, notice.title(), &notice.body()) {
+                    self.shown = Some((NoticeSlot::Update, window));
+                    Outcome::Submitted
+                } else {
+                    Outcome::Failed
+                }
+            }
+            Command::RequestPermission | Command::OpenSystemSettings => unreachable!(),
         }
     }
-    pub fn clear(&mut self) {
-        if let Some(window) = self.shown.take() {
-            modify(window, "");
+
+    pub fn clear_reminders(&mut self) {
+        if matches!(self.shown, Some((NoticeSlot::Reminder, _)))
+            && let Some((_, window)) = self.shown.take()
+        {
+            modify(window, REMINDER_TITLE, "");
+        }
+    }
+
+    pub fn clear_updates(&mut self) {
+        if matches!(self.shown, Some((NoticeSlot::Update, _)))
+            && let Some((_, window)) = self.shown.take()
+        {
+            modify(window, "Utterlane · Update available", "");
         }
     }
 }

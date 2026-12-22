@@ -33,7 +33,7 @@ pub use chrome::shell;
 pub(crate) use controls::{
     action_button, covered, focusable_tooltip, keyboard_choice, keyboard_pick_list,
     keyboard_toggle, message_menu_panel, named_action_button, named_keyboard_choice,
-    named_keyboard_radio, standard_button, standard_button_widget,
+    named_keyboard_pick_list, named_keyboard_radio, standard_button, standard_button_widget,
 };
 pub(crate) use crate::message_menu::message_area;
 pub(crate) use focus::{cycle_focus, focus_first_in, focus_in, focus_target_exists, reveal_focus};
@@ -129,6 +129,8 @@ pub enum Action {
     GuideBack,
     GuidePractice(guide::PracticeAction),
     StatisticsFilter(statistics::Filters),
+    ReviewUpdate,
+    DismissUpdateBanner(crate::update_center::UpdateComponent),
 }
 
 pub struct ViewState {
@@ -166,6 +168,7 @@ pub struct ViewState {
     /// `None` means the retained-results reader has not supplied a snapshot.
     pub statistics: Option<WritingStatistics>,
     pub statistics_filters: statistics::Filters,
+    pub update_banners: crate::update_center::BannerDisplay,
 }
 
 impl Default for ViewState {
@@ -197,6 +200,7 @@ impl Default for ViewState {
             guide: Guide::default(),
             statistics: None,
             statistics_filters: Default::default(),
+            update_banners: crate::update_center::BannerDisplay::default(),
         }
     }
 }
@@ -300,9 +304,12 @@ pub(crate) fn page_with_preferences<'a>(
     dark: bool,
 ) -> Element<'a, Action> {
     let c = Colors::new(dark);
+    let progress_style = preferences
+        .map(crate::preferences::Preferences::progress_bar_style)
+        .unwrap_or_default();
     match s.page {
         Page::Home => home::home(s, c, None, home::MeetingSpeakerControls::default()),
-        Page::Statistics => statistics::page(s, c),
+        Page::Statistics => statistics::page(s, c, progress_style),
         Page::Guide => guide::page(s, preferences, c),
         Page::History => home::recent(s, c, false),
         Page::Imports => controls::command(
