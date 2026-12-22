@@ -1459,3 +1459,168 @@ mod message_menu {
         }
     }
 }
+
+#[cfg(test)]
+mod shared_progress_tests {
+    use super::*;
+    use crate::progress::{ProgressBarStyle, hud_finishing};
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::{Layout, layout, mouse, renderer, widget::Tree};
+    use iced::{Color, Font, Pixels, Rectangle, Size};
+
+    #[test]
+    fn both_inline_labels_paint_at_the_minimum_waveform_width_for_both_styles() {
+        for style in ProgressBarStyle::ALL {
+            let mut finishing = Finishing::default();
+            finishing.start("fixture".into(), String::new());
+            let now = Instant::now();
+            for (completed, elapsed) in [(0, 0), (1, 0), (2, 4), (4, 12)] {
+                finishing.progress(
+                    "fixture",
+                    local_asr::DecodeProgress { completed, total: 4 },
+                    now + Duration::from_secs(elapsed),
+                );
+                let mut ui = hud_finishing(finishing.visible(false).unwrap(), 100., style);
+                let mut tree = Tree::new(ui.as_widget());
+                let mut renderer = iced::Renderer::new(Font::DEFAULT, Pixels(15.));
+                let size = Size::new(100., 28.);
+                let bounds = Rectangle::with_size(size);
+                let layout = ui.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, size),
+                );
+                ui.as_widget().draw(
+                    &tree,
+                    &mut renderer,
+                    &super::super::theme(false),
+                    &renderer::Style::default(),
+                    Layout::new(&layout),
+                    mouse::Cursor::Unavailable,
+                    &bounds,
+                );
+                let pixels = renderer.screenshot(Size::new(200, 56), 2., Color::WHITE);
+                for (left, right) in [(5, 90), (124, 194)] {
+                    let ink = (18..39).any(|y| (left..right).any(|x| pixels[(y * 200 + x) * 4] < 80));
+                    assert!(
+                        ink,
+                        "text must remain on both sides of the compact progress track ({style:?})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stale_finalization_hud_shows_estimate_unavailable_for_both_styles() {
+        use utterlane_desktop::finalization::{
+            SavedSpeechPass, SpeechPassEvent, SpeechPassKind, SpeechPassUpdate,
+        };
+        for style in ProgressBarStyle::ALL {
+            let start = Instant::now() - Duration::from_secs(8);
+            let mut finishing = Finishing::default();
+            finishing.begin_at("fixture".into(), String::new(), None, start);
+            finishing.speech(
+                "fixture",
+                SpeechPassEvent {
+                    attempt: 1,
+                    update: SpeechPassUpdate::Started(SavedSpeechPass {
+                        kind: SpeechPassKind::UnsafeJoin,
+                        frames: 1_000,
+                        sample_rate: 100,
+                        measured_audio_per_wall: Some(2.0),
+                        reused_suffix_frames: 0,
+                    }),
+                },
+                start,
+            );
+            finishing.speech(
+                "fixture",
+                SpeechPassEvent {
+                    attempt: 1,
+                    update: SpeechPassUpdate::Decoder { completed: 1, total: 4 },
+                },
+                start + Duration::from_secs(2),
+            );
+            let take = finishing.visible(false).unwrap();
+            assert!(take.estimate_unavailable_at(Instant::now()));
+            let ui = hud_finishing(take, 200., style);
+            let words = crate::surfaces::surface_words(ui);
+            assert!(words.iter().any(|word| word == "Estimate unavailable"), "{style:?}: {words:?}");
+            assert!(words.iter().all(|word| !word.starts_with('≈')), "{style:?}: {words:?}");
+            assert!(
+                words.iter().any(|word| word == "25%"),
+                "the measured percentage remains visible ({style:?}): {words:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn separate_track_keeps_reason_percentage_and_track_stack() {
+        for style in ProgressBarStyle::ALL {
+            for dark in [false, true] {
+                let start = Instant::now() - Duration::from_secs(2);
+                let mut finishing = Finishing::default();
+                finishing.begin_at("fixture".into(), String::new(), None, start);
+                finishing.progress(
+                    "fixture",
+                    local_asr::DecodeProgress { completed: 2, total: 4 },
+                    start + Duration::from_secs(1),
+                );
+                let take = finishing.visible(false).unwrap();
+                assert_eq!(take.reason(), None);
+                // A replay pass switches to the separate-track layout with the reason above the bar.
+                finishing.speech(
+                    "fixture",
+                    utterlane_desktop::finalization::SpeechPassEvent {
+                        attempt: 1,
+                        update: utterlane_desktop::finalization::SpeechPassUpdate::Started(
+                            utterlane_desktop::finalization::SavedSpeechPass {
+                                kind: utterlane_desktop::finalization::SpeechPassKind::UnsafeJoin,
+                                frames: 1_000,
+                                sample_rate: 100,
+                                measured_audio_per_wall: Some(2.0),
+                                reused_suffix_frames: 0,
+                            },
+                        ),
+                    },
+                    start + Duration::from_secs(1),
+                );
+                finishing.speech(
+                    "fixture",
+                    utterlane_desktop::finalization::SpeechPassEvent {
+                        attempt: 1,
+                        update: utterlane_desktop::finalization::SpeechPassUpdate::Decoder {
+                            completed: 1,
+                            total: 4,
+                        },
+                    },
+                    start + Duration::from_secs(2),
+                );
+                let take = finishing.visible(false).unwrap();
+                let mut ui = hud_finishing(take, 220., style);
+                let mut tree = Tree::new(ui.as_widget());
+                let mut renderer = iced::Renderer::new(Font::DEFAULT, Pixels(15.));
+                let size = Size::new(220., 28.);
+                let bounds = Rectangle::with_size(size);
+                let layout = ui.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, size),
+                );
+                ui.as_widget().draw(
+                    &tree,
+                    &mut renderer,
+                    &super::super::theme(dark),
+                    &renderer::Style { text_color: super::super::theme(dark).palette().text },
+                    Layout::new(&layout),
+                    mouse::Cursor::Unavailable,
+                    &bounds,
+                );
+                let pixels = renderer.screenshot(Size::new(220, 28), 1., Color::WHITE);
+                let ink = (0..28).any(|y| (0..220).any(|x| pixels[(y * 220 + x) * 4] < 90));
+                assert!(ink, "separate-track reason and percentage stay visible in dark={dark} {style:?}");
+            }
+        }
+    }
+}

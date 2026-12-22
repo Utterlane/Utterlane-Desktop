@@ -1170,3 +1170,63 @@ fn focused_primary_has_a_visible_ring_in_both_blue_harmony_themes() {
         );
     }
 }
+
+#[test]
+fn appearance_progress_style_picker_changes_with_arrow_keys_and_persists() {
+    use crate::preferences::{self, Section};
+    use crate::progress::ProgressBarStyle;
+    let dir = tempfile::tempdir().unwrap();
+    let mut preferences = preferences::Preferences::load(dir.path()).unwrap();
+    preferences.show(Section::Appearance);
+    let messages = {
+        let mut surface = Surface::at_size(
+            preferences.view().map(Message::Preferences),
+            Size::new(800., 600.),
+        );
+        surface.focus(operation::scope(
+            iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
+            operation::focusable::focus(preferences::PROGRESS_BAR_STYLE_PICKER_ID.into()),
+        ));
+        surface.press(Named::ArrowRight, false)
+    };
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::Preferences(preferences::Message::ProgressBarStyle(
+                ProgressBarStyle::Simplified
+            ))]
+        ),
+        "{messages:?}"
+    );
+    let Message::Preferences(message) = messages.into_iter().next().unwrap() else {
+        unreachable!()
+    };
+    assert!(matches!(
+        preferences.update(message, dir.path()).unwrap(),
+        preferences::Effect::None
+    ));
+    assert_eq!(preferences.progress_bar_style(), ProgressBarStyle::Simplified);
+    assert_eq!(
+        preferences::Preferences::load(dir.path())
+            .unwrap()
+            .progress_bar_style(),
+        ProgressBarStyle::Simplified
+    );
+
+    let mut themed = preferences::Preferences::load(dir.path()).unwrap();
+    themed.show(Section::Appearance);
+    let mut theme_surface = Surface::at_size(
+        themed.view().map(Message::Preferences),
+        Size::new(800., 600.),
+    );
+    theme_surface.focus(operation::scope(
+        iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
+        operation::focusable::focus(preferences::THEME_PICKER_ID.into()),
+    ));
+    assert!(matches!(
+        theme_surface.press(Named::ArrowRight, false).as_slice(),
+        [Message::Preferences(preferences::Message::Theme(
+            preferences::ThemeChoice::Light
+        ))]
+    ));
+}

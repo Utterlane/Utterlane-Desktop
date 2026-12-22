@@ -196,6 +196,15 @@ fn step_body<'a>(s: &'a ViewState, prefs: Option<&'a Preferences>, c: Colors) ->
                     .or_else(|| speech.first())
                 {
                     body = body.push(model_card(card, prefs));
+                    if let Some((bytes, total)) = prefs.transfer_progress() {
+                        body = body.push(crate::progress::bar::<Action>(
+                            prefs.progress_bar_style(),
+                            Some(bytes as f64 / total as f64),
+                            6.,
+                            false,
+                            bytes < total,
+                        ));
+                    }
                 }
                 body = body.push(detail(
                     "All speech model families, every quant and the recognition language are available in Models.",
@@ -254,6 +263,15 @@ fn step_body<'a>(s: &'a ViewState, prefs: Option<&'a Preferences>, c: Colors) ->
                     .find(|card| card.speaker && !card.user_added)
                 {
                     body = body.push(model_card(card, prefs));
+                    if let Some((bytes, total)) = prefs.transfer_progress() {
+                        body = body.push(crate::progress::bar::<Action>(
+                            prefs.progress_bar_style(),
+                            Some(bytes as f64 / total as f64),
+                            6.,
+                            false,
+                            bytes < total,
+                        ));
+                    }
                 }
             }
             body

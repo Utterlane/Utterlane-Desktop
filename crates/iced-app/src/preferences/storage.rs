@@ -1,3 +1,4 @@
+use crate::progress::ProgressBarStyle;
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -33,6 +34,8 @@ impl fmt::Display for ThemeChoice {
 #[serde(default, deny_unknown_fields)]
 pub(super) struct UiSettings {
     pub appearance: ThemeChoice,
+    #[serde(default)]
+    pub progress_bar_style: ProgressBarStyle,
     pub hud_percent: u16,
     pub collapse_hud: bool,
     #[serde(skip_serializing_if = "MacHudBars::is_empty")]
@@ -51,6 +54,7 @@ impl Default for UiSettings {
     fn default() -> Self {
         Self {
             appearance: ThemeChoice::System,
+            progress_bar_style: ProgressBarStyle::BarberPole,
             hud_percent: 100,
             collapse_hud: true,
             mac_hud_bars: MacHudBars::default(),

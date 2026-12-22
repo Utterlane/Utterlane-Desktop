@@ -2231,6 +2231,9 @@ impl App {
     pub(crate) fn dark(&self) -> bool {
         self.prefs.appearance().unwrap_or(self.system_dark)
     }
+    pub(crate) fn progress_bar_style(&self) -> crate::progress::ProgressBarStyle {
+        self.prefs.progress_bar_style()
+    }
     fn theme(&self) -> Theme {
         workspace::theme(self.dark())
     }
@@ -2447,9 +2450,17 @@ impl App {
                     Some(&self.prefs),
                     self.dark(),
                 ).map(Message::Workspace),
-                Page::History => surfaces::history(&self.history, &self.import_queue),
+                Page::History => surfaces::history_with_style(
+                    &self.history,
+                    &self.import_queue,
+                    self.progress_bar_style(),
+                ),
                 Page::Imports => surfaces::imports(self),
-                _ => workspace::page(&self.workspace, self.dark()).map(Message::Workspace),
+                _ => workspace::page_with_preferences(
+                    &self.workspace,
+                    Some(&self.prefs),
+                    self.dark(),
+                ).map(Message::Workspace),
             }
         };
         let body = workspace::shell(
@@ -4146,6 +4157,7 @@ impl App {
                     "Hotkeys" => Hotkeys,
                     "Capture modes" => Capture,
                     "Floating controls" => Floating,
+                    "Appearance" => Appearance,
                     "Storage & privacy" => Storage,
                     "About" => About,
                     _ => General,

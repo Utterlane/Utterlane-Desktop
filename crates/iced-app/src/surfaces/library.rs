@@ -1,6 +1,7 @@
 //! History, the transcript picker, and the import queue share stable job IDs. Preview strings are never used as the source for delivery or export.
 use super::{Action, App, Message, Search, action_button, named_action_button};
 use crate::app::{detail_audio::{Action as AudioAction, Source}, playback::PlaybackStatus};
+use crate::progress::ProgressBarStyle;
 use crate::workspace::{BUTTON_PADDING, Look as WorkspaceLook, animated_switch, keyboard_choice};
 use iced::advanced::text::{self as shaping, Paragraph};
 use iced::advanced::{
@@ -8,8 +9,8 @@ use iced::advanced::{
     widget::{Id, Operation, Tree, operate, operation, tree},
 };
 use iced::widget::{
-    Column, Text, button, column, container, progress_bar, row, scrollable, space, svg, text,
-    text_input, tooltip,
+    Column, Text, button, column, container, row, scrollable, space, svg, text, text_input,
+    tooltip,
 };
 use iced::{
     Border, Center, Color, Element, Fill, Font, Length, Rectangle, Renderer, Size, Task, Theme,
@@ -313,17 +314,26 @@ impl Widget<Message, Theme, Renderer> for Preview<'_> {
 }
 
 pub fn search(search: &Search, popup: Option<(window::Id, bool)>) -> Element<'_, Message> {
-    search_view(search, popup, None)
+    search_view(search, popup, None, ProgressBarStyle::default())
 }
 
 pub fn history<'a>(search: &'a Search, imports: &'a ImportQueue) -> Element<'a, Message> {
-    search_view(search, None, Some(imports))
+    history_with_style(search, imports, ProgressBarStyle::default())
+}
+
+pub fn history_with_style<'a>(
+    search: &'a Search,
+    imports: &'a ImportQueue,
+    style: ProgressBarStyle,
+) -> Element<'a, Message> {
+    search_view(search, None, Some(imports), style)
 }
 
 fn search_view<'a>(
     search: &'a Search,
     popup: Option<(window::Id, bool)>,
     imports: Option<&'a ImportQueue>,
+    style: ProgressBarStyle,
 ) -> Element<'a, Message> {
     let picker = popup.is_some();
     let field = text_input(
@@ -541,7 +551,7 @@ fn search_view<'a>(
             filter("Agentic", HistoryFilter::Agentic),
         ].spacing(8).wrap(),
     ]
-    .extend(imports.and_then(|queue| history_imports(queue, search)))
+    .extend(imports.and_then(|queue| history_imports(queue, search, style)))
     .push(list)
     .extend(more)
     .spacing(12);
@@ -557,7 +567,11 @@ fn search_view<'a>(
     )
 }
 
-fn history_imports<'a>(queue: &'a ImportQueue, search: &Search) -> Option<Element<'a, Message>> {
+fn history_imports<'a>(
+    queue: &'a ImportQueue,
+    search: &Search,
+    style: ProgressBarStyle,
+) -> Option<Element<'a, Message>> {
     if !matches!(search.filter, HistoryFilter::All | HistoryFilter::Imports) {
         return None;
     }
@@ -568,7 +582,11 @@ fn history_imports<'a>(queue: &'a ImportQueue, search: &Search) -> Option<Elemen
     matching.peek()?;
     let mut rows = column![divider(), strong("Imports in progress", 15.), muted(queue_eta_text(queue)).size(12)].spacing(8);
     for job in matching {
-        rows = rows.push(active_import_row(job, queue.speaker_model_available));
+        rows = rows.push(active_import_row_with_style(
+            job,
+            queue.speaker_model_available,
+            style,
+        ));
     }
     Some(rows.into())
 }
@@ -588,7 +606,18 @@ fn remaining_time(remaining: Duration) -> String {
     crate::app::hud::format_recording_time(seconds)
 }
 
-pub(super) fn active_import_row(file: &ActiveImport, model_available: bool) -> Element<'_, Message> {
+pub(super) fn active_import_row(
+    file: &ActiveImport,
+    model_available: bool,
+) -> Element<'_, Message> {
+    active_import_row_with_style(file, model_available, ProgressBarStyle::default())
+}
+
+pub(super) fn active_import_row_with_style(
+    file: &ActiveImport,
+    model_available: bool,
+    style: ProgressBarStyle,
+) -> Element<'_, Message> {
     let state = match file.stage {
         ImportStage::Queued => "Queued",
         ImportStage::AwaitingLive => "Awaiting live transcription",
@@ -598,6 +627,7 @@ pub(super) fn active_import_row(file: &ActiveImport, model_available: bool) -> E
         ImportStage::Saving => "Saving result…",
         ImportStage::Cancelling => "Cancelling…",
     };
+    let now = Instant::now();
     let percent = file.audio.percent();
     let measurement = match (file.audio.processed, file.audio.total, percent) {
         (processed, Some(total), Some(percent)) => format!(
@@ -612,10 +642,16 @@ pub(super) fn active_import_row(file: &ActiveImport, model_available: bool) -> E
         muted(measurement).size(12),
     ].width(Fill).spacing(4);
     if let Some(percent) = percent {
-        details = details.push(progress_bar(0.0..=100.0, f32::from(percent)).girth(5));
+        let animated = file.stage == ImportStage::Decoding && !file.audio.estimate_unavailable_at(now);
+        details = details.push(crate::progress::bar::<Message>(
+            style,
+            Some(f64::from(percent) / 100.),
+            5.,
+            false,
+            animated,
+        ));
     }
     if file.stage == ImportStage::Decoding {
-        let now = Instant::now();
         let time = match file.audio.eta_at(now) {
             Some(remaining) => format!("≈ {} left to transcribe", remaining_time(remaining)),
             None if file.audio.estimate_unavailable_at(now) => "Estimate unavailable".into(),
@@ -689,7 +725,11 @@ pub fn imports(app: &App) -> Element<'_, Message> {
     let mut count = app.import_queue.jobs.len();
     let active: HashSet<_> = app.import_queue.jobs.iter().map(|file| file.id.as_str()).collect();
     for file in &app.import_queue.jobs {
-        jobs = jobs.push(divider()).push(active_import_row(file, app.import_queue.speaker_model_available));
+        jobs = jobs.push(divider()).push(active_import_row_with_style(
+            file,
+            app.import_queue.speaker_model_available,
+            app.progress_bar_style(),
+        ));
     }
     for (id, name, stage) in &app.queue {
         if id.starts_with("take-") || active.contains(id.as_str())

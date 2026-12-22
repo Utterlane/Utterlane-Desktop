@@ -996,3 +996,162 @@ fn retention_form_waits_for_confirmed_consent_and_emits_only_one_policy_request(
     assert_eq!(fs::read(source).unwrap(), b"fixture original");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn progress_bar_style_defaults_to_barber_pole_and_loads_from_legacy_ui_preferences() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    assert_eq!(ProgressBarStyle::default(), ProgressBarStyle::BarberPole);
+    assert_eq!(ProgressBarStyle::BarberPole.to_string(), "Barber pole");
+    assert_eq!(ProgressBarStyle::Simplified.to_string(), "Simplified");
+    assert_eq!(
+        Preferences::load(root).unwrap().progress_bar_style(),
+        ProgressBarStyle::BarberPole
+    );
+    fs::write(
+        root.join(storage::FILE),
+        br#"{"appearance":"dark","hud_percent":120}"#,
+    )
+    .unwrap();
+    let legacy = Preferences::load(root).unwrap();
+    assert_eq!(legacy.appearance(), Some(true));
+    assert_eq!(legacy.hud_scale(), 1.2);
+    assert_eq!(legacy.progress_bar_style(), ProgressBarStyle::BarberPole);
+}
+
+#[test]
+fn progress_bar_style_persists_immediately_without_touching_other_preferences() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let service = root.join("settings.json");
+    fs::write(&service, b"service owns this file").unwrap();
+    let mut prefs = Preferences::load(root).unwrap();
+    prefs.update(Message::Theme(ThemeChoice::Dark), root).unwrap();
+    prefs.update(Message::HudScale(175), root).unwrap();
+    prefs.update(Message::CollapseHud(false), root).unwrap();
+    assert!(matches!(
+        prefs
+            .update(
+                Message::ProgressBarStyle(ProgressBarStyle::Simplified),
+                root
+            )
+            .unwrap(),
+        Effect::None
+    ));
+    let reopened = Preferences::load(root).unwrap();
+    assert_eq!(reopened.progress_bar_style(), ProgressBarStyle::Simplified);
+    assert_eq!(reopened.appearance(), Some(true));
+    assert_eq!(reopened.hud_scale(), 1.75);
+    assert!(!reopened.collapse_hud());
+    assert_eq!(fs::read(&service).unwrap(), b"service owns this file");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join(storage::FILE)).unwrap()).unwrap();
+    assert_eq!(saved["progress_bar_style"], "simplified");
+
+    prefs.update(Message::Theme(ThemeChoice::Light), root).unwrap();
+    let reopened = Preferences::load(root).unwrap();
+    assert_eq!(reopened.appearance(), Some(false));
+    assert_eq!(reopened.progress_bar_style(), ProgressBarStyle::Simplified);
+
+    let mut stale = Preferences::load(root).unwrap();
+    let mut current = Preferences::load(root).unwrap();
+    current
+        .update(
+            Message::ProgressBarStyle(ProgressBarStyle::BarberPole),
+            root,
+        )
+        .unwrap();
+    assert!(stale.update(Message::Theme(ThemeChoice::Dark), root).is_err());
+    assert_eq!(
+        Preferences::load(root).unwrap().progress_bar_style(),
+        ProgressBarStyle::BarberPole
+    );
+}
+
+#[test]
+fn appearance_section_owns_theme_and_progress_bar_style_selectors() {
+    let labels: Vec<&str> = super::view::SECTIONS.iter().map(|(_, label)| *label).collect();
+    assert_eq!(labels.first(), Some(&"General"));
+    assert_eq!(labels.iter().filter(|label| **label == "Appearance").count(), 1);
+    assert_eq!(labels.last(), Some(&"Advanced"));
+
+    let mut prefs = Preferences::default();
+    prefs.observe(&options(true, &[]));
+    prefs.show(Section::General);
+    let general = crate::surfaces::surface_words(
+        prefs.view().map(crate::app::Message::Preferences),
+    );
+    assert!(
+        general
+            .iter()
+            .all(|word| word != "Theme" && word != "Barber pole" && word != "Simplified"),
+        "the theme selector moved out of General: {general:?}"
+    );
+    assert!(general.iter().any(|word| word == "Startup"), "{general:?}");
+    assert!(general.iter().any(|word| word == "Live transcription"), "{general:?}");
+
+    prefs.show(Section::Appearance);
+    let appearance = crate::surfaces::surface_words(
+        prefs.view().map(crate::app::Message::Preferences),
+    );
+    for expected in [
+        "Appearance",
+        "Theme",
+        "Progress bars",
+        "Progress bar style",
+    ] {
+        assert!(
+            appearance.iter().any(|word| word == expected),
+            "missing {expected}: {appearance:?}"
+        );
+    }
+    assert!(
+        appearance.iter().any(|word| word.contains("System follows your device")),
+        "{appearance:?}"
+    );
+    assert!(
+        appearance.iter().any(|word| word.contains("Simplified uses one plain solid fill")),
+        "{appearance:?}"
+    );
+    assert!(
+        appearance.iter().any(|word| word.contains("Barber pole uses animated stripes")),
+        "{appearance:?}"
+    );
+
+    let dir = tempdir().unwrap();
+    prefs.update(Message::Theme(ThemeChoice::Dark), dir.path()).unwrap();
+    assert_eq!(Preferences::load(dir.path()).unwrap().appearance(), Some(true));
+    assert_eq!(prefs.progress_bar_style(), ProgressBarStyle::BarberPole);
+}
+
+#[test]
+fn settings_and_onboarding_render_model_transfer_progress_with_the_shared_bar() {
+    let mut prefs = Preferences::default();
+    prefs.observe(&options(true, &[]));
+    prefs.record_transfer(TransferStage::Preparing);
+    assert_eq!(prefs.transfer_progress(), None);
+    prefs.record_model_progress(crate::models::Progress::Transferring { bytes: 1, total: 4 });
+    assert_eq!(prefs.transfer_progress(), Some((1, 4)));
+    prefs.show(Section::Models);
+    let settings = crate::surfaces::surface_words(
+        prefs.view().map(crate::app::Message::Preferences),
+    );
+    assert!(
+        settings
+            .iter()
+            .any(|word| word.starts_with("Transferring model · ")),
+        "{settings:?}"
+    );
+    let mut state = crate::workspace::ViewState {
+        page: crate::workspace::Page::Guide,
+        width: 1200.,
+        ..Default::default()
+    };
+    state.guide.go_to(2);
+    let _ = crate::surfaces::surface_words(
+        crate::workspace::page_with_preferences(&state, Some(&prefs), false)
+            .map(crate::app::Message::Workspace),
+    );
+    prefs.record_model_progress(crate::models::Progress::Verifying);
+    assert_eq!(prefs.transfer_progress(), None);
+}

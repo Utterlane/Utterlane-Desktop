@@ -11,8 +11,8 @@ mod tests;
 mod view;
 pub(crate) use view::{
     DIAGNOSTICS_OPEN_ID, LIVE_JOIN_BOUNDARY_SAFE_ID, LIVE_JOIN_MOBILE_TIMESTAMP_ID,
-    MODEL_CANCEL_ID, MODEL_CONFIRM_SCOPE, SETTINGS_CLOSE_ID, SETTINGS_CONTENT_SCOPE,
-    SETTINGS_FOCUS_SCOPE, catalog_control_id,
+    MODEL_CANCEL_ID, MODEL_CONFIRM_SCOPE, PROGRESS_BAR_STYLE_PICKER_ID, SETTINGS_CLOSE_ID,
+    SETTINGS_CONTENT_SCOPE, SETTINGS_FOCUS_SCOPE, THEME_PICKER_ID, catalog_control_id,
 };
 
 pub use diagnostics::{DiagnosticFailure, TransferStage};
@@ -27,6 +27,7 @@ use std::{
     path::{Path, PathBuf},
 };
 pub use storage::ThemeChoice;
+pub(crate) use crate::progress::ProgressBarStyle;
 use storage::UiSettings;
 use utterlane_controller::service::{Request, Update};
 use utterlane_desktop::{
@@ -38,6 +39,7 @@ use utterlane_desktop::{
 pub enum Section {
     #[default]
     General,
+    Appearance,
     Hotkeys,
     Floating,
     Reminders,
@@ -85,6 +87,7 @@ pub enum Message {
     CopyDiagnostics,
     ExportDiagnostics,
     Theme(ThemeChoice),
+    ProgressBarStyle(ProgressBarStyle),
     HudScale(u16),
     CollapseHud(bool),
     OpenHudAtLaunch(bool),
@@ -322,6 +325,18 @@ impl Preferences {
 
     pub fn hud_scale(&self) -> f32 {
         f32::from(self.saved.unwrap_or_default().hud_percent) / 100.0
+    }
+
+    pub fn progress_bar_style(&self) -> ProgressBarStyle {
+        self.ui_choice().progress_bar_style
+    }
+
+    pub(crate) fn transfer_progress(&self) -> Option<(u64, u64)> {
+        if self.model_stage == Some(TransferStage::Transferring) {
+            self.model_bytes.filter(|(_, total)| *total > 0)
+        } else {
+            None
+        }
     }
 
     pub fn next_hud_scale(&self, increase: bool) -> Option<u16> {
@@ -852,6 +867,11 @@ impl Preferences {
             Message::Theme(theme) => {
                 let mut next = self.ui_choice();
                 next.appearance = theme;
+                return self.save_ui(next, root);
+            }
+            Message::ProgressBarStyle(style) => {
+                let mut next = self.ui_choice();
+                next.progress_bar_style = style;
                 return self.save_ui(next, root);
             }
             Message::CollapseHud(enabled) => {
