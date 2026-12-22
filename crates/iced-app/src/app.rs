@@ -6356,6 +6356,9 @@ mod update_tests {
             },
             1,
         );
+        // The synthetic fixture launch path is not a real installed package;
+        // declare the portable backend eligible for this state-machine test.
+        center.set_app_eligibility_for_test(Ok(()));
         center
     }
 
