@@ -977,6 +977,8 @@ pub(crate) fn run_with_platform(
         reported_readiness: None,
         #[cfg(test)]
         engine_migrations: utterlane_desktop::migration::ENGINE_MIGRATIONS,
+        #[cfg(test)]
+        bundled_package_executable: None,
     };
     service.startup();
     service.startup_complete = true;
@@ -1482,6 +1484,8 @@ struct Service {
     reported_readiness: Option<UpdateReadiness>,
     #[cfg(test)]
     engine_migrations: &'static [utterlane_desktop::migration::Migration],
+    #[cfg(test)]
+    bundled_package_executable: Option<PathBuf>,
 }
 
 struct ImportSelection {
@@ -5271,11 +5275,17 @@ impl Service {
             &timestamp,
             registry,
         )
-        .map_err(|_| {
-            EngineOperationError::Failed(
-                "The engine update migration could not be applied; original data was restored."
-                    .into(),
-            )
+        .map_err(|error| {
+            use utterlane_desktop::migration::MigrationError;
+            let message = match error {
+                MigrationError::Recovery(_) => {
+                    "The engine update migration failed and original data restoration is still pending; the previous engine remains active."
+                }
+                _ => {
+                    "The engine update migration could not be applied; original data was restored."
+                }
+            };
+            EngineOperationError::Failed(message.into())
         })?;
         if guard
             .activate(&store, &canonical_staged, identity)
@@ -5309,22 +5319,63 @@ impl Service {
         self.send(Update::EngineInstallFinished { request_id, result });
     }
 
-    fn use_bundled_engine_result(&mut self) -> Result<EngineSummary, EngineOperationError> {
-        if self.settings.engine.is_some() {
-            return Err(EngineOperationError::Failed(
-                "An external engine is selected in Engine settings.".into(),
-            ));
+    fn bundled_engine_executable(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        let package = self.bundled_package_executable.clone()?;
+        #[cfg(not(test))]
+        let package = std::env::current_exe().ok()?;
+        let resolved =
+            local_asr::engine::resolve_bundled_engine(&package, local_asr::CpuFeatures::detect())?;
+        matches!(resolved.source, local_asr::engine::EngineSource::Bundled)
+            .then_some(resolved.executable)
+    }
+
+    /// Validate the package engine that will actually become active instead of
+    /// the managed engine that `active_executable` would resolve while the
+    /// pointer still exists.
+    fn validate_bundled_engine_for_switch(&self) -> Result<(), EngineOperationError> {
+        let rejected = || {
+            EngineOperationError::Failed(
+                "The bundled CrispASR engine is unavailable or incompatible with the selected speech model; the current engine selection was kept."
+                    .into(),
+            )
+        };
+        let executable = self.bundled_engine_executable().ok_or_else(rejected)?;
+        match self.settings.model.as_deref() {
+            Some(model) if model.is_file() => {
+                local_asr::CrispAsr::new_with_cancellation(
+                    &executable,
+                    model,
+                    self.recognition.clone(),
+                )
+                .map(drop)
+                .map_err(|_| rejected())
+            }
+            Some(_) => Err(rejected()),
+            None => local_asr::validate_executable(&executable)
+                .map(drop)
+                .map_err(|_| rejected()),
         }
+    }
+
+    fn use_bundled_engine_result(&mut self) -> Result<EngineSummary, EngineOperationError> {
         if let Some(reason) = self.update_readiness().reason {
             return Err(EngineOperationError::Busy(reason));
         }
-        let before = EngineSummary::active(None);
-        if !matches!(before.source(), local_asr::engine::EngineSource::Managed { .. }) {
+        self.validate_bundled_engine_for_switch()?;
+        let before = EngineSummary::active(self.settings.engine.as_deref());
+        let engines_root = self.root().join("engines");
+        let pointer_path = engines_root.join(local_asr::engine::ACTIVE_POINTER_FILE);
+        let pointer_present = fs::symlink_metadata(&pointer_path).is_ok();
+        if self.settings.engine.is_none()
+            && !matches!(before.source(), local_asr::engine::EngineSource::Managed { .. })
+            && !pointer_present
+        {
             return Err(EngineOperationError::Failed(
                 "The bundled engine is already active.".into(),
             ));
         }
-        let engines_root = self.root().join("engines");
+        let switching_external = self.settings.engine.is_some();
         let canonical_engines = engines_root.canonicalize().ok();
         let mut referenced = BTreeSet::new();
         let raw_references = match self.store() {
@@ -5369,6 +5420,7 @@ impl Service {
                 referenced.insert(canonical);
             }
         }
+        let pointer_snapshot = pointer_present.then(|| store.active_pointer().ok()).flatten();
         let mut guard = local_asr::engine::begin_engine_switch()
             .map_err(|_| EngineOperationError::Failed("An engine switch is already in progress.".into()))?;
         guard.stop_resident().map_err(|_| {
@@ -5381,15 +5433,38 @@ impl Service {
                 "The managed engine pointer could not be cleared; the previous engine remains active.".into(),
             )
         })?;
+        if switching_external {
+            let mut next = self.settings.clone();
+            next.engine = None;
+            if self.save(next).is_err() {
+                let pointer_restored = if pointer_present {
+                    pointer_snapshot
+                        .as_ref()
+                        .is_some_and(|pointer| store.restore_active_pointer(pointer).is_ok())
+                } else {
+                    true
+                };
+                drop(guard);
+                return Err(EngineOperationError::Failed(if pointer_restored {
+                    "The bundled engine selection could not be saved; the previous engine selection was kept."
+                        .into()
+                } else {
+                    "The bundled engine selection could not be saved and the managed engine pointer could not be restored; restart Utterlane before switching engines."
+                        .into()
+                }));
+            }
+        }
         drop(guard);
+        if !switching_external {
+            local_asr::resident::select(
+                self.settings.engine.is_none().then(|| self.settings.model.clone()).flatten(),
+            );
+        }
         let cleanup_error = if cleanup_skipped {
             None
         } else {
             store.cleanup_unreferenced(&referenced).err()
         };
-        local_asr::resident::select(
-            self.settings.engine.is_none().then(|| self.settings.model.clone()).flatten(),
-        );
         let summary = EngineSummary::active(self.settings.engine.as_deref());
         self.send(Update::EngineSummary(summary.clone()));
         if cleanup_skipped {

@@ -706,6 +706,24 @@ fn resolve_managed(
     Some((pointer, identity, root, engine))
 }
 
+/// Resolve the package-bundled engine directly from the application layout,
+/// ignoring any managed pointer or explicit external selection.
+pub fn resolve_bundled_engine(
+    package_executable: &Path,
+    features: crate::CpuFeatures,
+) -> Option<ResolvedEngine> {
+    let package_root = package_executable.parent()?;
+    let engine = crate::cpu::engine_in_root(package_root, features)?;
+    let identity = read_identity(package_root).ok();
+    Some(ResolvedEngine {
+        source: EngineSource::Bundled,
+        root: package_root.to_path_buf(),
+        executable: engine.executable,
+        tier: engine.tier,
+        identity,
+    })
+}
+
 pub fn resolve_engine(
     package_executable: &Path,
     explicit: Option<&Path>,
@@ -739,16 +757,7 @@ pub fn resolve_engine(
             identity: Some(identity),
         });
     }
-    let package_root = package_executable.parent()?;
-    let engine = crate::cpu::engine_in_root(package_root, features)?;
-    let identity = read_identity(package_root).ok();
-    Some(ResolvedEngine {
-        source: EngineSource::Bundled,
-        root: package_root.to_path_buf(),
-        executable: engine.executable,
-        tier: engine.tier,
-        identity,
-    })
+    resolve_bundled_engine(package_executable, features)
 }
 
 pub fn active_engine() -> Option<ResolvedEngine> {
@@ -1134,6 +1143,12 @@ impl ManagedEngines {
         };
         write_active_pointer(&self.root, &pointer)?;
         Ok(pointer)
+    }
+
+    /// Restore a previously validated active pointer snapshot, used to roll
+    /// back a failed switch that cleared the pointer before settings were saved.
+    pub fn restore_active_pointer(&self, pointer: &ActiveEnginePointer) -> Result<(), EngineError> {
+        write_active_pointer(&self.root, pointer)
     }
 
     pub fn use_bundled(&self) -> Result<(), EngineError> {

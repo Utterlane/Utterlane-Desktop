@@ -43,6 +43,77 @@ fn write_engine(root: &Path, revision: char, version: &str) -> local_asr::engine
     identity
 }
 
+fn write_engine_bytes(
+    root: &Path,
+    revision: char,
+    version: &str,
+    data: &[u8],
+) -> local_asr::engine::EngineIdentity {
+    let crispasr = std::iter::repeat_n(revision, 40).collect::<String>();
+    let ggml = std::iter::repeat_n('f', 40).collect::<String>();
+    let id = local_asr::engine::derive_engine_id(&crispasr, &ggml).unwrap();
+    fs::create_dir_all(root.join("crispasr")).unwrap();
+    let rel = format!("crispasr/{}", engine_exe_name());
+    fs::write(root.join(&rel), data).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root.join(&rel), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let identity = local_asr::engine::EngineIdentity {
+        schema: 1,
+        engine_id: id,
+        version: version.to_string(),
+        crispasr_revision: crispasr,
+        ggml_revision: ggml,
+        platform: local_asr::engine::current_platform().into(),
+        min_app_version: "0.51.0".into(),
+        files: vec![local_asr::engine::EngineFile {
+            path: rel,
+            bytes: data.len() as u64,
+            sha256: sha256(data),
+            mode: None,
+        }],
+    };
+    fs::write(
+        root.join("engine.json"),
+        serde_json::to_vec_pretty(&identity).unwrap(),
+    )
+    .unwrap();
+    identity
+}
+
+fn staged_engine_with_bytes(
+    root: &Path,
+    revision: char,
+    version: &str,
+    data: &[u8],
+) -> (PathBuf, local_asr::engine::EngineIdentity) {
+    let staged = root.join("engines").join(format!(".staging-{revision}"));
+    fs::create_dir_all(&staged).unwrap();
+    let identity = write_engine_bytes(&staged, revision, version, data);
+    (staged, identity)
+}
+
+fn compile_volatile_cli(destination: &Path) {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../desktop/tests/recording/volatile_cli.rs");
+    let output = std::process::Command::new("rustc")
+        .args(["--edition=2024", "-C", "debuginfo=0", "-o"])
+        .arg(destination)
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn staged_engine(root: &Path, revision: char) -> (PathBuf, local_asr::engine::EngineIdentity) {
     staged_engine_with_version(root, revision, "CrispASR 1.0")
 }
@@ -71,6 +142,15 @@ fn harness() -> Harness {
     let workspace = AppData::open(&root).unwrap();
     fs::create_dir_all(root.join("engines")).unwrap();
     local_asr::engine::configure_managed_root(Some(&root.join("engines")));
+    let bundled_package = root.join("bundled-package");
+    fs::create_dir_all(bundled_package.join("crispasr")).unwrap();
+    let bundled_engine = bundled_package.join("crispasr").join(engine_exe_name());
+    fs::copy(std::env::current_exe().unwrap(), &bundled_engine).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bundled_engine, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let (ui_tx, ui_rx) = mpsc::channel();
     let (tx, _inbox) = mpsc::channel();
     let (reader, _reader_rx) = mpsc::channel();
@@ -162,6 +242,10 @@ fn harness() -> Harness {
         importing: None,
         reported_readiness: None,
         engine_migrations: utterlane_desktop::migration::ENGINE_MIGRATIONS,
+        bundled_package_executable: Some(bundled_package.join(format!(
+            "utterlane{}",
+            std::env::consts::EXE_SUFFIX
+        ))),
     };
     Harness {
         _dir: dir,
@@ -390,19 +474,11 @@ fn use_bundled_engine_clears_pointer_keeps_referenced_jobs_and_respects_external
     store.enqueue_take("take-pending", &selection).unwrap();
     h.service.jobs = Some(store);
 
-    // External selection is authoritative and refuses bundled switching.
+    // External selection remains authoritative for normal engine activation.
     let external = h.root.join("external.exe");
     fs::write(&external, b"external").unwrap();
     h.service.settings.engine = Some(external.clone());
-    h.service
-        .handle(Request::UseBundledEngine { request_id: 2 })
-        .unwrap();
-    let result = finished_result(&h.ui, 2);
-    assert!(
-        matches!(result, Err(EngineOperationError::Failed(message)) if message.contains("external engine"))
-    );
-    assert!(h.root.join("engines/active.json").is_file());
-    // Installing while external is selected activates managed pointer but reports External status.
+    // Installing while external is selected activates the managed pointer but reports External status.
     let (second_staged, second_identity) = staged_engine(&h.root, 'b');
     h.service
         .handle(Request::InstallEngine {
@@ -416,9 +492,10 @@ fn use_bundled_engine_clears_pointer_keeps_referenced_jobs_and_respects_external
     assert_eq!(summary.source(), &local_asr::engine::EngineSource::External);
     assert_eq!(h.service.settings.engine.as_deref(), Some(external.as_path()));
 
-    // With no external selection, Use bundled clears the pointer and keeps the referenced engine.
-    h.service.settings.engine = None;
+    // An explicit bundled switch validates the actual bundled engine and then
+    // clears the external selection and managed pointer in one operation.
     let (c_staged, c_identity) = staged_engine(&h.root, 'c');
+    h.service.settings.engine = None;
     h.service
         .handle(Request::InstallEngine {
             request_id: 4,
@@ -428,13 +505,124 @@ fn use_bundled_engine_clears_pointer_keeps_referenced_jobs_and_respects_external
         })
         .unwrap();
     let _ = finished_result(&h.ui, 4);
+    h.service.settings.engine = Some(external.clone());
     h.service
         .handle(Request::UseBundledEngine { request_id: 5 })
         .unwrap();
     let summary = finished_result(&h.ui, 5).unwrap();
     assert_eq!(summary.source(), &local_asr::engine::EngineSource::Bundled);
+    assert_eq!(h.service.settings.engine, None);
     assert!(!h.root.join("engines/active.json").exists());
     assert!(h.root.join("engines").join(&identity.engine_id).is_dir());
+}
+
+#[test]
+fn bundled_switch_validates_bundled_engine_when_managed_is_incompatible() {
+    let mut h = harness();
+    let (staged, _managed) = staged_engine(&h.root, 'a');
+    h.service
+        .handle(Request::InstallEngine {
+            request_id: 1,
+            staged_root: staged,
+            identity: _managed.clone(),
+            migrations: vec![],
+        })
+        .unwrap();
+    finished_result(&h.ui, 1).unwrap();
+    let model = h.root.join("model.gguf");
+    fs::write(&model, b"GGUF").unwrap();
+    let external = h.root.join("external.exe");
+    fs::write(&external, b"external").unwrap();
+    let initial = Settings {
+        engine: Some(external.clone()),
+        model: Some(model.clone()),
+        ..Settings::default()
+    };
+    initial.save(&h.root).unwrap();
+    h.service.settings = initial;
+    let bundled_exe = h
+        .root
+        .join("bundled-package/crispasr")
+        .join(engine_exe_name());
+    compile_volatile_cli(&bundled_exe);
+
+    h.service
+        .handle(Request::UseBundledEngine { request_id: 2 })
+        .unwrap();
+    let (result, _) = finished_and_notices(&h.ui, 2);
+    let summary = result.expect("a valid bundled engine must switch even when the managed engine is incompatible");
+    assert_eq!(summary.source(), &local_asr::engine::EngineSource::Bundled);
+    assert_eq!(h.service.settings.engine, None);
+    assert_eq!(h.service.settings.model.as_deref(), Some(model.as_path()));
+    assert!(!h.root.join("engines/active.json").exists());
+    let saved = Settings::load(&h.root).unwrap();
+    assert_eq!(saved.engine, None);
+    assert_eq!(saved.model.as_deref(), Some(model.as_path()));
+}
+
+#[test]
+fn bundled_switch_rejects_incompatible_bundled_engine_even_when_managed_is_valid() {
+    let mut h = harness();
+    let fixture = h
+        .root
+        .join(format!("volatile-fixture{}", std::env::consts::EXE_SUFFIX));
+    compile_volatile_cli(&fixture);
+    let fixture_bytes = fs::read(&fixture).unwrap();
+    let (staged, managed) =
+        staged_engine_with_bytes(&h.root, 'b', "CrispASR 1.0", &fixture_bytes);
+    h.service
+        .handle(Request::InstallEngine {
+            request_id: 1,
+            staged_root: staged,
+            identity: managed.clone(),
+            migrations: vec![],
+        })
+        .unwrap();
+    finished_result(&h.ui, 1).unwrap();
+    let model = h.root.join("model.gguf");
+    fs::write(&model, b"GGUF").unwrap();
+    let external = h.root.join("external.exe");
+    fs::write(&external, b"external").unwrap();
+    let initial = Settings {
+        engine: Some(external.clone()),
+        model: Some(model.clone()),
+        ..Settings::default()
+    };
+    initial.save(&h.root).unwrap();
+    h.service.settings = initial;
+    let bundled_exe = h
+        .root
+        .join("bundled-package/crispasr")
+        .join(engine_exe_name());
+    fs::write(&bundled_exe, b"not a valid bundled engine").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bundled_exe, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    h.service
+        .handle(Request::UseBundledEngine { request_id: 2 })
+        .unwrap();
+    let (result, _) = finished_and_notices(&h.ui, 2);
+    assert!(
+        matches!(result, Err(EngineOperationError::Failed(ref message))
+            if message.contains("bundled CrispASR engine") && message.contains("kept")),
+        "{result:?}"
+    );
+    let pointer = local_asr::engine::ManagedEngines::new(&h.root)
+        .active_pointer()
+        .unwrap();
+    assert_eq!(pointer.engine_id, managed.engine_id);
+    assert_eq!(h.service.settings.engine.as_deref(), Some(external.as_path()));
+    assert_eq!(h.service.settings.model.as_deref(), Some(model.as_path()));
+    let saved = Settings::load(&h.root).unwrap();
+    assert_eq!(saved.engine.as_deref(), Some(external.as_path()));
+    assert_eq!(saved.model.as_deref(), Some(model.as_path()));
+    assert_eq!(
+        local_asr::engine::active_engine_status(Some(&external)).source,
+        local_asr::engine::EngineSource::External
+    );
 }
 
 #[test]
@@ -644,6 +832,294 @@ fn cleanup_preserves_engine_referenced_by_damaged_raw_job_manifest() {
     assert!(job_engine.is_dir(), "canonical raw job reference protects its engine");
     assert!(!unreferenced.exists(), "unreferenced verified engine is cleaned");
     assert!(!h.root.join("engines/active.json").exists());
+}
+
+fn engine_notice(id: &str, summary: &str) -> utterlane_desktop::migration::MigrationNotice {
+    utterlane_desktop::migration::MigrationNotice {
+        id: id.into(),
+        summary: summary.into(),
+    }
+}
+
+fn apply_engine_m1(
+    workspace: &utterlane_desktop::migration::MigrationWorkspace,
+) -> Result<(), String> {
+    let old = workspace.read(Path::new("settings.json"))?;
+    let text = String::from_utf8_lossy(&old);
+    workspace.write(Path::new("settings.json"), format!("{text}+m1").as_bytes())
+}
+
+fn apply_engine_m2(
+    workspace: &utterlane_desktop::migration::MigrationWorkspace,
+) -> Result<(), String> {
+    let old = workspace.read(Path::new("settings.json"))?;
+    let text = String::from_utf8_lossy(&old);
+    workspace.write(Path::new("settings.json"), format!("{text}+m2").as_bytes())
+}
+
+fn apply_engine_m2_failure(
+    _workspace: &utterlane_desktop::migration::MigrationWorkspace,
+) -> Result<(), String> {
+    Err("second migration failed".into())
+}
+
+static RETRY_ACTIVATION_TARGET: std::sync::Mutex<Option<(PathBuf, String)>> =
+    std::sync::Mutex::new(None);
+
+fn apply_engine_m2_then_sabotage_activation(
+    workspace: &utterlane_desktop::migration::MigrationWorkspace,
+) -> Result<(), String> {
+    apply_engine_m2(workspace)?;
+    let (root, engine_id) = RETRY_ACTIVATION_TARGET
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("retry activation target");
+    fs::create_dir_all(root.join("engines").join(engine_id)).map_err(|error| error.to_string())
+}
+
+static RETRY_RESTORE_ROOT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+fn apply_engine_m2_then_sabotage_restore(
+    workspace: &utterlane_desktop::migration::MigrationWorkspace,
+) -> Result<(), String> {
+    apply_engine_m2(workspace)?;
+    let root = RETRY_RESTORE_ROOT
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("retry restore root");
+    let destination = root.join("settings.json");
+    let _ = fs::remove_file(&destination);
+    fs::create_dir(&destination).map_err(|error| error.to_string())?;
+    Err("second migration failed after making restore impossible".into())
+}
+
+fn install_old_engine(h: &mut Harness) -> local_asr::engine::EngineIdentity {
+    let (staged, identity) = staged_engine_with_version(&h.root, 'a', "0.51.0");
+    h.service
+        .handle(Request::InstallEngine {
+            request_id: 1,
+            staged_root: staged,
+            identity: identity.clone(),
+            migrations: vec![],
+        })
+        .unwrap();
+    finished_result(&h.ui, 1).unwrap();
+    identity
+}
+
+fn seed_completed_m1(h: &Harness, notice: &utterlane_desktop::migration::MigrationNotice) {
+    let m1 = utterlane_desktop::migration::Migration {
+        id: "settings-m1",
+        introduced_in: "0.52.0",
+        affected: affected_engine_settings,
+        apply: apply_engine_m1,
+    };
+    utterlane_desktop::migration::run_engine_migrations(
+        &h.root,
+        "0.52.0",
+        std::slice::from_ref(notice),
+        "20261222T100000Z",
+        std::slice::from_ref(&m1),
+    )
+    .unwrap();
+}
+
+fn m1_migration() -> utterlane_desktop::migration::Migration {
+    utterlane_desktop::migration::Migration {
+        id: "settings-m1",
+        introduced_in: "0.52.0",
+        affected: affected_engine_settings,
+        apply: apply_engine_m1,
+    }
+}
+
+#[test]
+fn engine_retry_after_crash_restores_prior_completed_migration_on_next_failure() {
+    let mut h = harness();
+    let old_identity = install_old_engine(&mut h);
+    fs::write(h.root.join("settings.json"), b"old-settings").unwrap();
+    let n1 = engine_notice("settings-m1", "First migration");
+    let n2 = engine_notice("settings-m2", "Second migration");
+    seed_completed_m1(&h, &n1);
+    assert_eq!(
+        fs::read(h.root.join("settings.json")).unwrap(),
+        b"old-settings+m1"
+    );
+    let m2 = utterlane_desktop::migration::Migration {
+        id: "settings-m2",
+        introduced_in: "0.52.0",
+        affected: affected_engine_settings,
+        apply: apply_engine_m2_failure,
+    };
+    h.service.engine_migrations =
+        Box::leak(vec![m1_migration(), m2].into_boxed_slice());
+    let (new_staged, new_identity) = staged_engine_with_version(&h.root, 'b', "0.52.0");
+    h.service
+        .handle(Request::InstallEngine {
+            request_id: 2,
+            staged_root: new_staged.clone(),
+            identity: new_identity,
+            migrations: vec![n1, n2],
+        })
+        .unwrap();
+    let (result, _) = finished_and_notices(&h.ui, 2);
+    assert!(
+        matches!(result, Err(EngineOperationError::Failed(ref message))
+            if message.contains("original data was restored")),
+        "{result:?}"
+    );
+    assert_eq!(
+        fs::read(h.root.join("settings.json")).unwrap(),
+        b"old-settings",
+        "the first migration from the earlier attempt is restored too"
+    );
+    let pointer = local_asr::engine::ManagedEngines::new(&h.root)
+        .active_pointer()
+        .unwrap();
+    assert_eq!(pointer.engine_id, old_identity.engine_id);
+    assert!(new_staged.is_dir());
+}
+
+#[test]
+fn engine_retry_success_keeps_prior_completed_migration_and_applies_new_one() {
+    let mut h = harness();
+    let _ = install_old_engine(&mut h);
+    fs::write(h.root.join("settings.json"), b"old-settings").unwrap();
+    let n1 = engine_notice("settings-m1", "First migration");
+    seed_completed_m1(&h, &n1);
+    let m2 = utterlane_desktop::migration::Migration {
+        id: "settings-m2",
+        introduced_in: "0.52.0",
+        affected: affected_engine_settings,
+        apply: apply_engine_m2,
+    };
+    h.service.engine_migrations =
+        Box::leak(vec![m1_migration(), m2].into_boxed_slice());
+    let n2 = engine_notice("settings-m2", "Second migration");
+    let (staged, identity) = staged_engine_with_version(&h.root, 'b', "0.52.0");
+    h.service
+        .handle(Request::InstallEngine {
+            request_id: 2,
+            staged_root: staged,
+            identity: identity.clone(),
+            migrations: vec![n1, n2],
+        })
+        .unwrap();
+    let summary = finished_result(&h.ui, 2).unwrap();
+    assert_eq!(
+        summary.engine_id(),
+        Some(identity.engine_id.as_str()),
+        "successful retry activates the new engine"
+    );
+    assert_eq!(
+        fs::read(h.root.join("settings.json")).unwrap(),
+        b"old-settings+m1+m2",
+        "the already-completed migration is adopted instead of re-applied"
+    );
+}
+
+#[test]
+fn engine_retry_activation_failure_restores_cross_attempt_migrations() {
+    let mut h = harness();
+    let old_identity = install_old_engine(&mut h);
+    fs::write(h.root.join("settings.json"), b"old-settings").unwrap();
+    let n1 = engine_notice("settings-m1", "First migration");
+    let n2 = engine_notice("settings-m2", "Second migration");
+    seed_completed_m1(&h, &n1);
+    let m2 = utterlane_desktop::migration::Migration {
+        id: "settings-m2",
+        introduced_in: "0.52.0",
+        affected: affected_engine_settings,
+        apply: apply_engine_m2_then_sabotage_activation,
+    };
+    h.service.engine_migrations =
+        Box::leak(vec![m1_migration(), m2].into_boxed_slice());
+    let (new_staged, new_identity) = staged_engine_with_version(&h.root, 'c', "0.52.0");
+    *RETRY_ACTIVATION_TARGET.lock().unwrap() =
+        Some((h.root.clone(), new_identity.engine_id.clone()));
+    h.service
+        .handle(Request::InstallEngine {
+            request_id: 2,
+            staged_root: new_staged.clone(),
+            identity: new_identity,
+            migrations: vec![n1, n2],
+        })
+        .unwrap();
+    let (result, _) = finished_and_notices(&h.ui, 2);
+    *RETRY_ACTIVATION_TARGET.lock().unwrap() = None;
+    assert!(
+        matches!(result, Err(EngineOperationError::Failed(ref message))
+            if message.contains("migration data was restored")),
+        "{result:?}"
+    );
+    assert_eq!(
+        fs::read(h.root.join("settings.json")).unwrap(),
+        b"old-settings"
+    );
+    let pointer = local_asr::engine::ManagedEngines::new(&h.root)
+        .active_pointer()
+        .unwrap();
+    assert_eq!(pointer.engine_id, old_identity.engine_id);
+    assert!(new_staged.is_dir());
+}
+
+#[test]
+fn engine_retry_recovery_failure_reports_pending_restoration() {
+    let mut h = harness();
+    let old_identity = install_old_engine(&mut h);
+    fs::write(h.root.join("settings.json"), b"old-settings").unwrap();
+    let n1 = engine_notice("settings-m1", "First migration");
+    let n2 = engine_notice("settings-m2", "Second migration");
+    seed_completed_m1(&h, &n1);
+    let m2 = utterlane_desktop::migration::Migration {
+        id: "settings-m2",
+        introduced_in: "0.52.0",
+        affected: affected_engine_settings,
+        apply: apply_engine_m2_then_sabotage_restore,
+    };
+    h.service.engine_migrations =
+        Box::leak(vec![m1_migration(), m2].into_boxed_slice());
+    let (new_staged, new_identity) = staged_engine_with_version(&h.root, 'd', "0.52.0");
+    *RETRY_RESTORE_ROOT.lock().unwrap() = Some(h.root.clone());
+    h.service
+        .handle(Request::InstallEngine {
+            request_id: 2,
+            staged_root: new_staged.clone(),
+            identity: new_identity.clone(),
+            migrations: vec![n1, n2],
+        })
+        .unwrap();
+    let (result, _) = finished_and_notices(&h.ui, 2);
+    *RETRY_RESTORE_ROOT.lock().unwrap() = None;
+    let message = match result {
+        Err(EngineOperationError::Failed(message)) => message,
+        other => panic!("expected failed engine operation, got {other:?}"),
+    };
+    assert!(
+        message.contains("restoration is still pending"),
+        "the message must not claim restoration completed: {message}"
+    );
+    assert!(
+        !message.contains("original data was restored"),
+        "pending restoration must not be reported as restored: {message}"
+    );
+    let pointer = local_asr::engine::ManagedEngines::new(&h.root)
+        .active_pointer()
+        .unwrap();
+    assert_eq!(pointer.engine_id, old_identity.engine_id);
+    assert!(new_staged.is_dir());
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(h.root.join("migrations/journal.json")).unwrap()).unwrap();
+    assert!(
+        journal["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["restore_pending"] == true),
+        "restore_pending remains journaled for the next startup: {journal}"
+    );
 }
 
 struct EngineFixtureTransport {

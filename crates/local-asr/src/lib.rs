@@ -32,8 +32,8 @@ pub use cpu::{
 pub use engine::{
     ActiveEngineStatus, EngineSource, ResolvedEngine, active_engine, active_engine_status,
     active_executable, configure_managed_root, configured_managed_root, fallback_engines_for,
-    is_packaged_or_managed_executable, read_identity_for_platform, resolve_engine,
-    validate_identity_for_platform, verify_inventory_for_platform,
+    is_packaged_or_managed_executable, read_identity_for_platform, resolve_bundled_engine,
+    resolve_engine, validate_identity_for_platform, verify_inventory_for_platform,
 };
 pub use engine::{
     EngineSwitchGuard, ManagedEngines, ResolvedManagedEngine, begin_engine_switch,

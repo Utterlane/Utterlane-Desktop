@@ -1,7 +1,7 @@
 use local_asr::engine::{
-    ActiveEnginePointer, EngineFile, EngineIdentity, EngineSource, active_engine_status,
-    configure_managed_root, derive_engine_id, fallback_engines_for, is_packaged_or_managed_executable,
-    resolve_engine,
+    ActiveEnginePointer, EngineFile, EngineIdentity, EngineSource, ManagedEngines,
+    active_engine_status, configure_managed_root, derive_engine_id, fallback_engines_for,
+    is_packaged_or_managed_executable, resolve_bundled_engine, resolve_engine,
 };
 use local_asr::{CpuFeatures, CpuTier, engine_in_root, fallback_in_root};
 use sha2::{Digest, Sha256};
@@ -246,6 +246,37 @@ fn valid_managed_engine_is_active_and_invalid_entries_fall_back_to_package() {
         .unwrap();
         assert_eq!(resolved.source, EngineSource::Bundled);
     }
+}
+
+#[test]
+fn bundled_resolution_ignores_managed_pointer_and_pointer_snapshot_can_restore() {
+    let fixture = fixture();
+    let packaged = resolve_bundled_engine(&fixture.package_exe, CpuFeatures::default()).unwrap();
+    assert_eq!(packaged.source, EngineSource::Bundled);
+    assert_eq!(packaged.root, fixture.package_exe.parent().unwrap());
+    assert_ne!(packaged.executable, fixture.managed_executable);
+    assert!(packaged.executable.starts_with(fixture.package_exe.parent().unwrap()));
+    assert_eq!(packaged.tier, CpuTier::Baseline);
+
+    let store = ManagedEngines::at(&fixture.engines);
+    let pointer = store.active_pointer().unwrap();
+    store.use_bundled().unwrap();
+    assert!(!fixture.engines.join("active.json").exists());
+    store.restore_active_pointer(&pointer).unwrap();
+    assert_eq!(store.active_pointer().unwrap(), pointer);
+    assert_eq!(
+        resolve_engine(
+            &fixture.package_exe,
+            None,
+            Some(&fixture.engines),
+            CpuFeatures::default(),
+        )
+        .unwrap()
+        .source,
+        EngineSource::Managed {
+            engine_id: fixture.id.clone()
+        }
+    );
 }
 
 #[test]
