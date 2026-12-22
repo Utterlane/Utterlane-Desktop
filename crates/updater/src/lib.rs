@@ -367,27 +367,96 @@ fn marker_is_regular(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && !is_link_or_reparse(&metadata))
 }
 
-fn restore_after_failed_start(
+fn finish_updated(config: &HelperConfig) -> HelperOutcome {
+    write_result(config, "updated", "success");
+    thread::sleep(Duration::from_millis(config.backup_grace_ms));
+    let safe_backup = fs::symlink_metadata(&config.backup_root).is_ok_and(|metadata| {
+        metadata.is_dir() && !is_link_or_reparse(&metadata)
+    }) && config.backup_root.parent() == config.install_root.parent();
+    if safe_backup {
+        let _ = fs::remove_dir_all(&config.backup_root);
+    }
+    HelperOutcome::Updated
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailedStartOutcome {
+    /// The new application wrote its handshake marker; keep the new install.
+    HandshakeSeen,
+    /// The original install was restored after an unsuccessful startup.
+    Restored,
+    /// The original install could not be restored safely.
+    RestoreFailed,
+}
+
+/// Recheck the handshake after the new child has been stopped and reaped,
+/// immediately before any rename restores the old installation. A late
+/// handshake written just as the timeout expired or the child exited wins.
+fn recover_after_child_stopped(
+    config: &HelperConfig,
+    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+) -> FailedStartOutcome {
+    if marker_is_regular(&config.handshake) {
+        return FailedStartOutcome::HandshakeSeen;
+    }
+    // Verify the preserved original before trusting a rename back into place.
+    if !safe_old_install(config, &config.backup_root) {
+        return FailedStartOutcome::RestoreFailed;
+    }
+    // Move the new payload back to its staged location, then restore old install.
+    if rename(&config.install_root, &config.staged_root).is_err() {
+        return FailedStartOutcome::RestoreFailed;
+    }
+    if rename(&config.backup_root, &config.install_root).is_err() {
+        return FailedStartOutcome::RestoreFailed;
+    }
+    if safe_old_install(config, &config.install_root) {
+        FailedStartOutcome::Restored
+    } else {
+        FailedStartOutcome::RestoreFailed
+    }
+}
+
+fn recover_failed_start(
     config: &HelperConfig,
     mut child: Option<std::process::Child>,
     rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
-) -> bool {
+) -> FailedStartOutcome {
+    // Avoid killing a new application that already wrote its marker between the
+    // monitoring loop's last check and this recovery path.
+    if marker_is_regular(&config.handshake) {
+        return FailedStartOutcome::HandshakeSeen;
+    }
     if let Some(child) = &mut child {
         let _ = child.kill();
         let _ = child.wait();
     }
-    // Verify the preserved original before trusting a rename back into place.
-    if !safe_old_install(config, &config.backup_root) {
-        return false;
+    recover_after_child_stopped(config, rename)
+}
+
+fn finish_failed_start(
+    config: &HelperConfig,
+    child: Option<std::process::Child>,
+    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+    exited: bool,
+) -> HelperOutcome {
+    match recover_failed_start(config, child, rename) {
+        FailedStartOutcome::HandshakeSeen => finish_updated(config),
+        FailedStartOutcome::Restored => {
+            write_result(
+                config,
+                "rolled_back",
+                if exited { "startup_exited" } else { "handshake_timeout" },
+            );
+            relaunch(config, &config.install_root);
+            HelperOutcome::RolledBack
+        }
+        FailedStartOutcome::RestoreFailed => {
+            write_result(config, "aborted", "restore_failed");
+            relaunch_safe_old(config);
+            HelperOutcome::Aborted
+        }
     }
-    // Move the new payload back to its staged location, then restore old install.
-    if rename(&config.install_root, &config.staged_root).is_err() {
-        return false;
-    }
-    if rename(&config.backup_root, &config.install_root).is_err() {
-        return false;
-    }
-    safe_old_install(config, &config.install_root)
 }
 
 fn relaunch_safe_old(config: &HelperConfig) {
@@ -485,15 +554,7 @@ fn run_after_parent(
         let mut exited = false;
         loop {
             if marker_is_regular(&config.handshake) {
-                write_result(config, "updated", "success");
-                thread::sleep(Duration::from_millis(config.backup_grace_ms));
-                let safe_backup = fs::symlink_metadata(&config.backup_root).is_ok_and(|metadata| {
-                    metadata.is_dir() && !is_link_or_reparse(&metadata)
-                }) && config.backup_root.parent() == config.install_root.parent();
-                if safe_backup {
-                    let _ = fs::remove_dir_all(&config.backup_root);
-                }
-                return HelperOutcome::Updated;
+                return finish_updated(config);
             }
             match child.try_wait() {
                 Ok(Some(_)) => {
@@ -508,20 +569,7 @@ fn run_after_parent(
             }
             thread::sleep(Duration::from_millis(25));
         }
-        let restored = restore_after_failed_start(config, Some(child), rename);
-        if restored {
-            write_result(
-                config,
-                "rolled_back",
-                if exited { "startup_exited" } else { "handshake_timeout" },
-            );
-            relaunch(config, &config.install_root);
-            HelperOutcome::RolledBack
-        } else {
-            write_result(config, "aborted", "restore_failed");
-            relaunch_safe_old(config);
-            HelperOutcome::Aborted
-        }
+        finish_failed_start(config, Some(child), rename, exited)
     }
 }
 
@@ -664,6 +712,30 @@ mod tests {
     }
 
     #[test]
+    fn late_handshake_after_child_stop_keeps_new_install_and_reports_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = fault_config(dir.path());
+        let exe = config.executable_rel.clone();
+        // Promoted layout: the original install is the backup and the new payload is installed.
+        fs::rename(&config.install_root, &config.backup_root).unwrap();
+        fs::rename(&config.staged_root, &config.install_root).unwrap();
+        fs::write(&config.handshake, b"ready").unwrap();
+        let mut rename = |from: &Path, to: &Path| -> io::Result<()> { fs::rename(from, to) };
+        assert_eq!(
+            recover_after_child_stopped(&config, &mut rename),
+            FailedStartOutcome::HandshakeSeen,
+            "the handshake must be rechecked after stopping the child and before restoring"
+        );
+        // Run the full failed-start recovery path: the helper must report success
+        // and keep the new installation instead of rolling it back.
+        let outcome = finish_failed_start(&config, None, &mut rename, false);
+        assert_eq!(outcome, HelperOutcome::Updated);
+        assert_eq!(result_outcome(&config), ("updated".into(), "success".into()));
+        assert_eq!(fs::read(config.install_root.join(&exe)).unwrap(), b"new-app");
+        assert!(!config.backup_root.exists(), "backup cleaned after confirmed handshake");
+    }
+
+    #[test]
     fn restore_after_failed_start_requires_both_renames_and_verified_original() {
         let dir = tempfile::tempdir().unwrap();
         let config = fault_config(dir.path());
@@ -678,7 +750,10 @@ mod tests {
             }
             fs::rename(from, to)
         };
-        assert!(!restore_after_failed_start(&config, None, &mut fail_restore));
+        assert_eq!(
+            recover_failed_start(&config, None, &mut fail_restore),
+            FailedStartOutcome::RestoreFailed
+        );
         assert_eq!(fs::read(config.backup_root.join(&exe)).unwrap(), b"old-app");
         assert!(!config.install_root.exists());
         assert_eq!(fs::read(config.staged_root.join(&exe)).unwrap(), b"new-app");
@@ -687,7 +762,10 @@ mod tests {
         fs::create_dir_all(&config.install_root).unwrap();
         fs::write(config.install_root.join(&exe), b"new-app").unwrap();
         let mut restore = |from: &Path, to: &Path| -> io::Result<()> { fs::rename(from, to) };
-        assert!(restore_after_failed_start(&config, None, &mut restore));
+        assert_eq!(
+            recover_failed_start(&config, None, &mut restore),
+            FailedStartOutcome::Restored
+        );
         assert_eq!(fs::read(config.install_root.join(&exe)).unwrap(), b"old-app");
     }
 

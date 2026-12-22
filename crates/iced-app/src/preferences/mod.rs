@@ -591,10 +591,6 @@ impl Preferences {
         }
     }
 
-    pub(crate) fn external_engine_selected(&self) -> bool {
-        self.engine.is_some()
-    }
-
     pub(crate) fn managed_engine_present(&self) -> bool {
         self.managed_engine_present
             || matches!(

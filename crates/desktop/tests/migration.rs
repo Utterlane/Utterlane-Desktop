@@ -22,6 +22,19 @@ fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+fn write_result_fixture(root: &Path, outcome: &str) {
+    let updates = root.join("updates");
+    fs::create_dir_all(&updates).unwrap();
+    let record = serde_json::json!({
+        "schema": 1,
+        "outcome": outcome,
+        "reason": "handshake_timeout",
+        "from_version": "0.50.0",
+        "to_version": "0.51.0",
+    });
+    fs::write(updates.join("result.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+}
+
 fn write_pending(root: &Path, app: serde_json::Value) {
     write_pending_range(root, "0.50.0", "0.51.0", app);
 }
@@ -825,4 +838,241 @@ fn migration_commit_marker_restores_unconfirmed_update_and_clears_after_handshak
         fs::read(root.join("settings.json")).unwrap(),
         b"old-settings+new"
     );
+}
+
+#[test]
+fn rolled_back_result_rejects_stale_handshake_and_restores_original_data() {
+    let registry = [migration(
+        "settings-v2",
+        "0.51.0",
+        affected_settings,
+        apply_settings_v2,
+    )];
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("settings.json"), b"old-settings").unwrap();
+    write_pending(
+        root,
+        serde_json::json!([{"id": "settings-v2", "summary": "Update settings layout"}]),
+    );
+    let handshake = root.join("updates/handshake-stale.marker");
+    run_pending_app_migrations_awaiting_handshake(
+        root,
+        "0.51.0",
+        "20261222T120000Z",
+        &registry,
+        &handshake,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(root.join("settings.json")).unwrap(),
+        b"old-settings+new"
+    );
+    // A stale marker can remain on disk, but the updater's rollback result proves
+    // that the new installation never completed startup.
+    fs::write(&handshake, b"ready\n").unwrap();
+    write_result_fixture(root, "rolled_back");
+    settle_unconfirmed_migration_commit(root).unwrap();
+    assert_eq!(fs::read(root.join("settings.json")).unwrap(), b"old-settings");
+    assert!(!migration_commit_marker_for_test(root).exists());
+    assert!(
+        read_migration_failure(root)
+            .unwrap()
+            .message
+            .contains("restored"),
+        "the unconfirmed rollback records the restored data"
+    );
+}
+
+fn apply_settings_second(workspace: &MigrationWorkspace) -> Result<(), String> {
+    let old = workspace.read(Path::new("settings.json"))?;
+    let text = String::from_utf8_lossy(&old);
+    workspace.write(Path::new("settings.json"), format!("{text}+second").as_bytes())
+}
+
+#[test]
+fn engine_retry_adopts_completed_entry_and_restores_it_when_retry_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("settings.json"), b"old-settings").unwrap();
+    let first = migration(
+        "settings-v2",
+        "0.52.0",
+        affected_settings,
+        apply_settings_v2,
+    );
+    let notice = |id: &str, summary: &str| MigrationNotice {
+        id: id.into(),
+        summary: summary.into(),
+    };
+    run_engine_migrations(
+        root,
+        "0.52.0",
+        &[notice("settings-v2", "Update settings layout")],
+        "20261222T100000Z",
+        &[first],
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(root.join("settings.json")).unwrap(),
+        b"old-settings+new"
+    );
+    let first = migration(
+        "settings-v2",
+        "0.52.0",
+        affected_settings,
+        apply_settings_v2,
+    );
+    let second = migration(
+        "second",
+        "0.52.0",
+        affected_settings,
+        apply_failure,
+    );
+    let result = run_engine_migrations(
+        root,
+        "0.52.0",
+        &[
+            notice("settings-v2", "Update settings layout"),
+            notice("second", "Second migration"),
+        ],
+        "20261222T100001Z",
+        &[first, second],
+    );
+    assert!(matches!(result, Err(MigrationError::Apply { ref id, .. }) if id == "second"), "{result:?}");
+    assert_eq!(
+        fs::read(root.join("settings.json")).unwrap(),
+        b"old-settings",
+        "the completed entry from the earlier attempt belongs to this rollback set"
+    );
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("migrations/journal.json")).unwrap()).unwrap();
+    let entries = journal["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|entry| entry["status"] == "failed"));
+    assert!(entries.iter().all(|entry| entry["restore_pending"] != true));
+}
+
+#[test]
+fn engine_successful_retry_rolls_back_completed_entries_from_all_attempts_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("settings.json"), b"old-settings").unwrap();
+    let notice = |id: &str, summary: &str| MigrationNotice {
+        id: id.into(),
+        summary: summary.into(),
+    };
+    run_engine_migrations(
+        root,
+        "0.52.0",
+        &[notice("settings-v2", "Update settings layout")],
+        "20261222T100000Z",
+        &[migration(
+            "settings-v2",
+            "0.52.0",
+            affected_settings,
+            apply_settings_v2,
+        )],
+    )
+    .unwrap();
+    let first = migration(
+        "settings-v2",
+        "0.52.0",
+        affected_settings,
+        apply_settings_v2,
+    );
+    let second = migration(
+        "second",
+        "0.52.0",
+        affected_settings,
+        apply_settings_second,
+    );
+    let report = run_engine_migrations(
+        root,
+        "0.52.0",
+        &[
+            notice("settings-v2", "Update settings layout"),
+            notice("second", "Second migration"),
+        ],
+        "20261222T100001Z",
+        &[first, second],
+    )
+    .unwrap();
+    assert_eq!(report.completed, ["settings-v2", "second"]);
+    assert_eq!(
+        fs::read(root.join("settings.json")).unwrap(),
+        b"old-settings+new+second"
+    );
+    rollback_engine_migration_batch(root, "0.52.0", "20261222T100001Z").unwrap();
+    assert_eq!(
+        fs::read(root.join("settings.json")).unwrap(),
+        b"old-settings",
+        "activation failure rolls back both the adopted and the new migration"
+    );
+}
+
+#[test]
+fn old_app_restores_interrupted_batch_without_recovery_error() {
+    let registry = [migration(
+        "settings-v2",
+        "0.51.0",
+        affected_settings,
+        apply_settings_v2,
+    )];
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup_running_with_backup(
+        root,
+        serde_json::json!([manifest_entry(
+            "settings.json",
+            "file",
+            12,
+            sha256(b"old-settings")
+        )]),
+        b"old-settings",
+    );
+    let result = run_pending_app_migrations(root, "0.50.0", "20261222T120001Z", &registry);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(result.unwrap().completed.is_empty());
+    assert_eq!(fs::read(root.join("settings.json")).unwrap(), b"old-settings");
+    assert!(pending_migrations_path(root).is_file());
+    assert!(read_migration_failure(root).unwrap().message.contains("restored"));
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("migrations/journal.json")).unwrap()).unwrap();
+    assert_eq!(journal["entries"][0]["status"], "failed");
+    assert_ne!(journal["entries"][0]["restore_pending"], true);
+
+    // The new version still needs its retry and must not silently treat the restore as success.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup_running_with_backup(
+        root,
+        serde_json::json!([manifest_entry(
+            "settings.json",
+            "file",
+            12,
+            sha256(b"old-settings")
+        )]),
+        b"old-settings",
+    );
+    let result = run_pending_app_migrations(root, "0.51.0", "20261222T120001Z", &registry);
+    assert!(matches!(result, Err(MigrationError::Recovery(_))), "{result:?}");
+    assert_eq!(fs::read(root.join("settings.json")).unwrap(), b"old-settings");
+
+    // A failed restore keeps the recovery error even for the old version.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup_running_with_backup(
+        root,
+        serde_json::json!([manifest_entry(
+            "settings.json",
+            "file",
+            12,
+            sha256(b"old-settings")
+        )]),
+        b"tampered-data",
+    );
+    let result = run_pending_app_migrations(root, "0.50.0", "20261222T120001Z", &registry);
+    assert!(matches!(result, Err(MigrationError::Recovery(_))), "{result:?}");
+    assert_eq!(fs::read(root.join("settings.json")).unwrap(), b"partially-migrated");
 }
