@@ -8,6 +8,10 @@ use utterlane_desktop::transcription::ImportAudioProgress;
 pub(super) struct PendingImports(BTreeMap<String, ImportAttempt>);
 
 impl PendingImports {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(super) fn enqueue(&mut self, id: String, audio_duration: Option<Duration>, meeting_model: Option<PathBuf>) {
         self.0.entry(id).or_insert_with(|| {
             let attempt = ImportAttempt::new(audio_duration);

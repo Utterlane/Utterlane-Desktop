@@ -1094,6 +1094,7 @@ dependencies = [
  "local-asr",
  "platform-actions",
  "serde_json",
+ "sha2",
  "tempfile",
  "utterlane-audio-input",
  "utterlane-desktop",

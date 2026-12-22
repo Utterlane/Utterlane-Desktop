@@ -183,12 +183,13 @@ fn safe_component(value: &str, label: &str) -> Result<(), MigrationError> {
 
 fn safe_version(value: &str) -> Result<(), MigrationError> {
     if value.is_empty()
-        || value.len() > 64
-        || !value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '+' | '-' | '_'))
+        || value.len() > 128
+        || value.trim() != value
         || value == "."
         || value == ".."
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | ':' | '\0'))
     {
         return Err(MigrationError::Invalid("Invalid migration version.".into()));
     }
