@@ -151,6 +151,50 @@ fn install_rejects_different_existing_target_and_redirected_staged_roots() {
 }
 
 #[test]
+fn install_accepts_single_verified_staging_tree_and_rejects_escaped_or_deeper_staging_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let engines = dir.path().join("engines");
+    fs::create_dir(&engines).unwrap();
+    let store = ManagedEngines::at(&engines);
+
+    let container = engines.join(".staging-verified");
+    let nested = container.join("Utterlane-CrispASR-fixture");
+    fs::create_dir_all(&nested).unwrap();
+    let identity = write_engine(&nested, 'e', "CrispASR 2.0");
+    let pointer = store.install(&nested, &identity).unwrap();
+    assert_eq!(pointer.engine_id, identity.engine_id);
+    assert!(engines.join(&identity.engine_id).is_dir());
+    assert!(container.is_dir(), "caller-owned staging container remains for its TempDir cleanup");
+    assert!(store.active_pointer().is_ok());
+
+    // A non-staging top-level container is rejected.
+    let other = engines.join("other").join("engine");
+    fs::create_dir_all(&other).unwrap();
+    let other_identity = write_engine(&other, 'f', "CrispASR 2.1");
+    assert!(store.install(&other, &other_identity).is_err());
+
+    // More than one container level is rejected even with a matching identity.
+    let deep = engines.join(".staging-deep").join("one").join("engine");
+    fs::create_dir_all(&deep).unwrap();
+    let deep_identity = write_engine(&deep, '1', "CrispASR 2.2");
+    assert!(store.install(&deep, &deep_identity).is_err());
+
+    // A symlinked staging alias that resolves outside a `.staging-*` name is rejected.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real_container = engines.join(".real-container");
+        let linked_root = real_container.join("engine");
+        fs::create_dir_all(&linked_root).unwrap();
+        let linked_identity = write_engine(&linked_root, '2', "CrispASR 2.3");
+        symlink(&real_container, engines.join(".staging-link")).unwrap();
+        let via_link = engines.join(".staging-link").join("engine");
+        assert!(store.install(&via_link, &linked_identity).is_err());
+    }
+    assert_eq!(store.active().unwrap().identity.engine_id, identity.engine_id);
+}
+
+#[test]
 fn engine_switch_blocks_new_use_and_activate_publishes_after_releasing_gate() {
     let _guard = GATE_TEST.lock().unwrap_or_else(|error| error.into_inner());
     let dir = tempfile::tempdir().unwrap();

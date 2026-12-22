@@ -520,6 +520,96 @@ pub fn engine_id_root(engines_root: &Path, directory: &str) -> Result<PathBuf, E
     Ok(target)
 }
 
+/// Verify a staged engine tree belongs directly to the engines root, or is the
+/// single verified tree inside a private one-level `.staging-*` container.
+pub fn validate_staged_engine_root(
+    engines_root: &Path,
+    staged_root: &Path,
+) -> Result<PathBuf, EngineError> {
+    real_directory(engines_root)?;
+    let canonical_root = engines_root.canonicalize()?;
+    if canonical_root.parent().is_none() {
+        return Err(EngineError::Invalid(
+            "Refusing to stage an engine under a filesystem root.".into(),
+        ));
+    }
+    real_directory(staged_root)?;
+    let canonical_staged = staged_root.canonicalize()?;
+    if canonical_staged == canonical_root || !canonical_staged.starts_with(&canonical_root) {
+        return Err(EngineError::Invalid(
+            "Staged engine must live inside the engines root.".into(),
+        ));
+    }
+    let relative = canonical_staged.strip_prefix(&canonical_root).map_err(|_| {
+        EngineError::Invalid("Staged engine must live inside the engines root.".into())
+    })?;
+    let components: Vec<_> = relative.components().collect();
+    if components.is_empty() || components.len() > 2 {
+        return Err(EngineError::Invalid(
+            "Staged engine must be a direct child or a one-level staging entry.".into(),
+        ));
+    }
+    for component in &components {
+        match component {
+            Component::Normal(_) => {}
+            _ => {
+                return Err(EngineError::Invalid(
+                    "Staged engine path contains unsafe components.".into(),
+                ))
+            }
+        }
+    }
+    if components.len() == 2 {
+        let Component::Normal(container_name) = components[0] else {
+            unreachable!();
+        };
+        let Some(container_name) = container_name.to_str() else {
+            return Err(EngineError::Invalid(
+                "Staged engine container name is not valid UTF-8.".into(),
+            ));
+        };
+        if !container_name.starts_with(".staging-")
+            || container_name.len() <= ".staging-".len()
+            || container_name
+                .chars()
+                .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | ':'))
+        {
+            return Err(EngineError::Invalid(
+                "Staged engine must live in a private .staging- container.".into(),
+            ));
+        }
+        let container = canonical_root.join(components[0].as_os_str());
+        let metadata = fs::symlink_metadata(&container)?;
+        if is_link_or_reparse(&metadata) || !metadata.is_dir() {
+            return Err(EngineError::Invalid(
+                "Staged engine container must be a regular directory.".into(),
+            ));
+        }
+        let canonical_container = container.canonicalize()?;
+        if canonical_container.parent() != Some(canonical_root.as_path()) {
+            return Err(EngineError::Invalid(
+                "Staged engine container escaped the engines root.".into(),
+            ));
+        }
+    }
+    // Walk canonical components without following links so a nested path cannot
+    // hide a redirected intermediate directory.
+    let mut current = canonical_root.clone();
+    for component in &components {
+        let Component::Normal(part) = component else {
+            unreachable!();
+        };
+        current.push(part);
+        let metadata = fs::symlink_metadata(&current)?;
+        if is_link_or_reparse(&metadata) || !metadata.is_dir() {
+            return Err(EngineError::Invalid(
+                "Staged engine directories must be regular.".into(),
+            ));
+        }
+    }
+    Ok(canonical_staged)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineSource {
     Bundled,
@@ -935,33 +1025,10 @@ impl ManagedEngines {
         })
     }
 
-    pub fn install(
+    fn validate_target(
         &self,
-        staged_root: &Path,
         identity: &EngineIdentity,
-    ) -> Result<ActiveEnginePointer, EngineError> {
-        validate_identity(identity)?;
-        real_directory(&self.root)?;
-        let canonical_root = self.root.canonicalize()?;
-        if canonical_root.parent().is_none() {
-            return Err(EngineError::Invalid(
-                "Refusing to install an engine under a filesystem root.".into(),
-            ));
-        }
-        real_directory(staged_root)?;
-        let canonical_staged = staged_root.canonicalize()?;
-        if canonical_staged.parent() != Some(canonical_root.as_path()) {
-            return Err(EngineError::Invalid(
-                "Staged engine must be a direct child of the engines root.".into(),
-            ));
-        }
-        let staged_identity = read_identity(staged_root)?;
-        if &staged_identity != identity {
-            return Err(EngineError::Invalid(
-                "Staged engine identity does not match the requested update.".into(),
-            ));
-        }
-        verify_inventory(staged_root, identity)?;
+    ) -> Result<(PathBuf, bool), EngineError> {
         let target = engine_id_root(&self.root, &identity.engine_id)?;
         let existing_target = match fs::symlink_metadata(&target) {
             Ok(metadata) => {
@@ -983,8 +1050,75 @@ impl ManagedEngines {
                 ));
             }
             verify_inventory(&target, identity)?;
-        } else {
-            fs::rename(staged_root, &target)?;
+        }
+        let pointer_path = self.root.join(ACTIVE_POINTER_FILE);
+        if let Ok(metadata) = fs::symlink_metadata(&pointer_path)
+            && (is_link_or_reparse(&metadata) || !metadata.is_file())
+        {
+            return Err(EngineError::Invalid(
+                "Active engine pointer must be a regular file.".into(),
+            ));
+        }
+        Ok((target, existing_target))
+    }
+
+    /// Validate staging, inventory, target and pointer paths before any data
+    /// migration or activation mutation occurs.
+    pub fn preflight_install(
+        &self,
+        staged_root: &Path,
+        identity: &EngineIdentity,
+    ) -> Result<(), EngineError> {
+        validate_identity(identity)?;
+        real_directory(&self.root)?;
+        let canonical_root = self.root.canonicalize()?;
+        if canonical_root.parent().is_none() {
+            return Err(EngineError::Invalid(
+                "Refusing to install an engine under a filesystem root.".into(),
+            ));
+        }
+        let canonical_staged = validate_staged_engine_root(&self.root, staged_root)?;
+        let staged_identity = read_identity(&canonical_staged)?;
+        if &staged_identity != identity {
+            return Err(EngineError::Invalid(
+                "Staged engine identity does not match the requested update.".into(),
+            ));
+        }
+        verify_inventory(&canonical_staged, identity)?;
+        let (_target, existing_target) = self.validate_target(identity)?;
+        if !existing_target {
+            let probe = tempfile::Builder::new()
+                .prefix(".engine-preflight-")
+                .tempfile_in(&self.root)?;
+            probe.close()?;
+        }
+        Ok(())
+    }
+
+    pub fn install(
+        &self,
+        staged_root: &Path,
+        identity: &EngineIdentity,
+    ) -> Result<ActiveEnginePointer, EngineError> {
+        validate_identity(identity)?;
+        real_directory(&self.root)?;
+        let canonical_root = self.root.canonicalize()?;
+        if canonical_root.parent().is_none() {
+            return Err(EngineError::Invalid(
+                "Refusing to install an engine under a filesystem root.".into(),
+            ));
+        }
+        let canonical_staged = validate_staged_engine_root(&self.root, staged_root)?;
+        let staged_identity = read_identity(&canonical_staged)?;
+        if &staged_identity != identity {
+            return Err(EngineError::Invalid(
+                "Staged engine identity does not match the requested update.".into(),
+            ));
+        }
+        verify_inventory(&canonical_staged, identity)?;
+        let (target, existing_target) = self.validate_target(identity)?;
+        if !existing_target {
+            fs::rename(&canonical_staged, &target)?;
             sync_directory(&self.root);
         }
         let old_pointer = read_pointer(&self.root).ok();
