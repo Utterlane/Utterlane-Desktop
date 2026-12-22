@@ -987,7 +987,26 @@ fn load_journal(root: &Path) -> Result<Journal, MigrationError> {
     Ok(journal)
 }
 
+#[cfg(test)]
+thread_local! {
+    static JOURNAL_SAVE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static JOURNAL_SAVE_FAIL_ON: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 fn save_journal(root: &Path, journal: &Journal) -> Result<(), MigrationError> {
+    #[cfg(test)]
+    {
+        let call = JOURNAL_SAVE_CALLS.with(|calls| {
+            let next = calls.get() + 1;
+            calls.set(next);
+            next
+        });
+        if JOURNAL_SAVE_FAIL_ON.with(|fail| fail.get()) == Some(call) {
+            return Err(MigrationError::Io(io::Error::other(
+                "injected journal save failure",
+            )));
+        }
+    }
     let dir = ensure_dir(root, "migrations")?;
     let bytes = serde_json::to_vec_pretty(journal)
         .map_err(|_| MigrationError::Invalid("Cannot serialize migration journal.".into()))?;
@@ -1165,7 +1184,9 @@ fn retry_pending_restores(root: &Path, journal: &mut Journal) -> Result<(), Migr
 }
 
 /// Mark a batch as pending restore before touching originals, then restore in
-/// reverse order. Any failed entry remains pending for the next startup.
+/// reverse order. Every journal persistence step is checked: restoration must
+/// never claim completion while the durable journal still records a pending
+/// restore that a later startup would replay over newer data.
 fn rollback_entry_indices(
     root: &Path,
     journal: &mut Journal,
@@ -1182,23 +1203,34 @@ fn rollback_entry_indices(
             entry.restore_pending = true;
         }
     }
-    let _ = save_journal(root, journal);
+    if save_journal(root, journal).is_err() {
+        // Do not touch originals until the pending marker is durable; otherwise a
+        // later startup cannot tell that restored data belongs to a rollback.
+        return Err(MigrationError::Recovery(
+            "Migration restore could not be recorded; the original backup is preserved.".into(),
+        ));
+    }
     let mut failed = false;
+    let mut journal_persisted = true;
     for &index in indices.iter().rev() {
         match restore_journal_entry(root, journal, index) {
             Ok(()) => {
                 journal.entries[index].restore_pending = false;
-                let _ = save_journal(root, journal);
+                if save_journal(root, journal).is_err() {
+                    journal_persisted = false;
+                }
             }
             Err(_) => {
                 journal.entries[index].restore_pending = true;
                 journal.entries[index].error = Some(message.into());
                 failed = true;
-                let _ = save_journal(root, journal);
+                if save_journal(root, journal).is_err() {
+                    journal_persisted = false;
+                }
             }
         }
     }
-    if failed {
+    if failed || !journal_persisted {
         Err(MigrationError::Recovery(
             "Automatic migration restore failed; original backup is preserved.".into(),
         ))
@@ -1373,34 +1405,52 @@ fn run_declared(run: RunDeclarations<'_>) -> Result<MigrationReport, MigrationEr
                 && entry.status == JournalStatus::Running
                 && selected_ids.contains(entry.id.as_str())
         }) {
-            let batch = journal.entries[running_index].batch.clone();
+            // Every completed or running engine migration for this target version
+            // is uncommitted until the engine pointer switches, even when it came
+            // from an earlier attempt with a different batch timestamp.
             let indices: Vec<usize> = journal
                 .entries
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| {
                     entry.to_version == run.to_version
-                        && entry.batch == batch
                         && matches!(entry.status, JournalStatus::Completed | JournalStatus::Running)
                 })
                 .map(|(index, _)| index)
                 .collect();
             let message = "An interrupted migration batch was restored from backup.";
+            let running_id = journal.entries[running_index].id.clone();
             let restore = rollback_entry_indices(root, &mut journal, &indices, message);
-            let _ = write_failure(
-                root,
-                &MigrationFailure {
-                    schema: 1,
-                    from_version: run.from_version.into(),
-                    to_version: run.to_version.into(),
-                    migration_id: Some(journal.entries[running_index].id.clone()),
-                    message: "An interrupted migration was restored from backup.".into(),
-                },
-            );
-            restore?;
-            return Err(MigrationError::Recovery(
-                "An interrupted migration was restored from its backup.".into(),
-            ));
+            match restore {
+                Ok(()) => {
+                    let _ = write_failure(
+                        root,
+                        &MigrationFailure {
+                            schema: 1,
+                            from_version: run.from_version.into(),
+                            to_version: run.to_version.into(),
+                            migration_id: Some(running_id),
+                            message: "An interrupted migration was restored from backup.".into(),
+                        },
+                    );
+                    return Err(MigrationError::Recovery(
+                        "An interrupted migration was restored from its backup.".into(),
+                    ));
+                }
+                Err(error) => {
+                    let _ = write_failure(
+                        root,
+                        &MigrationFailure {
+                            schema: 1,
+                            from_version: run.from_version.into(),
+                            to_version: run.to_version.into(),
+                            migration_id: Some(running_id),
+                            message: "An interrupted migration could not be restored; original backup is preserved.".into(),
+                        },
+                    );
+                    return Err(error);
+                }
+            }
         }
     }
 
@@ -1418,11 +1468,17 @@ fn run_declared(run: RunDeclarations<'_>) -> Result<MigrationReport, MigrationEr
     let mut last_backup = None;
     let mut current_indices: Vec<usize> = Vec::new();
     for migration in &ordered {
-        if journal.entries.iter().any(|entry| {
+        if let Some(completed_index) = journal.entries.iter().position(|entry| {
             entry.id == migration.id
                 && entry.to_version == run.to_version
                 && entry.status == JournalStatus::Completed
         }) {
+            if !run.app_range && !current_indices.contains(&completed_index) {
+                // An engine retry adopts entries completed by an earlier attempt:
+                // the engine pointer never switched, so they remain part of this
+                // attempt's rollback set if a later migration or activation fails.
+                current_indices.push(completed_index);
+            }
             completed.push(migration.id.to_string());
             continue;
         }
@@ -1917,17 +1973,47 @@ pub fn confirm_migration_commit(root: &Path, handshake: &Path) -> Result<(), Mig
     remove_commit_marker(root)
 }
 
+/// The updater writes a result record before relaunching the previous
+/// application. A stale handshake left behind by a rolled-back attempt must
+/// never confirm migrations just because the file exists.
+fn updater_result_reports_rollback(root: &Path) -> bool {
+    let relative = Path::new("updates/result.json");
+    if check_links_along(root, relative).is_err() {
+        return false;
+    }
+    let path = root.join(relative);
+    let Ok(metadata) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if is_link_or_reparse(&metadata) || !metadata.is_file() || metadata.len() > 64 * 1024 {
+        return false;
+    }
+    let Ok(bytes) = fs::read(&path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    value.get("schema").and_then(serde_json::Value::as_u64) == Some(1)
+        && matches!(
+            value.get("outcome").and_then(serde_json::Value::as_str),
+            Some("rolled_back" | "aborted")
+        )
+}
+
 /// Resolve a migration commit that never received the updater handshake. If
-/// the handshake marker exists the update succeeded and only cleanup remains;
-/// otherwise restore every migration applied by that committed batch.
+/// the handshake marker exists and no updater rollback result contradicts it,
+/// the update succeeded and only cleanup remains; otherwise restore every
+/// migration applied by that committed batch.
 pub fn settle_unconfirmed_migration_commit(root: &Path) -> Result<(), MigrationError> {
     real_root(root)?;
     let Some(marker) = read_commit_marker(root)? else {
         return Ok(());
     };
     let handshake = PathBuf::from(&marker.handshake);
-    let confirmed = fs::symlink_metadata(&handshake)
-        .is_ok_and(|metadata| metadata.is_file() && !is_link_or_reparse(&metadata));
+    let confirmed = !updater_result_reports_rollback(root)
+        && fs::symlink_metadata(&handshake)
+            .is_ok_and(|metadata| metadata.is_file() && !is_link_or_reparse(&metadata));
     if confirmed {
         remove_commit_marker(root)?;
         return Ok(());
@@ -2040,23 +2126,50 @@ fn run_pending_app_migrations_with(
     if !interrupted.is_empty() {
         let message = "An interrupted migration batch was restored from backup.";
         let restore = rollback_entry_indices(root, &mut journal, &interrupted, message);
-        let _ = write_failure(
-            root,
-            &MigrationFailure {
-                schema: 1,
-                from_version: pending.from_version.clone(),
-                to_version: pending.to_version.clone(),
-                migration_id: journal
-                    .entries
-                    .get(interrupted[0])
-                    .map(|entry| entry.id.clone()),
-                message: "An interrupted migration was restored from backup.".into(),
-            },
-        );
-        restore?;
-        return Err(MigrationError::Recovery(
-            "An interrupted migration batch was restored from its backup.".into(),
-        ));
+        match restore {
+            Ok(()) => {
+                let _ = write_failure(
+                    root,
+                    &MigrationFailure {
+                        schema: 1,
+                        from_version: pending.from_version.clone(),
+                        to_version: pending.to_version.clone(),
+                        migration_id: journal
+                            .entries
+                            .get(interrupted[0])
+                            .map(|entry| entry.id.clone()),
+                        message: "An interrupted migration was restored from backup.".into(),
+                    },
+                );
+                if pending.to_version != current_version {
+                    // The restored previous application still owns the data and
+                    // must boot normally so it can surface the rollback notice.
+                    return Ok(MigrationReport {
+                        completed: Vec::new(),
+                        backup_dir: None,
+                    });
+                }
+                return Err(MigrationError::Recovery(
+                    "An interrupted migration batch was restored from its backup.".into(),
+                ));
+            }
+            Err(error) => {
+                let _ = write_failure(
+                    root,
+                    &MigrationFailure {
+                        schema: 1,
+                        from_version: pending.from_version.clone(),
+                        to_version: pending.to_version.clone(),
+                        migration_id: journal
+                            .entries
+                            .get(interrupted[0])
+                            .map(|entry| entry.id.clone()),
+                        message: "An interrupted migration could not be restored; original backup is preserved.".into(),
+                    },
+                );
+                return Err(error);
+            }
+        }
     }
     if pending.to_version != current_version {
         return Ok(MigrationReport {
@@ -2117,7 +2230,6 @@ pub fn rollback_engine_migration_batch(
         .enumerate()
         .filter(|(_, entry)| {
             entry.to_version == target_version
-                && entry.batch.as_deref() == Some(timestamp)
                 && matches!(entry.status, JournalStatus::Completed | JournalStatus::Running)
         })
         .map(|(index, _)| index)
@@ -2127,4 +2239,199 @@ pub fn rollback_engine_migration_batch(
     }
     let message = "Engine activation failed; migration data was restored.";
     rollback_entry_indices(root, &mut journal, &indices, message)
+}
+
+#[cfg(test)]
+mod rollback_journal_tests {
+    use super::*;
+
+    struct JournalFault {
+        _private: (),
+    }
+
+    impl JournalFault {
+        fn on(call: usize) -> Self {
+            JOURNAL_SAVE_CALLS.with(|calls| calls.set(0));
+            JOURNAL_SAVE_FAIL_ON.with(|fail| fail.set(Some(call)));
+            Self { _private: () }
+        }
+    }
+
+    impl Drop for JournalFault {
+        fn drop(&mut self) {
+            JOURNAL_SAVE_FAIL_ON.with(|fail| fail.set(None));
+            JOURNAL_SAVE_CALLS.with(|calls| calls.set(0));
+        }
+    }
+
+    fn affected_settings(_root: &Path) -> Vec<PathBuf> {
+        vec![PathBuf::from("settings.json")]
+    }
+
+    fn apply_settings_append(workspace: &MigrationWorkspace) -> Result<(), String> {
+        let old = workspace.read(Path::new("settings.json"))?;
+        let text = String::from_utf8_lossy(&old);
+        workspace.write(Path::new("settings.json"), format!("{text}+new").as_bytes())
+    }
+
+    fn setup_running_root() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::write(root.join("settings.json"), b"partially-migrated").unwrap();
+        let updates = root.join("updates");
+        fs::create_dir_all(&updates).unwrap();
+        let pending = serde_json::json!({
+            "schema": 1,
+            "from_version": "0.50.0",
+            "to_version": "0.51.0",
+            "app": [{"id": "settings-v2", "summary": "Update settings layout"}],
+            "engine": []
+        });
+        fs::write(
+            updates.join("pending-migrations.json"),
+            serde_json::to_vec_pretty(&pending).unwrap(),
+        )
+        .unwrap();
+        let backup_rel = "backups/20261222T120000Z-0.50.0";
+        let backup = root.join(backup_rel);
+        fs::create_dir_all(backup.join("data")).unwrap();
+        fs::write(backup.join("data/settings.json"), b"old-settings").unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"old-settings"));
+        let manifest = BackupManifest {
+            schema: 1,
+            from_version: "0.50.0".into(),
+            to_version: "0.51.0".into(),
+            entries: vec![BackupEntry {
+                path: "settings.json".into(),
+                kind: "file".into(),
+                bytes: 12,
+                sha256: digest,
+            }],
+        };
+        fs::write(
+            backup.join("backup.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let journal = Journal {
+            schema: 1,
+            entries: vec![JournalEntry {
+                id: "settings-v2".into(),
+                introduced_in: "0.51.0".into(),
+                from_version: "0.50.0".into(),
+                to_version: "0.51.0".into(),
+                status: JournalStatus::Running,
+                backup_dir: Some(backup_rel.into()),
+                error: None,
+                created: Vec::new(),
+                batch: Some("20261222T120000Z".into()),
+                restore_pending: false,
+            }],
+        };
+        fs::create_dir_all(root.join("migrations")).unwrap();
+        fs::write(
+            root.join("migrations/journal.json"),
+            serde_json::to_vec_pretty(&journal).unwrap(),
+        )
+        .unwrap();
+        (dir, root)
+    }
+
+    fn registry() -> [Migration; 1] {
+        [Migration {
+            id: "settings-v2",
+            introduced_in: "0.51.0",
+            affected: affected_settings,
+            apply: apply_settings_append,
+        }]
+    }
+
+    #[test]
+    fn rollback_does_not_restore_before_pending_journal_persists() {
+        let (_dir, root) = setup_running_root();
+        let mut journal = load_journal(&root).unwrap();
+        {
+            let _fault = JournalFault::on(1);
+            let result = rollback_entry_indices(&root, &mut journal, &[0], "rollback message");
+            assert!(matches!(result, Err(MigrationError::Recovery(_))), "{result:?}");
+        }
+        assert_eq!(
+            fs::read(root.join("settings.json")).unwrap(),
+            b"partially-migrated",
+            "no original is touched until the pending-restore marker is durable"
+        );
+        let on_disk = load_journal(&root).unwrap();
+        assert_eq!(on_disk.entries[0].status, JournalStatus::Running);
+        assert!(!on_disk.entries[0].restore_pending);
+
+        let mut retried = load_journal(&root).unwrap();
+        rollback_entry_indices(&root, &mut retried, &[0], "rollback message").unwrap();
+        assert_eq!(fs::read(root.join("settings.json")).unwrap(), b"old-settings");
+        let on_disk = load_journal(&root).unwrap();
+        assert_eq!(on_disk.entries[0].status, JournalStatus::Failed);
+        assert!(!on_disk.entries[0].restore_pending);
+    }
+
+    #[test]
+    fn failed_clearing_save_returns_recovery_and_next_startup_recovers_cleanly() {
+        let (_dir, root) = setup_running_root();
+        let registry = registry();
+        {
+            let _fault = JournalFault::on(2);
+            let result = run_pending_app_migrations(
+                &root,
+                "0.51.0",
+                "20261222T120001Z",
+                &registry,
+            );
+            assert!(matches!(result, Err(MigrationError::Recovery(_))), "{result:?}");
+        }
+        assert_eq!(
+            fs::read(root.join("settings.json")).unwrap(),
+            b"old-settings",
+            "the restore ran, but the helper returned an error instead of claiming completion"
+        );
+        let on_disk = load_journal(&root).unwrap();
+        assert_eq!(on_disk.entries[0].status, JournalStatus::Failed);
+        assert!(
+            on_disk.entries[0].restore_pending,
+            "the clearing save failed, so pending restore remains recorded on disk"
+        );
+        assert!(pending_migrations_path(&root).is_file());
+
+        let report = run_pending_app_migrations(
+            &root,
+            "0.51.0",
+            "20261222T120002Z",
+            &registry,
+        )
+        .unwrap();
+        assert_eq!(report.completed, ["settings-v2"]);
+        assert_eq!(
+            fs::read(root.join("settings.json")).unwrap(),
+            b"old-settings+new"
+        );
+        let on_disk = load_journal(&root).unwrap();
+        assert!(
+            on_disk.entries.iter().all(|entry| !entry.restore_pending),
+            "the next startup retries the pending restore before applying a fresh migration"
+        );
+        assert_eq!(
+            on_disk.entries.last().unwrap().status,
+            JournalStatus::Completed
+        );
+        assert!(!pending_migrations_path(&root).exists());
+
+        // A later startup no longer replays the old backup over the migrated data.
+        assert!(
+            run_pending_app_migrations(&root, "0.51.0", "20261222T120003Z", &registry)
+                .unwrap()
+                .completed
+                .is_empty()
+        );
+        assert_eq!(
+            fs::read(root.join("settings.json")).unwrap(),
+            b"old-settings+new"
+        );
+    }
 }
