@@ -115,3 +115,13 @@ test("the HUD mode control is keyboard reachable and Cancel follows hover and ar
     assert.ok(qml.includes("labelColor: (destructive && hovered) || armedStyle"));
     assert.ok(fixture.includes('stage == "stop_tail"'), "the KDE fixture accepts Cancel during the stop tail");
 });
+
+test("progress style defaults to Barber pole and Simplified skips stripes", () => {
+    const wire = readFileSync(resolve(__dirname, "wire.h"), "utf8");
+    const qml = readFileSync(resolve(__dirname, "HudView.qml"), "utf8");
+    assert.ok(wire.includes('QStringLiteral("barber_pole")'));
+    assert.ok(wire.includes('progressStyle != "simplified"'));
+    assert.ok(wire.includes('bar.insert("style", progressStyle)'));
+    assert.ok(qml.includes('progress.style === "simplified"'));
+    assert.ok(qml.includes("if (!simplified && fraction > 0 && fraction < 1)"));
+});

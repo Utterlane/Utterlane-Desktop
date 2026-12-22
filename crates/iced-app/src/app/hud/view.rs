@@ -503,7 +503,11 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         };
         let wave_slots = if w.can_stop { 8. } else { 7. };
         let wave: Element<'_, Message> = if let Some(take) = finishing {
-            super::progress_bar::view(take, size.width - 16. - wave_slots * width)
+            crate::progress::hud_finishing(
+                take,
+                size.width - 16. - wave_slots * width,
+                app.progress_bar_style(),
+            )
         } else {
             let mut contents = row![Element::new(signal)].align_y(Center).spacing(4);
             if let Some(elapsed) = app.recording_elapsed() {

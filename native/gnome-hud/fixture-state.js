@@ -29,7 +29,8 @@ export class FixtureState {
         this.state = {
             instance, revision: 1, epoch: 1, generation: 1, mode, theme, scale: 100,
             visible: true, collapse: true, capture: 'idle', status: 'Synthetic fixture · Ready',
-            elapsed: 0, progressKind: 'unavailable', keyboardWanted: false, keyboardSerial: 0,
+            elapsed: 0, progressKind: 'unavailable', progressStyle: 'barber_pole',
+            keyboardWanted: false, keyboardSerial: 0,
         };
         this.resetView();
         this.frameSequence = 0;
@@ -161,7 +162,8 @@ export class FixtureState {
         const expanded = !this.state.collapse || recording || finishing || this.view.hover ||
             this.view.hold || this.state.keyboardWanted;
         const reveal = Math.max(0, Math.min(1, this.reveal + (expanded ? 0.125 : -0.125)));
-        const stripes = this.state.progressKind !== 'stale'
+        const stripes = this.state.progressStyle !== 'simplified'
+            && this.state.progressKind !== 'stale'
             && (this.state.fraction ?? 0) > 0 && (this.state.fraction ?? 0) < 1;
         if (!recording && !stripes && this.frame && reveal === this.reveal)
             return;

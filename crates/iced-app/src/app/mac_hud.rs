@@ -122,6 +122,7 @@ impl App {
                 take.estimate_unavailable_at(now),
             )
         });
+        let progress_style = self.prefs.progress_bar_style();
         let progress = eta
             .as_ref()
             .map(|(fraction, title, normal, compact, reason, replay, announcement, stale)| MacHudProgress {
@@ -131,6 +132,7 @@ impl App {
                 compact_eta: compact,
                 reason: *reason,
                 replay: *replay,
+                progress_style,
                 announcement: *announcement,
                 stale: *stale,
             });

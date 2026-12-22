@@ -1121,7 +1121,7 @@ impl JobStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Some(RetentionPolicy {
                 text: legacy_text,
                 audio: None,
-                audio_format: Default::default(),
+                audio_format: retention::AudioFormat::Wav,
                 import_max_seconds: None,
                 import_max_mb: None,
             }),
@@ -1560,7 +1560,7 @@ impl JobStore {
             let mut snapshot = original.unwrap_or(RetentionPolicy {
                 text: None,
                 audio: None,
-                audio_format: Default::default(),
+                audio_format: retention::AudioFormat::Wav,
                 import_max_seconds: None,
                 import_max_mb: None,
             });

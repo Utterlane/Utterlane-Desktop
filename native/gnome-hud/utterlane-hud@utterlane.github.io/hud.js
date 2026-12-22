@@ -547,6 +547,7 @@ export class Hud {
             const fraction = this.state.fraction;
             if (fraction !== undefined) {
                 const top = this.state.progressReason ? height - 6 : 0;
+                const simplified = this.state.progressStyle === 'simplified';
                 if (this.state.replay) {
                     const violet = this.state.theme === 'dark' ? [208, 183, 255] : [119, 80, 188];
                     ctx.setSourceRGBA(...violet.map(channel => channel / 255), 1);
@@ -555,7 +556,7 @@ export class Hud {
                 }
                 ctx.rectangle(0, top, width * fraction, height - top);
                 ctx.fill();
-                if (fraction > 0 && fraction < 1) {
+                if (!simplified && fraction > 0 && fraction < 1) {
                     ctx.rectangle(0, top, width * fraction, height - top);
                     ctx.clip();
                     ctx.setSourceRGBA(1, 1, 1, 0.22);

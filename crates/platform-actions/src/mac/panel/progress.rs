@@ -1,4 +1,5 @@
 use super::{MacHudProgress, NSTextField};
+use crate::ProgressBarStyle;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send, rc::Retained};
 use objc2_app_kit::{
     NSBezierPath, NSColor, NSFont, NSGradient, NSGraphicsContext, NSTextAlignment, NSView,
@@ -18,6 +19,7 @@ struct Paint {
     replay: bool,
     separate: bool,
     stale: bool,
+    style: ProgressBarStyle,
 }
 
 struct TrackState {
@@ -61,6 +63,11 @@ define_class!(
             if paint.replay {
                 rgb(if paint.dark { 0xD0B7FF } else { 0x7750BC }, 1.).setFill();
                 NSBezierPath::fillRect(fill);
+            } else if paint.style == ProgressBarStyle::Simplified {
+                // The middle gradient color matches the solid HUD palette and keeps
+                // inline AppKit labels readable in both appearances.
+                rgb(if paint.dark { 0x2a4f85 } else { 0xa8c9f6 }, 1.).setFill();
+                NSBezierPath::fillRect(fill);
             } else if let Some(gradient) = NSGradient::initWithColors(
                 NSGradient::alloc(), &objc2_foundation::NSArray::from_retained_slice(&colors),
             ) {
@@ -69,7 +76,9 @@ define_class!(
                 colors[1].setFill();
                 NSBezierPath::fillRect(fill);
             }
-            if paint.fraction.is_some_and(|fraction| fraction > 0. && fraction < 1.) {
+            if paint.style == ProgressBarStyle::BarberPole
+                && paint.fraction.is_some_and(|fraction| fraction > 0. && fraction < 1.)
+            {
                 let phase = if paint.stale {
                     0.
                 } else {
@@ -146,6 +155,7 @@ impl Progress {
         self.visible()
             && !self.track.isHidden()
             && !paint.stale
+            && paint.style == ProgressBarStyle::BarberPole
             && paint
                 .fraction
                 .is_some_and(|fraction| fraction > 0. && fraction < 1.)
@@ -168,6 +178,7 @@ impl Progress {
                 replay: display.is_some_and(|progress| progress.replay),
                 separate: display.is_some_and(|progress| progress.reason.is_some()),
                 stale: display.is_some_and(|progress| progress.stale),
+                style: display.map_or(ProgressBarStyle::BarberPole, |progress| progress.progress_style),
             };
             let previous = self.track.ivars().paint.replace(paint);
             if previous != paint || changed_visibility {

@@ -1110,7 +1110,7 @@ struct Fallback {
     last_measurement: Option<Instant>,
 }
 
-pub(in crate::app) struct Take {
+pub(crate) struct Take {
     id: String,
     pub(in crate::app) caption: String,
     progress: Option<FinishingProgress>,
@@ -1456,7 +1456,7 @@ impl Take {
         self.speech.as_ref().map(|(_, pass)| pass.projection().kind)
     }
 
-    pub(in crate::app) fn title(&self) -> &'static str {
+    pub(crate) fn title(&self) -> &'static str {
         if self.speaker.is_some() {
             "Labeling speakers"
         } else {
@@ -1464,15 +1464,15 @@ impl Take {
         }
     }
 
-    pub(in crate::app) fn reason(&self) -> Option<&'static str> {
+    pub(crate) fn reason(&self) -> Option<&'static str> {
         self.kind().and_then(SpeechPassKind::reason)
     }
 
-    pub(in crate::app) fn replay(&self) -> bool {
+    pub(crate) fn replay(&self) -> bool {
         self.kind().is_some_and(SpeechPassKind::is_replay)
     }
 
-    pub(in crate::app) fn display_at(&self, now: Instant) -> FinishingDisplay {
+    pub(crate) fn display_at(&self, now: Instant) -> FinishingDisplay {
         FinishingDisplay {
             fraction: self.fraction_at(now),
             title: self.title(),
@@ -1485,7 +1485,7 @@ impl Take {
 
     /// True while the owning tracker, speaker stage or plan-less fallback has a stale estimate.
     /// A plan-less total=0 speaker drain has no denominator and remains Time unavailable.
-    pub(in crate::app) fn estimate_unavailable_at(&self, now: Instant) -> bool {
+    pub(crate) fn estimate_unavailable_at(&self, now: Instant) -> bool {
         if self.speaker.is_some() {
             if self.speaker_uses_live
                 && self.progress.as_ref().is_some_and(FinishingProgress::has_live_speakers)
@@ -1577,7 +1577,7 @@ impl Take {
         self.fraction_at(Instant::now())
     }
 
-    pub(in crate::app) fn fraction_at(&self, now: Instant) -> Option<f64> {
+    pub(crate) fn fraction_at(&self, now: Instant) -> Option<f64> {
         if let Some(speaker) = &self.speaker {
             if self.speaker_uses_live {
                 self.speaker_projection()
@@ -1606,7 +1606,7 @@ impl Take {
         self.measurement_at(Instant::now(), compact)
     }
 
-    pub(in crate::app) fn measurement_at(&self, now: Instant, compact: bool) -> String {
+    pub(crate) fn measurement_at(&self, now: Instant, compact: bool) -> String {
         if self.estimate_unavailable_at(now) {
             return "Estimate unavailable".into();
         }

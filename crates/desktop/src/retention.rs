@@ -44,9 +44,14 @@ impl RetentionWindow {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum AudioFormat {
-    #[default]
     Wav,
+    #[default]
     M4aAacLc,
+}
+
+/// Missing audio_format in existing receipts and capture consent means WAV.
+pub(crate) fn legacy_wav() -> AudioFormat {
+    AudioFormat::Wav
 }
 
 impl AudioFormat {
@@ -64,7 +69,7 @@ impl AudioFormat {
 pub struct RetentionPolicy {
     pub text: Option<RetentionWindow>,
     pub audio: Option<RetentionWindow>,
-    #[serde(default, skip_serializing_if = "AudioFormat::is_wav")]
+    #[serde(default = "legacy_wav", skip_serializing_if = "AudioFormat::is_wav")]
     pub audio_format: AudioFormat,
     pub import_max_seconds: Option<f64>,
     /// Decimal MB, including the file header; None means unlimited and zero is a real cap.

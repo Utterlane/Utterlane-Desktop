@@ -1,5 +1,5 @@
 use super::*;
-use crate::workspace::{keyboard_pick_list, keyboard_toggle};
+use crate::workspace::{keyboard_pick_list, keyboard_toggle, named_keyboard_pick_list};
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Theme, color, font, gradient,
     widget::{
@@ -8,10 +8,11 @@ use iced::{
     },
 };
 use std::fmt;
-use utterlane_desktop::retention::RetentionWindow;
+use utterlane_desktop::retention::{AudioFormat, RetentionWindow};
 
-pub(super) const SECTIONS: [(Section, &str); 13] = [
+pub(super) const SECTIONS: [(Section, &str); 14] = [
     (Section::General, "General"),
+    (Section::Appearance, "Appearance"),
     (Section::Hotkeys, "Hotkeys"),
     (Section::Floating, "Floating controls"),
     (Section::Reminders, "Recording reminders"),
@@ -30,6 +31,8 @@ pub(crate) type Pane<'a> = Element<'a, Message>;
 pub(crate) const SETTINGS_FOCUS_SCOPE: &str = "settings-focus-scope";
 pub(crate) const SETTINGS_CLOSE_ID: &str = "settings-close";
 pub(crate) const SETTINGS_CONTENT_SCOPE: &str = "settings-content";
+pub(crate) const THEME_PICKER_ID: &str = "settings-theme";
+pub(crate) const PROGRESS_BAR_STYLE_PICKER_ID: &str = "settings-progress-bar-style";
 pub(crate) const DIAGNOSTICS_OPEN_ID: &str = "settings-diagnostics-open";
 pub(crate) const MODEL_CONFIRM_SCOPE: &str = "model-confirmation";
 pub(crate) const MODEL_CANCEL_ID: &str = "model-confirmation-cancel";
@@ -340,6 +343,7 @@ impl Preferences {
         .spacing(12);
         body = body.push(match self.section {
             Section::General => self.general(),
+            Section::Appearance => self.appearance_page(),
             Section::Hotkeys => self.hotkeys(),
             Section::Floating => self.floating(),
             Section::Reminders => self.reminders_view(),
@@ -398,19 +402,16 @@ impl Preferences {
         ].spacing(12).into()
     }
 
-    fn general(&self) -> Pane<'_> {
-        let startup = keyboard_toggle(
-            self.system_startup.unwrap_or_default(),
-            "Start at system startup",
-            self.system_startup.is_some(),
-            Message::StartAtSystemStartup,
-        );
+    fn appearance_page(&self) -> Pane<'_> {
+        let style = self.progress_bar_style();
+        let selected_style = self.progress_bar_style_choice();
         column![
             card(
                 "Appearance",
                 column![
                     heading("Theme", 14),
-                    keyboard_pick_list(
+                    named_keyboard_pick_list(
+                        THEME_PICKER_ID,
                         [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark],
                         Some(self.ui_choice().appearance),
                         "",
@@ -419,6 +420,35 @@ impl Preferences {
                     hint("System follows your device’s light or dark appearance.")
                 ]
             ),
+            card(
+                "Progress bars",
+                column![
+                    heading("Progress bar style", 14),
+                    named_keyboard_pick_list(
+                        PROGRESS_BAR_STYLE_PICKER_ID,
+                        ProgressBarStyle::ALL,
+                        Some(selected_style),
+                        "",
+                        Message::ProgressBarStyle
+                    ),
+                    hint("Barber pole uses animated stripes and a gradient fill. Simplified uses one plain solid fill and no moving stripes."),
+                    hint(crate::progress::style_hint(style)),
+                    hint("Applies to floating controls (including native HUDs), the workspace, imports, Statistics and model downloads. Changes apply immediately.")
+                ]
+            ),
+        ]
+        .spacing(12)
+        .into()
+    }
+
+    fn general(&self) -> Pane<'_> {
+        let startup = keyboard_toggle(
+            self.system_startup.unwrap_or_default(),
+            "Start at system startup",
+            self.system_startup.is_some(),
+            Message::StartAtSystemStartup,
+        );
+        column![
             card(
                 "Startup",
                 column![
@@ -827,7 +857,22 @@ impl Preferences {
             Some(TransferStage::Preparing) => "Preparing local model setup…",
             Some(TransferStage::Transferring) => {
                 if let Some((bytes, total)) = self.model_bytes {
-                    return hint(format!("Transferring model · {} of {}", model_size(bytes), model_size(total)));
+                    let mut status = column![hint(format!(
+                        "Transferring model · {} of {}",
+                        model_size(bytes),
+                        model_size(total)
+                    ))]
+                    .spacing(4);
+                    if total > 0 {
+                        status = status.push(crate::progress::bar::<Message>(
+                            self.progress_bar_style(),
+                            Some(bytes as f64 / total as f64),
+                            6.,
+                            false,
+                            bytes < total,
+                        ));
+                    }
+                    return status.into();
                 }
                 "Transferring model…"
             }
@@ -1097,22 +1142,38 @@ impl Preferences {
         let summarize = |window: Option<RetentionWindow>| {
             window.map_or_else(|| "Off".into(), |w| WindowChoice(w).to_string())
         };
+        let effective_audio_format = if saved.audio_format == AudioFormat::M4aAacLc
+            && !editor.can_compress
+        {
+            AudioFormat::Wav
+        } else {
+            saved.audio_format
+        };
         let audio_description = saved.audio.map_or_else(
             || "Off".into(),
-            |window| format!("{} · {}", WindowChoice(window), saved.audio_format.extension().to_ascii_uppercase()),
+            |window| {
+                format!(
+                    "{} · {}",
+                    WindowChoice(window),
+                    effective_audio_format.extension().to_ascii_uppercase()
+                )
+            },
         );
-        let edit_compression = writable && editor.audio && (editor.can_compress || editor.compress);
+        let compress_shown = editor.effective_compress();
+        let edit_compression = editor.compression_editable(writable);
         column![
             card("History retention", column![
                 hint(format!("Saved policy · Text: {} · Audio: {audio_description}", summarize(saved.text))),
                 history_asset("Keep transcripts in History", editor.text, editor.text_window, writable, RetentionMessage::Text, RetentionMessage::TextWindow),
                 history_asset("Keep audio from live recordings", editor.audio, editor.audio_window, writable, RetentionMessage::Audio, RetentionMessage::AudioWindow),
                 keyboard_toggle(
-                    editor.compress, "Compress retained live audio (M4A / AAC-LC)", edit_compression,
+                    compress_shown, "Compress retained live audio (M4A / AAC-LC)", edit_compression,
                     |on| Message::Retention(RetentionMessage::Compress(on)),
                 ),
                 hint(if editor.can_compress {
                     "New recordings only. The audio retention window starts at Stop. Capture uses lossless WAV, which History keeps if compression fails."
+                } else if editor.compress {
+                    "M4A unavailable in this installation. New recordings use WAV; your stored compression choice is kept."
                 } else {
                     "M4A unavailable in this installation. New recordings use WAV."
                 }),
@@ -1149,6 +1210,7 @@ fn glyph(section: Section) -> iced::widget::Svg<'static> {
     static HANDLES: std::sync::LazyLock<[svg::Handle; SECTIONS.len()]> = std::sync::LazyLock::new(|| {
         SECTIONS.map(|(section, _)| svg::Handle::from_memory(match section {
             Section::General => source!("settings"),
+            Section::Appearance => paths!(r#"<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16m0-16v16"/>"#),
             Section::Hotkeys => paths!(r#"<rect x="2" y="6" width="20" height="13" rx="2"/><path d="M5 10h1m3 0h1m3 0h1m3 0h1M6 14h1m3 0h7"/>"#),
             Section::Floating => source!("overlay"),
             Section::Reminders => paths!(r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#),

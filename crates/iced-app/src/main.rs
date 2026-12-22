@@ -22,6 +22,7 @@ mod message_menu;
 mod model_card;
 mod models;
 mod preferences;
+mod progress;
 mod surfaces;
 mod update_center;
 mod update_center_view;

@@ -220,3 +220,26 @@ test('production admission rejects a same-UID lookalike or a replaced owner', as
     const noCredentials = async () => ({});
     assert.equal(await publisherTrusted(profile, owner, noCredentials, executable, async () => owner), false);
 });
+
+test('progress style defaults to barber pole and accepts simplified without unknown values', () => {
+    const app = new FixtureState();
+    const model = new Presentation();
+    const base = app.state;
+    const legacy = {...base};
+    delete legacy.progressStyle;
+    assert.ok(model.acceptState(legacy));
+    assert.equal(model.state.progressStyle, undefined, 'older publishers omit the style and render Barber pole');
+    assert.ok(model.acceptState({...base, revision: base.revision + 1}));
+    assert.equal(model.state.progressStyle, 'barber_pole');
+    assert.ok(model.acceptState({...base, revision: base.revision + 2, progressStyle: 'simplified'}));
+    assert.equal(model.state.progressStyle, 'simplified');
+    assert.equal(model.acceptState({...base, revision: base.revision + 3, progressStyle: 'striped'}), false);
+});
+
+test('GNOME HUD skips stripes and stale stripe scheduling for simplified style', () => {
+    const source = readFileSync(new URL('./utterlane-hud@utterlane.github.io/hud.js', import.meta.url), 'utf8');
+    assert.ok(source.includes("this.state.progressStyle === 'simplified'"));
+    assert.ok(source.includes('!simplified && fraction > 0 && fraction < 1'));
+    const fixture = readFileSync(new URL('./fixture-state.js', import.meta.url), 'utf8');
+    assert.ok(fixture.includes("this.state.progressStyle !== 'simplified'"));
+});

@@ -61,8 +61,14 @@ inline std::optional<QVariantMap> snapshot(const QVariantMap &map) {
     const auto kind = map.value("progressKind").toString();
     const auto elapsed = map.value("elapsed").toUInt();
     const auto scale = map.value("scale").toUInt();
+    const progressStyle = map.contains("progressStyle")
+        ? map.value("progressStyle").toString() : QStringLiteral("barber_pole");
+    if ((map.contains("progressStyle") &&
+         (!has<QString>(map, "progressStyle") || !text(map, "progressStyle", 16))) ||
+        (progressStyle != "barber_pole" && progressStyle != "simplified"))
+        return std::nullopt;
     const auto progress = map.value("fraction").toDouble();
-    if (map.size() > 32 || !has<QString>(map, "instance") || !opaque(instance) ||
+    if (map.size() > 33 || !has<QString>(map, "instance") || !opaque(instance) ||
         !text(map, "capture", 16) || !QStringList{"unavailable", "idle", "starting", "recording", "stop_tail"}.contains(capture) ||
         !text(map, "theme", 5) || (theme != "light" && theme != "dark") ||
         !text(map, "progressKind", 16) || !QStringList{"unavailable", "estimating", "measured", "finishing", "stale"}.contains(kind) ||
@@ -96,6 +102,7 @@ inline std::optional<QVariantMap> snapshot(const QVariantMap &map) {
         if (map.contains("progressReason"))
             bar.insert("reason", map.value("progressReason"));
         bar.insert("replay", map.value("replay").toBool());
+        bar.insert("style", progressStyle);
         if (kind == "finishing") {
             bar.insert("fraction", 1.0);
             bar.insert("etaLabel", QObject::tr("Finishing…"));

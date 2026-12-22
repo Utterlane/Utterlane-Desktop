@@ -115,6 +115,39 @@ mod shutdown_tests {
     }
 
     #[test]
+    fn progress_style_change_requests_immediate_hud_sync_without_adding_a_subscription() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(directory.path().to_owned()),
+            tray: false,
+            shortcuts: false,
+            startup: false,
+            help: false,
+        });
+        app.hud = Some(iced::window::Id::unique());
+        app.hud_state.ready = true;
+        let subscriptions = app.subscriptions().units();
+        let task = app.update(Message::Preferences(
+            crate::preferences::Message::ProgressBarStyle(
+                crate::progress::ProgressBarStyle::Simplified,
+            ),
+        ));
+        assert_eq!(
+            app.prefs.progress_bar_style(),
+            crate::progress::ProgressBarStyle::Simplified
+        );
+        assert!(
+            task.units() > 0,
+            "a progress-bar style change must immediately synchronize the HUD"
+        );
+        assert_eq!(
+            app.subscriptions().units(),
+            subscriptions,
+            "immediate HUD synchronization must not add a periodic subscription"
+        );
+    }
+
+    #[test]
     fn finishing_estimate_arms_one_expiry_wake_and_unavailable_state_drops_it() {
         use utterlane_desktop::finalization::{FinishingPlan, StagePlan};
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -2115,7 +2148,17 @@ impl App {
                 Some(p) => p.clone(),
                 None => AppData::default_location()?,
             };
-            let data = AppData::open(&requested)?;
+            let before_lock = preferences::Preferences::load(&requested);
+            let data = match AppData::open(&requested) {
+                Ok(data) => data,
+                Err(error) => {
+                    // A second instance cannot take the workspace lock. Preserve the
+                    // saved preferences so it does not act on default UI choices.
+                    prefs = before_lock.unwrap_or_default();
+                    root = requested;
+                    return Err(error);
+                }
+            };
             root = data.root.clone();
             local_asr::engine::configure_managed_root(Some(&root.join("engines")));
             let prepared = match crate::update_startup::prepare_startup_with_registry(
@@ -2376,6 +2419,9 @@ impl App {
     pub(crate) fn dark(&self) -> bool {
         self.prefs.appearance().unwrap_or(self.system_dark)
     }
+    pub(crate) fn progress_bar_style(&self) -> crate::progress::ProgressBarStyle {
+        self.prefs.progress_bar_style()
+    }
     fn theme(&self) -> Theme {
         workspace::theme(self.dark())
     }
@@ -2612,9 +2658,17 @@ impl App {
                     Some(&self.prefs),
                     self.dark(),
                 ).map(Message::Workspace),
-                Page::History => surfaces::history(&self.history, &self.import_queue),
+                Page::History => surfaces::history_with_style(
+                    &self.history,
+                    &self.import_queue,
+                    self.progress_bar_style(),
+                ),
                 Page::Imports => surfaces::imports(self),
-                _ => workspace::page(&self.workspace, self.dark()).map(Message::Workspace),
+                _ => workspace::page_with_preferences(
+                    &self.workspace,
+                    Some(&self.prefs),
+                    self.dark(),
+                ).map(Message::Workspace),
             }
         };
         let body = workspace::shell(
@@ -4381,6 +4435,7 @@ impl App {
                     "Hotkeys" => Hotkeys,
                     "Capture modes" => Capture,
                     "Floating controls" => Floating,
+                    "Appearance" => Appearance,
                     "Storage & privacy" => Storage,
                     "Updates" => Updates,
                     "About" => About,
@@ -5071,6 +5126,8 @@ impl App {
             self.message_menu = None;
         }
         let prior_hud_scale = matches!(&message, Message::Preferences(_)).then(|| self.prefs.hud_scale());
+        let prior_progress_style =
+            matches!(&message, Message::Preferences(_)).then(|| self.prefs.progress_bar_style());
         #[cfg(target_os = "macos")]
         let prior_dark = self.dark();
         #[cfg(target_os = "macos")]
@@ -6198,7 +6255,9 @@ impl App {
                 }
             }
         }
-        if prior_hud_scale.is_some_and(|prior| prior != self.prefs.hud_scale()) {
+        if prior_hud_scale.is_some_and(|prior| prior != self.prefs.hud_scale())
+            || prior_progress_style.is_some_and(|prior| prior != self.prefs.progress_bar_style())
+        {
             #[cfg(target_os = "macos")]
             {
                 return Task::done(Message::Tick);

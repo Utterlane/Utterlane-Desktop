@@ -398,9 +398,10 @@ FocusScope {
                         const fraction = progress.fraction ?? 0;
                         const fill = width * fraction;
                         const top = progress.reason ? height - 6 * hud.unit : 0;
+                        const simplified = progress.style === "simplified";
                         ctx.fillStyle = progress.replay ? (dark ? "#D0B7FF" : "#7750BC") : (dark ? "#3459b4" : "#a4c7ff");
                         ctx.fillRect(0, top, fill, height - top);
-                        if (fraction > 0 && fraction < 1) {
+                        if (!simplified && fraction > 0 && fraction < 1) {
                             ctx.save();
                             ctx.beginPath();
                             ctx.rect(0, top, fill, height - top);
