@@ -111,6 +111,39 @@ mod shutdown_tests {
     }
 
     #[test]
+    fn progress_style_change_requests_immediate_hud_sync_without_adding_a_subscription() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(directory.path().to_owned()),
+            tray: false,
+            shortcuts: false,
+            startup: false,
+            help: false,
+        });
+        app.hud = Some(iced::window::Id::unique());
+        app.hud_state.ready = true;
+        let subscriptions = app.subscriptions().units();
+        let task = app.update(Message::Preferences(
+            crate::preferences::Message::ProgressBarStyle(
+                crate::progress::ProgressBarStyle::Simplified,
+            ),
+        ));
+        assert_eq!(
+            app.prefs.progress_bar_style(),
+            crate::progress::ProgressBarStyle::Simplified
+        );
+        assert!(
+            task.units() > 0,
+            "a progress-bar style change must immediately synchronize the HUD"
+        );
+        assert_eq!(
+            app.subscriptions().units(),
+            subscriptions,
+            "immediate HUD synchronization must not add a periodic subscription"
+        );
+    }
+
+    #[test]
     fn finishing_estimate_arms_one_expiry_wake_and_unavailable_state_drops_it() {
         use utterlane_desktop::finalization::{FinishingPlan, StagePlan};
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -4492,6 +4525,8 @@ impl App {
             self.message_menu = None;
         }
         let prior_hud_scale = matches!(&message, Message::Preferences(_)).then(|| self.prefs.hud_scale());
+        let prior_progress_style =
+            matches!(&message, Message::Preferences(_)).then(|| self.prefs.progress_bar_style());
         #[cfg(target_os = "macos")]
         let prior_dark = self.dark();
         #[cfg(target_os = "macos")]
@@ -5593,7 +5628,9 @@ impl App {
                 }
             }
         }
-        if prior_hud_scale.is_some_and(|prior| prior != self.prefs.hud_scale()) {
+        if prior_hud_scale.is_some_and(|prior| prior != self.prefs.hud_scale())
+            || prior_progress_style.is_some_and(|prior| prior != self.prefs.progress_bar_style())
+        {
             #[cfg(target_os = "macos")]
             {
                 return Task::done(Message::Tick);
