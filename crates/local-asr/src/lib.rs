@@ -14,6 +14,7 @@ use std::{
 
 mod catalog;
 pub mod custom;
+pub mod engine;
 mod gguf;
 pub mod media;
 pub mod resident;
