@@ -17,7 +17,7 @@ use local_asr::{Cancellation, CrispAsr, DecodeProgress, MODEL_CATALOG, ModelArti
 type ProgressObserver = dyn Fn(JobProgress) + Send + Sync;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -1212,6 +1212,52 @@ impl JobStore {
 
     pub fn list(&self) -> io::Result<Vec<Job>> {
         Ok(self.scan()?.jobs)
+    }
+
+    /// Read every raw job manifest for engine executable references, including
+    /// jobs with damaged results or otherwise unavailable full job records.
+    /// Any unreadable or malformed manifest fails the whole scan so engine
+    /// cleanup can skip deletion instead of guessing.
+    pub fn referenced_engine_paths(&self) -> io::Result<BTreeSet<PathBuf>> {
+        let mut referenced = BTreeSet::new();
+        for entry in fs::read_dir(&self.jobs)? {
+            let entry = entry?;
+            let dir = entry.path();
+            let metadata = fs::symlink_metadata(&dir)?;
+            if is_link(&metadata) {
+                return Err(invalid("Unsafe job directory in the job store."));
+            }
+            if !metadata.is_dir() {
+                continue;
+            }
+            let manifest = dir.join("job.json");
+            let manifest_metadata = match fs::symlink_metadata(&manifest) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if is_link(&manifest_metadata) || !manifest_metadata.is_file() {
+                return Err(invalid("Job manifest must be a regular file."));
+            }
+            if manifest_metadata.len() > 4 * 1024 * 1024 {
+                return Err(invalid("Job manifest is too large to inspect."));
+            }
+            let bytes = fs::read(&manifest)?;
+            let value: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| invalid("Job manifest is malformed."))?;
+            if let Some(executable) = value
+                .get("selection")
+                .and_then(|selection| selection.get("executable"))
+                .and_then(|executable| executable.as_str())
+            {
+                let path = PathBuf::from(executable);
+                referenced.insert(path.clone());
+                if let Ok(canonical) = path.canonicalize() {
+                    referenced.insert(canonical);
+                }
+            }
+        }
+        Ok(referenced)
     }
 
     /// Remove expired unpublished import text and return its next maintenance deadline, if any.

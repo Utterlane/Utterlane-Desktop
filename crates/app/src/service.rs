@@ -975,6 +975,8 @@ pub(crate) fn run_with_platform(
         configuring: false,
         importing: None,
         reported_readiness: None,
+        #[cfg(test)]
+        engine_migrations: utterlane_desktop::migration::ENGINE_MIGRATIONS,
     };
     service.startup();
     service.startup_complete = true;
@@ -1478,6 +1480,8 @@ struct Service {
     configuring: bool,
     importing: Option<ImportSelection>,
     reported_readiness: Option<UpdateReadiness>,
+    #[cfg(test)]
+    engine_migrations: &'static [utterlane_desktop::migration::Migration],
 }
 
 struct ImportSelection {
@@ -5215,27 +5219,14 @@ impl Service {
                 "The managed engine directory is unavailable.".into(),
             ));
         }
-        let canonical_engines = engines_root.canonicalize().map_err(|_| {
-            EngineOperationError::Failed("The managed engine directory is unavailable.".into())
-        })?;
-        let staged_metadata = fs::symlink_metadata(staged_root).map_err(|_| {
-            EngineOperationError::Failed("The staged engine is unavailable.".into())
-        })?;
-        if staged_metadata.file_type().is_symlink() || !staged_metadata.is_dir() {
-            return Err(EngineOperationError::Failed(
-                "The staged engine is unavailable.".into(),
-            ));
-        }
-        let canonical_staged = staged_root.canonicalize().map_err(|_| {
-            EngineOperationError::Failed("The staged engine is unavailable.".into())
-        })?;
-        if canonical_staged == canonical_engines
-            || !canonical_staged.starts_with(&canonical_engines)
-        {
-            return Err(EngineOperationError::Failed(
-                "The staged engine is outside the managed engine store.".into(),
-            ));
-        }
+        let canonical_staged =
+            local_asr::engine::validate_staged_engine_root(&engines_root, staged_root).map_err(
+                |_| {
+                    EngineOperationError::Failed(
+                        "The staged engine is outside the managed engine store.".into(),
+                    )
+                },
+            )?;
         let read_identity = local_asr::engine::read_identity(&canonical_staged)
             .map_err(|_| EngineOperationError::Failed("The staged engine could not be verified.".into()))?;
         if &read_identity != identity
@@ -5248,6 +5239,13 @@ impl Service {
         if let Some(reason) = self.update_readiness().reason {
             return Err(EngineOperationError::Busy(reason));
         }
+        let store = local_asr::engine::ManagedEngines::new(self.root());
+        store.preflight_install(&canonical_staged, identity).map_err(|_| {
+            EngineOperationError::Failed(
+                "The managed engine could not be activated; the previous engine remains active."
+                    .into(),
+            )
+        })?;
         let mut guard = local_asr::engine::begin_engine_switch()
             .map_err(|_| EngineOperationError::Failed("An engine switch is already in progress.".into()))?;
         guard.stop_resident().map_err(|_| {
@@ -5256,24 +5254,47 @@ impl Service {
             )
         })?;
         let timestamp = utterlane_desktop::migration::timestamp_now();
+        let registry = {
+            #[cfg(test)]
+            {
+                self.engine_migrations
+            }
+            #[cfg(not(test))]
+            {
+                utterlane_desktop::migration::ENGINE_MIGRATIONS
+            }
+        };
         utterlane_desktop::migration::run_engine_migrations(
             self.root(),
             &identity.version,
             migrations,
             &timestamp,
-            utterlane_desktop::migration::ENGINE_MIGRATIONS,
+            registry,
         )
         .map_err(|_| {
             EngineOperationError::Failed(
-                "The engine update migration could not be applied; original data was restored.".into(),
+                "The engine update migration could not be applied; original data was restored."
+                    .into(),
             )
         })?;
-        let store = local_asr::engine::ManagedEngines::new(self.root());
-        guard.activate(&store, &canonical_staged, identity).map_err(|_| {
-            EngineOperationError::Failed(
-                "The managed engine could not be activated; the previous engine remains active.".into(),
+        if guard
+            .activate(&store, &canonical_staged, identity)
+            .is_err()
+        {
+            let restored = utterlane_desktop::migration::rollback_engine_migration_batch(
+                self.root(),
+                &identity.version,
+                &timestamp,
             )
-        })?;
+            .is_ok();
+            return Err(EngineOperationError::Failed(if restored {
+                "The managed engine could not be activated; the previous engine remains active and migration data was restored."
+                    .into()
+            } else {
+                "The managed engine could not be activated; the previous engine remains active and migration data restoration is pending."
+                    .into()
+            }));
+        }
         drop(guard);
         local_asr::resident::select(
             self.settings.engine.is_none().then(|| self.settings.model.clone()).flatten(),
@@ -5304,23 +5325,50 @@ impl Service {
             ));
         }
         let engines_root = self.root().join("engines");
+        let canonical_engines = engines_root.canonicalize().ok();
         let mut referenced = BTreeSet::new();
-        if let Ok(store) = self.store() {
-            if let Ok(jobs) = store.list() {
-                for job in jobs {
-                    if job.selection.executable.starts_with(&engines_root) {
-                        referenced.insert(job.selection.executable.clone());
-                        if let Ok(canonical) = job.selection.executable.canonicalize() {
-                            referenced.insert(canonical);
-                        }
+        let raw_references = match self.store() {
+            Ok(store) => match store.referenced_engine_paths() {
+                Ok(paths) => Some(paths),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        };
+        let cleanup_skipped = raw_references.is_none();
+        if let Some(paths) = raw_references {
+            for path in paths {
+                let canonical = path.canonicalize().ok().or_else(|| {
+                    path.parent()
+                        .and_then(|parent| parent.canonicalize().ok())
+                        .and_then(|parent| path.file_name().map(|name| parent.join(name)))
+                });
+                let relevant = canonical_engines.as_ref().is_some_and(|root| {
+                    path.starts_with(root)
+                        || canonical
+                            .as_ref()
+                            .is_some_and(|canonical| canonical.starts_with(root))
+                });
+                if relevant {
+                    referenced.insert(path);
+                    if let Some(canonical) = canonical {
+                        referenced.insert(canonical);
                     }
                 }
             }
         }
-        if let Some(root) = before.status.root.clone() {
-            referenced.insert(root);
-        }
         let store = local_asr::engine::ManagedEngines::new(self.root());
+        if let Ok(pointer) = store.active_pointer() {
+            referenced.insert(engines_root.join(&pointer.directory));
+            if let Some(previous) = &pointer.previous_directory {
+                referenced.insert(engines_root.join(previous));
+            }
+        }
+        if let Some(root) = before.status.root.clone() {
+            referenced.insert(root.clone());
+            if let Ok(canonical) = root.canonicalize() {
+                referenced.insert(canonical);
+            }
+        }
         let mut guard = local_asr::engine::begin_engine_switch()
             .map_err(|_| EngineOperationError::Failed("An engine switch is already in progress.".into()))?;
         guard.stop_resident().map_err(|_| {
@@ -5334,13 +5382,21 @@ impl Service {
             )
         })?;
         drop(guard);
-        let cleanup_error = store.cleanup_unreferenced(&referenced).is_err();
+        let cleanup_error = if cleanup_skipped {
+            None
+        } else {
+            store.cleanup_unreferenced(&referenced).err()
+        };
         local_asr::resident::select(
             self.settings.engine.is_none().then(|| self.settings.model.clone()).flatten(),
         );
         let summary = EngineSummary::active(self.settings.engine.as_deref());
         self.send(Update::EngineSummary(summary.clone()));
-        if cleanup_error {
+        if cleanup_skipped {
+            self.notice(
+                "Engine switched to bundled; old managed engine cleanup was skipped because the job store could not be read.",
+            );
+        } else if cleanup_error.is_some() {
             self.notice("Engine switched to bundled; old managed engine cleanup was incomplete.");
         }
         Ok(summary)

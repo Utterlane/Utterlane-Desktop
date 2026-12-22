@@ -44,9 +44,17 @@ fn write_engine(root: &Path, revision: char, version: &str) -> local_asr::engine
 }
 
 fn staged_engine(root: &Path, revision: char) -> (PathBuf, local_asr::engine::EngineIdentity) {
+    staged_engine_with_version(root, revision, "CrispASR 1.0")
+}
+
+fn staged_engine_with_version(
+    root: &Path,
+    revision: char,
+    version: &str,
+) -> (PathBuf, local_asr::engine::EngineIdentity) {
     let staged = root.join("engines").join(format!(".staging-{revision}"));
     fs::create_dir_all(&staged).unwrap();
-    let identity = write_engine(&staged, revision, "CrispASR 1.0");
+    let identity = write_engine(&staged, revision, version);
     (staged, identity)
 }
 
@@ -153,6 +161,7 @@ fn harness() -> Harness {
         configuring: false,
         importing: None,
         reported_readiness: None,
+        engine_migrations: utterlane_desktop::migration::ENGINE_MIGRATIONS,
     };
     Harness {
         _dir: dir,
@@ -164,6 +173,28 @@ fn harness() -> Harness {
 
 fn drain_ui(ui: &Receiver<Update>) -> Vec<Update> {
     ui.try_iter().collect()
+}
+
+fn finished_and_notices(
+    ui: &Receiver<Update>,
+    request_id: u64,
+) -> (Result<EngineSummary, EngineOperationError>, Vec<String>) {
+    let mut result = None;
+    let mut notices = Vec::new();
+    for update in ui.try_iter() {
+        match update {
+            Update::EngineInstallFinished {
+                request_id: received,
+                result: value,
+            } if received == request_id => result = Some(value),
+            Update::Notice(text) => notices.push(text),
+            _ => {}
+        }
+    }
+    (
+        result.unwrap_or_else(|| panic!("missing EngineInstallFinished for request {request_id}")),
+        notices,
+    )
 }
 
 fn finished_result(ui: &Receiver<Update>, request_id: u64) -> Result<EngineSummary, EngineOperationError> {
@@ -440,4 +471,430 @@ fn install_engine_rejects_mismatched_identity_and_busy_use_bundled_reports_reaso
         Err(EngineOperationError::Busy(UpdateBusyReason::Finalization))
     ));
     assert!(h.root.join("engines/active.json").is_file());
+}
+
+static ENGINE_MIGRATION_TARGET: std::sync::Mutex<Option<(PathBuf, String)>> =
+    std::sync::Mutex::new(None);
+
+fn affected_engine_settings(_root: &Path) -> Vec<PathBuf> {
+    vec![PathBuf::from("settings.json")]
+}
+
+fn apply_engine_migration_then_sabotage(
+    workspace: &utterlane_desktop::migration::MigrationWorkspace,
+) -> Result<(), String> {
+    let old = workspace.read(Path::new("settings.json"))?;
+    let text = String::from_utf8_lossy(&old);
+    workspace.write(
+        Path::new("settings.json"),
+        format!("{text}+migrated").as_bytes(),
+    )?;
+    let (root, engine_id) = ENGINE_MIGRATION_TARGET
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("engine migration target");
+    fs::create_dir_all(root.join("engines").join(engine_id)).map_err(|error| error.to_string())
+}
+
+#[test]
+fn engine_migration_is_rolled_back_when_activation_fails_after_preflight() {
+    let mut h = harness();
+    let (old_staged, old_identity) = staged_engine(&h.root, 'a');
+    h.service
+        .handle(Request::InstallEngine {
+            request_id: 1,
+            staged_root: old_staged,
+            identity: old_identity.clone(),
+            migrations: vec![],
+        })
+        .unwrap();
+    finished_result(&h.ui, 1).unwrap();
+    fs::write(h.root.join("settings.json"), b"old-settings").unwrap();
+
+    let registry: &'static [utterlane_desktop::migration::Migration] = Box::leak(
+        vec![utterlane_desktop::migration::Migration {
+            id: "settings-v2",
+            introduced_in: "0.52.0",
+            affected: affected_engine_settings,
+            apply: apply_engine_migration_then_sabotage,
+        }]
+        .into_boxed_slice(),
+    );
+    h.service.engine_migrations = registry;
+    let (new_staged, new_identity) = staged_engine_with_version(&h.root, 'b', "0.52.0");
+    *ENGINE_MIGRATION_TARGET.lock().unwrap() =
+        Some((h.root.clone(), new_identity.engine_id.clone()));
+    h.service
+        .handle(Request::InstallEngine {
+            request_id: 2,
+            staged_root: new_staged.clone(),
+            identity: new_identity.clone(),
+            migrations: vec![utterlane_desktop::migration::MigrationNotice {
+                id: "settings-v2".into(),
+                summary: "Update settings layout".into(),
+            }],
+        })
+        .unwrap();
+    let (result, _) = finished_and_notices(&h.ui, 2);
+    assert!(
+        matches!(result, Err(EngineOperationError::Failed(ref message)) if message.contains("migration data was restored")),
+        "{result:?}"
+    );
+    assert_eq!(fs::read(h.root.join("settings.json")).unwrap(), b"old-settings");
+    let pointer = local_asr::engine::ManagedEngines::new(&h.root)
+        .active_pointer()
+        .unwrap();
+    assert_eq!(pointer.engine_id, old_identity.engine_id);
+    assert!(new_staged.is_dir(), "caller-owned staging remains for cleanup");
+    *ENGINE_MIGRATION_TARGET.lock().unwrap() = None;
+}
+
+#[test]
+fn unreadable_job_store_skips_managed_engine_cleanup_and_reports_notice() {
+    let mut h = harness();
+    let (staged, identity) = staged_engine(&h.root, 'a');
+    h.service
+        .handle(Request::InstallEngine {
+            request_id: 1,
+            staged_root: staged,
+            identity,
+            migrations: vec![],
+        })
+        .unwrap();
+    finished_result(&h.ui, 1).unwrap();
+    let unreferenced = h
+        .root
+        .join("engines")
+        .join(local_asr::engine::derive_engine_id(&"d".repeat(40), &"f".repeat(40)).unwrap());
+    write_engine(&unreferenced, 'd', "CrispASR 0.9");
+
+    let store = JobStore::open(&h.root).unwrap();
+    h.service.jobs = Some(store);
+    let job_dir = h.root.join("transcription-jobs");
+    fs::remove_dir_all(&job_dir).unwrap();
+    fs::write(&job_dir, b"unreadable").unwrap();
+    h.service
+        .handle(Request::UseBundledEngine { request_id: 2 })
+        .unwrap();
+    let (result, notices) = finished_and_notices(&h.ui, 2);
+    assert_eq!(
+        result.unwrap().source(),
+        &local_asr::engine::EngineSource::Bundled
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.contains("cleanup was skipped because the job store could not be read")),
+        "{notices:?}"
+    );
+    assert!(unreferenced.is_dir(), "cleanup must be skipped on store read failure");
+    assert!(!h.root.join("engines/active.json").exists());
+}
+
+#[test]
+fn cleanup_preserves_engine_referenced_by_damaged_raw_job_manifest() {
+    let mut h = harness();
+    let (staged, identity) = staged_engine(&h.root, 'a');
+    h.service
+        .handle(Request::InstallEngine {
+            request_id: 1,
+            staged_root: staged,
+            identity,
+            migrations: vec![],
+        })
+        .unwrap();
+    finished_result(&h.ui, 1).unwrap();
+    let job_engine = h
+        .root
+        .join("engines")
+        .join(local_asr::engine::derive_engine_id(&"c".repeat(40), &"f".repeat(40)).unwrap());
+    write_engine(&job_engine, 'c', "CrispASR 0.8");
+    let unreferenced = h
+        .root
+        .join("engines")
+        .join(local_asr::engine::derive_engine_id(&"d".repeat(40), &"f".repeat(40)).unwrap());
+    write_engine(&unreferenced, 'd', "CrispASR 0.9");
+    let tricky = job_engine
+        .join("crispasr")
+        .join("..")
+        .join("crispasr")
+        .join(engine_exe_name());
+    let store = JobStore::open(&h.root).unwrap();
+    h.service.jobs = Some(store);
+    let damaged = h.root.join("transcription-jobs/take-damaged");
+    fs::create_dir_all(&damaged).unwrap();
+    fs::write(
+        damaged.join("job.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "selection": {"executable": tricky.to_string_lossy()}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    h.service
+        .handle(Request::UseBundledEngine { request_id: 2 })
+        .unwrap();
+    let (result, _) = finished_and_notices(&h.ui, 2);
+    assert_eq!(
+        result.unwrap().source(),
+        &local_asr::engine::EngineSource::Bundled
+    );
+    assert!(job_engine.is_dir(), "canonical raw job reference protects its engine");
+    assert!(!unreferenced.exists(), "unreferenced verified engine is cleaned");
+    assert!(!h.root.join("engines/active.json").exists());
+}
+
+struct EngineFixtureTransport {
+    bytes: Vec<u8>,
+}
+
+impl update::ReleaseTransport for EngineFixtureTransport {
+    fn get(
+        &self,
+        _request: update::TransportRequest,
+    ) -> Result<update::TransportResponse, update::UpdateError> {
+        Err(update::UpdateError::Invalid("unused fixture request".into()))
+    }
+
+    fn download(
+        &self,
+        request: update::TransportRequest,
+        sink: &mut dyn std::io::Write,
+        progress: &mut dyn FnMut(u64, u64),
+        cancel: &update::CancelToken,
+    ) -> Result<u64, update::UpdateError> {
+        cancel.check()?;
+        if self.bytes.len() as u64 > request.max_bytes {
+            return Err(update::UpdateError::TooLarge);
+        }
+        std::io::Write::write_all(sink, &self.bytes).map_err(update::UpdateError::Io)?;
+        progress(self.bytes.len() as u64, self.bytes.len() as u64);
+        Ok(self.bytes.len() as u64)
+    }
+}
+
+fn compile_engine_fixture(root: &Path, version_line: &str) -> Vec<u8> {
+    let source = format!(
+        r#"
+fn main() {{
+    if std::env::args().any(|arg| arg == "--version") {{
+        println!("{version_line}");
+        return;
+    }}
+    std::process::exit(2);
+}}
+"#
+    );
+    let source_path = root.join("fixture-engine.rs");
+    fs::write(&source_path, source).unwrap();
+    let executable = root.join(format!("fixture-engine{}", std::env::consts::EXE_SUFFIX));
+    let output = std::process::Command::new("rustc")
+        .args(["--edition=2024", "-C", "debuginfo=0"])
+        .arg(&source_path)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "fixture compilation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::read(executable).unwrap()
+}
+
+fn write_engine_archive(
+    path: &Path,
+    format: update::ArchiveFormat,
+    root_name: &str,
+    entries: &[(String, Vec<u8>, Option<u32>)],
+) {
+    use std::io::Write as _;
+    match format {
+        update::ArchiveFormat::Zip => {
+            let file = fs::File::create(path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            for (relative, data, mode) in entries {
+                let mut options = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored);
+                if let Some(mode) = mode {
+                    options = options.unix_permissions(*mode);
+                }
+                zip.start_file(format!("{root_name}/{relative}"), options)
+                    .unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        update::ArchiveFormat::TarGz => {
+            let mut tar_bytes = Vec::new();
+            {
+                let mut builder = tar::Builder::new(&mut tar_bytes);
+                for (relative, data, mode) in entries {
+                    let mut header = tar::Header::new_gnu();
+                    {
+                        let old = header.as_old_mut();
+                        let name = format!("{root_name}/{relative}");
+                        let bytes = name.as_bytes();
+                        old.name[..bytes.len()].copy_from_slice(bytes);
+                    }
+                    header.set_mode(mode.unwrap_or(0o644));
+                    header.set_size(data.len() as u64);
+                    header.set_entry_type(tar::EntryType::Regular);
+                    header.set_cksum();
+                    builder.append(&header, data.as_slice()).unwrap();
+                }
+                builder.finish().unwrap();
+            }
+            let mut encoder = flate2::write::GzEncoder::new(
+                fs::File::create(path).unwrap(),
+                flate2::Compression::default(),
+            );
+            encoder.write_all(&tar_bytes).unwrap();
+            encoder.finish().unwrap();
+        }
+    }
+}
+
+#[test]
+fn real_staged_engine_update_installs_through_service_to_active_pointer_and_summary() {
+    let mut h = harness();
+    let platform = local_asr::engine::current_platform().to_owned();
+    let crispasr_revision = "e".repeat(40);
+    let ggml_revision = "f".repeat(40);
+    let engine_id =
+        local_asr::engine::derive_engine_id(&crispasr_revision, &ggml_revision).unwrap();
+    let version = "CrispASR 2.0";
+    let exe_bytes = compile_engine_fixture(&h.root, version);
+    let exe_rel = format!("crispasr/{}", engine_exe_name());
+    let identity = local_asr::engine::EngineIdentity {
+        schema: 1,
+        engine_id: engine_id.clone(),
+        version: version.into(),
+        crispasr_revision: crispasr_revision.clone(),
+        ggml_revision: ggml_revision.clone(),
+        platform: platform.clone(),
+        min_app_version: "0.51.0".into(),
+        files: vec![local_asr::engine::EngineFile {
+            path: exe_rel.clone(),
+            bytes: exe_bytes.len() as u64,
+            sha256: sha256(&exe_bytes),
+            mode: if platform == "windows-x64" {
+                None
+            } else {
+                Some(0o755)
+            },
+        }],
+    };
+    let format = if platform == "windows-x64" {
+        update::ArchiveFormat::Zip
+    } else {
+        update::ArchiveFormat::TarGz
+    };
+    let asset = update::engine_asset_name(&engine_id, &platform, format);
+    let archive_path = h.root.join("fixture-engine-archive");
+    write_engine_archive(
+        &archive_path,
+        format,
+        &format!("Utterlane-CrispASR-{engine_id}-{platform}"),
+        &[
+            (
+                "engine.json".into(),
+                serde_json::to_vec_pretty(&identity).unwrap(),
+                if platform == "windows-x64" {
+                    None
+                } else {
+                    Some(0o644)
+                },
+            ),
+            (
+                exe_rel,
+                exe_bytes,
+                if platform == "windows-x64" {
+                    None
+                } else {
+                    Some(0o755)
+                },
+            ),
+        ],
+    );
+    let archive_bytes = fs::read(&archive_path).unwrap();
+    let manifest = update::UpdateManifest {
+        schema: 1,
+        version: "0.52.0".into(),
+        tag: "v0.52.0".into(),
+        release_url: update::canonical_release_url("0.52.0"),
+        platforms: Default::default(),
+        engines: std::collections::BTreeMap::from([(
+            platform.clone(),
+            update::EngineRelease {
+                engine_id: engine_id.clone(),
+                version: version.into(),
+                crispasr_revision,
+                ggml_revision,
+                asset: asset.clone(),
+                bytes: archive_bytes.len() as u64,
+                sha256: sha256(&archive_bytes),
+                format,
+                min_app_version: "0.51.0".into(),
+                data_migrations: vec![],
+            },
+        )]),
+    };
+    let client = update::ReleaseClient::new(
+        Box::new(EngineFixtureTransport {
+            bytes: archive_bytes,
+        }),
+        "0.51.0",
+        "https://api.github.com",
+    )
+    .unwrap();
+    let context = update::EngineUpdateContext {
+        app_data: h.root.clone(),
+        installed_app_version: "0.51.0".parse().unwrap(),
+        platform: platform.clone(),
+        manifest,
+        model: None,
+    };
+    let staged = update::stage_engine_update(
+        &client,
+        &context,
+        &mut |_| {},
+        &update::CancelToken::new(),
+    )
+    .unwrap();
+    let staged_root = staged.root.clone();
+    assert_ne!(
+        staged_root.parent().unwrap().canonicalize().unwrap(),
+        h.root.join("engines").canonicalize().unwrap(),
+        "the real staging layout is a one-level private .staging- container"
+    );
+    h.service
+        .handle(Request::InstallEngine {
+            request_id: 1,
+            staged_root: staged.root.clone(),
+            identity: staged.identity.clone(),
+            migrations: vec![],
+        })
+        .unwrap();
+    let summary = finished_result(&h.ui, 1).unwrap();
+    assert_eq!(
+        summary.source(),
+        &local_asr::engine::EngineSource::Managed {
+            engine_id: engine_id.clone()
+        }
+    );
+    assert_eq!(summary.version(), Some(version));
+    assert_eq!(summary.engine_id(), Some(engine_id.as_str()));
+    let pointer = local_asr::engine::ManagedEngines::new(&h.root)
+        .active_pointer()
+        .unwrap();
+    assert_eq!(pointer.engine_id, engine_id);
+    assert!(h.root.join("engines").join(&engine_id).join("engine.json").is_file());
+    let container = staged_root.parent().unwrap().to_path_buf();
+    drop(staged);
+    assert!(!container.exists(), "staging container is removed after install");
+    assert!(h.root.join("engines").join(&engine_id).is_dir());
 }
