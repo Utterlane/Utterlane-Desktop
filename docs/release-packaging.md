@@ -11,6 +11,8 @@ The release folder `Utterlane-Desktop-<version>-windows-x64/` contains:
 | Relative path | Source | Why it is required |
 | --- | --- | --- |
 | `utterlane.exe` | `--exe` | The application. It is copied under this exact name. |
+| `utterlane-updater.exe` | `--updater` | The portable swap helper copied out by the runtime before applying an explicit app update. |
+| `engine.json` | generated | The runtime-readable engine identity: schema, engine ID derived from the pinned revisions, normalized version, revisions, platform, minimum application version and SHA-256 inventory of every file under `crispasr/`. |
 | `utterlane-audio-codec.exe` | `--codec` | The FFmpeg worker resolved beside the executable in `crates/local-asr/src/media.rs`. |
 | `avcodec-62.dll`, `avformat-62.dll`, `avutil-60.dll`, `swresample-6.dll` | beside `--codec` | The worker loads these matching shared libraries. |
 | `crispasr/crispasr.dll` | `--crispasr-dir` | The resident speech engine resolves this DLL beside the engine executable. This copy is the generic x86-64 baseline. |
@@ -31,6 +33,8 @@ The release folder `Utterlane-Desktop-<version>-windows-x64/` contains:
 | `manifest.json` | generated | Version, source commit and SHA-256 for every packaged file except itself. |
 
 The [Windows release codec pin](../native/audio-codec/windows-release-codec.json) names the published runtime ZIP, source bundle, exact worker and DLL bytes, and their matching notices. The separate historical SDK pin is retained for reproducing historical source records.
+
+The checked-in [`native/release-update.json`](../native/release-update.json) declares the engine minimum application version (`0.51.0`, the first update-center release) and the per-platform application and engine `data_migrations` lists that are copied into the generated update manifest. Migration lists stay empty until a migration actually ships; the packager validates the metadata and refuses a floor newer than the release version being packaged. The packager also records the exact pinned revisions (`c6f65f1146d8f15b048b9ad1db02d5889ce4f7f9` for CrispASR and `b2c04a757044b418009c9ec7b36485429f0b714e` for ggml) in `engine.json` and refuses a `--crispasr-revision` or `--ggml-revision` that differs from the canonical pins. A second engine-only archive, `Utterlane-CrispASR-<engine_id>-windows-x64.zip`, is built from the same staged engine tree with one top-level folder containing `engine.json` and `crispasr/...`, including all three tiers and notices, and no `.gguf`.
 
 ## Models are never packaged
 
@@ -95,16 +99,21 @@ From the repository root:
 ```text
 python scripts/package_windows.py `
   --exe <release>/utterlane.exe `
+  --updater <release>/utterlane-updater.exe `
   --codec <codec-staging>/utterlane-audio-codec.exe `
   --crispasr-dir <crispasr-bundle> `
-  --version 0.31.1 `
+  --version 0.51.0 `
+  --engine-version "CrispASR 1.2.3" `
+  --crispasr-revision c6f65f1146d8f15b048b9ad1db02d5889ce4f7f9 `
+  --ggml-revision b2c04a757044b418009c9ec7b36485429f0b714e `
+  --update-metadata native/release-update.json `
   --out <release-output> `
   --zip
 ```
 
-There is no model argument. `--speech-model`, `--speaker-model` and `--model-pin` were removed with the bundled mode, and passing one is an argument error rather than a quietly ignored option.
+`--engine-version` is the normalized single-line output of the baseline `crispasr.exe --version`. `--update-metadata` defaults to `native/release-update.json`; `--updater`, `--engine-version`, `--crispasr-revision` and `--ggml-revision` are required. There is no model argument. `--speech-model`, `--speaker-model` and `--model-pin` were removed with the bundled mode, and passing one is an argument error rather than a quietly ignored option.
 
-The script prints the package path, file count, total bytes and the ZIP SHA-256 when `--zip` is used. It records the source commit from Git `HEAD`; pass `--source-commit` when packaging binaries built from a different commit. It derives the repository URL from `origin`; pass `--source-url` when the checkout has no remote.
+The script prints the package path, file count, total bytes, the ZIP SHA-256 when `--zip` is used, and the engine-only archive path, byte count and SHA-256. It records the source commit from Git `HEAD`; pass `--source-commit` when packaging binaries built from a different commit. It derives the repository URL from `origin`; pass `--source-url` when the checkout has no remote.
 
 The script writes into a temporary sibling directory and renames it into place only after every file and `manifest.json` are complete. A preflight failure therefore leaves no partial package, and an existing package or archive is never overwritten.
 
@@ -115,7 +124,7 @@ python scripts/package_windows.py --verify-only <release-output>/Utterlane-Deskt
 python -B scripts/windows_codec_release.py --verify-package <release-output>/Utterlane-Desktop-0.30.0-windows-x64
 ```
 
-Verification checks every manifest entry for presence, byte size and SHA-256, and rejects files that are not listed in the manifest. It does not modify the folder. A release is not qualified merely because assembly succeeded: run this check on the exact folder or extracted ZIP that will be published.
+Verification checks every manifest entry for presence, byte size and SHA-256, rejects files that are not listed in the manifest, requires `utterlane-updater.exe` and `engine.json`, verifies the `engine.json` inventory against every staged `crispasr/` file, and checks the identity platform, pinned revisions and release metadata compatibility. It does not modify the folder. A release is not qualified merely because assembly succeeded: run this check on the exact folder or extracted ZIP that will be published, and verify the engine-only archive through the same release-set gate.
 
 ## Automated Windows release workflow
 
@@ -129,13 +138,13 @@ Verification checks every manifest entry for presence, byte size and SHA-256, an
 
 The product release version comes from `crates/desktop/Cargo.toml`, not from `crates/iced-app/Cargo.toml`; the 0.31.0 release paired a 0.31.0 desktop product with a 0.34.0 UI crate. A tag run also requires the tag to be exactly `v` followed by that version, so a mismatched tag fails before anything is packaged. A manual dispatch from a branch uses the version in the checkout.
 
-The workflow verifies the codec and corresponding source before the Windows builds. It runs the existing Windows CI gates, then builds the release `utterlane.exe`, the resident `utterlane-speech-worker.exe`, and the pinned CrispASR engine **once per CPU tier** with its speaker worker. The per-tier compile switch stays asserted, the packager refuses three tiers that share one `ggml-cpu.dll`, and executing the AVX-512 tier requires compatible hardware. The CrispASR source and `ggml` revisions are recorded in [`native/speaker-stream/README.md`](../native/speaker-stream/README.md). The workflow downloads no model and refuses a manifest or ZIP entry ending in `.gguf`.
+The workflow verifies the codec and corresponding source before the Windows builds. It runs the existing Windows CI gates plus the `update` and `updater` tests, then builds the release `utterlane.exe`, the resident `utterlane-speech-worker.exe`, the portable `utterlane-updater.exe` helper, and the pinned CrispASR engine **once per CPU tier** with its speaker worker. The per-tier compile switch stays asserted, the packager refuses three tiers that share one `ggml-cpu.dll`, and executing the AVX-512 tier requires compatible hardware. The CrispASR source and `ggml` revisions are recorded in [`native/speaker-stream/README.md`](../native/speaker-stream/README.md) and unchanged; the workflow captures the normalized baseline `crispasr.exe --version` as the engine version. The workflow downloads no model and refuses a manifest, ZIP or engine archive entry ending in `.gguf`.
 
-Packaging uses the same invocation documented above and verifies both the assembled folder and the extracted ZIP. It also checks the extracted codec against the pin and runs the existing native worker protocol suite there, including real 3GP/AMR import and an M4A/AAC round trip without a separate FFmpeg installation. The workflow records the manifest entry count, package bytes, ZIP bytes and ZIP SHA-256 in the run summary and uploads the ZIP as a workflow artifact with 30-day retention. The Cargo cache contains only the registry download cache, never a shared `target/` directory.
+Packaging uses the same invocation documented above and verifies both the assembled folder and the extracted ZIP. It also checks the extracted codec against the pin and runs the existing native worker protocol suite there, including real 3GP/AMR import and an M4A/AAC round trip without a separate FFmpeg installation. The workflow records the manifest entry count, package bytes, ZIP bytes, ZIP SHA-256 and engine archive bytes/SHA-256 in the run summary and uploads both the application ZIP and the `Utterlane-CrispASR-<engine_id>-windows-x64.zip` engine archive as workflow artifacts with 30-day retention. The Cargo cache contains only the registry download cache, never a shared `target/` directory.
 
 The 0.31.0 ZIP had 29 entries in `manifest.json` and therefore 30 ZIP entries including `manifest.json` itself; the release note's "29 files" counts manifest entries. Use the manifest, not the prose count, when comparing a package. A model-less package is back near that entry count and weighs tens of megabytes: the 0.32.3 candidate is expected around the 0.31.0 figure rather than the 0.31.1-0.32.2 sizes, which included 781,354,528 bytes of weights.
 
-Publication is a separate opt-in gate. The complete release-set job also requires the three [native Unix package jobs](release-packaging-unix.md) to pass. It runs only on a tag push and with the repository variable `UTTERLANE_DESKTOP_RELEASE` exactly `true`. It verifies version, source, size and digest for all staged assets before attaching any asset to the exact tag's existing draft, and refuses a staged `.gguf`. Previously attached bytes are reused only when the release reports the same size and digest. The job does not overwrite mismatched assets or publish the draft. Windows package signing and the ordinary app journey in a clean location remain manual gates; the operator must let the app download a model (or select a local one) and then check recognition and live speaker labels.
+Publication is a separate opt-in gate. The complete release-set job also requires the three [native Unix package jobs](release-packaging-unix.md) to pass. It runs only on a tag push and with the repository variable `UTTERLANE_DESKTOP_RELEASE` exactly `true`. Before any upload it generates `Utterlane-Desktop-<version>-update.json` from the exact staged application and engine archives plus `native/release-update.json`, then verifies the exact 15-asset set: the Windows application ZIP, three Unix runtime archives, three Unix corresponding-source archives, three Unix release manifests, four engine-only archives and the update manifest. It checks version, source commit, sizes, SHA-256 digests, engine identity/revisions, migration declarations and `.gguf` refusal, refusing missing, extra, unsafe or mismatched staged files. It attaches only that verified set to the exact tag's existing draft; previously attached bytes are reused only when the release reports the same size and SHA-256 digest. The job verifies the numeric draft release ID and reads back all 15 reported asset sizes and GitHub `sha256:` digests. It does not overwrite mismatched assets or publish the draft. Windows package signing and the ordinary app journey in a clean location remain manual gates; the operator must let the app download a model (or select a local one) and then check recognition and live speaker labels.
 
 ## Failure reporting
 

@@ -64,7 +64,8 @@ jobs:
           echo "UTTERLANE_RELEASE_LANE=$lane" >> "$GITHUB_ENV"
           df -h "$lane"
           python3 -B scripts/build_unix_release.py build --platform "$PLATFORM" \
-            --scratch "$lane/work" --output "$lane/artifacts"
+            --scratch "$lane/work" --output "$lane/artifacts" \
+            --update-metadata native/release-update.json
 
       - name: Verify the relocated runtime and record the asset digests
         shell: bash
@@ -73,6 +74,8 @@ jobs:
           version=$(python3 -B -c 'import sys; sys.path.insert(0, "scripts"); import package_unix as p; print(p.release_version(p.REPOSITORY_ROOT / "crates/desktop/Cargo.toml"))')
           lane="$UTTERLANE_RELEASE_LANE"
           prefix="$lane/artifacts/Utterlane-Desktop-$version-$PLATFORM"
+          engine_archives=("$lane"/artifacts/Utterlane-CrispASR-*.tar.gz)
+          test "${#engine_archives[@]}" -eq 1 -a -f "${engine_archives[0]}"
           export UTTERLANE_SPEAKER_SMOKE_WAV="$lane/work/crispasr/samples/multispeaker.wav"
           args=(--platform "$PLATFORM"
             --archive "$prefix.tar.gz" --sources "$prefix-sources.tar.gz"
