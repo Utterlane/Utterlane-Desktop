@@ -9,9 +9,9 @@ use std::{
 };
 use utterlane_desktop::migration::{
     APP_MIGRATIONS, Migration, MigrationError, MigrationNotice, MigrationWorkspace,
-    confirm_migration_commit, migration_commit_marker_for_test, migration_failure_path,
-    pending_migrations_path, read_migration_failure, rollback_engine_migration_batch,
-    run_engine_migrations, run_pending_app_migrations,
+    commit_engine_migrations, confirm_migration_commit, migration_commit_marker_for_test,
+    migration_failure_path, pending_migrations_path, read_migration_failure,
+    rollback_engine_migration_batch, run_engine_migrations, run_pending_app_migrations,
     run_pending_app_migrations_awaiting_handshake, settle_unconfirmed_migration_commit,
     timestamp_now,
 };
@@ -82,6 +82,31 @@ fn apply_settings_v2(workspace: &MigrationWorkspace) -> Result<(), String> {
 
 fn apply_failure(_workspace: &MigrationWorkspace) -> Result<(), String> {
     Err("boom".into())
+}
+
+fn notice(id: &str, summary: &str) -> MigrationNotice {
+    MigrationNotice {
+        id: id.into(),
+        summary: summary.into(),
+    }
+}
+
+fn apply_settings_m1(workspace: &MigrationWorkspace) -> Result<(), String> {
+    let old = workspace.read(Path::new("settings.json"))?;
+    let text = String::from_utf8_lossy(&old);
+    workspace.write(Path::new("settings.json"), format!("{text}+m1").as_bytes())
+}
+
+fn apply_settings_m2(workspace: &MigrationWorkspace) -> Result<(), String> {
+    let old = workspace.read(Path::new("settings.json"))?;
+    let text = String::from_utf8_lossy(&old);
+    workspace.write(Path::new("settings.json"), format!("{text}+m2").as_bytes())
+}
+
+fn apply_settings_app(workspace: &MigrationWorkspace) -> Result<(), String> {
+    let old = workspace.read(Path::new("settings.json"))?;
+    let text = String::from_utf8_lossy(&old);
+    workspace.write(Path::new("settings.json"), format!("{text}+app").as_bytes())
 }
 
 #[test]
@@ -200,7 +225,7 @@ fn apply_failure_keeps_original_bytes_records_failure_and_retry_is_possible() {
 }
 
 #[test]
-fn interrupted_running_journal_restores_backup_and_returns_recovery() {
+fn interrupted_running_journal_restores_backup_and_requires_retry() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(root.join("settings.json"), b"partially-migrated").unwrap();
@@ -248,7 +273,7 @@ fn interrupted_running_journal_restores_backup_and_returns_recovery() {
         apply_settings_v2,
     )];
     let result = run_pending_app_migrations(root, "0.51.0", "20261222T120000Z", &registry);
-    assert!(matches!(result, Err(MigrationError::Recovery(_))));
+    assert!(matches!(result, Err(MigrationError::InterruptedRestored(_))), "{result:?}");
     assert_eq!(fs::read(root.join("settings.json")).unwrap(), b"old-settings");
     let failure = read_migration_failure(root).unwrap();
     assert!(failure.message.contains("restored"));
@@ -1056,7 +1081,7 @@ fn old_app_restores_interrupted_batch_without_recovery_error() {
         b"old-settings",
     );
     let result = run_pending_app_migrations(root, "0.51.0", "20261222T120001Z", &registry);
-    assert!(matches!(result, Err(MigrationError::Recovery(_))), "{result:?}");
+    assert!(matches!(result, Err(MigrationError::InterruptedRestored(_))), "{result:?}");
     assert_eq!(fs::read(root.join("settings.json")).unwrap(), b"old-settings");
 
     // A failed restore keeps the recovery error even for the old version.
@@ -1075,4 +1100,453 @@ fn old_app_restores_interrupted_batch_without_recovery_error() {
     let result = run_pending_app_migrations(root, "0.50.0", "20261222T120001Z", &registry);
     assert!(matches!(result, Err(MigrationError::Recovery(_))), "{result:?}");
     assert_eq!(fs::read(root.join("settings.json")).unwrap(), b"partially-migrated");
+}
+
+#[test]
+fn committed_engine_migration_is_not_readopted_or_rolled_back_after_reinstall() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("settings.json"), b"base").unwrap();
+    let first = migration(
+        "settings-m1",
+        "0.52.0",
+        affected_settings,
+        apply_settings_m1,
+    );
+    run_engine_migrations(
+        root,
+        "0.52.0",
+        &[notice("settings-m1", "First engine migration")],
+        "20261222T100000Z",
+        &[first],
+    )
+    .unwrap();
+    assert_eq!(fs::read(root.join("settings.json")).unwrap(), b"base+m1");
+    commit_engine_migrations(root, "0.52.0", "20261222T100001Z").unwrap();
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("migrations/journal.json")).unwrap()).unwrap();
+    assert_eq!(journal["entries"][0]["status"], "committed");
+    assert_eq!(journal["entries"][0]["kind"], "engine");
+
+    // A committed engine migration is retired and cannot be rolled back.
+    rollback_engine_migration_batch(root, "0.52.0", "20261222T100001Z").unwrap();
+    assert_eq!(fs::read(root.join("settings.json")).unwrap(), b"base+m1");
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("migrations/journal.json")).unwrap()).unwrap();
+    assert_eq!(journal["entries"][0]["status"], "committed");
+
+    // User changes made after the successful migration must survive a later
+    // failed migration for the same target.
+    fs::write(root.join("settings.json"), b"base+m1+user-edit").unwrap();
+    let first_retry = migration(
+        "settings-m1",
+        "0.52.0",
+        affected_settings,
+        apply_settings_m1,
+    );
+    let second = migration(
+        "settings-m2",
+        "0.52.0",
+        affected_settings,
+        apply_failure,
+    );
+    let result = run_engine_migrations(
+        root,
+        "0.52.0",
+        &[
+            notice("settings-m1", "First engine migration"),
+            notice("settings-m2", "Second engine migration"),
+        ],
+        "20261222T100002Z",
+        &[first_retry, second],
+    );
+    assert!(matches!(result, Err(MigrationError::Apply { ref id, .. }) if id == "settings-m2"), "{result:?}");
+    assert_eq!(
+        fs::read(root.join("settings.json")).unwrap(),
+        b"base+m1+user-edit",
+        "the committed migration's old backup must not overwrite newer user data"
+    );
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("migrations/journal.json")).unwrap()).unwrap();
+    let entries = journal["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["status"], "committed");
+    assert_eq!(entries[1]["status"], "failed");
+}
+
+#[test]
+fn engine_activation_rollback_ignores_committed_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("settings.json"), b"base").unwrap();
+    run_engine_migrations(
+        root,
+        "0.52.0",
+        &[notice("settings-m1", "First engine migration")],
+        "20261222T100000Z",
+        &[migration(
+            "settings-m1",
+            "0.52.0",
+            affected_settings,
+            apply_settings_m1,
+        )],
+    )
+    .unwrap();
+    commit_engine_migrations(root, "0.52.0", "20261222T100001Z").unwrap();
+    fs::write(root.join("settings.json"), b"base+m1+user-edit").unwrap();
+    run_engine_migrations(
+        root,
+        "0.52.0",
+        &[
+            notice("settings-m1", "First engine migration"),
+            notice("settings-m2", "Second engine migration"),
+        ],
+        "20261222T100002Z",
+        &[
+            migration(
+                "settings-m1",
+                "0.52.0",
+                affected_settings,
+                apply_settings_m1,
+            ),
+            migration(
+                "settings-m2",
+                "0.52.0",
+                affected_settings,
+                apply_settings_m2,
+            ),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(root.join("settings.json")).unwrap(),
+        b"base+m1+user-edit+m2"
+    );
+    rollback_engine_migration_batch(root, "0.52.0", "20261222T100002Z").unwrap();
+    assert_eq!(
+        fs::read(root.join("settings.json")).unwrap(),
+        b"base+m1+user-edit",
+        "activation rollback restores only the uncommitted new migration"
+    );
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("migrations/journal.json")).unwrap()).unwrap();
+    let entries = journal["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["status"], "committed");
+    assert_eq!(entries[1]["status"], "failed");
+}
+
+#[test]
+fn engine_rollback_scopes_kind_from_and_to_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("settings.json"), b"base").unwrap();
+    write_pending_range(
+        root,
+        "0.50.0",
+        "0.52.0",
+        serde_json::json!([{"id": "app-migration", "summary": "Application migration"}]),
+    );
+    let app_registry = [migration(
+        "app-migration",
+        "0.52.0",
+        affected_settings,
+        apply_settings_app,
+    )];
+    run_pending_app_migrations(root, "0.52.0", "20261222T100000Z", &app_registry).unwrap();
+    assert_eq!(
+        fs::read(root.join("settings.json")).unwrap(),
+        b"base+app"
+    );
+    run_engine_migrations(
+        root,
+        "0.52.0",
+        &[notice("engine-migration", "Engine migration")],
+        "20261222T100001Z",
+        &[migration(
+            "engine-migration",
+            "0.52.0",
+            affected_settings,
+            apply_settings_m1,
+        )],
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(root.join("settings.json")).unwrap(),
+        b"base+app+m1"
+    );
+
+    // Add an unrelated engine entry sharing to_version but with another from_version.
+    let foreign = root.join("backups/20261222T100002Z-0.51.0");
+    fs::create_dir_all(foreign.join("data")).unwrap();
+    fs::write(foreign.join("data/settings.json"), b"foreign-data").unwrap();
+    fs::write(
+        foreign.join("backup.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": 1,
+            "from_version": "0.51.0",
+            "to_version": "0.52.0",
+            "entries": [{
+                "path": "settings.json", "kind": "file",
+                "bytes": 12, "sha256": sha256(b"foreign-data")
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let journal_path = root.join("migrations/journal.json");
+    let mut journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    journal["entries"].as_array_mut().unwrap().push(serde_json::json!({
+        "kind": "engine",
+        "id": "foreign",
+        "introduced_in": "0.52.0",
+        "from_version": "0.51.0",
+        "to_version": "0.52.0",
+        "status": "completed",
+        "backup_dir": "backups/20261222T100002Z-0.51.0",
+        "created": [],
+        "batch": "20261222T100002Z"
+    }));
+    fs::write(&journal_path, serde_json::to_vec_pretty(&journal).unwrap()).unwrap();
+
+    rollback_engine_migration_batch(root, "0.52.0", "20261222T100001Z").unwrap();
+    assert_eq!(
+        fs::read(root.join("settings.json")).unwrap(),
+        b"base+app",
+        "only the matching uncommitted engine entry is rolled back"
+    );
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    let entries = journal["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["kind"], "app");
+    assert_eq!(entries[0]["status"], "completed");
+    assert_eq!(entries[1]["kind"], "engine");
+    assert_eq!(entries[1]["status"], "failed");
+    assert_eq!(entries[2]["from_version"], "0.51.0");
+    assert_eq!(entries[2]["status"], "completed");
+}
+
+#[test]
+fn engine_retry_scopes_interrupted_restore_to_uncommitted_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("settings.json"), b"base").unwrap();
+    run_engine_migrations(
+        root,
+        "0.52.0",
+        &[notice("settings-m1", "First engine migration")],
+        "20261222T100000Z",
+        &[migration(
+            "settings-m1",
+            "0.52.0",
+            affected_settings,
+            apply_settings_m1,
+        )],
+    )
+    .unwrap();
+    commit_engine_migrations(root, "0.52.0", "20261222T100001Z").unwrap();
+    let original = b"base+m1+user-edit";
+    fs::write(root.join("settings.json"), original).unwrap();
+
+    let backup = root.join("backups/20261222T100002Z-0.52.0");
+    fs::create_dir_all(backup.join("data")).unwrap();
+    fs::write(backup.join("data/settings.json"), original).unwrap();
+    fs::write(
+        backup.join("backup.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": 1,
+            "from_version": "0.52.0",
+            "to_version": "0.52.0",
+            "entries": [{
+                "path": "settings.json", "kind": "file",
+                "bytes": original.len(), "sha256": sha256(original)
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let journal_path = root.join("migrations/journal.json");
+    let mut journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    journal["entries"].as_array_mut().unwrap().push(serde_json::json!({
+        "kind": "engine",
+        "id": "settings-m2",
+        "introduced_in": "0.52.0",
+        "from_version": "0.52.0",
+        "to_version": "0.52.0",
+        "status": "running",
+        "backup_dir": "backups/20261222T100002Z-0.52.0",
+        "created": [],
+        "batch": "20261222T100002Z"
+    }));
+    fs::write(&journal_path, serde_json::to_vec_pretty(&journal).unwrap()).unwrap();
+
+    let result = run_engine_migrations(
+        root,
+        "0.52.0",
+        &[
+            notice("settings-m1", "First engine migration"),
+            notice("settings-m2", "Second engine migration"),
+        ],
+        "20261222T100003Z",
+        &[
+            migration(
+                "settings-m1",
+                "0.52.0",
+                affected_settings,
+                apply_settings_m1,
+            ),
+            migration(
+                "settings-m2",
+                "0.52.0",
+                affected_settings,
+                apply_settings_m2,
+            ),
+        ],
+    );
+    assert!(
+        matches!(result, Err(MigrationError::InterruptedRestored(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        fs::read(root.join("settings.json")).unwrap(),
+        original,
+        "only the interrupted second migration is restored; the committed first backup is retired"
+    );
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    let entries = journal["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["status"], "committed");
+    assert_eq!(entries[1]["status"], "failed");
+}
+
+#[test]
+fn engine_run_scopes_adoption_by_kind_and_from_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("settings.json"), b"base").unwrap();
+    fs::create_dir_all(root.join("migrations")).unwrap();
+    let journal_path = root.join("migrations/journal.json");
+    let journal = serde_json::json!({
+        "schema": 1,
+        "entries": [
+            {
+                "kind": "app",
+                "id": "settings-m1",
+                "introduced_in": "0.52.0",
+                "from_version": "0.52.0",
+                "to_version": "0.52.0",
+                "status": "completed",
+                "created": []
+            },
+            {
+                "kind": "engine",
+                "id": "settings-m1",
+                "introduced_in": "0.52.0",
+                "from_version": "0.51.0",
+                "to_version": "0.52.0",
+                "status": "completed",
+                "created": []
+            }
+        ]
+    });
+    fs::write(&journal_path, serde_json::to_vec_pretty(&journal).unwrap()).unwrap();
+    let report = run_engine_migrations(
+        root,
+        "0.52.0",
+        &[notice("settings-m1", "Engine migration")],
+        "20261222T100000Z",
+        &[migration(
+            "settings-m1",
+            "0.52.0",
+            affected_settings,
+            apply_settings_m1,
+        )],
+    )
+    .unwrap();
+    assert_eq!(report.completed, ["settings-m1"]);
+    assert_eq!(
+        fs::read(root.join("settings.json")).unwrap(),
+        b"base+m1",
+        "app and foreign-from completed entries must not retire an engine migration"
+    );
+    commit_engine_migrations(root, "0.52.0", "20261222T100001Z").unwrap();
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    let entries = journal["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["kind"], "app");
+    assert_eq!(entries[0]["status"], "completed");
+    assert_eq!(entries[1]["from_version"], "0.51.0");
+    assert_eq!(entries[1]["status"], "completed");
+    assert_eq!(entries[2]["kind"], "engine");
+    assert_eq!(entries[2]["from_version"], "0.52.0");
+    assert_eq!(entries[2]["status"], "committed");
+}
+
+#[test]
+fn engine_interrupted_migration_restores_data_and_requires_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("settings.json"), b"partially-migrated").unwrap();
+    let backup = root.join("backups/20261222T120000Z-0.52.0");
+    fs::create_dir_all(backup.join("data")).unwrap();
+    fs::write(backup.join("data/settings.json"), b"old-settings").unwrap();
+    fs::write(
+        backup.join("backup.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": 1,
+            "from_version": "0.52.0",
+            "to_version": "0.52.0",
+            "entries": [{
+                "path": "settings.json", "kind": "file",
+                "bytes": 12, "sha256": sha256(b"old-settings")
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("migrations")).unwrap();
+    fs::write(
+        root.join("migrations/journal.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": 1,
+            "entries": [{
+                "kind": "engine",
+                "id": "settings-v2",
+                "introduced_in": "0.52.0",
+                "from_version": "0.52.0",
+                "to_version": "0.52.0",
+                "status": "running",
+                "backup_dir": "backups/20261222T120000Z-0.52.0",
+                "created": [],
+                "batch": "20261222T120000Z"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let registry = [migration(
+        "settings-v2",
+        "0.52.0",
+        affected_settings,
+        apply_settings_v2,
+    )];
+    let result = run_engine_migrations(
+        root,
+        "0.52.0",
+        &[notice("settings-v2", "Update settings layout")],
+        "20261222T120001Z",
+        &registry,
+    );
+    assert!(matches!(result, Err(MigrationError::InterruptedRestored(_))), "{result:?}");
+    assert_eq!(fs::read(root.join("settings.json")).unwrap(), b"old-settings");
+    let failure = read_migration_failure(root).unwrap();
+    assert!(failure.message.contains("restored"), "{failure:?}");
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("migrations/journal.json")).unwrap()).unwrap();
+    assert_eq!(journal["entries"][0]["status"], "failed");
+    assert_ne!(journal["entries"][0]["restore_pending"], true);
 }

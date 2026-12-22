@@ -96,6 +96,7 @@ pub enum MigrationError {
     UndeclaredMigration(String),
     Apply { id: String, message: String },
     Recovery(String),
+    InterruptedRestored(String),
 }
 
 impl fmt::Display for MigrationError {
@@ -105,7 +106,8 @@ impl fmt::Display for MigrationError {
             Self::Invalid(message)
             | Self::UnknownMigration(message)
             | Self::UndeclaredMigration(message)
-            | Self::Recovery(message) => f.write_str(message),
+            | Self::Recovery(message)
+            | Self::InterruptedRestored(message) => f.write_str(message),
             Self::Apply { id, message } => write!(f, "migration {id} failed: {message}"),
         }
     }
@@ -900,14 +902,30 @@ fn restore_backup(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+enum JournalKind {
+    App,
+    Engine,
+}
+
+impl Default for JournalKind {
+    fn default() -> Self {
+        Self::App
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum JournalStatus {
     Running,
     Completed,
+    Committed,
     Failed,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct JournalEntry {
+    #[serde(default)]
+    kind: JournalKind,
     id: String,
     introduced_in: String,
     from_version: String,
@@ -921,8 +939,16 @@ struct JournalEntry {
     created: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     batch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    engine_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     restore_pending: bool,
+}
+
+fn engine_entry_matches(entry: &JournalEntry, from_version: &str, to_version: &str) -> bool {
+    entry.kind == JournalKind::Engine
+        && entry.from_version == from_version
+        && entry.to_version == to_version
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -987,14 +1013,20 @@ fn load_journal(root: &Path) -> Result<Journal, MigrationError> {
     Ok(journal)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "controller-test-fixtures"))]
 thread_local! {
     static JOURNAL_SAVE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static JOURNAL_SAVE_FAIL_ON: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(feature = "controller-test-fixtures")]
+pub fn set_journal_save_fault_for_test(fail_on: Option<usize>) {
+    JOURNAL_SAVE_CALLS.with(|calls| calls.set(0));
+    JOURNAL_SAVE_FAIL_ON.with(|fail| fail.set(fail_on));
+}
+
 fn save_journal(root: &Path, journal: &Journal) -> Result<(), MigrationError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "controller-test-fixtures"))]
     {
         let call = JOURNAL_SAVE_CALLS.with(|calls| {
             let next = calls.get() + 1;
@@ -1385,6 +1417,7 @@ struct RunDeclarations<'a> {
     remove_pending: bool,
     app_range: bool,
     handshake: Option<&'a Path>,
+    engine_id: Option<&'a str>,
 }
 
 fn run_declared(run: RunDeclarations<'_>) -> Result<MigrationReport, MigrationError> {
@@ -1401,19 +1434,19 @@ fn run_declared(run: RunDeclarations<'_>) -> Result<MigrationReport, MigrationEr
         let selected_ids: std::collections::BTreeSet<&str> =
             ordered.iter().map(|migration| migration.id).collect();
         if let Some(running_index) = journal.entries.iter().position(|entry| {
-            entry.to_version == run.to_version
+            engine_entry_matches(entry, run.from_version, run.to_version)
                 && entry.status == JournalStatus::Running
                 && selected_ids.contains(entry.id.as_str())
         }) {
-            // Every completed or running engine migration for this target version
-            // is uncommitted until the engine pointer switches, even when it came
-            // from an earlier attempt with a different batch timestamp.
+            // Every completed or running uncommitted engine migration for this
+            // target version belongs to the rollback set, even when it came from
+            // an earlier attempt. Committed entries and other kinds are retired.
             let indices: Vec<usize> = journal
                 .entries
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| {
-                    entry.to_version == run.to_version
+                    engine_entry_matches(entry, run.from_version, run.to_version)
                         && matches!(entry.status, JournalStatus::Completed | JournalStatus::Running)
                 })
                 .map(|(index, _)| index)
@@ -1433,7 +1466,7 @@ fn run_declared(run: RunDeclarations<'_>) -> Result<MigrationReport, MigrationEr
                             message: "An interrupted migration was restored from backup.".into(),
                         },
                     );
-                    return Err(MigrationError::Recovery(
+                    return Err(MigrationError::InterruptedRestored(
                         "An interrupted migration was restored from its backup.".into(),
                     ));
                 }
@@ -1467,17 +1500,39 @@ fn run_declared(run: RunDeclarations<'_>) -> Result<MigrationReport, MigrationEr
     let mut completed = Vec::new();
     let mut last_backup = None;
     let mut current_indices: Vec<usize> = Vec::new();
+    let run_kind = if run.app_range {
+        JournalKind::App
+    } else {
+        JournalKind::Engine
+    };
     for migration in &ordered {
-        if let Some(completed_index) = journal.entries.iter().position(|entry| {
-            entry.id == migration.id
-                && entry.to_version == run.to_version
-                && entry.status == JournalStatus::Completed
-        }) {
-            if !run.app_range && !current_indices.contains(&completed_index) {
-                // An engine retry adopts entries completed by an earlier attempt:
-                // the engine pointer never switched, so they remain part of this
-                // attempt's rollback set if a later migration or activation fails.
-                current_indices.push(completed_index);
+        let existing_index = journal
+            .entries
+            .iter()
+            .position(|entry| {
+                entry.kind == run_kind
+                    && entry.id == migration.id
+                    && entry.from_version == run.from_version
+                    && entry.to_version == run.to_version
+                    && entry.status == JournalStatus::Committed
+            })
+            .or_else(|| {
+                journal.entries.iter().position(|entry| {
+                    entry.kind == run_kind
+                        && entry.id == migration.id
+                        && entry.from_version == run.from_version
+                        && entry.to_version == run.to_version
+                        && entry.status == JournalStatus::Completed
+                })
+            });
+        if let Some(index) = existing_index {
+            if journal.entries[index].status == JournalStatus::Completed
+                && !run.app_range
+                && !current_indices.contains(&index)
+            {
+                // An engine retry adopts uncommitted entries completed by an
+                // earlier attempt; committed migrations are retired and skipped.
+                current_indices.push(index);
             }
             completed.push(migration.id.to_string());
             continue;
@@ -1552,6 +1607,7 @@ fn run_declared(run: RunDeclarations<'_>) -> Result<MigrationReport, MigrationEr
         };
         last_backup = Some(backup_dir.clone());
         let entry = JournalEntry {
+            kind: run_kind,
             id: migration.id.into(),
             introduced_in: migration.introduced_in.into(),
             from_version: run.from_version.into(),
@@ -1561,6 +1617,11 @@ fn run_declared(run: RunDeclarations<'_>) -> Result<MigrationReport, MigrationEr
             error: None,
             created: Vec::new(),
             batch: Some(run.timestamp.into()),
+            engine_id: if run.app_range {
+                None
+            } else {
+                run.engine_id.map(str::to_owned)
+            },
             restore_pending: false,
         };
         let index = journal.entries.len();
@@ -2024,7 +2085,8 @@ pub fn settle_unconfirmed_migration_commit(root: &Path) -> Result<(), MigrationE
         .iter()
         .enumerate()
         .filter(|(_, entry)| {
-            entry.from_version == marker.from_version
+            entry.kind == JournalKind::App
+                && entry.from_version == marker.from_version
                 && entry.to_version == marker.to_version
                 && entry.batch.as_deref() == Some(marker.batch.as_str())
         })
@@ -2044,7 +2106,8 @@ pub fn settle_unconfirmed_migration_commit(root: &Path) -> Result<(), MigrationE
         .iter()
         .enumerate()
         .filter(|(_, entry)| {
-            entry.from_version == marker.from_version
+            entry.kind == JournalKind::App
+                && entry.from_version == marker.from_version
                 && entry.to_version == marker.to_version
                 && entry.batch.as_deref() == Some(marker.batch.as_str())
                 && matches!(entry.status, JournalStatus::Completed | JournalStatus::Running)
@@ -2117,7 +2180,8 @@ fn run_pending_app_migrations_with(
         .iter()
         .enumerate()
         .filter(|(_, entry)| {
-            entry.from_version == pending.from_version
+            entry.kind == JournalKind::App
+                && entry.from_version == pending.from_version
                 && entry.to_version == pending.to_version
                 && matches!(entry.status, JournalStatus::Completed | JournalStatus::Running)
         })
@@ -2149,7 +2213,7 @@ fn run_pending_app_migrations_with(
                         backup_dir: None,
                     });
                 }
-                return Err(MigrationError::Recovery(
+                return Err(MigrationError::InterruptedRestored(
                     "An interrupted migration batch was restored from its backup.".into(),
                 ));
             }
@@ -2187,17 +2251,22 @@ fn run_pending_app_migrations_with(
         remove_pending: true,
         app_range: true,
         handshake,
+        engine_id: None,
     })
 }
 
-pub fn run_engine_migrations(
+fn run_engine_migrations_inner(
     root: &Path,
     target_version: &str,
+    engine_id: Option<&str>,
     declared: &[MigrationNotice],
     timestamp: &str,
     registry: &[Migration],
 ) -> Result<MigrationReport, MigrationError> {
     real_root(root)?;
+    if let Some(engine_id) = engine_id {
+        safe_component(engine_id, "engine id")?;
+    }
     run_declared(RunDeclarations {
         root,
         from_version: target_version,
@@ -2208,12 +2277,85 @@ pub fn run_engine_migrations(
         remove_pending: false,
         app_range: false,
         handshake: None,
+        engine_id,
     })
 }
 
-/// Restore migrations committed by an engine activation batch that failed
-/// before the active pointer could be switched. Entries remain recoverable
-/// when a restore itself fails.
+pub fn run_engine_migrations(
+    root: &Path,
+    target_version: &str,
+    declared: &[MigrationNotice],
+    timestamp: &str,
+    registry: &[Migration],
+) -> Result<MigrationReport, MigrationError> {
+    run_engine_migrations_inner(
+        root,
+        target_version,
+        None,
+        declared,
+        timestamp,
+        registry,
+    )
+}
+
+/// Run engine migrations against an explicit managed engine target identity.
+/// The identity is recorded in new journal entries so activation rollback can
+/// avoid restoring backups for an engine that is currently active.
+pub fn run_engine_migrations_for_engine(
+    root: &Path,
+    target_version: &str,
+    engine_id: &str,
+    declared: &[MigrationNotice],
+    timestamp: &str,
+    registry: &[Migration],
+) -> Result<MigrationReport, MigrationError> {
+    run_engine_migrations_inner(
+        root,
+        target_version,
+        Some(engine_id),
+        declared,
+        timestamp,
+        registry,
+    )
+}
+
+/// Retire successfully activated engine migration entries so later failures,
+/// reinstalls or activation rollbacks cannot restore their old backups.
+pub fn commit_engine_migrations(
+    root: &Path,
+    target_version: &str,
+    timestamp: &str,
+) -> Result<(), MigrationError> {
+    real_root(root)?;
+    safe_version(target_version)?;
+    safe_component(timestamp, "migration timestamp")?;
+    let mut journal = load_journal(root)?;
+    retry_pending_restores(root, &mut journal)?;
+    let mut changed = false;
+    for entry in &mut journal.entries {
+        if engine_entry_matches(entry, target_version, target_version)
+            && entry.status == JournalStatus::Completed
+        {
+            entry.status = JournalStatus::Committed;
+            entry.error = None;
+            entry.restore_pending = false;
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    save_journal(root, &journal).map_err(|_| {
+        MigrationError::Recovery(
+            "Engine migration commitment could not be recorded; the migration journal is unchanged."
+                .into(),
+        )
+    })
+}
+
+/// Restore uncommitted engine migrations for a target version after a failed
+/// activation. Committed entries, entries for other kinds/from-versions, and
+/// entries whose managed engine is currently active are never rolled back.
 pub fn rollback_engine_migration_batch(
     root: &Path,
     target_version: &str,
@@ -2224,13 +2366,19 @@ pub fn rollback_engine_migration_batch(
     safe_component(timestamp, "migration timestamp")?;
     let mut journal = load_journal(root)?;
     retry_pending_restores(root, &mut journal)?;
+    let active_engine_id = local_asr::engine::ManagedEngines::new(root)
+        .active()
+        .map(|engine| engine.identity.engine_id);
     let indices: Vec<usize> = journal
         .entries
         .iter()
         .enumerate()
         .filter(|(_, entry)| {
-            entry.to_version == target_version
+            engine_entry_matches(entry, target_version, target_version)
                 && matches!(entry.status, JournalStatus::Completed | JournalStatus::Running)
+                && !entry.engine_id.as_deref().is_some_and(|recorded| {
+                    active_engine_id.as_deref() == Some(recorded)
+                })
         })
         .map(|(index, _)| index)
         .collect();
@@ -2316,6 +2464,7 @@ mod rollback_journal_tests {
         let journal = Journal {
             schema: 1,
             entries: vec![JournalEntry {
+                kind: JournalKind::App,
                 id: "settings-v2".into(),
                 introduced_in: "0.51.0".into(),
                 from_version: "0.50.0".into(),
@@ -2325,6 +2474,7 @@ mod rollback_journal_tests {
                 error: None,
                 created: Vec::new(),
                 batch: Some("20261222T120000Z".into()),
+                engine_id: None,
                 restore_pending: false,
             }],
         };
@@ -2370,6 +2520,82 @@ mod rollback_journal_tests {
         let on_disk = load_journal(&root).unwrap();
         assert_eq!(on_disk.entries[0].status, JournalStatus::Failed);
         assert!(!on_disk.entries[0].restore_pending);
+    }
+
+    #[test]
+    fn commit_failure_leaves_engine_migration_uncommitted_and_rollback_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::write(root.join("settings.json"), b"old-settings").unwrap();
+        let registry = [Migration {
+            id: "settings-v2",
+            introduced_in: "0.52.0",
+            affected: affected_settings,
+            apply: apply_settings_append,
+        }];
+        let notice = MigrationNotice {
+            id: "settings-v2".into(),
+            summary: "Update settings layout".into(),
+        };
+        run_engine_migrations(
+            &root,
+            "0.52.0",
+            std::slice::from_ref(&notice),
+            "20261222T120000Z",
+            &registry,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(root.join("settings.json")).unwrap(),
+            b"old-settings+new"
+        );
+        {
+            let _fault = JournalFault::on(1);
+            let result = commit_engine_migrations(&root, "0.52.0", "20261222T120001Z");
+            assert!(matches!(result, Err(MigrationError::Recovery(_))), "{result:?}");
+        }
+        let on_disk = load_journal(&root).unwrap();
+        assert_eq!(on_disk.entries[0].status, JournalStatus::Completed);
+        assert!(!on_disk.entries[0].restore_pending);
+        rollback_engine_migration_batch(&root, "0.52.0", "20261222T120001Z").unwrap();
+        assert_eq!(fs::read(root.join("settings.json")).unwrap(), b"old-settings");
+        let on_disk = load_journal(&root).unwrap();
+        assert_eq!(on_disk.entries[0].status, JournalStatus::Failed);
+    }
+
+    #[test]
+    fn committed_engine_migration_is_retired_from_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::write(root.join("settings.json"), b"old-settings").unwrap();
+        let registry = [Migration {
+            id: "settings-v2",
+            introduced_in: "0.52.0",
+            affected: affected_settings,
+            apply: apply_settings_append,
+        }];
+        let notice = MigrationNotice {
+            id: "settings-v2".into(),
+            summary: "Update settings layout".into(),
+        };
+        run_engine_migrations(
+            &root,
+            "0.52.0",
+            std::slice::from_ref(&notice),
+            "20261222T120000Z",
+            &registry,
+        )
+        .unwrap();
+        commit_engine_migrations(&root, "0.52.0", "20261222T120001Z").unwrap();
+        let on_disk = load_journal(&root).unwrap();
+        assert_eq!(on_disk.entries[0].status, JournalStatus::Committed);
+        rollback_engine_migration_batch(&root, "0.52.0", "20261222T120001Z").unwrap();
+        assert_eq!(
+            fs::read(root.join("settings.json")).unwrap(),
+            b"old-settings+new"
+        );
+        let on_disk = load_journal(&root).unwrap();
+        assert_eq!(on_disk.entries[0].status, JournalStatus::Committed);
     }
 
     #[test]

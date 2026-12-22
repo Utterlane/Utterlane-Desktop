@@ -5268,9 +5268,10 @@ impl Service {
                 utterlane_desktop::migration::ENGINE_MIGRATIONS
             }
         };
-        utterlane_desktop::migration::run_engine_migrations(
+        utterlane_desktop::migration::run_engine_migrations_for_engine(
             self.root(),
             &identity.version,
+            &identity.engine_id,
             migrations,
             &timestamp,
             registry,
@@ -5281,12 +5282,16 @@ impl Service {
                 MigrationError::Recovery(_) => {
                     "The engine update migration failed and original data restoration is still pending; the previous engine remains active."
                 }
+                MigrationError::InterruptedRestored(_) => {
+                    "The interrupted engine update migration was restored from backup; retry the engine installation. The previous engine remains active."
+                }
                 _ => {
                     "The engine update migration could not be applied; original data was restored."
                 }
             };
             EngineOperationError::Failed(message.into())
         })?;
+        let previous_pointer = store.active_pointer().ok();
         if guard
             .activate(&store, &canonical_staged, identity)
             .is_err()
@@ -5302,6 +5307,36 @@ impl Service {
                     .into()
             } else {
                 "The managed engine could not be activated; the previous engine remains active and migration data restoration is pending."
+                    .into()
+            }));
+        }
+        if utterlane_desktop::migration::commit_engine_migrations(
+            self.root(),
+            &identity.version,
+            &timestamp,
+        )
+        .is_err()
+        {
+            let pointer_restored = match &previous_pointer {
+                Some(pointer) => store.restore_active_pointer(pointer).is_ok(),
+                None => store.use_bundled().is_ok(),
+            };
+            let restored = pointer_restored
+                && utterlane_desktop::migration::rollback_engine_migration_batch(
+                    self.root(),
+                    &identity.version,
+                    &timestamp,
+                )
+                .is_ok();
+            drop(guard);
+            return Err(EngineOperationError::Failed(if restored {
+                "The engine update migration could not be committed; the previous engine remains active and migration data was restored."
+                    .into()
+            } else if pointer_restored {
+                "The engine update migration could not be committed; the previous engine remains active and migration data restoration is pending."
+                    .into()
+            } else {
+                "The engine update migration could not be committed and the previous engine pointer could not be restored; restart Utterlane before switching engines."
                     .into()
             }));
         }

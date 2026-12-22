@@ -935,6 +935,50 @@ fn m1_migration() -> utterlane_desktop::migration::Migration {
     }
 }
 
+fn setup_interrupted_engine_journal(root: &Path, original: &[u8]) {
+    fs::write(root.join("settings.json"), b"interrupted-data").unwrap();
+    let backup_rel = "backups/20261222T100000Z-0.52.0";
+    let backup = root.join(backup_rel);
+    fs::create_dir_all(backup.join("data")).unwrap();
+    fs::write(backup.join("data/settings.json"), original).unwrap();
+    let manifest = serde_json::json!({
+        "schema": 1,
+        "from_version": "0.52.0",
+        "to_version": "0.52.0",
+        "entries": [{
+            "path": "settings.json",
+            "kind": "file",
+            "bytes": original.len(),
+            "sha256": sha256(original),
+        }]
+    });
+    fs::write(
+        backup.join("backup.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("migrations")).unwrap();
+    let journal = serde_json::json!({
+        "schema": 1,
+        "entries": [{
+            "kind": "engine",
+            "id": "settings-m1",
+            "introduced_in": "0.52.0",
+            "from_version": "0.52.0",
+            "to_version": "0.52.0",
+            "status": "running",
+            "backup_dir": backup_rel,
+            "created": [],
+            "batch": "20261222T100000Z",
+        }]
+    });
+    fs::write(
+        root.join("migrations/journal.json"),
+        serde_json::to_vec_pretty(&journal).unwrap(),
+    )
+    .unwrap();
+}
+
 #[test]
 fn engine_retry_after_crash_restores_prior_completed_migration_on_next_failure() {
     let mut h = harness();
@@ -1120,6 +1164,227 @@ fn engine_retry_recovery_failure_reports_pending_restoration() {
             .any(|entry| entry["restore_pending"] == true),
         "restore_pending remains journaled for the next startup: {journal}"
     );
+}
+
+#[test]
+fn interrupted_engine_migration_reports_retry_required_not_pending() {
+    let mut h = harness();
+    let old_identity = install_old_engine(&mut h);
+    setup_interrupted_engine_journal(&h.root, b"original-data");
+    h.service.engine_migrations = Box::leak(vec![m1_migration()].into_boxed_slice());
+    let (staged, identity) = staged_engine_with_version(&h.root, 'b', "0.52.0");
+    h.service
+        .handle(Request::InstallEngine {
+            request_id: 2,
+            staged_root: staged.clone(),
+            identity,
+            migrations: vec![engine_notice("settings-m1", "First migration")],
+        })
+        .unwrap();
+    let (result, _) = finished_and_notices(&h.ui, 2);
+    let message = match result {
+        Err(EngineOperationError::Failed(message)) => message,
+        other => panic!("expected failed engine operation, got {other:?}"),
+    };
+    assert!(
+        message.contains("interrupted") && message.contains("retry"),
+        "interrupted restore must ask for a retry: {message}"
+    );
+    assert!(
+        !message.contains("pending"),
+        "completed restore must not claim pending restoration: {message}"
+    );
+    assert_eq!(
+        fs::read(h.root.join("settings.json")).unwrap(),
+        b"original-data"
+    );
+    let pointer = local_asr::engine::ManagedEngines::new(&h.root)
+        .active_pointer()
+        .unwrap();
+    assert_eq!(pointer.engine_id, old_identity.engine_id);
+    assert!(staged.is_dir());
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(h.root.join("migrations/journal.json")).unwrap()).unwrap();
+    assert_eq!(journal["entries"][0]["status"], "failed");
+    assert_ne!(journal["entries"][0]["restore_pending"], true);
+}
+
+#[test]
+fn successful_engine_install_commits_migration_and_blocks_later_rollback() {
+    let mut h = harness();
+    let _ = install_old_engine(&mut h);
+    fs::write(h.root.join("settings.json"), b"base").unwrap();
+    h.service.engine_migrations = Box::leak(vec![m1_migration()].into_boxed_slice());
+    let n1 = engine_notice("settings-m1", "First migration");
+    let n2 = engine_notice("settings-m2", "Second migration");
+    let (staged, identity) = staged_engine_with_version(&h.root, 'b', "0.52.0");
+    h.service
+        .handle(Request::InstallEngine {
+            request_id: 2,
+            staged_root: staged,
+            identity,
+            migrations: vec![n1.clone()],
+        })
+        .unwrap();
+    finished_result(&h.ui, 2).unwrap();
+    assert_eq!(
+        fs::read(h.root.join("settings.json")).unwrap(),
+        b"base+m1"
+    );
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(h.root.join("migrations/journal.json")).unwrap()).unwrap();
+    assert_eq!(journal["entries"][0]["kind"], "engine");
+    assert_eq!(journal["entries"][0]["status"], "committed");
+
+    // Switch away, edit user data, then reinstall the same target with a later failing migration.
+    h.service
+        .handle(Request::UseBundledEngine { request_id: 3 })
+        .unwrap();
+    finished_result(&h.ui, 3).unwrap();
+    fs::write(h.root.join("settings.json"), b"base+m1+user-edit").unwrap();
+    let m2 = utterlane_desktop::migration::Migration {
+        id: "settings-m2",
+        introduced_in: "0.52.0",
+        affected: affected_engine_settings,
+        apply: apply_engine_m2_failure,
+    };
+    h.service.engine_migrations =
+        Box::leak(vec![m1_migration(), m2].into_boxed_slice());
+    let (restaged, same_identity) = staged_engine_with_version(&h.root, 'b', "0.52.0");
+    h.service
+        .handle(Request::InstallEngine {
+            request_id: 4,
+            staged_root: restaged.clone(),
+            identity: same_identity,
+            migrations: vec![n1, n2],
+        })
+        .unwrap();
+    let (result, _) = finished_and_notices(&h.ui, 4);
+    assert!(
+        matches!(result, Err(EngineOperationError::Failed(ref message))
+            if message.contains("original data was restored")),
+        "{result:?}"
+    );
+    assert_eq!(
+        fs::read(h.root.join("settings.json")).unwrap(),
+        b"base+m1+user-edit",
+        "the committed migration's old backup must not overwrite newer user data"
+    );
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(h.root.join("migrations/journal.json")).unwrap()).unwrap();
+    let entries = journal["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["status"], "committed");
+    assert_eq!(entries[1]["status"], "failed");
+    assert!(restaged.is_dir());
+}
+
+#[test]
+fn activation_failure_after_committed_migration_preserves_committed_data() {
+    let mut h = harness();
+    let _ = install_old_engine(&mut h);
+    fs::write(h.root.join("settings.json"), b"base").unwrap();
+    h.service.engine_migrations = Box::leak(vec![m1_migration()].into_boxed_slice());
+    let n1 = engine_notice("settings-m1", "First migration");
+    let n2 = engine_notice("settings-m2", "Second migration");
+    let (staged, identity) = staged_engine_with_version(&h.root, 'b', "0.52.0");
+    h.service
+        .handle(Request::InstallEngine {
+            request_id: 2,
+            staged_root: staged,
+            identity,
+            migrations: vec![n1.clone()],
+        })
+        .unwrap();
+    finished_result(&h.ui, 2).unwrap();
+    h.service
+        .handle(Request::UseBundledEngine { request_id: 3 })
+        .unwrap();
+    finished_result(&h.ui, 3).unwrap();
+    fs::write(h.root.join("settings.json"), b"base+m1+user-edit").unwrap();
+    let m2 = utterlane_desktop::migration::Migration {
+        id: "settings-m2",
+        introduced_in: "0.52.0",
+        affected: affected_engine_settings,
+        apply: apply_engine_m2_then_sabotage_activation,
+    };
+    h.service.engine_migrations =
+        Box::leak(vec![m1_migration(), m2].into_boxed_slice());
+    let (staged_c, identity_c) = staged_engine_with_version(&h.root, 'c', "0.52.0");
+    *RETRY_ACTIVATION_TARGET.lock().unwrap() =
+        Some((h.root.clone(), identity_c.engine_id.clone()));
+    h.service
+        .handle(Request::InstallEngine {
+            request_id: 4,
+            staged_root: staged_c.clone(),
+            identity: identity_c,
+            migrations: vec![n1, n2],
+        })
+        .unwrap();
+    let (result, _) = finished_and_notices(&h.ui, 4);
+    *RETRY_ACTIVATION_TARGET.lock().unwrap() = None;
+    assert!(
+        matches!(result, Err(EngineOperationError::Failed(ref message))
+            if message.contains("migration data was restored")),
+        "{result:?}"
+    );
+    assert_eq!(
+        fs::read(h.root.join("settings.json")).unwrap(),
+        b"base+m1+user-edit",
+        "activation rollback restores only the uncommitted new migration"
+    );
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(h.root.join("migrations/journal.json")).unwrap()).unwrap();
+    let entries = journal["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["status"], "committed");
+    assert_eq!(entries[1]["status"], "failed");
+    assert!(!h.root.join("engines/active.json").exists());
+    assert!(staged_c.is_dir());
+}
+
+#[test]
+fn commit_marker_failure_restores_previous_engine_and_migration_data() {
+    let mut h = harness();
+    let old_identity = install_old_engine(&mut h);
+    fs::write(h.root.join("settings.json"), b"base").unwrap();
+    h.service.engine_migrations = Box::leak(vec![m1_migration()].into_boxed_slice());
+    let (staged, identity) = staged_engine_with_version(&h.root, 'b', "0.52.0");
+    // Three journal saves record the migration; the fourth persists committed status.
+    utterlane_desktop::migration::set_journal_save_fault_for_test(Some(4));
+    h.service
+        .handle(Request::InstallEngine {
+            request_id: 2,
+            staged_root: staged.clone(),
+            identity,
+            migrations: vec![engine_notice("settings-m1", "First migration")],
+        })
+        .unwrap();
+    utterlane_desktop::migration::set_journal_save_fault_for_test(None);
+    let (result, _) = finished_and_notices(&h.ui, 2);
+    let message = match result {
+        Err(EngineOperationError::Failed(message)) => message,
+        other => panic!("expected failed engine commit, got {other:?}"),
+    };
+    assert!(
+        message.contains("could not be committed")
+            && message.contains("previous engine remains active")
+            && message.contains("migration data was restored"),
+        "{message}"
+    );
+    let pointer = local_asr::engine::ManagedEngines::new(&h.root)
+        .active_pointer()
+        .unwrap();
+    assert_eq!(pointer.engine_id, old_identity.engine_id);
+    assert_eq!(fs::read(h.root.join("settings.json")).unwrap(), b"base");
+    assert!(
+        !staged.exists(),
+        "activation installed the new engine before commit failed; the old engine is active again"
+    );
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(h.root.join("migrations/journal.json")).unwrap()).unwrap();
+    assert_eq!(journal["entries"][0]["status"], "failed");
+    assert_ne!(journal["entries"][0]["restore_pending"], true);
 }
 
 struct EngineFixtureTransport {
