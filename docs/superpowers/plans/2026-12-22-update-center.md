@@ -2000,4 +2000,3 @@ Use the project build-scratch wrapper with a conservative 16 GiB admission (`--p
 git add crates/update/tests/release_flow.rs tests/test_update_fixture_swap.py docs/wrap-ups/handoffs/update-center.md
 git commit -m "test(update): add fixture release flow and update-center handoff"
 ```
-
