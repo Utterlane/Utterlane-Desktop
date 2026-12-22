@@ -54,6 +54,18 @@ pub struct StagedEngine {
     _staging: tempfile::TempDir,
 }
 
+impl StagedEngine {
+    /// Test-only constructor for state-machine fixtures. Real callers obtain this from staging.
+    #[doc(hidden)]
+    pub fn fixture(identity: EngineIdentity, root: PathBuf, staging: tempfile::TempDir) -> Self {
+        Self {
+            identity,
+            root,
+            _staging: staging,
+        }
+    }
+}
+
 fn is_link_or_reparse(metadata: &std::fs::Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return true;

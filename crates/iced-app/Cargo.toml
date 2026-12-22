@@ -34,6 +34,7 @@ utterlane-desktop = { path = "../desktop" }
 platform-actions = { path = "../platform-actions" }
 local-asr = { path = "../local-asr" }
 update = { path = "../update" }
+semver = "=1.0.28"
 tokio = { version = "1", features = ["time"] }
 utterlane-audio-input = { path = "../audio-input" }
 serde = { version = "1", features = ["derive"] }

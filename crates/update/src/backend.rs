@@ -72,9 +72,10 @@ pub enum AppUpdateProgress {
     Ready,
 }
 
+#[derive(Clone)]
 pub(crate) enum PreparedPayload {
     Installer { artifact: InstallerArtifact },
-    Boxed(Box<dyn std::any::Any + Send + Sync>),
+    Boxed(std::sync::Arc<dyn std::any::Any + Send + Sync>),
 }
 
 impl fmt::Debug for PreparedPayload {
@@ -86,7 +87,7 @@ impl fmt::Debug for PreparedPayload {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct PreparedAppUpdate {
     pub(crate) backend_id: &'static str,
     pub(crate) from_version: String,
@@ -118,7 +119,7 @@ impl PreparedAppUpdate {
             backend_id,
             from_version: from_version.to_string(),
             to_version: to_version.to_string(),
-            payload: PreparedPayload::Boxed(payload),
+            payload: PreparedPayload::Boxed(std::sync::Arc::from(payload)),
         }
     }
 
@@ -132,6 +133,17 @@ impl PreparedAppUpdate {
 
     pub fn to_version(&self) -> &str {
         &self.to_version
+    }
+
+    /// Test-only constructor for state-machine fixtures. Real callers obtain this from a backend.
+    #[doc(hidden)]
+    pub fn fixture(
+        backend_id: &'static str,
+        from_version: &str,
+        to_version: &str,
+        payload: impl std::any::Any + Send + Sync,
+    ) -> Self {
+        Self::boxed(backend_id, from_version, to_version, Box::new(payload))
     }
 
     pub(crate) fn installer_artifact(&self) -> Option<&InstallerArtifact> {
