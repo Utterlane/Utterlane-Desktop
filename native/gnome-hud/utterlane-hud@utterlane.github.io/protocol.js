@@ -26,7 +26,7 @@ export const STATE_TYPES = {
     visible: 'b', collapse: 'b', theme: 's', scale: 'u', capture: 's', status: 's',
     elapsed: 'u', caption: 's', speaker: 's', warning: 's', recognition: 's', progressKind: 's',
     fraction: 'd', eta: 'u', keyboardWanted: 'b', keyboardSerial: 't', cancelArmed: 'b', raise: 't',
-    progressTitle: 's', progressReason: 's', replay: 'b',
+    progressTitle: 's', progressReason: 's', replay: 'b', progressStyle: 's',
 };
 export const FRAME_TYPES = {
     generation: 't', sequence: 't', meterSequence: 't', levels: 'ad', reveal: 'd', stripePhase: 'd',
@@ -71,6 +71,7 @@ export class Presentation {
             (next.progressTitle !== undefined && !text(next.progressTitle, 32)) ||
             (next.progressReason !== undefined && !text(next.progressReason, 160)) ||
             (next.replay !== undefined && typeof next.replay !== 'boolean') ||
+            (next.progressStyle !== undefined && !['barber_pole', 'simplified'].includes(next.progressStyle)) ||
             !['caption', 'speaker', 'warning'].every(key => next[key] === undefined || text(next[key], 512)) ||
             (next.fraction !== undefined && !unit(next.fraction)) ||
             (next.eta !== undefined && !isCounter(next.eta)))

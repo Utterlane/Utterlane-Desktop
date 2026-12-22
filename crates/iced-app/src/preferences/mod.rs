@@ -328,6 +328,11 @@ impl Preferences {
     }
 
     pub fn progress_bar_style(&self) -> ProgressBarStyle {
+        self.saved.unwrap_or_default().progress_bar_style
+    }
+
+    /// The selector may preview an unsaved draft; applied rendering always uses the saved style.
+    pub(crate) fn progress_bar_style_choice(&self) -> ProgressBarStyle {
         self.ui_choice().progress_bar_style
     }
 

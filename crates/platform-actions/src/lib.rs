@@ -7,7 +7,7 @@ mod bindings;
 mod pointer;
 pub mod reminders;
 pub use bindings::{Bindings, Chord};
-pub use hud_core::{Ensure as HudEnsure, Presence as HudPresence, TopMost as HudTopMost};
+pub use hud_core::{Ensure as HudEnsure, Presence as HudPresence, ProgressBarStyle, TopMost as HudTopMost};
 pub use hud_core::live_modes;
 pub use pointer::PointerAnchor;
 

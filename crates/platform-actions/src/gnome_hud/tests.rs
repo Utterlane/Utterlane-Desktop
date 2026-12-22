@@ -847,3 +847,79 @@ fn cancel_recording_arming_and_live_mode_commands_are_guarded_by_the_snapshot() 
         Some(Receipt::Dispatch)
     );
 }
+
+
+#[test]
+fn progress_style_defaults_to_barber_pole_and_serializes_simplified() {
+    use crate::ProgressBarStyle;
+    let mut snapshot = state();
+    assert_eq!(snapshot.progress_style, ProgressBarStyle::BarberPole);
+    assert!(
+        wire::snapshot(&snapshot).contains("'progressStyle': <'barber_pole'>"),
+        "{}",
+        wire::snapshot(&snapshot)
+    );
+    snapshot.progress_style = ProgressBarStyle::Simplified;
+    assert!(
+        wire::snapshot(&snapshot).contains("'progressStyle': <'simplified'>"),
+        "{}",
+        wire::snapshot(&snapshot)
+    );
+    snapshot.progress_style = ProgressBarStyle::BarberPole;
+    assert!(
+        wire::snapshot(&snapshot).contains("'progressStyle': <'barber_pole'>"),
+        "{}",
+        wire::snapshot(&snapshot)
+    );
+}
+
+#[test]
+fn native_hud_sources_carry_simplified_style_without_stripes() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let sources = [
+        "native/gnome-hud/utterlane-hud@utterlane.github.io/protocol.js",
+        "native/gnome-hud/utterlane-hud@utterlane.github.io/hud.js",
+        "native/kde-hud/wire.h",
+        "native/kde-hud/HudView.qml",
+        "native/wayland-hud/src/surface.rs",
+        "crates/platform-actions/src/linux_portal/gio/gnome/wlroots_client.rs",
+    ];
+    for source in sources {
+        let text = std::fs::read_to_string(root.join(source)).unwrap();
+        assert!(
+            text.contains("progressStyle")
+                || text.contains("progress_style")
+                || text.contains("progress.style"),
+            "{source} must carry the progress style"
+        );
+        assert!(
+            text.contains("simplified") || text.contains("Simplified"),
+            "{source} must handle Simplified"
+        );
+    }
+    let qml = std::fs::read_to_string(root.join("native/kde-hud/HudView.qml")).unwrap();
+    assert!(qml.contains("progress.style === \"simplified\"") || qml.contains("progress.style === 'simplified'"));
+    let gnome = std::fs::read_to_string(
+        root.join("native/gnome-hud/utterlane-hud@utterlane.github.io/hud.js"),
+    )
+    .unwrap();
+    assert!(gnome.contains("progressStyle") && gnome.contains("!simplified"));
+    let wlroots = std::fs::read_to_string(root.join("native/wayland-hud/src/surface.rs")).unwrap();
+    assert!(wlroots.contains("ProgressBarStyle::Simplified"));
+    let linux_app = std::fs::read_to_string(root.join("crates/iced-app/src/app/gnome_hud.rs")).unwrap();
+    assert!(
+        linux_app.contains("progress_bar_style()")
+            && linux_app.contains("ProgressBarStyle::BarberPole"),
+        "the Linux publisher must send the saved style and skip Simplified stripe frames"
+    );
+    let mac_app = std::fs::read_to_string(root.join("crates/iced-app/src/app/mac_hud.rs")).unwrap();
+    let mac_renderer =
+        std::fs::read_to_string(root.join("crates/platform-actions/src/mac/panel/progress.rs")).unwrap();
+    assert!(mac_app.contains("progress_bar_style()"));
+    assert!(
+        mac_renderer.contains("ProgressBarStyle::Simplified")
+            && mac_renderer.contains("ProgressBarStyle::BarberPole")
+            && mac_renderer.contains("style: display"),
+        "the AppKit renderer must paint Simplified solid without stripes or stripe animation"
+    );
+}

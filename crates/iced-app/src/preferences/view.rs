@@ -8,7 +8,7 @@ use iced::{
     },
 };
 use std::fmt;
-use utterlane_desktop::retention::RetentionWindow;
+use utterlane_desktop::retention::{AudioFormat, RetentionWindow};
 
 pub(super) const SECTIONS: [(Section, &str); 13] = [
     (Section::General, "General"),
@@ -393,6 +393,7 @@ impl Preferences {
 
     fn appearance_page(&self) -> Pane<'_> {
         let style = self.progress_bar_style();
+        let selected_style = self.progress_bar_style_choice();
         column![
             card(
                 "Appearance",
@@ -415,13 +416,13 @@ impl Preferences {
                     named_keyboard_pick_list(
                         PROGRESS_BAR_STYLE_PICKER_ID,
                         ProgressBarStyle::ALL,
-                        Some(style),
+                        Some(selected_style),
                         "",
                         Message::ProgressBarStyle
                     ),
                     hint("Barber pole uses animated stripes and a gradient fill. Simplified uses one plain solid fill and no moving stripes."),
-                    hint(style.hint()),
-                    hint("Applies to floating controls, the workspace, imports, Statistics and model downloads. Changes apply immediately.")
+                    hint(crate::progress::style_hint(style)),
+                    hint("Applies to floating controls (including native HUDs), the workspace, imports, Statistics and model downloads. Changes apply immediately.")
                 ]
             ),
         ]
@@ -1096,22 +1097,38 @@ impl Preferences {
         let summarize = |window: Option<RetentionWindow>| {
             window.map_or_else(|| "Off".into(), |w| WindowChoice(w).to_string())
         };
+        let effective_audio_format = if saved.audio_format == AudioFormat::M4aAacLc
+            && !editor.can_compress
+        {
+            AudioFormat::Wav
+        } else {
+            saved.audio_format
+        };
         let audio_description = saved.audio.map_or_else(
             || "Off".into(),
-            |window| format!("{} · {}", WindowChoice(window), saved.audio_format.extension().to_ascii_uppercase()),
+            |window| {
+                format!(
+                    "{} · {}",
+                    WindowChoice(window),
+                    effective_audio_format.extension().to_ascii_uppercase()
+                )
+            },
         );
-        let edit_compression = writable && editor.audio && (editor.can_compress || editor.compress);
+        let compress_shown = editor.effective_compress();
+        let edit_compression = editor.compression_editable(writable);
         column![
             card("History retention", column![
                 hint(format!("Saved policy · Text: {} · Audio: {audio_description}", summarize(saved.text))),
                 history_asset("Keep transcripts in History", editor.text, editor.text_window, writable, RetentionMessage::Text, RetentionMessage::TextWindow),
                 history_asset("Keep audio from live recordings", editor.audio, editor.audio_window, writable, RetentionMessage::Audio, RetentionMessage::AudioWindow),
                 keyboard_toggle(
-                    editor.compress, "Compress retained live audio (M4A / AAC-LC)", edit_compression,
+                    compress_shown, "Compress retained live audio (M4A / AAC-LC)", edit_compression,
                     |on| Message::Retention(RetentionMessage::Compress(on)),
                 ),
                 hint(if editor.can_compress {
                     "New recordings only. The audio retention window starts at Stop. Capture uses lossless WAV, which History keeps if compression fails."
+                } else if editor.compress {
+                    "M4A unavailable in this installation. New recordings use WAV; your stored compression choice is kept."
                 } else {
                     "M4A unavailable in this installation. New recordings use WAV."
                 }),

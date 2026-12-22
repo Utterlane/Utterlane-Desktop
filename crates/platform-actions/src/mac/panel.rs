@@ -7,7 +7,7 @@ use super::{
     },
     main_thread,
 };
-use crate::HudEnsure;
+use crate::{HudEnsure, ProgressBarStyle};
 use hud_core::Reveal;
 use objc2::{DefinedClass, MainThreadMarker, msg_send, rc::Retained, sel};
 use objc2_app_kit::{
@@ -58,6 +58,7 @@ pub struct MacHudProgress<'a> {
     pub compact_eta: &'a str,
     pub reason: Option<&'static str>,
     pub replay: bool,
+    pub progress_style: ProgressBarStyle,
     pub announcement: &'static str,
     pub stale: bool,
 }

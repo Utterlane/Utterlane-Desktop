@@ -1,4 +1,5 @@
 //! Shared Wayland HUD v1 state. The transport supplies the broker identity, and the UI supplies bounded presentation data and fixed intents.
+use crate::ProgressBarStyle;
 use std::{
     collections::VecDeque,
     sync::{
@@ -206,6 +207,8 @@ pub struct Snapshot {
     pub progress_title: Option<String>,
     pub progress_reason: Option<String>,
     pub replay: bool,
+    /// HUD progress-bar appearance; omitted/unknown wire values default to Barber pole.
+    pub progress_style: ProgressBarStyle,
     pub fraction: Option<f64>,
     pub eta: Option<u32>,
     /// The shared tracker replaced a stale remaining estimate with the explicit unavailable state.
@@ -246,6 +249,7 @@ impl Default for Snapshot {
             progress_title: None,
             progress_reason: None,
             replay: false,
+            progress_style: ProgressBarStyle::BarberPole,
             fraction: None,
             eta: None,
             estimate_unavailable: false,

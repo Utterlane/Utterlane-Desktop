@@ -1,5 +1,5 @@
 use crate::progress::ProgressBarStyle;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     fmt,
     fs::File,
@@ -30,11 +30,30 @@ impl fmt::Display for ThemeChoice {
     }
 }
 
+fn serialize_progress_bar_style<S: Serializer>(
+    style: &ProgressBarStyle,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(style.wire_name())
+}
+
+fn deserialize_progress_bar_style<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ProgressBarStyle, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    ProgressBarStyle::from_wire_name(&name)
+        .ok_or_else(|| serde::de::Error::unknown_variant(&name, &["barber_pole", "simplified"]))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct UiSettings {
     pub appearance: ThemeChoice,
-    #[serde(default)]
+    #[serde(
+        default,
+        serialize_with = "serialize_progress_bar_style",
+        deserialize_with = "deserialize_progress_bar_style"
+    )]
     pub progress_bar_style: ProgressBarStyle,
     pub hud_percent: u16,
     pub collapse_hud: bool,

@@ -9,12 +9,12 @@ use iced::{
     Border, Center, Degrees, Element, Fill, Length, Point, Rectangle, Renderer, Size, Theme, color,
     gradient, mouse, window,
 };
-use serde::{Deserialize, Serialize};
 use std::{
-    fmt,
     sync::LazyLock,
     time::{Duration, Instant},
 };
+
+pub(crate) use hud_core::ProgressBarStyle;
 
 const STRIPE_TILE: f32 = 240.;
 const STRIPE_PITCH: f32 = 12.;
@@ -24,37 +24,14 @@ static STRIPES: LazyLock<svg::Handle> = LazyLock::new(|| {
     svg::Handle::from_memory(br#"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="28" viewBox="0 0 240 28"><defs><pattern id="stripe" width="12" height="28" patternUnits="userSpaceOnUse"><path d="M-17 28 1 0 M-5 28 13 0 M7 28 25 0" fill="none" stroke="white" stroke-width="2.5" opacity=".16"/></pattern></defs><rect width="240" height="28" fill="url(#stripe)"/></svg>"#.as_slice())
 });
 
-/// Persisted progress-bar appearance. Older `ui-preferences.json` files without the field load
-/// the striped, gradient-rich Barber pole default.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ProgressBarStyle {
-    #[default]
-    BarberPole,
-    Simplified,
-}
-
-impl ProgressBarStyle {
-    pub(crate) const ALL: [Self; 2] = [Self::BarberPole, Self::Simplified];
-
-    pub(crate) fn hint(self) -> &'static str {
-        match self {
-            Self::BarberPole => {
-                "Barber pole fills progress bars with the animated striped gradient used by floating controls."
-            }
-            Self::Simplified => {
-                "Simplified fills progress bars with one plain solid color and no moving stripes."
-            }
+pub(crate) fn style_hint(style: ProgressBarStyle) -> &'static str {
+    match style {
+        ProgressBarStyle::BarberPole => {
+            "Barber pole fills progress bars with the animated striped gradient used by floating controls."
         }
-    }
-}
-
-impl fmt::Display for ProgressBarStyle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::BarberPole => "Barber pole",
-            Self::Simplified => "Simplified",
-        })
+        ProgressBarStyle::Simplified => {
+            "Simplified fills progress bars with one plain solid color and no moving stripes."
+        }
     }
 }
 
@@ -68,12 +45,24 @@ pub(crate) fn bar<'a, M: 'a>(
     replay: bool,
     animated: bool,
 ) -> Element<'a, M> {
+    bar_element(style, fraction, height, replay, animated, false)
+}
+
+fn bar_element<'a, M: 'a>(
+    style: ProgressBarStyle,
+    fraction: Option<f64>,
+    height: f32,
+    replay: bool,
+    animated: bool,
+    inline_labels: bool,
+) -> Element<'a, M> {
     Element::new(Bar {
         progress: fraction,
         height: height.max(1.),
         style,
         replay,
         animated,
+        inline_labels,
     })
 }
 
@@ -90,12 +79,13 @@ pub(crate) fn hud_finishing<'a>(
     let separate_track = take.reason().is_some();
     let fraction = take.fraction_at(now);
     let stale = take.estimate_unavailable_at(now);
-    let track = bar(
+    let track = bar_element(
         style,
         fraction,
         if separate_track { 6. } else { 28. },
         take.replay(),
         !stale,
+        !separate_track,
     );
     let label = if separate_track {
         format!("{}%", percentage(fraction.unwrap_or(0.0)))
@@ -135,6 +125,23 @@ pub(crate) fn hud_finishing<'a>(
     .into()
 }
 
+#[cfg(test)]
+pub(crate) fn hud_finishing_background<'a>(
+    take: &Take,
+    style: ProgressBarStyle,
+) -> Element<'a, Message> {
+    let now = Instant::now();
+    let stale = take.estimate_unavailable_at(now);
+    bar_element(
+        style,
+        take.fraction_at(now),
+        28.,
+        take.replay(),
+        !stale,
+        true,
+    )
+}
+
 #[derive(Clone, Copy)]
 struct Bar {
     progress: Option<f64>,
@@ -142,6 +149,7 @@ struct Bar {
     style: ProgressBarStyle,
     replay: bool,
     animated: bool,
+    inline_labels: bool,
 }
 
 impl Bar {
@@ -231,7 +239,14 @@ impl<M> Widget<M, Theme, Renderer> for Bar {
             if self.replay {
                 renderer.fill_quad(quad, crate::workspace::replay_violet(theme));
             } else if self.style == ProgressBarStyle::Simplified {
-                renderer.fill_quad(quad, theme.extended_palette().primary.base.color);
+                // Solid fill for ordinary bars uses the theme primary; inline HUD labels need
+                // the gradient's mid-fill luminance so theme ink keeps strong contrast in both schemes.
+                let fill = if self.inline_labels {
+                    colors[1]
+                } else {
+                    theme.extended_palette().primary.base.color
+                };
+                renderer.fill_quad(quad, fill);
             } else {
                 renderer.fill_quad(
                     quad,
@@ -291,18 +306,26 @@ mod tests {
     use iced::{Color, Font, Pixels, window::RedrawRequest};
     use std::path::PathBuf;
 
-    fn render(
+    fn render_mode(
         style: ProgressBarStyle,
         progress: Option<f64>,
         height: f32,
         replay: bool,
         animated: bool,
         dark: bool,
+        inline_labels: bool,
     ) -> Vec<u8> {
         let size = Size::new(200., height);
         let bounds = Rectangle::with_size(size);
         let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
-        let mut element = bar::<()>(style, progress, height, replay, animated);
+        let mut element = bar_element::<()>(
+            style,
+            progress,
+            height,
+            replay,
+            animated,
+            inline_labels,
+        );
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
             &mut tree,
@@ -321,6 +344,44 @@ mod tests {
             &bounds,
         );
         renderer.screenshot(Size::new(200, height.ceil() as u32), 1., Color::TRANSPARENT)
+    }
+
+    fn render(
+        style: ProgressBarStyle,
+        progress: Option<f64>,
+        height: f32,
+        replay: bool,
+        animated: bool,
+        dark: bool,
+    ) -> Vec<u8> {
+        render_mode(
+            style,
+            progress,
+            height,
+            replay,
+            animated,
+            dark,
+            false,
+        )
+    }
+
+    fn contrast_ratio(foreground: [u8; 4], background: [u8; 4]) -> f64 {
+        fn luminance(color: [u8; 4]) -> f64 {
+            let channel = |value: u8| {
+                let value = f64::from(value) / 255.;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(color[0])
+                + 0.7152 * channel(color[1])
+                + 0.0722 * channel(color[2])
+        }
+        let first = luminance(foreground);
+        let second = luminance(background);
+        (first.max(second) + 0.05) / (first.min(second) + 0.05)
     }
 
     fn pixel(pixels: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
@@ -415,6 +476,60 @@ mod tests {
     }
 
     #[test]
+    fn simplified_inline_hud_fill_matches_gradient_luminance_for_readable_labels() {
+        for dark in [false, true] {
+            let theme = crate::workspace::theme(dark);
+            let expected_fill = if dark {
+                [0x2a, 0x4f, 0x85, 255]
+            } else {
+                [0xa8, 0xc9, 0xf6, 255]
+            };
+            let primary = if dark {
+                [0xa4, 0xc7, 0xff, 255]
+            } else {
+                [0x15, 0x5e, 0xcc, 255]
+            };
+            let inline = render_mode(
+                ProgressBarStyle::Simplified,
+                Some(1.),
+                28.,
+                false,
+                false,
+                dark,
+                true,
+            );
+            let plain = render_mode(
+                ProgressBarStyle::Simplified,
+                Some(1.),
+                28.,
+                false,
+                false,
+                dark,
+                false,
+            );
+            assert_eq!(pixel(&inline, 200, 100, 14), expected_fill);
+            assert_eq!(pixel(&plain, 200, 100, 14), primary);
+            for x in [30, 60, 100, 140, 170] {
+                assert_eq!(
+                    pixel(&inline, 200, x, 14),
+                    expected_fill,
+                    "Simplified is a solid fill with no stripes"
+                );
+            }
+            let text = theme.palette().text.into_rgba8();
+            assert!(
+                contrast_ratio(expected_fill, text) >= 4.5,
+                "inline HUD fill contrast in dark={dark}: {}",
+                contrast_ratio(expected_fill, text)
+            );
+            assert!(
+                contrast_ratio(expected_fill, text) > contrast_ratio(primary, text),
+                "HUD simplified fill must improve contrast over primary in dark={dark}"
+            );
+        }
+    }
+
+    #[test]
     fn replay_uses_blue_harmony_violet_only_in_the_measured_fill_for_both_styles() {
         for style in ProgressBarStyle::ALL {
             for (dark, violet) in [(false, [119, 80, 188, 255]), (true, [208, 183, 255, 255])] {
@@ -444,6 +559,7 @@ mod tests {
                 style,
                 replay: false,
                 animated,
+                inline_labels: false,
             };
             let mut tree = Tree::new(&bar as &dyn Widget<(), Theme, Renderer>);
             let node = <Bar as Widget<(), Theme, Renderer>>::layout(
@@ -498,6 +614,7 @@ mod tests {
             style: ProgressBarStyle::BarberPole,
             replay: false,
             animated: false,
+            inline_labels: false,
         };
         assert!(!stale.moving());
         let empty = render(

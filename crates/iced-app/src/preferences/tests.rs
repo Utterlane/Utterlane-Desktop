@@ -2,6 +2,61 @@ use super::*;
 use std::fs;
 use tempfile::tempdir;
 
+fn render_onboarding_guide(preferences: &Preferences) -> (Vec<String>, Vec<u8>) {
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::{Layout, layout, mouse, renderer, widget::Tree};
+
+    let mut state = crate::workspace::ViewState {
+        page: crate::workspace::Page::Guide,
+        width: 1200.,
+        ..Default::default()
+    };
+    state.guide.go_to(2);
+    let words = crate::surfaces::surface_words(
+        crate::workspace::page_with_preferences(&state, Some(preferences), false)
+            .map(crate::app::Message::Workspace),
+    );
+    let mut element = crate::workspace::page_with_preferences(&state, Some(preferences), false)
+        .map(crate::app::Message::Workspace);
+    let size = iced::Size::new(1200., 900.);
+    let mut renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(15.));
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, size),
+    );
+    let theme = crate::workspace::theme(false);
+    element.as_widget().draw(
+        &tree,
+        &mut renderer,
+        &theme,
+        &renderer::Style { text_color: theme.palette().text },
+        Layout::new(&node),
+        mouse::Cursor::Unavailable,
+        &iced::Rectangle::with_size(size),
+    );
+    let pixels = renderer.screenshot(iced::Size::new(1200, 900), 1., iced::Color::WHITE);
+    (words, pixels)
+}
+
+fn prepare_onboarding_transfer(preferences: &mut Preferences, root: &std::path::Path) {
+    preferences.observe(&options(true, &[]));
+    preferences.set_model_catalog(crate::models::catalog(root).unwrap());
+    assert!(!preferences.model_cards().is_empty(), "fixture needs a model card");
+    preferences.record_transfer(TransferStage::Preparing);
+    preferences.record_model_progress(crate::models::Progress::Transferring { bytes: 4, total: 4 });
+}
+
+fn differing_pixels(first: &[u8], second: &[u8]) -> usize {
+    assert_eq!(first.len(), second.len());
+    first
+        .chunks_exact(4)
+        .zip(second.chunks_exact(4))
+        .filter(|(left, right)| left != right)
+        .count()
+}
+
 #[test]
 fn diagnostics_report_excludes_private_event_payloads_and_keeps_the_reviewed_snapshot() {
     let mut prefs = Preferences::default();
@@ -1126,12 +1181,16 @@ fn appearance_section_owns_theme_and_progress_bar_style_selectors() {
 
 #[test]
 fn settings_and_onboarding_render_model_transfer_progress_with_the_shared_bar() {
+    let dir = tempdir().unwrap();
     let mut prefs = Preferences::default();
     prefs.observe(&options(true, &[]));
+    prefs.set_model_catalog(crate::models::catalog(dir.path()).unwrap());
+    assert!(!prefs.model_cards().is_empty(), "fixture needs a model card");
     prefs.record_transfer(TransferStage::Preparing);
     assert_eq!(prefs.transfer_progress(), None);
-    prefs.record_model_progress(crate::models::Progress::Transferring { bytes: 1, total: 4 });
-    assert_eq!(prefs.transfer_progress(), Some((1, 4)));
+    prefs.record_model_progress(crate::models::Progress::Transferring { bytes: 4, total: 4 });
+    assert_eq!(prefs.transfer_progress(), Some((4, 4)));
+
     prefs.show(Section::Models);
     let settings = crate::surfaces::surface_words(
         prefs.view().map(crate::app::Message::Preferences),
@@ -1142,16 +1201,212 @@ fn settings_and_onboarding_render_model_transfer_progress_with_the_shared_bar() 
             .any(|word| word.starts_with("Transferring model · ")),
         "{settings:?}"
     );
-    let mut state = crate::workspace::ViewState {
-        page: crate::workspace::Page::Guide,
-        width: 1200.,
-        ..Default::default()
-    };
-    state.guide.go_to(2);
-    let _ = crate::surfaces::surface_words(
-        crate::workspace::page_with_preferences(&state, Some(&prefs), false)
-            .map(crate::app::Message::Workspace),
+
+    let mut screenshots = Vec::new();
+    for style in ProgressBarStyle::ALL {
+        let _ = prefs.update(Message::ProgressBarStyle(style), dir.path()).unwrap();
+        assert_eq!(prefs.progress_bar_style(), style);
+        let (words, pixels) = render_onboarding_guide(&prefs);
+        assert!(
+            words.iter().any(|word| word == "Moondream Parakeet Ultra"),
+            "{words:?}"
+        );
+        screenshots.push(pixels);
+    }
+    let differing = differing_pixels(&screenshots[0], &screenshots[1]);
+    assert!(
+        differing >= 20,
+        "the onboarding transfer bar must visibly change between styles, got {differing} differing pixels"
     );
     prefs.record_model_progress(crate::models::Progress::Verifying);
     assert_eq!(prefs.transfer_progress(), None);
+}
+
+#[test]
+fn failed_progress_style_save_keeps_applied_style_on_previous_saved_value() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut prefs = Preferences::load(root).unwrap();
+    prefs.update(Message::Theme(ThemeChoice::Dark), root).unwrap();
+    let mut saved_barber = Preferences::load(root).unwrap();
+    let mut stale = Preferences::load(root).unwrap();
+    prefs
+        .update(Message::ProgressBarStyle(ProgressBarStyle::Simplified), root)
+        .unwrap();
+    assert!(
+        stale
+            .update(Message::ProgressBarStyle(ProgressBarStyle::Simplified), root)
+            .is_err(),
+        "stale writer must fail instead of overwriting newer preferences"
+    );
+    assert_eq!(stale.progress_bar_style(), ProgressBarStyle::BarberPole);
+    assert_eq!(stale.progress_bar_style_choice(), ProgressBarStyle::Simplified);
+    assert_eq!(
+        stale.ui_draft.as_ref().map(|draft| draft.progress_bar_style),
+        Some(ProgressBarStyle::Simplified)
+    );
+    assert_eq!(
+        Preferences::load(root).unwrap().progress_bar_style(),
+        ProgressBarStyle::Simplified,
+        "failed draft must not overwrite the newer saved file"
+    );
+    for preferences in [&mut stale, &mut saved_barber] {
+        prepare_onboarding_transfer(preferences, root);
+    }
+    let mut saved_simplified = Preferences::load(root).unwrap();
+    prepare_onboarding_transfer(&mut saved_simplified, root);
+    let (_, rendered_saved_barber) = render_onboarding_guide(&saved_barber);
+    let (_, rendered_saved_simplified) = render_onboarding_guide(&saved_simplified);
+    let (_, rendered_stale) = render_onboarding_guide(&stale);
+    assert!(
+        differing_pixels(&rendered_saved_barber, &rendered_saved_simplified) >= 20,
+        "the rendering fixture must distinguish the two saved styles"
+    );
+    assert_eq!(
+        rendered_stale, rendered_saved_barber,
+        "the failed draft must render the previous saved Barber pole style"
+    );
+    stale.show(Section::Appearance);
+    let words = crate::surfaces::surface_words(stale.view().map(crate::app::Message::Preferences));
+    assert!(words.iter().any(|word| word == "Unsaved local preference"), "{words:?}");
+    assert!(
+        words
+            .iter()
+            .any(|word| word.contains("The previous settings are in use.")),
+        "{words:?}"
+    );
+    assert!(
+        words
+            .iter()
+            .any(|word| word == crate::progress::style_hint(ProgressBarStyle::BarberPole)),
+        "hint must describe the applied saved style: {words:?}"
+    );
+    assert!(
+        !words
+            .iter()
+            .any(|word| word == crate::progress::style_hint(ProgressBarStyle::Simplified)),
+        "draft style must not be described as applied: {words:?}"
+    );
+}
+
+#[test]
+fn unavailable_codec_shows_effective_wav_and_disables_compression_toggle() {
+    use utterlane_desktop::retention::{AudioFormat, RetentionPolicy, RetentionWindow::*};
+    use utterlane_desktop::settings::Settings;
+
+    let mut prefs = Preferences::default();
+    prefs.observe(&options(true, &[]));
+    let policy = Settings::default().retention_policy();
+    assert_eq!(policy.audio_format, AudioFormat::M4aAacLc);
+    let stored = RetentionPolicy {
+        text: Some(SevenDays),
+        audio: Some(OneDay),
+        ..policy
+    };
+    prefs.observe(&Update::RetentionPolicy(stored));
+    prefs.observe(&Update::ArchiveCapability(false));
+    prefs.show(Section::Storage);
+    assert!(!prefs.retention.effective_compress());
+    assert!(!prefs.retention.compression_editable(true));
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    assert!(
+        words.iter().any(|word| word.starts_with("Saved policy · Text: 7 days · Audio: 1 day · WAV")),
+        "{words:?}"
+    );
+    assert!(
+        !words.iter().any(|word| word.starts_with("Saved policy") && word.contains("M4A")),
+        "{words:?}"
+    );
+    assert!(
+        words
+            .iter()
+            .any(|word| word.contains("M4A unavailable in this installation") && word.contains("New recordings use WAV")),
+        "{words:?}"
+    );
+    // Saving another retention edit keeps the stored M4A preference for when the codec returns.
+    prefs.retention.edit(RetentionMessage::TextWindow(SixHours));
+    let submitted = prefs.retention.submit().unwrap();
+    assert_eq!(submitted.text, Some(SixHours));
+    assert_eq!(submitted.audio_format, AudioFormat::M4aAacLc);
+    prefs.observe(&Update::RetentionPolicy(submitted));
+    assert!(!prefs.retention.dirty);
+
+    prefs.observe(&Update::ArchiveCapability(true));
+    assert!(prefs.retention.effective_compress());
+    assert!(prefs.retention.compression_editable(true));
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    assert!(
+        words.iter().any(|word| word.starts_with("Saved policy · Text: 6 hours · Audio: 1 day · M4A")),
+        "{words:?}"
+    );
+
+    // An explicit WAV choice remains WAV and is not shown as enabled compression.
+    let explicit_wav = RetentionPolicy {
+        audio_format: AudioFormat::Wav,
+        ..stored
+    };
+    prefs.observe(&Update::RetentionPolicy(explicit_wav));
+    assert!(!prefs.retention.compress);
+    assert!(!prefs.retention.effective_compress());
+    assert!(prefs.retention.compression_editable(true));
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    assert!(
+        words.iter().any(|word| word.starts_with("Saved policy · Text: 7 days · Audio: 1 day · WAV")),
+        "{words:?}"
+    );
+}
+
+
+#[test]
+fn explicit_wav_choice_stays_wav_when_codec_is_unavailable() {
+    use utterlane_desktop::retention::{AudioFormat, RetentionPolicy, RetentionWindow::*};
+    use utterlane_desktop::settings::Settings;
+
+    let mut prefs = Preferences::default();
+    prefs.observe(&options(true, &[]));
+    let stored_wav = RetentionPolicy {
+        audio_format: AudioFormat::Wav,
+        text: Some(SevenDays),
+        audio: Some(OneDay),
+        ..Settings::default().retention_policy()
+    };
+    prefs.observe(&Update::RetentionPolicy(stored_wav));
+    prefs.observe(&Update::ArchiveCapability(false));
+    prefs.show(Section::Storage);
+    assert!(!prefs.retention.compress);
+    assert!(!prefs.retention.effective_compress());
+    assert!(!prefs.retention.compression_editable(true));
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    assert!(
+        words.iter().any(|word| word.starts_with("Saved policy · Text: 7 days · Audio: 1 day · WAV")),
+        "{words:?}"
+    );
+    assert!(
+        words.iter().any(|word| word.contains("M4A unavailable in this installation") && word.contains("New recordings use WAV")),
+        "{words:?}"
+    );
+    assert!(
+        !words.iter().any(|word| word.contains("stored compression choice is kept")),
+        "an explicit WAV choice must not be described as stored M4A compression: {words:?}"
+    );
+    prefs.retention.edit(RetentionMessage::TextWindow(SixHours));
+    let submitted = prefs.retention.submit().unwrap();
+    assert_eq!(submitted.text, Some(SixHours));
+    assert_eq!(submitted.audio_format, AudioFormat::Wav);
+    prefs.observe(&Update::RetentionPolicy(submitted));
+    assert!(!prefs.retention.dirty);
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    assert!(
+        words.iter().any(|word| word.starts_with("Saved policy · Text: 6 hours · Audio: 1 day · WAV")),
+        "{words:?}"
+    );
+
+    prefs.observe(&Update::ArchiveCapability(true));
+    assert!(!prefs.retention.effective_compress());
+    assert!(prefs.retention.compression_editable(true));
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    assert!(
+        words.iter().any(|word| word.starts_with("Saved policy · Text: 6 hours · Audio: 1 day · WAV")),
+        "explicit WAV stays effective after the codec becomes available: {words:?}"
+    );
 }
