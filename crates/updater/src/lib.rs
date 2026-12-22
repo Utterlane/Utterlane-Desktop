@@ -201,14 +201,30 @@ fn validate_config(config: &HelperConfig) -> Result<(), String> {
     }
     validate_safe_path(&config.handshake, false)?;
     validate_safe_path(&config.result, false)?;
-    if config.backup_root.parent().is_none() || !config.backup_root.is_absolute() {
-        return Err("Invalid backup path.".into());
-    }
-    if config.backup_root.components().any(|component| matches!(component, Component::ParentDir | Component::CurDir)) {
-        return Err("Invalid backup path.".into());
-    }
+    validate_safe_path(&config.backup_root, false)?;
     if fs::symlink_metadata(&config.backup_root).is_ok() {
         return Err("Backup directory already exists.".into());
+    }
+    let install_parent = config
+        .install_root
+        .parent()
+        .ok_or_else(|| "Installation folder has no parent.".to_string())?;
+    let backup_parent = config
+        .backup_root
+        .parent()
+        .ok_or_else(|| "Backup directory has no parent.".to_string())?;
+    if config.backup_root.file_name().is_none()
+        || config.backup_root == config.install_root
+        || config.backup_root == config.staged_root
+    {
+        return Err("Backup directory must be a distinct sibling of the installation folder.".into());
+    }
+    let canonical_install_parent = fs::canonicalize(install_parent)
+        .map_err(|_| "Installation folder parent is unavailable.".to_string())?;
+    let canonical_backup_parent = fs::canonicalize(backup_parent)
+        .map_err(|_| "Backup parent is unavailable.".to_string())?;
+    if canonical_install_parent != canonical_backup_parent {
+        return Err("Backup directory must be a sibling of the installation folder.".into());
     }
     validate_relative(&config.executable_rel)?;
     let mut current = config.install_root.clone();
@@ -222,7 +238,7 @@ fn validate_config(config: &HelperConfig) -> Result<(), String> {
             return Err("Installation executable must not be a link.".into());
         }
     }
-    for path in [&config.install_root, &config.staged_root, &config.handshake, &config.result] {
+    for path in [&config.install_root, &config.staged_root, &config.backup_root, &config.handshake, &config.result] {
         let mut current = path.clone();
         for _ in 0..64 {
             if let Some(parent) = current.parent() {
@@ -241,6 +257,17 @@ fn validate_config(config: &HelperConfig) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn safe_old_install(config: &HelperConfig, root: &Path) -> bool {
+    let Ok(root_metadata) = fs::symlink_metadata(root) else {
+        return false;
+    };
+    if is_link_or_reparse(&root_metadata) || !root_metadata.is_dir() {
+        return false;
+    }
+    let executable = root.join(&config.executable_rel);
+    fs::symlink_metadata(executable).is_ok_and(|metadata| metadata.is_file() && !is_link_or_reparse(&metadata))
 }
 
 #[cfg(windows)]
@@ -340,18 +367,46 @@ fn marker_is_regular(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && !is_link_or_reparse(&metadata))
 }
 
-fn restore_after_failed_start(config: &HelperConfig, mut child: Option<std::process::Child>) -> bool {
+fn restore_after_failed_start(
+    config: &HelperConfig,
+    mut child: Option<std::process::Child>,
+    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+) -> bool {
     if let Some(child) = &mut child {
         let _ = child.kill();
         let _ = child.wait();
     }
+    // Verify the preserved original before trusting a rename back into place.
+    if !safe_old_install(config, &config.backup_root) {
+        return false;
+    }
     // Move the new payload back to its staged location, then restore old install.
-    let moved_new = fs::rename(&config.install_root, &config.staged_root).is_ok();
-    let restored = fs::rename(&config.backup_root, &config.install_root).is_ok();
-    moved_new && restored
+    if rename(&config.install_root, &config.staged_root).is_err() {
+        return false;
+    }
+    if rename(&config.backup_root, &config.install_root).is_err() {
+        return false;
+    }
+    safe_old_install(config, &config.install_root)
+}
+
+fn relaunch_safe_old(config: &HelperConfig) {
+    if safe_old_install(config, &config.backup_root) {
+        relaunch(config, &config.backup_root);
+    } else if safe_old_install(config, &config.install_root) {
+        relaunch(config, &config.install_root);
+    }
 }
 
 pub fn run(config: &HelperConfig) -> HelperOutcome {
+    let mut rename = |from: &Path, to: &Path| fs::rename(from, to);
+    run_impl(config, &mut rename)
+}
+
+fn run_impl(
+    config: &HelperConfig,
+    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+) -> HelperOutcome {
     if validate_config(config).is_err() {
         write_result(config, "aborted", "restore_failed");
         return HelperOutcome::Aborted;
@@ -359,86 +414,114 @@ pub fn run(config: &HelperConfig) -> HelperOutcome {
     if !wait_parent(config.wait_pid, Duration::from_millis(config.parent_timeout_ms)) {
         return HelperOutcome::Aborted;
     }
+    run_after_parent(config, rename)
+}
+
+fn run_after_parent(
+    config: &HelperConfig,
+    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+) -> HelperOutcome {
     let Ok(install_meta) = fs::symlink_metadata(&config.install_root) else {
-        write_result(config, "rolled_back", "missing_payload");
-        return HelperOutcome::RolledBack;
+        write_result(config, "aborted", "restore_failed");
+        relaunch_safe_old(config);
+        return HelperOutcome::Aborted;
     };
+    if is_link_or_reparse(&install_meta) || !install_meta.is_dir() || !safe_old_install(config, &config.install_root) {
+        write_result(config, "aborted", "restore_failed");
+        relaunch_safe_old(config);
+        return HelperOutcome::Aborted;
+    }
     let Ok(staged_meta) = fs::symlink_metadata(&config.staged_root) else {
         write_result(config, "rolled_back", "missing_payload");
         relaunch(config, &config.install_root);
         return HelperOutcome::RolledBack;
     };
-    if is_link_or_reparse(&install_meta) || !install_meta.is_dir()
-        || is_link_or_reparse(&staged_meta) || !staged_meta.is_dir()
-        || fs::symlink_metadata(&config.backup_root).is_ok()
-    {
+    if is_link_or_reparse(&staged_meta) || !staged_meta.is_dir() || fs::symlink_metadata(&config.backup_root).is_ok() {
         write_result(config, "rolled_back", "missing_payload");
         relaunch(config, &config.install_root);
         return HelperOutcome::RolledBack;
     }
-    if fs::rename(&config.install_root, &config.backup_root).is_err() {
-        write_result(config, "rolled_back", "rename_failed");
-        relaunch(config, &config.install_root);
-        return HelperOutcome::RolledBack;
-    }
-    if fs::rename(&config.staged_root, &config.install_root).is_err() {
-        let _ = fs::rename(&config.backup_root, &config.install_root);
-        write_result(config, "rolled_back", "rename_failed");
-        relaunch(config, &config.install_root);
-        return HelperOutcome::RolledBack;
-    }
-    let mut child = match spawn_new(config) {
-        Ok(child) => child,
-        Err(_) => {
-            let _ = fs::rename(&config.install_root, &config.staged_root);
-            let _ = fs::rename(&config.backup_root, &config.install_root);
-            write_result(config, "rolled_back", "launch_failed");
+    if rename(&config.install_root, &config.backup_root).is_err() {
+        if safe_old_install(config, &config.install_root) {
+            write_result(config, "rolled_back", "rename_failed");
             relaunch(config, &config.install_root);
-            return HelperOutcome::RolledBack;
+            HelperOutcome::RolledBack
+        } else {
+            write_result(config, "aborted", "restore_failed");
+            relaunch_safe_old(config);
+            HelperOutcome::Aborted
         }
-    };
-    let deadline = Instant::now() + Duration::from_millis(config.startup_timeout_ms);
-    let mut exited = false;
-    loop {
-        if marker_is_regular(&config.handshake) {
-            write_result(config, "updated", "success");
-            thread::sleep(Duration::from_millis(config.backup_grace_ms));
-            let safe_backup = fs::symlink_metadata(&config.backup_root).is_ok_and(|metadata| {
-                metadata.is_dir() && !is_link_or_reparse(&metadata)
-            }) && config.backup_root.parent() == config.install_root.parent();
-            if safe_backup {
-                let _ = fs::remove_dir_all(&config.backup_root);
+    } else if rename(&config.staged_root, &config.install_root).is_err() {
+        let restored = rename(&config.backup_root, &config.install_root).is_ok()
+            && safe_old_install(config, &config.install_root);
+        if restored {
+            write_result(config, "rolled_back", "rename_failed");
+            relaunch(config, &config.install_root);
+            HelperOutcome::RolledBack
+        } else {
+            write_result(config, "aborted", "restore_failed");
+            relaunch_safe_old(config);
+            HelperOutcome::Aborted
+        }
+    } else {
+        let mut child = match spawn_new(config) {
+            Ok(child) => child,
+            Err(_) => {
+                let moved_new = rename(&config.install_root, &config.staged_root).is_ok();
+                let restored = moved_new
+                    && rename(&config.backup_root, &config.install_root).is_ok()
+                    && safe_old_install(config, &config.install_root);
+                if restored {
+                    write_result(config, "rolled_back", "launch_failed");
+                    relaunch(config, &config.install_root);
+                    return HelperOutcome::RolledBack;
+                }
+                write_result(config, "aborted", "restore_failed");
+                relaunch_safe_old(config);
+                return HelperOutcome::Aborted;
             }
-            return HelperOutcome::Updated;
-        }
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                exited = true;
+        };
+        let deadline = Instant::now() + Duration::from_millis(config.startup_timeout_ms);
+        let mut exited = false;
+        loop {
+            if marker_is_regular(&config.handshake) {
+                write_result(config, "updated", "success");
+                thread::sleep(Duration::from_millis(config.backup_grace_ms));
+                let safe_backup = fs::symlink_metadata(&config.backup_root).is_ok_and(|metadata| {
+                    metadata.is_dir() && !is_link_or_reparse(&metadata)
+                }) && config.backup_root.parent() == config.install_root.parent();
+                if safe_backup {
+                    let _ = fs::remove_dir_all(&config.backup_root);
+                }
+                return HelperOutcome::Updated;
+            }
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    exited = true;
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+            if Instant::now() >= deadline {
                 break;
             }
-            Ok(None) => {}
-            Err(_) => break,
+            thread::sleep(Duration::from_millis(25));
         }
-        if Instant::now() >= deadline {
-            break;
+        let restored = restore_after_failed_start(config, Some(child), rename);
+        if restored {
+            write_result(
+                config,
+                "rolled_back",
+                if exited { "startup_exited" } else { "handshake_timeout" },
+            );
+            relaunch(config, &config.install_root);
+            HelperOutcome::RolledBack
+        } else {
+            write_result(config, "aborted", "restore_failed");
+            relaunch_safe_old(config);
+            HelperOutcome::Aborted
         }
-        thread::sleep(Duration::from_millis(25));
-    }
-    let restored = restore_after_failed_start(config, Some(child));
-    if restored {
-        write_result(
-            config,
-            "rolled_back",
-            if exited { "startup_exited" } else { "handshake_timeout" },
-        );
-        relaunch(config, &config.install_root);
-        HelperOutcome::RolledBack
-    } else {
-        write_result(config, "aborted", "restore_failed");
-        if config.backup_root.is_dir() {
-            relaunch(config, &config.backup_root);
-        }
-        HelperOutcome::Aborted
     }
 }
 
@@ -477,5 +560,153 @@ mod tests {
         duplicate.push("1".into());
         assert!(parse_args(duplicate).is_err());
         assert!(parse_args(std::iter::empty::<OsString>()).is_err());
+    }
+
+    fn fault_config(root: &Path) -> HelperConfig {
+        let install = root.join("install");
+        let staged = root.join("staged");
+        fs::create_dir_all(&install).unwrap();
+        fs::create_dir_all(&staged).unwrap();
+        let exe = format!("utterlane{}", std::env::consts::EXE_SUFFIX);
+        fs::write(install.join(&exe), b"old-app").unwrap();
+        fs::write(staged.join(&exe), b"new-app").unwrap();
+        HelperConfig {
+            wait_pid: 0,
+            install_root: install,
+            staged_root: staged,
+            backup_root: root.join("backup"),
+            executable_rel: PathBuf::from(exe),
+            handshake: root.join("handshake.marker"),
+            result: root.join("result.json"),
+            launch_args: Vec::new(),
+            from_version: "0.50.0".into(),
+            to_version: "0.51.0".into(),
+            parent_timeout_ms: 10,
+            startup_timeout_ms: 10,
+            backup_grace_ms: 10,
+        }
+    }
+
+    fn result_outcome(config: &HelperConfig) -> (String, String) {
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(&config.result).unwrap()).unwrap();
+        (
+            record["outcome"].as_str().unwrap().to_owned(),
+            record["reason"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    #[test]
+    fn failed_restore_renames_after_second_rename_failure_report_aborted_and_preserve_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = fault_config(dir.path());
+        validate_config(&config).unwrap();
+        let mut calls = 0usize;
+        let mut rename = |from: &Path, to: &Path| -> io::Result<()> {
+            calls += 1;
+            if calls == 2 || calls == 3 {
+                return Err(io::Error::other("injected restore rename failure"));
+            }
+            fs::rename(from, to)
+        };
+        assert_eq!(run_after_parent(&config, &mut rename), HelperOutcome::Aborted);
+        assert_eq!(result_outcome(&config), ("aborted".into(), "restore_failed".into()));
+        assert!(config.backup_root.join(&config.executable_rel).is_file());
+        assert_eq!(fs::read(config.backup_root.join(&config.executable_rel)).unwrap(), b"old-app");
+        assert!(!config.install_root.exists());
+
+        // A checked restore after the second rename failure reports rolled_back.
+        let dir = tempfile::tempdir().unwrap();
+        let config = fault_config(dir.path());
+        validate_config(&config).unwrap();
+        let mut calls = 0usize;
+        let mut rename = |from: &Path, to: &Path| -> io::Result<()> {
+            calls += 1;
+            if calls == 2 {
+                return Err(io::Error::other("injected staged rename failure"));
+            }
+            fs::rename(from, to)
+        };
+        assert_eq!(run_after_parent(&config, &mut rename), HelperOutcome::RolledBack);
+        assert_eq!(result_outcome(&config), ("rolled_back".into(), "rename_failed".into()));
+        assert_eq!(fs::read(config.install_root.join(&config.executable_rel)).unwrap(), b"old-app");
+        assert!(!config.backup_root.exists());
+    }
+
+    #[test]
+    fn failed_restore_renames_after_spawn_failure_report_aborted_and_preserve_backup() {
+        // Staged file is not an executable on either Unix (no exec bit) or Windows (invalid image).
+        let dir = tempfile::tempdir().unwrap();
+        let config = fault_config(dir.path());
+        validate_config(&config).unwrap();
+        let mut calls = 0usize;
+        let mut rename = |from: &Path, to: &Path| -> io::Result<()> {
+            calls += 1;
+            if calls == 4 {
+                return Err(io::Error::other("injected backup restore failure"));
+            }
+            fs::rename(from, to)
+        };
+        assert_eq!(run_after_parent(&config, &mut rename), HelperOutcome::Aborted);
+        assert_eq!(result_outcome(&config), ("aborted".into(), "restore_failed".into()));
+        assert_eq!(fs::read(config.backup_root.join(&config.executable_rel)).unwrap(), b"old-app");
+        assert_eq!(fs::read(config.staged_root.join(&config.executable_rel)).unwrap(), b"new-app");
+        assert!(!config.install_root.exists());
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = fault_config(dir.path());
+        validate_config(&config).unwrap();
+        let mut rename = |from: &Path, to: &Path| -> io::Result<()> { fs::rename(from, to) };
+        assert_eq!(run_after_parent(&config, &mut rename), HelperOutcome::RolledBack);
+        assert_eq!(result_outcome(&config), ("rolled_back".into(), "launch_failed".into()));
+        assert_eq!(fs::read(config.install_root.join(&config.executable_rel)).unwrap(), b"old-app");
+        assert_eq!(fs::read(config.staged_root.join(&config.executable_rel)).unwrap(), b"new-app");
+        assert!(!config.backup_root.exists());
+    }
+
+    #[test]
+    fn restore_after_failed_start_requires_both_renames_and_verified_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = fault_config(dir.path());
+        let exe = config.executable_rel.clone();
+        fs::remove_dir_all(&config.staged_root).unwrap();
+        fs::rename(&config.install_root, &config.backup_root).unwrap();
+        fs::create_dir_all(&config.install_root).unwrap();
+        fs::write(config.install_root.join(&exe), b"new-app").unwrap();
+        let mut fail_restore = |from: &Path, to: &Path| -> io::Result<()> {
+            if from == config.backup_root {
+                return Err(io::Error::other("injected restore failure"));
+            }
+            fs::rename(from, to)
+        };
+        assert!(!restore_after_failed_start(&config, None, &mut fail_restore));
+        assert_eq!(fs::read(config.backup_root.join(&exe)).unwrap(), b"old-app");
+        assert!(!config.install_root.exists());
+        assert_eq!(fs::read(config.staged_root.join(&exe)).unwrap(), b"new-app");
+
+        fs::remove_dir_all(&config.staged_root).unwrap();
+        fs::create_dir_all(&config.install_root).unwrap();
+        fs::write(config.install_root.join(&exe), b"new-app").unwrap();
+        let mut restore = |from: &Path, to: &Path| -> io::Result<()> { fs::rename(from, to) };
+        assert!(restore_after_failed_start(&config, None, &mut restore));
+        assert_eq!(fs::read(config.install_root.join(&exe)).unwrap(), b"old-app");
+    }
+
+    #[test]
+    fn validate_config_rejects_non_sibling_and_linked_backup_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fault_config(dir.path());
+        validate_config(&config).unwrap();
+        config.backup_root = dir.path().join("other/backup");
+        assert!(validate_config(&config).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = fault_config(dir.path());
+            symlink(dir.path(), dir.path().join("linked")).unwrap();
+            config.backup_root = dir.path().join("linked/backup");
+            assert!(validate_config(&config).is_err());
+        }
     }
 }
