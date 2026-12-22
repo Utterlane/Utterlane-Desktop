@@ -397,6 +397,7 @@ impl AppUpdateBackend for PortableBackend {
         )?;
         progress(AppUpdateProgress::VerifyingPayload);
         verify_app_payload(&extracted, &context.platform, &target_version)?;
+        cancel.check()?;
         let _ = installation.helper.as_ref();
         let _ = helper_rel;
         let payload_root = extracted.payload_root.clone();
@@ -438,7 +439,9 @@ impl AppUpdateBackend for PortableBackend {
                 }
             }
         }
+        cancel.check()?;
         progress(AppUpdateProgress::Ready);
+        cancel.check()?;
         drop(download_dir);
         let prepared = PortablePrepared {
             _staging: staging,
@@ -447,6 +450,7 @@ impl AppUpdateBackend for PortableBackend {
             installation: installation.clone(),
             package,
         };
+        cancel.check()?;
         drop(cleanup);
         Ok(PreparedAppUpdate::boxed(
             "portable",

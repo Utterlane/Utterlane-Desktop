@@ -451,6 +451,32 @@ fn eligibility_covers_readonly_cross_volume_missing_files_and_invalid_manifest()
 }
 
 #[test]
+fn cancellation_during_verification_or_ready_does_not_return_a_prepared_update() {
+    for cancel_stage in [AppUpdateProgress::VerifyingPayload, AppUpdateProgress::Ready] {
+        let fixture = app_fixture(false);
+        let server = app_server(&fixture);
+        let client = routed_client(&server, "0.51.0");
+        let backend = PortableBackend::with(Arc::new(FakeStorage::ok()), Arc::new(FakeSpawner::default()));
+        let cancel = CancelToken::new();
+        let signal = cancel.clone();
+        let error = prepare_result(
+            &backend,
+            &fixture,
+            &client,
+            &mut |event| {
+                if std::mem::discriminant(&event) == std::mem::discriminant(&cancel_stage) {
+                    signal.cancel();
+                }
+            },
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(matches!(error, UpdateError::Cancelled), "{cancel_stage:?}: {error:?}");
+        assert_old_install_unchanged(&fixture);
+    }
+}
+
+#[test]
 fn pending_migrations_are_atomic_validated_and_inspect_rejects_bad_archives() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
