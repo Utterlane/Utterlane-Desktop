@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod availability;
+pub mod backend;
 pub mod cancel;
 pub mod client;
 pub mod engine_update;
@@ -12,6 +13,11 @@ pub mod transport;
 pub use archive::{
     AppArchivePlan, ArchiveLimits, ExtractedApp, ExtractedEngine, Extractor,
     verify_app_payload, verify_engine_payload,
+};
+pub use backend::{
+    AppUpdateBackend, AppUpdateContext, AppUpdateProgress, BackendChoice, BackendEligibility,
+    DetectedInstallation, InstallationKind, PreparedAppUpdate, detect_installation,
+    select_app_backend,
 };
 pub use engine_update::{
     EngineProber, EngineUpdateContext, LocalEngineProber, StagedEngine, UpdateProgress,
