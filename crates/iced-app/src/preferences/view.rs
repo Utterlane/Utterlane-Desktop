@@ -876,13 +876,47 @@ impl Preferences {
             }
             Some(true) => "An engine and speech model are selected. The decoder loads when needed.",
         };
-        let path = self
-            .engine
-            .as_deref()
-            .map(|p| format!("External · {}", p.display()))
-            .unwrap_or_else(|| {
-                if self.bundled_engine { "Utterlane’s bundled CrispASR" } else { "No engine available" }.into()
-            });
+        let path = if let Some(path) = &self.engine {
+            format!("External · {}", path.display())
+        } else {
+            match self.engine_summary.as_ref().map(EngineSummary::source) {
+                Some(local_asr::engine::EngineSource::Managed { .. }) => {
+                    let version = self
+                        .engine_summary
+                        .as_ref()
+                        .and_then(EngineSummary::version)
+                        .unwrap_or("Version unavailable");
+                    match self
+                        .engine_summary
+                        .as_ref()
+                        .and_then(|summary| summary.status.root.as_ref())
+                    {
+                        Some(root) => format!("Installed separately · {version} · {}", root.display()),
+                        None => format!("Installed separately · {version}"),
+                    }
+                }
+                Some(local_asr::engine::EngineSource::External) => self
+                    .engine_summary
+                    .as_ref()
+                    .and_then(|summary| summary.status.executable.as_deref())
+                    .map(|path| format!("External · {}", path.display()))
+                    .unwrap_or_else(|| "External engine".into()),
+                Some(local_asr::engine::EngineSource::Bundled) if self.bundled_engine => {
+                    "Utterlane’s bundled CrispASR".into()
+                }
+                _ if self.bundled_engine => "Utterlane’s bundled CrispASR".into(),
+                _ => "No engine available".into(),
+            }
+        };
+        let managed_active = matches!(
+            self.engine_summary.as_ref().map(EngineSummary::source),
+            Some(local_asr::engine::EngineSource::Managed { .. })
+        );
+        let bundled_action_enabled = self.model_controls_enabled()
+            && self.bundled_engine
+            && (self.engine.is_some()
+                || managed_active
+                || self.managed_engine_present);
         card(
             "Local CrispASR engine",
             column![
@@ -894,7 +928,7 @@ impl Preferences {
                 row![
                     action("Choose external CrispASR…", Message::PickEngine, self.model_controls_enabled()),
                     action("Use Utterlane’s CrispASR", Message::UseBundledEngine,
-                         self.model_controls_enabled() && self.bundled_engine && self.engine.is_some()
+                         bundled_action_enabled
                     ),
                 ].spacing(8).wrap(),
                 hint("Changing engines keeps the selected speech model. Only choose an executable you trust."),

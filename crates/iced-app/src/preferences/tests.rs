@@ -282,6 +282,102 @@ fn synthetic_catalog_family_flows_to_settings_and_guide_without_a_second_list() 
 }
 
 #[test]
+fn managed_engine_source_uses_actual_source_and_clears_pointer_with_use_bundled_engine() {
+    use utterlane_controller::service::{EngineSummary, Update};
+
+    let root = Path::new(".");
+    let mut prefs = Preferences::default();
+    prefs.bundled_engine = true;
+    prefs.observe(&options(true, &[]));
+    prefs.observe(&Update::EngineSummary(EngineSummary {
+        status: local_asr::engine::ActiveEngineStatus {
+            source: local_asr::engine::EngineSource::Managed {
+                engine_id: "engine-managed".into(),
+            },
+            identity: Some(local_asr::engine::EngineIdentity {
+                schema: 1,
+                engine_id: "engine-managed".into(),
+                version: "CrispASR 2.0".into(),
+                crispasr_revision: "a".repeat(40),
+                ggml_revision: "b".repeat(40),
+                platform: local_asr::engine::current_platform().into(),
+                min_app_version: "0.50.0".into(),
+                files: Vec::new(),
+            }),
+            root: Some(PathBuf::from("C:/Data/engines/engine-managed")),
+            executable: Some(PathBuf::from("C:/Data/engines/engine-managed/crispasr/crispasr.exe")),
+        },
+    }));
+    prefs.show(Section::Engine);
+    let words = crate::surfaces::surface_words(
+        prefs.view().map(crate::app::Message::Preferences),
+    );
+    assert!(
+        words.iter().any(|word| word.contains("Installed separately")),
+        "managed engine source must be labeled as installed separately: {words:?}"
+    );
+    assert!(
+        words.iter().any(|word| word.contains("CrispASR 2.0")),
+        "managed engine version must remain visible: {words:?}"
+    );
+    assert!(
+        !words.iter().any(|word| word == "Utterlane’s bundled CrispASR"),
+        "managed engine must not be mislabeled as the packaged engine: {words:?}"
+    );
+    assert!(
+        matches!(
+            prefs.update(Message::UseBundledEngine, root),
+            Ok(Effect::Request(Request::UseBundledEngine { request_id: 1 }))
+        ),
+        "active managed engine must clear the managed pointer through UseBundledEngine"
+    );
+}
+
+#[test]
+fn external_engine_with_managed_pointer_bundled_action_still_clears_pointer() {
+    use utterlane_controller::service::{EngineSummary, Update};
+
+    let root = Path::new(".");
+    let external = PathBuf::from("C:/External/crispasr.exe");
+    let mut prefs = Preferences::default();
+    prefs.bundled_engine = true;
+    let mut external_options = options(true, &[]);
+    if let Update::Options { engine, .. } = &mut external_options {
+        *engine = Some(external.clone());
+    }
+    prefs.observe(&external_options);
+    prefs.observe(&Update::EngineSummary(EngineSummary {
+        status: local_asr::engine::ActiveEngineStatus {
+            source: local_asr::engine::EngineSource::External,
+            identity: None,
+            root: Some(external.parent().unwrap().to_path_buf()),
+            executable: Some(external.clone()),
+        },
+    }));
+    // A managed engine directory remains installed behind the external selection.
+    prefs.managed_engine_present = true;
+    prefs.show(Section::Engine);
+    let words = crate::surfaces::surface_words(
+        prefs.view().map(crate::app::Message::Preferences),
+    );
+    assert!(
+        words.iter().any(|word| word.starts_with("External ·")),
+        "external engine selection must be labeled external: {words:?}"
+    );
+    assert!(
+        !words.iter().any(|word| word == "Utterlane’s bundled CrispASR"),
+        "external engine must not be mislabeled as the packaged engine: {words:?}"
+    );
+    assert!(
+        matches!(
+            prefs.update(Message::UseBundledEngine, root),
+            Ok(Effect::Request(Request::UseBundledEngine { request_id: 1 }))
+        ),
+        "bundled action with an installed managed pointer must route through pointer clearing"
+    );
+}
+
+#[test]
 fn engine_and_speech_model_controls_request_independent_actions() {
     let mut prefs = Preferences::default();
     prefs.observe(&options(true, &[]));
