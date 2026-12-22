@@ -35,6 +35,10 @@ pub use engine::{
     is_packaged_or_managed_executable, read_identity_for_platform, resolve_engine,
     validate_identity_for_platform, verify_inventory_for_platform,
 };
+pub use engine::{
+    EngineSwitchGuard, ManagedEngines, ResolvedManagedEngine, begin_engine_switch,
+    probe_engine_executable,
+};
 pub use gguf::architecture as gguf_architecture;
 pub use speaker::SpeakerSegment;
 
@@ -166,6 +170,7 @@ pub enum AsrError {
         diagnostic: String,
     },
     InvalidOutput(&'static str),
+    Busy(&'static str),
     NoTranscript,
 }
 
@@ -174,7 +179,8 @@ impl std::fmt::Display for AsrError {
         match self {
             Self::InvalidSelection(message)
             | Self::InvalidAudio(message)
-            | Self::InvalidOutput(message) => f.write_str(message),
+            | Self::InvalidOutput(message)
+            | Self::Busy(message) => f.write_str(message),
             Self::Io(operation, error) => write!(f, "{operation}: {error}"),
             Self::Engine {
                 stage,
@@ -372,6 +378,8 @@ impl CrispAsr {
         model: impl AsRef<Path>,
         cancellation: Cancellation,
     ) -> Result<Self, AsrError> {
+        let _engine_gate = engine::engine_use_gate()
+            .map_err(|_| AsrError::Busy("The CrispASR engine is being updated."))?;
         let selected = validate_executable(executable.as_ref())?;
         let model = local_selection(model.as_ref())?;
         let _selected_model = open_gguf(&model)?;

@@ -74,6 +74,8 @@ impl Drop for SpeakerChild {
 
 impl SpeakerStream {
     pub fn open(worker: &Path, model: &Path, cancellation: Cancellation) -> io::Result<Self> {
+        let _engine_gate = crate::engine::engine_use_gate()
+            .map_err(|_| io::Error::other("The CrispASR engine is being updated."))?;
         let mut child = cancellation
             .spawn(
                 command(worker)

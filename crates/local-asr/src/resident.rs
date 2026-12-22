@@ -68,6 +68,58 @@ pub fn select(model: Option<PathBuf>) {
     reap_idle();
 }
 
+pub(crate) fn stop_for_switch() -> Result<(), crate::engine::EngineError> {
+    interrupt_child();
+    let mut slot = match SESSION.try_lock() {
+        Ok(slot) => slot,
+        Err(TryLockError::WouldBlock) => {
+            return Err(crate::engine::EngineError::ResidentBusy(
+                "The resident speech worker is still busy.".into(),
+            ));
+        }
+        Err(TryLockError::Poisoned(error)) => error.into_inner(),
+    };
+    if let Some(session) = slot.take() {
+        session
+            .child
+            .terminate_and_reap()
+            .map_err(|_| {
+                crate::engine::EngineError::ResidentBusy(
+                    "The resident speech worker could not be stopped.".into(),
+                )
+            })?;
+    } else {
+        let child = CONTROL
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(child) = child {
+            child
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .terminate_and_reap()
+                .map_err(|_| {
+                    crate::engine::EngineError::ResidentBusy(
+                        "The resident speech worker could not be stopped.".into(),
+                    )
+                })?;
+        }
+    }
+    let still_attached = CONTROL
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .and_then(Weak::upgrade)
+        .is_some();
+    if still_attached {
+        return Err(crate::engine::EngineError::ResidentBusy(
+            "The resident speech worker is still attached.".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn shutdown() {
     ADMISSION.set_enabled(false);
     WORK_PENDING.store(false, Ordering::Release);
@@ -568,6 +620,8 @@ impl Session {
     }
 
     fn open(paths: &Paths, model: &Path, handle: &File, cancel: &Cancellation, threads: Option<u16>) -> io::Result<Self> {
+        let _engine_gate = crate::engine::engine_use_gate()
+            .map_err(|_| io::Error::other("The CrispASR engine is being updated."))?;
         #[cfg(unix)]
         let (identity, bundle_identity) = (file_identity(handle)?, paths.identity()?);
         let mut cmd = command(&paths.worker);

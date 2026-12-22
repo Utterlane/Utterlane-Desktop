@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     fs::{self, File},
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -304,7 +304,7 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, EngineError> {
     }
     let mut file = File::open(path)?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.by_ref().take(limit + 1).read_to_end(&mut bytes)?;
+    (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
         return Err(EngineError::Invalid("Engine file is too large.".into()));
     }
@@ -796,4 +796,432 @@ pub fn is_packaged_or_managed_executable(path: &Path) -> bool {
             .and_then(|root| root.file_name())
             .and_then(|name| name.to_str())
             == Some("crispasr")
+}
+
+
+static ENGINE_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+pub(crate) fn engine_use_gate() -> Result<std::sync::RwLockReadGuard<'static, ()>, EngineError> {
+    match ENGINE_GATE.try_read() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            Err(EngineError::Busy("The CrispASR engine is being updated.".into()))
+        }
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+    }
+}
+
+pub struct EngineSwitchGuard {
+    _guard: std::sync::RwLockWriteGuard<'static, ()>,
+}
+
+pub fn begin_engine_switch() -> Result<EngineSwitchGuard, EngineError> {
+    match ENGINE_GATE.try_write() {
+        Ok(guard) => Ok(EngineSwitchGuard { _guard: guard }),
+        Err(std::sync::TryLockError::WouldBlock) => Err(EngineError::Busy(
+            "An engine switch is already in progress.".into(),
+        )),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Ok(EngineSwitchGuard {
+            _guard: poisoned.into_inner(),
+        }),
+    }
+}
+
+impl EngineSwitchGuard {
+    pub fn stop_resident(&mut self) -> Result<(), EngineError> {
+        crate::resident::stop_for_switch()
+    }
+
+    pub fn activate(
+        &mut self,
+        store: &ManagedEngines,
+        staged_root: &Path,
+        identity: &EngineIdentity,
+    ) -> Result<ActiveEnginePointer, EngineError> {
+        store.install(staged_root, identity)
+    }
+
+    pub fn use_bundled(&mut self, store: &ManagedEngines) -> Result<(), EngineError> {
+        store.use_bundled()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedManagedEngine {
+    pub pointer: ActiveEnginePointer,
+    pub identity: EngineIdentity,
+    pub root: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct ManagedEngines {
+    root: PathBuf,
+}
+
+fn sync_directory(path: &Path) {
+    #[cfg(unix)]
+    if let Ok(directory) = File::open(path) {
+        let _ = directory.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn write_active_pointer(
+    engines_root: &Path,
+    pointer: &ActiveEnginePointer,
+) -> Result<(), EngineError> {
+    real_directory(engines_root)?;
+    let canonical_root = engines_root.canonicalize()?;
+    if canonical_root.parent().is_none() {
+        return Err(EngineError::Invalid(
+            "Refusing to write an active pointer at a filesystem root.".into(),
+        ));
+    }
+    let path = engines_root.join(ACTIVE_POINTER_FILE);
+    if let Ok(metadata) = fs::symlink_metadata(&path)
+        && (is_link_or_reparse(&metadata) || !metadata.is_file())
+    {
+        return Err(EngineError::Invalid(
+            "Active engine pointer must be a regular file.".into(),
+        ));
+    }
+    let bytes = serde_json::to_vec_pretty(pointer)
+        .map_err(|_| EngineError::Invalid("Cannot serialize active engine pointer.".into()))?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".active-")
+        .tempfile_in(engines_root)?;
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(&path)
+        .map_err(|error| EngineError::Io(error.error))?;
+    sync_directory(engines_root);
+    Ok(())
+}
+
+impl ManagedEngines {
+    pub fn new(app_data: &Path) -> Self {
+        Self::at(&app_data.join("engines"))
+    }
+
+    pub fn at(engines_root: &Path) -> Self {
+        Self {
+            root: engines_root.to_path_buf(),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn active_pointer(&self) -> Result<ActiveEnginePointer, EngineError> {
+        read_pointer(&self.root)
+    }
+
+    pub fn active(&self) -> Option<ResolvedManagedEngine> {
+        let pointer = read_pointer(&self.root).ok()?;
+        let root = engine_id_root(&self.root, &pointer.directory).ok()?;
+        let identity = read_identity(&root).ok()?;
+        if identity.engine_id != pointer.engine_id {
+            return None;
+        }
+        if manifest_digest(&root).ok()? != pointer.manifest_digest {
+            return None;
+        }
+        Some(ResolvedManagedEngine {
+            pointer,
+            identity,
+            root,
+        })
+    }
+
+    pub fn install(
+        &self,
+        staged_root: &Path,
+        identity: &EngineIdentity,
+    ) -> Result<ActiveEnginePointer, EngineError> {
+        validate_identity(identity)?;
+        real_directory(&self.root)?;
+        let canonical_root = self.root.canonicalize()?;
+        if canonical_root.parent().is_none() {
+            return Err(EngineError::Invalid(
+                "Refusing to install an engine under a filesystem root.".into(),
+            ));
+        }
+        real_directory(staged_root)?;
+        let canonical_staged = staged_root.canonicalize()?;
+        if canonical_staged.parent() != Some(canonical_root.as_path()) {
+            return Err(EngineError::Invalid(
+                "Staged engine must be a direct child of the engines root.".into(),
+            ));
+        }
+        let staged_identity = read_identity(staged_root)?;
+        if &staged_identity != identity {
+            return Err(EngineError::Invalid(
+                "Staged engine identity does not match the requested update.".into(),
+            ));
+        }
+        verify_inventory(staged_root, identity)?;
+        let target = engine_id_root(&self.root, &identity.engine_id)?;
+        let existing_target = match fs::symlink_metadata(&target) {
+            Ok(metadata) => {
+                if is_link_or_reparse(&metadata) || !metadata.is_dir() {
+                    return Err(EngineError::Invalid(
+                        "Managed engine target is not a regular directory.".into(),
+                    ));
+                }
+                true
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(EngineError::Io(error)),
+        };
+        if existing_target {
+            let target_identity = read_identity(&target)?;
+            if &target_identity != identity {
+                return Err(EngineError::TargetExists(
+                    "A different managed engine already uses this identity.".into(),
+                ));
+            }
+            verify_inventory(&target, identity)?;
+        } else {
+            fs::rename(staged_root, &target)?;
+            sync_directory(&self.root);
+        }
+        let old_pointer = read_pointer(&self.root).ok();
+        let previous_directory = old_pointer.and_then(|pointer| {
+            (pointer.directory != identity.engine_id).then_some(pointer.directory)
+        });
+        let pointer = ActiveEnginePointer {
+            schema: 1,
+            engine_id: identity.engine_id.clone(),
+            directory: identity.engine_id.clone(),
+            manifest_digest: manifest_digest(&target)?,
+            previous_directory,
+        };
+        write_active_pointer(&self.root, &pointer)?;
+        Ok(pointer)
+    }
+
+    pub fn use_bundled(&self) -> Result<(), EngineError> {
+        match fs::symlink_metadata(&self.root) {
+            Ok(metadata) => {
+                if is_link_or_reparse(&metadata) || !metadata.is_dir() {
+                    return Err(EngineError::Invalid(
+                        "Engines root must be a regular directory.".into(),
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(EngineError::Io(error)),
+        }
+        if self.root.canonicalize()?.parent().is_none() {
+            return Err(EngineError::Invalid(
+                "Refusing to remove an active pointer at a filesystem root.".into(),
+            ));
+        }
+        let pointer = self.root.join(ACTIVE_POINTER_FILE);
+        match fs::symlink_metadata(&pointer) {
+            Ok(metadata) => {
+                if is_link_or_reparse(&metadata) || !metadata.is_file() {
+                    return Err(EngineError::Invalid(
+                        "Active engine pointer must be a regular file.".into(),
+                    ));
+                }
+                fs::remove_file(&pointer)?;
+                sync_directory(&self.root);
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(EngineError::Io(error)),
+        }
+    }
+
+    pub fn cleanup_unreferenced(
+        &self,
+        referenced: &std::collections::BTreeSet<PathBuf>,
+    ) -> Result<(), EngineError> {
+        let canonical_root = match self.root.canonicalize() {
+            Ok(root) => root,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(EngineError::Io(error)),
+        };
+        if canonical_root.parent().is_none() {
+            return Err(EngineError::Invalid(
+                "Refusing to clean an engines root at a filesystem root.".into(),
+            ));
+        }
+        let pointer = match read_pointer(&self.root) {
+            Ok(pointer) => Some(pointer),
+            Err(EngineError::Invalid(_)) => return Ok(()),
+            Err(EngineError::Io(error)) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let mut protected = std::collections::BTreeSet::new();
+        if let Some(pointer) = &pointer {
+            protected.insert(pointer.directory.clone());
+            if let Some(previous) = &pointer.previous_directory {
+                protected.insert(previous.clone());
+            }
+        }
+        let entries = fs::read_dir(&self.root)?;
+        let mut error = None;
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(entry_error) => {
+                    error.get_or_insert(EngineError::Io(entry_error));
+                    continue;
+                }
+            };
+            let path = entry.path();
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(metadata_error) => {
+                    error.get_or_insert(EngineError::Io(metadata_error));
+                    continue;
+                }
+            };
+            if is_link_or_reparse(&metadata) || !metadata.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.chars().any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | ':'))
+            {
+                continue;
+            }
+            if protected.contains(&name) {
+                continue;
+            }
+            let Ok(identity) = read_identity(&path) else {
+                continue;
+            };
+            if identity.engine_id != name || validate_identity(&identity).is_err() {
+                continue;
+            }
+            if verify_inventory(&path, &identity).is_err() {
+                continue;
+            }
+            let Ok(canonical) = path.canonicalize() else {
+                continue;
+            };
+            if canonical.parent() != Some(canonical_root.as_path()) {
+                continue;
+            }
+            let is_referenced = referenced.iter().any(|reference| {
+                if reference.starts_with(&path) || reference.starts_with(&canonical) {
+                    return true;
+                }
+                reference
+                    .canonicalize()
+                    .is_ok_and(|canonical_reference| canonical_reference.starts_with(&canonical))
+            });
+            if is_referenced {
+                continue;
+            }
+            if let Err(remove_error) = fs::remove_dir_all(&path) {
+                error.get_or_insert(EngineError::Io(remove_error));
+            }
+        }
+        match error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+fn probe_output(
+    executable: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+    cancellation: &crate::Cancellation,
+) -> Result<String, crate::AsrError> {
+    let executable = crate::local_selection(executable)?;
+    let mut command = crate::command(&executable);
+    command.args(args);
+    let mut child = cancellation.spawn(&mut command)?;
+    let stdout = child.0.stdout.take().expect("probe stdout");
+    let stderr = child.0.stderr.take().expect("probe stderr");
+    let out_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = std::io::Read::take(stdout, 128 * 1024).read_to_end(&mut bytes);
+        bytes
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = std::io::Read::take(stderr, 32 * 1024).read_to_end(&mut bytes);
+        bytes
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        cancellation
+            .check()
+            .map_err(|error| crate::AsrError::Io("CrispASR", error))?;
+        if let Some(status) = child
+            .0
+            .try_wait()
+            .map_err(|error| crate::AsrError::Io("Probe CrispASR", error))?
+        {
+            break status;
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.terminate_and_reap();
+            return Err(crate::AsrError::Io(
+                "Probe CrispASR",
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "The configured engine did not finish its version check.",
+                ),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(crate::AsrError::Engine {
+            stage: "version probe",
+            status,
+            diagnostic: String::from_utf8_lossy(&stderr).trim().chars().take(400).collect(),
+        });
+    }
+    let output = String::from_utf8(stdout).map_err(|_| {
+        crate::AsrError::InvalidOutput("The engine version output is not valid UTF-8.")
+    })?;
+    normalize_version(output.trim_end_matches(['\r', '\n']))
+        .map_err(|_| crate::AsrError::InvalidOutput("The engine reported an invalid version."))
+}
+
+pub fn probe_engine_executable(
+    executable: &Path,
+    model: Option<&Path>,
+    cancellation: &crate::Cancellation,
+) -> Result<String, crate::AsrError> {
+    let _gate = engine_use_gate().map_err(|error| match error {
+        EngineError::Busy(message) => crate::AsrError::Busy(if message.contains("being updated") {
+            "The CrispASR engine is being updated."
+        } else {
+            "The CrispASR engine is being updated."
+        }),
+        _ => crate::AsrError::Busy("The CrispASR engine is being updated."),
+    })?;
+    cancellation
+        .check()
+        .map_err(|error| crate::AsrError::Io("CrispASR", error))?;
+    let version = probe_output(
+        executable,
+        &["--version"],
+        std::time::Duration::from_secs(10),
+        cancellation,
+    )?;
+    if let Some(model) = model
+        && model.is_file()
+    {
+        let _ = crate::probe_backend(executable, model, cancellation)?;
+    }
+    Ok(version)
 }
