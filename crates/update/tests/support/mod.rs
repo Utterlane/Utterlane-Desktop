@@ -244,3 +244,61 @@ pub fn test_client(server: &FixtureServer, app_version: &str) -> update::Release
     )
     .unwrap()
 }
+
+pub struct LocalRoutedTransport {
+    base: String,
+    inner: update::ReqwestTransport,
+}
+
+impl LocalRoutedTransport {
+    pub fn new(base: &str) -> Self {
+        Self {
+            base: base.trim_end_matches('/').to_owned(),
+            inner: update::ReqwestTransport::for_loopback().unwrap(),
+        }
+    }
+
+    fn local(&self, request: update::TransportRequest) -> update::TransportRequest {
+        let parsed = reqwest::Url::parse(&request.url).unwrap();
+        let mut target = format!("{}{}", self.base, parsed.path());
+        if let Some(query) = parsed.query() {
+            target.push('?');
+            target.push_str(query);
+        }
+        update::TransportRequest {
+            url: target,
+            headers: request.headers,
+            max_bytes: request.max_bytes,
+        }
+    }
+}
+
+impl update::ReleaseTransport for LocalRoutedTransport {
+    fn get(
+        &self,
+        request: update::TransportRequest,
+    ) -> Result<update::TransportResponse, update::UpdateError> {
+        let local = self.local(request);
+        self.inner.get(local)
+    }
+
+    fn download(
+        &self,
+        request: update::TransportRequest,
+        sink: &mut dyn Write,
+        progress: &mut dyn FnMut(u64, u64),
+        cancel: &update::CancelToken,
+    ) -> Result<u64, update::UpdateError> {
+        let local = self.local(request);
+        self.inner.download(local, sink, progress, cancel)
+    }
+}
+
+pub fn routed_client(server: &FixtureServer, app_version: &str) -> update::ReleaseClient {
+    update::ReleaseClient::new(
+        Box::new(LocalRoutedTransport::new(&server.base_url())),
+        app_version,
+        &server.base_url(),
+    )
+    .unwrap()
+}

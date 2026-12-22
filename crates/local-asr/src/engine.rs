@@ -1212,8 +1212,9 @@ pub fn probe_engine_executable(
     cancellation
         .check()
         .map_err(|error| crate::AsrError::Io("CrispASR", error))?;
+    let canonical = crate::local_selection(executable)?;
     let version = probe_output(
-        executable,
+        &canonical,
         &["--version"],
         std::time::Duration::from_secs(10),
         cancellation,
@@ -1221,7 +1222,7 @@ pub fn probe_engine_executable(
     if let Some(model) = model
         && model.is_file()
     {
-        let _ = crate::probe_backend(executable, model, cancellation)?;
+        let _ = crate::probe_backend(&canonical, model, cancellation)?;
     }
     Ok(version)
 }

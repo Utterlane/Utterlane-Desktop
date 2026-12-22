@@ -2,6 +2,7 @@ pub mod archive;
 pub mod availability;
 pub mod cancel;
 pub mod client;
+pub mod engine_update;
 pub mod error;
 pub mod model;
 pub mod state;
@@ -11,6 +12,10 @@ pub mod transport;
 pub use archive::{
     AppArchivePlan, ArchiveLimits, ExtractedApp, ExtractedEngine, Extractor,
     verify_app_payload, verify_engine_payload,
+};
+pub use engine_update::{
+    EngineProber, EngineUpdateContext, LocalEngineProber, StagedEngine, UpdateProgress,
+    stage_engine_update,
 };
 pub use availability::{
     AppAvailability, Availability, EngineAvailability, compute_availability,
