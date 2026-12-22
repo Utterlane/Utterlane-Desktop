@@ -166,6 +166,9 @@ jobs:
       - name: Test updater
         run: cargo test --locked --manifest-path crates/updater/Cargo.toml
 
+      - name: Build the portable updater helper
+        run: cargo build --release --locked --manifest-path crates/updater/Cargo.toml --bin utterlane-updater
+
       - name: Test platform-actions
         run: cargo test --locked --manifest-path crates/platform-actions/Cargo.toml
 
@@ -196,6 +199,8 @@ jobs:
           cargo test --locked --manifest-path crates/app/headless/Cargo.toml --test public_protocol
 
       - name: Test build scratch and Windows packaging fixtures
+        env:
+          UTTERLANE_UPDATER: ${{ env.CARGO_TARGET_DIR }}/release/utterlane-updater.exe
         run: python -B -m unittest tests.test_build_scratch tests.test_package_windows tests.test_windows_engine_config tests.test_windows_codec_release tests.test_build_release tests.test_release_update_metadata tests.test_update_release_workflow tests.test_update_fixture_swap
 
       # Keep the packaged binary behind the same iced-app gate as Desktop CI.
@@ -232,9 +237,6 @@ jobs:
 
       - name: Build the resident speech worker
         run: cargo build --release --locked --manifest-path crates/local-asr/Cargo.toml --bin utterlane-speech-worker
-
-      - name: Build the portable updater helper
-        run: cargo build --release --locked --manifest-path crates/updater/Cargo.toml --bin utterlane-updater
 
       - name: Fetch the pinned CrispASR source
         shell: pwsh
