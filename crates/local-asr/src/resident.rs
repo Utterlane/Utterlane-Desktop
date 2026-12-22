@@ -7,7 +7,7 @@ use super::speech_protocol::{
 };
 use super::{
     AsrError, Cancellation, DecodeEvent, DecodeObserver, DecodeProgress, Input, OwnedChild,
-    RecordingPriority, bundled_executable, command, parse_timed_words, transcript, write_pcm,
+    RecordingPriority, command, parse_timed_words, transcript, write_pcm,
 };
 use std::{
     fs::File,
@@ -925,6 +925,7 @@ mod admission_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bundled_executable;
 
     #[test]
     fn idle_expiry_follows_the_last_use_and_never_needs_a_synthetic_deadline() {
@@ -1115,6 +1116,7 @@ mod tests {
         };
         std::fs::write(root.join(dll_name), b"fixture").unwrap();
         let executable = root.join(format!("crispasr{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&executable, b"fixture").unwrap();
         let cohere = Lease::for_resolved_bundle(&executable, "cohere_v2")
             .expect("cohere_v2 must receive a resident lease for the synthetic bundle");
         assert_eq!(cohere.state.paths.backend, "cohere_v2");
