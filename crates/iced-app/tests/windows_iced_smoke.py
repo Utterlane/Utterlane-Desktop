@@ -526,7 +526,7 @@ def run_phase(exe, ocr, desktop, scratch, phase):
         # A pre-existing partial settings file uses legacy defaults. Seed a saved copy of the current retention choices, without opting into compression.
         settings = {
             "onboarding_complete": True, "keep_history": True, "text_retention": "ThirtyDays",
-            "keep_audio": True, "audio_retention": "SevenDays",
+            "keep_audio": True, "audio_retention": "SevenDays", "audio_format": "Wav",
         }
         if phase.endswith("-batch4"):
             settings.update(keep_history=False, keep_audio=False, auto_hud=False, start_cue=False,

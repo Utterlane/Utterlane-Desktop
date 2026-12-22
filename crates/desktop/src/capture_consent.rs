@@ -56,7 +56,7 @@ fn present_policy<'de, D: Deserializer<'de>>(
         text: Option<RetentionWindow>,
         #[serde(deserialize_with = "Deserialize::deserialize")]
         audio: Option<RetentionWindow>,
-        #[serde(default)]
+        #[serde(default = "crate::retention::legacy_wav")]
         audio_format: crate::retention::AudioFormat,
         #[serde(deserialize_with = "Deserialize::deserialize")]
         import_max_seconds: Option<f64>,
