@@ -57,7 +57,13 @@ impl Backend {
                 // Ask for authorization only the first time an enabled update notification is needed.
                 let request_permission = !self.update_permission_requested;
                 self.update_permission_requested = true;
-                return map_result(unsafe { utterlane_update(request_permission, body.as_ptr()) });
+                // If a bridge reports granted without delivering, continue with submission
+                // instead of dropping the first update notification.
+                let outcome = map_result(unsafe { utterlane_update(request_permission, body.as_ptr()) });
+                if outcome == Outcome::Granted && request_permission {
+                    return map_result(unsafe { utterlane_update(false, body.as_ptr()) });
+                }
+                return outcome;
             }
         }
     }

@@ -28,7 +28,7 @@ use std::{
 };
 pub use storage::ThemeChoice;
 use storage::UiSettings;
-use utterlane_controller::service::{Request, Update};
+use utterlane_controller::service::{EngineSummary, Request, Update};
 use utterlane_desktop::{
     notes::{Destination, NotesPreferences},
     vocabulary::Vocabulary,
@@ -260,6 +260,9 @@ pub struct Preferences {
     engine: Option<PathBuf>,
     bundled_engine: bool,
     bundled_resident: bool,
+    engine_summary: Option<EngineSummary>,
+    managed_engine_present: bool,
+    engine_request_id: u64,
     model: Option<PathBuf>,
     speech_pair_checked: bool,
     microphone: Option<String>,
@@ -309,10 +312,15 @@ pub struct Preferences {
 
 impl Preferences {
     pub fn load(root: &Path) -> io::Result<Self> {
+        let engine = local_asr::engine::active_engine_status(None);
+        let managed_engine_present =
+            matches!(engine.source, local_asr::engine::EngineSource::Managed { .. });
         Ok(Self {
             saved: UiSettings::read(root)?,
-            bundled_engine: local_asr::active_executable().is_some(),
+            bundled_engine: local_asr::bundled_executable().is_some(),
             bundled_resident: local_asr::resident::available(),
+            engine_summary: Some(EngineSummary { status: engine }),
+            managed_engine_present,
             ..Self::default()
         })
     }
@@ -568,9 +576,31 @@ impl Preferences {
     }
 
     pub fn has_speech_engine(&self) -> bool {
-        self.engine
-            .as_deref()
-            .map_or(self.bundled_engine, Path::is_file)
+        if let Some(engine) = self.engine.as_deref() {
+            return engine.is_file();
+        }
+        match self.engine_summary.as_ref().map(EngineSummary::source) {
+            Some(local_asr::engine::EngineSource::Managed { .. }) => true,
+            Some(local_asr::engine::EngineSource::Bundled) => self.bundled_engine,
+            Some(local_asr::engine::EngineSource::External) => self
+                .engine_summary
+                .as_ref()
+                .and_then(|summary| summary.status.executable.as_deref())
+                .is_some_and(Path::is_file),
+            None => self.bundled_engine,
+        }
+    }
+
+    pub(crate) fn external_engine_selected(&self) -> bool {
+        self.engine.is_some()
+    }
+
+    pub(crate) fn managed_engine_present(&self) -> bool {
+        self.managed_engine_present
+            || matches!(
+                self.engine_summary.as_ref().map(EngineSummary::source),
+                Some(local_asr::engine::EngineSource::Managed { .. })
+            )
     }
 
     /// Pass only a speaker selection confirmed by the controller, never a picker result or an in-flight download.
@@ -678,6 +708,15 @@ impl Preferences {
             Update::ArchiveCapability(ready) => self.retention.can_compress = *ready,
             Update::SettingsSyncWarning(warning) => self.service_sync_warning = *warning,
             Update::SpeechPairChecked(checked) => self.speech_pair_checked = *checked,
+            Update::EngineSummary(summary) => {
+                self.engine_summary = Some(summary.clone());
+                self.managed_engine_present =
+                    matches!(summary.source(), local_asr::engine::EngineSource::Managed { .. })
+                        || matches!(
+                            local_asr::engine::active_engine_status(None).source,
+                            local_asr::engine::EngineSource::Managed { .. }
+                        );
+            }
             // An unreadable settings file makes the service publish fallback defaults. They do not establish the user's saved consent.
             Update::RetentionPolicy(policy) if self.writable == Some(true) => {
                 self.retention.observe(*policy)
@@ -960,6 +999,12 @@ impl Preferences {
             Message::UseBundledEngine => {
                 self.require_write()?;
                 if !self.model_selection_busy() {
+                    if self.managed_engine_present() {
+                        self.engine_request_id = self.engine_request_id.wrapping_add(1);
+                        return Ok(Effect::Request(Request::UseBundledEngine {
+                            request_id: self.engine_request_id,
+                        }));
+                    }
                     return Ok(Effect::Request(Request::SelectEngine(None)));
                 }
             }

@@ -1509,6 +1509,7 @@ pub struct App {
     update_sequence: u64,
     #[cfg(test)]
     startup_exit_requested: bool,
+    queued_bundled_engine: Option<u64>,
 }
 
 #[cfg(test)]
@@ -2316,6 +2317,7 @@ impl App {
                 update_sequence: crate::update_runtime::NOTIFICATION_UPDATE_SEQUENCE_BASE,
                 #[cfg(test)]
                 startup_exit_requested: exit_for_startup,
+                queued_bundled_engine: None,
             },
             Task::batch(tasks),
         )
@@ -3152,6 +3154,22 @@ impl App {
         self.prefs.observe(&event);
         if previous_discard_key != self.prefs.discard_key() {
             self.clear_discard_prompt();
+        }
+        if matches!(&event, Update::SpeechEngineSelectionFinished { applied: false }) {
+            self.queued_bundled_engine = None;
+        }
+        if let Some(request_id) = self.queued_bundled_engine
+            && matches!(
+                &event,
+                Update::Options { engine: None, .. } | Update::EngineSummary(_)
+            )
+            && !self.prefs.external_engine_selected()
+        {
+            self.queued_bundled_engine = None;
+            if !self.try_send(Request::UseBundledEngine { request_id }) {
+                self.workspace.notice =
+                    "Workspace service unavailable. Close and reopen Utterlane.".into();
+            }
         }
         match event {
             Update::Ready => {
@@ -5401,6 +5419,18 @@ impl App {
                             && !self.prefs.choosing_model_storage() && !self.prefs.model_selection_busy()
                         {
                             self.check_speech_selection(req);
+                        }
+                        return Task::none();
+                    }
+                    if let Request::UseBundledEngine { request_id } = &req
+                        && self.prefs.external_engine_selected()
+                        && self.prefs.managed_engine_present()
+                    {
+                        if self.settings_picker.is_none() && self.model_picker.is_none()
+                            && !self.prefs.choosing_model_storage() && !self.prefs.model_selection_busy()
+                        {
+                            self.queued_bundled_engine = Some(*request_id);
+                            self.check_speech_selection(Request::SelectEngine(None));
                         }
                         return Task::none();
                     }

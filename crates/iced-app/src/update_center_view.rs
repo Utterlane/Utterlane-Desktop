@@ -7,12 +7,13 @@ use crate::update_center::{
     UpdateView,
 };
 use crate::workspace::{keyboard_toggle, named_action_button, standard_button_widget, Look};
-use iced::widget::{column, container, row, text, Row};
+use iced::widget::{column, container, row, scrollable, text, Row};
 use iced::{Element, Fill};
 
 pub(crate) const UPDATE_DIALOG_CANCEL_ID: &str = "update-dialog-cancel";
 pub(crate) const UPDATE_DIALOG_CONFIRM_ID: &str = "update-dialog-confirm";
 pub(crate) const UPDATE_DIALOG_SCOPE: &str = "update-dialog-scope";
+pub(crate) const UPDATE_DIALOG_SCROLL_ID: &str = "update-dialog-scroll";
 pub(crate) const UPDATE_BANNER_SLOT_ID: &str = "update-banner-slot";
 pub(crate) const UPDATE_BANNER_APP_REVIEW_ID: &str = "update-banner-app-review";
 pub(crate) const UPDATE_BANNER_APP_DISMISS_ID: &str = "update-banner-app-dismiss";
@@ -295,8 +296,26 @@ pub(crate) fn update_confirmation_dialog(
         standard_button_widget(confirm_label, Look::Primary, false),
         Some(preferences::Message::Update(UpdateUserAction::Confirm)),
     );
-    body = body.push(row![cancel, confirm].spacing(8).align_y(iced::Center));
-    container(body).padding(22).width(Fill).id(UPDATE_DIALOG_SCOPE).into()
+    // Keep the action row outside the scroll viewport so Cancel and Confirm
+    // remain reachable at the minimum window height with many migrations.
+    let actions = row![cancel, confirm].spacing(8).align_y(iced::Center);
+    container(
+        column![
+            scrollable(body)
+                .id(UPDATE_DIALOG_SCROLL_ID)
+                .width(Fill)
+                .height(Fill),
+            actions,
+        ]
+        .spacing(12)
+        .width(Fill)
+        .height(Fill),
+    )
+    .padding(22)
+    .width(Fill)
+    .height(Fill)
+    .id(UPDATE_DIALOG_SCOPE)
+    .into()
 }
 
 #[cfg(test)]

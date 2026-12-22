@@ -289,6 +289,19 @@ fn page_head(s: &ViewState, c: Colors) -> Element<'_, Action> {
     }
 }
 
+pub(crate) fn update_banner_accessible_name(
+    action: &str,
+    component: crate::update_center::UpdateComponent,
+    version: &str,
+) -> String {
+    use crate::update_center::UpdateComponent;
+    let component_name = match component {
+        UpdateComponent::App => "Utterlane Desktop",
+        UpdateComponent::Engine => "CrispASR engine",
+    };
+    format!("{action} {component_name} update {version}")
+}
+
 fn update_banner(
     version: Option<String>,
     label: &'static str,
@@ -310,15 +323,21 @@ fn update_banner(
             crate::update_center_view::UPDATE_BANNER_ENGINE_DISMISS_ID,
         ),
     };
-    let review = crate::workspace::named_action_button(
-        review_id,
+    let review = hinted_button(
+        Some(review_id),
         crate::workspace::standard_button_widget("Review update", Look::Command, false),
         Some(Action::ReviewUpdate),
+        update_banner_accessible_name("Review", component, &version),
+        tooltip::Position::Bottom,
+        c,
     );
-    let dismiss = crate::workspace::named_action_button(
-        dismiss_id,
+    let dismiss = hinted_button(
+        Some(dismiss_id),
         crate::workspace::standard_button_widget("Dismiss", Look::Command, false),
         Some(Action::DismissUpdateBanner(component)),
+        update_banner_accessible_name("Dismiss", component, &version),
+        tooltip::Position::Bottom,
+        c,
     );
     let panel = container(row![text(format!("{label} update available: {version}")).size(14), space().width(Fill), review, dismiss].spacing(8).align_y(Center).wrap())
         .width(Fill)
