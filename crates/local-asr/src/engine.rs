@@ -195,6 +195,19 @@ fn valid_sha256(value: &str) -> bool {
 }
 
 pub fn validate_identity(identity: &EngineIdentity) -> Result<(), EngineError> {
+    validate_identity_for_platform(identity, current_platform())
+}
+
+pub fn validate_identity_for_platform(
+    identity: &EngineIdentity,
+    platform: &str,
+) -> Result<(), EngineError> {
+    if !matches!(
+        platform,
+        "windows-x64" | "linux-x64" | "macos-arm64" | "macos-x64"
+    ) {
+        return Err(EngineError::Invalid("Unsupported engine platform.".into()));
+    }
     if identity.schema != ENGINE_SCHEMA {
         return Err(EngineError::Invalid("Unsupported engine identity schema.".into()));
     }
@@ -216,7 +229,7 @@ pub fn validate_identity(identity: &EngineIdentity) -> Result<(), EngineError> {
     if normalize_version(&identity.version)? != identity.version {
         return Err(EngineError::Invalid("Engine version is not normalized.".into()));
     }
-    if identity.platform != current_platform() {
+    if identity.platform != platform {
         return Err(EngineError::Invalid(
             "Engine identity is for a different platform.".into(),
         ));
@@ -299,11 +312,18 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, EngineError> {
 }
 
 pub fn read_identity(engine_root: &Path) -> Result<EngineIdentity, EngineError> {
+    read_identity_for_platform(engine_root, current_platform())
+}
+
+pub fn read_identity_for_platform(
+    engine_root: &Path,
+    platform: &str,
+) -> Result<EngineIdentity, EngineError> {
     real_directory(engine_root)?;
     let bytes = read_bounded(&engine_root.join(ENGINE_FILE), 4 * 1024 * 1024)?;
     let identity: EngineIdentity = serde_json::from_slice(&bytes)
         .map_err(|_| EngineError::Invalid("Malformed engine identity file.".into()))?;
-    validate_identity(&identity)?;
+    validate_identity_for_platform(&identity, platform)?;
     Ok(identity)
 }
 
@@ -365,9 +385,17 @@ fn hash_file(path: &Path, expected: &EngineFile) -> Result<(), EngineError> {
 }
 
 pub fn verify_inventory(engine_root: &Path, identity: &EngineIdentity) -> Result<(), EngineError> {
-    validate_identity(identity)?;
+    verify_inventory_for_platform(engine_root, identity, current_platform())
+}
+
+pub fn verify_inventory_for_platform(
+    engine_root: &Path,
+    identity: &EngineIdentity,
+    platform: &str,
+) -> Result<(), EngineError> {
+    validate_identity_for_platform(identity, platform)?;
     real_directory(engine_root)?;
-    let existing = read_identity(engine_root)?;
+    let existing = read_identity_for_platform(engine_root, platform)?;
     if &existing != identity {
         return Err(EngineError::Invalid(
             "Engine identity file differs from the expected identity.".into(),
