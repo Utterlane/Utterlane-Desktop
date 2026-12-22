@@ -32,11 +32,12 @@ import uuid
 import zipfile
 
 if __package__:
-    from . import build_scratch, package_unix, package_windows, windows_codec_release
+    from . import build_scratch, package_unix, package_windows, release_update_metadata, windows_codec_release
 else:
     import build_scratch
     import package_unix
     import package_windows
+    import release_update_metadata
     import windows_codec_release
 
 
@@ -150,18 +151,24 @@ def run_capture(command: Sequence[str], *, cwd: Path | None = None, env: dict[st
 
 
 def expected_release_outputs(root: Path, platform: str, version: str, output: Path) -> dict[str, Path]:
+    engine_id_value = release_update_metadata.engine_id(
+        package_unix.CRISPASR_REVISION, package_unix.GGML_REVISION
+    )
+    engine_archive = output / release_update_metadata.engine_archive_name(engine_id_value, platform)
     if platform == "windows-x64":
         prefix = f"Utterlane-Desktop-{version}-{platform}"
         return {
             "package_dir": output / prefix,
             "zip": output / f"{prefix}.zip",
             "receipt": output / f"{prefix}-release-receipt.json",
+            "engine_archive": engine_archive,
         }
     prefix = f"Utterlane-Desktop-{version}-{platform}"
     return {
         "archive": output / f"{prefix}.tar.gz",
         "sources": output / f"{prefix}-sources.tar.gz",
         "receipt": output / f"{prefix}-release-manifest.json",
+        "engine_archive": engine_archive,
     }
 
 
@@ -493,6 +500,14 @@ def prepare(args: argparse.Namespace, *, host_platform: str | None = None) -> Re
     except PreflightError as error:
         problems.extend(error.problems)
 
+    metadata_path = root / "native" / "release-update.json"
+    try:
+        update_metadata = release_update_metadata.load_release_metadata(metadata_path)
+        if version:
+            release_update_metadata.validate_release_compatibility(update_metadata, version)
+    except (OSError, ValueError) as error:
+        problems.append(f"release update metadata {metadata_path}: {error}")
+
     pin: dict[str, Any] = {}
     inputs: dict[str, Any] = {}
     if platform == "windows-x64":
@@ -516,6 +531,7 @@ def prepare(args: argparse.Namespace, *, host_platform: str | None = None) -> Re
                 "codec_runtime_zip": str(runtime_zip) if runtime_zip else None,
                 "codec_source_bundle": str(source_bundle) if source_bundle else None,
                 "codec_pin": str(windows_codec_release.PIN),
+                "update_metadata": str(metadata_path),
             }
     else:
         try:
@@ -533,7 +549,7 @@ def prepare(args: argparse.Namespace, *, host_platform: str | None = None) -> Re
                 problems.extend(error.problems)
             else:
                 problems.append(f"Unix codec/native admission refused: {error}")
-        inputs = {"unix_codec_pin": str(package_unix.CODEC_PIN)}
+        inputs = {"unix_codec_pin": str(package_unix.CODEC_PIN), "update_metadata": str(metadata_path)}
 
     if problems:
         raise PreflightError(problems)
@@ -581,6 +597,7 @@ def windows_build_plan(ctx: ReleaseContext) -> dict[str, Any]:
     root = ctx.root
     app_args = ["build", "--release", "--manifest-path", "crates/iced-app/Cargo.toml", "--bin", "utterlane"]
     worker_args = ["build", "--release", "--manifest-path", "crates/local-asr/Cargo.toml", "--bin", "utterlane-speech-worker"]
+    updater_args = ["build", "--release", "--manifest-path", "crates/updater/Cargo.toml", "--bin", "utterlane-updater"]
     def wrapper(cargo_args: list[str]) -> list[str]:
         return [
             sys.executable, "-B", str(root / "scripts/build_scratch.py"),
@@ -608,6 +625,12 @@ def windows_build_plan(ctx: ReleaseContext) -> dict[str, Any]:
         "wrapper_command": wrapper(worker_args),
         "cargo_arguments": ["cargo", f"+{RUST_TOOLCHAIN}", "build", "--locked", "--offline", "--release",
                             "--manifest-path", "crates/local-asr/Cargo.toml", "--bin", "utterlane-speech-worker"],
+    }, {
+        "name": "build-updater",
+        "kind": "cargo",
+        "wrapper_command": wrapper(updater_args),
+        "cargo_arguments": ["cargo", f"+{RUST_TOOLCHAIN}", "build", "--locked", "--offline", "--release",
+                            "--manifest-path", "crates/updater/Cargo.toml", "--bin", "utterlane-updater"],
     }]
     crispasr = ctx.inputs["crispasr_source"]
     for tier in WINDOWS_TIERS:
@@ -634,17 +657,19 @@ def windows_build_plan(ctx: ReleaseContext) -> dict[str, Any]:
         })
     steps.extend([
         {"name": "stage-crispasr-bundle"},
-        {"name": "package-windows", "reuse": "scripts/package_windows.py PackageSpec/build"},
+        {"name": "package-windows", "reuse": ["scripts/package_windows.py PackageSpec/build", "scripts/release_update_metadata.py"]},
         {"name": "verify-windows-package", "checks": [
-            "package_windows.verify folder and exact manifest destination set",
+            "package_windows.verify folder and exact manifest destination set including utterlane-updater.exe and engine.json",
+            "engine.json identity and inventory verification",
+            "engine-only archive identity, modes and no weights verification",
             "windows_codec_release.verify_packaged_codec against pin",
             "ZIP round trip and extracted folder verification",
             "native/audio-codec/tests/protocol.py on extracted worker",
-            "forbidden .gguf scan of folder, manifest and ZIP",
+            "forbidden .gguf scan of folder, manifest, ZIP and engine archive",
             "SHA-256 release receipt",
         ], "reuse": [
-            "scripts/package_windows.py", "scripts/windows_codec_release.py",
-            "native/audio-codec/tests/protocol.py",
+            "scripts/package_windows.py", "scripts/release_update_metadata.py",
+            "scripts/windows_codec_release.py", "native/audio-codec/tests/protocol.py",
         ]},
     ])
     return {"steps": steps, "outputs": {key: str(path) for key, path in expected_release_outputs(ctx.root, ctx.platform, ctx.version, ctx.output).items()}}
@@ -660,6 +685,7 @@ def unix_build_plan(ctx: ReleaseContext) -> dict[str, Any]:
         "command": [
             sys.executable, "-B", str(ctx.root / "scripts/build_unix_release.py"),
             "build", "--platform", ctx.platform, "--scratch", str(work), "--output", str(ctx.output),
+            "--update-metadata", str(ctx.root / "native/release-update.json"),
         ],
     }, {
         "name": "verify-unix-runtime",
@@ -1083,13 +1109,22 @@ def stage_windows_crispasr_bundle(ctx: ReleaseContext, run: ReleaseRun, speech_w
             for notice in ("LICENSE.txt", "THIRD_PARTY_NOTICES.txt"):
                 if not (shape / notice).is_file():
                     raise ReleaseError(f"staged CrispASR notice missing: {notice}")
+            try:
+                engine_version = release_update_metadata.normalize_engine_version(
+                    (run.logs / "smoke-engine-baseline.log").read_text(encoding="utf-8", errors="replace").strip()
+                )
+            except (OSError, ValueError) as error:
+                raise ReleaseError(f"CrispASR baseline version probe returned an invalid version: {error}") from error
             run.sample_free()
         finally:
             if written_writer:
                 storage.writer.unlink(missing_ok=True)
             run.coordinator_held = False
-    run.set_step("stage-crispasr-bundle", stage=str(stage), ggml_cpu_sha256=hashes, validations=validations)
-    return {"stage": stage, "hashes": hashes, "validations": validations}
+    run.set_step(
+        "stage-crispasr-bundle", stage=str(stage), ggml_cpu_sha256=hashes,
+        validations=validations, engine_version=engine_version,
+    )
+    return {"stage": stage, "hashes": hashes, "validations": validations, "version": engine_version}
 
 
 def verify_no_model_weights_in_package(package: Path, zip_path: Path | None = None) -> None:
@@ -1145,7 +1180,7 @@ def verify_windows_release(ctx: ReleaseContext, run: ReleaseRun, spec: package_w
         raise ReleaseError("manifest version or source commit differs from the release identity")
     if manifest.get("source_dirty"):
         raise ReleaseError("package manifest records a dirty source tree")
-    expected_paths = {item.destination for item in package_windows.required_sources(spec)} | {"NOTICE", "README.txt"}
+    expected_paths = {item.destination for item in package_windows.required_sources(spec)} | {"NOTICE", "README.txt", "engine.json"}
     actual_paths = {entry["path"] for entry in manifest["files"]}
     if actual_paths != expected_paths:
         missing = sorted(expected_paths - actual_paths)
@@ -1155,9 +1190,42 @@ def verify_windows_release(ctx: ReleaseContext, run: ReleaseRun, spec: package_w
     windows_codec_release.verify_packaged_codec(ctx.pin, result.package_dir)
     if result.zip_path is None:
         raise ReleaseError("Windows release must include the verified ZIP archive")
+    if result.engine_archive_path is None:
+        raise ReleaseError("Windows release must include the verified engine-only archive")
     archive_sha = package_windows.sha256_file(result.zip_path)
     if archive_sha != result.zip_sha256:
         raise ReleaseError(f"ZIP SHA-256 changed after packaging: expected {result.zip_sha256}, got {archive_sha}")
+    output_dir = getattr(ctx, "output", Path(result.engine_archive_path).parent)
+    expected_engine_archive = expected_release_outputs(
+        ctx.root, ctx.platform, ctx.version, Path(output_dir)
+    )["engine_archive"]
+    engine_archive = Path(result.engine_archive_path)
+    if engine_archive != expected_engine_archive or not engine_archive.is_file():
+        raise ReleaseError(
+            f"engine archive differs from the expected output path: {engine_archive} (expected {expected_engine_archive})"
+        )
+    archive_identity, engine_archive_bytes, engine_archive_sha256 = (
+        release_update_metadata.read_engine_archive_identity(engine_archive)
+    )
+    if (
+        engine_archive_bytes != result.engine_archive_bytes
+        or engine_archive_sha256 != result.engine_archive_sha256
+    ):
+        raise ReleaseError("engine archive bytes or SHA-256 changed after packaging")
+    package_identity = json.loads((result.package_dir / "engine.json").read_text(encoding="utf-8"))
+    release_update_metadata.validate_engine_identity(package_identity)
+    release_update_metadata.verify_engine_identity(result.package_dir, package_identity)
+    if archive_identity != package_identity:
+        raise ReleaseError("engine archive identity differs from the packaged engine.json")
+    metadata = release_update_metadata.load_release_metadata(Path(spec.update_metadata))
+    release_update_metadata.validate_release_compatibility(metadata, ctx.version)
+    if package_identity["min_app_version"] != metadata["engine_min_app_version"]:
+        raise ReleaseError("packaged engine identity min_app_version differs from release metadata")
+    if (
+        package_identity["crispasr_revision"],
+        package_identity["ggml_revision"],
+    ) != (package_unix.CRISPASR_REVISION, package_unix.GGML_REVISION):
+        raise ReleaseError("packaged engine identity revisions differ from the pinned release revisions")
     extracted_root = run.target / "verify-zip"
     if extracted_root.exists():
         raise ReleaseError(f"ZIP verification directory already exists: {extracted_root}")
@@ -1183,6 +1251,19 @@ def verify_windows_release(ctx: ReleaseContext, run: ReleaseRun, spec: package_w
         "zip_sha256": archive_sha,
         "codec_protocol_log": str(run.logs / "verify-codec-protocol.log"),
         "extracted": str(extracted),
+        "engine_archive": str(engine_archive),
+        "engine_archive_bytes": engine_archive_bytes,
+        "engine_archive_sha256": engine_archive_sha256,
+        "engine_identity": archive_identity,
+        "verifications": {
+            "package_manifest": "passed",
+            "extracted_zip_manifest": "passed",
+            "codec_pin": "passed",
+            "codec_protocol": "passed",
+            "no_model_weights": "passed",
+            "engine_identity": "passed",
+            "engine_archive": "passed",
+        },
     }
 
 
@@ -1206,12 +1287,20 @@ def build_windows(ctx: ReleaseContext) -> dict[str, Any]:
             ["build", "--release", "--manifest-path", "crates/local-asr/Cargo.toml", "--bin", "utterlane-speech-worker"],
             "build-speech-worker",
         )
+        updater_result = run.run_cargo_batch(
+            "build-updater",
+            ["build", "--release", "--manifest-path", "crates/updater/Cargo.toml", "--bin", "utterlane-updater"],
+            "build-updater",
+        )
         app_exe = Path(app_result["target"]) / "release" / package_windows.APP_EXE_NAME
         speech_worker = Path(worker_result["target"]) / "release" / SPEECH_WORKER_NAME
+        updater_exe = Path(updater_result["target"]) / "release" / package_windows.UPDATER_EXE_NAME
         if not app_exe.is_file():
             raise ReleaseError(f"release application was not produced: {app_exe}")
         if not speech_worker.is_file():
             raise ReleaseError(f"release speech worker was not produced: {speech_worker}")
+        if not updater_exe.is_file():
+            raise ReleaseError(f"release updater helper was not produced: {updater_exe}")
         staged = stage_windows_crispasr_bundle(ctx, run, speech_worker)
         if package_windows.source_is_dirty(ctx.root):
             raise ReleaseError("checkout became dirty during the release build; refusing to package")
@@ -1221,11 +1310,19 @@ def build_windows(ctx: ReleaseContext) -> dict[str, Any]:
             crispasr_dir=staged["stage"].resolve(), output_root=ctx.output.resolve(),
             source_commit=ctx.source_commit, source_url=ctx.source_url,
             source_dirty=False, make_zip=True,
+            updater=updater_exe.resolve(), engine_version=staged["version"],
+            crispasr_revision=package_unix.CRISPASR_REVISION,
+            ggml_revision=package_unix.GGML_REVISION,
+            update_metadata=(ctx.root / "native" / "release-update.json").resolve(),
         )
         result = package_windows.build(spec)
         run.sample_free()
         run.set_step("package-windows", package_dir=str(result.package_dir), zip_path=str(result.zip_path),
-                     file_count=result.file_count, total_bytes=result.total_bytes, zip_sha256=result.zip_sha256)
+                     file_count=result.file_count, total_bytes=result.total_bytes, zip_sha256=result.zip_sha256,
+                     engine_archive_path=str(result.engine_archive_path),
+                     engine_archive_bytes=result.engine_archive_bytes,
+                     engine_archive_sha256=result.engine_archive_sha256,
+                     engine_id=(result.engine_identity or {}).get("engine_id"))
         verification = verify_windows_release(ctx, run, spec, result)
         outputs = expected_release_outputs(ctx.root, ctx.platform, ctx.version, ctx.output)
         receipt = {
@@ -1240,6 +1337,12 @@ def build_windows(ctx: ReleaseContext) -> dict[str, Any]:
             "zip": str(result.zip_path),
             "zip_bytes": verification["zip_bytes"],
             "zip_sha256": verification["zip_sha256"],
+            "engine_archive": {
+                "path": verification["engine_archive"],
+                "bytes": verification["engine_archive_bytes"],
+                "sha256": verification["engine_archive_sha256"],
+            },
+            "engine_identity": verification["engine_identity"],
             "manifest_files": verification["file_count"],
             "package_bytes": verification["total_bytes"],
             "manifest_version": verification["manifest"]["version"],
@@ -1258,13 +1361,7 @@ def build_windows(ctx: ReleaseContext) -> dict[str, Any]:
                 name: record.get("sha256") for name, record in sorted(ctx.pin.get("payload", {}).items())
             },
             "codec_protocol": {"exit_code": 0, "log": verification["codec_protocol_log"]},
-            "verifications": {
-                "package_manifest": "passed",
-                "extracted_zip_manifest": "passed",
-                "codec_pin": "passed",
-                "codec_protocol": "passed",
-                "no_model_weights": "passed",
-            },
+            "verifications": verification["verifications"],
             "toolchain": ctx.toolchain,
             "inputs": ctx.inputs,
             "crispasr_pins": {
@@ -1282,6 +1379,7 @@ def build_windows(ctx: ReleaseContext) -> dict[str, Any]:
             "manual_gates": [
                 "code signing",
                 "model-dependent recognition and live speaker labels after a user-selected model download",
+                "release publication and full native packaging on every published target",
             ],
         }
         json_write(outputs["receipt"], receipt)
@@ -1330,7 +1428,8 @@ def build_unix(ctx: ReleaseContext) -> dict[str, Any]:
                 run.run_command(
                     "build-unix-release",
                     [sys.executable, "-B", str(ctx.root / "scripts/build_unix_release.py"),
-                     "build", "--platform", ctx.platform, "--scratch", str(work), "--output", str(ctx.output)],
+                     "build", "--platform", ctx.platform, "--scratch", str(work), "--output", str(ctx.output),
+                     "--update-metadata", str(ctx.root / "native" / "release-update.json")],
                     log_name="build-unix-release", env=env,
                 )
                 run.run_command(

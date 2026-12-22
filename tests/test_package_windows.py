@@ -15,7 +15,9 @@ import tempfile
 import unittest
 import zipfile
 
+from scripts import package_unix as UNIX_PIN
 from scripts import package_windows as PACKAGER
+from scripts import release_update_metadata as METADATA
 from scripts import windows_codec_release as CODEC
 
 
@@ -25,10 +27,15 @@ COMMIT = "0123456789abcdef0123456789abcdef01234567"
 SOURCE_URL = "https://example.invalid/utterlane-desktop"
 VERSION = "1.2.3"
 FOLDER = f"Utterlane-Desktop-{VERSION}-windows-x64"
+ENGINE_VERSION = "CrispASR 1.2.3"
+CRISPASR_REVISION = UNIX_PIN.CRISPASR_REVISION
+GGML_REVISION = UNIX_PIN.GGML_REVISION
+ENGINE_ID = METADATA.engine_id(CRISPASR_REVISION, GGML_REVISION)
 
 
 REQUIRED = {
     "utterlane.exe": None,
+    "utterlane-updater.exe": None,
     "utterlane-audio-codec.exe": None,
     **{name: None for name in PACKAGER.FFMPEG_RUNTIME_DLLS},
     **{name: None for name, _role in PACKAGER.FFMPEG_NOTICE_FILES},
@@ -52,9 +59,11 @@ class Artifacts:
     def __init__(self, root: Path):
         self.root = root
         self.exe = root / PACKAGER.APP_EXE_NAME
+        self.updater = root / PACKAGER.UPDATER_EXE_NAME
         self.codec = root / PACKAGER.CODEC_EXE_NAME
         self.crispasr = root / "crispasr"
         fill(self.exe, "application")
+        fill(self.updater, "updater helper")
         fill(self.codec, "codec")
         for name in PACKAGER.FFMPEG_RUNTIME_DLLS:
             fill(root / name, name)
@@ -80,6 +89,8 @@ class Artifacts:
     def by_relative_path(self, relative: str) -> Path:
         if relative == "utterlane.exe":
             return self.exe
+        if relative == "utterlane-updater.exe":
+            return self.updater
         if relative == "utterlane-audio-codec.exe":
             return self.codec
         if relative.startswith("crispasr/"):
@@ -89,9 +100,13 @@ class Artifacts:
     def package_arguments(self, output: Path) -> list[str]:
         return [
             "--exe", str(self.exe),
+            "--updater", str(self.updater),
             "--codec", str(self.codec),
             "--crispasr-dir", str(self.crispasr),
             "--version", VERSION,
+            "--engine-version", ENGINE_VERSION,
+            "--crispasr-revision", CRISPASR_REVISION,
+            "--ggml-revision", GGML_REVISION,
             "--out", str(output),
             "--source-commit", COMMIT,
             "--source-url", SOURCE_URL,
@@ -120,13 +135,19 @@ class PackageTests(unittest.TestCase):
         self.tmp_path = Path(workspace.name).resolve()
         self.artifacts = Artifacts(self.tmp_path / "artifacts")
         checkout = self.tmp_path / "fixture-checkout"
+        self.fixture_checkout = checkout
         self.fixture_script = checkout / "scripts" / SCRIPT.name
         self.fixture_script.parent.mkdir(parents=True)
         shutil.copy2(SCRIPT, self.fixture_script)
         shutil.copy2(Path(CODEC.__file__), self.fixture_script.parent)
+        shutil.copy2(Path(METADATA.__file__), self.fixture_script.parent)
+        shutil.copy2(REPOSITORY / "scripts" / "package_unix.py", self.fixture_script.parent)
         license_file = checkout / PACKAGER.GPL_LICENSE_SOURCE.relative_to(REPOSITORY)
         license_file.parent.mkdir()
         shutil.copy2(PACKAGER.GPL_LICENSE_SOURCE, license_file)
+        metadata_file = checkout / "native" / "release-update.json"
+        metadata_file.parent.mkdir(parents=True)
+        shutil.copy2(REPOSITORY / "native" / "release-update.json", metadata_file)
         pin = checkout / CODEC.PIN.relative_to(REPOSITORY)
         pin.parent.mkdir(parents=True)
         pin.write_text(json.dumps(self.artifacts.codec_pin), encoding="utf-8")
@@ -147,13 +168,40 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(manifest["source_url"], SOURCE_URL)
         self.assertEqual(manifest["package"], FOLDER)
 
-        expected = set(REQUIRED) | {"LICENSE", "NOTICE", "README.txt"}
+        expected = set(REQUIRED) | {"LICENSE", "NOTICE", "README.txt", "engine.json"}
         self.assertEqual({entry["path"] for entry in manifest["files"]}, expected)
         for entry in manifest["files"]:
             path = package / entry["path"]
             self.assertTrue(path.is_file())
             self.assertEqual(entry["bytes"], path.stat().st_size)
             self.assertEqual(entry["sha256"], digest(path))
+
+        identity = json.loads((package / "engine.json").read_text(encoding="utf-8"))
+        self.assertEqual(identity["engine_id"], ENGINE_ID)
+        self.assertEqual(identity["version"], ENGINE_VERSION)
+        self.assertEqual(identity["platform"], "windows-x64")
+        self.assertEqual(identity["min_app_version"], "0.51.0")
+        self.assertEqual(identity["crispasr_revision"], CRISPASR_REVISION)
+        self.assertEqual(identity["ggml_revision"], GGML_REVISION)
+        self.assertEqual(
+            identity["files"],
+            METADATA.build_engine_identity(
+                package, "windows-x64", ENGINE_VERSION, CRISPASR_REVISION,
+                GGML_REVISION, METADATA.load_release_metadata(REPOSITORY / "native" / "release-update.json"),
+            )["files"],
+        )
+        METADATA.verify_engine_identity(package, identity)
+        expected_engine_archive = output / f"Utterlane-CrispASR-{ENGINE_ID}-windows-x64.zip"
+        self.assertTrue(expected_engine_archive.is_file())
+        archive_identity, archive_bytes, archive_sha = METADATA.read_engine_archive_identity(expected_engine_archive)
+        self.assertEqual(archive_identity, identity)
+        self.assertEqual(archive_bytes, expected_engine_archive.stat().st_size)
+        self.assertEqual(archive_sha, digest(expected_engine_archive))
+        self.assertIn(f"Engine archive SHA-256: {archive_sha}", result.stdout)
+        with zipfile.ZipFile(expected_engine_archive) as archive:
+            names = archive.namelist()
+            self.assertFalse([name for name in names if name.lower().endswith(".gguf")])
+            self.assertIn(f"Utterlane-CrispASR-{ENGINE_ID}-windows-x64/engine.json", names)
 
         self.assertEqual(
             (package / "LICENSE").read_bytes(),
@@ -211,6 +259,11 @@ class PackageTests(unittest.TestCase):
         copied.parent.mkdir(parents=True)
         shutil.copy2(SCRIPT, copied)
         shutil.copy2(Path(CODEC.__file__), copied.parent)
+        shutil.copy2(Path(METADATA.__file__), copied.parent)
+        shutil.copy2(REPOSITORY / "scripts" / "package_unix.py", copied.parent)
+        metadata = self.tmp_path / "isolated-repository" / "native" / "release-update.json"
+        metadata.parent.mkdir(parents=True)
+        shutil.copy2(REPOSITORY / "native" / "release-update.json", metadata)
         output = self.tmp_path / "release"
         result = run(*self.artifacts.package_arguments(output), program=copied)
         self.assertEqual(result.returncode, 1)
@@ -399,6 +452,93 @@ class PackageTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 1)
         self.assertIn("models/sneaky.gguf: model weights are never packaged", result.stderr)
+
+    def test_missing_updater_or_metadata_refuses_without_output(self) -> None:
+        output = self.tmp_path / "release"
+        updater = self.artifacts.updater
+        updater.unlink()
+        result = self.run_package(*self.artifacts.package_arguments(output))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("utterlane-updater.exe", result.stderr)
+        self.assertFalse(output.exists())
+        self.artifacts = Artifacts(self.tmp_path / "artifacts-2")
+        metadata = self.fixture_checkout / "native" / "release-update.json"
+        metadata.unlink()
+        result = self.run_package(*self.artifacts.package_arguments(self.tmp_path / "release-2"))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("release metadata", result.stderr)
+        self.assertFalse((self.tmp_path / "release-2").exists())
+
+    def test_bad_metadata_version_pins_weights_and_existing_archive_refuse(self) -> None:
+        metadata = self.fixture_checkout / "native" / "release-update.json"
+        original_metadata = metadata.read_text(encoding="utf-8")
+        newer_floor = json.loads(original_metadata)
+        newer_floor["engine_min_app_version"] = "2.0.0"
+        refusal_cases = []
+        metadata.write_text(json.dumps(newer_floor), encoding="utf-8")
+        result = self.run_package(*self.artifacts.package_arguments(self.tmp_path / "release-newer-floor"))
+        metadata.write_text(original_metadata, encoding="utf-8")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Preflight failed; no package was written.", result.stderr)
+        self.assertFalse((self.tmp_path / "release-newer-floor").exists())
+        version_args = self.artifacts.package_arguments(self.tmp_path / "release-version")
+        version_args[version_args.index("--engine-version") + 1] = "CrispASR\n1.2.3"
+        refusal_cases.append(("control version", version_args))
+        pin_args = self.artifacts.package_arguments(self.tmp_path / "release-pin-format")
+        pin_args[pin_args.index("--ggml-revision") + 1] = "not-a-pin"
+        refusal_cases.append(("bad pin format", pin_args))
+        wrong_pin_args = self.artifacts.package_arguments(self.tmp_path / "release-wrong-pin")
+        wrong_pin_args[wrong_pin_args.index("--ggml-revision") + 1] = "0" * 40
+        refusal_cases.append(("wrong pin", wrong_pin_args))
+        for name, arguments in refusal_cases:
+            with self.subTest(name=name):
+                result = self.run_package(*arguments)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Preflight failed; no package was written.", result.stderr)
+                self.assertFalse(Path(arguments[arguments.index("--out") + 1]).exists())
+
+        weight_dir = self.tmp_path / "artifacts-weight"
+        weight_artifacts = Artifacts(weight_dir)
+        (weight_artifacts.crispasr / "speech.gguf").write_bytes(b"weights")
+        output = self.tmp_path / "release-weight"
+        result = self.run_package(*weight_artifacts.package_arguments(output))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("model weights", result.stderr)
+        self.assertFalse(output.exists())
+
+        output = self.tmp_path / "release-existing-engine-archive"
+        output.mkdir()
+        (output / f"Utterlane-CrispASR-{ENGINE_ID}-windows-x64.zip").write_bytes(b"stale")
+        result = self.run_package(*self.artifacts.package_arguments(output))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("output archive already exists", result.stderr)
+        self.assertFalse((output / FOLDER).exists())
+
+    def test_verify_only_refuses_engine_identity_tampering(self) -> None:
+        output = self.tmp_path / "release"
+        self.assertEqual(self.run_package(*self.artifacts.package_arguments(output)).returncode, 0)
+        package = output / FOLDER
+        engine_file = package / "crispasr" / "crispasr.exe"
+        engine_file.write_bytes(engine_file.read_bytes() + b"tampered")
+        manifest_path = package / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for entry in manifest["files"]:
+            if entry["path"] == "crispasr/crispasr.exe":
+                entry["bytes"] = engine_file.stat().st_size
+                entry["sha256"] = digest(engine_file)
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        result = self.run_package("--verify-only", str(package))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("engine", result.stderr.lower())
+
+    def test_missing_new_required_file_error_names_updater(self) -> None:
+        output = self.tmp_path / "release-missing-updater"
+        self.artifacts.updater.unlink()
+        result = self.run_package(*self.artifacts.package_arguments(output))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Preflight failed; no package was written.", result.stderr)
+        self.assertIn("utterlane-updater.exe: missing", result.stderr)
+        self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":
