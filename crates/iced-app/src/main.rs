@@ -24,5 +24,6 @@ mod models;
 mod preferences;
 mod surfaces;
 mod update_center;
+mod update_center_view;
 mod update_startup;
 mod workspace;

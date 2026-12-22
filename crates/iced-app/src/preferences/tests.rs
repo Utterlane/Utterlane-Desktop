@@ -905,6 +905,54 @@ fn model_setup_blocks_new_choices_until_the_controller_replies() {
 }
 
 #[test]
+fn updates_section_is_before_about_advanced_stays_last_and_preferences_default_true() {
+    let labels: Vec<_> = crate::preferences::view::SECTIONS.iter().map(|(_, label)| *label).collect();
+    assert_eq!(&labels[labels.len()-3..], ["Updates", "About", "Advanced"]);
+    assert_eq!(&labels[labels.len()-4..labels.len()-3], ["Storage & privacy"]);
+    let prefs = Preferences::default();
+    assert!(prefs.automatic_update_checks() && prefs.native_update_notifications());
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("ui-preferences.json"), r#"{"appearance":"system","hud_percent":100}"#).unwrap();
+    let prefs = Preferences::load(root.path()).unwrap();
+    assert!(prefs.automatic_update_checks() && prefs.native_update_notifications());
+    let mut prefs = Preferences::load(root.path()).unwrap();
+    let action = crate::update_center::UpdateUserAction::SetAutomaticChecks(false);
+    assert!(matches!(
+        prefs
+            .update(Message::Update(action.clone()), root.path())
+            .unwrap(),
+        Effect::Update(crate::update_center::UpdateUserAction::SetAutomaticChecks(false))
+    ));
+    let reloaded = Preferences::load(root.path()).unwrap();
+    assert!(!reloaded.automatic_update_checks() && reloaded.native_update_notifications());
+    let mut prefs = reloaded;
+    prefs
+        .update(
+            Message::Update(crate::update_center::UpdateUserAction::SetNativeNotifications(false)),
+            root.path(),
+        )
+        .unwrap();
+    let reloaded = Preferences::load(root.path()).unwrap();
+    assert!(!reloaded.automatic_update_checks() && !reloaded.native_update_notifications());
+    let before = (reloaded.automatic_update_checks(), reloaded.native_update_notifications());
+    let mut prefs = reloaded;
+    let check = crate::update_center::UpdateUserAction::CheckNow;
+    assert!(matches!(
+        prefs.update(Message::Update(check.clone()), root.path()).unwrap(),
+        Effect::Update(crate::update_center::UpdateUserAction::CheckNow)
+    ));
+    assert_eq!((prefs.automatic_update_checks(), prefs.native_update_notifications()), before);
+    prefs.ui_draft = Some(super::storage::UiSettings::default());
+    assert!(prefs
+        .update(
+            Message::Update(crate::update_center::UpdateUserAction::SetAutomaticChecks(true)),
+            root.path(),
+        )
+        .is_err());
+    assert_eq!((prefs.automatic_update_checks(), prefs.native_update_notifications()), before);
+}
+
+#[test]
 fn settings_lists_about_in_its_navigation() {
     let prefs = Preferences::default();
     let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));

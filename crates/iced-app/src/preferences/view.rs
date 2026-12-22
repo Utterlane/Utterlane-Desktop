@@ -10,7 +10,7 @@ use iced::{
 use std::fmt;
 use utterlane_desktop::retention::RetentionWindow;
 
-pub(super) const SECTIONS: [(Section, &str); 12] = [
+pub(super) const SECTIONS: [(Section, &str); 13] = [
     (Section::General, "General"),
     (Section::Hotkeys, "Hotkeys"),
     (Section::Floating, "Floating controls"),
@@ -21,11 +21,12 @@ pub(super) const SECTIONS: [(Section, &str); 12] = [
     (Section::Audio, "Audio routes"),
     (Section::Engine, "Engine"),
     (Section::Storage, "Storage & privacy"),
+    (Section::Updates, "Updates"),
     (Section::About, "About"),
     (Section::Advanced, "Advanced"),
 ];
 
-type Pane<'a> = Element<'a, Message>;
+pub(crate) type Pane<'a> = Element<'a, Message>;
 pub(crate) const SETTINGS_FOCUS_SCOPE: &str = "settings-focus-scope";
 pub(crate) const SETTINGS_CLOSE_ID: &str = "settings-close";
 pub(crate) const SETTINGS_CONTENT_SCOPE: &str = "settings-content";
@@ -37,14 +38,14 @@ pub(crate) const LIVE_JOIN_MOBILE_TIMESTAMP_ID: &str = "live-join-mobile-timesta
 pub(super) const CORRECTION_HEARD: &str = "correction-heard";
 pub(super) const CORRECTION_WRITTEN: &str = "correction-written";
 
-pub(super) fn heading(label: &str, size: u16) -> Text<'_> {
+pub(crate) fn heading(label: &str, size: u16) -> Text<'_> {
     text(label).size(f32::from(size)).font(Font {
         weight: font::Weight::Semibold,
         ..Font::DEFAULT
     })
 }
 
-pub(super) fn hint<'a>(value: impl Into<std::borrow::Cow<'a, str>>) -> Pane<'a> {
+pub(crate) fn hint<'a>(value: impl Into<std::borrow::Cow<'a, str>>) -> Pane<'a> {
     text(value.into())
         .size(14)
         .style(|theme: &Theme| iced::widget::text::Style {
@@ -85,7 +86,7 @@ fn paper(theme: &Theme) -> container::Style {
         .background(pair(theme, Color::WHITE, color!(0x182438)))
 }
 
-pub(super) fn card<'a>(title: &'a str, content: Column<'a, Message>) -> Pane<'a> {
+pub(crate) fn card<'a>(title: &'a str, content: Column<'a, Message>) -> Pane<'a> {
     container(column![heading(title, 18), content.spacing(9)].spacing(10))
         .width(Fill)
         .padding(15)
@@ -99,7 +100,7 @@ pub(super) fn card<'a>(title: &'a str, content: Column<'a, Message>) -> Pane<'a>
         .into()
 }
 
-pub(super) fn action<'a>(label: &'a str, message: Message, enabled: bool) -> Pane<'a> {
+pub(crate) fn action<'a>(label: &'a str, message: Message, enabled: bool) -> Pane<'a> {
     let id = message.picker_invoker();
     let button = crate::workspace::standard_button_widget(label, crate::workspace::Look::Command, false);
     let action = enabled.then_some(message);
@@ -344,6 +345,7 @@ impl Preferences {
             Section::Engine => self.engine(),
             Section::Advanced => self.advanced(),
             Section::Storage => self.storage(),
+            Section::Updates => self.updates(),
             Section::About => self.about(),
         });
         let content = scrollable(body.padding(if compact { 10 } else { 20 }))
@@ -363,6 +365,10 @@ impl Preferences {
         } else {
             row![nav, pane].height(Fill).into()
         }
+    }
+
+    fn updates(&self) -> Pane<'_> {
+        crate::update_center_view::updates_section(self.update_view())
     }
 
     fn about(&self) -> Pane<'_> {
@@ -1114,6 +1120,7 @@ fn glyph(section: Section) -> iced::widget::Svg<'static> {
             Section::Engine => source!("monitor"),
             Section::Advanced => paths!(r#"<path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2" fill="white"/><circle cx="16" cy="12" r="2" fill="white"/><circle cx="10" cy="18" r="2" fill="white"/>"#),
             Section::Storage => source!("shield"),
+            Section::Updates => paths!(r#"<path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v4h-4"/>"#),
             Section::About => paths!(r#"<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>"#),
         }))
     });

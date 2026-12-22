@@ -8,7 +8,7 @@ mod routes;
 mod storage;
 #[cfg(test)]
 mod tests;
-mod view;
+pub(crate) mod view;
 pub(crate) use view::{
     DIAGNOSTICS_OPEN_ID, LIVE_JOIN_BOUNDARY_SAFE_ID, LIVE_JOIN_MOBILE_TIMESTAMP_ID,
     MODEL_CANCEL_ID, MODEL_CONFIRM_SCOPE, SETTINGS_CLOSE_ID, SETTINGS_CONTENT_SCOPE,
@@ -46,9 +46,10 @@ pub enum Section {
     Vocabulary,
     Audio,
     Engine,
-    Advanced,
     Storage,
+    Updates,
     About,
+    Advanced,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -135,6 +136,7 @@ pub enum Message {
     CancelCorrection,
     SaveCorrection,
     RemoveCorrection(String),
+    Update(crate::update_center::UpdateUserAction),
 }
 
 impl Message {
@@ -183,6 +185,7 @@ pub enum Effect {
     Rebind(Shortcut, Chord),
     PickNotebook,
     PickFolder,
+    Update(crate::update_center::UpdateUserAction),
 }
 
 /// Display metadata and a stable ID from the host's pinned local model catalog or one persisted Hugging Face catalog. The transfer layer resolves the ID; a view never supplies its own URL or destination.
@@ -300,6 +303,7 @@ pub struct Preferences {
     pending_custom_removal: Option<String>,
     notice: String,
     error: Option<String>,
+    update_view: crate::update_center::UpdateView,
 }
 
 impl Preferences {
@@ -386,6 +390,22 @@ impl Preferences {
 
     pub fn hourly_reminders(&self) -> bool {
         self.saved.unwrap_or_default().hourly_reminders
+    }
+
+    pub fn automatic_update_checks(&self) -> bool {
+        self.saved.unwrap_or_default().automatic_update_checks
+    }
+
+    pub fn native_update_notifications(&self) -> bool {
+        self.saved.unwrap_or_default().native_update_notifications
+    }
+
+    pub fn set_update_view(&mut self, view: crate::update_center::UpdateView) {
+        self.update_view = view;
+    }
+
+    pub fn update_view(&self) -> &crate::update_center::UpdateView {
+        &self.update_view
     }
 
     pub fn set_model_catalog(&mut self, catalog: Vec<CatalogEntry>) {
@@ -771,6 +791,7 @@ impl Preferences {
 
     fn apply(&mut self, msg: Message, root: &Path) -> io::Result<Effect> {
         match msg {
+            Message::Update(action) => return self.update_action(action, root),
             Message::Reminder(action) => return self.reminder_action(action, root),
             Message::ReviewDiagnostics => {
                 if self.section == Section::Engine {
@@ -1183,6 +1204,43 @@ impl Preferences {
             }
         }
         Ok(Effect::None)
+    }
+
+    fn update_action(
+        &mut self,
+        action: crate::update_center::UpdateUserAction,
+        root: &Path,
+    ) -> io::Result<Effect> {
+        use crate::update_center::UpdateUserAction;
+        let change: Option<fn(&mut UiSettings, bool)> = match action {
+            UpdateUserAction::SetAutomaticChecks(_) => {
+                Some(|settings, enabled| settings.automatic_update_checks = enabled)
+            }
+            UpdateUserAction::SetNativeNotifications(_) => {
+                Some(|settings, enabled| settings.native_update_notifications = enabled)
+            }
+            _ => None,
+        };
+        let enabled = match action {
+            UpdateUserAction::SetAutomaticChecks(enabled)
+            | UpdateUserAction::SetNativeNotifications(enabled) => Some(enabled),
+            _ => None,
+        };
+        if let (Some(change), Some(enabled)) = (change, enabled) {
+            if self.ui_draft.is_some() {
+                return Err(io::Error::other(
+                    "Retry or revert the unsaved preference before changing update settings.",
+                ));
+            }
+            let mut settings = self.saved.unwrap_or_default();
+            change(&mut settings, enabled);
+            if Some(settings) != self.saved {
+                let warning = settings.save(root, self.saved)?;
+                self.saved = Some(settings);
+                self.report_sync_warning(warning);
+            }
+        }
+        Ok(Effect::Update(action))
     }
 
     fn has_correction_draft(&self) -> bool {

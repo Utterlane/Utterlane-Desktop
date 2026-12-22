@@ -459,6 +459,73 @@ fn settings_storage_is_reachable_by_keyboard() {
 }
 
 #[test]
+fn update_confirmation_contains_focus_cancels_on_escape_and_restores_scope() {
+    use crate::update_center::{UpdateComponent, UpdateConfirmation, UpdateUserAction};
+    use crate::update_center_view::{
+        update_confirmation_dialog, UPDATE_DIALOG_CANCEL_ID, UPDATE_DIALOG_CONFIRM_ID,
+        UPDATE_DIALOG_SCOPE,
+    };
+    use crate::preferences::Message as PreferencesMessage;
+    let window = iced::window::Id::unique();
+    let confirmation = UpdateConfirmation {
+        component: UpdateComponent::App,
+        current_version: "0.50.0".into(),
+        target_version: "0.52.0".into(),
+        download_bytes: Some(12_300_000),
+        effect: "Utterlane will quit, replace its files in the current folder and restart.",
+        migrations: vec![update::DataMigration {
+            id: "settings-v2".into(),
+            summary: "Update settings layout".into(),
+        }],
+        release_url: "https://github.com/Utterlane/Utterlane-Desktop/releases/tag/v0.52.0".into(),
+    };
+    let mut view = Surface::at_size(
+        ordered_dialog(
+            update_confirmation_dialog(&confirmation).map(Message::Preferences),
+            window,
+            true,
+            false,
+        ),
+        Size::new(520., 620.),
+    );
+    view.focus(operation::scope(
+        UPDATE_DIALOG_SCOPE.into(),
+        operation::focusable::focus(UPDATE_DIALOG_CANCEL_ID.into()),
+    ));
+    assert!(matches!(
+        view.press(Named::Enter, false).as_slice(),
+        [Message::Preferences(PreferencesMessage::Update(UpdateUserAction::CancelConfirmation))]
+    ));
+    view.focus(operation::scope(
+        UPDATE_DIALOG_SCOPE.into(),
+        operation::focusable::focus(UPDATE_DIALOG_CONFIRM_ID.into()),
+    ));
+    assert!(matches!(
+        view.press(Named::Enter, false).as_slice(),
+        [Message::Preferences(PreferencesMessage::Update(UpdateUserAction::Confirm))]
+    ));
+    view.focus(crate::workspace::cycle_operation(UPDATE_DIALOG_SCOPE, false));
+    assert!(matches!(
+        view.press(Named::Enter, false).as_slice(),
+        [Message::Preferences(PreferencesMessage::Update(UpdateUserAction::OpenRelease(_)))]
+    ));
+    for _ in 0..3 {
+        view.focus(crate::workspace::cycle_operation(UPDATE_DIALOG_SCOPE, false));
+        assert!(
+            matches!(
+                view.press(Named::Enter, false).as_slice(),
+                [Message::Preferences(PreferencesMessage::Update(_))]
+            ),
+            "focus escaped the confirmation controls"
+        );
+    }
+    assert!(matches!(
+        view.press(Named::Escape, false).as_slice(),
+        [Message::Escape(id, _)] if *id == window
+    ));
+}
+
+#[test]
 fn narrow_settings_model_confirmation_contains_focus_and_starts_on_cancel() {
     use crate::preferences::{self, Section};
     use crate::workspace::cycle_operation;

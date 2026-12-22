@@ -4208,6 +4208,7 @@ impl App {
                     "Capture modes" => Capture,
                     "Floating controls" => Floating,
                     "Storage & privacy" => Storage,
+                    "Updates" => Updates,
                     "About" => About,
                     _ => General,
                 });
@@ -4241,6 +4242,15 @@ impl App {
             }
             Action::GuidePractice(action) => self.workspace.guide.practice(action),
             Action::StatisticsFilter(filters) => self.workspace.statistics_filters = filters,
+            Action::ReviewUpdate => {
+                self.prefs.show(preferences::Section::Updates);
+                return if let Some(id) = self.settings {
+                    window::gain_focus(id)
+                } else {
+                    self.open_settings(None)
+                };
+            }
+            Action::DismissUpdateBanner(_) => {}
         }
         Task::none()
     }
@@ -4852,6 +4862,7 @@ impl App {
                 Ok(preferences::Effect::ClearDesktopReminder) => {
                     if let Some(client) = &self.reminder_client { client.clear_reminders(); }
                 }
+                Ok(preferences::Effect::Update(_)) => {}
                 Ok(preferences::Effect::Request(req)) => {
                     if matches!(&req, Request::SelectEngine(_)) {
                         if self.settings_picker.is_none() && self.model_picker.is_none()

@@ -10,8 +10,9 @@ use std::{
 use update::{
     AppAvailability, AppRelease, AppUpdateContext, Availability, CancelToken, CheckOutcome,
     DataMigration, EngineAvailability, EngineUpdateContext, PendingNotification,
-    PreparedAppUpdate, StagedEngine, UpdateComponent, UpdateError, UpdateProgress, UpdateState,
+    PreparedAppUpdate, StagedEngine, UpdateError, UpdateProgress, UpdateState,
 };
+pub use update::UpdateComponent;
 use utterlane_controller::service::{EngineOperationError, EngineSummary, UpdateReadiness};
 
 const APP_UPDATE_EFFECT: &str =

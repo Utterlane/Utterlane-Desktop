@@ -289,6 +289,65 @@ fn page_head(s: &ViewState, c: Colors) -> Element<'_, Action> {
     }
 }
 
+fn update_banner(
+    version: Option<String>,
+    label: &'static str,
+    component: crate::update_center::UpdateComponent,
+    c: Colors,
+    gap: f32,
+) -> Element<'static, Action> {
+    let Some(version) = version else {
+        return space().height(0).into();
+    };
+    use crate::update_center::UpdateComponent;
+    let (review_id, dismiss_id) = match component {
+        UpdateComponent::App => (
+            crate::update_center_view::UPDATE_BANNER_APP_REVIEW_ID,
+            crate::update_center_view::UPDATE_BANNER_APP_DISMISS_ID,
+        ),
+        UpdateComponent::Engine => (
+            crate::update_center_view::UPDATE_BANNER_ENGINE_REVIEW_ID,
+            crate::update_center_view::UPDATE_BANNER_ENGINE_DISMISS_ID,
+        ),
+    };
+    let review = crate::workspace::named_action_button(
+        review_id,
+        crate::workspace::standard_button_widget("Review update", Look::Command, false),
+        Some(Action::ReviewUpdate),
+    );
+    let dismiss = crate::workspace::named_action_button(
+        dismiss_id,
+        crate::workspace::standard_button_widget("Dismiss", Look::Command, false),
+        Some(Action::DismissUpdateBanner(component)),
+    );
+    let panel = container(row![text(format!("{label} update available: {version}")).size(14), space().width(Fill), review, dismiss].spacing(8).align_y(Center).wrap())
+        .width(Fill)
+        .padding([9, 13])
+        .style(surface(c.tint, c.on_tint, c.outline, 8., 1.));
+    container(panel).padding(Padding::ZERO.bottom(gap)).width(Fill).into()
+}
+
+fn update_banner_slot(s: &ViewState, c: Colors, gap: f32) -> Element<'static, Action> {
+    let app = update_banner(
+        s.update_banners.app_version.clone(),
+        "Utterlane Desktop",
+        crate::update_center::UpdateComponent::App,
+        c,
+        gap,
+    );
+    let engine = update_banner(
+        s.update_banners.engine_version.clone(),
+        "CrispASR engine",
+        crate::update_center::UpdateComponent::Engine,
+        c,
+        gap,
+    );
+    container(Column::from_vec(vec![app, engine]).width(Fill))
+        .id(crate::update_center_view::UPDATE_BANNER_SLOT_ID)
+        .width(Fill)
+        .into()
+}
+
 /// Shrinking document bodies receive a title and scroll viewport. A filling body (e.g. History with its own scrolling list) owns its content heading and receives a finite viewport below the toolbar.
 pub fn shell<'a, M: Clone + 'a>(
     s: &'a ViewState,
@@ -326,11 +385,12 @@ pub fn shell<'a, M: Clone + 'a>(
         let padding = if notice_after_body { Padding::ZERO.top(gap) } else { Padding::ZERO.bottom(gap) };
         container(panel).padding(padding).width(Fill).into()
     };
-    // Keep an explicit zero-height slot for absent notices. Reconciliation must never give a notice the page's widget state or vice versa.
+    // Keep an explicit zero-height slot for absent notices and update banners. Reconciliation must never give a notice the page's widget state or vice versa.
+    let banners = update_banner_slot(s, c, gap).map(map);
     let sections = if notice_after_body {
-        vec![title, body, notice]
+        vec![banners, title, body, notice]
     } else {
-        vec![title, notice, body]
+        vec![banners, title, notice, body]
     };
     let content = Column::from_vec(sections).width(Fill);
     // Keep the viewport, and therefore its scroll position, across live updates.

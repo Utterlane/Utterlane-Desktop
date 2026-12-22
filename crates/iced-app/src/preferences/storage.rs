@@ -43,6 +43,8 @@ pub(super) struct UiSettings {
     pub open_hud_at_launch: bool,
     pub hourly_reminders: bool,
     pub desktop_reminders: bool,
+    pub automatic_update_checks: bool,
+    pub native_update_notifications: bool,
     #[serde(with = "hotkeys")]
     pub bindings: platform_actions::Bindings,
 }
@@ -58,6 +60,8 @@ impl Default for UiSettings {
             open_hud_at_launch: true,
             hourly_reminders: true,
             desktop_reminders: false,
+            automatic_update_checks: true,
+            native_update_notifications: true,
             bindings: platform_actions::Bindings::default(),
         }
     }

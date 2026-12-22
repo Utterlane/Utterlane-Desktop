@@ -129,6 +129,8 @@ pub enum Action {
     GuideBack,
     GuidePractice(guide::PracticeAction),
     StatisticsFilter(statistics::Filters),
+    ReviewUpdate,
+    DismissUpdateBanner(crate::update_center::UpdateComponent),
 }
 
 pub struct ViewState {
@@ -166,6 +168,7 @@ pub struct ViewState {
     /// `None` means the retained-results reader has not supplied a snapshot.
     pub statistics: Option<WritingStatistics>,
     pub statistics_filters: statistics::Filters,
+    pub update_banners: crate::update_center::BannerDisplay,
 }
 
 impl Default for ViewState {
@@ -197,6 +200,7 @@ impl Default for ViewState {
             guide: Guide::default(),
             statistics: None,
             statistics_filters: Default::default(),
+            update_banners: crate::update_center::BannerDisplay::default(),
         }
     }
 }
