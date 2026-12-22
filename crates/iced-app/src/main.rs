@@ -23,4 +23,5 @@ mod model_card;
 mod models;
 mod preferences;
 mod surfaces;
+mod update_startup;
 mod workspace;

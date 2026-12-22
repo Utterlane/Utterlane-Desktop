@@ -852,13 +852,14 @@ mod shutdown_tests {
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let options = launch::Options::parse(std::env::args_os().skip(1))?;
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let options = launch::Options::parse(raw_args.iter().cloned())?;
     if options.help {
         println!("utterlane [--data-dir DIR] [--startup] [--no-tray] [--no-shortcuts]");
         return Ok(());
     }
     local_asr::resident::enable();
-    iced::daemon(move || App::boot(&options), App::update, App::view)
+    iced::daemon(move || App::boot_with_args(&options, raw_args.clone()), App::update, App::view)
         .title(App::title)
         .subscription(App::subscriptions)
         .theme(|app: &App, id| if app.hud == Some(id) { hud::theme(app.dark()) } else { app.theme() })
@@ -1451,6 +1452,8 @@ pub struct App {
     main_size: Size,
     pub reminder: Option<u64>,
     reminder_client: Option<platform_actions::reminders::Client>,
+    launch_args: Vec<std::ffi::OsString>,
+    pending_handshake: Option<PathBuf>,
     pub platform_notice: String,
     pub shortcut_notice: String,
     transfer: Option<Receiver<ModelTransfer>>,
@@ -2028,6 +2031,13 @@ mod home_preview_tests {
 
 impl App {
     fn boot(options: &launch::Options) -> (Self, Task<Message>) {
+        Self::boot_with_args(options, Vec::new())
+    }
+
+    pub(crate) fn boot_with_args(
+        options: &launch::Options,
+        raw_args: Vec<std::ffi::OsString>,
+    ) -> (Self, Task<Message>) {
         let logo = image::load_from_memory_with_format(
             include_bytes!("workspace/assets/utterlane-icon.png"),
             image::ImageFormat::Png,
@@ -2050,15 +2060,35 @@ impl App {
         let mut runtime = None;
         let mut runtime_events = Task::none();
         let mut root = PathBuf::new();
+        let launch_args = crate::update_startup::raw_launch_args(raw_args);
+        let mut pending_handshake = None;
+        let mut startup_notice = None;
+        let mut fatal_preflight = false;
         let result: io::Result<()> = (|| {
-            root = match &options.root {
+            let requested = match &options.root {
                 Some(p) => p.clone(),
                 None => AppData::default_location()?,
             };
+            let data = AppData::open(&requested)?;
+            root = data.root.clone();
+            local_asr::engine::configure_managed_root(Some(&root.join("engines")));
+            let prepared = match crate::update_startup::prepare_startup(
+                &root,
+                utterlane_desktop::PRODUCT_VERSION,
+                &utterlane_desktop::migration::timestamp_now(),
+                |key| std::env::var_os(key),
+            ) {
+                Ok(prepared) => prepared,
+                Err(_) => {
+                    fatal_preflight = true;
+                    return Err(io::Error::other("Pending data migrations failed."));
+                }
+            };
+            pending_handshake = prepared.handshake;
+            startup_notice = prepared.notice;
             let load = preferences::Preferences::load(&root);
             let load_err = load.as_ref().err().map(ToString::to_string);
             prefs = load.unwrap_or_default();
-            let data = AppData::open(&root)?;
             let (service, events) = Runtime::open(data, options)?;
             runtime = Some(service);
             runtime_events = events;
@@ -2067,15 +2097,26 @@ impl App {
             }
             Ok(())
         })();
-        if let Err(err) = result {
+        if fatal_preflight {
+            workspace.notice =
+                "Update failed during data migration. The previous version will be restored.".into();
+        } else if let Err(err) = result {
             workspace.notice = format!("Could not open the local workspace settings: {err}");
+        } else if let Some(notice) = startup_notice {
+            workspace.notice = notice;
         }
-        prefs.set_model_catalog(models::catalog(&root).unwrap_or_default());
+        if !fatal_preflight {
+            prefs.set_model_catalog(models::catalog(&root).unwrap_or_default());
+        }
         let readiness_root = root.clone();
-        let model_readiness = Task::perform(
-            async move { models::ready_ids(&readiness_root).map_err(|error| error.to_string()) },
-            Message::ModelReadiness,
-        );
+        let model_readiness = if fatal_preflight {
+            Task::none()
+        } else {
+            Task::perform(
+                async move { models::ready_ids(&readiness_root).map_err(|error| error.to_string()) },
+                Message::ModelReadiness,
+            )
+        };
         let load_speaker = if runtime.is_some() {
             let dir = root.clone();
             Task::perform(
@@ -2086,6 +2127,16 @@ impl App {
             Task::none()
         };
         let launch_options = options.clone();
+        let mut tasks = vec![
+            open.map(move |_| Message::MainOpened(launch_options.clone())),
+            iced::system::theme().map(Message::Theme),
+            load_speaker,
+            model_readiness,
+            runtime_events,
+        ];
+        if fatal_preflight {
+            tasks.push(iced::exit());
+        }
         (
             Self {
                 runtime,
@@ -2153,6 +2204,8 @@ impl App {
                 main_size: Size::new(1150., 760.),
                 reminder: None,
                 reminder_client: None,
+                launch_args,
+                pending_handshake,
                 platform_notice: String::new(),
                 shortcut_notice: String::new(),
                 transfer: None,
@@ -2171,14 +2224,13 @@ impl App {
                 quit_invoker: None,
                 quitting: false,
             },
-            Task::batch([
-                open.map(move |_| Message::MainOpened(launch_options.clone())),
-                iced::system::theme().map(Message::Theme),
-                load_speaker,
-                model_readiness,
-                runtime_events,
-            ]),
+            Task::batch(tasks),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_runtime(&self) -> bool {
+        self.runtime.is_some()
     }
 
     /// AppKit menu registration needs a running application on its main thread. The first window-open event supplies that boundary on every platform.
@@ -2964,7 +3016,16 @@ impl App {
             self.clear_discard_prompt();
         }
         match event {
-            Update::Ready => self.send(Request::HourlyReminders(self.prefs.hourly_reminders())),
+            Update::Ready => {
+                if let Some(path) = self.pending_handshake.take()
+                    && crate::update_startup::write_handshake(&path).is_err()
+                {
+                    self.workspace.notice =
+                        "Update could not be confirmed at startup. The previous version will be restored.".into();
+                    return iced::exit();
+                }
+                self.send(Request::HourlyReminders(self.prefs.hourly_reminders()));
+            }
             Update::Guide => self.workspace.navigate(Page::Guide),
             Update::OverlapChoices(pairs) => self.overlaps = pairs,
             Update::Options { model, mic, .. } => {
