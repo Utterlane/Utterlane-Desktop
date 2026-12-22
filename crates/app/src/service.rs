@@ -2103,7 +2103,7 @@ impl Service {
         let cancellation = self.recognition.clone();
         self.helpers.push(thread::spawn(move || {
             // Validate the requested file even if missing. A missing unchanged counterpart must not make setup impossible to repair one choice at a time.
-            let engine = paths.engine.clone().or_else(local_asr::bundled_executable)
+            let engine = paths.engine.clone().or_else(local_asr::active_executable)
                 .filter(|path| !matches!(change, SpeechChange::Model) || path.is_file());
             let model = paths.staged_model.as_deref().or(paths.model.as_deref())
                 .filter(|path| !matches!(change, SpeechChange::Engine) || path.is_file());

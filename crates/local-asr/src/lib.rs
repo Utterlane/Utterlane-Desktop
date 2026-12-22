@@ -27,7 +27,12 @@ pub use catalog::{
 };
 pub use cpu::{
     BundledEngine, CpuFeatures, CpuIsaRefusal, CpuTier, bundled_engine, bundled_engine_choice,
-    cpu_isa_refusal, fallback_engines,
+    cpu_isa_refusal, engine_in_root, fallback_engines, fallback_in_root,
+};
+pub use engine::{
+    ActiveEngineStatus, EngineSource, ResolvedEngine, active_engine, active_engine_status,
+    active_executable, configure_managed_root, configured_managed_root, fallback_engines_for,
+    is_packaged_or_managed_executable, resolve_engine,
 };
 pub use gguf::architecture as gguf_architecture;
 pub use speaker::SpeakerSegment;
@@ -373,7 +378,14 @@ impl CrispAsr {
         // engine's guard is the final authority on what this CPU executes, so a
         // refusal from the selected tier continues on the next installed one
         // instead of failing recognition outright.
-        let mut fallbacks = cpu::fallback_engines(&selected).into_iter();
+        let package_executable = std::env::current_exe().ok();
+        let managed_root = engine::configured_managed_root();
+        let mut fallbacks = engine::fallback_engines_for(
+            &selected,
+            package_executable.as_deref(),
+            managed_root.as_deref(),
+        )
+        .into_iter();
         let mut candidate = selected;
         loop {
             let error = match probe_backend(&candidate, &model, &cancellation) {
@@ -383,7 +395,7 @@ impl CrispAsr {
                     // accept --print-progress in the same bounded resolver probe before options
                     // that may reject unknown flags are passed to a real decode.
                     let progress_supported =
-                        bundled_executable().as_deref() == Some(candidate.as_path())
+                        engine::is_packaged_or_managed_executable(&candidate)
                             || supports_print_progress(&candidate, &model, &backend, &cancellation);
                     return Ok(Self {
                         cancellation,

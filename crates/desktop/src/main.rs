@@ -323,17 +323,37 @@ fn run() -> Result<(), Box<dyn Error>> {
         ("discard", [id, confirm]) if confirm == "--confirm" => recording::discard(root, id)?,
         ("engine", []) => {
             // Support and QA entry point: name the engine this exact CPU will
-            // launch, without starting it. `bundled_executable` makes the same
+            // launch, without starting it. Active resolution makes the same
             // decision for real transcription, the resident decoder and speaker
             // labels, so this output is the truth for those paths too.
             let features = local_asr::CpuFeatures::detect();
             println!("CPU instruction sets: {}", describe_features(features));
-            match local_asr::bundled_engine_choice() {
-                Some(choice) => {
-                    println!("Bundled engine: {}", display_path(&choice.executable));
-                    println!("Engine CPU tier: {}", choice.tier.label());
-                }
-                None => println!("Bundled engine: none beside this executable"),
+            let status = local_asr::active_engine_status(None);
+            let source = match &status.source {
+                local_asr::EngineSource::Bundled => "bundled",
+                local_asr::EngineSource::Managed { .. } => "managed",
+                local_asr::EngineSource::External => "external",
+            };
+            println!("Active engine: {source}");
+            println!(
+                "Engine version: {}",
+                status.identity.as_ref().map_or("unknown", |identity| identity.version.as_str())
+            );
+            println!(
+                "Engine ID: {}",
+                status.identity.as_ref().map_or("unknown", |identity| identity.engine_id.as_str())
+            );
+            println!(
+                "Source path: {}",
+                status.root.as_deref().map_or_else(|| "none".into(), display_path)
+            );
+            println!(
+                "Executable: {}",
+                status.executable.as_deref().map_or_else(|| "none".into(), display_path)
+            );
+            match local_asr::active_engine() {
+                Some(choice) => println!("Engine CPU tier: {}", choice.tier.label()),
+                None => println!("Engine CPU tier: none"),
             }
         }
         ("configure", [binary, model]) => {

@@ -122,7 +122,7 @@ impl Drop for ChildControl {
 
 pub fn available() -> bool {
     ADMISSION.is_enabled()
-        && bundled_executable()
+        && crate::engine::active_executable()
             .and_then(|engine| bundle_paths(&engine))
             .is_some()
 }
@@ -205,7 +205,7 @@ struct AdmittedSession {
 impl Lease {
     pub(super) fn for_engine(executable: &Path, backend: &str) -> Option<Self> {
         if !ADMISSION.is_enabled()
-            || bundled_executable().as_deref() != Some(executable)
+            || !crate::engine::is_packaged_or_managed_executable(executable)
         {
             return None;
         }
@@ -402,12 +402,18 @@ fn bundle_paths(engine: &Path) -> Option<(PathBuf, PathBuf)> {
         "macos" => "libcrispasr.dylib",
         _ => return None,
     };
+    let canonical_engine = engine.canonicalize().ok()?;
     let expected = engine.with_file_name(basename);
-    let worker = engine.with_file_name(format!("utterlane-speech-worker{}", std::env::consts::EXE_SUFFIX));
+    let expected_worker = engine.with_file_name(format!("utterlane-speech-worker{}", std::env::consts::EXE_SUFFIX));
+    let worker = expected_worker.canonicalize().ok()?;
     let dll = expected.canonicalize().ok()?;
+    let parent = canonical_engine.parent()?;
     // POSIX shared-library version aliases may resolve within their own bundle. Never look outside it.
-    let library_local = if cfg!(windows) { dll == expected } else { dll.parent() == engine.parent() };
-    (library_local && dll.is_file() && worker.is_file() && worker.canonicalize().ok()? == worker)
+    let library_local = dll.parent() == Some(parent);
+    (library_local
+        && dll.is_file()
+        && worker.is_file()
+        && worker.parent() == Some(parent))
         .then_some((worker, dll))
 }
 

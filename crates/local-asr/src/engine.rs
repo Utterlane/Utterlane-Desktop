@@ -491,3 +491,281 @@ pub fn engine_id_root(engines_root: &Path, directory: &str) -> Result<PathBuf, E
     }
     Ok(target)
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineSource {
+    Bundled,
+    Managed { engine_id: String },
+    External,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedEngine {
+    pub source: EngineSource,
+    pub root: PathBuf,
+    pub executable: PathBuf,
+    pub tier: crate::CpuTier,
+    pub identity: Option<EngineIdentity>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveEngineStatus {
+    pub source: EngineSource,
+    pub identity: Option<EngineIdentity>,
+    pub root: Option<PathBuf>,
+    pub executable: Option<PathBuf>,
+}
+
+static MANAGED_ROOT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+pub fn configure_managed_root(engines_root: Option<&Path>) {
+    *MANAGED_ROOT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = engines_root.map(Path::to_path_buf);
+}
+
+pub fn configured_managed_root() -> Option<PathBuf> {
+    MANAGED_ROOT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+fn read_pointer(engines_root: &Path) -> Result<ActiveEnginePointer, EngineError> {
+    real_directory(engines_root)?;
+    let bytes = read_bounded(&engines_root.join(ACTIVE_POINTER_FILE), 64 * 1024)?;
+    let pointer: ActiveEnginePointer = serde_json::from_slice(&bytes)
+        .map_err(|_| EngineError::Invalid("Malformed active engine pointer.".into()))?;
+    if pointer.schema != 1 {
+        return Err(EngineError::Invalid(
+            "Unsupported active engine pointer schema.".into(),
+        ));
+    }
+    if pointer.engine_id.is_empty()
+        || pointer.directory.is_empty()
+        || pointer.directory != pointer.engine_id
+        || pointer.manifest_digest.len() != 64
+        || !pointer
+            .manifest_digest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(EngineError::Invalid(
+            "Invalid active engine pointer fields.".into(),
+        ));
+    }
+    if let Some(previous) = &pointer.previous_directory {
+        let safe = !previous.is_empty()
+            && previous != "."
+            && previous != ".."
+            && previous.len() <= 255
+            && !previous
+                .chars()
+                .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | ':' | '\0'));
+        if !safe {
+            return Err(EngineError::Invalid(
+                "Invalid previous engine directory.".into(),
+            ));
+        }
+    }
+    Ok(pointer)
+}
+
+fn resolve_managed(
+    engines_root: &Path,
+    features: crate::CpuFeatures,
+) -> Option<(ActiveEnginePointer, EngineIdentity, PathBuf, crate::BundledEngine)> {
+    let pointer = read_pointer(engines_root).ok()?;
+    let root = engine_id_root(engines_root, &pointer.directory).ok()?;
+    let identity = read_identity(&root).ok()?;
+    if identity.engine_id != pointer.engine_id {
+        return None;
+    }
+    if manifest_digest(&root).ok()? != pointer.manifest_digest {
+        return None;
+    }
+    let engine = crate::cpu::engine_in_root(&root, features)?;
+    Some((pointer, identity, root, engine))
+}
+
+pub fn resolve_engine(
+    package_executable: &Path,
+    explicit: Option<&Path>,
+    managed_engines_root: Option<&Path>,
+    features: crate::CpuFeatures,
+) -> Option<ResolvedEngine> {
+    if let Some(path) = explicit {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        if is_link_or_reparse(&metadata) || !metadata.is_file() {
+            return None;
+        }
+        let root = path.parent()?.to_path_buf();
+        return Some(ResolvedEngine {
+            source: EngineSource::External,
+            root,
+            executable: path.to_path_buf(),
+            tier: crate::CpuTier::Baseline,
+            identity: None,
+        });
+    }
+    if let Some(engines_root) = managed_engines_root
+        && let Some((pointer, identity, root, engine)) = resolve_managed(engines_root, features)
+    {
+        return Some(ResolvedEngine {
+            source: EngineSource::Managed {
+                engine_id: pointer.engine_id,
+            },
+            root,
+            executable: engine.executable,
+            tier: engine.tier,
+            identity: Some(identity),
+        });
+    }
+    let package_root = package_executable.parent()?;
+    let engine = crate::cpu::engine_in_root(package_root, features)?;
+    let identity = read_identity(package_root).ok();
+    Some(ResolvedEngine {
+        source: EngineSource::Bundled,
+        root: package_root.to_path_buf(),
+        executable: engine.executable,
+        tier: engine.tier,
+        identity,
+    })
+}
+
+pub fn active_engine() -> Option<ResolvedEngine> {
+    let package = std::env::current_exe().ok()?;
+    let managed = configured_managed_root();
+    resolve_engine(
+        &package,
+        None,
+        managed.as_deref(),
+        crate::CpuFeatures::detect(),
+    )
+}
+
+pub fn active_executable() -> Option<PathBuf> {
+    active_engine().map(|engine| engine.executable)
+}
+
+pub fn active_engine_status(explicit: Option<&Path>) -> ActiveEngineStatus {
+    if let Some(path) = explicit {
+        return ActiveEngineStatus {
+            source: EngineSource::External,
+            identity: None,
+            root: path.parent().map(Path::to_path_buf),
+            executable: Some(path.to_path_buf()),
+        };
+    }
+    let package = std::env::current_exe().ok();
+    let package_root = package
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    let managed = configured_managed_root();
+    if let Some(package) = package.as_deref()
+        && let Some(resolved) = resolve_engine(
+            package,
+            None,
+            managed.as_deref(),
+            crate::CpuFeatures::detect(),
+        )
+    {
+        if matches!(resolved.source, EngineSource::Managed { .. }) {
+            return ActiveEngineStatus {
+                source: resolved.source,
+                identity: resolved.identity,
+                root: Some(resolved.root),
+                executable: Some(resolved.executable),
+            };
+        }
+        return ActiveEngineStatus {
+            source: EngineSource::Bundled,
+            identity: resolved.identity,
+            root: Some(resolved.root),
+            executable: Some(resolved.executable),
+        };
+    }
+    let identity = package_root
+        .as_deref()
+        .and_then(|root| read_identity(root).ok());
+    ActiveEngineStatus {
+        source: EngineSource::Bundled,
+        identity,
+        root: package_root,
+        executable: None,
+    }
+}
+
+pub fn fallback_engines_for(
+    failed: &Path,
+    package_executable: Option<&Path>,
+    managed_engines_root: Option<&Path>,
+) -> Vec<crate::BundledEngine> {
+    let Ok(failed_canon) = failed.canonicalize() else {
+        return Vec::new();
+    };
+    let mut chain = Vec::new();
+    let mut inside_managed = false;
+    if let Some(engines) = managed_engines_root
+        && let Ok(engines_canon) = engines.canonicalize()
+        && let Ok(relative) = failed_canon.strip_prefix(&engines_canon)
+        && let Some(first) = relative.components().next()
+        && let std::path::Component::Normal(name) = first
+    {
+        let managed_root = engines.join(name);
+        chain = crate::cpu::fallback_in_root(&managed_root, &failed_canon);
+        inside_managed = true;
+    }
+    if let Some(package) = package_executable {
+        let package_root = package.parent();
+        if inside_managed {
+            if let Some(root) = package_root {
+                let features = crate::CpuFeatures::detect();
+                for tier in crate::CpuTier::PREFERENCE {
+                    if !features.supports(tier) {
+                        continue;
+                    }
+                    if let Some(engine) = crate::cpu::engine_tier_in_root(root, tier) {
+                        chain.push(engine);
+                    }
+                }
+            }
+        } else if let Some(root) = package_root
+            && let Ok(canon_root) = root.canonicalize()
+            && failed_canon.starts_with(&canon_root)
+        {
+            chain = crate::cpu::fallback_in_root(root, &failed_canon);
+        }
+    }
+    chain
+}
+
+pub fn is_packaged_or_managed_executable(path: &Path) -> bool {
+    let Ok(canonical) = path.canonicalize() else {
+        return false;
+    };
+    if !canonical.is_file() {
+        return false;
+    }
+    let expected_name = format!("crispasr{}", std::env::consts::EXE_SUFFIX);
+    if canonical.file_name().and_then(|name| name.to_str()) != Some(expected_name.as_str()) {
+        return false;
+    }
+    let Some(parent) = canonical.parent() else {
+        return false;
+    };
+    if parent.file_name().and_then(|name| name.to_str()) == Some("crispasr") {
+        return parent.parent().is_some();
+    }
+    let is_tier = matches!(
+        parent.file_name().and_then(|name| name.to_str()),
+        Some("avx2" | "avx512")
+    );
+    is_tier
+        && parent
+            .parent()
+            .and_then(|root| root.file_name())
+            .and_then(|name| name.to_str())
+            == Some("crispasr")
+}

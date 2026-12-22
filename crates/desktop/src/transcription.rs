@@ -2553,7 +2553,7 @@ impl JobStore {
         if manifest.source.is_import()
             && let Some(timing) = retention::read_import_timing(&self.root, id, unix_now()?)?
         {
-            if local_asr::speaker_stream::bundled_speaker_stream().is_none() {
+            if local_asr::speaker_stream::active_speaker_stream().is_none() {
                 return Err(invalid("The streaming speaker worker is required for this import's verified word clock."));
             }
             let label = |original: &ImportReference| timing.label(original, &plain.raw, speaker_model, &self.cancellation);

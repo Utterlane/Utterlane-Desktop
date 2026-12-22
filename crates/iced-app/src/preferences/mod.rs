@@ -306,7 +306,7 @@ impl Preferences {
     pub fn load(root: &Path) -> io::Result<Self> {
         Ok(Self {
             saved: UiSettings::read(root)?,
-            bundled_engine: local_asr::bundled_executable().is_some(),
+            bundled_engine: local_asr::active_executable().is_some(),
             bundled_resident: local_asr::resident::available(),
             ..Self::default()
         })

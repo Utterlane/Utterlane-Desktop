@@ -1,4 +1,4 @@
-use crate::{Cancellation, OwnedChild, bundled_executable, command};
+use crate::{Cancellation, OwnedChild, command};
 use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -12,14 +12,21 @@ pub const SPEAKER_CHANNELS: usize = 8;
 pub const MAX_SPEAKER_PUSH: usize = 192_000;
 type Probability = [f32; SPEAKER_CHANNELS];
 
-/// This companion is discovered in the app's own bundle, just like the resident speech worker.
-pub fn bundled_speaker_stream() -> Option<PathBuf> {
-    let path = bundled_executable()?.with_file_name(if cfg!(windows) {
+/// This companion is discovered beside the active engine, matching the resident speech worker.
+pub fn active_speaker_stream() -> Option<PathBuf> {
+    let executable = crate::engine::active_executable()?;
+    let path = executable.with_file_name(if cfg!(windows) {
         "utterlane-speaker-stream.exe"
     } else {
         "utterlane-speaker-stream"
     });
-    (path.is_file() && path.canonicalize().ok()? == path).then_some(path)
+    let canonical_exe = executable.canonicalize().ok()?;
+    let canonical_path = path.canonicalize().ok()?;
+    (canonical_path.is_file() && canonical_path.parent() == canonical_exe.parent()).then_some(path)
+}
+
+pub fn bundled_speaker_stream() -> Option<PathBuf> {
+    active_speaker_stream()
 }
 
 pub struct SpeakerStream {

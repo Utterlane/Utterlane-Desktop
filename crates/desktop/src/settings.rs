@@ -193,7 +193,7 @@ impl Settings {
     }
 
     pub fn speech_engine(&self) -> Option<PathBuf> {
-        self.engine.clone().or_else(local_asr::bundled_executable)
+        self.engine.clone().or_else(local_asr::active_executable)
     }
 
     /// The CLI recorder and Notes command create a durable recovery journal. Respect the legacy opt-out before opening a device or creating a pending speech job.
