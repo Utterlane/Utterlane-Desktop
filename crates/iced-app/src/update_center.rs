@@ -242,11 +242,14 @@ pub struct UpdateCenter {
     notice: Option<String>,
     check_id: u64,
     request_id: u64,
-    /// Version whose staging attempt failed backend eligibility, so the card
-    /// stays on the View release fallback until a fresh check re-evaluates it.
-    ineligible_app: Option<(String, update::BackendFallback)>,
+    /// Cached installation/backend eligibility for the release version in
+    /// `availability`. It is computed at construction and on release or
+    /// eligibility transitions, never during `view()` projection.
+    app_eligibility: Option<(String, Result<(), update::BackendFallback>)>,
     #[cfg(test)]
     app_eligibility_override: Option<Result<(), update::BackendFallback>>,
+    #[cfg(test)]
+    app_eligibility_probe_count: usize,
 }
 
 fn bounded(message: &str, max: usize) -> String {
@@ -270,7 +273,7 @@ impl UpdateCenter {
         launch: AppLaunchInfo,
     ) -> Self {
         let state = UpdateState::load(&root);
-        Self {
+        let mut center = Self {
             root,
             state,
             version: installed_version,
@@ -284,10 +287,14 @@ impl UpdateCenter {
             notice: None,
             check_id: 0,
             request_id: 0,
-            ineligible_app: None,
+            app_eligibility: None,
             #[cfg(test)]
             app_eligibility_override: None,
-        }
+            #[cfg(test)]
+            app_eligibility_probe_count: 0,
+        };
+        center.refresh_app_eligibility();
+        center
     }
 
     fn availability(&self) -> Availability {
@@ -314,31 +321,38 @@ impl UpdateCenter {
         })
     }
 
-    /// Probe the same installation/backend selection the staging worker uses so
-    /// the projected card never promises an in-place update that will be refused.
-    fn app_update_eligibility(&self, availability: &Availability) -> Result<(), update::BackendFallback> {
-        let AppAvailability::Available {
-            version,
-            release_url,
-            ..
-        } = &availability.app
-        else {
-            return Ok(());
+    /// Compute eligibility outside the render path for the current release
+    /// state. Callers invoke this at startup, after checks, and on other
+    /// relevant installation or release transitions.
+    fn refresh_app_eligibility(&mut self) {
+        let availability = self.availability();
+        self.app_eligibility = match &availability.app {
+            AppAvailability::Available {
+                version,
+                release_url,
+                ..
+            } => {
+                let result = self.compute_app_eligibility(version, release_url);
+                Some((version.clone(), result))
+            }
+            _ => None,
         };
-        if self
-            .ineligible_app
-            .as_ref()
-            .is_some_and(|(failed_version, _)| failed_version == version)
-        {
-            return Err(self
-                .ineligible_app
-                .as_ref()
-                .map(|(_, reason)| reason.clone())
-                .unwrap_or(update::BackendFallback::UnsupportedLayout));
-        }
+    }
+
+    /// Probe the same installation/backend selection the staging worker uses
+    /// so the projected card never promises an in-place update that will be
+    /// refused. Tests substitute the probe result and count probe invocations.
+    fn compute_app_eligibility(
+        &mut self,
+        version: &str,
+        release_url: &str,
+    ) -> Result<(), update::BackendFallback> {
         #[cfg(test)]
-        if let Some(result) = &self.app_eligibility_override {
-            return result.clone();
+        {
+            self.app_eligibility_probe_count += 1;
+            if let Some(result) = &self.app_eligibility_override {
+                return result.clone();
+            }
         }
         let Some(manifest) = self
             .state
@@ -348,7 +362,8 @@ impl UpdateCenter {
         else {
             return Err(update::BackendFallback::UnsupportedLayout);
         };
-        let Some(context) = self.app_update_context(version, release_url.clone(), manifest) else {
+        let Some(context) = self.app_update_context(version, release_url.to_owned(), manifest)
+        else {
             return Err(update::BackendFallback::UnsupportedLayout);
         };
         let installation = update::detect_installation(&context.current_exe, &context.platform);
@@ -357,6 +372,27 @@ impl UpdateCenter {
             update::BackendChoice::Backend(_) => Ok(()),
             update::BackendChoice::Fallback(reason) => Err(reason),
         }
+    }
+
+    /// Read the cached eligibility for the currently projected release state.
+    /// This never touches the filesystem.
+    fn app_update_eligibility(&self, availability: &Availability) -> Result<(), update::BackendFallback> {
+        let AppAvailability::Available { version, .. } = &availability.app else {
+            return Ok(());
+        };
+        match &self.app_eligibility {
+            Some((cached_version, result)) if cached_version == version => result.clone(),
+            _ => Err(update::BackendFallback::UnsupportedLayout),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_app_eligibility_for_test(
+        &mut self,
+        result: Result<(), update::BackendFallback>,
+    ) {
+        self.app_eligibility_override = Some(result);
+        self.refresh_app_eligibility();
     }
 
     fn persist(&self) {
@@ -489,9 +525,9 @@ impl UpdateCenter {
             _ => None,
         };
         self.state.apply_check(&outcome, &self.version, &self.engine);
-        // A fresh check re-evaluates the current installation instead of
-        // preserving an older staging refusal.
-        self.ineligible_app = None;
+        // A fresh check re-evaluates the current installation and release
+        // state instead of preserving an older staging refusal.
+        self.refresh_app_eligibility();
         if let Some(message) = failed_message {
             if request.manual {
                 self.notice = Some(message);
@@ -695,7 +731,7 @@ impl UpdateCenter {
                     return Vec::new();
                 }
                 if let Err(reason) = self.app_update_eligibility(&availability) {
-                    self.ineligible_app = Some((version, reason.clone()));
+                    self.app_eligibility = Some((version, Err(reason.clone())));
                     self.notice = Some(bounded(&reason.message(), 160));
                     return Vec::new();
                 }
@@ -894,7 +930,7 @@ impl UpdateCenter {
                             .map(|latest| latest.version.clone())
                     })
                     .unwrap_or_default();
-                self.ineligible_app = Some((version, reason));
+                self.app_eligibility = Some((version, Err(reason)));
                 self.operation = Operation::Idle;
                 self.notice = Some(message);
                 Vec::new()
@@ -2086,6 +2122,128 @@ mod tests {
             .handle(UpdateUserAction::RequestUpdate(UpdateComponent::App), 1101)
             .is_empty());
         assert!(read_only.view().confirmation.is_none());
+    }
+
+    #[test]
+    fn repeated_views_use_cached_eligibility_and_refresh_on_release_or_error_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut center = center_with(dir.path(), bundled("engine-old", "CrispASR 1.0"), true, true);
+        center.app_eligibility_override = Some(Ok(()));
+        assert_eq!(center.app_eligibility_probe_count, 0);
+
+        let request = center.begin_check(true, 1000).unwrap();
+        center.finish_check(request, check_outcome(), 1000);
+        assert_eq!(center.app_eligibility_probe_count, 1);
+
+        // Repeated view/sync projections must read the cache without probing.
+        for _ in 0..8 {
+            let view = center.view();
+            assert_eq!(
+                view.app_status,
+                CardStatus::UpdateAvailable {
+                    version: "0.52.0".into(),
+                    installable: true,
+                }
+            );
+            assert_eq!(view.app_action, UpdateAction::Update);
+            let _ = section_words(&view);
+            center.set_readiness(idle());
+            center.set_preferences(true, true, 1000);
+            center.set_engine_status(bundled("engine-old", "CrispASR 1.0"));
+        }
+        assert_eq!(
+            center.app_eligibility_probe_count, 1,
+            "render/sync projection must not invoke the eligibility probe"
+        );
+
+        // A changed release state refreshes the cached eligibility once.
+        center.app_eligibility_override = Some(Err(update::BackendFallback::ReadOnlyInstall));
+        let request = center.begin_check(true, 1001).unwrap();
+        center.finish_check(
+            request,
+            updated_outcome("0.53.0", Some(manifest("0.53.0", vec![], vec![])), 1001),
+            1001,
+        );
+        assert_eq!(center.app_eligibility_probe_count, 2);
+        for _ in 0..8 {
+            let view = center.view();
+            assert_eq!(
+                view.app_status,
+                CardStatus::CheckOnly {
+                    version: "0.53.0".into(),
+                }
+            );
+            assert_eq!(
+                view.app_action,
+                UpdateAction::ViewRelease {
+                    url: update::canonical_release_url("0.53.0"),
+                }
+            );
+            let _ = section_words(&view);
+        }
+        assert_eq!(center.app_eligibility_probe_count, 2);
+
+        // Recovery on a later release refreshes the cache again.
+        center.app_eligibility_override = Some(Ok(()));
+        let request = center.begin_check(true, 1002).unwrap();
+        center.finish_check(
+            request,
+            updated_outcome("0.54.0", Some(manifest("0.54.0", vec![], vec![])), 1002),
+            1002,
+        );
+        assert_eq!(center.app_eligibility_probe_count, 3);
+        assert_eq!(
+            center.view().app_status,
+            CardStatus::UpdateAvailable {
+                version: "0.54.0".into(),
+                installable: true,
+            }
+        );
+
+        // A staging Ineligible transition caches the reported fallback without
+        // re-running the probe, and the next check re-evaluates it.
+        center.handle(UpdateUserAction::RequestUpdate(UpdateComponent::App), 1003);
+        assert!(center.view().confirmation.is_some());
+        let _ = center.handle(UpdateUserAction::Confirm, 1004);
+        let effects = center.finish_app_staging(
+            Err(UpdateError::Ineligible(update::BackendFallback::ReadOnlyInstall)),
+            idle(),
+        );
+        assert!(effects.is_empty());
+        assert_eq!(center.app_eligibility_probe_count, 3);
+        let view = center.view();
+        assert_eq!(
+            view.app_status,
+            CardStatus::CheckOnly {
+                version: "0.54.0".into(),
+            }
+        );
+        assert_eq!(
+            view.app_action,
+            UpdateAction::ViewRelease {
+                url: update::canonical_release_url("0.54.0"),
+            }
+        );
+        for _ in 0..4 {
+            let _ = center.view();
+        }
+        assert_eq!(center.app_eligibility_probe_count, 3);
+
+        center.app_eligibility_override = Some(Ok(()));
+        let request = center.begin_check(true, 1005).unwrap();
+        center.finish_check(
+            request,
+            updated_outcome("0.55.0", Some(manifest("0.55.0", vec![], vec![])), 1005),
+            1005,
+        );
+        assert_eq!(center.app_eligibility_probe_count, 4);
+        assert_eq!(
+            center.view().app_status,
+            CardStatus::UpdateAvailable {
+                version: "0.55.0".into(),
+                installable: true,
+            }
+        );
     }
 
     #[test]
