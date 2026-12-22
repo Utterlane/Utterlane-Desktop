@@ -458,12 +458,10 @@ impl AppUpdateBackend for PortableBackend {
 
     fn activate(
         &self,
-        _prepared: &PreparedAppUpdate,
-        _context: &AppUpdateContext,
+        prepared: &PreparedAppUpdate,
+        context: &AppUpdateContext,
     ) -> Result<(), UpdateError> {
-        Err(UpdateError::Helper(
-            "Portable activation requires the updater helper.".into(),
-        ))
+        crate::helper::launch_portable_activate(prepared, context, self.spawner.as_ref())
     }
 }
 

@@ -5,6 +5,7 @@ pub mod cancel;
 pub mod client;
 pub mod engine_update;
 pub mod error;
+pub mod helper;
 pub mod model;
 pub mod portable;
 pub mod state;
@@ -35,6 +36,11 @@ pub use state::{
     Banners, CHECK_INTERVAL_SECS, CheckOutcome, LastCheckResult, PendingNotification,
     STARTUP_CHECK_DELAY_SECS, StoredCheckOutcome, StoredLatest, UpdateComponent, UpdateState,
     run_check,
+};
+pub use helper::{
+    ENV_UPDATE_HANDSHAKE, ENV_UPDATE_RESULT, HelperLaunchSpec, UpdateResultOutcome,
+    UpdateResultReason, UpdateResultRecord, backup_root_for, handshake_path, launch_helper,
+    result_record_path, take_result_record,
 };
 pub use storage::ensure_free_space;
 pub use portable::{
