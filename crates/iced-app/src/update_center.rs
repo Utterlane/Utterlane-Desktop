@@ -242,6 +242,11 @@ pub struct UpdateCenter {
     notice: Option<String>,
     check_id: u64,
     request_id: u64,
+    /// Version whose staging attempt failed backend eligibility, so the card
+    /// stays on the View release fallback until a fresh check re-evaluates it.
+    ineligible_app: Option<(String, update::BackendFallback)>,
+    #[cfg(test)]
+    app_eligibility_override: Option<Result<(), update::BackendFallback>>,
 }
 
 fn bounded(message: &str, max: usize) -> String {
@@ -279,11 +284,79 @@ impl UpdateCenter {
             notice: None,
             check_id: 0,
             request_id: 0,
+            ineligible_app: None,
+            #[cfg(test)]
+            app_eligibility_override: None,
         }
     }
 
     fn availability(&self) -> Availability {
         update::compute_availability(self.state.latest.as_ref(), &self.version, &self.engine)
+    }
+
+    fn app_update_context(
+        &self,
+        version: &str,
+        release_url: String,
+        manifest: update::UpdateManifest,
+    ) -> Option<AppUpdateContext> {
+        let target_version = Version::parse(version).ok()?;
+        Some(AppUpdateContext {
+            app_data: self.root.clone(),
+            current_exe: self.launch.current_exe.clone(),
+            launch_args: self.launch.launch_args.clone(),
+            parent_pid: self.launch.parent_pid,
+            installed_version: self.version.clone(),
+            target_version,
+            platform: local_asr::engine::current_platform().to_owned(),
+            release_url,
+            manifest,
+        })
+    }
+
+    /// Probe the same installation/backend selection the staging worker uses so
+    /// the projected card never promises an in-place update that will be refused.
+    fn app_update_eligibility(&self, availability: &Availability) -> Result<(), update::BackendFallback> {
+        let AppAvailability::Available {
+            version,
+            release_url,
+            ..
+        } = &availability.app
+        else {
+            return Ok(());
+        };
+        if self
+            .ineligible_app
+            .as_ref()
+            .is_some_and(|(failed_version, _)| failed_version == version)
+        {
+            return Err(self
+                .ineligible_app
+                .as_ref()
+                .map(|(_, reason)| reason.clone())
+                .unwrap_or(update::BackendFallback::UnsupportedLayout));
+        }
+        #[cfg(test)]
+        if let Some(result) = &self.app_eligibility_override {
+            return result.clone();
+        }
+        let Some(manifest) = self
+            .state
+            .latest
+            .as_ref()
+            .and_then(|latest| latest.manifest.clone())
+        else {
+            return Err(update::BackendFallback::UnsupportedLayout);
+        };
+        let Some(context) = self.app_update_context(version, release_url.clone(), manifest) else {
+            return Err(update::BackendFallback::UnsupportedLayout);
+        };
+        let installation = update::detect_installation(&context.current_exe, &context.platform);
+        let backend = update::PortableBackend::system();
+        match update::select_app_backend(&backend, &[], &installation, &context) {
+            update::BackendChoice::Backend(_) => Ok(()),
+            update::BackendChoice::Fallback(reason) => Err(reason),
+        }
     }
 
     fn persist(&self) {
@@ -416,6 +489,9 @@ impl UpdateCenter {
             _ => None,
         };
         self.state.apply_check(&outcome, &self.version, &self.engine);
+        // A fresh check re-evaluates the current installation instead of
+        // preserving an older staging refusal.
+        self.ineligible_app = None;
         if let Some(message) = failed_message {
             if request.manual {
                 self.notice = Some(message);
@@ -455,6 +531,9 @@ impl UpdateCenter {
                 let availability = self.availability();
                 match component {
                     UpdateComponent::App => {
+                        if self.app_update_eligibility(&availability).is_err() {
+                            return Vec::new();
+                        }
                         if let AppAvailability::Available {
                             version,
                             release_url,
@@ -545,16 +624,16 @@ impl UpdateCenter {
                 let Some(latest) = self.state.latest.as_ref() else {
                     return Vec::new();
                 };
-                if latest.release_url != url || update::canonical_release_url(&latest.version) != url
-                {
+                let candidate_version = latest.version.clone();
+                if update::canonical_release_url(&candidate_version) != url {
                     return Vec::new();
                 }
                 let availability = self.availability();
                 let matches_app = matches!(
                     &availability.app,
-                    AppAvailability::Available { release_url, .. }
-                        | AppAvailability::CheckOnly { release_url, .. }
-                        if release_url == &url
+                    AppAvailability::Available { version, .. }
+                        | AppAvailability::CheckOnly { version, .. }
+                        if version == &candidate_version
                 );
                 let matches_engine = matches!(
                     &availability.engine,
@@ -604,13 +683,20 @@ impl UpdateCenter {
                     version,
                     release_url,
                     package,
-                } = availability.app
+                } = &availability.app
                 else {
                     self.notice = Some("The update is no longer available.".into());
                     return Vec::new();
                 };
+                let (version, release_url, package) =
+                    (version.clone(), release_url.clone(), package.clone());
                 if version != confirmation.target_version {
                     self.notice = Some("The available update changed. Review it again.".into());
+                    return Vec::new();
+                }
+                if let Err(reason) = self.app_update_eligibility(&availability) {
+                    self.ineligible_app = Some((version, reason.clone()));
+                    self.notice = Some(bounded(&reason.message(), 160));
                     return Vec::new();
                 }
                 let Some(manifest) = self
@@ -622,20 +708,11 @@ impl UpdateCenter {
                     self.notice = Some("The update metadata is no longer available.".into());
                     return Vec::new();
                 };
-                let Ok(target_version) = Version::parse(&version) else {
+                let Some(context) =
+                    self.app_update_context(&version, release_url, manifest)
+                else {
                     self.notice = Some("The update version is invalid.".into());
                     return Vec::new();
-                };
-                let context = AppUpdateContext {
-                    app_data: self.root.clone(),
-                    current_exe: self.launch.current_exe.clone(),
-                    launch_args: self.launch.launch_args.clone(),
-                    parent_pid: self.launch.parent_pid,
-                    installed_version: self.version.clone(),
-                    target_version,
-                    platform: local_asr::engine::current_platform().to_owned(),
-                    release_url,
-                    manifest,
                 };
                 let total = package.bytes;
                 self.operation = Operation::Downloading {
@@ -804,6 +881,24 @@ impl UpdateCenter {
                 self.notice = None;
                 Vec::new()
             }
+            Err(UpdateError::Ineligible(reason)) => {
+                let message = bounded(&reason.message(), 160);
+                let version = self
+                    .availability()
+                    .app_version()
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        self.state
+                            .latest
+                            .as_ref()
+                            .map(|latest| latest.version.clone())
+                    })
+                    .unwrap_or_default();
+                self.ineligible_app = Some((version, reason));
+                self.operation = Operation::Idle;
+                self.notice = Some(message);
+                Vec::new()
+            }
             Err(error) => {
                 let message = bounded(&error.user_message(), 160);
                 self.operation = Operation::Failed {
@@ -968,10 +1063,34 @@ impl UpdateCenter {
                 failed: None,
             },
         };
+        let app_eligible = match &availability.app {
+            AppAvailability::Available { .. } => {
+                if matches!(
+                    self.operation,
+                    Operation::Downloading { component: UpdateComponent::App, .. }
+                        | Operation::Verifying(UpdateComponent::App)
+                        | Operation::Extracting(UpdateComponent::App)
+                        | Operation::UpdateReady { .. }
+                        | Operation::ApplyingApp { .. }
+                ) {
+                    // The staging worker already admitted this install; live
+                    // progress and failure transitions retain their own state.
+                    true
+                } else {
+                    self.app_update_eligibility(&availability).is_ok()
+                }
+            }
+            _ => false,
+        };
         let mut app_status = match &availability.app {
-            AppAvailability::Available { version, .. } => CardStatus::UpdateAvailable {
+            AppAvailability::Available { version, .. } if app_eligible => {
+                CardStatus::UpdateAvailable {
+                    version: version.clone(),
+                    installable: true,
+                }
+            }
+            AppAvailability::Available { version, .. } => CardStatus::CheckOnly {
                 version: version.clone(),
-                installable: true,
             },
             AppAvailability::CheckOnly { version, .. } => CardStatus::CheckOnly {
                 version: version.clone(),
@@ -990,9 +1109,10 @@ impl UpdateCenter {
         };
         let external = matches!(self.engine.source, EngineSource::External);
         let app_base = match &availability.app {
-            AppAvailability::Available { .. } => UpdateAction::Update,
-            AppAvailability::CheckOnly { release_url, .. } => UpdateAction::ViewRelease {
-                url: release_url.clone(),
+            AppAvailability::Available { .. } if app_eligible => UpdateAction::Update,
+            AppAvailability::Available { version, .. }
+            | AppAvailability::CheckOnly { version, .. } => UpdateAction::ViewRelease {
+                url: update::canonical_release_url(version),
             },
             AppAvailability::None => UpdateAction::None,
         };
@@ -1068,7 +1188,11 @@ impl UpdateCenter {
                 engine_status = CardStatus::Applying;
             }
             Operation::Failed { component, message } => match component {
-                UpdateComponent::App => app_status = CardStatus::Failed(message.clone()),
+                UpdateComponent::App => {
+                    if app_eligible {
+                        app_status = CardStatus::Failed(message.clone());
+                    }
+                }
                 UpdateComponent::Engine => engine_status = CardStatus::Failed(message.clone()),
             },
             Operation::Idle => {}
@@ -1104,8 +1228,10 @@ impl UpdateCenter {
                 .flatten(),
         };
         let app_release_url = match &availability.app {
-            AppAvailability::Available { release_url, .. }
-            | AppAvailability::CheckOnly { release_url, .. } => Some(release_url.clone()),
+            AppAvailability::Available { version, .. }
+            | AppAvailability::CheckOnly { version, .. } => {
+                Some(update::canonical_release_url(version))
+            }
             AppAvailability::None => None,
         };
         let engine_release_url = match &availability.engine {
@@ -1275,7 +1401,7 @@ mod tests {
         automatic: bool,
         native: bool,
     ) -> UpdateCenter {
-        UpdateCenter::new(
+        let mut center = UpdateCenter::new(
             root.to_path_buf(),
             Version::new(0, 50, 0),
             status,
@@ -1288,7 +1414,62 @@ mod tests {
                 parent_pid: 4242,
                 model: None,
             },
+        );
+        // Unit fixtures are not real installations. Eligibility tests clear this seam
+        // or exercise detect_installation directly against a portable fixture.
+        center.app_eligibility_override = Some(Ok(()));
+        center
+    }
+
+    fn section_words(view: &UpdateView) -> Vec<String> {
+        crate::surfaces::surface_words(
+            crate::update_center_view::updates_section(view)
+                .map(crate::app::Message::Preferences),
         )
+    }
+
+    fn check_outcome() -> CheckOutcome {
+        updated_outcome(
+            "0.52.0",
+            Some(manifest(
+                "0.52.0",
+                vec![DataMigration {
+                    id: "settings-v2".into(),
+                    summary: "Update settings layout".into(),
+                }],
+                Vec::new(),
+            )),
+            1000,
+        )
+    }
+
+    fn portable_install_fixture() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = current_platform();
+        let install = dir.path().join("install");
+        fs::create_dir_all(&install).unwrap();
+        let exe = match platform {
+            "windows-x64" => install.join("utterlane.exe"),
+            "linux-x64" => install.join("utterlane"),
+            _ => install.join("Utterlane.app/Contents/MacOS/utterlane"),
+        };
+        if let Some(parent) = exe.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&exe, b"exe").unwrap();
+        let helper = match platform {
+            "windows-x64" => install.join("utterlane-updater.exe"),
+            "linux-x64" => install.join("utterlane-updater"),
+            _ => install.join("Utterlane.app/Contents/MacOS/utterlane-updater"),
+        };
+        fs::write(&helper, b"helper").unwrap();
+        let engine_json = match platform {
+            "windows-x64" | "linux-x64" => install.join("engine.json"),
+            _ => install.join("Utterlane.app/Contents/MacOS/engine.json"),
+        };
+        fs::write(&engine_json, b"{}").unwrap();
+        fs::write(install.join("manifest.json"), b"{}").unwrap();
+        (dir, exe)
     }
 
     fn center_with_release(
@@ -1831,30 +2012,198 @@ mod tests {
     }
 
     #[test]
+    fn ineligible_development_and_read_only_installs_project_view_release_with_canonical_url() {
+        let dir = tempfile::tempdir().unwrap();
+        // Development path: detect_installation identifies the target/debug layout
+        // without needing a filesystem fixture, and PortableBackend rejects it.
+        let mut development = center_with(dir.path(), bundled("engine-old", "CrispASR 1.0"), true, true);
+        development.app_eligibility_override = None;
+        development.launch.current_exe = std::env::temp_dir()
+            .join("UtterlaneRepo/target/debug/utterlane.exe");
+        let request = development.begin_check(true, 1000).unwrap();
+        development.finish_check(request, check_outcome(), 1000);
+        let view = development.view();
+        assert_eq!(
+            view.app_status,
+            CardStatus::CheckOnly {
+                version: "0.52.0".into()
+            }
+        );
+        assert_eq!(
+            view.app_action,
+            UpdateAction::ViewRelease {
+                url: update::canonical_release_url("0.52.0")
+            }
+        );
+        assert_eq!(
+            view.app_release_url.as_deref(),
+            Some(update::canonical_release_url("0.52.0").as_str())
+        );
+        let words = section_words(&view);
+        assert!(words.iter().any(|word| word == "View release"), "{words:?}");
+        assert!(
+            !words.iter().any(|word| word.contains("Update Utterlane Desktop")),
+            "ineligible development build must not offer in-place Update: {words:?}"
+        );
+        assert!(development
+            .handle(UpdateUserAction::RequestUpdate(UpdateComponent::App), 1001)
+            .is_empty());
+        assert!(development.view().confirmation.is_none());
+        assert!(matches!(
+            development
+                .handle(
+                    UpdateUserAction::OpenRelease(update::canonical_release_url("0.52.0")),
+                    1002
+                )
+                .as_slice(),
+            [UpdateEffect::OpenReleaseUrl(url)]
+                if *url == update::canonical_release_url("0.52.0")
+        ));
+
+        // Read-only/protected installation: the same seam reports the backend
+        // fallback and the card offers View release instead of Update.
+        let mut read_only = center_with(dir.path(), bundled("engine-old", "CrispASR 1.0"), true, true);
+        read_only.app_eligibility_override = Some(Err(update::BackendFallback::ReadOnlyInstall));
+        let request = read_only.begin_check(true, 1100).unwrap();
+        read_only.finish_check(request, check_outcome(), 1100);
+        let view = read_only.view();
+        assert_eq!(
+            view.app_status,
+            CardStatus::CheckOnly {
+                version: "0.52.0".into()
+            }
+        );
+        assert_eq!(
+            view.app_action,
+            UpdateAction::ViewRelease {
+                url: update::canonical_release_url("0.52.0")
+            }
+        );
+        let words = section_words(&view);
+        assert!(words.iter().any(|word| word == "View release"), "{words:?}");
+        assert!(!words.iter().any(|word| word.contains("Update Utterlane Desktop")), "{words:?}");
+        assert!(read_only
+            .handle(UpdateUserAction::RequestUpdate(UpdateComponent::App), 1101)
+            .is_empty());
+        assert!(read_only.view().confirmation.is_none());
+    }
+
+    #[test]
+    fn eligible_portable_install_keeps_explicit_confirmation_and_renders_update() {
+        let (dir, exe) = portable_install_fixture();
+        let mut center = center_with(dir.path(), bundled("engine-old", "CrispASR 1.0"), true, true);
+        center.app_eligibility_override = None;
+        center.launch.current_exe = exe;
+        let request = center.begin_check(true, 1000).unwrap();
+        center.finish_check(request, check_outcome(), 1000);
+        let view = center.view();
+        assert_eq!(
+            view.app_status,
+            CardStatus::UpdateAvailable {
+                version: "0.52.0".into(),
+                installable: true
+            }
+        );
+        assert_eq!(view.app_action, UpdateAction::Update);
+        let words = section_words(&view);
+        assert!(words.iter().any(|word| word == "Update Utterlane Desktop…"), "{words:?}");
+        assert!(!words.iter().any(|word| word == "View release"), "{words:?}");
+        assert!(center
+            .handle(UpdateUserAction::RequestUpdate(UpdateComponent::App), 1001)
+            .is_empty());
+        let confirmation = center.view().confirmation.unwrap();
+        assert_eq!(confirmation.target_version, "0.52.0");
+        assert_eq!(confirmation.migrations.len(), 1);
+        let _ = center.handle(UpdateUserAction::CancelConfirmation, 1002);
+        assert!(center.view().confirmation.is_none());
+        assert!(matches!(center.operation, Operation::Idle));
+    }
+
+    #[test]
     fn download_progress_and_stage_errors_preserve_availability() {
         let dir = tempfile::tempdir().unwrap();
         let mut center = check_center(dir.path(), bundled("engine-old", "CrispASR 1.0"));
         center.handle(UpdateUserAction::RequestUpdate(UpdateComponent::App), 1);
         let _ = center.handle(UpdateUserAction::Confirm, 2);
+        assert!(matches!(center.operation, Operation::Downloading { .. }));
+        // A backend Eligibility failure transitions the card to CheckOnly/ViewRelease
+        // instead of continuing to offer an in-place Update button.
         let effects = center.finish_app_staging(
             Err(UpdateError::Ineligible(update::BackendFallback::ReadOnlyInstall)),
             idle(),
         );
         assert!(effects.is_empty());
-        assert_eq!(
-            center.view().app_status,
-            CardStatus::Failed(update::BackendFallback::ReadOnlyInstall.message())
-        );
-        assert_eq!(center.view().app_action, UpdateAction::Update);
-        assert!(center.handle(UpdateUserAction::RequestUpdate(UpdateComponent::App), 3).is_empty());
-        assert!(center.view().confirmation.is_some());
-        let _ = center.handle(UpdateUserAction::Confirm, 4);
-        let cancel = center.download_cancel().unwrap();
-        let _ = center.handle(UpdateUserAction::CancelDownload, 4);
-        let effects = center.finish_app_staging(Err(UpdateError::Cancelled), idle());
-        assert!(effects.is_empty());
         assert!(matches!(center.operation, Operation::Idle));
+        let view = center.view();
+        assert_eq!(
+            view.app_status,
+            CardStatus::CheckOnly {
+                version: "0.52.0".into()
+            }
+        );
+        assert_eq!(
+            view.app_action,
+            UpdateAction::ViewRelease {
+                url: update::canonical_release_url("0.52.0")
+            }
+        );
+        assert_eq!(
+            center.notice(),
+            Some(update::BackendFallback::ReadOnlyInstall.message().as_str())
+        );
+        assert!(center
+            .handle(UpdateUserAction::RequestUpdate(UpdateComponent::App), 3)
+            .is_empty());
+        assert!(center.view().confirmation.is_none());
+        let words = section_words(&view);
+        assert!(words.iter().any(|word| word == "View release"), "{words:?}");
+        assert!(!words.iter().any(|word| word.contains("Update Utterlane Desktop")), "{words:?}");
+        assert!(matches!(
+            center
+                .handle(
+                    UpdateUserAction::OpenRelease(update::canonical_release_url("0.52.0")),
+                    4
+                )
+                .as_slice(),
+            [UpdateEffect::OpenReleaseUrl(url)]
+                if *url == update::canonical_release_url("0.52.0")
+        ));
+
+        // Other staging errors remain retryable while preserving availability,
+        // and cancellation still releases the download token.
+        let cancel_dir = tempfile::tempdir().unwrap();
+        let mut cancellable = check_center(cancel_dir.path(), bundled("engine-old", "CrispASR 1.0"));
+        cancellable.handle(UpdateUserAction::RequestUpdate(UpdateComponent::App), 1);
+        let cancel = {
+            let _ = cancellable.handle(UpdateUserAction::Confirm, 2);
+            let cancel = cancellable.download_cancel().unwrap();
+            let _ = cancellable.handle(UpdateUserAction::CancelDownload, 4);
+            cancel
+        };
+        let effects = cancellable.finish_app_staging(Err(UpdateError::Cancelled), idle());
+        assert!(effects.is_empty());
+        assert!(matches!(cancellable.operation, Operation::Idle));
         assert!(cancel.is_cancelled());
+
+        let failed_dir = tempfile::tempdir().unwrap();
+        let mut failed = check_center(failed_dir.path(), bundled("engine-old", "CrispASR 1.0"));
+        failed.handle(UpdateUserAction::RequestUpdate(UpdateComponent::App), 1);
+        let _ = failed.handle(UpdateUserAction::Confirm, 2);
+        let failed_effects = failed.finish_app_staging(
+            Err(UpdateError::Verification("The downloaded package was corrupt.".into())),
+            idle(),
+        );
+        assert!(failed_effects.is_empty());
+        assert_eq!(
+            failed.view().app_status,
+            CardStatus::Failed("The downloaded package was corrupt.".into())
+        );
+        assert_eq!(failed.view().app_action, UpdateAction::Update);
+        assert!(failed
+            .handle(UpdateUserAction::RequestUpdate(UpdateComponent::App), 3)
+            .is_empty());
+        assert!(failed.view().confirmation.is_some());
+
         // Idle completion emits ApplyApp immediately.
         let ready_dir = tempfile::tempdir().unwrap();
         let mut ready = check_center(ready_dir.path(), bundled("engine-old", "CrispASR 1.0"));
