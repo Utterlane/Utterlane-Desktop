@@ -25,5 +25,6 @@ mod preferences;
 mod surfaces;
 mod update_center;
 mod update_center_view;
+mod update_runtime;
 mod update_startup;
 mod workspace;

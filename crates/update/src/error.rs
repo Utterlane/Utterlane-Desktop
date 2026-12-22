@@ -117,6 +117,25 @@ impl fmt::Display for UpdateError {
     }
 }
 
+impl Clone for UpdateError {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Io(error) => Self::Io(std::io::Error::new(error.kind(), error.to_string())),
+            Self::Network(value) => Self::Network(value.clone()),
+            Self::RateLimited => Self::RateLimited,
+            Self::HttpStatus(code) => Self::HttpStatus(*code),
+            Self::TooLarge => Self::TooLarge,
+            Self::Invalid(value) => Self::Invalid(value.clone()),
+            Self::InsecureOrigin(value) => Self::InsecureOrigin(value.clone()),
+            Self::Verification(value) => Self::Verification(value.clone()),
+            Self::Cancelled => Self::Cancelled,
+            Self::Archive(value) => Self::Archive(value.clone()),
+            Self::Ineligible(reason) => Self::Ineligible(reason.clone()),
+            Self::Helper(value) => Self::Helper(value.clone()),
+        }
+    }
+}
+
 impl std::error::Error for UpdateError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {

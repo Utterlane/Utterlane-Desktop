@@ -13,6 +13,10 @@ use std::{
 use utterlane_controller::service::{self, CaptureOrigin, HistoryFilter, ImportQueue, ImportStage, NoteResult, RecordingSetup, Request, Row, Update};
 use utterlane_desktop::{app_data::AppData, notes::Destination};
 use workspace::{Action, Page};
+use crate::update_center::{
+    AppLaunchInfo, CardStatus, UpdateCenter, UpdateComponent, UpdateEffect, UpdateUserAction,
+    UpdateView,
+};
 mod discard;
 
 const RECORDING_SETUP_CANCEL: &str = "recording-setup-cancel";
@@ -1054,6 +1058,34 @@ pub enum Message {
     LocalModelPicked(window::Id, Option<models::LocalModel>),
     SettingsPickFinished(window::Id, Option<String>),
     EnginePicked(window::Id, Option<PathBuf>),
+    Update(UpdateEvent),
+}
+
+#[derive(Clone, Debug)]
+pub enum UpdateEvent {
+    UserAction(UpdateUserAction),
+    AutoCheckDue,
+    CheckFinished {
+        request: crate::update_center::CheckRequest,
+        outcome: update::CheckOutcome,
+    },
+    AppStageProgress(update::AppUpdateProgress),
+    AppStageFinished(
+        Result<(update::PreparedAppUpdate, update::AppUpdateContext), update::UpdateError>,
+    ),
+    EngineStageProgress(update::UpdateProgress),
+    EngineStageFinished(Result<update::StagedEngine, update::UpdateError>),
+    EngineServiceResult {
+        request_id: u64,
+        result: Result<service::EngineSummary, service::EngineOperationError>,
+    },
+    EngineSummary(service::EngineSummary),
+    Readiness(service::UpdateReadiness),
+    NotificationResult {
+        sequence: u64,
+        outcome: platform_actions::reminders::Outcome,
+    },
+    ResultWatch(Option<update::UpdateResultRecord>),
 }
 
 #[derive(Default)]
@@ -1471,6 +1503,10 @@ pub struct App {
     quit_dialog: Option<window::Id>,
     quit_invoker: Option<WorkspaceInvoker>,
     quitting: bool,
+    updates: Option<UpdateCenter>,
+    update_confirm_dialog: Option<window::Id>,
+    update_invoker: Option<WorkspaceInvoker>,
+    update_sequence: u64,
 }
 
 #[cfg(test)]
@@ -2108,6 +2144,44 @@ impl App {
         if !fatal_preflight {
             prefs.set_model_catalog(models::catalog(&root).unwrap_or_default());
         }
+        let mut updates = None;
+        if runtime.is_some() && !fatal_preflight && !root.as_os_str().is_empty() {
+            let installed_version = semver::Version::parse(utterlane_desktop::PRODUCT_VERSION)
+                .unwrap_or_else(|_| semver::Version::new(0, 0, 0));
+            let engine = local_asr::engine::active_engine_status(None);
+            let center = UpdateCenter::new(
+                root.clone(),
+                installed_version,
+                engine,
+                service::UpdateReadiness {
+                    busy: false,
+                    reason: None,
+                },
+                prefs.automatic_update_checks(),
+                prefs.native_update_notifications(),
+                AppLaunchInfo {
+                    current_exe: std::env::current_exe().unwrap_or_default(),
+                    launch_args: launch_args.clone(),
+                    parent_pid: std::process::id(),
+                    model: prefs.selected_model_path().map(Path::to_path_buf),
+                },
+            );
+            let view = center.view();
+            prefs.set_update_view(view.clone());
+            workspace.update_banners = view.banners;
+            updates = Some(center);
+        }
+        if updates.is_none() {
+            let mut view = UpdateView::default();
+            view.app_version = utterlane_desktop::PRODUCT_VERSION.into();
+            view.engine_version = "Version unavailable".into();
+            let unavailable = "Updates are unavailable because the local workspace did not start.".to_owned();
+            view.app_status = CardStatus::Failed(unavailable.clone());
+            view.engine_status = CardStatus::Failed(unavailable);
+            view.automatic_checks = prefs.automatic_update_checks();
+            view.native_notifications = prefs.native_update_notifications();
+            prefs.set_update_view(view);
+        }
         let readiness_root = root.clone();
         let model_readiness = if fatal_preflight {
             Task::none()
@@ -2223,6 +2297,10 @@ impl App {
                 quit_dialog: None,
                 quit_invoker: None,
                 quitting: false,
+                updates,
+                update_confirm_dialog: None,
+                update_invoker: None,
+                update_sequence: crate::update_runtime::NOTIFICATION_UPDATE_SEQUENCE_BASE,
             },
             Task::batch(tasks),
         )
@@ -2287,7 +2365,9 @@ impl App {
         workspace::theme(self.dark())
     }
     fn title(&self, id: window::Id) -> String {
-        if self.quit_dialog == Some(id) {
+        if self.update_confirm_dialog == Some(id) {
+            "Utterlane — Update".into()
+        } else if self.quit_dialog == Some(id) {
             "Quit Utterlane".into()
         } else if self.import_options.as_ref().is_some_and(|dialog| dialog.id == id) {
             "Utterlane · Import options".into()
@@ -2413,6 +2493,24 @@ impl App {
         ])
     }
     fn view(&self, id: window::Id) -> Element<'_, Message> {
+        if self.update_confirm_dialog == Some(id) {
+            let confirmation = self
+                .updates
+                .as_ref()
+                .and_then(|center| center.view().confirmation);
+            let body: Element<'_, Message> = match confirmation {
+                Some(confirmation) => {
+                    crate::update_center_view::update_confirmation_dialog(&confirmation)
+                        .map(Message::Preferences)
+                }
+                None => iced::widget::container(iced::widget::text(
+                    "The update confirmation is no longer available.",
+                ))
+                .padding(22)
+                .into(),
+            };
+            return surfaces::ordered_dialog(body, id, true, false);
+        }
         if self.quit_dialog == Some(id) {
             use iced::widget::{column, container, row, text};
             let cancel = workspace::named_action_button(
@@ -2950,6 +3048,19 @@ impl App {
         }
     }
     fn close(&mut self, id: window::Id) -> Task<Message> {
+        if self.update_confirm_dialog == Some(id) {
+            self.update_confirm_dialog = None;
+            if let Some(center) = &mut self.updates {
+                let _ = center.handle(
+                    UpdateUserAction::CancelConfirmation,
+                    crate::update_runtime::now_unix(),
+                );
+            }
+            let invoker = self.update_invoker.take();
+            let restore = self.restore_update_invoker(invoker);
+            let sync = self.sync_update_view();
+            return Task::batch([window::close(id), restore, sync]);
+        }
         if self.quit_dialog == Some(id) {
             self.quit_dialog = None;
             let invoker = self.quit_invoker.take();
@@ -2978,7 +3089,19 @@ impl App {
             self.model_invoker = None;
             self.settings = None;
             let invoker = self.settings_invoker.take();
-            return window::close(id).chain(self.restore_invoker(invoker));
+            let close_settings = window::close(id).chain(self.restore_invoker(invoker));
+            if let Some(dialog) = self.update_confirm_dialog.take() {
+                if let Some(center) = &mut self.updates {
+                    let _ = center.handle(
+                        UpdateUserAction::CancelConfirmation,
+                        crate::update_runtime::now_unix(),
+                    );
+                }
+                self.update_invoker = None;
+                let sync = self.sync_update_view();
+                return Task::batch([close_settings, window::close(dialog), sync]);
+            }
+            return close_settings;
         } else if self.picker == Some(id) {
             self.picker = None;
             self.picker_focused = false;
@@ -3017,18 +3140,32 @@ impl App {
         }
         match event {
             Update::Ready => {
-                if let Some(path) = self.pending_handshake.take()
-                    && crate::update_startup::write_handshake(&path).is_err()
-                {
-                    self.workspace.notice =
-                        "Update could not be confirmed at startup. The previous version will be restored.".into();
-                    return iced::exit();
+                let handshake = self.pending_handshake.take();
+                let mut tasks = Vec::new();
+                if let Some(path) = handshake {
+                    if crate::update_startup::write_handshake(&path).is_err() {
+                        self.workspace.notice =
+                            "Update could not be confirmed at startup. The previous version will be restored."
+                                .into();
+                        return iced::exit();
+                    }
+                    tasks.push(crate::update_runtime::result_watch(self.root.clone()));
                 }
                 self.send(Request::HourlyReminders(self.prefs.hourly_reminders()));
+                let mut effects = Vec::new();
+                if let Some(center) = &mut self.updates {
+                    effects = center.startup_effects(crate::update_runtime::now_unix());
+                }
+                tasks.push(self.execute_update_effects(effects));
+                tasks.push(self.sync_update_view());
+                return Task::batch(tasks);
             }
             Update::Guide => self.workspace.navigate(Page::Guide),
             Update::OverlapChoices(pairs) => self.overlaps = pairs,
             Update::Options { model, mic, .. } => {
+                if let Some(center) = &mut self.updates {
+                    center.set_model(model.clone());
+                }
                 self.workspace.model_name = model
                     .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
                     .unwrap_or_default();
@@ -3525,6 +3662,18 @@ impl App {
             }
             Update::ShowHud => return self.open_hud(true),
             Update::Quit => return iced::exit(),
+            Update::EngineSummary(summary) => {
+                return self.handle_update_event(UpdateEvent::EngineSummary(summary));
+            }
+            Update::UpdateReadiness(readiness) => {
+                return self.handle_update_event(UpdateEvent::Readiness(readiness));
+            }
+            Update::EngineInstallFinished { request_id, result } => {
+                return self.handle_update_event(UpdateEvent::EngineServiceResult {
+                    request_id,
+                    result,
+                });
+            }
             _ => {}
         }
         Task::none()
@@ -3625,8 +3774,17 @@ impl App {
             #[cfg(target_os = "macos")]
             self.sync_mac_hud_presentation(false);
         }
-        if let Some(client) = &self.reminder_client {
-            for (sequence, outcome) in client.results() {
+        let results: Vec<_> = self
+            .reminder_client
+            .as_ref()
+            .map(|client| client.results().collect())
+            .unwrap_or_default();
+        for (sequence, outcome) in results {
+            if crate::update_runtime::is_update_notification(sequence) {
+                if let Some(center) = &mut self.updates {
+                    center.notification_result(sequence, outcome);
+                }
+            } else {
                 self.prefs.reminder_result(sequence, outcome);
             }
         }
@@ -4243,14 +4401,15 @@ impl App {
             Action::GuidePractice(action) => self.workspace.guide.practice(action),
             Action::StatisticsFilter(filters) => self.workspace.statistics_filters = filters,
             Action::ReviewUpdate => {
-                self.prefs.show(preferences::Section::Updates);
-                return if let Some(id) = self.settings {
-                    window::gain_focus(id)
-                } else {
-                    self.open_settings(None)
-                };
+                return self.handle_update_event(UpdateEvent::UserAction(
+                    UpdateUserAction::ReviewUpdate,
+                ));
             }
-            Action::DismissUpdateBanner(_) => {}
+            Action::DismissUpdateBanner(component) => {
+                return self.handle_update_event(UpdateEvent::UserAction(
+                    UpdateUserAction::DismissBanner(component),
+                ));
+            }
         }
         Task::none()
     }
@@ -4532,6 +4691,349 @@ impl App {
         .into()
     }
 
+    fn sync_update_view(&mut self) -> Task<Message> {
+        let (view, confirmation) = match self.updates.as_ref() {
+            Some(center) => {
+                let view = center.view();
+                let confirmation = view.confirmation.clone();
+                (Some(view), confirmation)
+            }
+            None => (None, None),
+        };
+        let Some(view) = view else {
+            return Task::none();
+        };
+        self.workspace.update_banners = view.banners.clone();
+        if let Some(confirmation) = confirmation {
+            self.prefs.set_update_view(view);
+            if self.update_confirm_dialog.is_some() {
+                return Task::none();
+            }
+            let (id, open) = window::open(window::Settings {
+                size: Size::new(540.0, 520.0),
+                min_size: Some(Size::new(360.0, 280.0)),
+                position: window::Position::Centered,
+                resizable: true,
+                exit_on_close_request: false,
+                ..Default::default()
+            });
+            self.update_confirm_dialog = Some(id);
+            let invoker = self.settings.map(|settings| {
+                let control = match confirmation.component {
+                    UpdateComponent::App => crate::update_center_view::UPDATE_APP_ACTION_ID,
+                    UpdateComponent::Engine => crate::update_center_view::UPDATE_ENGINE_ACTION_ID,
+                };
+                WorkspaceInvoker {
+                    target: FocusReturn {
+                        window: settings,
+                        scope: preferences::SETTINGS_FOCUS_SCOPE,
+                        control,
+                    },
+                    page: self.workspace.page,
+                    detail: self.detail.as_ref().map(|detail| detail.id.clone()),
+                    note: self.note_detail.as_ref().map(|(id, _)| id.clone()),
+                    recovery: None,
+                    guide_step: self.workspace.guide.step(),
+                    session_results: self.viewing_session,
+                }
+            });
+            self.update_invoker = invoker;
+            return open.then(|_| {
+                workspace::focus_in(
+                    crate::update_center_view::UPDATE_DIALOG_SCOPE,
+                    crate::update_center_view::UPDATE_DIALOG_CANCEL_ID,
+                )
+            });
+        }
+        self.prefs.set_update_view(view);
+        if let Some(id) = self.update_confirm_dialog.take() {
+            let invoker = self.update_invoker.take();
+            return Task::batch([window::close(id), self.restore_update_invoker(invoker)]);
+        }
+        Task::none()
+    }
+
+    fn restore_update_invoker(&self, invoker: Option<WorkspaceInvoker>) -> Task<Message> {
+        let Some(invoker) = invoker else {
+            return Task::none();
+        };
+        let target_window = invoker.target.window;
+        if target_window == self.main || self.hud == Some(target_window) {
+            return self.restore_invoker(Some(invoker));
+        }
+        if self.settings == Some(target_window) {
+            let target = &invoker.target;
+            return window::gain_focus(target.window)
+                .chain(workspace::focus_in(target.scope, target.control));
+        }
+        Task::none()
+    }
+
+    fn open_updates_settings(&mut self) -> Task<Message> {
+        if self.runtime.is_none() || self.quitting {
+            return Task::none();
+        }
+        self.prefs.show(preferences::Section::Updates);
+        if let Some(id) = self.settings {
+            if self.model_picker.is_some() || self.settings_picker.is_some() {
+                return window::gain_focus(id);
+            }
+            return window::gain_focus(id).chain(workspace::focus_first_in(
+                preferences::SETTINGS_FOCUS_SCOPE,
+                preferences::SETTINGS_CONTENT_SCOPE,
+            ));
+        }
+        self.open_settings(Some(self.workspace_invoker(workspace::SETTINGS_BUTTON_ID)))
+    }
+
+    fn open_engine_settings(&mut self) -> Task<Message> {
+        if self.runtime.is_none() || self.quitting {
+            return Task::none();
+        }
+        self.prefs.show(preferences::Section::Engine);
+        if let Some(id) = self.settings {
+            if self.model_picker.is_some() || self.settings_picker.is_some() {
+                return window::gain_focus(id);
+            }
+            return window::gain_focus(id).chain(workspace::focus_first_in(
+                preferences::SETTINGS_FOCUS_SCOPE,
+                preferences::SETTINGS_CONTENT_SCOPE,
+            ));
+        }
+        self.open_settings(Some(self.workspace_invoker(workspace::SETTINGS_BUTTON_ID)))
+    }
+
+    fn execute_update_effects(&mut self, effects: Vec<UpdateEffect>) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for effect in effects {
+            match effect {
+                UpdateEffect::SaveState => {}
+                UpdateEffect::ScheduleAutoCheck(delay) => {
+                    tasks.push(crate::update_runtime::schedule_auto_check(delay));
+                }
+                UpdateEffect::StartCheck(request) => {
+                    let Some((state, version)) = self.updates.as_ref().map(|center| {
+                        (center.state().clone(), center.installed_version().clone())
+                    }) else {
+                        continue;
+                    };
+                    let started = crate::update_runtime::now_unix();
+                    tasks.push(crate::update_runtime::start_check(
+                        request,
+                        state,
+                        version,
+                        started,
+                    ));
+                }
+                UpdateEffect::Notify(pending) => {
+                    if self.prefs.native_update_notifications()
+                        && let Some(notice) = platform_actions::reminders::UpdateNotice::new(
+                            pending.app_version.as_deref(),
+                            pending.engine_version.as_deref(),
+                        )
+                    {
+                        if self.reminder_client.is_none() {
+                            self.reminder_client = platform_actions::reminders::Client::open().ok();
+                        }
+                        if let Some(client) = &self.reminder_client {
+                            self.update_sequence = self.update_sequence.saturating_add(1);
+                            let sequence = self.update_sequence;
+                            let platform = self
+                                .runtime
+                                .as_ref()
+                                .and_then(|runtime| runtime.platform.as_ref());
+                            let _ = client.request(
+                                sequence,
+                                platform_actions::reminders::Command::ShowUpdate(notice),
+                                platform,
+                            );
+                        }
+                    }
+                }
+                UpdateEffect::StartAppUpdate {
+                    context,
+                    package: _,
+                } => {
+                    let cancel = self
+                        .updates
+                        .as_ref()
+                        .and_then(UpdateCenter::download_cancel)
+                        .unwrap_or_default();
+                    tasks.push(crate::update_runtime::start_app_update(context, cancel));
+                }
+                UpdateEffect::StartEngineUpdate { context } => {
+                    let cancel = self
+                        .updates
+                        .as_ref()
+                        .and_then(UpdateCenter::download_cancel)
+                        .unwrap_or_default();
+                    tasks.push(crate::update_runtime::start_engine_update(context, cancel));
+                }
+                UpdateEffect::InstallEngine {
+                    request_id,
+                    staged_root,
+                    identity,
+                    migrations,
+                } => {
+                    let migrations = migrations
+                        .into_iter()
+                        .map(|migration| utterlane_desktop::migration::MigrationNotice {
+                            id: migration.id,
+                            summary: migration.summary,
+                        })
+                        .collect();
+                    let request = Request::InstallEngine {
+                        request_id,
+                        staged_root,
+                        identity,
+                        migrations,
+                    };
+                    if !self.try_send(request)
+                        && let Some(center) = &mut self.updates
+                    {
+                        let _ = center.engine_install_finished(
+                            request_id,
+                            Err(service::EngineOperationError::Failed(
+                                "The workspace service is unavailable.".into(),
+                            )),
+                        );
+                    }
+                }
+                UpdateEffect::ApplyApp { prepared, context } => {
+                    match crate::update_runtime::activate_app_update(&prepared, &context) {
+                        Ok(()) => {
+                            tasks.push(self.quit(false));
+                        }
+                        Err(error) => {
+                            let message = error.user_message();
+                            if let Some(center) = &mut self.updates {
+                                center.apply_failed(message.clone());
+                            }
+                            self.workspace.notice = message;
+                        }
+                    }
+                }
+                UpdateEffect::UseBundledEngine { request_id } => {
+                    if !self.try_send(Request::UseBundledEngine { request_id })
+                        && let Some(center) = &mut self.updates
+                    {
+                        let _ = center.engine_install_finished(
+                            request_id,
+                            Err(service::EngineOperationError::Failed(
+                                "The workspace service is unavailable.".into(),
+                            )),
+                        );
+                    }
+                }
+                UpdateEffect::OpenReleaseUrl(url) => {
+                    if crate::update_runtime::is_release_url(&url) {
+                        tasks.push(Task::perform(original::open_url(url), Message::AboutLinkOpened));
+                    }
+                }
+                UpdateEffect::OpenEngineSettings => {
+                    tasks.push(self.open_engine_settings());
+                }
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn handle_update_event(&mut self, event: UpdateEvent) -> Task<Message> {
+        let now = crate::update_runtime::now_unix();
+        let mut effects = Vec::new();
+        let mut ui_task = Task::none();
+        match event {
+            UpdateEvent::UserAction(action) => match action {
+                UpdateUserAction::ReviewUpdate => {
+                    ui_task = self.open_updates_settings();
+                }
+                UpdateUserAction::OpenEngineSettings => {
+                    ui_task = self.open_engine_settings();
+                }
+                UpdateUserAction::SetAutomaticChecks(_)
+                | UpdateUserAction::SetNativeNotifications(_) => {
+                    if let Some(center) = &mut self.updates {
+                        effects = center.set_preferences(
+                            self.prefs.automatic_update_checks(),
+                            self.prefs.native_update_notifications(),
+                            now,
+                        );
+                    }
+                }
+                other => {
+                    if let Some(center) = &mut self.updates {
+                        effects = center.handle(other, now);
+                    }
+                }
+            },
+            UpdateEvent::AutoCheckDue => {
+                let mut request = None;
+                if let Some(center) = &mut self.updates {
+                    request = center.begin_check(false, now);
+                }
+                if let Some(request) = request {
+                    effects.push(UpdateEffect::StartCheck(request));
+                }
+            }
+            UpdateEvent::CheckFinished { request, outcome } => {
+                if let Some(center) = &mut self.updates {
+                    effects = center.finish_check(request, outcome, now);
+                }
+            }
+            UpdateEvent::AppStageProgress(progress) => {
+                if let Some(center) = &mut self.updates {
+                    center.app_progress(progress);
+                }
+            }
+            UpdateEvent::AppStageFinished(result) => {
+                if let Some(center) = &mut self.updates {
+                    let readiness = center.readiness();
+                    effects = center.finish_app_staging(result, readiness);
+                }
+            }
+            UpdateEvent::EngineStageProgress(progress) => {
+                if let Some(center) = &mut self.updates {
+                    center.engine_progress(progress);
+                }
+            }
+            UpdateEvent::EngineStageFinished(result) => {
+                if let Some(center) = &mut self.updates {
+                    effects = center.finish_engine_staging(result);
+                }
+            }
+            UpdateEvent::EngineServiceResult { request_id, result } => {
+                if let Some(center) = &mut self.updates {
+                    effects = center.engine_install_finished(request_id, result);
+                }
+            }
+            UpdateEvent::EngineSummary(summary) => {
+                if let Some(center) = &mut self.updates {
+                    effects = center.set_engine_status(summary.status);
+                }
+            }
+            UpdateEvent::Readiness(readiness) => {
+                if let Some(center) = &mut self.updates {
+                    effects = center.set_readiness(readiness);
+                }
+            }
+            UpdateEvent::NotificationResult { sequence, outcome } => {
+                if let Some(center) = &mut self.updates {
+                    center.notification_result(sequence, outcome);
+                }
+            }
+            UpdateEvent::ResultWatch(record) => {
+                if let Some(record) = record
+                    && let Some(notice) = crate::update_startup::result_notice(&record, None)
+                {
+                    self.workspace.notice = notice;
+                }
+            }
+        }
+        let execution = self.execute_update_effects(effects);
+        let sync = self.sync_update_view();
+        Task::batch([ui_task, execution, sync])
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.update_message(message);
         #[cfg(target_os = "linux")]
@@ -4556,6 +5058,7 @@ impl App {
         #[cfg(target_os = "macos")]
         let prior_collapse = self.prefs.collapse_hud();
         match message {
+            Message::Update(event) => return self.handle_update_event(event),
             Message::Idle => {}
             Message::MainOpened(options) => {
                 self.register_platform();
@@ -4714,6 +5217,12 @@ impl App {
                 if key == keyboard::Key::Named(keyboard::key::Named::Tab)
                     && (mods.is_empty() || mods == keyboard::Modifiers::SHIFT)
                 {
+                    if self.update_confirm_dialog == Some(id) {
+                        return workspace::cycle_focus(
+                            crate::update_center_view::UPDATE_DIALOG_SCOPE,
+                            mods.shift(),
+                        );
+                    }
                     if self.quit_dialog == Some(id) {
                         return workspace::cycle_focus("quit-controls", mods.shift());
                     }
@@ -4747,6 +5256,9 @@ impl App {
                 }
             }
             Message::Escape(id, at) => {
+                if self.update_confirm_dialog == Some(id) {
+                    return self.close(id);
+                }
                 if let Some(task) = self.dismiss_message_menu(id) {
                     return task;
                 }
@@ -4862,7 +5374,9 @@ impl App {
                 Ok(preferences::Effect::ClearDesktopReminder) => {
                     if let Some(client) = &self.reminder_client { client.clear_reminders(); }
                 }
-                Ok(preferences::Effect::Update(_)) => {}
+                Ok(preferences::Effect::Update(action)) => {
+                    return self.handle_update_event(UpdateEvent::UserAction(action));
+                }
                 Ok(preferences::Effect::Request(req)) => {
                     if matches!(&req, Request::SelectEngine(_)) {
                         if self.settings_picker.is_none() && self.model_picker.is_none()
@@ -5097,6 +5611,19 @@ impl App {
                 self.open_result(id, false);
             }
             Message::Closed(id) => {
+                if self.update_confirm_dialog == Some(id) {
+                    self.update_confirm_dialog = None;
+                    if let Some(center) = &mut self.updates {
+                        let _ = center.handle(
+                            UpdateUserAction::CancelConfirmation,
+                            crate::update_runtime::now_unix(),
+                        );
+                    }
+                    let invoker = self.update_invoker.take();
+                    let restore = self.restore_update_invoker(invoker);
+                    let sync = self.sync_update_view();
+                    return Task::batch([restore, sync]);
+                }
                 if id == self.main || self.hud == Some(id) {
                     self.message_menu = None;
                 }
@@ -5666,5 +6193,388 @@ impl App {
             return Task::done(Message::Tick);
         }
         Task::none()
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    use crate::update_center::UpdateAction;
+    use crate::update_runtime::NOTIFICATION_UPDATE_SEQUENCE_BASE;
+    use std::collections::BTreeMap;
+    use update::{
+        AppRelease, AppUpdateContext, ArchiveFormat, CheckOutcome, EngineRelease,
+        PreparedAppUpdate, StoredLatest, UpdateManifest,
+    };
+
+    fn installed_version() -> semver::Version {
+        semver::Version::parse(utterlane_desktop::PRODUCT_VERSION).unwrap()
+    }
+
+    fn target_version() -> String {
+        let version = installed_version();
+        format!("{}.{}.0", version.major, version.minor + 1)
+    }
+
+    fn manifest(target: &str) -> UpdateManifest {
+        let platform = local_asr::engine::current_platform().to_owned();
+        let mut platforms = BTreeMap::new();
+        platforms.insert(
+            platform.clone(),
+            AppRelease {
+                asset: update::app_asset_name(target, &platform, ArchiveFormat::Zip),
+                bytes: 1234,
+                sha256: "c".repeat(64),
+                format: ArchiveFormat::Zip,
+                installer: None,
+                data_migrations: Vec::new(),
+            },
+        );
+        let mut engines = BTreeMap::new();
+        engines.insert(
+            platform.clone(),
+            EngineRelease {
+                engine_id: "engine-new".into(),
+                version: "CrispASR 2.0".into(),
+                crispasr_revision: "a".repeat(40),
+                ggml_revision: "b".repeat(40),
+                asset: update::engine_asset_name("engine-new", &platform, ArchiveFormat::Zip),
+                bytes: 5678,
+                sha256: "d".repeat(64),
+                format: ArchiveFormat::Zip,
+                min_app_version: "0.50.0".into(),
+                data_migrations: Vec::new(),
+            },
+        );
+        UpdateManifest {
+            schema: 1,
+            version: target.into(),
+            tag: format!("v{target}"),
+            release_url: update::canonical_release_url(target),
+            platforms,
+            engines,
+        }
+    }
+
+    fn bundled_engine() -> local_asr::engine::ActiveEngineStatus {
+        let identity = local_asr::engine::EngineIdentity {
+            schema: 1,
+            engine_id: "engine-old".into(),
+            version: "CrispASR 1.0".into(),
+            crispasr_revision: "a".repeat(40),
+            ggml_revision: "b".repeat(40),
+            platform: local_asr::engine::current_platform().into(),
+            min_app_version: "0.50.0".into(),
+            files: Vec::new(),
+        };
+        local_asr::engine::ActiveEngineStatus {
+            source: local_asr::engine::EngineSource::Bundled,
+            identity: Some(identity),
+            root: None,
+            executable: None,
+        }
+    }
+
+    fn idle() -> service::UpdateReadiness {
+        service::UpdateReadiness {
+            busy: false,
+            reason: None,
+        }
+    }
+
+    fn seed_center(root: &Path, status: local_asr::engine::ActiveEngineStatus) -> UpdateCenter {
+        let mut center = UpdateCenter::new(
+            root.to_path_buf(),
+            installed_version(),
+            status,
+            idle(),
+            true,
+            true,
+            AppLaunchInfo {
+                current_exe: PathBuf::from("C:/Apps/Utterlane/utterlane.exe"),
+                launch_args: vec!["--startup".into()],
+                parent_pid: 4242,
+                model: None,
+            },
+        );
+        let request = center.begin_check(true, 1).unwrap();
+        let target = target_version();
+        center.finish_check(
+            request,
+            CheckOutcome::Updated {
+                at_unix: 1,
+                etag: Some("\"e\"".into()),
+                latest: Some(StoredLatest {
+                    version: target.clone(),
+                    tag: format!("v{target}"),
+                    release_url: update::canonical_release_url(&target),
+                    manifest: Some(manifest(&target)),
+                }),
+            },
+            1,
+        );
+        center
+    }
+
+    fn blocked_app(root: &Path) -> (App, Receiver<Request>) {
+        let blocked = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(blocked.path().to_owned()),
+            tray: false,
+            shortcuts: false,
+            startup: false,
+            help: false,
+        });
+        app.workspace.notice.clear();
+        let (tx, rx) = mpsc::channel();
+        app.runtime = Some(Runtime {
+            tx,
+            updates: mpsc::channel().1,
+            intents: mpsc::channel().1,
+            registration: None,
+            platform: None,
+            worker: None,
+        });
+        app.root = root.to_path_buf();
+        (app, rx)
+    }
+
+    fn install_center(app: &mut App, center: UpdateCenter) {
+        app.updates = Some(center);
+        let _ = app.sync_update_view();
+    }
+
+    #[test]
+    fn update_confirmation_cancel_restores_invoker_and_escape_cancels() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = blocked_app(dir.path());
+        let center = seed_center(dir.path(), bundled_engine());
+        install_center(&mut app, center);
+        let _ = app.open_settings(None);
+        assert!(app.settings.is_some());
+        let _ = app.update(Message::Update(UpdateEvent::UserAction(
+            UpdateUserAction::RequestUpdate(UpdateComponent::App),
+        )));
+        assert!(app.update_confirm_dialog.is_some());
+        assert!(app.prefs.update_view().confirmation.is_some());
+        assert_eq!(
+            app.update_invoker.as_ref().map(|invoker| invoker.target.control),
+            Some(crate::update_center_view::UPDATE_APP_ACTION_ID)
+        );
+        let dialog = app.update_confirm_dialog.unwrap();
+        let _ = app.update(Message::Close(dialog));
+        assert!(app.update_confirm_dialog.is_none());
+        assert!(app.prefs.update_view().confirmation.is_none());
+        assert!(app.update_invoker.is_none());
+        let _ = app.update(Message::Update(UpdateEvent::UserAction(
+            UpdateUserAction::RequestUpdate(UpdateComponent::App),
+        )));
+        let dialog = app.update_confirm_dialog.unwrap();
+        let _ = app.update(Message::Escape(dialog, Instant::now()));
+        assert!(app.update_confirm_dialog.is_none());
+        assert!(app.prefs.update_view().confirmation.is_none());
+        assert!(app.update_invoker.is_none());
+        let settings = app.settings.unwrap();
+        let _ = app.update(Message::Update(UpdateEvent::UserAction(
+            UpdateUserAction::RequestUpdate(UpdateComponent::App),
+        )));
+        assert!(app.update_confirm_dialog.is_some());
+        let _ = app.update(Message::Close(settings));
+        assert!(app.settings.is_none());
+        assert!(app.update_confirm_dialog.is_none());
+        assert!(app.prefs.update_view().confirmation.is_none());
+    }
+
+    #[test]
+    fn update_ready_never_quits_during_work_and_restart_uses_normal_quit_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, rx) = blocked_app(dir.path());
+        let target = target_version();
+        let mut center = seed_center(dir.path(), bundled_engine());
+        let _ = center.handle(
+            UpdateUserAction::RequestUpdate(UpdateComponent::App),
+            2,
+        );
+        let effects = center.handle(UpdateUserAction::Confirm, 3);
+        assert!(matches!(
+            effects.as_slice(),
+            [UpdateEffect::StartAppUpdate { .. }]
+        ));
+        let prepared = PreparedAppUpdate::fixture(
+            "portable",
+            &installed_version().to_string(),
+            &target,
+            (),
+        );
+        let context = AppUpdateContext {
+            app_data: dir.path().to_path_buf(),
+            current_exe: PathBuf::from("C:/Apps/Utterlane/utterlane.exe"),
+            launch_args: vec!["--startup".into()],
+            parent_pid: 4242,
+            installed_version: installed_version(),
+            target_version: semver::Version::parse(&target).unwrap(),
+            platform: local_asr::engine::current_platform().into(),
+            release_url: update::canonical_release_url(&target),
+            manifest: manifest(&target),
+        };
+        let _ = center.finish_app_staging(
+            Ok((prepared, context)),
+            service::UpdateReadiness {
+                busy: true,
+                reason: Some(service::UpdateBusyReason::Recording),
+            },
+        );
+        install_center(&mut app, center);
+        assert_eq!(
+            app.prefs.update_view().app_action,
+            UpdateAction::RestartAndUpdate
+        );
+        assert_eq!(
+            app.prefs.update_view().update_disabled_reason.as_deref(),
+            Some(service::UpdateBusyReason::Recording.message())
+        );
+        let _ = app.update(Message::Update(UpdateEvent::UserAction(
+            UpdateUserAction::RestartAndUpdate,
+        )));
+        assert!(rx.try_recv().is_err());
+        assert!(!app.quitting);
+        let _ = app.update(Message::Update(UpdateEvent::Readiness(idle())));
+        assert!(app.prefs.update_view().update_disabled_reason.is_none());
+        crate::update_runtime::force_app_activate_ok(true);
+        let _ = app.update(Message::Update(UpdateEvent::UserAction(
+            UpdateUserAction::RestartAndUpdate,
+        )));
+        crate::update_runtime::force_app_activate_ok(false);
+        assert!(matches!(rx.try_recv(), Ok(Request::Quit)));
+        assert!(app.quitting);
+    }
+
+    #[test]
+    fn updates_reject_non_repository_release_urls_and_route_update_notification_sequences_apart() {
+        assert!(crate::update_runtime::is_release_url(
+            "https://github.com/Utterlane/Utterlane-Desktop/releases/tag/v0.51.0"
+        ));
+        for bad in [
+            "http://github.com/Utterlane/Utterlane-Desktop/releases/tag/v0.51.0",
+            "https://example.invalid/Utterlane/Utterlane-Desktop/releases/tag/v0.51.0",
+            "javascript:alert(1)",
+        ] {
+            assert!(!crate::update_runtime::is_release_url(bad));
+        }
+        assert!(NOTIFICATION_UPDATE_SEQUENCE_BASE > u32::MAX as u64);
+        assert!(!crate::update_runtime::is_update_notification(7));
+        assert!(crate::update_runtime::is_update_notification(
+            NOTIFICATION_UPDATE_SEQUENCE_BASE + 1
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = blocked_app(dir.path());
+        let center = seed_center(dir.path(), bundled_engine());
+        install_center(&mut app, center);
+        let _ = app
+            .prefs
+            .update(
+                preferences::Message::Reminder(preferences::ReminderAction::Allow),
+                dir.path(),
+            )
+            .unwrap();
+        assert!(app.prefs.reminder_pending());
+        let _ = app.update(Message::Update(UpdateEvent::NotificationResult {
+            sequence: 1,
+            outcome: platform_actions::reminders::Outcome::Granted,
+        }));
+        assert!(
+            app.prefs.reminder_pending(),
+            "update notification outcomes must not be passed to recording reminders"
+        );
+        let _ = app.update(Message::Update(UpdateEvent::NotificationResult {
+            sequence: NOTIFICATION_UPDATE_SEQUENCE_BASE + 1,
+            outcome: platform_actions::reminders::Outcome::Blocked,
+        }));
+        assert!(app.prefs.reminder_pending());
+        assert!(!app.quitting);
+    }
+
+    #[test]
+    fn banner_review_opens_updates_and_dismiss_persists_only_that_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = blocked_app(dir.path());
+        let center = seed_center(dir.path(), bundled_engine());
+        install_center(&mut app, center);
+        let target = target_version();
+        assert_eq!(
+            app.workspace.update_banners.app_version.as_deref(),
+            Some(target.as_str())
+        );
+        assert_eq!(
+            app.workspace.update_banners.engine_version.as_deref(),
+            Some("CrispASR 2.0")
+        );
+        let _ = app.update(Message::Workspace(Action::ReviewUpdate));
+        assert!(app.settings.is_some());
+        let words = surfaces::surface_words(app.prefs.view().map(Message::Preferences));
+        assert!(words.iter().any(|word| word.contains("Automatic update checks")));
+        assert!(words.iter().any(|word| word.contains("Updates")));
+        let _ = app.update(Message::Workspace(Action::DismissUpdateBanner(
+            UpdateComponent::App,
+        )));
+        assert!(app.workspace.update_banners.app_version.is_none());
+        assert!(app.prefs.update_view().banners.app_version.is_none());
+        assert!(app.workspace.update_banners.engine_version.is_some());
+        let state = update::UpdateState::load(dir.path());
+        assert_eq!(state.dismissed_app_version.as_deref(), Some(target.as_str()));
+        assert!(dir.path().join("update-state.json").is_file());
+    }
+
+    #[test]
+    fn update_preference_toggles_reach_center_and_remain_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = blocked_app(dir.path());
+        let center = seed_center(dir.path(), bundled_engine());
+        install_center(&mut app, center);
+        assert!(app.prefs.update_view().automatic_checks);
+        assert!(app.prefs.update_view().native_notifications);
+        let _ = app.update(Message::Preferences(preferences::Message::Update(
+            UpdateUserAction::SetAutomaticChecks(false),
+        )));
+        assert!(!app.prefs.automatic_update_checks());
+        assert!(app.prefs.native_update_notifications());
+        assert!(!app.prefs.update_view().automatic_checks);
+        assert!(app.prefs.update_view().native_notifications);
+        let _ = app.update(Message::Preferences(preferences::Message::Update(
+            UpdateUserAction::SetNativeNotifications(false),
+        )));
+        assert!(!app.prefs.automatic_update_checks());
+        assert!(!app.prefs.native_update_notifications());
+        assert!(!app.prefs.update_view().automatic_checks);
+        assert!(!app.prefs.update_view().native_notifications);
+    }
+
+    #[test]
+    fn service_ready_writes_handshake_schedules_check_and_result_watch_shows_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = blocked_app(dir.path());
+        let updates = dir.path().join("updates");
+        std::fs::create_dir_all(&updates).unwrap();
+        let handshake = updates.join("handshake-test.marker");
+        app.pending_handshake = Some(handshake.clone());
+        let center = seed_center(dir.path(), bundled_engine());
+        install_center(&mut app, center);
+        let task = app.service_event(Update::Ready);
+        assert!(handshake.is_file());
+        assert!(task.units() > 0);
+        assert!(!app.quitting);
+        let target = target_version();
+        let record = update::UpdateResultRecord {
+            schema: 1,
+            outcome: update::UpdateResultOutcome::Updated,
+            reason: update::UpdateResultReason::Success,
+            from_version: installed_version().to_string(),
+            to_version: target.clone(),
+        };
+        let _ = app.update(Message::Update(UpdateEvent::ResultWatch(Some(record))));
+        assert_eq!(
+            app.workspace.notice,
+            format!("Utterlane Desktop {target} is installed.")
+        );
     }
 }

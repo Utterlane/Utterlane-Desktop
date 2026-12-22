@@ -47,11 +47,11 @@ impl EngineProber for LocalEngineProber {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct StagedEngine {
     pub identity: EngineIdentity,
     pub root: PathBuf,
-    _staging: tempfile::TempDir,
+    _staging: std::sync::Arc<tempfile::TempDir>,
 }
 
 impl StagedEngine {
@@ -61,7 +61,7 @@ impl StagedEngine {
         Self {
             identity,
             root,
-            _staging: staging,
+            _staging: std::sync::Arc::new(staging),
         }
     }
 }
@@ -299,7 +299,7 @@ pub(crate) fn stage_engine_update_with(
     Ok(StagedEngine {
         identity,
         root: extracted.engine_root,
-        _staging: staging,
+        _staging: std::sync::Arc::new(staging),
     })
 }
 
