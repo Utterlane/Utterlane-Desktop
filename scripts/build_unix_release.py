@@ -18,14 +18,18 @@ from urllib.request import urlopen
 
 if __package__:
     from . import package_unix as package
+    from . import release_update_metadata
     from .package_windows import REPOSITORY_ROOT as ROOT, sha256_file
 else:
     import package_unix as package
+    import release_update_metadata
     from package_windows import REPOSITORY_ROOT as ROOT, sha256_file
 
 
 PUBLIC_DESKTOP = "https://github.com/Utterlane/Utterlane-Desktop"
 SWAY_LOCK = ROOT / "native/wayland-hud/Cargo.lock"
+UPDATER_MANIFEST = ROOT / "crates/updater/Cargo.toml"
+UPDATER_BINARY = "utterlane-updater"
 LINUX_DEPS = (
     "libasound2-dev", "libwayland-dev", "libx11-dev", "libxcb1-dev", "libxkbcommon-dev",
     "libxkbcommon-x11-dev", "pkg-config", "patchelf", "qt6-base-dev", "qt6-declarative-dev",
@@ -101,7 +105,7 @@ def native_environment(platform):
 
 def copy(source, destination):
     destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, destination)
+    shutil.copy2(source, destination)
 
 
 def stage_libraries(source, destination, names, platform):
@@ -224,7 +228,13 @@ def build_engine(work, payload, platform, env, jobs):
     copy(speaker / "utterlane-speaker-stream", directory / "utterlane-speaker-stream")
     copy(source / "LICENSE", payload / "licenses/CrispASR-LICENSE.txt")
     copy(source / "THIRD_PARTY_NOTICES.txt", payload / "licenses/CrispASR-THIRD-PARTY-NOTICES.txt")
-    return source
+    # Engine-only archives carry the notices inside the engine tree beside the binaries.
+    copy(source / "LICENSE", directory / "LICENSE.txt")
+    copy(source / "THIRD_PARTY_NOTICES.txt", directory / "THIRD_PARTY_NOTICES.txt")
+    engine_version = release_update_metadata.normalize_engine_version(
+        run(directory / "crispasr", "--version", capture=True, env=env)
+    )
+    return source, engine_version
 
 
 def build_rust_and_hud(payload, work, env, platform, jobs):
@@ -233,7 +243,7 @@ def build_rust_and_hud(payload, work, env, platform, jobs):
     manifest = ROOT / "crates/iced-app/Cargo.toml"
     worker = ROOT / "crates/local-asr/Cargo.toml"
     vendor = work / "vendor"
-    sync = ["--sync", worker]
+    sync = ["--sync", worker, "--sync", UPDATER_MANIFEST]
     if package.linux(platform):
         sync.extend(("--sync", SWAY_LOCK.with_name("Cargo.toml")))
     generated = run("cargo", "vendor", "--locked", "--versioned-dirs",
@@ -275,12 +285,14 @@ def build_rust_and_hud(payload, work, env, platform, jobs):
     for manifest, binary in (
         (manifest, "utterlane"),
         (worker, "utterlane-speech-worker"),
+        (UPDATER_MANIFEST, UPDATER_BINARY),
     ):
         feature = ["--features", "wlroots-hud"] if package.linux(platform) and binary == "utterlane" else []
         run("cargo", "--config", config, "build", "--release", "--locked", "--offline", "--manifest-path", manifest,
             "--bin", binary, *feature, env=env)
     copy(target / "release/utterlane", payload / "utterlane")
     copy(target / "release/utterlane-speech-worker", payload / "crispasr/utterlane-speech-worker")
+    copy(target / "release" / UPDATER_BINARY, payload / UPDATER_BINARY)
     if not package.linux(platform):
         return cargo_sources
 
@@ -370,6 +382,9 @@ def build(args, pin):
     package.check_identity(args.platform, version, commit, tag)
     if env.get("GITHUB_SHA", commit) != commit:
         raise ValueError("source checkout differs from the runner event")
+    metadata_path = Path(getattr(args, "update_metadata", None) or release_update_metadata.DEFAULT_METADATA)
+    metadata = release_update_metadata.load_release_metadata(metadata_path)
+    release_update_metadata.validate_release_compatibility(metadata, version)
     work = args.scratch.resolve()
     if work.is_relative_to(ROOT):
         raise ValueError("native release scratch must be outside the source checkout")
@@ -380,14 +395,28 @@ def build(args, pin):
     jobs = min(8, os.cpu_count() or 1)
 
     cargo_sources = build_rust_and_hud(payload, work, env, args.platform, jobs)
-    crispasr = build_engine(work, payload, args.platform, env, jobs)
+    crispasr, engine_version = build_engine(work, payload, args.platform, env, jobs)
     ffmpeg, amr_archive = build_codec(pin, args.platform, work, payload, env, jobs)
+    identity = release_update_metadata.build_engine_identity(
+        payload, args.platform, engine_version,
+        package.CRISPASR_REVISION, package.GGML_REVISION, metadata,
+    )
+    release_update_metadata.write_engine_identity(payload, identity)
+    release_update_metadata.verify_engine_identity(payload, identity)
     record_sources(args.output, payload, work, crispasr, ffmpeg, amr_archive, cargo_sources,
                    (version, commit), args.platform, env)
-    print(package.assemble(argparse.Namespace(
+    runtime_archive = package.assemble(argparse.Namespace(
         platform=args.platform, payload=payload, output=args.output,
         cargo_manifest=ROOT / "crates/desktop/Cargo.toml", source_commit=commit, tag=tag,
-    )))
+        update_metadata=metadata_path,
+    ))
+    engine_archive = args.output / release_update_metadata.engine_archive_name(
+        identity["engine_id"], args.platform
+    )
+    if not engine_archive.is_file():
+        raise ValueError(f"engine archive was not written: {engine_archive}")
+    print(runtime_archive)
+    print(engine_archive)
 
 
 def main():
@@ -396,12 +425,18 @@ def main():
     parser.add_argument("--platform", required=True, choices=package.PLATFORMS)
     parser.add_argument("--scratch", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--update-metadata", type=Path, default=release_update_metadata.DEFAULT_METADATA)
     args = parser.parse_args()
     with package.CODEC_PIN.open("rb") as stream:
         pin = tomllib.load(stream)
     try:
         if args.command == "plan":
-            print(json.dumps({"platform": args.platform, "codec": pin, "linux_build_dependencies": LINUX_DEPS}, indent=2))
+            print(json.dumps({
+                "platform": args.platform,
+                "codec": pin,
+                "linux_build_dependencies": LINUX_DEPS,
+                "update_metadata": str(args.update_metadata),
+            }, indent=2))
         elif args.command == "admit":
             admit(pin, args.platform)
         else:

@@ -16,11 +16,13 @@ import tarfile
 import tomllib
 
 if __package__:
+    from . import release_update_metadata
     from .package_windows import (
         REPOSITORY_ROOT, VERSION_PATTERN, PackagerError,
         is_model_weight, is_safe_relative,
     )
 else:
+    import release_update_metadata
     from package_windows import (
         REPOSITORY_ROOT, VERSION_PATTERN, PackagerError,
         is_model_weight, is_safe_relative,
@@ -36,8 +38,9 @@ GGML_REPOSITORY = "https://github.com/CrispStrobe/ggml.git"
 GGML_REVISION = "b2c04a757044b418009c9ec7b36485429f0b714e"
 C2PA_REPOSITORY = "https://github.com/CrispStrobe/c2pa-audio"
 CODEC_PIN = REPOSITORY_ROOT / "native/audio-codec/ffmpeg-unix.toml"
+DEFAULT_UPDATE_METADATA = REPOSITORY_ROOT / "native/release-update.json"
 EXECUTABLES = {
-    "utterlane", "utterlane-audio-codec", "crispasr/crispasr",
+    "utterlane", "utterlane-updater", "utterlane-audio-codec", "crispasr/crispasr",
     "crispasr/utterlane-speech-worker", "crispasr/utterlane-speaker-stream",
     "hud/kde/utterlane-kde-hud", "native/wayland-hud/utterlane-wlroots-hud",
 }
@@ -79,6 +82,7 @@ def required_payload(platform):
     names = (EXECUTABLES - LINUX_HUD) | NATIVE_NOTICES
     names |= {f"crispasr/lib{name}{extension}" for name in ENGINE_LIBRARIES}
     names |= {f"lib{name}{extension}" for name in CODEC_LIBRARIES}
+    names |= {"engine.json", "crispasr/LICENSE.txt", "crispasr/THIRD_PARTY_NOTICES.txt"}
     return names | LINUX_HUD if linux(platform) else names
 
 
@@ -199,51 +203,99 @@ def write_bytes(archive, name, data):
     archive.addfile(entry, io.BytesIO(data))
 
 
+def validate_identity_contract(identity, platform, version, metadata):
+    release_update_metadata.validate_engine_identity(identity)
+    release_update_metadata.validate_release_compatibility(metadata, version)
+    if identity["platform"] != platform:
+        raise PackagerError("engine identity platform differs from the package platform")
+    expected_id = release_update_metadata.engine_id(CRISPASR_REVISION, GGML_REVISION)
+    if identity["engine_id"] != expected_id:
+        raise PackagerError("engine identity does not match the pinned revisions")
+    if identity["crispasr_revision"] != CRISPASR_REVISION or identity["ggml_revision"] != GGML_REVISION:
+        raise PackagerError("engine identity revisions differ from the pinned release revisions")
+    if identity["min_app_version"] != metadata["engine_min_app_version"]:
+        raise PackagerError("engine identity min_app_version differs from release metadata")
+    return identity
+
+
+def payload_identity(payload, platform, version, metadata):
+    identity, _ = release_update_metadata.read_engine_identity(payload)
+    return validate_identity_contract(identity, platform, version, metadata)
+
+
 def assemble(args):
     platform = args.platform
     version = release_version(args.cargo_manifest)
     check_identity(platform, version, args.source_commit, args.tag)
+    metadata_path = getattr(args, "update_metadata", None) or DEFAULT_UPDATE_METADATA
+    metadata = release_update_metadata.load_release_metadata(Path(metadata_path))
+    identity = payload_identity(args.payload, platform, version, metadata)
     files = package_files(platform, args.payload)
     read_native_record(files[NATIVE_RECORD].read_bytes(), platform, args.source_commit)
     root = f"{PREFIX}-{version}-{platform}"
     output = args.output / f"{root}.tar.gz"
+    engine_output = args.output / release_update_metadata.engine_archive_name(
+        identity["engine_id"], platform
+    )
     pending = output.with_suffix(".gz.partial")
     if output.exists():
         raise PackagerError(f"output already exists: {output}")
+    if engine_output.exists() or engine_output.is_symlink():
+        raise PackagerError(f"output already exists: {engine_output}")
 
     manifest = {
         "schema": 1, "version": version, "platform": platform,
         "source_commit": args.source_commit, "files": {},
     }
-    with tarfile.open(pending, "x:gz", compresslevel=3) as archive:
-        for path, source in sorted(files.items()):
-            relative = target_path(platform, path)
-            entry = tarfile.TarInfo(f"{root}/{relative}")
-            entry.mode = 0o755 if path in EXECUTABLES else 0o644
-            with source.open("rb") as stream:
-                entry.size = os.fstat(stream.fileno()).st_size
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                stream.seek(0)
-                archive.addfile(entry, stream)
-            manifest["files"][relative] = {"mode": entry.mode, "bytes": entry.size, "sha256": digest}
-        if not linux(platform):
-            path = "Utterlane.app/Contents/Info.plist"
-            data = app_plist(version)
-            write_bytes(archive, f"{root}/{path}", data)
-            manifest["files"][path] = {
-                "mode": 0o644, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
-            }
-        write_bytes(archive, f"{root}/manifest.json", json.dumps(manifest, indent=2, sort_keys=True).encode())
-    verify(pending, platform, args.source_commit, args.tag)
-    os.link(pending, output)  # Write once; never replace a concurrent or existing package.
-    pending.unlink()
-    return output
+    created_engine = None
+    try:
+        with tarfile.open(pending, "x:gz", compresslevel=3) as archive:
+            for path, source in sorted(files.items()):
+                relative = target_path(platform, path)
+                entry = tarfile.TarInfo(f"{root}/{relative}")
+                entry.mode = 0o755 if path in EXECUTABLES else 0o644
+                with source.open("rb") as stream:
+                    entry.size = os.fstat(stream.fileno()).st_size
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    stream.seek(0)
+                    archive.addfile(entry, stream)
+                manifest["files"][relative] = {"mode": entry.mode, "bytes": entry.size, "sha256": digest}
+            if not linux(platform):
+                path = "Utterlane.app/Contents/Info.plist"
+                data = app_plist(version)
+                write_bytes(archive, f"{root}/{path}", data)
+                manifest["files"][path] = {
+                    "mode": 0o644, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                }
+            write_bytes(archive, f"{root}/manifest.json", json.dumps(manifest, indent=2, sort_keys=True).encode())
+        verify(pending, platform, args.source_commit, args.tag, metadata_path)
+        created_engine, _bytes, _sha = release_update_metadata.create_engine_archive(
+            args.payload, args.output
+        )
+        os.link(pending, output)  # Write once; never replace a concurrent or existing package.
+        pending.unlink()
+        return output
+    except BaseException:
+        try:
+            pending.unlink()
+        except FileNotFoundError:
+            pass
+        if created_engine is not None:
+            try:
+                created_engine.unlink()
+            except FileNotFoundError:
+                pass
+        raise
 
 
-def verify(path, platform, source_commit, tag):
+def verify(path, platform, source_commit, tag, metadata_path=None):
     seen = {}
     manifest = None
     native_record = None
+    identity_bytes = None
+    engine_relative = target_path(platform, "engine.json")
+    metadata_file = Path(metadata_path or DEFAULT_UPDATE_METADATA)
+    metadata = release_update_metadata.load_release_metadata(metadata_file)
     with tarfile.open(path, "r|gz") as archive:
         for item in archive:
             if not item.isreg() or not is_safe_relative(item.name) or ":" in item.name:
@@ -256,23 +308,27 @@ def verify(path, platform, source_commit, tag):
             if is_model_weight(relative):
                 raise PackagerError(f"{relative}: model weights are never packaged")
             with archive.extractfile(item) as stream:
-                if relative in ("manifest.json", target_path(platform, NATIVE_RECORD)):
-                    if item.size > 1024 * 1024:
+                if relative in ("manifest.json", target_path(platform, NATIVE_RECORD), engine_relative):
+                    if item.size > 4 * 1024 * 1024:
                         raise PackagerError(f"oversized package record: {relative}")
                     data = stream.read()
                     if relative == "manifest.json":
                         if manifest is not None:
                             raise PackagerError("multiple package manifests")
                         manifest = json.loads(data)
-                    else:
+                    elif relative == target_path(platform, NATIVE_RECORD):
                         native_record = read_native_record(data, platform, source_commit)
+                    else:
+                        if identity_bytes is not None:
+                            raise PackagerError("multiple engine identity records")
+                        identity_bytes = data
                     digest = hashlib.sha256(data).hexdigest()
                 else:
                     digest = hashlib.file_digest(stream, "sha256").hexdigest()
             seen[item.name] = {"mode": item.mode, "bytes": item.size, "sha256": digest}
 
-    if manifest is None or native_record is None:
-        raise PackagerError("missing package manifest or native build record")
+    if manifest is None or native_record is None or identity_bytes is None:
+        raise PackagerError("missing package manifest, engine identity or native build record")
     check_identity(platform, manifest["version"], source_commit, tag)
     if manifest["schema"] != 1 or (manifest["platform"], manifest["source_commit"]) != (platform, source_commit):
         raise PackagerError("unexpected archive platform, source or manifest schema")
@@ -300,6 +356,35 @@ def verify(path, platform, source_commit, tag):
             raise PackagerError(f"invalid archive file size or mode: {name}")
     if missing := layout.keys() - expected.keys():
         raise PackagerError(f"missing archive entries: {', '.join(sorted(missing))}")
+
+    try:
+        identity = json.loads(identity_bytes)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise PackagerError(f"malformed engine.json: {error}") from error
+    validate_identity_contract(identity, platform, manifest["version"], metadata)
+    engine_prefix = "" if linux(platform) else "Utterlane.app/Contents/MacOS/"
+    archived_engine = {}
+    for name, info in seen.items():
+        relative = name.removeprefix(f"{root}/")
+        if relative.startswith(engine_prefix):
+            payload_relative = relative.removeprefix(engine_prefix)
+            if payload_relative.startswith("crispasr/"):
+                archived_engine[payload_relative] = info
+    expected_engine = {entry["path"]: entry for entry in identity["files"]}
+    if set(archived_engine) != set(expected_engine):
+        missing = sorted(set(expected_engine) - set(archived_engine))
+        extra = sorted(set(archived_engine) - set(expected_engine))
+        raise PackagerError(
+            f"engine archive inventory differs (missing {missing}, extra {extra})"
+        )
+    for relative, entry in expected_engine.items():
+        actual = archived_engine[relative]
+        if (
+            actual["bytes"] != entry["bytes"]
+            or actual["sha256"] != entry["sha256"]
+            or actual["mode"] != entry["mode"]
+        ):
+            raise PackagerError(f"{relative}: engine inventory bytes, SHA-256 or mode differ")
     return manifest
 
 
@@ -316,12 +401,13 @@ def main():
         command.add_argument("--platform", choices=PLATFORMS, required=True)
         command.add_argument("--source-commit", required=True)
         command.add_argument("--tag")
+        command.add_argument("--update-metadata", type=Path, default=DEFAULT_UPDATE_METADATA)
     args = parser.parse_args()
     try:
         if args.command == "assemble":
             print(assemble(args))
         else:
-            print(json.dumps(verify(args.archive, args.platform, args.source_commit, args.tag)))
+            print(json.dumps(verify(args.archive, args.platform, args.source_commit, args.tag, args.update_metadata)))
     except (OSError, EOFError, ValueError, KeyError, TypeError, tarfile.TarError, PackagerError) as error:
         parser.exit(1, f"Unix package refused: {error}\n")
 

@@ -74,6 +74,15 @@ jobs:
       - name: Test local-asr
         run: cargo test --locked --manifest-path crates/local-asr/Cargo.toml
 
+      - name: Test update
+        run: cargo test --locked --manifest-path crates/update/Cargo.toml
+
+      - name: Test updater
+        run: cargo test --locked --manifest-path crates/updater/Cargo.toml
+
+      - name: Build the portable updater helper
+        run: cargo build --locked --manifest-path crates/updater/Cargo.toml --bin utterlane-updater
+
       - name: Test platform-actions
         run: cargo test --locked --manifest-path crates/platform-actions/Cargo.toml
 
@@ -106,10 +115,10 @@ jobs:
           cargo test --locked --manifest-path crates/app/headless/Cargo.toml --test public_protocol
 
       - name: Test build scratch and Windows packaging fixtures
-        run: python -B -m unittest tests.test_build_scratch tests.test_package_windows tests.test_windows_engine_config tests.test_build_release
+        run: python -B -m unittest tests.test_build_scratch tests.test_package_windows tests.test_windows_engine_config tests.test_build_release tests.test_release_update_metadata tests.test_update_release_workflow tests.test_update_fixture_swap
 
       - name: Test Unix packaging and release asset fixtures without native inputs
-        run: python -B -m unittest tests.test_package_unix tests.test_unix_build_recipe tests.test_verify_unix_runtime tests.test_release_asset_set
+        run: python -B -m unittest tests.test_package_unix tests.test_unix_build_recipe tests.test_verify_unix_runtime tests.test_release_asset_set tests.test_release_update_metadata tests.test_update_release_workflow
 
       # The iced-app suite boots the real app runtime. On windows-latest a later
       # App::boot in the same process can abort with STATUS_ACCESS_VIOLATION even

@@ -22,16 +22,20 @@ from unittest.mock import patch
 import zipfile
 
 from scripts import build_release as R
+from scripts import package_unix as UNIX_PINS
 from scripts import package_windows as PACKAGER
+from scripts import release_update_metadata as METADATA
 from scripts import windows_codec_release as CODEC
 from tests.test_package_windows import Artifacts
 
 
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 SOURCE_URL = "https://example.invalid/utterlane-desktop"
 VERSION = "1.2.3"
 RUNTIME_NAME = f"Utterlane-Desktop-{VERSION}-windows-x64.zip"
 SOURCE_NAME = f"Utterlane-Desktop-{VERSION}-linux-x64-sources.tar.gz"
+ENGINE_ARCHIVE_NAME = f"Utterlane-CrispASR-{METADATA.engine_id(UNIX_PINS.CRISPASR_REVISION, UNIX_PINS.GGML_REVISION)}-windows-x64.zip"
 
 
 def git(cwd: Path, *arguments: str) -> str:
@@ -87,6 +91,8 @@ class Fixture:
         git(self.checkout, "remote", "add", "origin", "https://example.invalid/utterlane-desktop.git")
         files = {
             "crates/desktop/Cargo.toml": f'[package]\nname = "utterlane-desktop"\nversion = "{VERSION}"\n',
+            "native/release-update.json": (REPOSITORY_ROOT / "native" / "release-update.json")
+            .read_text(encoding="utf-8"),
             "native/tiers/baseline.cmake": "# fixture\n",
             "native/tiers/avx2.cmake": "# fixture\n",
             "native/tiers/avx512.cmake": "# fixture\n",
@@ -184,6 +190,7 @@ class PreflightAndPlanTests(unittest.TestCase):
         self.assertEqual(Path(plan["inputs"]["codec_source_bundle"]), fixture.store / "historical" / SOURCE_NAME)
         names = [step["name"] for step in plan["steps"]]
         self.assertEqual(names[:3], ["stage-codec", "build-app", "build-speech-worker"])
+        self.assertEqual(names[3], "build-updater")
         self.assertEqual(names[-2:], ["package-windows", "verify-windows-package"])
         self.assertIn("build-engine-baseline", names)
         self.assertIn("build-engine-avx2", names)
@@ -193,6 +200,13 @@ class PreflightAndPlanTests(unittest.TestCase):
         self.assertIn("--offline", app["cargo_arguments"])
         self.assertEqual(Path(app["wrapper_command"][2]).parts[-2:], ("scripts", "build_scratch.py"))
         self.assertIn(R.RUST_TOOLCHAIN, app["wrapper_command"])
+        updater = next(step for step in plan["steps"] if step["name"] == "build-updater")
+        self.assertIn("--locked", updater["cargo_arguments"])
+        self.assertIn("--offline", updater["cargo_arguments"])
+        self.assertIn("crates/updater/Cargo.toml", updater["cargo_arguments"])
+        self.assertIn("utterlane-updater", updater["cargo_arguments"])
+        package = next(step for step in plan["steps"] if step["name"] == "package-windows")
+        self.assertIn("engine.json", json.dumps(plan))
         for tier in ("baseline", "avx2", "avx512"):
             step = next(step for step in plan["steps"] if step["name"] == f"build-engine-{tier}")
             self.assertIn(str(fixture.checkout / "native/tiers" / f"{tier}.cmake"), step["configure"])
@@ -201,6 +215,7 @@ class PreflightAndPlanTests(unittest.TestCase):
         outputs = R.expected_release_outputs(fixture.checkout, "windows-x64", VERSION, fixture.output)
         self.assertEqual(Path(plan["outputs"]["zip"]), outputs["zip"])
         self.assertEqual(Path(plan["outputs"]["receipt"]), outputs["receipt"])
+        self.assertEqual(Path(plan["outputs"]["engine_archive"]), outputs["engine_archive"])
         # Planning and preflight create no scratch, output or store entries.
         self.assertFalse(fixture.scratch.exists())
         self.assertFalse(fixture.output.exists())
@@ -242,6 +257,16 @@ class PreflightAndPlanTests(unittest.TestCase):
                 R.prepare(fixture.arguments())
         self.assertIn("wrong host", "\n".join(raised.exception.problems))
         self.assertIn("windows-x64", "\n".join(raised.exception.problems))
+
+    def test_metadata_floor_newer_than_release_is_refused(self):
+        fixture = Fixture(self)
+        metadata = fixture.checkout / "native" / "release-update.json"
+        value = json.loads(metadata.read_text(encoding="utf-8"))
+        value["engine_min_app_version"] = "2.0.0"
+        metadata.write_text(json.dumps(value), encoding="utf-8")
+        with self.assertRaises(R.PreflightError) as raised:
+            fixture.prepare()
+        self.assertIn("2.0.0", "\n".join(raised.exception.problems))
 
     def test_missing_and_changed_pinned_codec_inputs_are_refused(self):
         fixture = Fixture(self)
@@ -373,6 +398,10 @@ class BuildValidationTests(unittest.TestCase):
             version=VERSION, exe=artifacts.exe, codec=artifacts.codec,
             crispasr_dir=artifacts.crispasr, output_root=output,
             source_commit=COMMIT, source_url=SOURCE_URL, source_dirty=False, make_zip=True,
+            updater=artifacts.updater, engine_version="CrispASR 1.2.3",
+            crispasr_revision=UNIX_PINS.CRISPASR_REVISION,
+            ggml_revision=UNIX_PINS.GGML_REVISION,
+            update_metadata=fixture.checkout / "native" / "release-update.json",
         )
         with patch.object(CODEC, "PIN", fixture.pin_path):
             result = PACKAGER.build(spec)
@@ -391,12 +420,19 @@ class BuildValidationTests(unittest.TestCase):
         verification = R.verify_windows_release(context, run, spec, result)
         self.assertEqual(verification["zip_sha256"], result.zip_sha256)
         self.assertEqual(verification["file_count"], result.file_count)
+        self.assertEqual(verification["engine_archive_sha256"], result.engine_archive_sha256)
+        self.assertEqual(verification["engine_identity"]["engine_id"], METADATA.engine_id(UNIX_PINS.CRISPASR_REVISION, UNIX_PINS.GGML_REVISION))
+        self.assertEqual(verification["verifications"]["engine_archive"], "passed")
+        self.assertEqual(verification["verifications"]["engine_identity"], "passed")
         self.assertEqual(calls[0][0], "verify-codec-protocol")
         self.assertTrue(calls[0][1][-1].endswith("Utterlane-Desktop-1.2.3-windows-x64\\utterlane-audio-codec.exe")
                         or calls[0][1][-1].endswith("Utterlane-Desktop-1.2.3-windows-x64/utterlane-audio-codec.exe"))
         # The extracted ZIP is verified with the existing package and codec verifiers.
         self.assertTrue((Path(verification["extracted"]) / "manifest.json").is_file())
         self.assertEqual((Path(verification["extracted"]) / "utterlane.exe").read_bytes(), artifacts.exe.read_bytes())
+        self.assertTrue((Path(verification["extracted"]) / "utterlane-updater.exe").is_file())
+        self.assertTrue((Path(verification["extracted"]) / "engine.json").is_file())
+        self.assertTrue(Path(verification["engine_archive"]).is_file())
 
     def test_verify_windows_release_refuses_planted_weight_in_zip(self):
         fixture = Fixture(self)

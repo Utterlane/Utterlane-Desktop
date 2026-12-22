@@ -26,6 +26,7 @@ class UnixBuildRecipeTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             plan = json.loads(result.stdout)
             self.assertEqual(plan["platform"], platform)
+            self.assertEqual(Path(plan["update_metadata"]), ROOT / "native" / "release-update.json")
             self.assertRegex(plan["codec"]["ffmpeg"]["tree"], r"^[0-9a-f]{40}$")
             self.assertRegex(plan["codec"]["opencore_amr"]["sha256"], r"^[0-9a-f]{64}$")
             flags = plan["codec"]["ffmpeg"]["configure"]
@@ -43,6 +44,19 @@ class UnixBuildRecipeTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "Unix codec redistribution is not approved"):
             admit({"redistribution_approved": False, "platforms": ["linux-x64"]}, "linux-x64")
+
+    def test_recipe_wires_updater_engine_identity_notices_and_engine_archive(self):
+        source = BUILD_RECIPE.read_text(encoding="utf-8")
+        self.assertIn("crates/updater/Cargo.toml", source)
+        self.assertIn("utterlane-updater", source)
+        self.assertIn("build_engine_identity", source)
+        self.assertIn("write_engine_identity", source)
+        self.assertIn("load_release_metadata", source)
+        self.assertIn('directory / "LICENSE.txt"', source)
+        self.assertIn('directory / "THIRD_PARTY_NOTICES.txt"', source)
+        self.assertIn("normalize_engine_version", source)
+        self.assertIn("package.CRISPASR_REVISION", source)
+        self.assertIn("package.GGML_REVISION", source)
 
 
 if __name__ == "__main__":
