@@ -1509,7 +1509,6 @@ pub struct App {
     update_sequence: u64,
     #[cfg(test)]
     startup_exit_requested: bool,
-    queued_bundled_engine: Option<u64>,
 }
 
 #[cfg(test)]
@@ -2317,7 +2316,6 @@ impl App {
                 update_sequence: crate::update_runtime::NOTIFICATION_UPDATE_SEQUENCE_BASE,
                 #[cfg(test)]
                 startup_exit_requested: exit_for_startup,
-                queued_bundled_engine: None,
             },
             Task::batch(tasks),
         )
@@ -3154,22 +3152,6 @@ impl App {
         self.prefs.observe(&event);
         if previous_discard_key != self.prefs.discard_key() {
             self.clear_discard_prompt();
-        }
-        if matches!(&event, Update::SpeechEngineSelectionFinished { applied: false }) {
-            self.queued_bundled_engine = None;
-        }
-        if let Some(request_id) = self.queued_bundled_engine
-            && matches!(
-                &event,
-                Update::Options { engine: None, .. } | Update::EngineSummary(_)
-            )
-            && !self.prefs.external_engine_selected()
-        {
-            self.queued_bundled_engine = None;
-            if !self.try_send(Request::UseBundledEngine { request_id }) {
-                self.workspace.notice =
-                    "Workspace service unavailable. Close and reopen Utterlane.".into();
-            }
         }
         match event {
             Update::Ready => {
@@ -5422,18 +5404,6 @@ impl App {
                         }
                         return Task::none();
                     }
-                    if let Request::UseBundledEngine { request_id } = &req
-                        && self.prefs.external_engine_selected()
-                        && self.prefs.managed_engine_present()
-                    {
-                        if self.settings_picker.is_none() && self.model_picker.is_none()
-                            && !self.prefs.choosing_model_storage() && !self.prefs.model_selection_busy()
-                        {
-                            self.queued_bundled_engine = Some(*request_id);
-                            self.check_speech_selection(Request::SelectEngine(None));
-                        }
-                        return Task::none();
-                    }
                     if let Request::SaveCorrection { submission, .. } = &req {
                         let submission = *submission;
                         if !self.try_send(req) {
@@ -6250,6 +6220,7 @@ mod update_tests {
     use crate::update_center::UpdateAction;
     use crate::update_runtime::NOTIFICATION_UPDATE_SEQUENCE_BASE;
     use std::collections::BTreeMap;
+    use std::fs;
     use update::{
         AppRelease, AppUpdateContext, ArchiveFormat, CheckOutcome, EngineRelease,
         PreparedAppUpdate, StoredLatest, UpdateManifest,
@@ -6331,6 +6302,30 @@ mod update_tests {
     }
 
     fn seed_center(root: &Path, status: local_asr::engine::ActiveEngineStatus) -> UpdateCenter {
+        let platform = local_asr::engine::current_platform();
+        let install = root.join("update-install");
+        fs::create_dir_all(&install).unwrap();
+        let exe = match platform {
+            "windows-x64" => install.join("utterlane.exe"),
+            "linux-x64" => install.join("utterlane"),
+            _ => install.join("Utterlane.app/Contents/MacOS/utterlane"),
+        };
+        if let Some(parent) = exe.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&exe, b"exe").unwrap();
+        let helper = match platform {
+            "windows-x64" => install.join("utterlane-updater.exe"),
+            "linux-x64" => install.join("utterlane-updater"),
+            _ => install.join("Utterlane.app/Contents/MacOS/utterlane-updater"),
+        };
+        fs::write(&helper, b"helper").unwrap();
+        let engine_json = match platform {
+            "windows-x64" | "linux-x64" => install.join("engine.json"),
+            _ => install.join("Utterlane.app/Contents/MacOS/engine.json"),
+        };
+        fs::write(&engine_json, b"{}").unwrap();
+        fs::write(install.join("manifest.json"), b"{}").unwrap();
         let mut center = UpdateCenter::new(
             root.to_path_buf(),
             installed_version(),
@@ -6339,7 +6334,7 @@ mod update_tests {
             true,
             true,
             AppLaunchInfo {
-                current_exe: PathBuf::from("C:/Apps/Utterlane/utterlane.exe"),
+                current_exe: exe,
                 launch_args: vec!["--startup".into()],
                 parent_pid: 4242,
                 model: None,
@@ -6595,6 +6590,125 @@ mod update_tests {
         assert!(!app.prefs.native_update_notifications());
         assert!(!app.prefs.update_view().automatic_checks);
         assert!(!app.prefs.update_view().native_notifications);
+    }
+
+    #[test]
+    fn old_version_restores_interrupted_batch_boots_and_shows_rollback_notice() {
+        use utterlane_desktop::migration::{
+            Migration, MigrationWorkspace, pending_migrations_path, run_pending_app_migrations,
+        };
+
+        assert_ne!(utterlane_desktop::PRODUCT_VERSION, "0.51.0");
+        fn affected_settings(_root: &Path) -> Vec<PathBuf> {
+            vec![PathBuf::from("settings.json")]
+        }
+        fn apply_settings(workspace: &MigrationWorkspace) -> Result<(), String> {
+            let old = workspace.read(Path::new("settings.json"))?;
+            let text = String::from_utf8_lossy(&old);
+            workspace.write(
+                Path::new("settings.json"),
+                format!("{text}+migrated").as_bytes(),
+            )
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("settings.json"), b"old-settings").unwrap();
+        fs::create_dir_all(root.join("updates")).unwrap();
+        let pending = serde_json::json!({
+            "schema": 1,
+            "from_version": "0.50.0",
+            "to_version": "0.51.0",
+            "app": [{"id": "settings-v2", "summary": "Update settings layout"}],
+            "engine": []
+        });
+        fs::write(
+            pending_migrations_path(root),
+            serde_json::to_vec(&pending).unwrap(),
+        )
+        .unwrap();
+        let registry = [Migration {
+            id: "settings-v2",
+            introduced_in: "0.51.0",
+            affected: affected_settings,
+            apply: apply_settings,
+        }];
+        // Produce a real completed migration batch with its durable backup and
+        // leave the pending declaration in place to model a crash before the
+        // new application cleared it and before its handshake.
+        run_pending_app_migrations(root, "0.51.0", "20261222T120000Z", &registry).unwrap();
+        assert_eq!(
+            fs::read(root.join("settings.json")).unwrap(),
+            b"old-settings+migrated"
+        );
+        fs::write(
+            pending_migrations_path(root),
+            serde_json::to_vec(&pending).unwrap(),
+        )
+        .unwrap();
+        let result = update::UpdateResultRecord {
+            schema: 1,
+            outcome: update::UpdateResultOutcome::RolledBack,
+            reason: update::UpdateResultReason::StartupExited,
+            from_version: "0.50.0".into(),
+            to_version: "0.51.0".into(),
+        };
+        let result_path = update::result_record_path(root);
+        fs::write(&result_path, serde_json::to_vec(&result).unwrap()).unwrap();
+
+        let (app, _task) = App::boot_with_args(
+            &launch::Options {
+                root: Some(root.to_path_buf()),
+                tray: false,
+                shortcuts: false,
+                startup: false,
+                help: false,
+            },
+            Vec::new(),
+        );
+        assert!(!app.startup_exit_requested, "restored old app must not fatally exit");
+        assert!(app.has_runtime(), "restored old app must start its service");
+        assert_eq!(
+            fs::read(root.join("settings.json")).unwrap(),
+            b"old-settings",
+            "interrupted migration data is restored before preferences are read"
+        );
+        assert!(app.workspace.notice.contains("Update failed."), "{}", app.workspace.notice);
+        assert!(app.workspace.notice.contains("restored"), "{}", app.workspace.notice);
+    }
+
+    #[test]
+    fn external_engine_bundled_action_sends_one_explicit_bundled_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, rx) = blocked_app(dir.path());
+        let external = PathBuf::from("C:/External/crispasr.exe");
+        app.prefs.observe(&Update::Options {
+            writable: true,
+            engine: Some(external.clone()),
+            model: None,
+            mic: None,
+            history: false,
+            job_store: true,
+            vocabulary: Vec::new(),
+        });
+        app.prefs.observe(&Update::EngineSummary(service::EngineSummary {
+            status: local_asr::engine::ActiveEngineStatus {
+                source: local_asr::engine::EngineSource::Managed {
+                    engine_id: "engine-managed".into(),
+                },
+                identity: None,
+                root: None,
+                executable: None,
+            },
+        }));
+        assert!(app.prefs.managed_engine_present());
+        let _ = app.update(Message::Preferences(preferences::Message::UseBundledEngine));
+        match rx.try_recv() {
+            Ok(Request::UseBundledEngine { request_id: 1 }) => {}
+            Ok(_) => panic!("expected one explicit UseBundledEngine request, got another request"),
+            Err(error) => panic!("expected one explicit UseBundledEngine request: {error}"),
+        }
+        assert!(rx.try_recv().is_err(), "no separate SelectEngine step may be queued");
     }
 
     #[test]

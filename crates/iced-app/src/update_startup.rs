@@ -428,6 +428,80 @@ mod tests {
     }
 
     #[test]
+    fn rolled_back_result_rejects_stale_handshake_and_restores_before_notice() {
+        use utterlane_desktop::migration::{Migration, MigrationWorkspace};
+
+        fn affected_settings(_root: &Path) -> Vec<PathBuf> {
+            vec![PathBuf::from("settings.json")]
+        }
+
+        fn apply_settings(workspace: &MigrationWorkspace) -> Result<(), String> {
+            let old = workspace.read(Path::new("settings.json"))?;
+            let text = String::from_utf8_lossy(&old);
+            workspace.write(
+                Path::new("settings.json"),
+                format!("{text}+migrated").as_bytes(),
+            )
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("settings.json"), b"old-settings").unwrap();
+        fs::create_dir_all(root.join("updates")).unwrap();
+        let pending = serde_json::json!({
+            "schema": 1,
+            "from_version": "0.50.0",
+            "to_version": "0.51.0",
+            "app": [{"id": "settings-v2", "summary": "Update settings layout"}],
+            "engine": []
+        });
+        fs::write(
+            pending_migrations_path(root),
+            serde_json::to_vec(&pending).unwrap(),
+        )
+        .unwrap();
+        let registry = [Migration {
+            id: "settings-v2",
+            introduced_in: "0.51.0",
+            affected: affected_settings,
+            apply: apply_settings,
+        }];
+        let handshake = root.join("updates/handshake-stale.marker");
+        prepare_startup_with_registry(
+            root,
+            "0.51.0",
+            "20261222T120000Z",
+            |key| (key == ENV_UPDATE_HANDSHAKE).then(|| handshake.clone().into()),
+            &registry,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(root.join("settings.json")).unwrap(),
+            b"old-settings+migrated"
+        );
+        // A stale handshake exists, but the helper's record proves rollback won.
+        fs::write(&handshake, b"ready\n").unwrap();
+        write_result_fixture(root, &record(UpdateResultOutcome::RolledBack));
+        let old = prepare_startup_with_registry(
+            root,
+            "0.50.0",
+            "20261222T120001Z",
+            |_| None,
+            &registry,
+        )
+        .unwrap();
+        assert!(old.handshake.is_none());
+        assert_eq!(
+            fs::read(root.join("settings.json")).unwrap(),
+            b"old-settings"
+        );
+        let notice = old.notice.unwrap();
+        assert!(notice.contains("Update failed. Previous version 0.50.0 was restored."));
+        assert!(notice.contains("original data was restored"), "{notice}");
+        assert!(!result_record_path(root).exists());
+    }
+
+    #[test]
     fn migration_failure_prevents_boot_service_and_returns_exit_task() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
