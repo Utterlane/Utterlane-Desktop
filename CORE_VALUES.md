@@ -242,6 +242,34 @@ and duration, notably via using incremental and bounded processing (eg, streamin
 - Use adaptive defaults and detected capabilities where practical instead of hard-coded assumptions. If defaults cannot be adaptively set automatically, offer to add a user-facing option.
 - Treat measurements as diagnostic evidence, not as product goals in themselves; an optimization is valuable only when the complete workflow becomes better without violating the other core values.
 
+## 10. One capability-driven transcription pipeline across models
+
+**Intent:** Every speech model should receive the same well-engineered user experience: fast real processing, fast perceived responsiveness, and robust, faithful transcripts. Optimize these together rather than treating model-specific speed tricks as substitutes for a complete workflow.
+
+**In practice:**
+
+- Keep window and span planning, shared seam handling, verified selective repair, capability-driven streaming selection, stable committed-prefix emission, queueing, dictionary corrections, and recovery in one shared transcription pipeline. Model backends plug into that pipeline only through explicit capabilities: usable word timings, overlap-candidate support, maximum live window and context, maximum saved/queue native span and context, local span repair, whole-recording local-attention refinement, native incremental streaming, and memory or thread limits.
+- **Window and span planning:** Plan bounded live windows and model-native saved/queue spans from those capabilities, including context within the native input span, while preserving validated user runtime settings and keeping live transport bounded.
+- **Shared seam handling:** Use one seam reconciliation contract for every timed overlapping model and input path, preserving append-only delivery, deterministic word ownership, and genuine repetitions instead of duplicating seams per model family.
+- **Verified selective repair:** Deliver usable text early from the fast pass and reuse trusted windows only when compact, private, identity-bound receipts prove the same audio, model route and frame coverage; locally re-decode only questionable seams or gaps with bounded local-attention context and strict ordered anchor agreement, and fail closed to full replay whenever proof is absent, corrupt, mismatched, too large or disagrees.
+- **Capability-driven streaming selection:** Use native incremental state where the backend exposes it and it is validated for accuracy, latency, memory, and sustained device behavior; otherwise use bounded windows with the shared seam handling. Document streaming limits honestly, including residual seam duplicates or casing errors that streaming cannot eliminate. A model that cannot decode incrementally must still receive the same responsiveness, robustness, append-only delivery, and recovery behavior instead of a separate degraded workflow.
+- Reduce redundant work across models: avoid re-encoding or re-decoding accumulated audio, double chunking inside both the app and the engine, unbounded working memory, and work that grows quadratically with recording length. Preserve low time to first useful text and bounded latency alongside final accuracy.
+- Propose engine-level improvements, including upstream CrispASR changes, when they benefit a model family or can be exposed as reusable capabilities. Keep model-specific math behind the engine boundary; share the product pipeline across current and future models.
+
+## 11. Prove every transcription or speaker-labeling pipeline change with accuracy and speed evidence
+
+**Intent:** Every change to the transcription pipeline or the speaker-labeling pipeline must earn its place through measured accuracy and speed evidence on representative audio. Correctness, latency, resource use and the complete user workflow are optimized together: a change that preserves or improves user-visible quality can justify a measured cost, while a change that consumes speed, memory or complexity without a meaningful accuracy or reliability gain is not worth shipping, even when its cost looks small. Unit tests and synthetic fixtures guide implementation, but they do not replace model-backed comparison against the previous path.
+
+**In practice:**
+
+- Before implementing or enabling a pipeline change, define the accuracy measure and the speed or resource measure on representative fixtures, and identify the baseline path, model, engine revision, threads, device or host, audio set and scoring rules.
+- Measure both sides on the same inputs and conditions. For speech recognition, report word error rate and substitution, deletion and insertion counts, with seam repeats and casing regressions where relevant. For speaker labeling, report speaker-attribution accuracy, different-speaker errors, unlabeled words or diarization error rate and boundary offsets. Report inference time, stop-to-final latency and time to first useful text for live paths, and memory, thermal or battery behavior when the target permits.
+- Make the trade-off explicit. For example, a 5% speed cost that halves word errors is worthwhile; a 1% speed saving with no meaningful accuracy gain is not. Record the decision, numbers and limits in the relevant QA or performance record so that it can be revisited.
+- Use deterministic model-free tests to guard ownership, cancellation, fallback, bounds and lifecycle, and add model-backed accuracy and speed runs for every behavior change that affects recognition, segmentation, refinement, dictionary, streaming or speaker labeling. Host or emulator evidence must be labelled as such and must not be presented as phone performance.
+- When a required model, fixture or device is unavailable, record the untested path, keep the change opt-in or disabled rather than enabling it on assumption, and state the return trigger and cost for closing the gap.
+
+**How to check:** Before merge or enablement, the QA record links the exact candidate revision, model and audio hashes, engine and thread configuration, baseline and candidate accuracy metrics, speed or latency metrics and the accepted trade-off. A reviewer can reproduce the comparison from the documented command. If the evidence is missing or shows no relevant gain, confirm that the change remains disabled or unmerged and record the pending measurement.
+
 ## Applying these values
 
 Evaluate changes by their effect on the complete user journey: time to start
