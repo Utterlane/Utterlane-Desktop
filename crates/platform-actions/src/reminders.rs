@@ -294,6 +294,67 @@ mod tests {
     }
 
     #[test]
+    fn macos_bridge_submits_after_not_determined_grant_and_when_already_authorized() {
+        let bridge = include_str!("reminders/macos.m");
+        let rust = include_str!("reminders/macos.rs");
+        // Locate the authorization helper and the notification submission path.
+        let authorize_start = bridge
+            .find("static int utterlane_ensure_authorized")
+            .expect("bridge must separate authorization from submission");
+        let notify_start = bridge
+            .find("static int utterlane_notify")
+            .expect("notification bridge entry point");
+        let notify_end = bridge[notify_start..]
+            .find("\nint utterlane_reminder")
+            .map(|offset| notify_start + offset)
+            .expect("reminder bridge entry point");
+        let authorize = &bridge[authorize_start..notify_start];
+        let notify = &bridge[notify_start..notify_end];
+        // Not-determined: request authorization, return only if denied or failed,
+        // re-read settings after the grant, and do not stop at the grant result.
+        assert!(authorize.contains("UNAuthorizationStatusNotDetermined"));
+        assert!(authorize.contains("requestAuthorizationWithOptions"));
+        assert!(
+            authorize.contains("if (answer != 1) return answer;"),
+            "a granted request must continue instead of returning early: {authorize}"
+        );
+        assert!(
+            !authorize.contains("return waitFor(answered, 30) ? answer : 0;"),
+            "not-determined authorization must not return before submission"
+        );
+        assert!(
+            bridge.contains("getNotificationSettingsWithCompletionHandler"),
+            "authorization must read the current notification settings"
+        );
+        assert!(
+            authorize.matches("utterlane_settings(").count() >= 2,
+            "authorization must be re-read after a fresh grant: {authorize}"
+        );
+        // Already-authorized: the authorization helper returns granted before any
+        // request, and utterlane_notify always reaches submission when a body exists.
+        assert!(authorize.contains("UNAuthorizationStatusAuthorized"));
+        assert!(
+            !notify.contains("if (requestPermission) return 1;"),
+            "an already-authorized update with requestPermission must still submit: {notify}"
+        );
+        assert!(notify.contains("if (authorization != 1) return authorization;"));
+        assert!(notify.contains("if (!submit) return 1;"));
+        let submit_start = notify
+            .find("addNotificationRequest")
+            .expect("submission follows authorization");
+        assert!(
+            submit_start > notify.find("if (!submit) return 1;").unwrap(),
+            "authorization gate must precede submission"
+        );
+        assert!(bridge.contains("utterlane_update(bool requestPermission, const char *body)"));
+        assert!(bridge.contains("body != NULL"));
+        // Rust backend: if a bridge reports Granted to an update call, continue
+        // with the submission attempt instead of dropping the notification.
+        assert!(rust.contains("outcome == Outcome::Granted && request_permission"));
+        assert!(rust.contains("utterlane_update(false, body.as_ptr())"));
+    }
+
+    #[test]
     fn update_text_is_fixed_and_accepts_only_safe_version_tokens() {
         assert_eq!(
             UpdateNotice::new(Some("0.51.0"), None).unwrap().body(),

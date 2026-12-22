@@ -23,29 +23,62 @@ static bool waitFor(dispatch_semaphore_t signal, unsigned seconds) {
     return dispatch_semaphore_wait(signal, dispatch_time(DISPATCH_TIME_NOW, (int64_t)seconds * NSEC_PER_SEC)) == 0;
 }
 
-static int utterlane_notify(NSString *identifier, NSString *title, bool requestPermission, const char *body) {
+typedef struct {
+    UNAuthorizationStatus authorizationStatus;
+    UNNotificationSetting alertSetting;
+} UtterlaneSettingsSnapshot;
+
+static bool utterlane_settings(UNUserNotificationCenter *notifications, UtterlaneSettingsSnapshot *outSettings) {
+    dispatch_semaphore_t checked = dispatch_semaphore_create(0);
+    __block UNAuthorizationStatus authorization = UNAuthorizationStatusNotDetermined;
+    __block UNNotificationSetting alert = UNNotificationSettingNotSupported;
+    __block bool loaded = false;
+    [notifications getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+        if (settings) {
+            authorization = settings.authorizationStatus;
+            alert = settings.alertSetting;
+            loaded = true;
+        }
+        dispatch_semaphore_signal(checked);
+    }];
+    if (!waitFor(checked, 5) || !loaded) return false;
+    outSettings->authorizationStatus = authorization;
+    outSettings->alertSetting = alert;
+    return true;
+}
+
+// Separate permission acquisition from delivery. A notification that is already
+// authorized always returns granted here; a freshly granted request also returns
+// granted so its caller can continue to submission instead of stopping at the prompt.
+static int utterlane_ensure_authorized(UNUserNotificationCenter *notifications, bool requestPermission) {
+    UtterlaneSettingsSnapshot settings;
+    if (!utterlane_settings(notifications, &settings)) return 0;
+    if (settings.authorizationStatus == UNAuthorizationStatusNotDetermined) {
+        if (!requestPermission) return 3;
+        dispatch_semaphore_t answered = dispatch_semaphore_create(0);
+        __block int answer = 0;
+        [notifications requestAuthorizationWithOptions:UNAuthorizationOptionAlert completionHandler:^(BOOL granted, NSError *error) {
+            answer = error ? 0 : (granted ? 1 : 3);
+            dispatch_semaphore_signal(answered);
+        }];
+        if (!waitFor(answered, 30)) return 0;
+        if (answer != 1) return answer;
+        // Re-read settings after the grant so a just-authorized notification can be submitted.
+        if (!utterlane_settings(notifications, &settings)) return 0;
+    }
+    if (settings.authorizationStatus != UNAuthorizationStatusAuthorized || settings.alertSetting != UNNotificationSettingEnabled) return 3;
+    return 1;
+}
+
+static int utterlane_notify(NSString *identifier, NSString *title, bool requestPermission, bool submit, const char *body) {
     @autoreleasepool {
         @try {
             UNUserNotificationCenter *notifications = center();
             if (!notifications) return 0;
-            dispatch_semaphore_t checked = dispatch_semaphore_create(0);
-            __block UNNotificationSettings *settings;
-            [notifications getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *value) {
-                settings = value;
-                dispatch_semaphore_signal(checked);
-            }];
-            if (!waitFor(checked, 5)) return 0;
-            if (settings.authorizationStatus == UNAuthorizationStatusNotDetermined && requestPermission) {
-                dispatch_semaphore_t answered = dispatch_semaphore_create(0);
-                __block int answer = 0;
-                [notifications requestAuthorizationWithOptions:UNAuthorizationOptionAlert completionHandler:^(BOOL granted, NSError *error) {
-                    answer = error ? 0 : (granted ? 1 : 3);
-                    dispatch_semaphore_signal(answered);
-                }];
-                return waitFor(answered, 30) ? answer : 0;
-            }
-            if (settings.authorizationStatus != UNAuthorizationStatusAuthorized || settings.alertSetting != UNNotificationSettingEnabled) return 3;
-            if (requestPermission) return 1;
+            int authorization = utterlane_ensure_authorized(notifications, requestPermission);
+            if (authorization != 1) return authorization;
+            // A permission-only command has no body to submit.
+            if (!submit) return 1;
             UNMutableNotificationContent *content = [UNMutableNotificationContent new];
             content.title = title;
             content.body = body ? [NSString stringWithUTF8String:body] : @"";
@@ -73,7 +106,7 @@ static void utterlane_clear_identifier(NSString *identifier) {
 }
 
 int utterlane_reminder(bool requestPermission, const char *body) {
-    return utterlane_notify(reminderIdentifier(), @"Utterlane · Recording reminder", requestPermission, body);
+    return utterlane_notify(reminderIdentifier(), @"Utterlane · Recording reminder", requestPermission, body != NULL, body);
 }
 
 void utterlane_clear_reminder(void) {
@@ -81,7 +114,7 @@ void utterlane_clear_reminder(void) {
 }
 
 int utterlane_update(bool requestPermission, const char *body) {
-    return utterlane_notify(updateIdentifier(), @"Utterlane · Update available", requestPermission, body);
+    return utterlane_notify(updateIdentifier(), @"Utterlane · Update available", requestPermission, body != NULL, body);
 }
 
 void utterlane_clear_update(void) {
