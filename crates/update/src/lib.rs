@@ -6,6 +6,7 @@ pub mod client;
 pub mod engine_update;
 pub mod error;
 pub mod model;
+pub mod portable;
 pub mod state;
 pub mod storage;
 pub mod transport;
@@ -36,6 +37,10 @@ pub use state::{
     run_check,
 };
 pub use storage::ensure_free_space;
+pub use portable::{
+    PortableBackend, ProcessSpawner, StorageProbe, SystemSpawner, SystemStorageProbe,
+    pending_migrations_path, write_pending_migrations,
+};
 pub use cancel::CancelToken;
 pub use error::{BackendFallback, UpdateError};
 pub use model::*;

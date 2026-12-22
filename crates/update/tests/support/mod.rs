@@ -152,6 +152,7 @@ fn serve<F>(
 where
     F: Fn(&FixtureRequest) -> FixtureResponse,
 {
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let mut data = Vec::new();

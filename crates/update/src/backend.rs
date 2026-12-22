@@ -140,6 +140,13 @@ impl PreparedAppUpdate {
             PreparedPayload::Boxed(_) => None,
         }
     }
+
+    pub(crate) fn payload_ref<T: 'static>(&self) -> Option<&T> {
+        match &self.payload {
+            PreparedPayload::Boxed(payload) => payload.downcast_ref::<T>(),
+            PreparedPayload::Installer { .. } => None,
+        }
+    }
 }
 
 pub trait AppUpdateBackend: Send + Sync {
