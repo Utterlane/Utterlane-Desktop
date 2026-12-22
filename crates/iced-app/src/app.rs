@@ -6598,7 +6598,11 @@ mod update_tests {
             Migration, MigrationWorkspace, pending_migrations_path, run_pending_app_migrations,
         };
 
-        assert_ne!(utterlane_desktop::PRODUCT_VERSION, "0.51.0");
+        let mut target = semver::Version::parse(utterlane_desktop::PRODUCT_VERSION).unwrap();
+        target.patch = target.patch.saturating_add(1);
+        let target_version = target.to_string();
+        let from_version = utterlane_desktop::PRODUCT_VERSION.to_string();
+        let introduced: &'static str = Box::leak(target_version.clone().into_boxed_str());
         fn affected_settings(_root: &Path) -> Vec<PathBuf> {
             vec![PathBuf::from("settings.json")]
         }
@@ -6617,8 +6621,8 @@ mod update_tests {
         fs::create_dir_all(root.join("updates")).unwrap();
         let pending = serde_json::json!({
             "schema": 1,
-            "from_version": "0.50.0",
-            "to_version": "0.51.0",
+            "from_version": from_version.clone(),
+            "to_version": target_version.clone(),
             "app": [{"id": "settings-v2", "summary": "Update settings layout"}],
             "engine": []
         });
@@ -6629,14 +6633,14 @@ mod update_tests {
         .unwrap();
         let registry = [Migration {
             id: "settings-v2",
-            introduced_in: "0.51.0",
+            introduced_in: introduced,
             affected: affected_settings,
             apply: apply_settings,
         }];
         // Produce a real completed migration batch with its durable backup and
         // leave the pending declaration in place to model a crash before the
         // new application cleared it and before its handshake.
-        run_pending_app_migrations(root, "0.51.0", "20261222T120000Z", &registry).unwrap();
+        run_pending_app_migrations(root, &target_version, "20261222T120000Z", &registry).unwrap();
         assert_eq!(
             fs::read(root.join("settings.json")).unwrap(),
             b"old-settings+migrated"
@@ -6650,8 +6654,8 @@ mod update_tests {
             schema: 1,
             outcome: update::UpdateResultOutcome::RolledBack,
             reason: update::UpdateResultReason::StartupExited,
-            from_version: "0.50.0".into(),
-            to_version: "0.51.0".into(),
+            from_version,
+            to_version: target_version,
         };
         let result_path = update::result_record_path(root);
         fs::write(&result_path, serde_json::to_vec(&result).unwrap()).unwrap();
