@@ -20,7 +20,7 @@ impl App {
         self.reminder = None;
         self.prefs.clear_desktop_reminder();
         if let Some(client) = &self.reminder_client {
-            client.clear();
+            client.clear_reminders();
         }
     }
 

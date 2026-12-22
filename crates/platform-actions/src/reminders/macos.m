@@ -4,8 +4,12 @@
 #include <stdbool.h>
 #include <unistd.h>
 
-static NSString *identifier(void) {
+static NSString *reminderIdentifier(void) {
     return [NSString stringWithFormat:@"utterlane.recording.%d", getpid()];
+}
+
+static NSString *updateIdentifier(void) {
+    return [NSString stringWithFormat:@"utterlane.update.%d", getpid()];
 }
 
 // Do not request permission in the name of a terminal, script runner, or another app. Unbundled binaries use the in-app fallback.
@@ -19,7 +23,7 @@ static bool waitFor(dispatch_semaphore_t signal, unsigned seconds) {
     return dispatch_semaphore_wait(signal, dispatch_time(DISPATCH_TIME_NOW, (int64_t)seconds * NSEC_PER_SEC)) == 0;
 }
 
-int utterlane_reminder(bool requestPermission, const char *body) {
+static int utterlane_notify(NSString *identifier, NSString *title, bool requestPermission, const char *body) {
     @autoreleasepool {
         @try {
             UNUserNotificationCenter *notifications = center();
@@ -43,9 +47,9 @@ int utterlane_reminder(bool requestPermission, const char *body) {
             if (settings.authorizationStatus != UNAuthorizationStatusAuthorized || settings.alertSetting != UNNotificationSettingEnabled) return 3;
             if (requestPermission) return 1;
             UNMutableNotificationContent *content = [UNMutableNotificationContent new];
-            content.title = @"Utterlane · Recording reminder";
-            content.body = [NSString stringWithUTF8String:body];
-            UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:identifier() content:content trigger:nil];
+            content.title = title;
+            content.body = body ? [NSString stringWithUTF8String:body] : @"";
+            UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:identifier content:content trigger:nil];
             dispatch_semaphore_t submitted = dispatch_semaphore_create(0);
             __block BOOL accepted = NO;
             [notifications addNotificationRequest:request withCompletionHandler:^(NSError *error) {
@@ -57,13 +61,29 @@ int utterlane_reminder(bool requestPermission, const char *body) {
     }
 }
 
-void utterlane_clear_reminder(void) {
+static void utterlane_clear_identifier(NSString *identifier) {
     @autoreleasepool {
         @try {
             UNUserNotificationCenter *notifications = center();
-            NSArray *ids = @[identifier()];
+            NSArray *ids = @[identifier];
             [notifications removePendingNotificationRequestsWithIdentifiers:ids];
             [notifications removeDeliveredNotificationsWithIdentifiers:ids];
-        } @catch (NSException *exception) { /* The in-app reminder has its own lifetime. */ }
+        } @catch (NSException *exception) { /* The in-app surface has its own lifetime. */ }
     }
+}
+
+int utterlane_reminder(bool requestPermission, const char *body) {
+    return utterlane_notify(reminderIdentifier(), @"Utterlane · Recording reminder", requestPermission, body);
+}
+
+void utterlane_clear_reminder(void) {
+    utterlane_clear_identifier(reminderIdentifier());
+}
+
+int utterlane_update(bool requestPermission, const char *body) {
+    return utterlane_notify(updateIdentifier(), @"Utterlane · Update available", requestPermission, body);
+}
+
+void utterlane_clear_update(void) {
+    utterlane_clear_identifier(updateIdentifier());
 }

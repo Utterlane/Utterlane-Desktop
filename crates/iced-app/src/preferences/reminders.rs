@@ -195,10 +195,10 @@ pub(super) struct Reminders {
 impl Reminders {
     fn issue(&mut self, command: Command) -> Effect {
         self.sequence += 1;
-        if matches!(command, Command::Show(Reminder::Recording(_))) {
+        if matches!(&command, Command::Show(Reminder::Recording(_))) {
             self.pending_hour = Some(self.sequence);
         } else {
-            self.pending = Some((self.sequence, command));
+            self.pending = Some((self.sequence, command.clone()));
         }
         Effect::Notify(self.sequence, command)
     }
@@ -242,13 +242,15 @@ impl Preferences {
             self.reminders.permission = Some(outcome);
             return;
         }
-        let Some((pending, command)) = self.reminders.pending else {
+        let Some((pending, _)) = &self.reminders.pending else {
             return;
         };
-        if sequence != pending {
+        if *pending != sequence {
             return;
         }
-        self.reminders.pending = None;
+        let Some((_, command)) = self.reminders.pending.take() else {
+            return;
+        };
         self.reminders.permission = Some(outcome);
         if command == Command::Show(Reminder::Test) {
             self.reminders.test = Some(if outcome == Outcome::Submitted {
@@ -262,7 +264,7 @@ impl Preferences {
     pub fn clear_desktop_reminder(&mut self) {
         self.reminders.pending_hour = None;
         // Ignore a late result after Stop or Dismiss, without interfering with a concurrent permission request.
-        if matches!(self.reminders.pending, Some((_, Command::Show(_)))) {
+        if matches!(&self.reminders.pending, Some((_, Command::Show(_)))) {
             self.reminders.pending = None;
         }
     }

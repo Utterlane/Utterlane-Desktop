@@ -4850,7 +4850,7 @@ impl App {
                     }
                 }
                 Ok(preferences::Effect::ClearDesktopReminder) => {
-                    if let Some(client) = &self.reminder_client { client.clear(); }
+                    if let Some(client) = &self.reminder_client { client.clear_reminders(); }
                 }
                 Ok(preferences::Effect::Request(req)) => {
                     if matches!(&req, Request::SelectEngine(_)) {

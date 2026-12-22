@@ -7,19 +7,29 @@ use std::{
 unsafe extern "C" {
     fn utterlane_reminder(permission_request: bool, body: *const c_char) -> c_int;
     fn utterlane_clear_reminder();
+    fn utterlane_update(permission_request: bool, body: *const c_char) -> c_int;
+    fn utterlane_clear_update();
+}
+
+fn map_result(value: c_int) -> Outcome {
+    match value {
+        1 => Outcome::Granted,
+        2 => Outcome::Submitted,
+        3 => Outcome::Blocked,
+        4 => Outcome::Failed,
+        _ => Outcome::Unavailable,
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Backend {
-    touched: bool,
+    reminder_touched: bool,
+    update_touched: bool,
+    update_permission_requested: bool,
 }
 impl Backend {
     pub fn run(&mut self, command: Command, _: usize) -> Outcome {
-        let body = match command {
-            Command::Show(reminder) => {
-                Some(CString::new(reminder.body()).expect("fixed notification copy"))
-            }
-            Command::RequestPermission => None,
+        match command {
             Command::OpenSystemSettings => {
                 // Launch only the system settings pane, and only after the user explicitly selects that action. This never grants permission.
                 return if std::process::Command::new("/usr/bin/open")
@@ -32,26 +42,36 @@ impl Backend {
                     Outcome::Unavailable
                 };
             }
-        };
-        self.touched |= body.is_some();
-        // The bridge copies the fixed text into an NSString before returning. No Rust object or borrowed pointer is captured by a completion handler.
-        match unsafe {
-            utterlane_reminder(
-                body.is_none(),
-                body.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
-            )
-        } {
-            1 => Outcome::Granted,
-            2 => Outcome::Submitted,
-            3 => Outcome::Blocked,
-            4 => Outcome::Failed,
-            _ => Outcome::Unavailable,
+            Command::RequestPermission => {
+                // The bridge copies the fixed text into an NSString before returning. No Rust object or borrowed pointer is captured by a completion handler.
+                return map_result(unsafe { utterlane_reminder(true, ptr::null()) });
+            }
+            Command::Show(reminder) => {
+                self.reminder_touched = true;
+                let body = CString::new(reminder.body()).expect("fixed notification copy");
+                return map_result(unsafe { utterlane_reminder(false, body.as_ptr()) });
+            }
+            Command::ShowUpdate(notice) => {
+                self.update_touched = true;
+                let body = CString::new(notice.body()).expect("fixed notification copy");
+                // Ask for authorization only the first time an enabled update notification is needed.
+                let request_permission = !self.update_permission_requested;
+                self.update_permission_requested = true;
+                return map_result(unsafe { utterlane_update(request_permission, body.as_ptr()) });
+            }
         }
     }
-    pub fn clear(&mut self) {
-        if std::mem::take(&mut self.touched) {
+    pub fn clear_reminders(&mut self) {
+        if std::mem::take(&mut self.reminder_touched) {
             unsafe {
                 utterlane_clear_reminder();
+            }
+        }
+    }
+    pub fn clear_updates(&mut self) {
+        if std::mem::take(&mut self.update_touched) {
+            unsafe {
+                utterlane_clear_update();
             }
         }
     }
