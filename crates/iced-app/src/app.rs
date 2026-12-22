@@ -1507,6 +1507,8 @@ pub struct App {
     update_confirm_dialog: Option<window::Id>,
     update_invoker: Option<WorkspaceInvoker>,
     update_sequence: u64,
+    #[cfg(test)]
+    startup_exit_requested: bool,
 }
 
 #[cfg(test)]
@@ -2074,6 +2076,14 @@ impl App {
         options: &launch::Options,
         raw_args: Vec<std::ffi::OsString>,
     ) -> (Self, Task<Message>) {
+        Self::boot_with_args_and_env(options, raw_args, |key| std::env::var_os(key))
+    }
+
+    pub(crate) fn boot_with_args_and_env(
+        options: &launch::Options,
+        raw_args: Vec<std::ffi::OsString>,
+        env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> (Self, Task<Message>) {
         let logo = image::load_from_memory_with_format(
             include_bytes!("workspace/assets/utterlane-icon.png"),
             image::ImageFormat::Png,
@@ -2108,11 +2118,12 @@ impl App {
             let data = AppData::open(&requested)?;
             root = data.root.clone();
             local_asr::engine::configure_managed_root(Some(&root.join("engines")));
-            let prepared = match crate::update_startup::prepare_startup(
+            let prepared = match crate::update_startup::prepare_startup_with_registry(
                 &root,
                 utterlane_desktop::PRODUCT_VERSION,
                 &utterlane_desktop::migration::timestamp_now(),
-                |key| std::env::var_os(key),
+                env,
+                utterlane_desktop::migration::APP_MIGRATIONS,
             ) {
                 Ok(prepared) => prepared,
                 Err(_) => {
@@ -2133,6 +2144,7 @@ impl App {
             }
             Ok(())
         })();
+        let startup_failed = result.is_err();
         if fatal_preflight {
             workspace.notice =
                 "Update failed during data migration. The previous version will be restored.".into();
@@ -2208,7 +2220,8 @@ impl App {
             model_readiness,
             runtime_events,
         ];
-        if fatal_preflight {
+        let exit_for_startup = fatal_preflight || (startup_failed && pending_handshake.is_some());
+        if exit_for_startup {
             tasks.push(iced::exit());
         }
         (
@@ -2301,6 +2314,8 @@ impl App {
                 update_confirm_dialog: None,
                 update_invoker: None,
                 update_sequence: crate::update_runtime::NOTIFICATION_UPDATE_SEQUENCE_BASE,
+                #[cfg(test)]
+                startup_exit_requested: exit_for_startup,
             },
             Task::batch(tasks),
         )
@@ -3149,6 +3164,7 @@ impl App {
                                 .into();
                         return iced::exit();
                     }
+                    let _ = crate::update_startup::confirm_startup_commit(&self.root, &path);
                     tasks.push(crate::update_runtime::result_watch(self.root.clone()));
                 }
                 self.send(Request::HourlyReminders(self.prefs.hourly_reminders()));
@@ -6578,5 +6594,28 @@ mod update_tests {
             app.workspace.notice,
             format!("Utterlane Desktop {target} is installed.")
         );
+    }
+
+    #[test]
+    fn startup_failure_under_a_pending_handshake_requests_prompt_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let handshake = dir.path().join("updates/handshake-startup.marker");
+        std::fs::create_dir_all(dir.path().join("updates")).unwrap();
+        std::fs::write(dir.path().join("ui-preferences.json"), b"not-json").unwrap();
+        let (app, task) = App::boot_with_args_and_env(
+            &launch::Options {
+                root: Some(dir.path().to_owned()),
+                tray: false,
+                shortcuts: false,
+                startup: false,
+                help: false,
+            },
+            Vec::new(),
+            |key| (key == update::ENV_UPDATE_HANDSHAKE).then(|| handshake.clone().into_os_string()),
+        );
+        assert!(app.startup_exit_requested);
+        assert!(app.pending_handshake.is_some());
+        assert!(!handshake.exists());
+        assert!(task.units() > 0);
     }
 }

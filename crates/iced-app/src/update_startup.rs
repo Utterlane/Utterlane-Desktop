@@ -11,8 +11,9 @@ use update::{
     take_result_record,
 };
 use utterlane_desktop::migration::{
-    APP_MIGRATIONS, MigrationError, MigrationFailure, read_migration_failure,
-    run_pending_app_migrations,
+    APP_MIGRATIONS, Migration, MigrationError, MigrationFailure, confirm_migration_commit,
+    read_migration_failure, run_pending_app_migrations, run_pending_app_migrations_awaiting_handshake,
+    settle_unconfirmed_migration_commit,
 };
 
 pub struct PreparedStartup {
@@ -28,18 +29,37 @@ pub fn prepare_startup(
     timestamp: &str,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> Result<PreparedStartup, MigrationError> {
-    run_pending_app_migrations(root, current_version, timestamp, &APP_MIGRATIONS)?;
+    prepare_startup_with_registry(root, current_version, timestamp, env, APP_MIGRATIONS)
+}
+
+pub(crate) fn prepare_startup_with_registry(
+    root: &Path,
+    current_version: &str,
+    timestamp: &str,
+    env: impl Fn(&str) -> Option<OsString>,
+    registry: &[Migration],
+) -> Result<PreparedStartup, MigrationError> {
+    settle_unconfirmed_migration_commit(root)?;
     let handshake = env(ENV_UPDATE_HANDSHAKE)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    if handshake.is_some() {
+    if let Some(handshake) = handshake {
+        run_pending_app_migrations_awaiting_handshake(
+            root,
+            current_version,
+            timestamp,
+            registry,
+            &handshake,
+        )?;
         // The restarted application reads a rollback record only after writing its handshake.
+        // The migration commit marker keeps the applied data tied to that handshake.
         return Ok(PreparedStartup {
-            handshake,
+            handshake: Some(handshake),
             migration_failure: None,
             notice: None,
         });
     }
+    run_pending_app_migrations(root, current_version, timestamp, registry)?;
     let Some(record) = take_result_record(root) else {
         return Ok(PreparedStartup {
             handshake: None,
@@ -59,6 +79,10 @@ pub fn prepare_startup(
         migration_failure,
         notice,
     })
+}
+
+pub fn confirm_startup_commit(root: &Path, handshake: &Path) -> io::Result<()> {
+    confirm_migration_commit(root, handshake).map_err(io::Error::other)
 }
 
 fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
@@ -318,6 +342,89 @@ mod tests {
             .map(OsString::from)
             .collect();
         assert_eq!(raw_launch_args(args.clone()), args);
+    }
+
+    #[test]
+    fn migration_commit_waits_for_handshake_and_rolls_back_before_old_app_serves() {
+        use utterlane_desktop::migration::{
+            Migration, MigrationWorkspace, migration_commit_marker_for_test,
+        };
+
+        fn affected_settings(_root: &Path) -> Vec<PathBuf> {
+            vec![PathBuf::from("settings.json")]
+        }
+
+        fn apply_settings(workspace: &MigrationWorkspace) -> Result<(), String> {
+            let old = workspace.read(Path::new("settings.json"))?;
+            let text = String::from_utf8_lossy(&old);
+            workspace.write(
+                Path::new("settings.json"),
+                format!("{text}+migrated").as_bytes(),
+            )
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("settings.json"), b"old-settings").unwrap();
+        fs::create_dir_all(root.join("updates")).unwrap();
+        let pending = serde_json::json!({
+            "schema": 1,
+            "from_version": "0.50.0",
+            "to_version": "0.52.0",
+            "app": [{"id": "settings-v2", "summary": "Update settings layout"}],
+            "engine": []
+        });
+        fs::write(
+            pending_migrations_path(root),
+            serde_json::to_vec(&pending).unwrap(),
+        )
+        .unwrap();
+        let registry = [Migration {
+            id: "settings-v2",
+            introduced_in: "0.51.0",
+            affected: affected_settings,
+            apply: apply_settings,
+        }];
+        let handshake = root.join("updates/handshake-update.marker");
+        let prepared = prepare_startup_with_registry(
+            root,
+            "0.52.0",
+            "20261222T120000Z",
+            |key| (key == ENV_UPDATE_HANDSHAKE).then(|| handshake.clone().into()),
+            &registry,
+        )
+        .unwrap();
+        assert_eq!(prepared.handshake.as_deref(), Some(handshake.as_path()));
+        assert_eq!(
+            fs::read(root.join("settings.json")).unwrap(),
+            b"old-settings+migrated"
+        );
+        assert!(migration_commit_marker_for_test(root).is_file());
+        assert!(!pending_migrations_path(root).exists());
+
+        // The new process failed before writing the handshake; the old app restores data first.
+        let result = UpdateResultRecord {
+            schema: 1,
+            outcome: UpdateResultOutcome::RolledBack,
+            reason: update::UpdateResultReason::StartupExited,
+            from_version: "0.50.0".into(),
+            to_version: "0.52.0".into(),
+        };
+        write_result_fixture(root, &result);
+        let old = prepare_startup_with_registry(
+            root,
+            "0.50.0",
+            "20261222T120001Z",
+            |_| None,
+            &registry,
+        )
+        .unwrap();
+        assert!(old.handshake.is_none());
+        assert_eq!(fs::read(root.join("settings.json")).unwrap(), b"old-settings");
+        assert!(!migration_commit_marker_for_test(root).exists());
+        let notice = old.notice.unwrap();
+        assert!(notice.contains("Update failed. Previous version 0.50.0 was restored."));
+        assert!(notice.contains("original data was restored"));
     }
 
     #[test]
