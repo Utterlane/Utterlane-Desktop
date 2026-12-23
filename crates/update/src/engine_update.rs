@@ -287,9 +287,9 @@ pub(crate) fn stage_engine_update_with(
     progress(UpdateProgress::Probing);
     let model = context.model.as_deref().filter(|model| model.is_file());
     let probed = prober.probe(&selected.executable, model)?;
-    let normalized = local_asr::engine::normalize_version(&probed)
+    let parsed = local_asr::engine::parse_version_output(&probed)
         .map_err(|_| UpdateError::Verification("The staged engine reported an invalid version.".into()))?;
-    if normalized != identity.version {
+    if parsed != identity.version {
         return Err(UpdateError::Verification(
             "The staged engine version differs from the update manifest.".into(),
         ));
