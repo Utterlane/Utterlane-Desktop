@@ -1263,6 +1263,11 @@ mod tests {
         let format = InputFormat { sample_rate: RATE as u32, channels: 1 };
         let bytes: Vec<u8> = source.iter().flat_map(|sample| sample.to_le_bytes()).collect();
         let monitor = LiveMonitor::new(None);
+        // `recognize_windows` normally runs beneath `OwnedLive`, whose capture and
+        // commit paths update the monitor's frame accounting. This direct fixture
+        // must mirror that accounting so skipped conflict frames never leave
+        // `snapshot` subtracting committed and skipped frames from zero.
+        monitor.state().captured_frames = source.len() as u64;
         let mut committed = Vec::new();
         let complete = recognize_windows(
             bytes.as_slice(),
@@ -1294,11 +1299,21 @@ mod tests {
                 ))
             },
             |segment| {
+                {
+                    let mut state = monitor.state();
+                    state.committed_frames += segment.end_frame - segment.start_frame;
+                    state.committed_segments += 1;
+                }
                 committed.push(segment);
                 Ok(())
             },
         )
         .unwrap();
+        let state = monitor.snapshot();
+        assert_eq!(
+            state.pending_frames, 0,
+            "the direct fixture must account for every captured frame: {state:?}"
+        );
         (complete, committed, monitor)
     }
 
