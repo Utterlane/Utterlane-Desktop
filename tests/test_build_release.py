@@ -375,6 +375,27 @@ class BuildValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(R.ReleaseError, "cache UTTERLANE_CPU_TIER"):
             R.validate_tier_build(build, "baseline")
 
+    def test_stage_bundle_reads_build_info_version_from_probe_log(self):
+        vectors = json.loads(
+            (REPOSITORY_ROOT / "tests/fixtures/engine_version_outputs.json").read_text(encoding="utf-8")
+        )
+        real = next(vector for vector in vectors if vector["name"] == "real_build_info_crlf")
+        with tempfile.TemporaryDirectory(prefix="utterlane-release-version-") as temp:
+            logs = Path(temp)
+            (logs / "smoke-engine-baseline.log").write_bytes(real["raw"].encode("utf-8"))
+            self.assertEqual(R.engine_version_from_probe_log(logs), "CrispASR 0.8.61")
+            (logs / "smoke-engine-baseline.log").write_text(
+                "=== build info ===\n  version       : 0.8.61\n", encoding="utf-8"
+            )
+            with self.assertRaises(ValueError):
+                R.engine_version_from_probe_log(logs)
+            (logs / "smoke-engine-baseline.log").write_bytes(b"\xff")
+            with self.assertRaises(ValueError):
+                R.engine_version_from_probe_log(logs)
+        source = (REPOSITORY_ROOT / "scripts/build_release.py").read_text(encoding="utf-8")
+        self.assertIn("parse_engine_version_output", source)
+        self.assertNotIn("normalize_engine_version", source)
+
     def test_toolchain_constant_matches_authoritative_workflow_and_pins(self):
         repository = Path(__file__).resolve().parents[1]
         workflow = (repository / ".github/workflows/desktop-release.yml").read_text(encoding="utf-8")

@@ -25,6 +25,7 @@ from scripts import release_update_metadata as M
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "release_update_metadata.py"
 METADATA = ROOT / "native" / "release-update.json"
+ENGINE_VERSION_OUTPUTS = ROOT / "tests" / "fixtures" / "engine_version_outputs.json"
 COMMIT = "a" * 40
 CRISPASR_REVISION = U.CRISPASR_REVISION
 GGML_REVISION = U.GGML_REVISION
@@ -124,6 +125,52 @@ class ReleaseUpdateMetadataTests(unittest.TestCase):
         self.assertEqual(modes["crispasr/utterlane-speaker-stream"], 0o755)
         self.assertEqual(modes["crispasr/libcrispasr.so"], 0o644)
         self.assertEqual(modes["crispasr/notices/LICENSE.txt"], 0o644)
+
+    def test_version_output_parser_matches_shared_rust_vectors(self) -> None:
+        vectors = json.loads(ENGINE_VERSION_OUTPUTS.read_text(encoding="utf-8"))
+        self.assertTrue(vectors)
+        for vector in vectors:
+            with self.subTest(vector["name"]):
+                if vector["canonical"] is None:
+                    with self.assertRaises(ValueError):
+                        M.parse_engine_version_output(vector["raw"])
+                else:
+                    self.assertEqual(
+                        M.parse_engine_version_output(vector["raw"]),
+                        vector["canonical"],
+                    )
+        real = next(vector for vector in vectors if vector["name"] == "real_build_info_crlf")
+        with self.assertRaises(ValueError):
+            M.normalize_engine_version(real["raw"])
+
+    def test_version_output_parser_cli_reads_raw_stdout_and_rejects_bad_output(self) -> None:
+        vectors = json.loads(ENGINE_VERSION_OUTPUTS.read_text(encoding="utf-8"))
+        real = next(vector for vector in vectors if vector["name"] == "real_build_info_crlf")
+        raw_path = self.root / "crispasr-version.txt"
+        raw_path.write_bytes(real["raw"].encode("utf-8"))
+        success = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "parse-engine-version", "--input", str(raw_path)],
+            cwd=ROOT, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(success.returncode, 0, success.stderr)
+        self.assertEqual(success.stdout.strip(), "CrispASR 0.8.61")
+
+        raw_path.write_bytes(b"unrelated output\n")
+        refused = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "parse-engine-version", "--input", str(raw_path)],
+            cwd=ROOT, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(refused.returncode, 1)
+        self.assertEqual(refused.stdout, "")
+        self.assertIn("Update metadata refused", refused.stderr)
+
+        raw_path.write_bytes(b"\xff")
+        invalid_utf8 = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "parse-engine-version", "--input", str(raw_path)],
+            cwd=ROOT, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(invalid_utf8.returncode, 1)
+        self.assertEqual(invalid_utf8.stdout, "")
 
     def test_metadata_rejects_bad_schema_floor_platforms_and_migrations(self) -> None:
         valid = fixture_metadata()

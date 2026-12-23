@@ -231,7 +231,7 @@ def build_engine(work, payload, platform, env, jobs):
     # Engine-only archives carry the notices inside the engine tree beside the binaries.
     copy(source / "LICENSE", directory / "LICENSE.txt")
     copy(source / "THIRD_PARTY_NOTICES.txt", directory / "THIRD_PARTY_NOTICES.txt")
-    engine_version = release_update_metadata.normalize_engine_version(
+    engine_version = release_update_metadata.parse_engine_version_output(
         run(directory / "crispasr", "--version", capture=True, env=env)
     )
     return source, engine_version

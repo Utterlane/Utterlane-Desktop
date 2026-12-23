@@ -29,6 +29,17 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         self.assertIn(f"CRISPASR_REVISION: {PINS.CRISPASR_REVISION}", RELEASE)
         self.assertIn(f"CRISPASR_GGML_REVISION: {PINS.GGML_REVISION}", RELEASE)
 
+    def test_windows_release_captures_canonical_engine_version_with_python_helper(self):
+        step = self.workflow_step(RELEASE, "Capture the bundled engine version")
+        self.assertIn("Start-Process", step)
+        self.assertIn("RedirectStandardOutput", step)
+        self.assertIn("scripts/release_update_metadata.py", step)
+        self.assertIn("parse-engine-version", step)
+        self.assertIn("$env:ENGINE_VERSION", RELEASE)
+        self.assertNotIn("$raw -join", step)
+        self.assertNotIn("-replace '\\s+', ' '", step)
+        self.assertIn("parse_engine_version_output", METADATA_SCRIPT)
+
     def test_windows_release_builds_updater_captures_version_and_packages_update_metadata(self):
         for command in (
             "cargo test --locked --manifest-path crates/update/Cargo.toml",

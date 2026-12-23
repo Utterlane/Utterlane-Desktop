@@ -425,9 +425,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $raw = & "$env:CRISPASR_STAGE\crispasr.exe" --version
-          if ($LASTEXITCODE -ne 0) { throw 'baseline CrispASR version probe failed' }
-          $version = (($raw -join ' ') -replace '\s+', ' ').Trim()
+          $rawPath = Join-Path $env:RUNNER_TEMP 'crispasr-version.stdout'
+          $probe = Start-Process -FilePath "$env:CRISPASR_STAGE\crispasr.exe" `
+            -ArgumentList '--version' -NoNewWindow -Wait -PassThru `
+            -RedirectStandardOutput $rawPath
+          if ($probe.ExitCode -ne 0) {
+            throw "baseline CrispASR version probe failed with exit code $($probe.ExitCode)"
+          }
+          $version = python -B scripts/release_update_metadata.py parse-engine-version --input $rawPath
+          if ($LASTEXITCODE -ne 0) { throw 'baseline CrispASR version output could not be parsed' }
           if (-not $version) { throw 'CrispASR reported an empty engine version' }
           "ENGINE_VERSION=$version" >> $env:GITHUB_ENV
 

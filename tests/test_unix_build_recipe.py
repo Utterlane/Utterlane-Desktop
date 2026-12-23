@@ -54,7 +54,8 @@ class UnixBuildRecipeTests(unittest.TestCase):
         self.assertIn("load_release_metadata", source)
         self.assertIn('directory / "LICENSE.txt"', source)
         self.assertIn('directory / "THIRD_PARTY_NOTICES.txt"', source)
-        self.assertIn("normalize_engine_version", source)
+        self.assertIn("parse_engine_version_output", source)
+        self.assertNotIn("normalize_engine_version", source)
         self.assertIn("package.CRISPASR_REVISION", source)
         self.assertIn("package.GGML_REVISION", source)
 

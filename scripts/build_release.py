@@ -1008,6 +1008,13 @@ class ReleaseRun:
         self.save()
 
 
+def engine_version_from_probe_log(logs: Path) -> str:
+    """Parse the baseline engine --version log into the canonical version."""
+    return release_update_metadata.parse_engine_version_output(
+        (logs / "smoke-engine-baseline.log").read_bytes().decode("utf-8")
+    )
+
+
 def stage_windows_crispasr_bundle(ctx: ReleaseContext, run: ReleaseRun, speech_worker: Path) -> dict[str, Any]:
     source = Path(ctx.inputs["crispasr_source"])
     storage = run.storage
@@ -1110,9 +1117,7 @@ def stage_windows_crispasr_bundle(ctx: ReleaseContext, run: ReleaseRun, speech_w
                 if not (shape / notice).is_file():
                     raise ReleaseError(f"staged CrispASR notice missing: {notice}")
             try:
-                engine_version = release_update_metadata.normalize_engine_version(
-                    (run.logs / "smoke-engine-baseline.log").read_text(encoding="utf-8", errors="replace").strip()
-                )
+                engine_version = engine_version_from_probe_log(run.logs)
             except (OSError, ValueError) as error:
                 raise ReleaseError(f"CrispASR baseline version probe returned an invalid version: {error}") from error
             run.sample_free()
