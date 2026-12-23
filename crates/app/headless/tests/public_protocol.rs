@@ -48,6 +48,9 @@ fn standalone_hosts_can_still_match_the_public_protocol_exhaustively() {
             | Update::CapturePreservationChecked(..)
             | Update::CaptureRecoveryUnavailable(_)
             | Update::CaptureRouteLost
+            | Update::UpdateReadiness(_)
+            | Update::EngineSummary(_)
+            | Update::EngineInstallFinished { .. }
             | Update::Quit => false,
         }
     }
