@@ -46,3 +46,12 @@ fn parses_accepted_and_rejected_version_vectors_like_python() {
         }
     }
 }
+
+#[test]
+fn strict_manifest_normalization_still_rejects_multiline_probe_output() {
+    let real = fixture_vectors()
+        .into_iter()
+        .find(|vector| vector.name == "real_build_info_crlf")
+        .expect("fixture must include the real build-info block");
+    assert!(local_asr::engine::normalize_version(&real.raw).is_err());
+}
