@@ -1,0 +1,207 @@
+[
+  {
+    "name": "real_build_info_lf",
+    "raw": "=== build info ===\n  version       : 0.8.61\n  git sha       : c6f65f11\n  git date      : 2026-12-19T08:27:47+02:00\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\n  build date    : 2026-12-21T01:03:48Z\n  build type    : Release\n  compiler      : msvc 1952\n  os            : windows\n  arch          : x86_64\n  ggml backends : cpu\n\n",
+    "canonical": "CrispASR 0.8.61"
+  },
+  {
+    "name": "real_build_info_crlf",
+    "raw": "=== build info ===\r\n  version       : 0.8.61\r\n  git sha       : c6f65f11\r\n  git date      : 2026-12-19T08:27:47+02:00\r\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\r\n  build date    : 2026-12-21T01:03:48Z\r\n  build type    : Release\r\n  compiler      : msvc 1952\r\n  os            : windows\r\n  arch          : x86_64\r\n  ggml backends : cpu\r\n\r\n",
+    "canonical": "CrispASR 0.8.61"
+  },
+  {
+    "name": "build_info_surrounding_whitespace_and_crlf",
+    "raw": "  \r\n=== build info ===\r\n  version   :   0.8.61   \r\n  git sha       : c6f65f11\r\n  git date      : 2026-12-19T08:27:47+02:00\r\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\r\n  build date    : 2026-12-21T01:03:48Z\r\n  build type    : Release\r\n  compiler      : msvc 1952\r\n  os            : windows\r\n  arch          : x86_64\r\n  ggml backends : cpu\r\n\r\n  \r\n",
+    "canonical": "CrispASR 0.8.61"
+  },
+  {
+    "name": "build_info_reordered_fields",
+    "raw": "=== build info ===\n  version       : 0.8.61\n  ggml backends : cpu\n  git sha       : c6f65f11\n  git date      : 2026-12-19T08:27:47+02:00\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\n  build date    : 2026-12-21T01:03:48Z\n  build type    : Release\n  compiler      : msvc 1952\n  os            : windows\n  arch          : x86_64\n\n",
+    "canonical": "CrispASR 0.8.61"
+  },
+  {
+    "name": "legacy_single_line",
+    "raw": "CrispASR 1.2.3",
+    "canonical": "CrispASR 1.2.3"
+  },
+  {
+    "name": "legacy_whitespace_and_crlf",
+    "raw": " \r\n  CrispASR   1.2.3   \r\n\r\n",
+    "canonical": "CrispASR 1.2.3"
+  },
+  {
+    "name": "legacy_two_part_version",
+    "raw": "CrispASR 2.0",
+    "canonical": "CrispASR 2.0"
+  },
+  {
+    "name": "legacy_prerelease_metadata",
+    "raw": "CrispASR 1.2.3-rc.1+build.5",
+    "canonical": "CrispASR 1.2.3-rc.1+build.5"
+  },
+  {
+    "name": "canonical_maximum_length",
+    "raw": "CrispASR 1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "canonical": "CrispASR 1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  {
+    "name": "empty_output",
+    "raw": "",
+    "canonical": null
+  },
+  {
+    "name": "whitespace_only",
+    "raw": "  \r\n \n ",
+    "canonical": null
+  },
+  {
+    "name": "unrelated_garbage",
+    "raw": "hello world",
+    "canonical": null
+  },
+  {
+    "name": "legacy_wrong_label_case",
+    "raw": "crispASR 1.2.3",
+    "canonical": null
+  },
+  {
+    "name": "legacy_missing_version",
+    "raw": "CrispASR",
+    "canonical": null
+  },
+  {
+    "name": "legacy_extra_token",
+    "raw": "CrispASR 1.2.3 extra",
+    "canonical": null
+  },
+  {
+    "name": "legacy_non_version_token",
+    "raw": "CrispASR banana",
+    "canonical": null
+  },
+  {
+    "name": "legacy_tab_control",
+    "raw": "CrispASR 1.2.3\t",
+    "canonical": null
+  },
+  {
+    "name": "legacy_nul_control",
+    "raw": "CrispASR 1.2.3\u0000",
+    "canonical": null
+  },
+  {
+    "name": "legacy_c1_control",
+    "raw": "CrispASR 1.2.3\u0085",
+    "canonical": null
+  },
+  {
+    "name": "legacy_oversized_value",
+    "raw": "CrispASR 1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "canonical": null
+  },
+  {
+    "name": "legacy_two_lines",
+    "raw": "CrispASR 1.2.3\nCrispASR 1.2.3",
+    "canonical": null
+  },
+  {
+    "name": "header_only",
+    "raw": "=== build info ===",
+    "canonical": null
+  },
+  {
+    "name": "missing_version_field",
+    "raw": "=== build info ===\n  git sha       : c6f65f11\n  git date      : 2026-12-19T08:27:47+02:00\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\n  build date    : 2026-12-21T01:03:48Z\n  build type    : Release\n  compiler      : msvc 1952\n  os            : windows\n  arch          : x86_64\n  ggml backends : cpu\n\n",
+    "canonical": null
+  },
+  {
+    "name": "truncated_partial_block",
+    "raw": "=== build info ===\n  version       : 0.8.61\n  git sha       : c6f65f11\n  git date      : 2026-12-19T08:27:47+02:00\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\n",
+    "canonical": null
+  },
+  {
+    "name": "missing_last_field",
+    "raw": "=== build info ===\n  version       : 0.8.61\n  git sha       : c6f65f11\n  git date      : 2026-12-19T08:27:47+02:00\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\n  build date    : 2026-12-21T01:03:48Z\n  build type    : Release\n  compiler      : msvc 1952\n  os            : windows\n  arch          : x86_64\n\n",
+    "canonical": null
+  },
+  {
+    "name": "duplicate_version_same",
+    "raw": "=== build info ===\n  version       : 0.8.61\n  git sha       : c6f65f11\n  git date      : 2026-12-19T08:27:47+02:00\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\n  build date    : 2026-12-21T01:03:48Z\n  build type    : Release\n  compiler      : msvc 1952\n  os            : windows\n  arch          : x86_64\n  ggml backends : cpu\n  version       : 0.8.61\n\n",
+    "canonical": null
+  },
+  {
+    "name": "duplicate_version_conflicting",
+    "raw": "=== build info ===\n  version       : 0.8.61\n  git sha       : c6f65f11\n  git date      : 2026-12-19T08:27:47+02:00\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\n  build date    : 2026-12-21T01:03:48Z\n  build type    : Release\n  compiler      : msvc 1952\n  os            : windows\n  arch          : x86_64\n  ggml backends : cpu\n  version       : 0.8.62\n\n",
+    "canonical": null
+  },
+  {
+    "name": "empty_version_value",
+    "raw": "=== build info ===\n  version       : \n  git sha       : c6f65f11\n  git date      : 2026-12-19T08:27:47+02:00\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\n  build date    : 2026-12-21T01:03:48Z\n  build type    : Release\n  compiler      : msvc 1952\n  os            : windows\n  arch          : x86_64\n  ggml backends : cpu\n\n",
+    "canonical": null
+  },
+  {
+    "name": "version_value_with_space",
+    "raw": "=== build info ===\n  version       : 0.8.61 beta\n  git sha       : c6f65f11\n  git date      : 2026-12-19T08:27:47+02:00\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\n  build date    : 2026-12-21T01:03:48Z\n  build type    : Release\n  compiler      : msvc 1952\n  os            : windows\n  arch          : x86_64\n  ggml backends : cpu\n\n",
+    "canonical": null
+  },
+  {
+    "name": "version_value_control",
+    "raw": "=== build info ===\n  version       : 0.8.61\u0007\n  git sha       : c6f65f11\n  git date      : 2026-12-19T08:27:47+02:00\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\n  build date    : 2026-12-21T01:03:48Z\n  build type    : Release\n  compiler      : msvc 1952\n  os            : windows\n  arch          : x86_64\n  ggml backends : cpu\n\n",
+    "canonical": null
+  },
+  {
+    "name": "oversized_version_value",
+    "raw": "=== build info ===\n  version       : 1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n  git sha       : c6f65f11\n  git date      : 2026-12-19T08:27:47+02:00\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\n  build date    : 2026-12-21T01:03:48Z\n  build type    : Release\n  compiler      : msvc 1952\n  os            : windows\n  arch          : x86_64\n  ggml backends : cpu\n\n",
+    "canonical": null
+  },
+  {
+    "name": "unknown_field",
+    "raw": "=== build info ===\n  version       : 0.8.61\n  git sha       : c6f65f11\n  git date      : 2026-12-19T08:27:47+02:00\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\n  build date    : 2026-12-21T01:03:48Z\n  build type    : Release\n  compiler      : msvc 1952\n  os            : windows\n  arch          : x86_64\n  ggml backends : cpu\n  extra         : value\n\n",
+    "canonical": null
+  },
+  {
+    "name": "malformed_field_without_colon",
+    "raw": "=== build info ===\n  version       : 0.8.61\n  git sha       : c6f65f11\n  git date      : 2026-12-19T08:27:47+02:00\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\n  build date    : 2026-12-21T01:03:48Z\n  build type      Release\n  compiler      : msvc 1952\n  os            : windows\n  arch          : x86_64\n  ggml backends : cpu\n\n",
+    "canonical": null
+  },
+  {
+    "name": "interior_blank_line",
+    "raw": "=== build info ===\n  version       : 0.8.61\n  git sha       : c6f65f11\n  git date      : 2026-12-19T08:27:47+02:00\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\n  build date    : 2026-12-21T01:03:48Z\n  build type    : Release\n  compiler      : msvc 1952\n  os            : windows\n  arch          : x86_64\n\n  ggml backends : cpu\n\n",
+    "canonical": null
+  },
+  {
+    "name": "garbage_after_block",
+    "raw": "=== build info ===\n  version       : 0.8.61\n  git sha       : c6f65f11\n  git date      : 2026-12-19T08:27:47+02:00\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\n  build date    : 2026-12-21T01:03:48Z\n  build type    : Release\n  compiler      : msvc 1952\n  os            : windows\n  arch          : x86_64\n  ggml backends : cpu\n\ntrailing garbage\n",
+    "canonical": null
+  },
+  {
+    "name": "garbage_before_header",
+    "raw": "junk\n=== build info ===\n  version       : 0.8.61\n  git sha       : c6f65f11\n  git date      : 2026-12-19T08:27:47+02:00\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\n  build date    : 2026-12-21T01:03:48Z\n  build type    : Release\n  compiler      : msvc 1952\n  os            : windows\n  arch          : x86_64\n  ggml backends : cpu\n\n",
+    "canonical": null
+  },
+  {
+    "name": "wrong_header",
+    "raw": "=== buildinfo ===\n  version       : 0.8.61\n  git sha       : c6f65f11\n  git date      : 2026-12-19T08:27:47+02:00\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\n  build date    : 2026-12-21T01:03:48Z\n  build type    : Release\n  compiler      : msvc 1952\n  os            : windows\n  arch          : x86_64\n  ggml backends : cpu\n\n",
+    "canonical": null
+  },
+  {
+    "name": "header_trailing_text",
+    "raw": "=== build info === extra\n  version       : 0.8.61\n  git sha       : c6f65f11\n  git date      : 2026-12-19T08:27:47+02:00\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\n  build date    : 2026-12-21T01:03:48Z\n  build type    : Release\n  compiler      : msvc 1952\n  os            : windows\n  arch          : x86_64\n  ggml backends : cpu\n\n",
+    "canonical": null
+  },
+  {
+    "name": "lone_cr_line_endings",
+    "raw": "=== build info ===\r  version       : 0.8.61\r  git sha       : c6f65f11\r  git date      : 2026-12-19T08:27:47+02:00\r  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\r  build date    : 2026-12-21T01:03:48Z\r  build type    : Release\r  compiler      : msvc 1952\r  os            : windows\r  arch          : x86_64\r  ggml backends : cpu\r\r",
+    "canonical": null
+  },
+  {
+    "name": "build_info_tab_control",
+    "raw": "=== build info ===\n  version       : 0.8.61\n  git sha       : c6f65f11\n  git date      : 2026-12-19T08:27:47+02:00\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\n  build date    : 2026-12-21T01:03:48Z\n  build type    : Release\n  compiler      : msvc 1952\n\t  os            : windows\n  arch          : x86_64\n  ggml backends : cpu\n\n",
+    "canonical": null
+  },
+  {
+    "name": "oversized_output",
+    "raw": "CrispASR 1.2.3                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 ",
+    "canonical": null
+  }
+]

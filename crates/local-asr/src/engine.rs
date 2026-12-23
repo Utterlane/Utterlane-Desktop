@@ -117,10 +117,29 @@ pub fn current_platform() -> &'static str {
     }
 }
 
+const ENGINE_VERSION_LABEL: &str = "CrispASR";
+const BUILD_INFO_HEADER: &str = "=== build info ===";
+const BUILD_INFO_FIELDS: [&str; 10] = [
+    "version",
+    "git sha",
+    "git date",
+    "git subject",
+    "build date",
+    "build type",
+    "compiler",
+    "os",
+    "arch",
+    "ggml backends",
+];
+const MAX_VERSION_CHARS: usize = 128;
+// A bounded whole-output limit protects diagnostic paths from stalling on
+// runaway engine output while leaving ample room for future build metadata.
+const MAX_VERSION_OUTPUT_CHARS: usize = 4096;
+
 pub fn normalize_version(raw: &str) -> Result<String, EngineError> {
     let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if normalized.is_empty()
-        || normalized.chars().count() > 128
+        || normalized.chars().count() > MAX_VERSION_CHARS
         || raw.chars().any(char::is_control)
     {
         return Err(EngineError::Invalid(
@@ -128,6 +147,143 @@ pub fn normalize_version(raw: &str) -> Result<String, EngineError> {
         ));
     }
     Ok(normalized)
+}
+
+fn validate_version_token(token: &str) -> Result<(), EngineError> {
+    let mut chars = token.chars();
+    let Some(first) = chars.next() else {
+        return Err(EngineError::Invalid(
+            "Engine build info contains an empty version value.".into(),
+        ));
+    };
+    let mut has_digit = first.is_ascii_digit();
+    if !first.is_ascii_alphanumeric() {
+        return Err(EngineError::Invalid(
+            "Engine build info contains an invalid version value.".into(),
+        ));
+    }
+    for character in chars {
+        if character.is_ascii_digit() {
+            has_digit = true;
+        } else if !(character.is_ascii_alphabetic() || matches!(character, '.' | '-' | '+' | '_')) {
+            return Err(EngineError::Invalid(
+                "Engine build info contains an invalid version value.".into(),
+            ));
+        }
+    }
+    if !has_digit {
+        return Err(EngineError::Invalid(
+            "Engine build info version value must contain a digit.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn legacy_version_line(line: &str) -> Result<&str, EngineError> {
+    let mut parts = line.trim_matches(' ').split(' ').filter(|part| !part.is_empty());
+    let (Some(label), Some(version), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(EngineError::Invalid(
+            "Engine version output is not a valid single-line version.".into(),
+        ));
+    };
+    if label != ENGINE_VERSION_LABEL {
+        return Err(EngineError::Invalid(
+            "Engine version output does not start with the CrispASR label.".into(),
+        ));
+    }
+    validate_version_token(version)?;
+    Ok(version)
+}
+
+fn build_info_version<'a>(lines: &[&'a str]) -> Result<&'a str, EngineError> {
+    if lines
+        .first()
+        .map(|line| line.trim_matches(' '))
+        != Some(BUILD_INFO_HEADER)
+    {
+        return Err(EngineError::Invalid(
+            "Engine version output is not a recognized build-info block.".into(),
+        ));
+    }
+    // Each labeled field is required exactly once. This rejects truncated
+    // blocks, unrelated trailing text, and conflicting duplicate version lines
+    // instead of scraping the first matching token from arbitrary output.
+    let mut seen = [false; BUILD_INFO_FIELDS.len()];
+    let mut version = None;
+    for line in &lines[1..] {
+        let line = line.trim_matches(' ');
+        let Some((label, value)) = line.trim_matches(' ').split_once(':') else {
+            return Err(EngineError::Invalid(
+                "Engine build info contains a malformed field line.".into(),
+            ));
+        };
+        let label = label.trim_matches(' ');
+        let value = value.trim_matches(' ');
+        let Some(index) = BUILD_INFO_FIELDS.iter().position(|known| *known == label) else {
+            return Err(EngineError::Invalid(
+                "Engine build info contains an unknown or duplicate field.".into(),
+            ));
+        };
+        if seen[index] {
+            return Err(EngineError::Invalid(
+                "Engine build info contains a duplicate field.".into(),
+            ));
+        }
+        if value.is_empty() {
+            return Err(EngineError::Invalid(
+                "Engine build info contains an empty field value.".into(),
+            ));
+        }
+        seen[index] = true;
+        if label == "version" {
+            validate_version_token(value)?;
+            version = Some(value);
+        }
+    }
+    if !seen.iter().all(|seen| *seen) {
+        return Err(EngineError::Invalid(
+            "Engine build info is missing required fields.".into(),
+        ));
+    }
+    version.ok_or_else(|| {
+        EngineError::Invalid("Engine build info does not contain a version field.".into())
+    })
+}
+
+/// Parse raw `crispasr --version` stdout into the canonical engine version
+/// stored in `engine.json` and update manifests.
+///
+/// Older engines print one `CrispASR <version>` line. Newer engines print a
+/// complete labeled build-info block whose `version` field is extracted and
+/// combined with the same established `CrispASR` label. The parser is strict
+/// about block structure so unrelated diagnostics or truncated output are
+/// rejected rather than searched for a version-like substring.
+pub fn parse_version_output(raw: &str) -> Result<String, EngineError> {
+    if raw.chars().count() > MAX_VERSION_OUTPUT_CHARS {
+        return Err(EngineError::Invalid(
+            "Engine version output exceeds the bounded size.".into(),
+        ));
+    }
+    let unified = raw.replace("\r\n", "\n");
+    if unified
+        .chars()
+        .any(|character| character == '\r' || (character.is_control() && character != '\n'))
+    {
+        return Err(EngineError::Invalid(
+            "Engine version output contains unsupported control characters.".into(),
+        ));
+    }
+    let trimmed = unified.trim_matches(|character| character == ' ' || character == '\n');
+    if trimmed.is_empty() {
+        return Err(EngineError::Invalid("Engine version output is empty.".into()));
+    }
+    let lines: Vec<&str> = trimmed.split('\n').collect();
+    let version = if lines.len() == 1 {
+        legacy_version_line(lines[0])?
+    } else {
+        build_info_version(&lines)?
+    };
+    normalize_version(&format!("{ENGINE_VERSION_LABEL} {version}"))
 }
 
 fn validate_min_app_version(value: &str) -> bool {
@@ -1341,7 +1497,7 @@ fn probe_output(
     let output = String::from_utf8(stdout).map_err(|_| {
         crate::AsrError::InvalidOutput("The engine version output is not valid UTF-8.")
     })?;
-    normalize_version(output.trim_end_matches(['\r', '\n']))
+    parse_version_output(&output)
         .map_err(|_| crate::AsrError::InvalidOutput("The engine reported an invalid version."))
 }
 
