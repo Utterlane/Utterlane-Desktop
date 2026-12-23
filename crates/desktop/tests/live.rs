@@ -334,11 +334,25 @@ fn resident_stop_keeps_the_spoken_tail_without_reprocessing_the_take() -> io::Re
 #[test]
 #[ignore = "paced public-speech benchmark; requires the local Windows CrispASR bundle and model"]
 fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
-    use std::sync::{Arc, Mutex};
-    use utterlane_desktop::transcription::JobProgress;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use utterlane_desktop::finalization::SpeechPassUpdate;
 
+    struct ResidentShutdown;
+    impl Drop for ResidentShutdown {
+        fn drop(&mut self) {
+            local_asr::resident::shutdown();
+        }
+    }
     let path = |key| PathBuf::from(env::var_os(key).unwrap());
     let number = |key, default| env::var(key).ok().map_or(default, |s| s.parse::<u64>().unwrap());
+    let mobile_join = match env::var("UTTERLANE_BENCH_LIVE_JOIN_MODE") {
+        Ok(mode) if mode == "mobile" => true,
+        Ok(mode) if mode == "boundary" => false,
+        Ok(other) => panic!("UTTERLANE_BENCH_LIVE_JOIN_MODE must be boundary or mobile, got {other:?}"),
+        Err(std::env::VarError::NotPresent) => false,
+        Err(error) => return Err(io::Error::other(error.to_string())),
+    };
     let fixture_override = env::var_os("UTTERLANE_TEST_JFK_WAV");
     let standard = fixture_override.is_none();
     let fixture = fixture_override.map_or_else(
@@ -349,6 +363,8 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
     let gap_ms = number("UTTERLANE_BENCH_GAP_MS", if standard { 0 } else { 650 });
     let lead_ms = number("UTTERLANE_BENCH_LEAD_MS", 0);
     let rate = number("UTTERLANE_BENCH_HZ", 48_000) as u32;
+    let channels = env::var("UTTERLANE_BENCH_CHANNELS").ok().map_or(1, |s| s.parse::<usize>().unwrap());
+    assert!(matches!(channels, 1 | 2));
     let paced = env::var_os("UTTERLANE_BENCH_UNPACED").is_none();
     assert!(matches!(rate, 16_000 | 48_000));
     let selection = EngineSelection {
@@ -361,6 +377,7 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
         },
     };
     local_asr::resident::enable();
+    let _resident_shutdown = ResidentShutdown;
     assert!(local_asr::resident::available());
     let (speech, source_rate, digest) = public_speech_pcm(fixture)?;
     let archived_english = digest == "5cbd82f9d584fbdd22d7ef9ad6d308dcb28228e5c05ecd571dce3fc75b248945";
@@ -370,6 +387,7 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
     let public_text_output = env::var_os("UTTERLANE_BENCH_PUBLIC_TEXT_OUT");
     assert!(public_text_output.is_none() || archived_english || mobile_english || mobile_bilingual,
         "only verified public fixtures may export benchmark transcript text");
+    let synthetic_text_output = env::var_os("UTTERLANE_BENCH_SYNTHETIC_TEXT_OUT");
     let speech: Vec<i16> = (0..speech.len() * rate as usize / source_rate as usize)
         .map(|i| {
             let position = i as f64 * f64::from(source_rate) / f64::from(rate);
@@ -378,18 +396,31 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
             let b = f64::from(speech[(first + 1).min(speech.len() - 1)]);
             (a + (b - a) * position.fract()).round() as i16
         }).collect();
-    let mut pcm = vec![0; (lead_ms * u64::from(rate) / 1000) as usize];
+    let mut pcm = vec![0_i16; (lead_ms * u64::from(rate) / 1000) as usize * channels];
     for repeat in 0..repetitions {
-        pcm.extend_from_slice(&speech);
+        for sample in &speech {
+            pcm.extend(std::iter::repeat_n(*sample, channels));
+        }
         if repeat + 1 < repetitions {
-            pcm.resize(pcm.len() + (gap_ms * u64::from(rate) / 1000) as usize, 0);
+            pcm.resize(pcm.len() + (gap_ms * u64::from(rate) / 1000) as usize * channels, 0);
         }
     }
+    let total_frames = (pcm.len() / channels) as u64;
 
     let root = tempfile::tempdir()?;
     let mut sink = PcmSink::new_with_live(root.path(), "benchmark", selection.clone())?
         .with_pre_normalized_live_audio(env::var_os("UTTERLANE_BENCH_PRE_NORMALIZE").is_some());
+    if mobile_join {
+        sink = sink.with_live_join_mode(utterlane_desktop::settings::LiveJoinMode::MobileTimestamp);
+    }
     let monitor = sink.live_monitor().unwrap();
+    eprintln!(
+        "live_join_mode={} timestamp_owned={} resident_available={} channels={}",
+        if mobile_join { "mobile" } else { "boundary" },
+        monitor.follows_saved_audio(),
+        local_asr::resident::available(),
+        channels,
+    );
     let cancel_saved = env::var_os("UTTERLANE_BENCH_CANCEL_SAVED").is_some();
     let expect_fallback = cancel_saved || env::var_os("UTTERLANE_BENCH_EXPECT_FALLBACK").is_some();
     let require_reuse = (standard && !expect_fallback) || env::var_os("UTTERLANE_BENCH_REQUIRE_REUSE").is_some();
@@ -403,12 +434,13 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
     let mut first_draft = None;
     let mut first_commit = None;
     let mut skipped = 0;
-    for block in pcm.chunks((rate / 25) as usize) {
-        fed += block.len() as u64;
+    let block_frames = (rate / 25) as usize;
+    for block in pcm.chunks(block_frames * channels) {
+        fed += (block.len() / channels) as u64;
         if paced {
             thread::sleep(Duration::from_secs_f64(to_seconds(fed)).saturating_sub(start.elapsed()));
         }
-        sink.accept(InputFormat { sample_rate: rate, channels: 1 }, block)?;
+        sink.accept(InputFormat { sample_rate: rate, channels: channels as u16 }, block)?;
         let state = monitor.snapshot();
         if !expect_fallback {
             assert!(state.error.is_none(), "{state:?}");
@@ -425,7 +457,7 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
         if first_commit.is_none() && state.latest.is_some() {
             first_commit = Some(start.elapsed());
         }
-        if to_seconds(fed) >= next_report || fed == pcm.len() as u64 {
+        if to_seconds(fed) >= next_report || fed == total_frames {
             let reusable = monitor.stop_estimate().map_or(0, |(work, _)| work.completed);
             eprintln!("captured={:.2}s committed={:.2}s pending={:.2}s skipped={:.2}s reusable={:.2}s",
                 to_seconds(fed), to_seconds(state.committed_frames), to_seconds(state.pending_frames),
@@ -438,10 +470,24 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
         monitor.cancel_saved_audio_drain();
     }
     let summary = sink.finish()?.summary.unwrap();
-    assert_eq!(summary.frames, pcm.len() as u64);
+    assert_eq!(summary.frames, total_frames);
     let sealed = stop.elapsed();
     let coverage = StoppedLiveCoverage::from_stop(root.path(), "benchmark", &selection, &monitor, summary);
     let offered_coverage = coverage.is_some();
+    let monitor_after_stop = monitor.snapshot();
+    let join_diagnostics = monitor.diagnostics();
+    eprintln!(
+        "stop_monitor phase={:?} error={:?} captured_frames={} committed_frames={} skipped_frames={} committed_segments={} timestamp_owned={} coverage={} join_diag={:?}",
+        monitor_after_stop.phase,
+        monitor_after_stop.error,
+        monitor_after_stop.captured_frames,
+        monitor_after_stop.committed_frames,
+        monitor_after_stop.skipped_frames,
+        monitor_after_stop.committed_segments,
+        monitor.follows_saved_audio(),
+        offered_coverage,
+        join_diagnostics,
+    );
     if expect_fallback {
         assert!(!offered_coverage, "a cancelled or unsupported route must not offer a reuse proof");
     }
@@ -450,28 +496,63 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
     }
     let jobs = JobStore::open(root.path())?;
     let job = jobs.enqueue_streamed_take("benchmark", &selection, Settings::default().retention_policy(), coverage, true)?;
-    let replay = Arc::new(Mutex::new(false));
+    let replay = Arc::new(AtomicBool::new(false));
     let observed = Arc::clone(&replay);
-    let result = jobs.spawn_with_job_progress(&job.id, Vocabulary::new(&[]).unwrap(), None, move |event| {
-        if matches!(event, JobProgress::Decoder(local_asr::DecodeProgress::RESET)) {
-            *observed.lock().unwrap() = true;
-        }
-    })?.join().unwrap()?;
+    let result = jobs.spawn_with_live_progress(
+        &job.id,
+        Vocabulary::new(&[]).unwrap(),
+        None,
+        monitor.speech_context(false),
+        move |event| match &event.update {
+            SpeechPassUpdate::Started(pass) => {
+                if pass.kind.is_replay() {
+                    observed.store(true, Ordering::Relaxed);
+                }
+                eprintln!(
+                    "speech_pass_started attempt={} kind={:?} frames={} sample_rate={} reused_suffix_frames={}",
+                    event.attempt, pass.kind, pass.frames, pass.sample_rate, pass.reused_suffix_frames
+                );
+            }
+            SpeechPassUpdate::Reused => {
+                eprintln!("speech_reused attempt={} no_saved_audio_decoder_pass", event.attempt);
+            }
+            SpeechPassUpdate::Diagnostics(diagnostics) => {
+                eprintln!(
+                    "finalization_diagnostics full_pass={:?} proof={:?} rejection={:?} gap_count={} gap_frames={} gap_samples={} joins={:?}",
+                    diagnostics.full_pass,
+                    diagnostics.proof,
+                    diagnostics.rejection,
+                    diagnostics.gap_count,
+                    diagnostics.gap_frames,
+                    diagnostics.gap_samples,
+                    diagnostics.joins,
+                );
+            }
+            SpeechPassUpdate::Decoder { completed, total } => {
+                eprintln!("speech_decoder {completed}/{total}");
+            }
+            SpeechPassUpdate::Active => {}
+        },
+        |_| {},
+    )?.join().unwrap()?;
     let finalized = stop.elapsed();
     if let Some(output) = public_text_output {
         fs::write(output, &result.raw)?;
     }
-    let mut verified_frames = 0;
+    if let Some(output) = synthetic_text_output {
+        fs::write(output, &result.raw)?;
+    }
+    let mut verified_samples = 0usize;
     Store::open(root.path())?.recover("benchmark")?.visit(|record| {
         if let Record::Pcm(bytes) = record {
-            let end = verified_frames + bytes.len() / 2;
-            assert!(bytes.chunks_exact(2).zip(&pcm[verified_frames..end])
+            let end = verified_samples + bytes.len() / 2;
+            assert!(bytes.chunks_exact(2).zip(&pcm[verified_samples..end])
                 .all(|(stored, &original)| stored == original.to_le_bytes()));
-            verified_frames = end;
+            verified_samples = end;
         }
         Ok(())
     })?;
-    assert_eq!(verified_frames, pcm.len());
+    assert_eq!(verified_samples, pcm.len());
     let text = result.raw.to_lowercase();
     let words: Vec<_> = text
         .split(|c: char| !c.is_alphabetic() && c != '\'')
@@ -483,18 +564,23 @@ fn measure_live_backlog_and_stop_replay() -> io::Result<()> {
     let expected_phrase: &[&str] = if archived_english { &archived_phrase } else { &mobile_phrase };
     let complete_phrases = words.windows(expected_phrase.len())
         .filter(|window| *window == expected_phrase).count();
+    let replay_value = replay.load(Ordering::Relaxed);
     eprintln!(
-        "first_draft={first_draft:.2?} first_commit={first_commit:.2?} seal={sealed:.2?} stop_to_final={:.2?} coverage={offered_coverage} replay={} words={} complete_phrases={}/{} your_country={}",
-        finalized, *replay.lock().unwrap(), words.len(), complete_phrases, repetitions,
+        "first_draft={first_draft:.2?} first_commit={first_commit:.2?} seal={sealed:.2?} stop_to_final={:.2?} coverage={offered_coverage} replay={replay_value} words={} complete_phrases={}/{} your_country={}",
+        finalized, words.len(), complete_phrases, repetitions,
         text.matches("your country").count()
     );
-    local_asr::resident::shutdown();
     assert!(!text.is_empty());
     if expect_fallback {
-        assert!(*replay.lock().unwrap(), "the fallback must read the original saved audio");
+        assert!(replay_value, "the fallback must read the original saved audio");
     }
     if require_reuse {
-        assert!(offered_coverage && !*replay.lock().unwrap(), "the saved transcript must avoid a replay: {:?}", monitor.snapshot().error);
+        assert!(
+            offered_coverage && !replay_value,
+            "the saved transcript must avoid a replay: {:?} {:?}",
+            monitor.snapshot().error,
+            monitor.diagnostics()
+        );
     }
     if archived_english || mobile_english {
         let expected = expected_phrase.repeat(repetitions as usize);

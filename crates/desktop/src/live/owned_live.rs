@@ -384,7 +384,7 @@ fn recognize_windows(
             recovering = false;
         }
         if let Some(prior) = previous.take() {
-            // This proof is deliberately narrower than a successful timed word join. Verify a quiet buffer on both sides, then require both decodes to agree that no nearby word crosses it. The PCM and clock checks always use source frames: pre-normalization restores the source clock on the words and never changes the original quiet proof.
+            // This proof deliberately uses the original source PCM and restored source-clock words. First verify a ±250 ms quiet buffer on both sides of the seam; then require both decodes to keep every word start outside that guard. Ownership is by start, so a native end estimate may bleed into the pause without making the seam unsafe.
             let rate = u64::from(format.sample_rate);
             let quiet = (rate * u64::from(DEFAULT_QUIET_JOIN_MS)).div_ceil(1000);
             monitor.record_safe_seam_candidate();
@@ -395,6 +395,14 @@ fn recognize_windows(
                     .zip(to.checked_mul(channels))
                     .and_then(|(from, to)| pcm.get(from..to))
             });
+            let pcm_quiet = quiet_samples
+                .as_ref()
+                .and_then(|window| window.as_ref())
+                .is_some_and(|samples| {
+                    samples
+                        .iter()
+                        .all(|sample| sample.unsigned_abs() <= QUIET_PEAK)
+                });
             let rejection = match quiet_samples {
                 None | Some(None) => Some(super::owned_seam::SafeSeamRejection::Timing),
                 Some(Some(samples))
@@ -428,11 +436,15 @@ fn recognize_windows(
             let mut words = Vec::new();
             monitor.record_join_attempt();
             let conflict_prior = prior.clone();
-            let (segment, receipt) = match prior.join_sealed(
-                &mut next,
-                format.sample_rate,
-                Some(&mut words),
-            ) {
+            let quiet_boundary = pcm_quiet
+                && prior.places_words_clear_of_seam(seam, quiet)
+                && next.places_words_clear_of_seam(seam, quiet);
+            let join_result = if quiet_boundary {
+                prior.join_sealed_quiet(&mut next, format.sample_rate, Some(&mut words))
+            } else {
+                prior.join_sealed(&mut next, format.sample_rate, Some(&mut words))
+            };
+            let (segment, receipt) = match join_result {
                 Ok(pair) => pair,
                 Err(JoinConflict(cause)) => {
                     // Commit the already left-validated prior window, keep only
@@ -1241,6 +1253,193 @@ mod tests {
         assert_eq!(diagnostic.join_conflict_ambiguous_repeat, 0);
         assert_eq!(monitor.speech_context(true).join_diagnostics, diagnostic);
         assert!(!format!("{diagnostic:?}").contains("early"));
+    }
+
+    fn run_quiet_boundary_fixture(
+        source: Vec<i16>,
+        words: &[(u64, u64, &'static str)],
+    ) -> (bool, Vec<LiveSegment>, LiveMonitor) {
+        const RATE: usize = 1_000;
+        let format = InputFormat { sample_rate: RATE as u32, channels: 1 };
+        let bytes: Vec<u8> = source.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        let monitor = LiveMonitor::new(None);
+        let mut committed = Vec::new();
+        let complete = recognize_windows(
+            bytes.as_slice(),
+            format,
+            OwnedWindows::new(format).unwrap(),
+            &monitor,
+            &Cancellation::default(),
+            SpeakerFeed::default(),
+            false,
+            |pcm, _| {
+                let first = u64::from((pcm[0] - 1_000) as u16);
+                let end = first + pcm.len() as u64;
+                Ok(Some(
+                    words
+                        .iter()
+                        .filter_map(|&(start, until, text)| {
+                            // The right hypothesis misses the left-context word at its edge;
+                            // the left window ends before the right phrase begins.
+                            let visible = start >= first
+                                && until <= end
+                                && !(first > 0 && text == " left");
+                            visible.then(|| TimedWord {
+                                start_frame: (start - first) as u32,
+                                end_frame: Some((until - first) as u32),
+                                text: text.into(),
+                            })
+                        })
+                        .collect(),
+                ))
+            },
+            |segment| {
+                committed.push(segment);
+                Ok(())
+            },
+        )
+        .unwrap();
+        (complete, committed, monitor)
+    }
+
+    #[test]
+    fn quiet_boundary_without_a_shared_word_commits_both_sides_instead_of_conflicting() {
+        const TOTAL: usize = 6_000;
+        // Speech [0..3.0 s), a 1.3 s pause covering the centred cut at 3.25 s, then speech.
+        let source: Vec<i16> = (0..TOTAL)
+            .map(|frame| {
+                if (3_000..4_300).contains(&frame) {
+                    0
+                } else {
+                    (1_000 + frame) as i16
+                }
+            })
+            .collect();
+        // The `left` word's native end bleeds 50 ms into the pause; ownership is by
+        // start, and the ±250 ms PCM proof still makes the boundary safe.
+        let words = [
+            (500_u64, 800_u64, " alpha"),
+            (2_850, 3_050, " left"),
+            (4_300, 4_600, " next"),
+            (5_000, 5_400, " omega"),
+        ];
+        let (complete, committed, monitor) = run_quiet_boundary_fixture(source, &words);
+        assert!(complete);
+        let state = monitor.snapshot();
+        assert_eq!(state.skipped_frames, 0, "a verified quiet pause must not skip audio: {state:?}");
+        assert_eq!(
+            committed
+                .iter()
+                .map(|segment| (segment.start_frame, segment.end_frame, segment.text.trim()))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 3_250, "alpha left"),
+                (3_250, 6_000, "next omega"),
+            ]
+        );
+        let diagnostics = monitor.diagnostics();
+        assert_eq!(diagnostics.join_conflicts, 0);
+        assert_eq!(diagnostics.safe_seams_recorded, 0);
+        assert_eq!(diagnostics.safe_seam_rejected_words, 1);
+    }
+
+    #[test]
+    fn quiet_boundary_with_a_word_start_inside_the_guard_still_conflicts() {
+        const TOTAL: usize = 6_000;
+        let source: Vec<i16> = (0..TOTAL)
+            .map(|frame| {
+                if (3_000..4_300).contains(&frame) {
+                    0
+                } else {
+                    (1_000 + frame) as i16
+                }
+            })
+            .collect();
+        // `left` starts 150 ms before the 3.25 s seam, inside its ±250 ms guard.
+        let words = [
+            (500_u64, 800_u64, " alpha"),
+            (3_100, 3_300, " left"),
+            (4_300, 4_600, " next"),
+            (5_000, 5_400, " omega"),
+        ];
+        let (complete, committed, monitor) = run_quiet_boundary_fixture(source, &words);
+        assert!(complete);
+        let state = monitor.snapshot();
+        assert_eq!(state.skipped_frames, 2_750);
+        assert_eq!(
+            committed
+                .iter()
+                .map(|segment| (segment.start_frame, segment.end_frame, segment.text.trim()))
+                .collect::<Vec<_>>(),
+            vec![(0, 3_250, "alpha left")]
+        );
+        let diagnostics = monitor.diagnostics();
+        assert_eq!(diagnostics.join_conflicts, 1);
+        assert_eq!(diagnostics.join_conflict_no_shared, 1);
+    }
+
+    #[test]
+    fn non_quiet_boundary_with_clear_word_starts_still_conflicts() {
+        const TOTAL: usize = 7_000;
+        let source: Vec<i16> = (0..TOTAL).map(|frame| (1_000 + frame) as i16).collect();
+        // The first 5 s early cut emits at 6 s. `left` starts at 4.65 s and the
+        // right-only `next` word ends after the 6 s lookahead, clear of both sides
+        // of the ±250 ms guard around the 5 s seam.
+        let words = [
+            (100_u64, 300_u64, " alpha"),
+            (4_650, 4_800, " left"),
+            (5_350, 6_100, " next"),
+        ];
+        let (complete, committed, monitor) = run_quiet_boundary_fixture(source, &words);
+        assert!(complete);
+        let state = monitor.snapshot();
+        assert_eq!(state.skipped_frames, 2_000);
+        assert_eq!(
+            committed
+                .iter()
+                .map(|segment| (segment.start_frame, segment.end_frame, segment.text.trim()))
+                .collect::<Vec<_>>(),
+            vec![(0, 5_000, "alpha left")]
+        );
+        let diagnostics = monitor.diagnostics();
+        assert_eq!(diagnostics.join_conflicts, 1);
+        assert_eq!(diagnostics.safe_seam_rejected_pcm, 1);
+    }
+
+    #[test]
+    fn hard_cut_inside_a_short_quiet_run_uses_the_verified_quiet_boundary() {
+        const TOTAL: usize = 6_500;
+        // A 500 ms pause around the 5 s early cut: too short to schedule a quiet
+        // cut (which needs 600 ms), but still quiet in the full ±250 ms seam guard.
+        let source: Vec<i16> = (0..TOTAL)
+            .map(|frame| {
+                if (4_750..5_250).contains(&frame) {
+                    0
+                } else {
+                    (1_000 + frame) as i16
+                }
+            })
+            .collect();
+        let words = [
+            (100_u64, 300_u64, " alpha"),
+            (4_650, 4_800, " left"),
+            (5_350, 6_100, " next"),
+        ];
+        let (complete, committed, monitor) = run_quiet_boundary_fixture(source, &words);
+        assert!(complete);
+        let state = monitor.snapshot();
+        assert_eq!(state.skipped_frames, 0);
+        assert_eq!(
+            committed
+                .iter()
+                .map(|segment| (segment.start_frame, segment.end_frame, segment.text.trim()))
+                .collect::<Vec<_>>(),
+            vec![(0, 5_000, "alpha left"), (5_000, 6_500, "next")]
+        );
+        let diagnostics = monitor.diagnostics();
+        assert_eq!(diagnostics.join_conflicts, 0);
+        assert_eq!(diagnostics.safe_seams_recorded, 0);
+        assert_eq!(diagnostics.safe_seam_rejected_words, 1);
     }
 
     #[test]
