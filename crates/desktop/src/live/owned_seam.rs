@@ -122,6 +122,11 @@ impl WindowText {
             })
     }
 
+    /// A verified quiet seam needs no shared word, but neither hypothesis may place a word start inside the quiet guard on either side of the seam.
+    pub(super) fn places_words_clear_of_seam(&self, seam: u64, quiet: u64) -> bool {
+        seam >= quiet && self.bounds(seam, quiet).is_empty()
+    }
+
     /// Cut once at a jointly recognized word in the overlap, rather than applying two independent timestamp thresholds.
     pub(super) fn join(self, next: &mut Self, rate: u32, words: Option<&mut Vec<SpeakerWord>>) -> Result<LiveSegment, JoinConflict> {
         self.join_inner(next, rate, words)
@@ -134,7 +139,22 @@ impl WindowText {
         rate: u32,
         words: Option<&mut Vec<SpeakerWord>>,
     ) -> Result<(LiveSegment, WindowCommitReceipt), JoinConflict> {
-        self.join_inner(next, rate, words)
+        self.join_inner_with_quiet_fallback(next, rate, words, false)
+            .map(|(segment, receipt, _)| (segment, receipt))
+    }
+
+    /// At a seam whose original PCM is verified quiet on both sides and whose
+    /// decoded word starts stay outside that guard, a missing shared word must
+    /// not discard the right window. The pause itself proves that no word
+    /// begins at the cut; coarse native word timing near the pause may still
+    /// fail the wider strict clearance test.
+    pub(super) fn join_sealed_quiet(
+        self,
+        next: &mut Self,
+        rate: u32,
+        words: Option<&mut Vec<SpeakerWord>>,
+    ) -> Result<(LiveSegment, WindowCommitReceipt), JoinConflict> {
+        self.join_inner_with_quiet_fallback(next, rate, words, true)
             .map(|(segment, receipt, _)| (segment, receipt))
     }
 
@@ -152,6 +172,16 @@ impl WindowText {
         next: &mut Self,
         rate: u32,
         words: Option<&mut Vec<SpeakerWord>>,
+    ) -> Result<(LiveSegment, WindowCommitReceipt, Vec<BoundaryWord>), JoinConflict> {
+        self.join_inner_with_quiet_fallback(next, rate, words, false)
+    }
+
+    fn join_inner_with_quiet_fallback(
+        self,
+        next: &mut Self,
+        rate: u32,
+        words: Option<&mut Vec<SpeakerWord>>,
+        quiet_boundary: bool,
     ) -> Result<(LiveSegment, WindowCommitReceipt, Vec<BoundaryWord>), JoinConflict> {
         let seam = self.owned.end;
         let jitter = u64::from(rate) * 3 / 10;
@@ -209,7 +239,7 @@ impl WindowText {
         let (i, validation) = if let Some((_, i, j)) = best {
             next.start = j;
             (i, WindowCommitValidation::SharedWordJoin)
-        } else if near_left.is_empty() && near_right.is_empty() {
+        } else if quiet_boundary || (near_left.is_empty() && near_right.is_empty()) {
             next.start = next.before_end(seam);
             (self.before_end(seam), WindowCommitValidation::BoundaryFallback)
         } else {
@@ -486,6 +516,47 @@ mod tests {
         let first = previous.join(&mut next, 100, None).unwrap();
         let second = next.finish(100, None);
         assert_eq!(format!("{} {}", first.text, second.text), "alpha beta gamma");
+    }
+
+    #[test]
+    fn quiet_seam_clearance_uses_word_starts_inside_the_quiet_guard() {
+        let clear = WindowText::new(
+            0,
+            0..2_000,
+            vec![
+                TimedWord { start_frame: 749, end_frame: Some(1_100), text: " left".into() },
+                TimedWord { start_frame: 1_251, end_frame: Some(1_350), text: " right".into() },
+            ],
+        );
+        assert!(clear.places_words_clear_of_seam(1_000, 250));
+        for start in [750, 800, 1_000, 1_200, 1_250] {
+            let inside = WindowText::new(
+                0,
+                0..2_000,
+                vec![TimedWord { start_frame: start, end_frame: Some(start + 50), text: " edge".into() }],
+            );
+            assert!(!inside.places_words_clear_of_seam(1_000, 250), "start {start}");
+        }
+        let empty = WindowText::new(0, 0..2_000, Vec::new());
+        assert!(empty.places_words_clear_of_seam(250, 250));
+        assert!(!empty.places_words_clear_of_seam(249, 250));
+        let offset = WindowText::new(
+            10_000,
+            10_000..12_000,
+            vec![
+                TimedWord { start_frame: 749, end_frame: Some(1_100), text: " left".into() },
+                TimedWord { start_frame: 1_251, end_frame: Some(1_350), text: " right".into() },
+            ],
+        );
+        assert!(offset.places_words_clear_of_seam(11_000, 250));
+        for start in [750, 1_250] {
+            let boundary = WindowText::new(
+                10_000,
+                10_000..12_000,
+                vec![TimedWord { start_frame: start, end_frame: Some(start + 50), text: " edge".into() }],
+            );
+            assert!(!boundary.places_words_clear_of_seam(11_000, 250), "start {start}");
+        }
     }
 
     #[test]
