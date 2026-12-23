@@ -285,6 +285,32 @@ fn main() {
     let good = compile_fixture(dir.path(), "good-engine", good_source);
     let version = probe_engine_executable(&good, None, &Cancellation::default()).unwrap();
     assert_eq!(version, "CrispASR 1.2.3");
+    let build_info = compile_fixture(
+        dir.path(),
+        "build-info-engine",
+        r#"
+fn main() {
+    print!("=== build info ===\r\n  version       : 0.8.61\r\n  git sha       : c6f65f11\r\n  git date      : 2026-12-19T08:27:47+02:00\r\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\r\n  build date    : 2026-12-21T01:03:48Z\r\n  build type    : Release\r\n  compiler      : msvc 1952\r\n  os            : windows\r\n  arch          : x86_64\r\n  ggml backends : cpu\r\n\r\n");
+}
+"#,
+    );
+    assert_eq!(
+        probe_engine_executable(&build_info, None, &Cancellation::default()).unwrap(),
+        "CrispASR 0.8.61"
+    );
+    let truncated = compile_fixture(
+        dir.path(),
+        "truncated-build-info-engine",
+        r#"
+fn main() {
+    print!("=== build info ===\r\n  version       : 0.8.61\r\n");
+}
+"#,
+    );
+    assert!(matches!(
+        probe_engine_executable(&truncated, None, &Cancellation::default()),
+        Err(AsrError::InvalidOutput(_))
+    ));
     let model = dir.path().join("model.gguf");
     fs::write(&model, b"GGUF").unwrap();
     assert_eq!(

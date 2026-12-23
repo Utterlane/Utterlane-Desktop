@@ -46,6 +46,22 @@ MIGRATION_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 ENGINE_ID_PATTERN = re.compile(r"crispasr-[0-9a-f]{12}-ggml-[0-9a-f]{12}")
 HEX_PATTERN = re.compile(r"[0-9a-f]+")
 COMMIT_PATTERN = re.compile(r"[0-9a-f]{40}")
+ENGINE_VERSION_LABEL = "CrispASR"
+BUILD_INFO_HEADER = "=== build info ==="
+REQUIRED_BUILD_INFO_FIELDS = frozenset({
+    "version",
+    "git sha",
+    "git date",
+    "git subject",
+    "build date",
+    "build type",
+    "compiler",
+    "os",
+    "arch",
+    "ggml backends",
+})
+MAX_ENGINE_VERSION_CHARS = 128
+MAX_ENGINE_VERSION_OUTPUT_CHARS = 4096
 
 
 def _is_link_or_reparse(st: os.stat_result) -> bool:
@@ -155,16 +171,113 @@ def engine_id(crispasr_revision: str, ggml_revision: str) -> str:
     return f"crispasr-{short('CrispASR', crispasr_revision)}-ggml-{short('ggml', ggml_revision)}"
 
 
+def _is_control_character(character: str) -> bool:
+    return ord(character) < 32 or 127 <= ord(character) <= 159
+
+
 def normalize_engine_version(raw: str) -> str:
     """Collapse whitespace to one line matching local_asr::engine::normalize_version."""
     if not isinstance(raw, str):
         raise ValueError("Engine version must be a string")
-    if any(ord(character) < 32 or 127 <= ord(character) <= 159 for character in raw):
+    if any(_is_control_character(character) for character in raw):
         raise ValueError("Engine version must not contain control characters")
     normalized = " ".join(raw.split())
-    if not normalized or len(normalized) > 128:
+    if not normalized or len(normalized) > MAX_ENGINE_VERSION_CHARS:
         raise ValueError("Engine version must be one bounded non-empty line")
     return normalized
+
+
+def _validate_engine_version_token(token: str) -> None:
+    """Validate the version token shared by legacy and build-info stdout."""
+    if not token:
+        raise ValueError("Engine build info contains an empty version value")
+    if not (token[0].isascii() and token[0].isalnum()):
+        raise ValueError("Engine build info contains an invalid version value")
+    has_digit = "0" <= token[0] <= "9"
+    for character in token[1:]:
+        if "0" <= character <= "9":
+            has_digit = True
+        elif not (
+            (character.isascii() and character.isalnum())
+            or character in ".-+_"
+        ):
+            raise ValueError("Engine build info contains an invalid version value")
+    if not has_digit:
+        raise ValueError("Engine build info version value must contain a digit")
+
+
+def _legacy_engine_version(line: str) -> str:
+    parts = [part for part in line.strip(" ").split(" ") if part]
+    if len(parts) != 2 or parts[0] != ENGINE_VERSION_LABEL:
+        raise ValueError(
+            "Engine version output is not a valid single-line CrispASR version"
+        )
+    _validate_engine_version_token(parts[1])
+    return parts[1]
+
+
+def _build_info_engine_version(lines: list[str]) -> str:
+    if lines[0].strip(" ") != BUILD_INFO_HEADER:
+        raise ValueError(
+            "Engine version output is not a recognized build-info block"
+        )
+    # Both sides require every labeled field exactly once. That rejects
+    # truncated blocks, unrelated trailing text and duplicate version fields
+    # instead of scraping the first version-like token from arbitrary output.
+    seen: set[str] = set()
+    version: str | None = None
+    for raw_line in lines[1:]:
+        line = raw_line.strip(" ")
+        if ":" not in line:
+            raise ValueError("Engine build info contains a malformed field line")
+        label, value = line.split(":", 1)
+        label = label.strip(" ")
+        value = value.strip(" ")
+        if label not in REQUIRED_BUILD_INFO_FIELDS:
+            raise ValueError("Engine build info contains an unknown field")
+        if label in seen:
+            raise ValueError("Engine build info contains a duplicate field")
+        if not value:
+            raise ValueError("Engine build info contains an empty field value")
+        seen.add(label)
+        if label == "version":
+            _validate_engine_version_token(value)
+            version = value
+    if seen != REQUIRED_BUILD_INFO_FIELDS or version is None:
+        raise ValueError("Engine build info is missing required fields")
+    return version
+
+
+def parse_engine_version_output(raw: str) -> str:
+    """Parse raw `crispasr --version` stdout into the canonical engine version.
+
+    Older engines print one `CrispASR <version>` line. Newer engines print a
+    complete labeled build-info block whose `version` field is combined with
+    the established `CrispASR` label used by `engine.json` and update metadata.
+    The parser is strict about block structure so unrelated diagnostics or
+    truncated output are rejected rather than searched permissively.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("Engine version output must be a string")
+    if len(raw) > MAX_ENGINE_VERSION_OUTPUT_CHARS:
+        raise ValueError("Engine version output exceeds the bounded size")
+    unified = raw.replace("\r\n", "\n")
+    if any(
+        character == "\r"
+        or (_is_control_character(character) and character != "\n")
+        for character in unified
+    ):
+        raise ValueError("Engine version output contains unsupported control characters")
+    trimmed = unified.strip(" \n")
+    if not trimmed:
+        raise ValueError("Engine version output is empty")
+    lines = trimmed.split("\n")
+    version = (
+        _legacy_engine_version(lines[0])
+        if len(lines) == 1
+        else _build_info_engine_version(lines)
+    )
+    return normalize_engine_version(f"{ENGINE_VERSION_LABEL} {version}")
 
 
 def _validate_migrations(value: object, label: str) -> list[dict]:
@@ -1051,12 +1164,32 @@ def parser() -> argparse.ArgumentParser:
     generate.add_argument("--tag", required=True)
     generate.add_argument("--source-commit", required=True)
     generate.add_argument("--metadata", type=Path, default=DEFAULT_METADATA)
+    parse_version = commands.add_parser(
+        "parse-engine-version",
+        help="parse raw CrispASR --version stdout into the canonical engine version",
+    )
+    parse_version.add_argument("--input", type=Path, required=True)
     return result
 
 
 def main(argv: list[str] | None = None) -> int:
     arguments = parser().parse_args(argv)
     try:
+        if arguments.command == "parse-engine-version":
+            try:
+                raw_bytes = _read_bounded(
+                    arguments.input,
+                    "engine version output",
+                    limit=MAX_ENGINE_VERSION_OUTPUT_CHARS * 4,
+                )
+            except ValueError as error:
+                raise ValueError(f"engine version output unavailable: {error}") from error
+            try:
+                raw = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise ValueError("engine version output is not valid UTF-8") from error
+            print(parse_engine_version_output(raw))
+            return 0
         if arguments.command == "generate":
             path = write_update_manifest(
                 arguments.staged, arguments.version, arguments.tag,

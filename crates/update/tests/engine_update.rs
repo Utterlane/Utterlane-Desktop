@@ -28,13 +28,14 @@ fn engine_exe_name() -> String {
     format!("crispasr{}", std::env::consts::EXE_SUFFIX)
 }
 
-fn compile_fixture_engine(root: &Path, version_line: &str) -> Vec<u8> {
+fn compile_fixture_engine(root: &Path, version_output: &str) -> Vec<u8> {
+    let output_literal = format!("{version_output:?}");
     let source = format!(
         r#"
 fn main() {{
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|arg| arg == "--version") {{
-        println!("{version_line}");
+        print!("{{}}", {output_literal});
         return;
     }}
     if let Some(position) = args.iter().position(|arg| arg == "--model") {{
@@ -279,6 +280,59 @@ fn existing_engine_store(root: &Path) -> (PathBuf, Vec<u8>) {
     fs::write(&active, &bytes).unwrap();
     fs::write(engines.join("sentinel.txt"), b"sentinel").unwrap();
     (active, bytes)
+}
+
+#[test]
+fn engine_stage_accepts_canonical_identity_from_build_info_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let build_info = "=== build info ===\r\n  version       : 0.8.61\r\n  git sha       : c6f65f11\r\n  git date      : 2026-12-19T08:27:47+02:00\r\n  git subject   : cohere_v2-_parallelize_native_batches_for_one_CPU_recording_with_-p_.no.710.\r\n  build date    : 2026-12-21T01:03:48Z\r\n  build type    : Release\r\n  compiler      : msvc 1952\r\n  os            : windows\r\n  arch          : x86_64\r\n  ggml backends : cpu\r\n\r\n";
+    let fixture = build_fixture(
+        root,
+        "CrispASR 0.8.61",
+        "CrispASR 0.8.61",
+        build_info,
+        None,
+        None,
+    );
+    let server = archive_server(&fixture);
+    let client = routed_client(&server, "0.51.0");
+    let staged = stage_engine_update(
+        &client,
+        &context(root, &fixture),
+        &mut |_| {},
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(staged.identity.version, "CrispASR 0.8.61");
+    drop(staged);
+    assert_clean(root, true);
+}
+
+#[test]
+fn engine_stage_rejects_malformed_build_info_probe_and_cleans_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let truncated = "=== build info ===\r\n  version       : 0.8.61\r\n";
+    let fixture = build_fixture(
+        root,
+        "CrispASR 0.8.61",
+        "CrispASR 0.8.61",
+        truncated,
+        None,
+        None,
+    );
+    let server = archive_server(&fixture);
+    let client = routed_client(&server, "0.51.0");
+    let error = stage_engine_update(
+        &client,
+        &context(root, &fixture),
+        &mut |_| {},
+        &CancelToken::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, UpdateError::Verification(_)), "{error:?}");
+    assert_clean(root, true);
 }
 
 #[test]
