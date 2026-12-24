@@ -201,6 +201,11 @@ jobs:
       - name: Check platform-actions Linux backend
         run: cargo check --locked --manifest-path crates/platform-actions/Cargo.toml
 
+      # The Linux release compiles the feature-gated wlroots HUD client. Keep
+      # that path in CI so a type error cannot hide behind the default check.
+      - name: Check platform-actions wlroots HUD backend
+        run: cargo check --locked --features wlroots-hud --manifest-path crates/platform-actions/Cargo.toml
+
       - name: Test platform-actions protocol
         run: cargo test --locked --manifest-path crates/platform-actions/Cargo.toml
 
