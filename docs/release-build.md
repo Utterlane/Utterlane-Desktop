@@ -19,11 +19,11 @@ The local build entry point carries the engine-pin gate: `python -B scripts/buil
 Create a fresh output directory path outside the checkout, scratch and release store:
 
 ```powershell
-python -B scripts/build_release.py plan --scratch C:\lr-release --output C:\release-runs\0.46.4-windows-x64
-python -B scripts/build_release.py build --scratch C:\lr-release --output C:\release-runs\0.46.4-windows-x64
+python -B scripts/build_release.py plan --scratch "$env:TEMP\opencode\lr-release" --output "$env:TEMP\opencode\release-runs\0.46.4-windows-x64"
+python -B scripts/build_release.py build --scratch "$env:TEMP\opencode\lr-release" --output "$env:TEMP\opencode\release-runs\0.46.4-windows-x64"
 ```
 
-On Linux or macOS use `python3` and pass an output path on the same native host. On Windows use a short local `--scratch` root such as `C:\lr-release`: the default `%LOCALAPPDATA%` scratch root combined with the registered 64+32-character lane names can push MSVC intermediate link paths beyond the 260-character limit (`LNK1104`, recorded in `COMMON_PITFALLS.md`). `plan` is read-only: it checks the host, clean checkout, toolchain, pinned inputs, scratch admission and output paths, then prints the ordered-command plan as JSON (including a warning when the Windows scratch path is long). `build` runs the same preflight and then builds, packages and verifies. Useful options are `--scratch`, `--store`, `--inputs-root`, `--crispasr-source`, `--codec-runtime-zip`, `--codec-source-bundle`, `--source-url`, `--peak-bytes`, `--reserve-bytes`, `--jobs` and `--platform` (defaults to the detected host; a different platform is refused rather than cross-compiled).
+On Linux or macOS use `python3` and pass an output path on the same native host. On Windows use a short local `--scratch` root under `%TEMP%\opencode`, such as `%TEMP%\opencode\lr-release`, never a drive-root path such as `C:\lr-release`: the default `%LOCALAPPDATA%` scratch root combined with the registered 64+32-character lane names can push MSVC intermediate link paths beyond the 260-character limit (`LNK1104`, recorded in `COMMON_PITFALLS.md`), while drive-root scratch violates the root read-only policy and is refused by the wrapper. `plan` is read-only: it checks the host, clean checkout, toolchain, pinned inputs, scratch admission and output paths, then prints the ordered-command plan as JSON (including a warning when the Windows scratch path is long). `build` runs the same preflight and then builds, packages and verifies. Useful options are `--scratch`, `--store`, `--inputs-root`, `--crispasr-source`, `--codec-runtime-zip`, `--codec-source-bundle`, `--source-url`, `--peak-bytes`, `--reserve-bytes`, `--jobs` and `--platform` (defaults to the detected host; a different platform is refused rather than cross-compiled).
 
 ## Build and scratch isolation
 

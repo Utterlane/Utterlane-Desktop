@@ -579,7 +579,8 @@ def prepare(args: argparse.Namespace, *, host_platform: str | None = None) -> Re
             warnings.append(
                 f"Windows scratch path is long ({len(str(build_path))} characters to a native build root); "
                 "the MSVC link step can fail with LNK1104 above the 260-character limit. Use a short local "
-                r"--scratch such as C:\lr-release (see COMMON_PITFALLS.md)."
+                r"scratch root under %TEMP%\opencode such as %TEMP%\opencode\lr-release, never a drive root "
+                "(see COMMON_PITFALLS.md)."
             )
 
     return ReleaseContext(

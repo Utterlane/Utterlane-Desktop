@@ -72,6 +72,13 @@ class BatchTests(unittest.TestCase):
     def close(self, batch, *options, expect=0):
         return self.call("close", batch["receipt"], *options, expect=expect)
 
+    def test_refuses_scratch_and_store_at_filesystem_root(self):
+        root = Path(self.root.anchor)
+        for scratch, store in ((root / "lr-scratch-refused", self.store),
+                               (self.scratch, root / "lr-store-refused")):
+            with self.assertRaisesRegex(build_scratch.Refused, "filesystem root"):
+                build_scratch.BuildStorage(self.checkout, scratch, store)
+
     def test_admission_refuses_before_creating_scratch_and_lane_writes_stay_external(self):
         denied = self.call("run", "--peak-bytes", "4096", "--reserve-bytes", str(FIXTURE_FREE - 4095),
                            "--", "build", expect=1)
