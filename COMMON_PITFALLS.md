@@ -42,6 +42,16 @@ Keep this list focused on verified, recurring mistakes. For each entry, record w
 
 **Verify.** `crates/desktop/tests/cli_live.rs` (`cli_recovers_interrupted_and_damaged_streamed_takes_but_not_completed_prefixes`, `cli_transcribe_respects_streamed_provenance_for_empty_and_prefix_takes`), `crates/app/src/service_tests.rs` (`explicit_gui_transcribe_recovers_interrupted_streamed_take`), and `crates/desktop/src/transcription/tests.rs` (`streamed_take_without_committed_words_never_restarts_saved_audio`, `streamed_take_uses_committed_live_words_without_any_saved_audio_decode`).
 
+## Tests sharing global resident or queue state need explicit synchronization
+
+**Symptoms.** The direct `CrispBackend` tests passed with `--test-threads=1` but failed intermittently under CI's default parallel `cargo test` with `Wait for speech session: Local recognition cancelled`: one test's `resident::shutdown()` tore down another test's active resident worker. A timing-based `CallQueue` ordering test also failed once under default parallel load because 20 ms sleeps did not guarantee enqueue order.
+
+**Cause.** Resident admission and shutdown are process-global state, and three test threads operated on them concurrently; the test that shut down did not hold a lock shared with the other resident tests. Queue tests used wall-clock sleeps to infer when a thread had entered the waiting queue.
+
+**Prevent recurrence.** Expose one process-wide RAII `ResidentTestGuard` from `local-asr` under `#[cfg(any(test, feature = "test-fixtures"))]`; its `enabled()` locks a single static mutex and enables resident admission, and its `Drop` calls `resident::shutdown()` while still holding that lock. Reuse the same guard for local-asr admission tests and every desktop test that touches the resident fixture, and keep the guard alive for the whole test. For queue ordering, synchronize on queue state (`waiting_len`) with a deadline instead of sleeping; channel handshakes must confirm the owner has entered the turn.
+
+**Verify.** `crates/desktop/src/transcription/backend.rs` backend tests and `crates/local-asr/src/resident/admission_tests.rs` run in default parallel mode without shutdown races; `crates/desktop/src/transcription/tests.rs` queue tests (`call_queue_prefers_a_waiting_live_call_at_the_next_boundary`, `call_queue_demotes_a_stopped_waiting_call_without_losing_its_place`, `call_queue_cancelled_waiter_unblocks_while_owner_holds_turn`) pass repeated default-parallel runs, and the full desktop library passed eight consecutive default-parallel iterations in the final verification.
+
 ## Live warning sidecars must stay bounded and best-effort
 
 **Symptoms.** A long resident or CLI diagnostic could make `write_live_warning` persist more than the 8 KiB the reader accepted, causing `enqueue_take_inner` to abort after the recorder had sealed. A sidecar write failure could also abort `PcmSink::finish`, preventing the journal stop record from being written.
