@@ -562,6 +562,7 @@ fn decode_snapshot(value: &Variant<'_>) -> io::Result<Snapshot> {
             .ok()
             .map(|value| string(&value, 16))
             .transpose()?
+            .as_deref()
         {
             None => crate::ProgressBarStyle::BarberPole,
             Some("barber_pole") => crate::ProgressBarStyle::BarberPole,
