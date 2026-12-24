@@ -61,7 +61,7 @@ inline std::optional<QVariantMap> snapshot(const QVariantMap &map) {
     const auto kind = map.value("progressKind").toString();
     const auto elapsed = map.value("elapsed").toUInt();
     const auto scale = map.value("scale").toUInt();
-    const progressStyle = map.contains("progressStyle")
+    const QString progressStyle = map.contains("progressStyle")
         ? map.value("progressStyle").toString() : QStringLiteral("barber_pole");
     if ((map.contains("progressStyle") &&
          (!has<QString>(map, "progressStyle") || !text(map, "progressStyle", 16))) ||
