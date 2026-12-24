@@ -435,7 +435,7 @@ fn run_worker(
 /// Mobile's phase-preserving linear converter, using integer source coordinates
 /// so a long take does not accumulate drift. Targets 16 kHz mono recognition.
 #[derive(Default)]
-struct Resampler {
+pub(crate) struct Resampler {
     frames: u64,
     next: u64,
     previous: i32,
@@ -445,7 +445,7 @@ struct Resampler {
 const RATE: u64 = 16_000;
 
 impl Resampler {
-    fn accept(&mut self, format: InputFormat, pcm: &[i16]) -> Vec<i16> {
+    pub(crate) fn accept(&mut self, format: InputFormat, pcm: &[i16]) -> Vec<i16> {
         let channels = usize::from(format.channels.max(1));
         let step = u64::from(format.sample_rate).max(1);
         self.step = step;
@@ -471,7 +471,7 @@ impl Resampler {
         out
     }
 
-    fn finish(&mut self) -> Vec<i16> {
+    pub(crate) fn finish(&mut self) -> Vec<i16> {
         let mut tail = Vec::new();
         while self.next < self.frames * RATE {
             tail.push(self.previous as i16);

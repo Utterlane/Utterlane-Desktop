@@ -1,7 +1,21 @@
 //! Shared throughput estimator used by import progress and speaker metrics.
 //! This is a measured-rate EMA only; it is not a finishing-time planner.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Observation window shared by import progress staleness checks.
+pub const ESTIMATE_STALE_AFTER: Duration = Duration::from_secs(5);
+
+/// Single monotone expiry rule shared by progress estimates. The boundary is
+/// inclusive; an earlier or equal observation clock is fresh.
+pub fn estimate_expired(observed: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(observed) >= ESTIMATE_STALE_AFTER
+}
+
+/// The one-shot monotone deadline at which an observation becomes stale.
+pub fn estimate_expiry(observed: Instant) -> Option<Instant> {
+    observed.checked_add(ESTIMATE_STALE_AFTER)
+}
 
 /// Conservative speech throughput until a real window is measured (audio seconds per wall second).
 pub const ASR_AUDIO_PER_WALL_SEED: f64 = 1.0;

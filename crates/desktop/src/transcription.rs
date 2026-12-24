@@ -13,7 +13,10 @@
 
 pub mod backend;
 pub mod corrections;
+pub mod imports;
+pub mod jobs;
 pub mod queue;
+pub mod relabel;
 pub mod seam;
 pub mod segmenter;
 pub mod session;
@@ -57,7 +60,16 @@ pub use backend::{
     decode_plain_window, decode_window, RecognitionBackend, WindowDecode, WindowResult,
 };
 pub use corrections::StreamingCorrections;
+pub use imports::{ImportAttempt, ImportAudioProgress};
+pub use jobs::{
+    Discovery, ImportReference, ImportSpeakerLabels, Job, JobListing, JobProgress, JobSource,
+    JobStatus, JobStore, PlaybackTrack, SessionAudio, discover, discover_imports,
+    import_queue_eta, import_queue_eta_at, run_command,
+};
+#[cfg(feature = "controller-test-fixtures")]
+pub use jobs::write_pending_import_fixture;
 pub use queue::{CallQueue, RecognitionSessionPreparation, TurnCancel};
+pub use relabel::SpeakerIntent;
 pub use seam::SeamReconciler;
 pub use segmenter::{
     AudioSegmenter, AudioWindow, StreamingOptions, WindowText, Word, DEFAULT_SAMPLE_RATE,
@@ -73,7 +85,7 @@ pub struct JobResult {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-enum ImportClock {
+pub(crate) enum ImportClock {
     Codec,
     Wav { rate: u32 },
 }
@@ -87,14 +99,14 @@ impl ImportClock {
     }
 }
 
-type StoredWord = (u32, Option<u32>, String);
+pub(crate) type StoredWord = (u32, Option<u32>, String);
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct ImportTiming {
-    clock: ImportClock,
-    frames: u64,
-    pcm_sha256: [u8; 32],
-    words: Vec<StoredWord>,
+    pub(crate) clock: ImportClock,
+    pub(crate) frames: u64,
+    pub(crate) pcm_sha256: [u8; 32],
+    pub(crate) words: Vec<StoredWord>,
 }
 
 impl ImportTiming {
@@ -216,6 +228,10 @@ pub(crate) fn valid_job_id(id: &str) -> bool {
 
 fn invalid(why: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, why)
+}
+
+pub(crate) fn checked_path_for_import(path: &Path) -> io::Result<PathBuf> {
+    checked_path(path)
 }
 
 fn checked_path(path: &Path) -> io::Result<PathBuf> {

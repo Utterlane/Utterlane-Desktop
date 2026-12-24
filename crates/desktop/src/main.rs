@@ -21,10 +21,14 @@ const USAGE: &str = "\
 Utterlane · local recording and recovery
 Usage: utterlane-desktop [--data-dir DIR] [COMMAND]
 
-  (no command), list       Inspect saved takes. Never starts the microphone or a model.
+  (no command), list       Inspect takes and pending jobs. Never starts the microphone or a model.
   microphones             List available recording devices.
   engine                  Show which bundled speech engine this CPU will run.
   record [MICROPHONE]      Record from the default or named microphone until Enter.
+  configure ENGINE MODEL   Choose a local CrispASR executable and compatible GGUF.
+  transcribe TAKE_ID [--keep-text-one-hour]  Print the transcript. For a legacy take with no job or retention receipt, text is session-only unless this first submission explicitly keeps it for one hour (for result retrieval or Notes delivery). Audio is not archived.
+  import FILE_OR_FOLDER    Transcribe local audio, including supported audio tracks in 3GP.
+  jobs | result JOB_ID     Inspect job state or read a finished transcript.
   segments TAKE_ID         Read the text committed during a take.
   export TAKE_ID NEW.wav|NEW.m4a   Export recoverable audio without replacing existing files.
   discard TAKE_ID --confirm  Delete that capture journal, including its committed segments.
@@ -83,6 +87,18 @@ fn list(root: &Path) -> io::Result<()> {
             );
         }
     }
+    let listing = transcription::JobStore::open(root)?.scan()?;
+    for job in listing.jobs {
+        if job.status != transcription::JobStatus::Completed {
+            println!(
+                "{}: {:?} · {:?} · no transcription started",
+                job.id, job.status, job.source
+            );
+        }
+    }
+    for (id, error) in listing.unavailable {
+        eprintln!("Cannot inspect job {id}: {error}");
+    }
     Ok(())
 }
 
@@ -136,7 +152,7 @@ fn record(
         eprintln!("Timing metadata unavailable for {id}: {warning}");
     }
     outcome.result?;
-    println!("Capture stopped. Use `export {id} NEW.wav` to save recoverable audio.");
+    println!("Capture stopped. Use `transcribe {id}` or `export {id} NEW.wav`.");
     Ok(id)
 }
 
@@ -365,6 +381,24 @@ fn run_with_args(mut args: Vec<String>) -> Result<(), Box<dyn Error>> {
         ("export", [id, dest]) => recording::export_audio(root, id, Path::new(dest))?,
         ("discard", [id, confirm]) if confirm == "--confirm" => recording::discard(root, id)?,
         ("engine", []) => print!("{}", engine_diagnostic()),
+        ("configure", [binary, model]) => {
+            let (binary, model) = (
+                Path::new(binary).canonicalize()?,
+                Path::new(model).canonicalize()?,
+            );
+            local_asr::CrispAsr::new(&binary, &model)?;
+            let mut settings = Settings::load(root)?;
+            settings.engine = Some(binary);
+            settings.model = Some(model);
+            settings.save(root)?;
+            println!("Local recognizer selected.");
+        }
+        ("jobs" | "result", params) => {
+            transcription::run_command(root, &Settings::default(), command, params)?
+        }
+        ("transcribe" | "import", params) => {
+            transcription::run_command(root, &Settings::load(root)?, command, params)?
+        }
         _ => return Err(format!("Invalid arguments.\n{USAGE}").into()),
     }
     Ok(())
