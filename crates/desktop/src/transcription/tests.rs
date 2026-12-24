@@ -800,6 +800,62 @@ fn call_queue_cancellation_while_queued_does_not_run_or_strand_a_turn() {
 }
 
 #[test]
+fn call_queue_cancelled_waiter_unblocks_while_owner_holds_turn() {
+    let queue = Arc::new(CallQueue::new());
+    let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let cancel = TurnCancel::new();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    {
+        let (queue, events) = (Arc::clone(&queue), Arc::clone(&events));
+        std::thread::spawn(move || {
+            queue.with_turn(None, None, || {
+                events.lock().unwrap().push("owner");
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+    }
+    entered_rx.recv().unwrap();
+    let (cancelled_tx, cancelled_rx) = mpsc::channel();
+    {
+        let (queue, events, cancel) = (Arc::clone(&queue), Arc::clone(&events), cancel.clone());
+        std::thread::spawn(move || {
+            let result = queue.with_turn(Some(&CallLease::new()), Some(&cancel), || {
+                events.lock().unwrap().push("cancelled")
+            });
+            assert!(result.is_none());
+            cancelled_tx.send(()).unwrap();
+        });
+    }
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    cancel.cancel();
+    cancelled_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("a cancelled waiter must unblock without waiting for the current owner");
+    assert_eq!(*events.lock().unwrap(), vec!["owner"]);
+    release_tx.send(()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let later = {
+        let (queue, events) = (Arc::clone(&queue), Arc::clone(&events));
+        std::thread::spawn(move || {
+            queue.with_turn(None, None, || events.lock().unwrap().push("later"));
+        })
+    };
+    later.join().unwrap();
+    assert_eq!(*events.lock().unwrap(), vec!["owner", "later"]);
+}
+
+#[test]
+fn call_queue_turn_cancel_observes_linked_cancellation_scope() {
+    let scope = local_asr::Cancellation::default();
+    let cancel = TurnCancel::from_cancellation(scope.clone());
+    assert!(!cancel.is_cancelled());
+    scope.request();
+    assert!(cancel.is_cancelled());
+}
+
+#[test]
 fn session_preparation_snapshots_options_once_and_survives_queue_wait() {
     let queue = Arc::new(CallQueue::new());
     let reads = Arc::new(AtomicUsize::new(0));
@@ -1401,4 +1457,215 @@ fn live_worker_error_after_a_committed_prefix_persists_warning_and_prefix() {
     let result_warning = result.recovery_warning.expect("prefix result must carry the warning");
     assert!(result_warning.contains("Live recognition failed"), "{result_warning}");
     assert_eq!(store.get(&job.id).unwrap().status, JobStatus::Completed);
+
+    // A sidecar write failure must not block recorder sealing; the in-memory
+    // monitor warning remains available for Stop and enqueue still succeeds.
+    let sealed_dir = tempfile::tempdir().unwrap();
+    let sealed_root = sealed_dir.path();
+    let second_exe = sealed_root.join(format!("synthetic{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(&selection.executable, &second_exe).unwrap();
+    let second_model = sealed_root.join("live-fail.gguf");
+    std::fs::write(&second_model, b"GGUF").unwrap();
+    let second_selection = EngineSelection {
+        executable: second_exe,
+        model: second_model,
+        language: None,
+        resources: Default::default(),
+    };
+    let second_take = "dictation-live-fail-sidecar";
+    std::fs::create_dir(sealed_root.join(format!("capture-live-warning-{second_take}.json")))
+        .unwrap();
+    let mut sink = PcmSink::new_with_live(sealed_root, second_take, second_selection.clone())
+        .unwrap();
+    let monitor = sink.live_monitor().unwrap();
+    sink.accept(
+        InputFormat { channels: 1, sample_rate: 16_000 },
+        &vec![1200i16; 23 * 16_000],
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while monitor.snapshot().error.is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(monitor.snapshot().error.is_some(), "second live window must fail");
+    sink.finish()
+        .expect("a live warning sidecar I/O failure must not block sealing the recorder");
+    assert!(monitor.warning().is_some());
+    assert!(read_live_warning(sealed_root, second_take).is_err());
+    let store = JobStore::open(sealed_root).unwrap();
+    let job = store
+        .enqueue_streamed_take(second_take, &second_selection, policy)
+        .expect("a damaged warning sidecar must not block enqueue");
+    assert_eq!(store.get(&job.id).unwrap().status, JobStatus::Pending);
+}
+
+
+#[test]
+fn live_decode_is_not_blocked_by_a_paused_background_window_on_the_shared_queue() {
+    use crate::transcription::backend::CrispBackend;
+    use local_asr::Cancellation;
+    use std::process::Command as ProcessCommand;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let executable = root.join(format!("synthetic{}", std::env::consts::EXE_SUFFIX));
+    assert!(ProcessCommand::new("rustc")
+        .args(["--edition=2024", "-o"])
+        .arg(&executable)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recording/volatile_cli.rs"))
+        .status()
+        .unwrap()
+        .success());
+    let model = root.join("count-frames.gguf");
+    std::fs::write(&model, b"GGUF").unwrap();
+    let selection = EngineSelection {
+        executable,
+        model,
+        language: None,
+        resources: Default::default(),
+    };
+    let samples = vec![234i16; 320];
+    let gate = Arc::new(AtomicBool::new(false));
+    let background_cancel = Cancellation::default();
+    let background_engine = selection
+        .engine(&background_cancel)
+        .unwrap()
+        .for_background(gate.clone(), true);
+    let mut background = CrispBackend::from_engine(background_engine, background_cancel, false);
+    background.prepare().unwrap();
+    gate.store(true, Ordering::Release);
+    let background_thread = {
+        let samples = samples.clone();
+        std::thread::spawn(move || background.transcribe_window(&samples))
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    let mut live = CrispBackend::new(&selection, Cancellation::default(), true).unwrap();
+    live.prepare().unwrap();
+    let (live_tx, live_rx) = mpsc::channel();
+    let live_thread = {
+        let samples = samples.clone();
+        std::thread::spawn(move || {
+            let _ = live_tx.send(live.transcribe_window(&samples));
+        })
+    };
+    let live_outcome = live_rx.recv_timeout(Duration::from_secs(5));
+    if live_outcome.is_err() {
+        gate.store(false, Ordering::Release);
+    }
+    let live_result = live_outcome
+        .expect("live decode must not wait behind a paused background window")
+        .expect("live backend returned");
+    assert!(
+        live_result
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("320 frames ending in 234")),
+        "live window did not decode its owned audio"
+    );
+    assert!(
+        !background_thread.is_finished(),
+        "background window must remain yielded while the gate is held"
+    );
+    gate.store(false, Ordering::Release);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !background_thread.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(background_thread.is_finished(), "background window did not resume after the gate cleared");
+    let background_result = background_thread.join().unwrap();
+    assert!(
+        background_result
+            .unwrap()
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("320 frames ending in 234"))
+    );
+    live_thread.join().unwrap();
+}
+
+#[test]
+fn live_warning_sidecar_bounds_oversized_diagnostics_consistently() {
+    use crate::recording::{read_live_warning, write_live_warning};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let medium = format!("Live recognition failed: {}", "m".repeat(12 * 1024));
+    write_live_warning(root, "take-medium", &medium).unwrap();
+    assert_eq!(
+        read_live_warning(root, "take-medium").unwrap().as_deref(),
+        Some(medium.as_str()),
+        "a diagnostic above the old 8 KiB read limit must round-trip"
+    );
+    let huge = format!("Live recognition failed: {}", "h".repeat(20 * 1024));
+    write_live_warning(root, "take-huge", &huge).unwrap();
+    let bounded = read_live_warning(root, "take-huge")
+        .unwrap()
+        .expect("bounded warning must remain readable");
+    assert!(bounded.len() < huge.len());
+    assert!(bounded.ends_with("… [truncated]"), "{}", &bounded[bounded.len().saturating_sub(40)..]);
+    assert!(bounded.starts_with("Live recognition failed: "));
+}
+
+#[test]
+fn streamed_enqueue_survives_damaged_sidecar_and_keeps_bounded_oversized_warning() {
+    use crate::recording::{PcmSink, read_live_warning, write_live_warning};
+    use crate::retention::{AudioFormat, RetentionPolicy, RetentionWindow};
+    use crate::vocabulary::Vocabulary;
+    use utterlane_audio_input::InputFormat;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let policy = RetentionPolicy {
+        text: Some(RetentionWindow::OneHour),
+        audio: None,
+        audio_format: AudioFormat::Wav,
+        import_max_seconds: None,
+        import_max_mb: None,
+    };
+    let selection = EngineSelection {
+        executable: root.join("missing-engine"),
+        model: root.join("missing-model.gguf"),
+        language: None,
+        resources: Default::default(),
+    };
+
+    let damaged_take = "dictation-damaged-warning-sidecar";
+    let mut sink = PcmSink::new(root, damaged_take).unwrap();
+    sink.accept(InputFormat { channels: 1, sample_rate: 16_000 }, &[1200; 16_000])
+        .unwrap();
+    sink.finish().unwrap();
+    std::fs::create_dir(root.join(format!("capture-live-warning-{damaged_take}.json"))).unwrap();
+    assert!(read_live_warning(root, damaged_take).is_err());
+    let store = JobStore::open(root).unwrap();
+    let job = store
+        .enqueue_streamed_take(damaged_take, &selection, policy)
+        .expect("a damaged warning sidecar must not block enqueue");
+    let result = store.run(&job.id, &Vocabulary::new(&[]).unwrap()).unwrap();
+    assert!(result.raw.is_empty());
+    assert!(
+        result
+            .recovery_warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("not replayed")),
+        "{result:?}"
+    );
+
+    let oversized_take = "dictation-oversized-warning-sidecar";
+    let mut sink = PcmSink::new(root, oversized_take).unwrap();
+    sink.accept(InputFormat { channels: 1, sample_rate: 16_000 }, &[1200; 16_000])
+        .unwrap();
+    sink.finish().unwrap();
+    let huge = format!("Live recognition failed: {}", "x".repeat(20 * 1024));
+    write_live_warning(root, oversized_take, &huge).unwrap();
+    let job = store
+        .enqueue_streamed_take(oversized_take, &selection, policy)
+        .expect("an oversized warning sidecar must not block enqueue");
+    assert!(read_live_warning(root, oversized_take).unwrap().is_none());
+    let result = store.run(&job.id, &Vocabulary::new(&[]).unwrap()).unwrap();
+    let warning = result.recovery_warning.expect("oversized warning must persist");
+    assert!(warning.contains("Live recognition failed"));
+    assert!(warning.len() < huge.len());
+    assert!(warning.ends_with("… [truncated]"));
 }

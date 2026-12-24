@@ -255,6 +255,22 @@ struct AdmittedSession {
 }
 
 impl Lease {
+    #[cfg(feature = "test-fixtures")]
+    pub(super) fn fixture_lease(worker: PathBuf, dll: PathBuf, backend: String) -> Self {
+        Self {
+            state: Arc::new(LeaseState {
+                paths: Paths {
+                    worker,
+                    dll,
+                    backend,
+                },
+                active: AtomicBool::new(false),
+                usable: AtomicBool::new(true),
+            }),
+            recording: None,
+        }
+    }
+
     pub(super) fn for_engine(executable: &Path, backend: &str) -> Option<Self> {
         if !ADMISSION.is_enabled()
             || !crate::engine::is_packaged_or_managed_executable(executable)

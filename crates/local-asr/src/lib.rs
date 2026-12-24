@@ -78,6 +78,11 @@ impl Cancellation {
         self.0.cancelled.store(true, Ordering::Release);
     }
 
+    /// Non-blocking cancellation check for queue waits.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::Acquire)
+    }
+
     pub fn cancel(&self) {
         {
             let _gate = self.0.spawn_gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -647,6 +652,12 @@ impl CrispAsr {
     /// Ask the installed worker for its negotiated capability before sending any live audio. Call only off the capture path; a cold worker may load the model here.
     pub fn supports_timed_words(&self) -> Result<bool, AsrError> {
         self.wait_for_background()?;
+        self.supports_timed_words_after_gate()
+    }
+
+    /// Ask for timed capability after the caller already waited outside any
+    /// global model queue.
+    pub fn supports_timed_words_after_gate(&self) -> Result<bool, AsrError> {
         if let Some(resident) = &self.resident {
             let model_file = open_gguf(&self.model)?;
             return resident.supports_timed_words(&self.model, &model_file, &self.cancellation, self.threads);
@@ -664,6 +675,18 @@ impl CrispAsr {
     pub fn transcribe_resident_pcm16(&self, samples: &[i16], sample_rate: u32, channels: u16) -> Result<String, AsrError> {
         let header = pcm_header(samples.len(), sample_rate, channels)?;
         self.transcribe_inner(Input::Pcm { header, samples }, None, DecodeRoute::Resident)
+    }
+
+    /// Decode one PCM window that the caller already cleared through the
+    /// background gate. Never waits on the gate inside a model-queue turn.
+    pub fn transcribe_pcm16_after_gate(
+        &self,
+        samples: &[i16],
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<String, AsrError> {
+        let header = pcm_header(samples.len(), sample_rate, channels)?;
+        self.transcribe_inner_after_gate(Input::Pcm { header, samples }, None, DecodeRoute::AllowCli)
     }
 
     /// Queue a durable resident window and request optional word intervals from the decode that supplies its text.
@@ -721,6 +744,17 @@ impl CrispAsr {
         self.transcribe_timed_pcm16_inner(samples, sample_rate, channels, None)
     }
 
+    /// Timed window decode after the caller already waited on the background
+    /// gate outside any global model queue.
+    pub fn transcribe_timed_pcm16_after_gate(
+        &self,
+        samples: &[i16],
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<Option<Vec<TimedWord>>, AsrError> {
+        self.transcribe_timed_pcm16_inner_after_gate(samples, sample_rate, channels, None)
+    }
+
     /// Like [`Self::transcribe_timed_pcm16`], with progress from that same timed decode attempt.
     pub fn transcribe_timed_pcm16_with_events(
         &self,
@@ -745,6 +779,16 @@ impl CrispAsr {
         observer: Option<DecodeObserver<'_>>,
     ) -> Result<Option<Vec<TimedWord>>, AsrError> {
         self.wait_for_background()?;
+        self.transcribe_timed_pcm16_inner_after_gate(samples, sample_rate, channels, observer)
+    }
+
+    fn transcribe_timed_pcm16_inner_after_gate(
+        &self,
+        samples: &[i16],
+        sample_rate: u32,
+        channels: u16,
+        observer: Option<DecodeObserver<'_>>,
+    ) -> Result<Option<Vec<TimedWord>>, AsrError> {
         if let Some(resident) = &self.resident {
             let header = pcm_header(samples.len(), sample_rate, channels)?;
             let frames = samples.len() / usize::from(channels);
@@ -778,6 +822,15 @@ impl CrispAsr {
         route: DecodeRoute,
     ) -> Result<String, AsrError> {
         self.wait_for_background()?;
+        self.transcribe_inner_after_gate(input, observer, route)
+    }
+
+    fn transcribe_inner_after_gate(
+        &self,
+        input: Input<'_>,
+        observer: Option<DecodeObserver<'_>>,
+        route: DecodeRoute,
+    ) -> Result<String, AsrError> {
         // Recheck after settings selection: a removed model must never turn into a registry lookup or cached substitute. Windows also holds a read-sharing handle throughout inference.
         let _selected_model = open_gguf(&self.model)?;
         let mut input = input;
@@ -844,12 +897,47 @@ impl CrispAsr {
         self
     }
 
-    fn wait_for_background(&self) -> Result<(), AsrError> {
-        while self.background_paused.as_ref().is_some_and(|pause| pause.load(std::sync::atomic::Ordering::Acquire)) {
+    /// Wait until a background job may use the engine. Callers that hold a
+    /// global model queue turn must not call this; wait before acquiring it.
+    pub fn wait_for_background(&self) -> Result<(), AsrError> {
+        while self.background_paused() {
             self.cancellation.check().map_err(|error| AsrError::Io("Wait for live transcription", error))?;
             std::thread::sleep(Duration::from_millis(25));
         }
         Ok(())
+    }
+
+    /// True while live capture asks background work to yield. Read-only.
+    pub fn background_paused(&self) -> bool {
+        self.background_paused
+            .as_ref()
+            .is_some_and(|pause| pause.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[doc(hidden)]
+    pub fn fixture_resident_worker(
+        executable: impl Into<PathBuf>,
+        model: impl Into<PathBuf>,
+        worker: impl Into<PathBuf>,
+        dll: impl Into<PathBuf>,
+        backend: impl Into<String>,
+    ) -> Self {
+        resident::enable();
+        let backend = backend.into();
+        Self {
+            cancellation: Cancellation::default(),
+            executable: executable.into(),
+            model: model.into(),
+            backend: backend.clone(),
+            language: None,
+            background_paused: None,
+            threads: None,
+            processors: None,
+            live: false,
+            progress_supported: false,
+            resident: Some(resident::Lease::fixture_lease(worker.into(), dll.into(), backend)),
+        }
     }
 
     fn inference_command(&self) -> Command {

@@ -109,16 +109,6 @@ pub(crate) struct ImportTiming {
     pub(crate) words: Vec<StoredWord>,
 }
 
-impl ImportTiming {
-    pub(crate) fn rate(&self) -> u32 {
-        self.clock.rate()
-    }
-
-    pub(crate) fn frames(&self) -> u64 {
-        self.frames
-    }
-}
-
 /// Identity of one file version: size, modification time and platform file identity.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub(crate) struct ImportVersion {

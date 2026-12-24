@@ -2,7 +2,8 @@ use capture_store::{PcmFormat, Store};
 use serde_json::Value;
 use std::{
     fs,
-    path::Path,
+    io::Write,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
 use utterlane_desktop::{
@@ -215,4 +216,182 @@ fn cli_transcribe_respects_streamed_provenance_for_empty_and_prefix_takes() {
             .unwrap(),
         true
     );
+}
+
+
+fn synthetic_engine(root: &Path) -> (PathBuf, PathBuf) {
+    let executable = root.join(format!("synthetic-cli{}", std::env::consts::EXE_SUFFIX));
+    assert!(Command::new("rustc")
+        .args(["--edition=2024", "-o"])
+        .arg(&executable)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recording/volatile_cli.rs"))
+        .status()
+        .unwrap()
+        .success());
+    let model = root.join("count-frames.gguf");
+    fs::write(&model, b"GGUF").unwrap();
+    (executable, model)
+}
+
+fn write_streamed_receipt(root: &Path, take: &str) {
+    let group = root.join(format!("trackset-{take}"));
+    fs::create_dir_all(&group).unwrap();
+    let receipt = serde_json::json!({
+        "version": 2,
+        "take_id": take,
+        "started_unix_ms": 1,
+        "language": null,
+        "streamed_live": true,
+        "retention": {
+            "text": "OneHour",
+            "audio": null,
+            "import_max_seconds": null,
+            "import_max_mb": null
+        },
+        "tracks": [{"journal_id": take, "source": {"Input": null}}]
+    });
+    fs::write(group.join("routes.json"), serde_json::to_vec(&receipt).unwrap()).unwrap();
+}
+
+#[test]
+fn cli_recovers_interrupted_and_damaged_streamed_takes_but_not_completed_prefixes() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path();
+    let (executable, model) = synthetic_engine(root);
+    Settings {
+        keep_history: true,
+        keep_audio: false,
+        engine: Some(executable),
+        model: Some(model),
+        ..Default::default()
+    }
+    .save(root)
+    .unwrap();
+
+    let completed = "take-v2-completed-prefix";
+    write_streamed_receipt(root, completed);
+    journal(
+        root,
+        completed,
+        &[234; 16_000],
+        Some((0, 16_000, "completed prefix")),
+    );
+    let output = run_cli(root, &["transcribe", completed]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("completed prefix"), "{stdout}");
+    assert!(
+        !stdout.contains("frames ending in 234"),
+        "completed streamed take must not replay the synthetic engine: {stdout}"
+    );
+
+    let interrupted = "meeting-v2-interrupted";
+    write_streamed_receipt(root, interrupted);
+    {
+        let mut recorder = Store::open(root)
+            .unwrap()
+            .start(
+                interrupted,
+                PcmFormat {
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+            )
+            .unwrap();
+        recorder.append_pcm(&vec![234i16; 16_000]).unwrap();
+        recorder
+            .commit_segment(0, 16_000, "interrupted prefix")
+            .unwrap();
+        // Drop without finish: the journal is interrupted, not explicitly stopped.
+    }
+    let output = run_cli(root, &["transcribe", interrupted]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("frames ending in 234"),
+        "interrupted streamed take must explicitly decode its saved audio: {stdout} / {stderr}"
+    );
+    assert!(!stdout.contains("interrupted prefix"), "{stdout}");
+    assert!(
+        stderr.contains("Transcribed an interrupted take up to its last saved frame"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("not replayed"), "{stderr}");
+
+    let interrupted_empty = "meeting-v2-interrupted-empty";
+    write_streamed_receipt(root, interrupted_empty);
+    {
+        let mut recorder = Store::open(root)
+            .unwrap()
+            .start(
+                interrupted_empty,
+                PcmFormat {
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+            )
+            .unwrap();
+        recorder.append_pcm(&vec![234i16; 16_000]).unwrap();
+        // Drop without finish and without committed segments.
+    }
+    let output = run_cli(root, &["transcribe", interrupted_empty]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("frames ending in 234"),
+        "empty interrupted streamed take must decode saved audio: {stdout} / {stderr}"
+    );
+    assert!(
+        stderr.contains("Transcribed an interrupted take up to its last saved frame"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("not replayed"), "{stderr}");
+
+    let damaged = "meeting-v2-damaged";
+    write_streamed_receipt(root, damaged);
+    journal(
+        root,
+        damaged,
+        &[234; 16_000],
+        Some((0, 16_000, "damaged prefix")),
+    );
+    {
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(root.join(format!("capture-{damaged}.ulc")))
+            .unwrap();
+        file.write_all(b"damaged-trailing-bytes").unwrap();
+    }
+    let output = run_cli(root, &["transcribe", damaged]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("frames ending in 234"),
+        "damaged streamed take must explicitly decode its recoverable audio: {stdout} / {stderr}"
+    );
+    assert!(!stdout.contains("damaged prefix"), "{stdout}");
+    assert!(
+        stderr.contains("Transcribed only the recoverable prefix"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("not replayed"), "{stderr}");
 }

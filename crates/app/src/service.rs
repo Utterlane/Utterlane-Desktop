@@ -1545,7 +1545,8 @@ impl StopWork {
                 let outcomes = handle.stop();
                 let take_id = done.id.clone();
                 done.live_warning = match recording::read_live_warning(&root, &take_id) {
-                    Ok(warning) => warning,
+                    Ok(Some(warning)) => Some(warning),
+                    Ok(None) => monitor.as_ref().and_then(|monitor| monitor.warning()),
                     Err(error) => {
                         done.notices.push(format!(
                             "Could not read the persisted live recognition warning for {take_id}: {error}"

@@ -270,6 +270,26 @@ struct LiveWarningFile {
     warning: String,
 }
 
+/// Maximum warning text retained in the sidecar and manifest. Local-asr's
+/// diagnostic tail is bounded separately, so oversized diagnostics are
+/// truncated at a UTF-8 boundary instead of making the sidecar unreadable.
+const LIVE_WARNING_BYTES: usize = 16 * 1024;
+const LIVE_WARNING_FILE_BYTES: u64 = 128 * 1024;
+
+fn bounded_live_warning(warning: &str) -> String {
+    if warning.len() <= LIVE_WARNING_BYTES {
+        return warning.to_owned();
+    }
+    const SUFFIX: &str = "… [truncated]";
+    let mut end = LIVE_WARNING_BYTES - SUFFIX.len();
+    while end > 0 && !warning.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bounded = warning[..end].to_owned();
+    bounded.push_str(SUFFIX);
+    bounded
+}
+
 fn live_warning_path(root: &Path, id: &str) -> io::Result<PathBuf> {
     if id.is_empty()
         || id.len() > 100
@@ -287,12 +307,19 @@ fn live_warning_path(root: &Path, id: &str) -> io::Result<PathBuf> {
 
 pub(crate) fn write_live_warning(root: &Path, id: &str, warning: &str) -> io::Result<()> {
     let path = live_warning_path(root, id)?;
+    let warning = bounded_live_warning(warning);
+    if warning.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Live recognition warning is empty.",
+        ));
+    }
     let mut staged = tempfile::NamedTempFile::new_in(root)?;
     serde_json::to_writer(
         staged.as_file_mut(),
         &LiveWarningFile {
             version: 1,
-            warning: warning.to_owned(),
+            warning,
         },
     )?;
     use std::io::Write;
@@ -309,7 +336,10 @@ pub fn read_live_warning(root: &Path, id: &str) -> io::Result<Option<String>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    if crate::transcription::is_link(&meta) || !meta.is_file() || meta.len() > 8192 {
+    if crate::transcription::is_link(&meta)
+        || !meta.is_file()
+        || meta.len() > LIVE_WARNING_FILE_BYTES
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Damaged live recognition warning file.",
@@ -323,7 +353,7 @@ pub fn read_live_warning(root: &Path, id: &str) -> io::Result<Option<String>> {
             "Damaged live recognition warning file.",
         ));
     }
-    Ok(Some(file.warning))
+    Ok(Some(bounded_live_warning(&file.warning)))
 }
 
 pub(crate) fn clear_live_warning(root: &Path, id: &str) -> io::Result<()> {
@@ -786,14 +816,16 @@ impl PcmSink {
         if let Some(live) = &mut live {
             live.finish_and_wait(|segment| self.commit_live_segment(segment))?;
         }
-        if let Some(warning) = self.live_monitor.as_ref().and_then(|monitor| monitor.warning()) {
-            write_live_warning(&self.root, &self.id, &warning)?;
-        }
         let (format, recorder) = self
             .active
             .take()
             .ok_or_else(|| io::Error::other("capture stopped before the first block"))?;
         recorder.finish()?;
+        // Seal the journal before persisting the optional warning sidecar and
+        // keep sidecar I/O best-effort: a warning must never block sealing.
+        if let Some(warning) = self.live_monitor.as_ref().and_then(|monitor| monitor.warning()) {
+            let _ = write_live_warning(&self.root, &self.id, &warning);
+        }
         if let Some(speakers) = self.speakers.take() {
             speakers.finish();
         }

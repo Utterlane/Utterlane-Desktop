@@ -4676,3 +4676,88 @@ fn stop_surfaces_persisted_live_warning_and_creates_no_replay_job() {
         "a live failure warning must not enqueue a saved-audio replay job"
     );
 }
+
+
+#[test]
+fn explicit_gui_transcribe_recovers_interrupted_streamed_take() {
+    use utterlane_desktop::recording::PcmSink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _cfg = configure_synthetic_frame_counter(root);
+    let take = "meeting-v2-93";
+    {
+        let mut sink = PcmSink::new(root, take).unwrap();
+        sink.accept(
+            InputFormat { channels: 1, sample_rate: 16_000 },
+            &[234; 4096],
+        )
+        .unwrap();
+        // Drop without finish: the live journal is interrupted.
+    }
+    let group = root.join(format!("trackset-{take}"));
+    fs::create_dir_all(&group).unwrap();
+    let receipt = serde_json::json!({
+        "version": 2,
+        "take_id": take,
+        "started_unix_ms": 1,
+        "language": null,
+        "streamed_live": true,
+        "retention": {
+            "text": "OneHour",
+            "audio": null,
+            "import_max_seconds": null,
+            "import_max_mb": null
+        },
+        "tracks": [{"journal_id": take, "source": {"Input": null}}]
+    });
+    fs::write(group.join("routes.json"), serde_json::to_vec(&receipt).unwrap()).unwrap();
+
+    let session = Session::open(root);
+    let mut ready = false;
+    let mut recovery = false;
+    while !(ready && recovery) {
+        let event = session.events.recv_timeout(Duration::from_secs(3)).expect("recovery event");
+        match event {
+            Update::Ready => ready = true,
+            Update::Recovery { id, can_transcribe: true, busy: false, .. } if id == take => {
+                recovery = true;
+            }
+            _ => {}
+        }
+    }
+    session.tx.send(Request::Transcribe(take.into())).unwrap();
+    let job = format!("take-{take}");
+    session.expect_recognition(
+        "interrupted streamed take explicit recovery",
+        |id| id == job,
+        |event| {
+            matches!(event, Update::Catalog { queue, .. }
+                if queue.iter().any(|row| row.0 == job && row.2.starts_with("Completed")))
+            .then_some(())
+        },
+    );
+    let result = JobStore::open(root)
+        .unwrap()
+        .result(&job)
+        .unwrap()
+        .expect("explicit recovery must publish a result");
+    assert!(
+        result.corrected.contains("4096 frames ending in 234"),
+        "explicit GUI recovery must decode the interrupted saved audio: {result:?}"
+    );
+    assert!(
+        result
+            .recovery_warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("Transcribed an interrupted take")),
+        "{result:?}"
+    );
+    assert!(
+        result
+            .recovery_warning
+            .as_deref()
+            .is_none_or(|warning| !warning.contains("not replayed")),
+        "{result:?}"
+    );
+}

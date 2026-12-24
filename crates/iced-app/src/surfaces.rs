@@ -374,8 +374,19 @@ mod button_tests {
             let words = surface_words(card);
             assert!(words.iter().any(|word| word == "Labeling speakers"), "{words:?}");
             assert!(words.iter().any(|word| word == percentage), "{words:?}");
-            assert!(words.iter().all(|word| word != "Estimate unavailable" && word != "No ETA" && !word.contains("left")), "{words:?}");
-            assert!(words.iter().all(|word| word != "Finishing."), "{words:?}");
+            assert!(
+                words.iter().all(|word| word != "Estimate unavailable"
+                    && word != "No ETA"
+                    && !word.starts_with('≈')
+                    && !word.contains("left")
+                    && word != "Finishing…"),
+                "{words:?}"
+            );
+            assert!(
+                words.iter().all(|word| word != "Reprocessing audio"
+                    && !word.contains("live segments")),
+                "{words:?}"
+            );
         }
     }
 

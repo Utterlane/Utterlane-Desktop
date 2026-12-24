@@ -20,3 +20,6 @@ chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 capture-store = { path = "../capture-store" }
 utterlane-audio-input = { path = "../audio-input" }
 local-asr = { path = "../local-asr" }
+
+[dev-dependencies]
+local-asr = { path = "../local-asr", features = ["test-fixtures"] }

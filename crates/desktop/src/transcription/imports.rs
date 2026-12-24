@@ -152,10 +152,6 @@ impl ImportAttempt {
         self.update_audio(|audio| audio.observe(duration, Instant::now()));
     }
 
-    pub(super) fn reset_audio(&self) {
-        self.update_audio(ImportMeter::reset);
-    }
-
     pub(super) fn finish_audio(&self) {
         self.update_audio(ImportMeter::finish);
     }
@@ -210,7 +206,6 @@ impl ImportAttempt {
 /// the removed live finishing-time planner.
 pub mod import_progress {
     use crate::rate::{RateEstimate, estimate_expired, estimate_expiry};
-    use local_asr::DecodeProgress;
     use std::time::{Duration, Instant};
 
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -376,12 +371,6 @@ pub mod import_progress {
             self.stale_reported = false;
         }
 
-        pub(super) fn reset(&mut self) {
-            self.audio.processed = None;
-            self.audio.decoded = false;
-            self.reset_rate();
-        }
-
         pub(super) fn finish(&mut self) {
             // A whole-file decoder may have no intermediate timed events. Its verified input total is genuine progress only after recognition returns.
             let total = self.audio.processed.filter(|time| !time.is_zero()).or(self.audio.total);
@@ -411,21 +400,6 @@ pub mod import_progress {
         pub(super) fn snapshot(&self) -> ImportAudioProgress {
             self.audio
         }
-    }
-
-    pub(super) fn window_progress_duration(
-        start: Duration,
-        end: Duration,
-        sample: DecodeProgress,
-    ) -> Option<Duration> {
-        if sample.completed == 0 || sample.total == 0 || sample.completed > sample.total || start >= end {
-            return None;
-        }
-        let span = end.checked_sub(start)?;
-        let nanos = span.as_nanos().checked_mul(u128::from(sample.completed))?
-            / u128::from(sample.total);
-        let offset = Duration::from_nanos(u64::try_from(nanos).ok()?);
-        start.checked_add(offset).filter(|at| *at <= end)
     }
 
     fn wall_time(audio: Duration, rate: RateEstimate) -> Option<Duration> {

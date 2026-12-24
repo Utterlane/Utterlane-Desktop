@@ -453,14 +453,6 @@ fn check_take_size(summary: capture_store::Summary) -> io::Result<()> {
     Ok(())
 }
 
-fn speaker_temp(dir: &Path, suffix: &str) -> io::Result<tempfile::NamedTempFile> {
-    tempfile::Builder::new()
-        .prefix("pass-")
-        .rand_bytes(12)
-        .suffix(suffix)
-        .tempfile_in(dir)
-}
-
 fn clear_speaker_scratch(dir: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(dir)?;
     if crate::transcription::is_link(&meta) || !meta.is_dir() {
@@ -1568,7 +1560,10 @@ impl JobStore {
             } else {
                 (retention, false)
             };
-        let capture_warning = recording::read_live_warning(&self.root, take_id)?;
+        let capture_warning = match recording::read_live_warning(&self.root, take_id) {
+            Ok(warning) => warning,
+            Err(_) => None,
+        };
         private_directory(&dir)?;
         let manifest = Manifest {
             primary_timing: None,
@@ -2006,7 +2001,12 @@ impl JobStore {
                     sample_rate: summary.format.sample_rate,
                 });
                 // A completed live take already owns progressive journal text.
-                // Use it without any post-Stop or whole-take replay.
+                // Use it without any post-Stop or whole-take replay. An
+                // interrupted or damaged live journal is not a completed live
+                // result: explicit recovery must decode its recoverable audio
+                // in bounded windows so uncommitted PCM is not discarded.
+                let completed_journal = summary.state == State::Completed && summary.tail == Tail::Clean;
+                let streamed_shortcut = manifest.streamed_live && completed_journal;
                 let mut committed = String::new();
                 recovered.visit(|record| {
                     if let Record::Segment {
@@ -2023,14 +2023,14 @@ impl JobStore {
                     }
                     Ok(())
                 })?;
-                if !committed.trim().is_empty() {
+                if streamed_shortcut && !committed.trim().is_empty() {
                     used_committed_live_text = true;
                     recovery_warning = manifest.capture_warning.clone();
                     committed
-                } else if manifest.streamed_live && session_model.is_none() {
-                    // The live streaming session already ran over this take.
-                    // A missing/error result degrades here; it never falls back
-                    // to a full saved-audio decode from the beginning.
+                } else if streamed_shortcut && session_model.is_none() {
+                    // The live streaming session already ran over a completed
+                    // take and committed no words. Degrade here; never fall
+                    // back to a full saved-audio decode from the beginning.
                     let warning = manifest.capture_warning.clone().unwrap_or_else(|| {
                         "Live recognition committed no words. The saved audio was not replayed."
                             .into()
@@ -2049,10 +2049,15 @@ impl JobStore {
                         primary_timing,
                         used_committed_live_text,
                     );
+                } else if !manifest.streamed_live && !committed.trim().is_empty() {
+                    used_committed_live_text = true;
+                    recovery_warning = manifest.capture_warning.clone();
+                    committed
                 } else {
-                    // Explicit recovery (user-requested session/archive recovery
-                    // or a legacy take with no live streaming provenance) is the
-                    // first and only bounded-window pass over this source.
+                    // Explicit recovery (user-requested session/archive recovery,
+                    // interrupted/damaged streamed take, or a legacy take with
+                    // no completed live result) is the first and only
+                    // bounded-window pass over this source.
                     let warning = match (summary.state, summary.tail) {
                         (_, Tail::Short(_) | Tail::Damaged(_)) => {
                             "Transcribed only the recoverable prefix; the original journal is unchanged."
@@ -3017,6 +3022,7 @@ impl ImportRecoveryHeader {
 }
 
 #[derive(Serialize)]
+#[cfg(feature = "controller-test-fixtures")]
 struct ImportRecoveryWindow {
     frames: u64,
     pcm_sha256: [u8; 32],
@@ -3059,6 +3065,7 @@ fn import_recovery_checksum(previous: [u8; 32], size: [u8; 4], bytes: &[u8]) -> 
     hash.finalize().into()
 }
 
+#[cfg(feature = "controller-test-fixtures")]
 fn import_recovery_write_record(
     file: &mut File,
     record: &impl Serialize,
