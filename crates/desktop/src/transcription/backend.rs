@@ -1,0 +1,242 @@
+//! Faithful port of Mobile `RecognitionBackend.kt`'s bounded window contract.
+
+use crate::transcription::segmenter::{AudioWindow, StreamingOptions, WindowText};
+use crate::transcription::EngineSelection;
+use local_asr::{Cancellation, CrispAsr, RecordingPriority};
+
+/// One window decode result. `tokens`, `timestamps` (seconds relative to the
+/// supplied window samples) and optional native word `ends` mirror Mobile's
+/// `WindowResult`. A plain backend may return only `text`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WindowResult {
+    pub tokens: Vec<String>,
+    pub timestamps: Vec<f32>,
+    pub text: Option<String>,
+    pub ends: Vec<f32>,
+}
+
+impl WindowResult {
+    pub fn from_text(text: impl Into<String>) -> Self {
+        Self {
+            text: Some(text.into()),
+            ..Self::default()
+        }
+    }
+}
+
+/// One window decode: timestamped overlap models yield candidates for the
+/// shared seam join; other backends yield raw text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowDecode {
+    pub text: Option<String>,
+    pub candidates: Option<Vec<crate::transcription::segmenter::Word>>,
+}
+
+impl WindowDecode {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: Some(text.into()),
+            candidates: None,
+        }
+    }
+}
+
+/// Backends expose the same bounded, timestamped contract to every input path.
+pub trait RecognitionBackend: Send {
+    /// Load/warm-up is separate so a published candidate can be aborted during preparation.
+    fn prepare(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn transcribe_window(&mut self, samples: &[i16]) -> Result<WindowResult, String>;
+}
+
+/// Without usable overlap timings, send only this window's owned samples so
+/// text cannot repeat at cuts (Mobile `decodePlainWindow`).
+pub fn decode_plain_window(
+    backend: &mut dyn RecognitionBackend,
+    window: &AudioWindow,
+    owned_audio_only: bool,
+    word_fallback_ms: u32,
+) -> Result<String, String> {
+    let pcm = if owned_audio_only {
+        owned_slice(window)
+    } else {
+        &window.samples
+    };
+    let result = backend.transcribe_window(pcm)?;
+    Ok(result.text.unwrap_or_else(|| {
+        WindowText::owned_words(
+            &result.tokens,
+            &result.timestamps,
+            window,
+            &result.ends,
+            crate::transcription::DEFAULT_SAMPLE_RATE,
+            word_fallback_ms,
+        )
+        .into_iter()
+        .map(|word| word.text)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+    }))
+}
+
+/// Decode once and retain either raw text (disjoint-owned/untimed models) or
+/// all timestamped candidate words (overlap models) for the shared seam join.
+pub fn decode_window(
+    backend: &mut dyn RecognitionBackend,
+    window: &AudioWindow,
+    owned_audio_only: bool,
+    options: &StreamingOptions,
+) -> Result<WindowDecode, String> {
+    let pcm = if owned_audio_only {
+        owned_slice(window)
+    } else {
+        &window.samples
+    };
+    let result = backend.transcribe_window(pcm)?;
+    if !owned_audio_only && WindowText::has_timings(&result) {
+        return Ok(WindowDecode {
+            text: None,
+            candidates: Some(WindowText::candidate_words(
+                &result.tokens,
+                &result.timestamps,
+                window,
+                &result.ends,
+                options.sample_rate,
+                options.word_fallback_ms,
+            )?),
+        });
+    }
+    Ok(WindowDecode {
+        text: Some(result.text.unwrap_or_else(|| {
+            WindowText::select(
+                &result.tokens,
+                &result.timestamps,
+                window,
+                options.sample_rate,
+            )
+        })),
+        candidates: None,
+    })
+}
+
+fn owned_slice(window: &AudioWindow) -> &[i16] {
+    let start = (window.owned_start - window.start_sample).max(0) as usize;
+    let end = (window.owned_end - window.start_sample)
+        .max(0)
+        .min(window.samples.len() as i64) as usize;
+    if start >= end {
+        &[]
+    } else {
+        &window.samples[start..end]
+    }
+}
+
+/// Desktop's real CrispASR backend for the shared windowed pipeline. A
+/// negotiated resident worker supplies timed words (overlap candidates); other
+/// engines decode only each window's owned samples as plain text, exactly like
+/// Mobile's `decodePlainWindow` fallback.
+pub struct CrispBackend {
+    engine: CrispAsr,
+    cancellation: Cancellation,
+    priority: Option<RecordingPriority>,
+    timed: bool,
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl CrispBackend {
+    pub fn new(
+        selection: &EngineSelection,
+        cancellation: Cancellation,
+        recording: bool,
+    ) -> Result<Self, String> {
+        let mut engine = selection
+            .engine(&cancellation)
+            .map_err(|error| error.to_string())?;
+        let priority = recording.then(RecordingPriority::default);
+        if let Some(priority) = priority.clone() {
+            engine = engine.for_recording(Some(priority));
+        }
+        Ok(Self {
+            engine,
+            cancellation,
+            priority,
+            timed: false,
+            sample_rate: 16_000,
+            channels: 1,
+        })
+    }
+
+    pub fn supports_overlap_timings(&self) -> bool {
+        self.timed
+    }
+
+    pub fn input_closed(&self) {
+        if let Some(priority) = &self.priority {
+            priority.input_closed();
+        }
+    }
+
+    pub fn recording_priority(&self) -> Option<RecordingPriority> {
+        self.priority.clone()
+    }
+}
+
+impl RecognitionBackend for CrispBackend {
+    fn prepare(&mut self) -> Result<(), String> {
+        self.cancellation
+            .check()
+            .map_err(|error| error.to_string())?;
+        self.timed = self
+            .engine
+            .supports_timed_words()
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    fn transcribe_window(&mut self, samples: &[i16]) -> Result<WindowResult, String> {
+        if self.timed {
+            match self
+                .engine
+                .transcribe_timed_pcm16(samples, self.sample_rate, self.channels)
+                .map_err(|error| error.to_string())?
+            {
+                Some(words) => {
+                    let rate = f64::from(self.sample_rate);
+                    let tokens: Vec<String> = words.iter().map(|word| word.text.clone()).collect();
+                    let timestamps: Vec<f32> = words
+                        .iter()
+                        .map(|word| word.start_frame as f32 / rate as f32)
+                        .collect();
+                    let ends: Vec<f32> = words
+                        .iter()
+                        .map(|word| {
+                            word.end_frame
+                                .map_or(0.0, |end| end as f32 / rate as f32)
+                        })
+                        .collect();
+                    let text = tokens.concat();
+                    return Ok(WindowResult {
+                        tokens,
+                        timestamps,
+                        text: Some(text),
+                        ends,
+                    });
+                }
+                None => self.timed = false,
+            }
+        }
+        let text = self
+            .engine
+            .transcribe_pcm16(samples, self.sample_rate, self.channels)
+            .map_err(|error| error.to_string())?;
+        Ok(WindowResult::from_text(text))
+    }
+}

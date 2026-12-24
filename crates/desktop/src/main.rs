@@ -100,10 +100,20 @@ fn record(
     );
     let source =
         recording::CaptureSource::Input(microphone.or(settings.microphone.as_ref()).cloned());
+    let selection = settings
+        .speech_engine()
+        .zip(settings.model.as_ref())
+        .map(|(executable, model)| utterlane_desktop::transcription::EngineSelection {
+            executable,
+            model: model.clone(),
+            language: settings.recognition_language.clone(),
+            resources: settings.decode_resources(),
+        });
     let take = recording::tracks::MultiTrackTake::start_with_retention(
         root,
         &id,
         vec![source],
+        selection,
         settings.recognition_language.as_deref(),
         settings.retention_policy(),
     )?;

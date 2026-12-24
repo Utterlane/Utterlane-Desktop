@@ -372,6 +372,8 @@ pub struct PcmSink {
     speaker_feed: crate::live_speakers::SpeakerFeed,
     live_text: Option<Sender<String>>,
     words: Arc<WordClock>,
+    live: Option<crate::live::LiveCapture>,
+    live_monitor: Option<crate::live::LiveMonitor>,
 }
 
 impl PcmSink {
@@ -390,7 +392,50 @@ impl PcmSink {
             speaker_feed: crate::live_speakers::SpeakerFeed::default(),
             live_text: None,
             words: Arc::new(WordClock::default()),
+            live: None,
+            live_monitor: None,
         })
+    }
+
+    /// Start the Mobile-style bounded-window streaming pipeline for this take.
+    /// Recognition begins lazily on the first committed PCM block, so device
+    /// setup and capture never wait for model preparation.
+    pub fn new_with_live(
+        root: &Path,
+        id: &str,
+        selection: crate::transcription::EngineSelection,
+    ) -> io::Result<Self> {
+        let mut sink = Self::new(root, id)?;
+        let capture = crate::live::LiveCapture::new(selection);
+        sink.live_monitor = Some(capture.monitor());
+        sink.live = Some(capture);
+        Ok(sink)
+    }
+
+    pub fn with_selection(
+        root: &Path,
+        id: &str,
+        selection: Option<crate::transcription::EngineSelection>,
+    ) -> io::Result<Self> {
+        match selection {
+            Some(selection) => Self::new_with_live(root, id, selection),
+            None => Self::new(root, id),
+        }
+    }
+
+    pub fn live_monitor(&self) -> Option<crate::live::LiveMonitor> {
+        self.live_monitor.clone()
+    }
+
+    #[cfg(feature = "controller-test-fixtures")]
+    pub fn fixture_with_owned_live(
+        mut self,
+        selection: crate::transcription::EngineSelection,
+    ) -> Self {
+        let capture = crate::live::LiveCapture::fixture(selection);
+        self.live_monitor = Some(capture.monitor());
+        self.live = Some(capture);
+        self
     }
 
     /// Follow the primary input independently of recognition; timed words are optional display evidence.
@@ -468,11 +513,61 @@ impl PcmSink {
     /// Used directly by the bounded audio-input consumer worker. `Ok` means every sample in this block has been committed. An error terminates this sink; a later block cannot bridge missing audio.
     pub fn accept(&mut self, format: InputFormat, samples: &[i16]) -> io::Result<()> {
         self.ensure_healthy()?;
-        let result = self.write_pcm(format, samples);
+        let result = self.write_pcm(format, samples).and_then(|_| self.drain_live());
         if result.is_err() {
             self.failed = true;
         }
         result
+    }
+
+    fn drain_live(&mut self) -> io::Result<()> {
+        if self.live.is_none() {
+            return Ok(());
+        }
+        let segments = self
+            .live
+            .as_mut()
+            .map(crate::live::LiveCapture::drain)
+            .unwrap_or_default();
+        for segment in segments {
+            self.commit_live_segment(segment)?;
+        }
+        Ok(())
+    }
+
+    fn commit_live_segment(
+        &mut self,
+        segment: crate::transcription::CommittedSegment,
+    ) -> io::Result<()> {
+        if segment.text.trim().is_empty() {
+            return Ok(());
+        }
+        let Some((format, _)) = &self.active else {
+            return Ok(());
+        };
+        let rate = u64::from(format.sample_rate).max(1);
+        let map = |frame: u64| -> u64 {
+            ((u128::from(frame) * u128::from(rate)) / 16_000u128) as u64
+        };
+        let end = map(segment.end_frame).min(self.frames);
+        if end == 0 {
+            return Ok(());
+        }
+        let start = map(segment.start_frame).min(end.saturating_sub(1));
+        self.commit_segment(start, end, &segment.text)?;
+        if let Some(monitor) = &self.live_monitor {
+            monitor.committed(&crate::live::LiveSegment {
+                start_frame: segment.start_frame,
+                end_frame: segment.end_frame,
+                text: segment.text.clone(),
+            });
+        }
+        let words = crate::live::speaker_words_for_segment(&segment.words);
+        if !words.is_empty() {
+            self.speaker_feed.words(words, end);
+        }
+        self.speaker_feed.committed(end);
+        Ok(())
     }
 
     fn ensure_healthy(&self) -> io::Result<()> {
@@ -509,6 +604,22 @@ impl PcmSink {
             ));
         }
         self.frames = recorder.append_pcm(samples)?;
+        if first && let Some(live) = &mut self.live {
+            let follower = recorder.follow_pcm();
+            live.start(
+                follower,
+                InputFormat {
+                    sample_rate: format.sample_rate,
+                    channels: format.channels,
+                },
+            );
+        }
+        if let Some(monitor) = &self.live_monitor {
+            let rate = u64::from(format.sample_rate).max(1);
+            let recognition_frames =
+                ((u128::from(self.frames) * 16_000u128) / u128::from(rate)) as u64;
+            monitor.captured(recognition_frames);
+        }
         if first && let Some(speakers) = &self.speakers {
             speakers.follow(recorder.follow_pcm(), InputFormat { sample_rate: format.sample_rate, channels: format.channels });
         }
@@ -581,8 +692,13 @@ impl PcmSink {
     pub fn finish(mut self) -> io::Result<Take> {
         self.end_pcm_followers();
         self.ensure_healthy()?;
+        let mut live = self.live.take();
+        if let Some(live) = &mut live {
+            live.finish_and_wait(|segment| self.commit_live_segment(segment))?;
+        }
         let (format, recorder) = self
             .active
+            .take()
             .ok_or_else(|| io::Error::other("capture stopped before the first block"))?;
         recorder.finish()?;
         if let Some(speakers) = self.speakers.take() {
@@ -615,6 +731,7 @@ impl PcmSink {
 pub struct RunningTake {
     input: InputSession,
     sink: Arc<Mutex<PcmSink>>,
+    live: Option<crate::live::LiveMonitor>,
     words: Arc<WordClock>,
     wall_start: SystemTime,
     reminder: HourlyReminder,
@@ -626,17 +743,39 @@ fn worker_failed() -> io::Error {
 
 impl RunningTake {
     pub fn start(root: &Path, id: &str, mic: Option<&str>) -> io::Result<Self> {
-        Self::start_source(root, id, CaptureSource::Input(mic.map(str::to_owned)))
+        Self::start_source(root, id, CaptureSource::Input(mic.map(str::to_owned)), None)
     }
 
-    /// Capture one explicit input or playback endpoint.
+    /// Explicit opt-in for dictation or a meeting. Missing or incompatible
+    /// models disable live captions only and never gate microphone startup.
+    pub fn start_with_live(
+        root: &Path,
+        id: &str,
+        mic: Option<&str>,
+        selection: crate::transcription::EngineSelection,
+    ) -> io::Result<Self> {
+        Self::start_source(
+            root,
+            id,
+            CaptureSource::Input(mic.map(str::to_owned)),
+            Some(selection),
+        )
+    }
+
+    pub fn live_monitor(&self) -> Option<crate::live::LiveMonitor> {
+        self.live.clone()
+    }
+
+    /// Capture one explicit input or playback endpoint, with optional
+    /// Mobile-style streaming recognition on the primary route.
     pub fn start_source(
         root: &Path,
         id: &str,
         source: CaptureSource,
+        selection: Option<crate::transcription::EngineSelection>,
     ) -> io::Result<Self> {
         Self::start_observed(
-            PcmSink::new(root, id)?,
+            PcmSink::with_selection(root, id, selection)?,
             source,
             |_, _, _, _| {},
             |_, _| {},
@@ -649,6 +788,7 @@ impl RunningTake {
         mut block: impl FnMut(InputFormat, u64, Instant, Option<&str>) + Send + 'static,
         ended: impl FnOnce(u64, Option<&InputError>) + Send + 'static,
     ) -> io::Result<Self> {
+        let live = sink.live_monitor();
         let words = sink.words.clone();
         let sink = Arc::new(Mutex::new(sink));
         let writer = Arc::clone(&sink);
@@ -679,6 +819,7 @@ impl RunningTake {
         Ok(Self {
             input,
             sink,
+            live,
             words,
             wall_start: SystemTime::now(),
             reminder: HourlyReminder::default(),
@@ -707,7 +848,9 @@ impl RunningTake {
             self.words.start().elapsed(),
             self.words.last_word(),
             &levels,
-            false,
+            self.live
+                .as_ref()
+                .is_some_and(crate::live::LiveMonitor::has_wordless_decode),
         );
         RecordingAwareness { levels, sequence, warning }
     }

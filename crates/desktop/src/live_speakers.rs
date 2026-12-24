@@ -5,7 +5,7 @@ pub use preview::SpeakerActivity;
 use self::backend::{Backend, Capabilities, Delivery, Factory};
 use self::preview::{ActivityFilter, Presentation};
 use crate::{
-    finalization::{RateEstimate, SPEAKER_AUDIO_PER_WALL_SEED},
+    rate::{RateEstimate, SPEAKER_AUDIO_PER_WALL_SEED},
     recording::tracks::release::{Stamp, journal_path, part_stamps},
     speaker_timeline::{InitialSpeaker, SpeakerTimeline},
 };
@@ -2038,8 +2038,7 @@ pub(crate) mod backend_tests {
     }
 
     #[test]
-    fn held_push_reports_prior_block_then_stalls_to_honest_stale_and_recovers() {
-        use crate::finalization::{FinishingPlan, FinishingProgress, StagePlan};
+    fn held_push_reports_prior_block_progress_while_the_next_push_blocks() {
         let _serial = SERIAL.lock().unwrap();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -2067,24 +2066,7 @@ pub(crate) mod backend_tests {
             "progress from the completed first block must be visible while the next push blocks: {snapshot:?}"
         );
         assert!(!snapshot.finishing);
-        let start = Instant::now();
-        let mut progress = FinishingProgress::new_at(
-            FinishingPlan::new(16_000, StagePlan::from_seconds(24.0, 24.0, 4.0))
-                .with_live_speakers(Some(StagePlan::from_seconds(24.0, 0.0, 1.0))),
-            start,
-        );
-        progress.observe_live_speaker_snapshot(
-            snapshot.processed_frames,
-            snapshot.audio_per_wall,
-            start,
-        );
-        let fill = progress.projection().fraction;
-        assert!(fill > 0.0);
-        let stale_at = start + Duration::from_secs(6);
-        assert!(progress.estimate_unavailable_at(stale_at));
-        assert_eq!(progress.remaining_at(stale_at), None);
-        assert_eq!(progress.projection().fraction, fill);
-
+        assert!(snapshot.audio_per_wall > 0.0);
         release_tx.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         while result.progress().processed_frames < (MAX_SPEAKER_PUSH * 2) as u64 {
@@ -2092,13 +2074,8 @@ pub(crate) mod backend_tests {
             thread::sleep(Duration::from_millis(5));
         }
         let resumed = result.progress();
-        progress.observe_live_speaker_snapshot(
-            resumed.processed_frames,
-            resumed.audio_per_wall,
-            stale_at,
-        );
-        assert!(!progress.estimate_unavailable_at(stale_at));
-        assert!(progress.remaining_at(stale_at).is_some());
+        assert!(resumed.processed_frames >= (MAX_SPEAKER_PUSH * 2) as u64);
+        assert!(resumed.audio_per_wall > 0.0);
         capture.finish();
         result.worker.take().unwrap().join().unwrap();
     }

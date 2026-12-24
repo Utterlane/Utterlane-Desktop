@@ -1,0 +1,841 @@
+//! Model-free regression tests ported from Mobile's core transcription suite
+//! (`AudioSegmenterPauseTest`, `SeamReconcilerTest`, `CoreTranscriptionRegressionTest`,
+//! `RecognitionCallQueueTest`, `RecognitionSessionPreparationTest`) plus explicit
+//! long-take regressions for the retired Desktop Stop/full-replay failures.
+
+use super::*;
+use crate::transcription::queue::{CallLease, TurnCancel};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
+
+fn options(window: f64, min: f64, left: f64, right: f64) -> StreamingOptions {
+    StreamingOptions {
+        sample_rate: 16_000,
+        window_seconds: window,
+        min_seconds: min,
+        left_context_seconds: left,
+        right_context_seconds: right,
+        silence_duration_ms: 600,
+        silence_amplitude: 200,
+        word_fallback_ms: 400,
+    }
+}
+
+fn windows_with(
+    audio: &[i16],
+    options: &StreamingOptions,
+    block: usize,
+) -> Vec<AudioWindow> {
+    let mut out = Vec::new();
+    let mut segmenter = AudioSegmenter::new(options, false).unwrap();
+    for chunk in audio.chunks(block.max(1)) {
+        segmenter
+            .accept(chunk, |window| {
+                out.push(window.clone());
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+    }
+    segmenter
+        .finish(|window| {
+            out.push(window.clone());
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+    out
+}
+
+#[test]
+fn quiet_cut_is_centered_in_the_pause() {
+    let opts = StreamingOptions {
+        sample_rate: 100,
+        window_seconds: 5.0,
+        min_seconds: 2.0,
+        left_context_seconds: 0.5,
+        right_context_seconds: 0.5,
+        silence_duration_ms: 600,
+        silence_amplitude: 200,
+        word_fallback_ms: 400,
+    };
+    let audio: Vec<i16> = (0..500).map(|i| if (300..=450).contains(&i) { 0 } else { 1000 }).collect();
+    let first = windows_with(&audio, &opts, audio.len()).remove(0);
+    // Quiet begins at sample 300 and reaches 600 ms at sample 360. The
+    // centered cut is half a pause earlier: 360 - 30 = 330.
+    assert_eq!(first.owned_end, 330);
+    assert_eq!(first.samples.len(), 380);
+    assert_eq!(first.owned_start, 0);
+}
+
+#[test]
+fn centered_cut_falls_back_when_midpoint_would_violate_minimum() {
+    let opts = StreamingOptions {
+        sample_rate: 100,
+        window_seconds: 5.0,
+        min_seconds: 2.0,
+        left_context_seconds: 0.0,
+        right_context_seconds: 0.0,
+        silence_duration_ms: 600,
+        silence_amplitude: 200,
+        word_fallback_ms: 400,
+    };
+    let audio: Vec<i16> = (0..300).map(|i| if i >= 150 { 0 } else { 1000 }).collect();
+    let first = windows_with(&audio, &opts, audio.len()).remove(0);
+    assert_eq!(first.owned_end, 210);
+}
+
+#[test]
+fn adaptive_floor_cuts_in_background_noise_above_absolute_threshold() {
+    let opts = StreamingOptions {
+        sample_rate: 100,
+        window_seconds: 10.0,
+        min_seconds: 2.0,
+        left_context_seconds: 0.5,
+        right_context_seconds: 0.5,
+        silence_duration_ms: 600,
+        silence_amplitude: 200,
+        word_fallback_ms: 400,
+    };
+    let audio: Vec<i16> = (0..800)
+        .map(|index| match index {
+            0..100 => 350,
+            100..400 => 3000,
+            _ => 350,
+        })
+        .collect();
+    let first = windows_with(&audio, &opts, audio.len()).remove(0);
+    assert!(first.owned_end < 500, "expected adaptive cut, got {}", first.owned_end);
+    assert_eq!(first.owned_end, 431);
+}
+
+#[test]
+fn constant_loud_speech_is_never_mistaken_for_background_noise() {
+    let opts = StreamingOptions {
+        sample_rate: 100,
+        window_seconds: 5.0,
+        min_seconds: 2.0,
+        left_context_seconds: 0.5,
+        right_context_seconds: 0.5,
+        silence_duration_ms: 600,
+        silence_amplitude: 200,
+        word_fallback_ms: 400,
+    };
+    let audio = vec![1000i16; 800];
+    let first = windows_with(&audio, &opts, audio.len()).remove(0);
+    assert_eq!(first.owned_end, 500);
+}
+
+#[test]
+fn centered_adaptive_cuts_are_independent_of_input_partitioning() {
+    let opts = StreamingOptions {
+        sample_rate: 100,
+        window_seconds: 3.0,
+        min_seconds: 1.0,
+        left_context_seconds: 0.3,
+        right_context_seconds: 0.4,
+        silence_duration_ms: 300,
+        silence_amplitude: 200,
+        word_fallback_ms: 400,
+    };
+    let audio: Vec<i16> = (0..1400)
+        .map(|index| {
+            if (500..=620).contains(&index) || (900..=1050).contains(&index) {
+                350
+            } else {
+                2500
+            }
+        })
+        .collect();
+    let baseline = windows_with(&audio, &opts, audio.len());
+    for block in [1, 13, 97, audio.len()] {
+        let actual = windows_with(&audio, &opts, block);
+        assert_eq!(baseline.len(), actual.len());
+        for (expected, got) in baseline.iter().zip(&actual) {
+            assert_eq!(expected.start_sample, got.start_sample);
+            assert_eq!(expected.owned_start, got.owned_start);
+            assert_eq!(expected.owned_end, got.owned_end);
+            assert_eq!(expected.is_final, got.is_final);
+            assert_eq!(expected.samples, got.samples);
+        }
+    }
+}
+
+fn words(
+    window: &AudioWindow,
+    tokens: &[&str],
+    times: &[f32],
+) -> Vec<Word> {
+    let tokens: Vec<String> = tokens.iter().map(|token| (*token).to_owned()).collect();
+    WindowText::candidate_words(&tokens, times, window, &[], 100, 400).unwrap()
+}
+
+fn run_pair(left: &[(&str, f32)], right: &[(&str, f32)]) -> String {
+    let left_window = AudioWindow {
+        samples: vec![0; 300],
+        start_sample: 0,
+        owned_start: 0,
+        owned_end: 200,
+        is_final: false,
+    };
+    let right_window = AudioWindow {
+        samples: vec![0; 400],
+        start_sample: 100,
+        owned_start: 200,
+        owned_end: 400,
+        is_final: false,
+    };
+    let left_tokens: Vec<&str> = left.iter().map(|(token, _)| *token).collect();
+    let left_times: Vec<f32> = left.iter().map(|(_, time)| *time).collect();
+    let right_tokens: Vec<&str> = right.iter().map(|(token, _)| *token).collect();
+    let right_times: Vec<f32> = right.iter().map(|(_, time)| *time).collect();
+    let left_words = words(&left_window, &left_tokens, &left_times);
+    let right_words = words(&right_window, &right_tokens, &right_times);
+    let mut reconciler = SeamReconciler::new(100, 320, 1000);
+    let first = reconciler
+        .accept(&left_window, left_words)
+        .into_iter()
+        .map(|word| word.text)
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    let second = reconciler
+        .accept(&right_window, right_words)
+        .into_iter()
+        .map(|word| word.text)
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    [first, second]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn double_kept_multi_piece_word_keeps_one_copy() {
+    assert_eq!(run_pair(&[(" ex", 1.96), ("tent", 2.04)], &[(" extent", 1.04)]), "extent");
+}
+
+#[test]
+fn double_dropped_word_is_restored_from_the_later_window() {
+    assert_eq!(run_pair(&[(" Currently", 2.01)], &[(" Currently", 0.96)]), "Currently");
+}
+
+#[test]
+fn one_copy_already_kept_is_not_duplicated() {
+    assert_eq!(run_pair(&[(" once", 1.96)], &[(" once", 0.96)]), "once");
+}
+
+#[test]
+fn spoken_repeat_present_in_both_windows_is_kept() {
+    assert_eq!(
+        run_pair(&[(" that", 1.89), (" that", 2.10)], &[(" that", 0.89), (" that", 1.10)]),
+        "that that"
+    );
+}
+
+#[test]
+fn differing_words_at_the_seam_are_both_kept() {
+    assert_eq!(run_pair(&[(" a", 1.96)], &[(" cat", 1.04)]), "a cat");
+}
+
+#[test]
+fn far_repetition_is_not_mistaken_for_a_seam_duplicate() {
+    assert_eq!(run_pair(&[(" very", 1.72)], &[(" very", 1.25)]), "very very");
+}
+
+#[test]
+fn exact_cut_belongs_to_the_later_window_once() {
+    assert_eq!(run_pair(&[(" here", 2.00)], &[(" here", 1.00)]), "here");
+}
+
+#[test]
+fn single_occurrence_ambiguity_remains_the_documented_limit() {
+    assert_eq!(run_pair(&[(" very", 1.88)], &[(" very", 1.12)]), "very");
+}
+
+#[test]
+fn punctuation_and_case_do_not_hide_the_same_word() {
+    assert_eq!(run_pair(&[(" Café,", 1.96)], &[(" café,", 1.04)]), "Café,");
+}
+
+#[test]
+fn unicode_letters_participate_in_matching() {
+    assert_eq!(run_pair(&[(" Привет", 1.96)], &[(" привет", 1.04)]), "Привет");
+}
+
+#[test]
+fn non_contiguous_windows_do_not_reconcile() {
+    let left_window = AudioWindow {
+        samples: vec![0; 300],
+        start_sample: 0,
+        owned_start: 0,
+        owned_end: 200,
+        is_final: false,
+    };
+    let right_window = AudioWindow {
+        samples: vec![0; 400],
+        start_sample: 100,
+        owned_start: 220,
+        owned_end: 420,
+        is_final: false,
+    };
+    let mut reconciler = SeamReconciler::new(100, 320, 1000);
+    let left = words(&left_window, &[" extent"], &[1.96]);
+    let right = words(&right_window, &[" extent"], &[1.24]);
+    assert_eq!(
+        reconciler.accept(&left_window, left).into_iter().map(|w| w.text).collect::<String>().trim(),
+        "extent"
+    );
+    assert_eq!(
+        reconciler.accept(&right_window, right).into_iter().map(|w| w.text).collect::<String>().trim(),
+        "extent"
+    );
+}
+
+#[test]
+fn single_window_keeps_exact_timestamp_ownership() {
+    let window = AudioWindow {
+        samples: vec![0; 320],
+        start_sample: 0,
+        owned_start: 0,
+        owned_end: 100,
+        is_final: false,
+    };
+    let tokens = vec![" a".to_owned(), " context".to_owned(), " b".to_owned()];
+    let times = vec![0.1f32, 0.9, 1.2];
+    let expected = WindowText::owned_words(&tokens, &times, &window, &[], 100, 400);
+    let candidates = WindowText::candidate_words(&tokens, &times, &window, &[], 100, 400).unwrap();
+    let mut reconciler = SeamReconciler::new(100, 320, 1000);
+    assert_eq!(reconciler.accept(&window, candidates), expected);
+}
+
+#[test]
+fn standard_pause_and_seam_pipeline_keeps_reference_words_and_bounded_work() {
+    let mut options = options(3.0, 0.5, 0.1, 0.1);
+    options.silence_duration_ms = 100;
+    let audio: Vec<i16> = (0..48_000)
+        .map(|index| if (12_000..15_000).contains(&index) { 0 } else { 1000 })
+        .collect();
+    let decoded_windows: Arc<Mutex<Vec<AudioWindow>>> = Arc::new(Mutex::new(Vec::new()));
+    let published: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let decoded = Arc::clone(&decoded_windows);
+    let published_sink = Arc::clone(&published);
+    let mut session = TranscriptionSession::new(
+        options,
+        StreamingCorrections::empty(),
+        move |window| {
+            decoded.lock().unwrap().push(window.clone());
+            let result = match window.owned_start {
+                0 => WindowResult {
+                    tokens: vec![" alpha".into(), " Currently".into()],
+                    timestamps: vec![0.10, 13_000.0 / 16_000.0],
+                    ..WindowResult::default()
+                },
+                12_800 => WindowResult {
+                    tokens: vec![" Currently".into(), " omega".into()],
+                    timestamps: vec![
+                        (12_600.0 - window.start_sample as f32) / 16_000.0,
+                        (30_000.0 - window.start_sample as f32) / 16_000.0,
+                    ],
+                    ..WindowResult::default()
+                },
+                other => return Err(format!("Unexpected window start {other}")),
+            };
+            Ok(decode_window_from_result(result, window))
+        },
+        move |segment| {
+            published_sink.lock().unwrap().push(segment.text);
+            Ok(())
+        },
+    )
+    .unwrap();
+    session.accept(&audio).unwrap();
+    session.finish().unwrap();
+    assert_eq!(published.lock().unwrap().join(" "), "alpha Currently omega");
+    let decoded = decoded_windows.lock().unwrap();
+    assert_eq!(decoded.len(), 2);
+    assert_eq!(decoded[0].owned_start, 0);
+    assert_eq!(decoded[0].owned_end, 12_800);
+    assert_eq!(decoded[1].owned_start, 12_800);
+    assert_eq!(decoded[1].owned_end, 48_000);
+    let decoded_samples: usize = decoded.iter().map(|window| window.samples.len()).sum();
+    assert!(
+        decoded_samples <= audio.len() * 5 / 4,
+        "window context duplicated too much audio: {decoded_samples}"
+    );
+}
+
+fn decode_window_from_result(result: WindowResult, window: &AudioWindow) -> WindowDecode {
+    if WindowText::has_timings(&result) {
+        WindowDecode {
+            text: None,
+            candidates: WindowText::candidate_words(
+                &result.tokens,
+                &result.timestamps,
+                window,
+                &result.ends,
+                16_000,
+                400,
+            )
+            .ok(),
+        }
+    } else {
+        WindowDecode::text(result.text.unwrap_or_default())
+    }
+}
+
+#[test]
+fn malformed_or_failed_backend_preserves_prefix_and_keeps_session_open_for_error_reporting() {
+    let mut calls = 0;
+    let mut session = TranscriptionSession::new(
+        options(3.0, 0.5, 0.1, 0.1),
+        StreamingCorrections::empty(),
+        move |_| {
+            calls += 1;
+            if calls == 1 {
+                Ok(WindowDecode::text("first window"))
+            } else {
+                Err("malformed native result".into())
+            }
+        },
+        |_segment| Ok(()),
+    )
+    .unwrap();
+    // One loud window emits during accept (first decode succeeds); the final
+    // owned tail decodes once at Stop and fails.
+    session.accept(&vec![1000i16; 49_600]).unwrap();
+    let failure = session.finish().unwrap_err();
+    assert!(failure.to_string().contains("malformed native result"));
+    assert!(!session.finished());
+    session.close();
+    assert!(session.accept(&[1i16; 8]).is_err());
+    assert_eq!(session.finish().unwrap(), ());
+}
+
+#[test]
+fn corrections_span_windows_and_preserve_rule_order() {
+    let mut corrections =
+        StreamingCorrections::new(&[("new york".into(), "NYC".into())]).unwrap();
+    let first = corrections.accept("I love New");
+    // The rule keeps a bounded suffix so "New York" can span windows.
+    assert_eq!(first, "I");
+    let second = corrections.accept("York city");
+    assert_eq!(second, "love");
+    assert_eq!(corrections.finish(), "NYC city");
+
+    let mut chained = StreamingCorrections::new(&[
+        ("a".into(), "hello".into()),
+        ("hello b".into(), "combined".into()),
+    ])
+    .unwrap();
+    let first = chained.accept("a");
+    let second = chained.accept("b");
+    let tail = chained.finish();
+    assert_eq!(
+        [first.as_str(), second.as_str(), tail.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+        "combined"
+    );
+}
+
+#[test]
+fn long_take_streams_progressively_and_stop_decodes_only_pending_tail_once() {
+    let options = StreamingOptions::default();
+    let sample_rate = 16_000u32;
+    let total_seconds = 125u64;
+    let total_samples = (total_seconds * u64::from(sample_rate)) as usize;
+    // Synthetic speech-like signal: constant energy gives deterministic max-window cuts.
+    let audio = vec![1200i16; total_samples];
+
+    let decoded_windows: Arc<Mutex<Vec<AudioWindow>>> = Arc::new(Mutex::new(Vec::new()));
+    let committed: Arc<Mutex<Vec<CommittedSegment>>> = Arc::new(Mutex::new(Vec::new()));
+    let processed: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let decode_errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let windows_for_decode = Arc::clone(&decoded_windows);
+    let errors = Arc::clone(&decode_errors);
+    let commits = Arc::clone(&committed);
+    let processed_sink = Arc::clone(&processed);
+    let mut session = TranscriptionSession::new(
+        options.clone(),
+        StreamingCorrections::empty(),
+        move |window| {
+            {
+                let mut list = windows_for_decode.lock().unwrap();
+                list.push(window.clone());
+                if let Some(previous) = list.len().checked_sub(2).and_then(|i| list.get(i))
+                    && window.owned_start < previous.owned_end
+                {
+                    errors.lock().unwrap().push(format!(
+                        "overlapping owned ranges {}..{} after {}..{}",
+                        window.owned_start, window.owned_end, previous.owned_start, previous.owned_end
+                    ));
+                }
+            }
+            // One decode per bounded window: the fake engine only reads this
+            // window's owned range and never sees a whole-take request.
+            if window.samples.len() > 12 * sample_rate as usize {
+                errors.lock().unwrap().push(format!("oversized window {}", window.samples.len()));
+            }
+            if window.owned_end - window.owned_start > 10 * i64::from(sample_rate) {
+                errors.lock().unwrap().push(format!(
+                    "oversized owned range {}..{}",
+                    window.owned_start, window.owned_end
+                ));
+            }
+            let timestamp = ((window.owned_start - window.start_sample) as f32 + 1.0) / 16_000.0;
+            let _ = timestamp;
+            Ok(WindowDecode {
+                text: None,
+                candidates: Some(vec![Word {
+                    text: format!(" w{}", window.owned_start / 16_000),
+                    start: window.owned_start + 1,
+                    end: window.owned_start + 1600,
+                    coarse: false,
+                }]),
+            })
+        },
+        move |segment| {
+            commits.lock().unwrap().push(segment);
+            Ok(())
+        },
+    )
+    .unwrap()
+    .with_processed_observer(move |samples, _| {
+        processed_sink.lock().unwrap().push(samples);
+    });
+
+    // Simulate live recording in 200 ms blocks.
+    let block = (sample_rate / 5) as usize;
+    for chunk in audio.chunks(block) {
+        session.accept(chunk).unwrap();
+    }
+    let before_stop = decoded_windows.lock().unwrap().len();
+    let committed_before_stop = committed.lock().unwrap().len();
+    // Progressive commitment during recording: many windows, not one huge gap.
+    assert!(
+        before_stop >= 10,
+        "expected progressive live windows, got {before_stop}"
+    );
+    assert!(committed_before_stop >= 10);
+    let last_live = decoded_windows.lock().unwrap().last().unwrap().clone();
+    assert!(
+        last_live.owned_end >= i64::from(sample_rate) * 110,
+        "live processing lagged far behind capture: {}",
+        last_live.owned_end
+    );
+
+    session.finish().unwrap();
+    let windows = decoded_windows.lock().unwrap();
+    let after_stop = windows.len();
+    assert_eq!(
+        after_stop,
+        before_stop + 1,
+        "Stop must decode only the remaining pending tail once"
+    );
+    let tail = windows.last().unwrap();
+    assert_eq!(tail.owned_start, last_live.owned_end);
+    assert_eq!(tail.owned_end, total_samples as i64);
+    assert!(tail.is_final);
+    assert!(tail.owned_end - tail.owned_start <= 10 * i64::from(sample_rate));
+    // No decode restarts from the beginning or spans the whole take.
+    assert_eq!(
+        windows.iter().filter(|window| window.owned_start == 0).count(),
+        1
+    );
+    assert!(windows.iter().all(|window| window.owned_end < total_samples as i64 || window.is_final));
+    // Total decoded samples stay proportional to the take, not history-squared.
+    let decoded_samples: usize = windows.iter().map(|window| window.samples.len()).sum();
+    assert!(
+        decoded_samples <= total_samples + windows.len() * 2 * sample_rate as usize,
+        "decoded {decoded_samples} samples for {total_samples} input"
+    );
+    assert!(decode_errors.lock().unwrap().is_empty(), "{:?}", decode_errors.lock().unwrap());
+    assert!(session.finished());
+    let processed = processed.lock().unwrap();
+    assert_eq!(processed.last().copied(), Some(total_samples as u64));
+    assert!(processed.iter().all(|samples| *samples <= total_samples as u64));
+    // Committed ranges cover the whole take append-only without a full replay.
+    let committed = committed.lock().unwrap();
+    assert!(committed.len() >= 11);
+    assert_eq!(committed.first().unwrap().start_frame, 0);
+    assert_eq!(committed.last().unwrap().end_frame, total_samples as u64);
+    for pair in committed.windows(2) {
+        assert!(pair[0].end_frame <= pair[1].start_frame);
+    }
+}
+
+#[test]
+fn call_queue_prefers_a_waiting_live_call_at_the_next_boundary() {
+    let queue = Arc::new(CallQueue::new());
+    let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_file_tx, release_file_rx) = mpsc::channel::<()>();
+    let (release_live_tx, release_live_rx) = mpsc::channel::<()>();
+    {
+        let queue = Arc::clone(&queue);
+        let events = Arc::clone(&events);
+        std::thread::spawn(move || {
+            queue.with_turn(None, None, || {
+                events.lock().unwrap().push("file window");
+                release_file_rx.recv().unwrap();
+                events.lock().unwrap().push("file window done");
+            });
+        });
+    }
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let file_eof = {
+        let queue = Arc::clone(&queue);
+        let events = Arc::clone(&events);
+        std::thread::spawn(move || {
+            queue.with_turn(None, None, || {
+                events.lock().unwrap().push("file speaker EOF");
+            });
+        })
+    };
+    let live = {
+        let queue = Arc::clone(&queue);
+        let events = Arc::clone(&events);
+        let lease = CallLease::new();
+        std::thread::spawn(move || {
+            queue.with_turn(Some(&lease), None, || {
+                events.lock().unwrap().push("live preparation");
+                entered_tx.send(()).unwrap();
+                release_live_rx.recv().unwrap();
+            });
+            queue.with_turn(Some(&lease), None, || {
+                events.lock().unwrap().push("live window");
+            });
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    release_file_tx.send(()).unwrap();
+    entered_rx.recv().unwrap();
+    release_live_tx.send(()).unwrap();
+    file_eof.join().unwrap();
+    live.join().unwrap();
+    let events = events.lock().unwrap();
+    assert_eq!(events.first().copied(), Some("file window"));
+    assert!(events.contains(&"live preparation"));
+    assert!(events.contains(&"file speaker EOF"));
+    assert!(events.contains(&"live window"));
+}
+
+#[test]
+fn call_queue_demotes_a_stopped_waiting_call_without_losing_its_place() {
+    let queue = Arc::new(CallQueue::new());
+    let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let (owner_entered_tx, owner_entered_rx) = mpsc::channel();
+    let (release_owner_tx, release_owner_rx) = mpsc::channel::<()>();
+    {
+        let queue = Arc::clone(&queue);
+        let events = Arc::clone(&events);
+        std::thread::spawn(move || {
+            queue.with_turn(None, None, || {
+                events.lock().unwrap().push("owner");
+                owner_entered_tx.send(()).unwrap();
+                release_owner_rx.recv().unwrap();
+            });
+        });
+    }
+    owner_entered_rx.recv().unwrap();
+    let old_mic = CallLease::new();
+    let current = CallLease::new();
+    let mut threads = Vec::new();
+    {
+        let (queue, events) = (Arc::clone(&queue), Arc::clone(&events));
+        threads.push(std::thread::spawn(move || {
+            queue.with_turn(None, None, || events.lock().unwrap().push("first file"));
+        }));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    {
+        let (queue, events, old_mic) = (Arc::clone(&queue), Arc::clone(&events), old_mic.clone());
+        threads.push(std::thread::spawn(move || {
+            queue.with_turn(Some(&old_mic), None, || events.lock().unwrap().push("old mic EOF"));
+        }));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    {
+        let (queue, events) = (Arc::clone(&queue), Arc::clone(&events));
+        threads.push(std::thread::spawn(move || {
+            queue.with_turn(None, None, || events.lock().unwrap().push("second file"));
+        }));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    old_mic.stop();
+    {
+        let (queue, events, current) = (Arc::clone(&queue), Arc::clone(&events), current.clone());
+        threads.push(std::thread::spawn(move || {
+            queue.with_turn(Some(&current), None, || events.lock().unwrap().push("new mic"));
+        }));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    release_owner_tx.send(()).unwrap();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["owner", "new mic", "first file", "old mic EOF", "second file"]
+    );
+}
+
+#[test]
+fn call_queue_cancellation_while_queued_does_not_run_or_strand_a_turn() {
+    let queue = Arc::new(CallQueue::new());
+    let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let cancel = TurnCancel::new();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    {
+        let queue = Arc::clone(&queue);
+        let events = Arc::clone(&events);
+        std::thread::spawn(move || {
+            queue.with_turn(None, None, || {
+                events.lock().unwrap().push("owner");
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+    }
+    entered_rx.recv().unwrap();
+    let cancelled = {
+        let (queue, events, cancel) = (Arc::clone(&queue), Arc::clone(&events), cancel.clone());
+        std::thread::spawn(move || {
+            queue.with_turn(Some(&CallLease::new()), Some(&cancel), || {
+                events.lock().unwrap().push("cancelled")
+            });
+        })
+    };
+    cancel.cancel();
+    release_tx.send(()).unwrap();
+    cancelled.join().unwrap();
+    let later = {
+        let (queue, events) = (Arc::clone(&queue), Arc::clone(&events));
+        std::thread::spawn(move || {
+            queue.with_turn(None, None, || events.lock().unwrap().push("later"));
+        })
+    };
+    later.join().unwrap();
+    assert_eq!(*events.lock().unwrap(), vec!["owner", "later"]);
+}
+
+#[test]
+fn session_preparation_snapshots_options_once_and_survives_queue_wait() {
+    let queue = Arc::new(CallQueue::new());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_for_reader = Arc::clone(&reads);
+    let preferences = Arc::new(Mutex::new(StreamingOptions {
+        word_fallback_ms: 111,
+        ..StreamingOptions::default()
+    }));
+    let preferences_for_reader = Arc::clone(&preferences);
+    let preparation = Arc::new(RecognitionSessionPreparation::new(
+        Arc::clone(&queue),
+        move || {
+            reads_for_reader.fetch_add(1, Ordering::SeqCst);
+            preferences_for_reader.lock().unwrap().clone()
+        },
+    ));
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (owner_entered_tx, owner_entered_rx) = mpsc::channel();
+    {
+        let queue = Arc::clone(&queue);
+        std::thread::spawn(move || {
+            queue.with_turn(None, None, || {
+                owner_entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+    }
+    owner_entered_rx.recv().unwrap();
+    let supplied = StreamingOptions {
+        word_fallback_ms: 222,
+        ..StreamingOptions::default()
+    };
+    let preparation_thread = Arc::clone(&preparation);
+    let provided = supplied.clone();
+    let handle = std::thread::spawn(move || {
+        preparation_thread
+            .prepare(
+                Some(provided),
+                None,
+                None,
+                || None,
+                |options| {
+                    assert_eq!(options.word_fallback_ms, 222);
+                    options.clone()
+                },
+            )
+            .unwrap()
+            .unwrap()
+    });
+    // Editing preferences while queued must not change the supplied snapshot.
+    preferences.lock().unwrap().word_fallback_ms = 999;
+    release_tx.send(()).unwrap();
+    let prepared = handle.join().unwrap();
+    assert_eq!(prepared, supplied);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    // Without a supplied snapshot, read exactly once before the wait.
+    let snapshot = preparation
+        .prepare(None, None, None, || None, |options| options.clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.word_fallback_ms, 999);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn session_preparation_waits_for_incompatible_drain_and_releases_turn_on_failure() {
+    let queue = Arc::new(CallQueue::new());
+    let options = StreamingOptions::default();
+    let preparation = RecognitionSessionPreparation::new(Arc::clone(&queue), {
+        let options = options.clone();
+        move || options.clone()
+    });
+    let drain = Arc::new(AtomicUsize::new(0));
+    let drain_for_wait = Arc::clone(&drain);
+    let mut first = true;
+    let value = preparation
+        .prepare(
+            Some(options.clone()),
+            None,
+            None,
+            move || {
+                if first {
+                    first = false;
+                    let drain = Arc::clone(&drain_for_wait);
+                    Some(Box::new(move || {
+                        drain.fetch_add(1, Ordering::SeqCst);
+                    }))
+                } else {
+                    None
+                }
+            },
+            |snapshot| snapshot.word_fallback_ms,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(value, 400);
+    assert_eq!(drain.load(Ordering::SeqCst), 1);
+    // A failed preparation releases the turn for the next caller.
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = preparation.prepare(Some(options.clone()), None, None, || None, |_| {
+            panic!("preparation failed")
+        });
+    }));
+    assert!(failed.is_err());
+    let next = preparation
+        .prepare(Some(options), None, None, || None, |snapshot| snapshot.word_fallback_ms)
+        .unwrap()
+        .unwrap();
+    assert_eq!(next, 400);
+}
