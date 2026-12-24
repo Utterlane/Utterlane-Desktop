@@ -301,13 +301,14 @@ mod tests {
     #[test]
     fn retired_pipeline_switches_in_legacy_settings_are_ignored_without_error() {
         let legacy: Settings = serde_json::from_str(
-            r#"{"pre_normalize_live_audio":true,"live_join_mode":"mobile_timestamp","final_decode":true}"#,
+            r#"{"pre_normalize_live_audio":true,"live_join_mode":"mobile_timestamp","final_decode":true,"stream_final":true}"#,
         )
         .unwrap();
         let saved = serde_json::to_value(&legacy).unwrap();
         assert!(saved.get("pre_normalize_live_audio").is_none());
         assert!(saved.get("live_join_mode").is_none());
         assert!(saved.get("final_decode").is_none());
+        assert!(saved.get("stream_final").is_none());
         assert_eq!(legacy.background_jobs, Settings::default().background_jobs);
     }
 

@@ -2910,7 +2910,7 @@ fn completed_lecture_meeting_and_notes_follow_independent_history_retention() {
             assert_eq!(!assets.audio_tracks.is_empty(), keep_audio, "{mode}");
             assert_eq!(
                 retention::read_text(&root, &id, now).unwrap().map(|result| result.corrected),
-                keep_text.then(|| "3 frames ending in 4".to_owned()),
+                keep_text.then(|| "4800 frames ending in 4".to_owned()),
                 "{mode}",
             );
             let reopened = Session::open(&root);
@@ -2942,7 +2942,7 @@ fn completed_lecture_meeting_and_notes_follow_independent_history_retention() {
                 _ => false,
             });
             if mode == "notes" {
-                assert_eq!(fs::read_to_string(&notebook).unwrap(), "Existing note\n3 frames ending in 4");
+                assert_eq!(fs::read_to_string(&notebook).unwrap(), "Existing note\n4800 frames ending in 4");
             }
         }
     }
@@ -3451,7 +3451,7 @@ fn quit_before_private_queue_presentation_can_retry_after_verified_archive_relea
         assert!(journal.is_file());
         let job = store.enqueue_take_with_retention(take, &cfg, policy).unwrap();
         let result = store.run(&job.id, &vocabulary).unwrap();
-        assert_eq!(result.corrected, "3 frames ending in 4");
+        assert_eq!(result.corrected, "4800 frames ending in 4");
         let session = Session::open(root);
         session.until(|e| matches!(e, Update::Ready));
         session.tx.send(Request::FixtureQueueDestination(job.id.clone())).unwrap();
@@ -3481,11 +3481,11 @@ fn quit_before_private_queue_presentation_can_retry_after_verified_archive_relea
             _ => false,
         });
         session.tx.send(Request::OpenQueued(job.id.clone())).unwrap();
-        session.until(|e| matches!(e, Update::QueuedDetail { text, .. } if text == "3 frames ending in 4"));
+        session.until(|e| matches!(e, Update::QueuedDetail { text, .. } if text == "4800 frames ending in 4"));
         let export = root.join("selected-transcript.txt");
         session.tx.send(Request::ExportQueued(job.id.clone(), export.clone())).unwrap();
         session.until(|e| matches!(e, Update::Notice(n) if n.starts_with("Transcript saved")));
-        assert_eq!(fs::read_to_string(export).unwrap(), "3 frames ending in 4");
+        assert_eq!(fs::read_to_string(export).unwrap(), "4800 frames ending in 4");
         drop(session);
         assert_eq!(fs::read(archive).unwrap(), original);
         assert!(store.result(&job.id).unwrap().is_none());
@@ -3524,7 +3524,7 @@ fn completed_text_off_journal_reopens_for_explicit_session_only_recovery() {
     session.tx.send(Request::RecoverSession(id.into())).unwrap();
     session.until(|e| matches!(e, Update::SessionResults(rows) if rows.len() == 1 && rows[0].0 == job.id));
     session.tx.send(Request::OpenQueued(job.id.clone())).unwrap();
-    session.until(|e| matches!(e, Update::QueuedDetail { text, .. } if text == "3 frames ending in 4"));
+    session.until(|e| matches!(e, Update::QueuedDetail { text, .. } if text == "4800 frames ending in 4"));
     drop(session);
     assert_eq!(fs::read(journal).unwrap(), before);
     assert!(store.result(&job.id).unwrap().is_none());
@@ -4431,4 +4431,3 @@ fn hud_cancel_request_discards_only_the_matching_take_without_history_or_results
     assert!(recording::discover(root).unwrap().is_empty());
     assert!(JobStore::open(root).unwrap().list().unwrap().is_empty());
 }
-

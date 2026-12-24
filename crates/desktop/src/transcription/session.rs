@@ -39,6 +39,7 @@ pub struct TranscriptionSession {
     on_processed: Option<Processed>,
     closed: bool,
     finished: bool,
+    failure: Option<String>,
     total_samples: u64,
     last_owned_end: u64,
     committed_segments: u64,
@@ -63,6 +64,7 @@ impl TranscriptionSession {
             on_processed: None,
             closed: false,
             finished: false,
+            failure: None,
             total_samples: 0,
             last_owned_end: 0,
             committed_segments: 0,
@@ -107,6 +109,9 @@ impl TranscriptionSession {
                 "Transcription session is finished",
             ));
         }
+        if let Some(error) = &self.failure {
+            return Err(io::Error::other(error.clone()));
+        }
         if samples.is_empty() {
             return Ok(());
         }
@@ -121,12 +126,19 @@ impl TranscriptionSession {
             committed_segments,
             last_owned_end,
             options,
+            failure: session_failure,
             ..
         } = self;
         let mut failure: Option<io::Error> = None;
         let mut process = |window: &AudioWindow| -> io::Result<()> {
             let started = Instant::now();
-            let decoded = decode(window).map_err(io::Error::other)?;
+            let decoded = match decode(window) {
+                Ok(decoded) => decoded,
+                Err(error) => {
+                    *session_failure = Some(error.clone());
+                    return Err(io::Error::other(error));
+                }
+            };
             let (text, words) = if let Some(candidates) = decoded.candidates {
                 let owned = seam.accept(window, candidates);
                 let text = owned
@@ -148,7 +160,10 @@ impl TranscriptionSession {
                     text: corrected,
                     words,
                 };
-                sink(segment)?;
+                if let Err(error) = sink(segment) {
+                    *session_failure = Some(error.to_string());
+                    return Err(error);
+                }
                 *committed_segments += 1;
             }
             if let Some(observe) = on_processed.as_mut() {
@@ -181,6 +196,9 @@ impl TranscriptionSession {
         if self.finished || self.closed {
             return Ok(());
         }
+        if let Some(error) = &self.failure {
+            return Err(io::Error::other(error.clone()));
+        }
         let Self {
             segmenter,
             corrections,
@@ -193,12 +211,19 @@ impl TranscriptionSession {
             total_samples,
             options,
             finished,
+            failure: session_failure,
             ..
         } = self;
         let mut failure: Option<io::Error> = None;
         let mut process = |window: &AudioWindow| -> io::Result<()> {
             let started = Instant::now();
-            let decoded = decode(window).map_err(io::Error::other)?;
+            let decoded = match decode(window) {
+                Ok(decoded) => decoded,
+                Err(error) => {
+                    *session_failure = Some(error.clone());
+                    return Err(io::Error::other(error));
+                }
+            };
             let (text, words) = if let Some(candidates) = decoded.candidates {
                 let owned = seam.accept(window, candidates);
                 let text = owned
@@ -220,7 +245,10 @@ impl TranscriptionSession {
                     text: corrected,
                     words,
                 };
-                sink(segment)?;
+                if let Err(error) = sink(segment) {
+                    *session_failure = Some(error.to_string());
+                    return Err(error);
+                }
                 *committed_segments += 1;
             }
             if let Some(observe) = on_processed.as_mut() {
@@ -248,12 +276,15 @@ impl TranscriptionSession {
         if !tail.is_empty() {
             let end = (*total_samples).max(1);
             let start = (*last_owned_end).min(end.saturating_sub(1));
-            sink(CommittedSegment {
+            if let Err(error) = sink(CommittedSegment {
                 start_frame: start,
                 end_frame: end,
                 text: tail,
                 words: Vec::new(),
-            })?;
+            }) {
+                *session_failure = Some(error.to_string());
+                return Err(error);
+            }
             *committed_segments += 1;
         }
         *finished = true;

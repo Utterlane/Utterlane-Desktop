@@ -449,7 +449,7 @@ fn corrections_span_windows_and_preserve_rule_order() {
 fn long_take_streams_progressively_and_stop_decodes_only_pending_tail_once() {
     let options = StreamingOptions::default();
     let sample_rate = 16_000u32;
-    let total_seconds = 125u64;
+    let total_seconds = 305u64;
     let total_samples = (total_seconds * u64::from(sample_rate)) as usize;
     // Synthetic speech-like signal: constant energy gives deterministic max-window cuts.
     let audio = vec![1200i16; total_samples];
@@ -564,11 +564,82 @@ fn long_take_streams_progressively_and_stop_decodes_only_pending_tail_once() {
     assert!(processed.iter().all(|samples| *samples <= total_samples as u64));
     // Committed ranges cover the whole take append-only without a full replay.
     let committed = committed.lock().unwrap();
-    assert!(committed.len() >= 11);
+    assert!(committed.len() >= 29);
     assert_eq!(committed.first().unwrap().start_frame, 0);
     assert_eq!(committed.last().unwrap().end_frame, total_samples as u64);
     for pair in committed.windows(2) {
         assert!(pair[0].end_frame <= pair[1].start_frame);
+    }
+    // Post-Stop work covers only the uncommitted tail: no window restarts at 0,
+    // no owned range is decoded twice, and each owned interval is bounded by
+    // Mobile's maximum window plus its context.
+    let mut owned_ranges = windows.iter().map(|w| (w.owned_start, w.owned_end)).collect::<Vec<_>>();
+    owned_ranges.sort_unstable();
+    owned_ranges.dedup();
+    assert_eq!(owned_ranges.len(), windows.len(), "an owned range was decoded twice");
+    for pair in windows.windows(2) {
+        assert_eq!(pair[1].owned_start, pair[0].owned_end, "ownership must be contiguous");
+    }
+    assert!(tail.samples.len() <= 12 * sample_rate as usize);
+}
+
+#[test]
+fn legacy_error_and_malformed_timing_never_trigger_a_full_replay() {
+    let sample_rate = 16_000usize;
+    let total_samples = 45 * sample_rate;
+    let audio = vec![1200i16; total_samples];
+    for failure in [
+        "Decode a timed speech window: resident speech worker reported an error",
+        "Parse timed speech words: invalid timed word frame",
+    ] {
+        let calls: Arc<Mutex<Vec<(i64, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let committed: Arc<Mutex<Vec<CommittedSegment>>> = Arc::new(Mutex::new(Vec::new()));
+        let windows = Arc::clone(&calls);
+        let segments = Arc::clone(&committed);
+        let mut session = TranscriptionSession::new(
+            StreamingOptions::default(),
+            StreamingCorrections::empty(),
+            move |window| {
+                let mut calls = windows.lock().unwrap();
+                calls.push((window.owned_start, window.owned_end));
+                if calls.len() == 3 {
+                    return Err(failure.to_owned());
+                }
+                Ok(WindowDecode {
+                    text: None,
+                    candidates: Some(vec![Word {
+                        text: format!(" w{}", window.owned_start / 16_000),
+                        start: window.owned_start + 1,
+                        end: window.owned_start + 1600,
+                        coarse: false,
+                    }]),
+                })
+            },
+            move |segment| {
+                segments.lock().unwrap().push(segment);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let mut reported = None;
+        for chunk in audio.chunks(3_200) {
+            if let Err(error) = session.accept(chunk) {
+                reported = Some(error.to_string());
+                break;
+            }
+        }
+        assert!(reported.as_deref().is_some_and(|m| m == failure), "failure must be reported: {reported:?}");
+        let observed_calls = calls.lock().unwrap().clone();
+        assert_eq!(observed_calls.len(), 3, "no fallback decode may follow the failed window");
+        assert_eq!(observed_calls.iter().filter(|(start, _)| *start == 0).count(), 1);
+        for pair in observed_calls.windows(2) {
+            assert_eq!(pair[1].0, pair[0].1, "no committed/owned audio may be re-decoded");
+        }
+        assert!(observed_calls.iter().all(|(start, end)| end - start <= 10 * sample_rate as i64));
+        assert_eq!(committed.lock().unwrap().len(), 2, "committed prefix remains");
+        session.close();
+        assert!(session.finish().is_ok());
+        assert_eq!(calls.lock().unwrap().len(), 3, "close must not replay or start a full pass");
     }
 }
 
@@ -838,4 +909,253 @@ fn session_preparation_waits_for_incompatible_drain_and_releases_turn_on_failure
         .unwrap()
         .unwrap();
     assert_eq!(next, 400);
+}
+
+#[test]
+fn normal_streaming_join_never_restarts_or_decodes_the_whole_take() {
+    let options = StreamingOptions::default();
+    let sample_rate = 16_000usize;
+    let total_seconds = 65usize;
+    let total_samples = total_seconds * sample_rate;
+    let audio = vec![1200i16; total_samples];
+    let decoded: Arc<Mutex<Vec<AudioWindow>>> = Arc::new(Mutex::new(Vec::new()));
+    let committed: Arc<Mutex<Vec<CommittedSegment>>> = Arc::new(Mutex::new(Vec::new()));
+    let windows = Arc::clone(&decoded);
+    let segments = Arc::clone(&committed);
+    let mut session = TranscriptionSession::new(
+        options,
+        StreamingCorrections::empty(),
+        move |window| {
+            windows.lock().unwrap().push(window.clone());
+            // Mobile-style seam candidates: every window owns one word in its
+            // own range; overlap context is decoded but never replayed whole.
+            Ok(WindowDecode {
+                text: None,
+                candidates: Some(vec![Word {
+                    text: format!(" w{}", window.owned_start / 16_000),
+                    start: window.owned_start + 1,
+                    end: window.owned_start + 1600,
+                    coarse: false,
+                }]),
+            })
+        },
+        move |segment| {
+            segments.lock().unwrap().push(segment);
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    for chunk in audio.chunks(3_200) {
+        session.accept(chunk).unwrap();
+    }
+    let live = decoded.lock().unwrap().len();
+    assert!(live >= 5, "expected progressive live windows, got {live}");
+    session.finish().unwrap();
+    session.finish().unwrap();
+    session.close();
+
+    let windows = decoded.lock().unwrap();
+    assert_eq!(windows.len(), live + 1, "Stop must add one pending-tail decode only");
+    assert_eq!(windows.iter().filter(|w| w.owned_start == 0).count(), 1);
+    assert_eq!(windows[0].owned_start, 0);
+    for pair in windows.windows(2) {
+        assert_eq!(pair[1].owned_start, pair[0].owned_end, "windows must progress, never restart");
+    }
+    for window in windows.iter() {
+        assert!(window.owned_end - window.owned_start <= 10 * sample_rate as i64);
+        assert!(window.samples.len() <= 12 * sample_rate);
+    }
+    let last = windows.last().unwrap();
+    assert_eq!(last.owned_start, windows[windows.len() - 2].owned_end);
+    assert_eq!(last.owned_end, total_samples as i64);
+    assert!(last.is_final);
+    let decoded_samples: usize = windows.iter().map(|w| w.samples.len()).sum();
+    assert!(decoded_samples <= total_samples + windows.len() * 2 * sample_rate);
+    assert_eq!(committed.lock().unwrap().last().unwrap().end_frame, total_samples as u64);
+}
+
+#[test]
+fn backend_error_degrades_without_restarting_or_starting_a_second_full_pass() {
+    let options = StreamingOptions::default();
+    let sample_rate = 16_000usize;
+    let total_samples = 45 * sample_rate;
+    let audio = vec![1200i16; total_samples];
+    let calls: Arc<Mutex<Vec<(i64, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let committed: Arc<Mutex<Vec<CommittedSegment>>> = Arc::new(Mutex::new(Vec::new()));
+    let windows = Arc::clone(&calls);
+    let segments = Arc::clone(&committed);
+    let mut session = TranscriptionSession::new(
+        options,
+        StreamingCorrections::empty(),
+        move |window| {
+            let mut calls = windows.lock().unwrap();
+            calls.push((window.owned_start, window.owned_end));
+            if calls.len() == 3 {
+                return Err("synthetic transient backend failure".into());
+            }
+            Ok(WindowDecode {
+                text: None,
+                candidates: Some(vec![Word {
+                    text: format!(" w{}", window.owned_start / 16_000),
+                    start: window.owned_start + 1,
+                    end: window.owned_start + 1600,
+                    coarse: false,
+                }]),
+            })
+        },
+        move |segment| {
+            segments.lock().unwrap().push(segment);
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    let mut failed = None;
+    for chunk in audio.chunks(3_200) {
+        if let Err(error) = session.accept(chunk) {
+            failed = Some(error);
+            break;
+        }
+    }
+    let error = failed.expect("the synthetic backend failure must surface");
+    assert!(error.to_string().contains("transient backend failure"));
+    assert!(!session.finished());
+    let calls_at_error = calls.lock().unwrap().clone();
+    assert_eq!(calls_at_error.len(), 3, "the worker stops on error, it does not restart");
+    assert_eq!(calls_at_error.iter().filter(|(start, _)| *start == 0).count(), 1);
+    for pair in calls_at_error.windows(2) {
+        assert_eq!(pair[1].0, pair[0].1, "error path must not restart earlier audio");
+    }
+    assert_eq!(committed.lock().unwrap().len(), 2, "only the committed prefix survives");
+    // A failed session refuses accept/finish retries with the same error:
+    // no retry, no tail replay, no second full pass over the saved audio.
+    let retry = session.finish().expect_err("failed session must not retry");
+    assert!(retry.to_string().contains("transient backend failure"));
+    let retry = session.accept(&[1i16; 8]).expect_err("failed session must not accept more audio");
+    assert!(retry.to_string().contains("transient backend failure"));
+    assert_eq!(calls.lock().unwrap().len(), calls_at_error.len());
+    assert_eq!(committed.lock().unwrap().len(), 2);
+    session.close();
+    assert!(session.finish().is_ok());
+    assert_eq!(calls.lock().unwrap().len(), calls_at_error.len());
+}
+
+#[test]
+fn stop_decodes_only_the_pending_tail_once_and_never_replays() {
+    let options = StreamingOptions::default();
+    let sample_rate = 16_000usize;
+    let total_samples = 25 * sample_rate;
+    let audio = vec![1200i16; total_samples];
+    let decoded: Arc<Mutex<Vec<AudioWindow>>> = Arc::new(Mutex::new(Vec::new()));
+    let windows = Arc::clone(&decoded);
+    let mut session = TranscriptionSession::new(
+        options,
+        StreamingCorrections::empty(),
+        move |window| {
+            windows.lock().unwrap().push(window.clone());
+            Ok(WindowDecode::text(format!("w{}", window.owned_start)))
+        },
+        |_| Ok(()),
+    )
+    .unwrap();
+    for chunk in audio.chunks(3_200) {
+        session.accept(chunk).unwrap();
+    }
+    let before = decoded.lock().unwrap().len();
+    assert!(before >= 1);
+    let live_last_end = decoded.lock().unwrap().last().unwrap().owned_end;
+    session.finish().unwrap();
+    let after = decoded.lock().unwrap().len();
+    assert_eq!(after, before + 1, "Stop decodes the pending tail exactly once");
+    let tail = decoded.lock().unwrap().last().unwrap().clone();
+    assert_eq!(tail.owned_start, live_last_end);
+    assert_eq!(tail.owned_end, total_samples as i64);
+    assert!(tail.is_final);
+    assert_eq!(decoded.lock().unwrap().iter().filter(|w| w.owned_start == 0).count(), 1);
+    session.finish().unwrap();
+    session.close();
+    assert_eq!(decoded.lock().unwrap().len(), after, "repeat Stop/close must not decode again");
+}
+
+#[test]
+fn streamed_take_without_committed_words_never_restarts_saved_audio() {
+    use crate::recording::PcmSink;
+    use crate::retention::{AudioFormat, RetentionPolicy, RetentionWindow};
+    use crate::vocabulary::Vocabulary;
+    use utterlane_audio_input::InputFormat;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let take = "dictation-streamed-empty";
+    let mut sink = PcmSink::new(root, take).unwrap();
+    sink.accept(
+        InputFormat { channels: 1, sample_rate: 16_000 },
+        &[1200; 32_000],
+    )
+    .unwrap();
+    sink.finish().unwrap();
+    let selection = EngineSelection {
+        executable: root.join("missing-engine"),
+        model: root.join("missing-model.gguf"),
+        language: None,
+        resources: Default::default(),
+    };
+    let policy = RetentionPolicy {
+        text: Some(RetentionWindow::OneHour),
+        audio: None,
+        audio_format: AudioFormat::Wav,
+        import_max_seconds: None,
+        import_max_mb: None,
+    };
+    let store = JobStore::open(root).unwrap();
+    let job = store.enqueue_streamed_take(take, &selection, policy).unwrap();
+    let result = store.run(&job.id, &Vocabulary::new(&[]).unwrap()).unwrap();
+    assert_eq!(result.raw, "");
+    assert_eq!(result.corrected, "");
+    assert!(
+        result.recovery_warning.as_deref().is_some_and(|w| w.contains("not replayed")),
+        "empty streamed take must report degradation without replay: {result:?}"
+    );
+    assert_eq!(store.get(&job.id).unwrap().status, JobStatus::Completed);
+}
+
+#[test]
+fn streamed_take_uses_committed_live_words_without_any_saved_audio_decode() {
+    use crate::recording::PcmSink;
+    use crate::retention::{AudioFormat, RetentionPolicy, RetentionWindow};
+    use crate::vocabulary::Vocabulary;
+    use utterlane_audio_input::InputFormat;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let take = "dictation-streamed-words";
+    let mut sink = PcmSink::new(root, take).unwrap();
+    sink.accept(
+        InputFormat { channels: 1, sample_rate: 16_000 },
+        &[1200; 32_000],
+    )
+    .unwrap();
+    sink.commit_segment(0, 32_000, "live committed words").unwrap();
+    sink.finish().unwrap();
+    let selection = EngineSelection {
+        executable: root.join("missing-engine"),
+        model: root.join("missing-model.gguf"),
+        language: None,
+        resources: Default::default(),
+    };
+    let policy = RetentionPolicy {
+        text: Some(RetentionWindow::OneHour),
+        audio: None,
+        audio_format: AudioFormat::Wav,
+        import_max_seconds: None,
+        import_max_mb: None,
+    };
+    let store = JobStore::open(root).unwrap();
+    let job = store.enqueue_streamed_take(take, &selection, policy).unwrap();
+    let result = store.run(&job.id, &Vocabulary::new(&[]).unwrap()).unwrap();
+    assert_eq!(result.raw, "live committed words");
+    assert_eq!(result.corrected, "live committed words");
+    assert_eq!(result.recovery_warning, None);
+    assert_eq!(store.get(&job.id).unwrap().status, JobStatus::Completed);
 }

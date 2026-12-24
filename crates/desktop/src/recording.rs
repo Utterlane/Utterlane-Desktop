@@ -357,6 +357,19 @@ struct CaptureArchive {
 }
 
 /// Writable end of one take. The first real PCM block supplies its format. There is no synthetic rate, silence, extra queue, or finish-on-drop.
+/// Map a 16 kHz recognition-clock frame to the source capture clock. The
+/// journal and speaker timeline stay on the original clock, so a 48 kHz stereo
+/// source must keep its duration instead of being inflated by sample/channel
+/// count.
+pub(crate) fn source_frame_for_recognition(frame: u64, sample_rate: u32) -> u64 {
+    ((u128::from(frame) * u128::from(sample_rate.max(1))) / 16_000u128) as u64
+}
+
+/// Map a source capture-clock frame count to the 16 kHz recognition clock.
+pub(crate) fn recognition_frame_for_source(frame: u64, sample_rate: u32) -> u64 {
+    ((u128::from(frame) * 16_000u128) / u128::from(sample_rate.max(1))) as u64
+}
+
 pub struct PcmSink {
     archive: Option<CaptureArchive>,
     store: Store,
@@ -547,9 +560,8 @@ impl PcmSink {
         let Some((format, _)) = &self.active else {
             return Ok(());
         };
-        let rate = u64::from(format.sample_rate).max(1);
         let map = |frame: u64| -> u64 {
-            ((u128::from(frame) * u128::from(rate)) / 16_000u128) as u64
+            source_frame_for_recognition(frame, format.sample_rate)
         };
         let end = map(segment.end_frame).min(self.frames);
         if end == 0 {
@@ -617,9 +629,8 @@ impl PcmSink {
             );
         }
         if let Some(monitor) = &self.live_monitor {
-            let rate = u64::from(format.sample_rate).max(1);
             let recognition_frames =
-                ((u128::from(self.frames) * 16_000u128) / u128::from(rate)) as u64;
+                recognition_frame_for_source(self.frames, format.sample_rate);
             monitor.captured(recognition_frames);
         }
         if first && let Some(speakers) = &self.speakers {
@@ -1343,5 +1354,51 @@ mod speaker_lifecycle_tests {
         assert!(!old_text.contains("new"), "{old_text}");
         assert!(new_text.contains("new"), "{new_text}");
         assert!(!new_text.contains("late"), "{new_text}");
+    }
+}
+
+#[cfg(test)]
+mod frame_math_tests {
+    use super::{recognition_frame_for_source, source_frame_for_recognition};
+
+    #[test]
+    fn recognition_clock_preserves_duration_for_16k_mono_and_48k_stereo() {
+        for rate in [16_000u32, 48_000] {
+            let one_second = u64::from(rate);
+            assert_eq!(recognition_frame_for_source(one_second, rate), 16_000);
+            assert_eq!(source_frame_for_recognition(16_000, rate), one_second);
+            assert_eq!(recognition_frame_for_source(0, rate), 0);
+            assert_eq!(source_frame_for_recognition(0, rate), 0);
+        }
+        // 48 kHz stereo is still one frame per sample interval, never 3x inflated
+        // by channels or sample rate.
+        assert_eq!(source_frame_for_recognition(8_000, 48_000), 24_000);
+        assert_eq!(recognition_frame_for_source(24_000, 48_000), 8_000);
+        assert_eq!(recognition_frame_for_source(305 * 48_000, 48_000), 305 * 16_000);
+        assert_eq!(source_frame_for_recognition(305 * 16_000, 48_000), 305 * 48_000);
+    }
+
+    #[test]
+    fn live_resampler_matches_16k_mono_and_48k_stereo_frame_math() {
+        use crate::live::Resampler;
+        use utterlane_audio_input::InputFormat;
+
+        let mono_input: Vec<i16> = (0..16_000).map(|i| (i % 1000) as i16).collect();
+        let mut mono = Resampler::default();
+        let mut mono_out = mono.accept(InputFormat { sample_rate: 16_000, channels: 1 }, &mono_input);
+        mono_out.extend(mono.finish());
+        assert_eq!(mono_out, mono_input);
+
+        let mut stereo_input = Vec::with_capacity(48_000 * 2);
+        for frame in 0..48_000 {
+            let value = (frame % 500) as i16;
+            stereo_input.push(value);
+            stereo_input.push(value);
+        }
+        let mut stereo = Resampler::default();
+        let mut stereo_out = stereo.accept(InputFormat { sample_rate: 48_000, channels: 2 }, &stereo_input);
+        stereo_out.extend(stereo.finish());
+        assert_eq!(stereo_out.len(), 16_000);
+        assert!(stereo_out.iter().enumerate().all(|(i, &v)| v == ((i * 3) % 500) as i16));
     }
 }

@@ -230,7 +230,15 @@ impl RecognitionBackend for CrispBackend {
                         ends,
                     });
                 }
-                None => self.timed = false,
+                None => {
+                    // Timed decoding was negotiated in prepare(); losing it
+                    // mid-session must degrade/report, never silently restart
+                    // the window on another backend.
+                    return Err(
+                        "Timed speech backend became unavailable after timed decoding was negotiated"
+                            .into(),
+                    );
+                }
             }
         }
         let text = self

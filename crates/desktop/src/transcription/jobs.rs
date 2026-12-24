@@ -144,6 +144,11 @@ struct Manifest {
     playback_tracks: Vec<PlaybackTrack>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     one_speaker: bool,
+    /// True for a capture that ran the live streaming session. Its journal
+    /// text is authoritative: a job never replays saved audio from the start
+    /// when live recognition committed nothing or failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    streamed_live: bool,
 }
 
 impl Manifest {
@@ -723,7 +728,7 @@ fn inspect_wav(file: &mut File) -> io::Result<Option<WavPcm16>> {
                 }
                 block = Some(align);
                 let rate = u32::from_le_bytes(fmt[4..8].try_into().unwrap());
-                if fmt[..2] == [1, 0] && bits == 16 && (8_000..=384_000).contains(&rate) {
+                if fmt[..2] == [1, 0] && bits == 16 && rate > 0 {
                     pcm16 = Some(capture_store::PcmFormat {
                         sample_rate: rate,
                         channels,
@@ -1160,6 +1165,7 @@ fn run_windowed_pipeline(
     }
     session.finish()?;
     session.close();
+    drop(session);
     let segments = Arc::try_unwrap(segments)
         .map_err(|_| io::Error::other("pipeline segment sink still borrowed"))?
         .into_inner()
@@ -1473,6 +1479,7 @@ impl JobStore {
                 source: JobSource::File(original.path),
                 selection: selection.clone(),
                 retention,
+                streamed_live: false,
             },
             false,
         )?;
@@ -1482,7 +1489,7 @@ impl JobStore {
     }
 
     pub fn enqueue_take(&self, take_id: &str, selection: &EngineSelection) -> io::Result<Job> {
-        self.enqueue_take_inner(take_id, selection, None)
+        self.enqueue_take_inner(take_id, selection, None, false)
     }
 
     pub fn enqueue_take_with_retention(
@@ -1512,7 +1519,7 @@ impl JobStore {
             }),
             Err(e) => return Err(e),
         };
-        self.enqueue_take_inner(take_id, selection, fallback)
+        self.enqueue_take_inner(take_id, selection, fallback, false)
     }
 
     pub fn enqueue_stopped_take(
@@ -1522,16 +1529,20 @@ impl JobStore {
         policy: RetentionPolicy,
     ) -> io::Result<Job> {
         policy.validate()?;
-        self.enqueue_take_inner(take_id, selection, Some(policy))
+        self.enqueue_take_inner(take_id, selection, Some(policy), false)
     }
 
+    /// Enqueue the job for a capture that already ran the live streaming
+    /// session. Its committed journal words are final; this job must never
+    /// restart recognition over saved audio.
     pub fn enqueue_streamed_take(
         &self,
         take_id: &str,
         selection: &EngineSelection,
         policy: RetentionPolicy,
     ) -> io::Result<Job> {
-        self.enqueue_stopped_take(take_id, selection, policy)
+        policy.validate()?;
+        self.enqueue_take_inner(take_id, selection, Some(policy), true)
     }
 
     fn enqueue_take_inner(
@@ -1539,6 +1550,7 @@ impl JobStore {
         take_id: &str,
         selection: &EngineSelection,
         retention: Option<RetentionPolicy>,
+        streamed_live: bool,
     ) -> io::Result<Job> {
         validate_take_id(take_id)?;
         let id = format!("take-{take_id}");
@@ -1577,6 +1589,7 @@ impl JobStore {
             speaker_request_generation: 0,
             relabel_parent: None,
             relabel_audio: None,
+            streamed_live,
         };
         match publish(&dir, "job.json", &manifest, false) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -1633,10 +1646,31 @@ impl JobStore {
     }
 
     /// Remove expired unpublished import text and return its next maintenance deadline, if any.
-    pub fn maintain_import_recovery(&self, _id: &str, _now: u64) -> io::Result<Option<u64>> {
-        // The streaming import path keeps no hidden recovery prefix; plain results
-        // are published through retention receipts and cleaned by retention expiry.
-        Ok(None)
+    pub fn maintain_import_recovery(&self, id: &str, now: u64) -> io::Result<Option<u64>> {
+        if !id.starts_with("file-") {
+            return Ok(None);
+        }
+        let dir = self.directory(id)?;
+        import_recovery_sweep(
+            &dir,
+            || {
+                let manifest: Manifest =
+                    serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
+                if !manifest.source.is_import() {
+                    return Err(invalid("Expected an imported file job."));
+                }
+                // A damaged result is reported separately. It cannot extend the lifetime of pending words.
+                if retention::status(&self.root, id, now)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| s.completed)
+                {
+                    return Ok(None);
+                }
+                Ok(manifest.retention.and_then(|policy| policy.text))
+            },
+            now,
+        )
     }
 
     pub fn scan(&self) -> io::Result<JobListing> {
@@ -1653,12 +1687,14 @@ impl JobStore {
             let Some(id) = id.to_str().filter(|s| crate::transcription::valid_job_id(s)) else {
                 continue;
             };
-            if let Err(error) = self.maintain_import_recovery(id, now)
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                listing
-                    .unavailable
-                    .push((id.to_owned(), format!("Import recovery cleanup: {error}")));
+            match self.maintain_import_recovery(id, now) {
+                Ok(Some(deadline)) => listing.import_expiries.push((deadline, id.to_owned())),
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    listing
+                        .unavailable
+                        .push((id.to_owned(), format!("Import recovery cleanup: {error}")));
+                }
+                _ => {}
             }
             match self.get(id) {
                 Ok(job) => {
@@ -1987,7 +2023,31 @@ impl JobStore {
                 if !committed.trim().is_empty() {
                     used_committed_live_text = true;
                     committed
+                } else if manifest.streamed_live && session_model.is_none() {
+                    // The live streaming session already ran over this take.
+                    // A missing/error result degrades here; it never falls back
+                    // to a full saved-audio decode from the beginning.
+                    return self.publish_result(
+                        id,
+                        &dir,
+                        &manifest,
+                        damaged,
+                        JobResult {
+                            raw: String::new(),
+                            corrected: String::new(),
+                            recovery_warning: Some(
+                                "Live recognition committed no words. The saved audio was not replayed."
+                                    .into(),
+                            ),
+                        },
+                        import_timing.as_ref(),
+                        primary_timing,
+                        used_committed_live_text,
+                    );
                 } else {
+                    // Explicit recovery (user-requested session/archive recovery
+                    // or a legacy take with no live streaming provenance) is the
+                    // first and only bounded-window pass over this source.
                     let warning = match (summary.state, summary.tail) {
                         (_, Tail::Short(_) | Tail::Damaged(_)) => {
                             "Transcribed only the recoverable prefix; the original journal is unchanged."
@@ -2077,6 +2137,7 @@ impl JobStore {
             primary_timing: primary_timing.clone(),
             playback_tracks: manifest.playback_tracks.clone(),
             one_speaker: manifest.one_speaker,
+            streamed_live: manifest.streamed_live,
         };
         if let Some(version) = damaged {
             replace_damaged_result(dir, version, &result)?;
@@ -2795,6 +2856,7 @@ impl JobStore {
                 primary_timing: None,
                 playback_tracks: Vec::new(),
                 one_speaker: false,
+                streamed_live: false,
             },
             false,
         )?;
@@ -2909,31 +2971,177 @@ pub fn write_pending_import_fixture(
     let store = JobStore::open(root)?;
     let dir = store.jobs.join(id);
     private_directory(&dir)?;
-    let source = root.join(format!("pending-import-{started}.wav"));
-    let selection = EngineSelection {
-        executable: root.join("unused-engine"),
-        model: root.join("unused-model.gguf"),
-        language: None,
-        resources: DecodeResources::default(),
+    let path = dir.join(IMPORT_RECOVERY_LOG);
+    let mut file = OpenOptions::new().create_new(true).write(true).open(&path)?;
+    let previous = import_recovery_write_record(
+        &mut file,
+        &ImportRecoveryHeader {
+            binding: [0; 32],
+            started,
+        },
+        IMPORT_RECOVERY_INITIAL,
+    )?;
+    import_recovery_write_record(
+        &mut file,
+        &ImportRecoveryWindow {
+            frames: 16_000,
+            pcm_sha256: [0; 32],
+            words: "pending synthetic text",
+            timing: None,
+        },
+        previous,
+    )?;
+    file.sync_all()?;
+    Ok(path)
+}
+
+const IMPORT_RECOVERY_LOG: &str = "import-prefix-v1";
+const IMPORT_RECOVERY_REPAIR: &str = "import-prefix-v1.part";
+const IMPORT_RECOVERY_RECORD_LIMIT: usize = 64 * 1024;
+const IMPORT_RECOVERY_INITIAL: [u8; 32] = [0; 32];
+
+#[derive(Deserialize, Serialize)]
+struct ImportRecoveryHeader {
+    binding: [u8; 32],
+    started: u64,
+}
+
+impl ImportRecoveryHeader {
+    fn eligible(&self, retention: crate::retention::RetentionWindow, now: u64) -> bool {
+        self.started <= now
+            && retention
+                .seconds()
+                .is_none_or(|seconds| now - self.started < seconds)
+    }
+}
+
+#[derive(Serialize)]
+struct ImportRecoveryWindow {
+    frames: u64,
+    pcm_sha256: [u8; 32],
+    words: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timing: Option<()>,
+}
+
+fn import_recovery_present(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !crate::transcription::is_link(&meta) && meta.is_file() => Ok(true),
+        Ok(_) => Err(invalid("Unexpected import recovery file type.")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn import_recovery_remove(path: &Path) -> io::Result<bool> {
+    if import_recovery_present(path)? {
+        fs::remove_file(path)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn import_recovery_clear(dir: &Path) -> io::Result<()> {
+    let staging = import_recovery_remove(&dir.join(IMPORT_RECOVERY_REPAIR))?;
+    let log = import_recovery_remove(&dir.join(IMPORT_RECOVERY_LOG))?;
+    if staging || log {
+        sync_dir(dir)?;
+    }
+    Ok(())
+}
+
+fn import_recovery_checksum(previous: [u8; 32], size: [u8; 4], bytes: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(previous);
+    hash.update(size);
+    hash.update(bytes);
+    hash.finalize().into()
+}
+
+fn import_recovery_write_record(
+    file: &mut File,
+    record: &impl Serialize,
+    previous: [u8; 32],
+) -> io::Result<[u8; 32]> {
+    use std::io::Write;
+    let bytes = serde_json::to_vec(record)?;
+    if bytes.len() > IMPORT_RECOVERY_RECORD_LIMIT {
+        return Err(invalid("Import recovery record exceeds the window limit."));
+    }
+    let size = (bytes.len() as u32).to_le_bytes();
+    let hash = import_recovery_checksum(previous, size, &bytes);
+    file.write_all(&size)?;
+    file.write_all(&bytes)?;
+    file.write_all(&hash)?;
+    Ok(hash)
+}
+
+fn import_recovery_read_record<T: serde::de::DeserializeOwned>(
+    input: &mut impl Read,
+    previous: &mut [u8; 32],
+) -> io::Result<Option<T>> {
+    let result: io::Result<Option<T>> = (|| {
+        let mut size = [0; 4];
+        input.read_exact(&mut size)?;
+        let len = u32::from_le_bytes(size) as usize;
+        if len > IMPORT_RECOVERY_RECORD_LIMIT {
+            return Ok(None);
+        }
+        let mut bytes = vec![0; len];
+        input.read_exact(&mut bytes)?;
+        let mut hash = [0; 32];
+        input.read_exact(&mut hash)?;
+        if import_recovery_checksum(*previous, size, &bytes) != hash {
+            return Ok(None);
+        }
+        let Ok(value) = serde_json::from_slice(&bytes) else {
+            return Ok(None);
+        };
+        *previous = hash;
+        Ok(Some(value))
+    })();
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        other => other,
+    }
+}
+
+fn import_recovery_sweep(
+    dir: &Path,
+    policy: impl FnOnce() -> io::Result<Option<crate::retention::RetentionWindow>>,
+    now: u64,
+) -> io::Result<Option<u64>> {
+    if !import_recovery_present(&dir.join(IMPORT_RECOVERY_LOG))?
+        && !import_recovery_present(&dir.join(IMPORT_RECOVERY_REPAIR))?
+    {
+        return Ok(None);
+    }
+    let _lock = match lock_job(dir) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            return Ok(Some(now.saturating_add(5)));
+        }
+        Err(error) => return Err(error),
     };
-    let manifest = Manifest {
-        source: JobSource::File(source),
-        selection,
-        retention: None,
-        import_version: None,
-        import_duration: Some(Duration::from_secs(1)),
-        import_cancelled: false,
-        relabel_speaker_model: None,
-        speaker_intent: None,
-        speaker_request_generation: 0,
-        relabel_parent: None,
-        relabel_audio: None,
-        primary_timing: None,
-        playback_tracks: Vec::new(),
-        one_speaker: false,
+    let Some(retention) = policy()? else {
+        import_recovery_clear(dir)?;
+        return Ok(None);
     };
-    publish(&dir, "job.json", &manifest, true)?;
-    Ok(dir)
+    import_recovery_remove(&dir.join(IMPORT_RECOVERY_REPAIR))?;
+    let file = match regular_file(&dir.join(IMPORT_RECOVERY_LOG)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut checksum = IMPORT_RECOVERY_INITIAL;
+    if let Some(header) =
+        import_recovery_read_record::<ImportRecoveryHeader>(&mut io::BufReader::new(file), &mut checksum)?
+            .filter(|header| header.eligible(retention, now))
+    {
+        return Ok(retention.seconds().map(|seconds| header.started.saturating_add(seconds)));
+    }
+    import_recovery_clear(dir)?;
+    Ok(None)
 }
 
 pub fn run_command(

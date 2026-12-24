@@ -3751,7 +3751,7 @@ impl Service {
                 let snapshot = m.snapshot();
                 (snapshot.skipped_frames > 0 || snapshot.error.is_some()).then(|| {
                     format!(
-                        "{}. Final transcription uses saved audio.",
+                        "{}. Live recognition did not finish; committed words were kept without replaying saved audio.",
                         live_view(&snapshot).1
                     )
                 })

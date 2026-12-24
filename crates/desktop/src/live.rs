@@ -333,6 +333,7 @@ impl LiveCapture {
         self.cancellation.cancel();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+            self.monitor.finished();
         }
     }
 }

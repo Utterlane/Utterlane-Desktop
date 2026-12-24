@@ -24,7 +24,7 @@ fn main() {
         return;
     }
     if let Some(rate) = match model.file_stem().and_then(|stem| stem.to_str()) {
-        Some("count-frames") => Some(10),
+        Some("count-frames") => Some(16_000),
         Some("count-import") => Some(16_000),
         _ => None,
     } {
