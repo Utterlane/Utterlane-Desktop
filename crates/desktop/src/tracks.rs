@@ -4,7 +4,7 @@
 pub mod release;
 
 use super::{
-    CaptureArchive, CaptureSource, EngineSelection, HourlyReminder, InputError, InputFormat, InputStatus, PcmSink,
+    CaptureArchive, CaptureSource, HourlyReminder, InputError, InputFormat, InputStatus, PcmSink,
     RecordingAwareness, RunningTake, Take, publish_new,
 };
 use crate::retention::RetentionPolicy;
@@ -597,10 +597,8 @@ impl Prepared {
         &self,
         root: &Path,
         index: usize,
-        selection: Option<EngineSelection>,
     ) -> io::Result<PcmSink> {
-        let mut sink =
-            PcmSink::with_selection(root, &self.receipt.tracks[index].journal_id, selection)?;
+        let mut sink = PcmSink::new(root, &self.receipt.tracks[index].journal_id)?;
         sink.standalone_root = None;
         if self.compress {
             let (result, cancel, pending) = crate::retention::compressed::pending_archive();
@@ -713,8 +711,6 @@ pub struct MultiTrackTake {
 #[derive(Clone, Copy, Default)]
 pub struct CaptureBehavior {
     pub one_speaker: bool,
-    pub pre_normalize_live_audio: bool,
-    pub live_join_mode: crate::settings::LiveJoinMode,
 }
 
 impl MultiTrackTake {
@@ -723,22 +719,18 @@ impl MultiTrackTake {
         root: &Path,
         id: &str,
         sources: Vec<CaptureSource>,
-        selection: Option<EngineSelection>,
     ) -> io::Result<Self> {
         let group = Prepared::new(
             root,
             id,
             &sources,
-            selection.as_ref().and_then(|s| s.language.as_deref()),
+            None,
         )?;
         Self::open_group(
             root,
             group,
-            selection,
             None,
             None,
-            false,
-            crate::settings::LiveJoinMode::DesktopBoundarySafe,
         )
     }
 
@@ -747,11 +739,10 @@ impl MultiTrackTake {
         root: &Path,
         id: &str,
         sources: Vec<CaptureSource>,
-        selection: Option<EngineSelection>,
         language: Option<&str>,
         retention: RetentionPolicy,
     ) -> io::Result<Self> {
-        Self::start_with_retention_and_live_text(root, id, sources, selection, language, retention, None)
+        Self::start_with_retention_and_live_text(root, id, sources, language, retention, None)
     }
 
     /// An optional Home preview receives committed primary segments in order, without polling or reopening the audio journal.
@@ -759,25 +750,23 @@ impl MultiTrackTake {
         root: &Path,
         id: &str,
         sources: Vec<CaptureSource>,
-        selection: Option<EngineSelection>,
         language: Option<&str>,
         retention: RetentionPolicy,
         live_text: Option<std::sync::mpsc::Sender<String>>,
     ) -> io::Result<Self> {
-        Self::start_with_live_recognition(root, id, sources, selection, language, retention, live_text, None)
+        Self::start_with_live_recognition(root, id, sources, language, retention, live_text, None)
     }
 
     pub fn start_with_live_recognition(
         root: &Path,
         id: &str,
         sources: Vec<CaptureSource>,
-        selection: Option<EngineSelection>,
         language: Option<&str>,
         retention: RetentionPolicy,
         live_text: Option<std::sync::mpsc::Sender<String>>,
         speakers: Option<crate::live_speakers::CaptureSpeakers>,
     ) -> io::Result<Self> {
-        Self::start_with_speaker_behavior(root, id, sources, selection, language, retention, live_text, speakers, false)
+        Self::start_with_speaker_behavior(root, id, sources, language, retention, live_text, speakers, false)
     }
 
     /// Freeze the declared speaker choice with the route and retention receipt before opening input.
@@ -785,7 +774,6 @@ impl MultiTrackTake {
         root: &Path,
         id: &str,
         sources: Vec<CaptureSource>,
-        selection: Option<EngineSelection>,
         language: Option<&str>,
         retention: RetentionPolicy,
         live_text: Option<std::sync::mpsc::Sender<String>>,
@@ -793,14 +781,13 @@ impl MultiTrackTake {
         one_speaker: bool,
     ) -> io::Result<Self> {
         let behavior = CaptureBehavior { one_speaker, ..CaptureBehavior::default() };
-        Self::start_with_behavior(root, id, sources, selection, language, retention, live_text, speakers, behavior)
+        Self::start_with_behavior(root, id, sources, language, retention, live_text, speakers, behavior)
     }
 
     pub fn start_with_behavior(
         root: &Path,
         id: &str,
         sources: Vec<CaptureSource>,
-        selection: Option<EngineSelection>,
         language: Option<&str>,
         retention: RetentionPolicy,
         live_text: Option<std::sync::mpsc::Sender<String>>,
@@ -812,32 +799,22 @@ impl MultiTrackTake {
         Self::open_group(
             root,
             group,
-            selection,
             live_text,
             speakers,
-            behavior.pre_normalize_live_audio,
-            behavior.live_join_mode,
         )
     }
 
     fn open_group(
         root: &Path,
         group: Prepared,
-        selection: Option<EngineSelection>,
         live_text: Option<std::sync::mpsc::Sender<String>>,
         speakers: Option<crate::live_speakers::CaptureSpeakers>,
-        pre_normalize_live_audio: bool,
-        live_join_mode: crate::settings::LiveJoinMode,
     ) -> io::Result<Self> {
         let speakers = std::sync::Mutex::new(speakers);
         let handles = group.open(|index, route, mut timeline| {
             let ended = group.end_observer(index);
-            let selection = if index == 0 { selection.clone() } else { None };
-            let mut sink = group.sink(root, index, selection)?;
+            let mut sink = group.sink(root, index)?;
             if index == 0 {
-                sink = sink
-                    .with_pre_normalized_live_audio(pre_normalize_live_audio)
-                    .with_live_join_mode(live_join_mode);
                 sink.live_text = live_text.clone();
                 if let Some(speakers) = speakers.lock().unwrap().take() {
                     sink.attach_live_speakers(speakers);

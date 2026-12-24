@@ -4,13 +4,7 @@
 pub mod capture_consent;
 #[path = "tracks.rs"]
 pub mod tracks;
-#[path = "transient.rs"]
-pub mod transient;
 
-use crate::{
-    live::{Live, LiveMonitor, OwnedLive},
-    transcription::EngineSelection,
-};
 use capture_store::{PcmFormat, Record, Recorder, State, Store, Summary, Tail};
 use std::{
     fs, io,
@@ -371,8 +365,6 @@ pub struct PcmSink {
     frames: u64,
     segments: u64,
     failed: bool,
-    live: Option<Live>,
-    owned_live: Option<OwnedLive>,
     speakers: Option<crate::live_speakers::CaptureSpeakers>,
     /// Switched-away sessions whose audio is bounded at their cutoff but whose
     /// workers stay alive for late ASR words until this take finishes.
@@ -393,58 +385,12 @@ impl PcmSink {
             frames: 0,
             segments: 0,
             failed: false,
-            live: None,
-            owned_live: None,
             speakers: None,
             draining_speakers: Vec::new(),
             speaker_feed: crate::live_speakers::SpeakerFeed::default(),
             live_text: None,
             words: Arc::new(WordClock::default()),
         })
-    }
-
-    pub fn new_with_live(root: &Path, id: &str, selection: EngineSelection) -> io::Result<Self> {
-        let mut sink = Self::new(root, id)?;
-        if OwnedLive::can_try(&selection) {
-            let feed = sink.speaker_feed.clone();
-            sink.owned_live = Some(OwnedLive::new(selection, feed));
-        } else {
-            sink.live = Some(Live::start_recording(selection));
-        }
-        Ok(sink)
-    }
-
-    /// Set the preference before the capture starts. Only a compatible timed reader uses it.
-    pub fn with_pre_normalized_live_audio(mut self, enabled: bool) -> Self {
-        if let Some(live) = &mut self.owned_live {
-            live.pre_normalize_audio = enabled;
-        }
-        self
-    }
-
-    /// Snapshot the timed window ownership choice before capture starts. Active takes keep it.
-    pub fn with_live_join_mode(mut self, mode: crate::settings::LiveJoinMode) -> Self {
-        if let Some(live) = &mut self.owned_live {
-            live.join_mode = mode;
-            live.monitor.set_join_mode(mode);
-        }
-        self
-    }
-
-    fn with_selection(
-        root: &Path,
-        id: &str,
-        selection: Option<EngineSelection>,
-    ) -> io::Result<Self> {
-        match selection {
-            Some(selection) => Self::new_with_live(root, id, selection),
-            None => Self::new(root, id),
-        }
-    }
-
-    pub fn live_monitor(&self) -> Option<LiveMonitor> {
-        self.live.as_ref().map(|live| live.monitor.clone())
-            .or_else(|| self.owned_live.as_ref().map(|live| live.monitor.clone()))
     }
 
     /// Follow the primary input independently of recognition; timed words are optional display evidence.
@@ -519,34 +465,12 @@ impl PcmSink {
         cutoff_ms
     }
 
-    /// Apply already-computed live results on the sole journal writer. This may synchronize a segment to disk; it never waits for inference. Normal audio callbacks drive this automatically via the storage consumer.
-    pub fn poll_live(&mut self) {
-        if let Some(mut live) = self.live.take() {
-            live.drain(|s| self.commit_segment(s.start_frame, s.end_frame, &s.text));
-            self.live = Some(live);
-        }
-        if let Some(mut live) = self.owned_live.take() {
-            if let Some(fallback) = live.drain(|s| self.commit_segment(s.start_frame, s.end_frame, &s.text)) {
-                self.live = Some(live.into_untimed(fallback));
-            } else {
-                self.owned_live = Some(live);
-            }
-        }
-    }
-
     /// Used directly by the bounded audio-input consumer worker. `Ok` means every sample in this block has been committed. An error terminates this sink; a later block cannot bridge missing audio.
     pub fn accept(&mut self, format: InputFormat, samples: &[i16]) -> io::Result<()> {
         self.ensure_healthy()?;
         let result = self.write_pcm(format, samples);
         if result.is_err() {
             self.failed = true;
-        } else if self.live.is_some() || self.owned_live.is_some() {
-            // After a downgrade, the next callback feeds the untimed scheduler. Earlier audio stays in the journal.
-            let was_untimed = self.live.is_some();
-            self.poll_live();
-            if was_untimed && let Some(live) = &mut self.live {
-                live.offer(format, self.frames, samples);
-            }
         }
         result
     }
@@ -587,12 +511,6 @@ impl PcmSink {
         self.frames = recorder.append_pcm(samples)?;
         if first && let Some(speakers) = &self.speakers {
             speakers.follow(recorder.follow_pcm(), InputFormat { sample_rate: format.sample_rate, channels: format.channels });
-        }
-        if let Some(live) = &mut self.owned_live {
-            live.captured(self.frames);
-            if live.needs_reader() {
-                live.attach(InputFormat { sample_rate: format.sample_rate, channels: format.channels }, recorder.follow_pcm());
-            }
         }
         if let Some(archive) = self.archive.take() {
             let reader = recorder.follow_pcm();
@@ -645,22 +563,6 @@ impl PcmSink {
     }
 
     #[cfg(feature = "controller-test-fixtures")]
-    pub fn fixture_with_owned_live(mut self, selection: EngineSelection) -> Self {
-        let feed = self.speaker_feed.clone();
-        self.owned_live = Some(OwnedLive::new(selection, feed));
-        self
-    }
-
-    #[cfg(feature = "controller-test-fixtures")]
-    pub fn fixture_live_join_modes(
-        &self,
-    ) -> Option<(crate::settings::LiveJoinMode, crate::settings::LiveJoinMode)> {
-        self.owned_live
-            .as_ref()
-            .map(|live| (live.join_mode, live.monitor.join_mode()))
-    }
-
-    #[cfg(feature = "controller-test-fixtures")]
     pub fn fixture_words(&self, boundary: u64, words: Vec<(u64, u64, String)>) {
         self.speaker_feed.words(
             words
@@ -678,17 +580,6 @@ impl PcmSink {
 
     pub fn finish(mut self) -> io::Result<Take> {
         self.end_pcm_followers();
-        if let Some(live) = self.owned_live.take() {
-            live.finish(|s| self.commit_segment(s.start_frame, s.end_frame, &s.text));
-        }
-        self.poll_live();
-        // Keep useful in-flight resident work when it can extend the prefix, even if an audible tail still needs decoding. Native input was already released.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while self.live.as_ref().is_some_and(Live::can_drain_live_prefix) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-            self.poll_live();
-        }
-        drop(self.live.take());
         self.ensure_healthy()?;
         let (format, recorder) = self
             .active
@@ -713,11 +604,6 @@ impl PcmSink {
     }
 
     fn end_pcm_followers(&mut self) {
-        if let Some(live) = &self.owned_live {
-            live.input_closed();
-        } else if let Some(live) = &self.live {
-            live.monitor.input_closed();
-        }
         if let Some((_, recorder)) = &mut self.active {
             recorder.end_pcm_followers();
         }
@@ -729,7 +615,6 @@ impl PcmSink {
 pub struct RunningTake {
     input: InputSession,
     sink: Arc<Mutex<PcmSink>>,
-    live: Option<LiveMonitor>,
     words: Arc<WordClock>,
     wall_start: SystemTime,
     reminder: HourlyReminder,
@@ -741,37 +626,17 @@ fn worker_failed() -> io::Error {
 
 impl RunningTake {
     pub fn start(root: &Path, id: &str, mic: Option<&str>) -> io::Result<Self> {
-        Self::start_source(root, id, CaptureSource::Input(mic.map(str::to_owned)), None)
+        Self::start_source(root, id, CaptureSource::Input(mic.map(str::to_owned)))
     }
 
-    /// Explicit opt-in for dictation or a meeting. Missing/incompatible models disable captions only, and do not gate microphone startup.
-    pub fn start_with_live(
-        root: &Path,
-        id: &str,
-        mic: Option<&str>,
-        selection: EngineSelection,
-    ) -> io::Result<Self> {
-        Self::start_source(
-            root,
-            id,
-            CaptureSource::Input(mic.map(str::to_owned)),
-            Some(selection),
-        )
-    }
-
-    pub fn live_monitor(&self) -> Option<LiveMonitor> {
-        self.live.clone()
-    }
-
-    /// Capture one explicit input or playback endpoint, with optional independent live recognition.
+    /// Capture one explicit input or playback endpoint.
     pub fn start_source(
         root: &Path,
         id: &str,
         source: CaptureSource,
-        selection: Option<EngineSelection>,
     ) -> io::Result<Self> {
         Self::start_observed(
-            PcmSink::with_selection(root, id, selection)?,
+            PcmSink::new(root, id)?,
             source,
             |_, _, _, _| {},
             |_, _| {},
@@ -784,8 +649,6 @@ impl RunningTake {
         mut block: impl FnMut(InputFormat, u64, Instant, Option<&str>) + Send + 'static,
         ended: impl FnOnce(u64, Option<&InputError>) + Send + 'static,
     ) -> io::Result<Self> {
-        let live = sink.live_monitor();
-        let closing_live = live.clone();
         let words = sink.words.clone();
         let sink = Arc::new(Mutex::new(sink));
         let writer = Arc::clone(&sink);
@@ -807,9 +670,6 @@ impl RunningTake {
             },
             move |frames, error| {
                 // Native delivery and queued PCM writes have ended, including the requested Stop tail.
-                if let Some(monitor) = &closing_live {
-                    monitor.input_closed();
-                }
                 ended(frames, error);
             },
         )
@@ -819,7 +679,6 @@ impl RunningTake {
         Ok(Self {
             input,
             sink,
-            live,
             words,
             wall_start: SystemTime::now(),
             reminder: HourlyReminder::default(),
@@ -848,7 +707,7 @@ impl RunningTake {
             self.words.start().elapsed(),
             self.words.last_word(),
             &levels,
-            self.live.as_ref().is_some_and(LiveMonitor::has_wordless_decode),
+            false,
         );
         RecordingAwareness { levels, sequence, warning }
     }
@@ -1186,9 +1045,7 @@ mod speaker_lifecycle_tests {
     }
 
     #[test]
-    fn switched_away_session_finishes_with_final_rows_and_completed_progress_on_stop() {
-        use crate::finalization::{ESTIMATE_STALE_AFTER, FinishingPlan, FinishingProgress, StagePlan};
-
+    fn switched_away_session_finishes_with_final_rows_on_stop() {
         let _serial = crate::live_speakers::backend_tests::SERIAL.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut sink = PcmSink::new(dir.path(), "switch-finish").unwrap();
@@ -1253,33 +1110,6 @@ mod speaker_lifecycle_tests {
         assert!(snapshot.finishing);
         assert_eq!(snapshot.consumed_frames, 16_000);
         assert_eq!(snapshot.processed_frames, 16_000);
-
-        // The service plan freezes the bounded session span; the finishing
-        // observation must complete it without leaving a sub-100% stale stage.
-        let start = Instant::now();
-        let mut finishing = FinishingProgress::new_at(
-            FinishingPlan::new(16_000, StagePlan::from_seconds(1.0, 1.0, 4.0)).with_live_speakers(
-                Some(StagePlan::from_seconds(1.0, 0.0, snapshot.audio_per_wall)),
-            ),
-            start,
-        );
-        finishing.observe_live_speaker_snapshot(
-            snapshot.processed_frames,
-            snapshot.audio_per_wall,
-            start,
-        );
-        let observed = finishing.live_speaker_projection().unwrap();
-        assert_eq!(observed.fraction, 1.0);
-        assert_eq!(observed.remaining, Duration::ZERO);
-        finishing.finish_live_speakers(start);
-        let projection = finishing.projection();
-        assert_eq!(projection.fraction, 1.0);
-        assert_eq!(projection.remaining, Duration::ZERO);
-        assert_eq!(finishing.stale_at(), None);
-        assert!(!finishing.estimate_unavailable_at(start + ESTIMATE_STALE_AFTER * 2));
-        let live = finishing.live_speaker_projection().unwrap();
-        assert_eq!(live.fraction, 1.0);
-        assert_eq!(live.remaining, Duration::ZERO);
 
         let segments = old_result.wait(&local_asr::Cancellation::default()).unwrap();
         let text: String = segments.iter().map(|segment| segment.text.as_str()).collect();
