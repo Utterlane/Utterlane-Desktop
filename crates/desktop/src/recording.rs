@@ -4,6 +4,8 @@
 pub mod capture_consent;
 #[path = "tracks.rs"]
 pub mod tracks;
+#[path = "transient.rs"]
+pub mod transient;
 
 use capture_store::{PcmFormat, Record, Recorder, State, Store, Summary, Tail};
 use std::{

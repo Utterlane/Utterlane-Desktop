@@ -148,188 +148,6 @@ mod shutdown_tests {
     }
 
     #[test]
-    fn finishing_estimate_arms_one_expiry_wake_and_unavailable_state_drops_it() {
-        use utterlane_desktop::finalization::{FinishingPlan, StagePlan};
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let (mut app, _) = App::boot(&launch::Options {
-            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
-        });
-        let now = std::time::Instant::now();
-        let plan = || {
-            FinishingPlan::new(100, StagePlan::from_seconds(10.0, 10.0, 2.0))
-                .with_final_asr(Some(StagePlan::from_seconds(7.0, 0.0, 2.0)))
-        };
-        app.hud_finishing.begin_at(
-            "take-wake".into(),
-            String::new(),
-            Some(plan()),
-            now - std::time::Duration::from_secs(2),
-        );
-        assert_eq!(app.subscriptions().units(), 5, "healthy finalization arms one monotone expiry wake");
-        let fresh = app.finishing_progress_at(now).unwrap();
-        assert_eq!(fresh.measurement, "≈ 4s left");
-        assert!(!fresh.estimate_unavailable);
-
-        app.hud_finishing.begin_at(
-            "take-wake".into(),
-            String::new(),
-            Some(plan()),
-            now - std::time::Duration::from_secs(6),
-        );
-        assert_eq!(app.subscriptions().units(), 4, "stale state must not keep a timer alive");
-        let stale = app.finishing_progress_at(now).unwrap();
-        assert!(stale.estimate_unavailable);
-        assert_eq!(stale.measurement, "Estimate unavailable");
-        assert!(stale.fraction.is_some(), "measured fill survives without the countdown");
-    }
-
-    #[test]
-    fn speaker_only_finishing_plan_arms_and_drops_one_expiry_wake() {
-        use utterlane_desktop::finalization::{FinishingPlan, StagePlan};
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let (mut app, _) = App::boot(&launch::Options {
-            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
-        });
-        let now = std::time::Instant::now();
-        let plan = || {
-            FinishingPlan::new(100, StagePlan::from_seconds(10.0, 10.0, 2.0))
-                .with_final_speakers(Some(StagePlan::from_seconds(20.0, 0.0, 1.0)))
-        };
-        app.hud_finishing.begin_at(
-            "take-speaker-wake".into(),
-            String::new(),
-            Some(plan()),
-            now - std::time::Duration::from_secs(2),
-        );
-        assert_eq!(app.subscriptions().units(), 5, "healthy speaker estimate arms one expiry wake");
-        let fresh = app.finishing_progress_at(now).unwrap();
-        assert_eq!(fresh.measurement, "≈ 20s left");
-        assert!(!fresh.estimate_unavailable);
-
-        app.hud_finishing.begin_at(
-            "take-speaker-wake".into(),
-            String::new(),
-            Some(plan()),
-            now - std::time::Duration::from_secs(6),
-        );
-        assert_eq!(app.subscriptions().units(), 4, "stale speaker state must not keep a timer alive");
-        let stale = app.finishing_progress_at(now).unwrap();
-        assert!(stale.estimate_unavailable);
-        assert_eq!(stale.measurement, "Estimate unavailable");
-        assert!(stale.fraction.is_some(), "speaker fill survives without the countdown");
-    }
-
-    #[test]
-    fn stopped_finishing_plan_keeps_its_delivery_delay_through_the_service_event_path() {
-        use utterlane_desktop::finalization::{
-            ESTIMATE_STALE_AFTER, FinishingPlan, StagePlan,
-        };
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let (mut app, _) = App::boot(&launch::Options {
-            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
-        });
-        let now = Instant::now();
-        let plan = || {
-            FinishingPlan::new(16_000, StagePlan::from_seconds(10.0, 10.0, 2.0))
-                .with_final_asr(Some(StagePlan::from_seconds(7.0, 0.0, 2.0)))
-        };
-        let delayed = now - Duration::from_secs(6);
-        app.service_event(Update::HudFinishing {
-            id: "take-delayed".into(),
-            caption: String::new(),
-            plan: Some(plan()),
-            at: delayed,
-        });
-        let display = app.finishing_progress_at(now).unwrap();
-        assert!(display.estimate_unavailable);
-        assert_eq!(display.measurement, "Estimate unavailable");
-        assert_eq!(app.hud_finishing.visible(false).unwrap().stale_deadline(now), None);
-
-        let fresh = now - Duration::from_secs(2);
-        app.service_event(Update::HudFinishing {
-            id: "take-delivered".into(),
-            caption: String::new(),
-            plan: Some(plan()),
-            at: fresh,
-        });
-        let take = app.hud_finishing.visible(false).unwrap();
-        assert!(!take.estimate_unavailable_at(now));
-        assert_eq!(take.stale_deadline(now), Some(fresh + ESTIMATE_STALE_AFTER));
-        let display = app.finishing_progress_at(now).unwrap();
-        assert!(!display.estimate_unavailable);
-        assert!(display.measurement.contains("left"));
-
-        // A future stop timestamp cannot move the expiry beyond receipt time.
-        let future = Instant::now() + Duration::from_secs(30);
-        app.service_event(Update::HudFinishing {
-            id: "take-future".into(),
-            caption: String::new(),
-            plan: Some(plan()),
-            at: future,
-        });
-        let receipt = Instant::now();
-        let deadline = app
-            .hud_finishing
-            .visible(false)
-            .unwrap()
-            .stale_deadline(receipt)
-            .unwrap();
-        assert!(deadline <= receipt + ESTIMATE_STALE_AFTER + Duration::from_millis(100));
-    }
-
-    #[test]
-    fn fallback_estimate_arms_one_expiry_wake_and_unavailable_state_drops_it() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let (mut app, _) = App::boot(&launch::Options {
-            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
-        });
-        let now = std::time::Instant::now();
-        app.hud_finishing.begin_at(
-            "take-fallback-wake".into(),
-            String::new(),
-            None,
-            now - std::time::Duration::from_secs(8),
-        );
-        app.hud_finishing.progress(
-            "take-fallback-wake",
-            local_asr::DecodeProgress { completed: 1, total: 4 },
-            now - std::time::Duration::from_secs(8),
-        );
-        app.hud_finishing.progress(
-            "take-fallback-wake",
-            local_asr::DecodeProgress { completed: 2, total: 4 },
-            now - std::time::Duration::from_secs(4),
-        );
-        assert_eq!(app.subscriptions().units(), 5, "healthy fallback arms one monotone expiry wake");
-        let fresh = app.finishing_progress_at(now).unwrap();
-        assert_eq!(fresh.measurement, "≈ 8s left");
-        assert!(!fresh.estimate_unavailable);
-        assert_eq!(fresh.fraction, Some(0.5));
-
-        app.hud_finishing.begin_at(
-            "take-fallback-wake".into(),
-            String::new(),
-            None,
-            now - std::time::Duration::from_secs(9),
-        );
-        app.hud_finishing.progress(
-            "take-fallback-wake",
-            local_asr::DecodeProgress { completed: 1, total: 4 },
-            now - std::time::Duration::from_secs(9),
-        );
-        app.hud_finishing.progress(
-            "take-fallback-wake",
-            local_asr::DecodeProgress { completed: 2, total: 4 },
-            now - std::time::Duration::from_secs(5),
-        );
-        assert_eq!(app.subscriptions().units(), 4, "stale fallback must not keep a timer alive");
-        let stale = app.finishing_progress_at(now).unwrap();
-        assert!(stale.estimate_unavailable);
-        assert_eq!(stale.measurement, "Estimate unavailable");
-        assert_eq!(stale.fraction, Some(0.5), "measured fill survives without the countdown");
-    }
-
-    #[test]
     fn meeting_activity_and_provisional_labels_use_a_separate_live_line_in_both_themes() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {
@@ -453,7 +271,7 @@ mod shutdown_tests {
         });
         let (updates, receiver) = mpsc::channel();
         let id = String::from("take-test");
-        updates.send(Update::HudFinishing { id: id.clone(), caption: "Last words".into(), plan: None, at: Instant::now() }).unwrap();
+        updates.send(Update::HudCaption { id: id.clone(), caption: "Last words".into() }).unwrap();
         updates.send(Update::HudProgress {
             id,
             progress: local_asr::DecodeProgress { completed: 2, total: 4 },
@@ -1357,7 +1175,7 @@ mod search_tests {
             root: Some(blocked.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
         });
         for id in ["take-first", "take-second"] {
-            let _ = app.service_event(Update::HudFinishing { id: id.into(), caption: String::new(), plan: None, at: Instant::now() });
+            let _ = app.service_event(Update::HudCaption { id: id.into(), caption: String::new() });
         }
         let _ = app.service_event(Update::HudFinished("take-first".into()));
         let _ = app.service_event(Update::HudFinished("file-unrelated".into()));
@@ -1877,7 +1695,7 @@ mod home_preview_tests {
                 last_observation: Some(at),
                 ..Default::default()
             };
-            progress.rate = rate.map(utterlane_desktop::finalization::RateEstimate::new);
+            progress.rate = rate.map(utterlane_desktop::rate::RateEstimate::new);
             progress
         };
         let job = |id: &str, stage, audio| service::ActiveImport {
@@ -3289,15 +3107,7 @@ impl App {
                 self.caption_status = status;
             }
             Update::HudSpeakerCaption(caption) => self.speaker_caption = caption,
-            Update::HudFinishing { id, caption, plan, at } => {
-                self.finishing_takes.insert(id.clone());
-                self.hud_finishing.begin_at(id, caption, plan, at);
-            }
             Update::HudProgress { id, progress, at } => self.hud_finishing.progress(&id, progress, at),
-            Update::HudLiveDrain { id, progress, at } => {
-                self.hud_finishing.live_drain(&id, progress, at)
-            }
-            Update::HudSpeechPass { id, event, at } => self.hud_finishing.speech(&id, event, at),
             Update::HudSpeakerStarted(id, at) => self.hud_finishing.speaker_started_at(&id, at),
             Update::HudSpeakerProgress { id, completed, total, at } => {
                 self.hud_finishing.speaker_progress(&id, completed, total, at)
@@ -3305,7 +3115,12 @@ impl App {
             Update::HudLiveSpeaker { id, completed, audio_per_wall, finishing, at, .. } => {
                 self.hud_finishing.live_speaker(&id, completed, audio_per_wall, finishing, at)
             }
-            Update::HudCaption { id, caption } => self.hud_finishing.caption(&id, caption),
+            Update::HudCaption { id, caption } => {
+                if self.finishing_takes.insert(id.clone()) {
+                    self.hud_finishing.begin_at(id.clone(), caption.clone(), Instant::now());
+                }
+                self.hud_finishing.caption(&id, caption);
+            }
             Update::HudFinished(id) => {
                 self.finishing_takes.remove(&id);
                 self.hud_finishing.finish(&id);

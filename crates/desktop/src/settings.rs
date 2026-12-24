@@ -27,20 +27,6 @@ impl DecodeResources {
     }
 }
 
-/// How adjacent timed live windows own boundary words. Desktop's accurate
-/// shared-word join is the default; Mobile-style timestamp ownership is an opt-in fast path.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LiveJoinMode {
-    #[default]
-    DesktopBoundarySafe,
-    MobileTimestamp,
-}
-
-impl LiveJoinMode {
-    pub const OPTIONS: [Self; 2] = [Self::DesktopBoundarySafe, Self::MobileTimestamp];
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum DiscardKey {
     Off,
@@ -115,11 +101,6 @@ pub struct Settings {
     pub stream_typing: bool,
     pub background_jobs: u8,
     pub decoder_resources: DecodeResources,
-    /// Convert supported timed live speech to mono 16 kHz before submitting overlapping windows.
-    pub pre_normalize_live_audio: bool,
-    /// Timed live window boundary ownership. Legacy files default to the Desktop boundary-safe join.
-    #[serde(default)]
-    pub live_join_mode: LiveJoinMode,
     pub discard_key: DiscardKey,
     /// Preserve the original setting name and existing users' transcript opt-out.
     pub keep_history: bool,
@@ -137,8 +118,6 @@ pub struct Settings {
     /// Minutes after the last recognition work. `None` means explicitly keep the model resident. Legacy process-per-call builds wrote an ineffective `idle_unload_minutes` value.
     #[serde(rename = "model_idle_minutes")]
     pub idle_unload_minutes: Option<u32>,
-    /// Force a new pass after Stop even when the entire durable input is accounted for by committed live recognition.
-    pub final_decode: bool,
     pub vocabulary: Vec<(String, String)>,
     /// None until the user explicitly chooses an existing external notebook or folder.
     pub notes: Option<crate::notes::NotesPreferences>,
@@ -165,8 +144,6 @@ impl Default for Settings {
             stream_typing: false,
             background_jobs: 1,
             decoder_resources: DecodeResources::default(),
-            pre_normalize_live_audio: false,
-            live_join_mode: LiveJoinMode::default(),
             discard_key: DiscardKey::default(),
             keep_history: true,
             text_retention: default_text_retention(),
@@ -176,7 +153,6 @@ impl Default for Settings {
             import_max_seconds: None,
             import_max_mb: None,
             idle_unload_minutes: Some(20),
-            final_decode: false,
             vocabulary: Vec::new(),
             notes: None,
         }
@@ -323,11 +299,16 @@ mod tests {
     }
 
     #[test]
-    fn older_workspaces_default_to_original_audio_and_save_an_explicit_opt_in() {
-        let legacy: super::Settings = serde_json::from_str("{}").unwrap();
-        assert_eq!(serde_json::to_value(legacy).unwrap()["pre_normalize_live_audio"], false);
-        let enabled: super::Settings = serde_json::from_str(r#"{"pre_normalize_live_audio":true}"#).unwrap();
-        assert_eq!(serde_json::to_value(enabled).unwrap()["pre_normalize_live_audio"], true);
+    fn retired_pipeline_switches_in_legacy_settings_are_ignored_without_error() {
+        let legacy: Settings = serde_json::from_str(
+            r#"{"pre_normalize_live_audio":true,"live_join_mode":"mobile_timestamp","final_decode":true}"#,
+        )
+        .unwrap();
+        let saved = serde_json::to_value(&legacy).unwrap();
+        assert!(saved.get("pre_normalize_live_audio").is_none());
+        assert!(saved.get("live_join_mode").is_none());
+        assert!(saved.get("final_decode").is_none());
+        assert_eq!(legacy.background_jobs, Settings::default().background_jobs);
     }
 
     use super::*;
@@ -351,32 +332,6 @@ mod tests {
         assert!(!settings.auto_copy && settings.auto_paste);
         settings.save(root.path()).unwrap();
         assert!(!Settings::load(root.path()).unwrap().auto_copy);
-    }
-
-    #[test]
-    fn live_join_mode_defaults_to_desktop_boundary_safe_and_persists_mobile_style() {
-        assert_eq!(
-            Settings::default().live_join_mode,
-            LiveJoinMode::DesktopBoundarySafe
-        );
-        let legacy: Settings = serde_json::from_str("{}").unwrap();
-        assert_eq!(legacy.live_join_mode, LiveJoinMode::DesktopBoundarySafe);
-        let explicit: Settings =
-            serde_json::from_str(r#"{"live_join_mode":"mobile_timestamp"}"#).unwrap();
-        assert_eq!(explicit.live_join_mode, LiveJoinMode::MobileTimestamp);
-        let root = tempfile::tempdir().unwrap();
-        let chosen = Settings {
-            live_join_mode: LiveJoinMode::MobileTimestamp,
-            ..Default::default()
-        };
-        chosen.save(root.path()).unwrap();
-        assert_eq!(
-            Settings::load(root.path()).unwrap().live_join_mode,
-            LiveJoinMode::MobileTimestamp
-        );
-        let desktop: Settings =
-            serde_json::from_str(r#"{"live_join_mode":"desktop_boundary_safe"}"#).unwrap();
-        assert_eq!(desktop.live_join_mode, LiveJoinMode::DesktopBoundarySafe);
     }
 
     #[test]
