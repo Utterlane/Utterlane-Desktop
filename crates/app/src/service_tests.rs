@@ -2383,6 +2383,20 @@ fn recovery_export_cannot_be_overtaken_by_discard() {
     assert_eq!(&fs::read(dest).unwrap()[44..], &[7, 0, 254, 255, 65, 1]);
 }
 
+fn complete_synthetic_release(root: &Path, take: &str) {
+    use utterlane_desktop::recording::tracks::release;
+    let key = release::pending(root)
+        .unwrap()
+        .into_iter()
+        .find(|key| key.take_id() == take)
+        .unwrap();
+    release::confirm(root, &key, release::Confirmation::TextDelivered).unwrap();
+    assert!(matches!(
+        release::resume(root, &key).unwrap(),
+        release::Progress::Released
+    ));
+}
+
 fn sealed_export_fixture(root: &Path, take: &str, keep_history: bool) -> (String, utterlane_desktop::transcription::JobResult) {
     use utterlane_desktop::{recording::tracks::release, retention, transcription::JobResult};
     let policy = Settings { keep_history, keep_audio: false, ..Default::default() }
@@ -3970,6 +3984,24 @@ impl utterlane_desktop::live_speakers::backend::Factory for NoopSpeakerFactory {
     }
 }
 
+struct FailingSpeakerFactory;
+impl utterlane_desktop::live_speakers::backend::Factory for FailingSpeakerFactory {
+    fn capabilities(&self) -> utterlane_desktop::live_speakers::backend::Capabilities {
+        utterlane_desktop::live_speakers::backend::Capabilities {
+            delivery: utterlane_desktop::live_speakers::backend::Delivery::Streaming,
+            live_lag_frames: 159,
+            final_lag_frames: 159,
+        }
+    }
+    fn start(
+        &self,
+        _: &Path,
+        _: local_asr::Cancellation,
+    ) -> std::io::Result<Box<dyn utterlane_desktop::live_speakers::backend::Backend + Send>> {
+        Err(std::io::Error::other("speaker backend unavailable"))
+    }
+}
+
 struct SegmentedVoiceBackend {
     frames: usize,
     flushed: usize,
@@ -4430,4 +4462,217 @@ fn hud_cancel_request_discards_only_the_matching_take_without_history_or_results
     session.until(|event| matches!(event, Update::Inputs(_)));
     assert!(recording::discover(root).unwrap().is_empty());
     assert!(JobStore::open(root).unwrap().list().unwrap().is_empty());
+}
+
+
+#[test]
+fn automatic_live_speaker_start_failure_degrades_without_fresh_job_or_restart_retry() {
+    use utterlane_desktop::{retention, transcription::{JobResult, SpeakerIntent}};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let engine = root.join("missing-crispasr.exe");
+    let model = root.join("fixture.gguf");
+    fs::write(&model, b"GGUF").unwrap();
+    let speaker = root.join("speaker.gguf");
+    fs::write(&speaker, b"GGUF").unwrap();
+    let settings = Settings {
+        engine: Some(engine),
+        model: Some(model),
+        keep_history: true,
+        keep_audio: false,
+        meeting_speaker_labels: true,
+        auto_copy: false,
+        auto_paste: false,
+        ..Default::default()
+    };
+    settings.save(root).unwrap();
+    let selection = EngineSelection {
+        executable: settings.engine.clone().unwrap(),
+        model: settings.model.clone().unwrap(),
+        language: None,
+        resources: Default::default(),
+    };
+    let policy = settings.retention_policy();
+    let take = "meeting-v2-90";
+    utterlane_desktop::recording::tracks::release::synthetic_stopped_take(root, take, policy);
+    let store = JobStore::open(root).unwrap();
+    let job = store.enqueue_streamed_take(take, &selection, policy).unwrap();
+    let plain = JobResult { raw: "Keep me".into(), corrected: "Keep me".into(), recovery_warning: None };
+    retention::publish_result(root, &job.id, policy, crate::history::now(), &plain).unwrap();
+    complete_synthetic_release(root, take);
+
+    let session = Session::with_inputs(root, || Ok(vec!["Fixture mic".into()]), |_| {
+        panic!("speaker degradation must not deliver text")
+    });
+    session.until(|event| matches!(event, Update::Ready));
+    session.tx.send(Request::SpeakerModel(Some(speaker.clone()))).unwrap();
+    session.tx.send(Request::FixtureSpeakerUnavailable).unwrap();
+    session.tx.send(Request::Mode("Meeting".into())).unwrap();
+    session.until(|event| matches!(event, Update::Capture { mode, .. } if mode == "Meeting"));
+    let (released, release) = mpsc::channel();
+    let (done, drain) = mpsc::channel();
+    session.tx.send(Request::FixtureSinkRoute(released, drain, take.into())).unwrap();
+    session.tx.send(Request::StartFrom(service::CaptureOrigin::Home)).unwrap();
+    session.until(|event| matches!(event, Update::FixtureCaptureOpened(id) if id == take));
+    session.until(|event| matches!(event, Update::Capture { active: true, can_stop: true, .. }));
+    let mut generation = None;
+    session.until(|event| match event {
+        Update::CaptureGeneration(Some(value)) => { generation = Some(value); true }
+        _ => false,
+    });
+    session.tx.send(Request::FixtureCompleted(job.id.clone(), plain.clone())).unwrap();
+    session.until(|event| match event {
+        Update::SpeakerLabelingFinished { id, error: Some(reason) } if id == job.id => {
+            assert!(reason.contains("live speaker labeling did not start"), "{reason}");
+            assert!(reason.contains("Plain transcription is independent"), "{reason}");
+            true
+        }
+        _ => false,
+    });
+    assert_eq!(store.list().unwrap().len(), 1, "automatic fallback must not create a fresh speech job");
+    assert!(store.speaker_intent(&job.id).unwrap().is_none());
+    assert_eq!(store.result(&job.id).unwrap(), Some(plain.clone()));
+    session.tx.send(Request::CancelTake { generation: generation.unwrap() }).unwrap();
+    release.recv_timeout(Duration::from_secs(2)).unwrap();
+    session.until(|event| matches!(event, Update::CaptureGeneration(None)));
+    done.send(()).unwrap();
+    drop(session);
+
+    // A pre-existing automatic intent must also degrade after restart, never queue a fresh pass.
+    store.save_speaker_intent(&job.id, &SpeakerIntent::Automatic(speaker)).unwrap();
+    let reopened = Session::with_inputs(root, || Ok(vec![]), |_| panic!("restart must not deliver text"));
+    let mut notice = None;
+    reopened.until(|event| match event {
+        Update::Notice(text) if text.contains("automatic live speaker labeling had no timed evidence") => {
+            notice = Some(text);
+            false
+        }
+        Update::SpeakerLabelingFinished { id, .. } if id == job.id => true,
+        Update::Ready => true,
+        _ => false,
+    });
+    assert!(notice.is_some(), "restart must explain automatic speaker degradation");
+    assert_eq!(store.list().unwrap().len(), 1);
+    assert!(store.speaker_intent(&job.id).unwrap().is_none());
+    assert_eq!(store.result(&job.id).unwrap(), Some(plain));
+}
+
+#[test]
+fn automatic_live_speaker_worker_failure_never_creates_a_fresh_job() {
+    use utterlane_desktop::{retention, transcription::JobResult};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let engine = root.join("missing-crispasr.exe");
+    let model = root.join("fixture.gguf");
+    fs::write(&model, b"GGUF").unwrap();
+    let speaker = root.join("speaker.gguf");
+    fs::write(&speaker, b"GGUF").unwrap();
+    let settings = Settings {
+        engine: Some(engine),
+        model: Some(model),
+        keep_history: true,
+        keep_audio: false,
+        meeting_speaker_labels: true,
+        auto_copy: false,
+        auto_paste: false,
+        ..Default::default()
+    };
+    settings.save(root).unwrap();
+    let selection = EngineSelection {
+        executable: settings.engine.clone().unwrap(),
+        model: settings.model.clone().unwrap(),
+        language: None,
+        resources: Default::default(),
+    };
+    let policy = settings.retention_policy();
+    let take = "meeting-v2-91";
+    utterlane_desktop::recording::tracks::release::synthetic_stopped_take(root, take, policy);
+    let store = JobStore::open(root).unwrap();
+    let job = store.enqueue_streamed_take(take, &selection, policy).unwrap();
+    let plain = JobResult { raw: "Keep me".into(), corrected: "Keep me".into(), recovery_warning: None };
+    retention::publish_result(root, &job.id, policy, crate::history::now(), &plain).unwrap();
+    complete_synthetic_release(root, take);
+
+    let session = Session::with_inputs(root, || Ok(vec!["Fixture mic".into()]), |_| {
+        panic!("speaker failure must not deliver text")
+    });
+    session.until(|event| matches!(event, Update::Ready));
+    session.tx.send(Request::SpeakerModel(Some(speaker))).unwrap();
+    session.tx.send(Request::FixtureSpeakerFactory(Arc::new(FailingSpeakerFactory))).unwrap();
+    session.tx.send(Request::Mode("Meeting".into())).unwrap();
+    session.until(|event| matches!(event, Update::Capture { mode, .. } if mode == "Meeting"));
+    let (released, release) = mpsc::channel();
+    let (done, drain) = mpsc::channel();
+    session.tx.send(Request::FixtureSinkRoute(released, drain, take.into())).unwrap();
+    session.tx.send(Request::StartFrom(service::CaptureOrigin::Home)).unwrap();
+    session.until(|event| matches!(event, Update::FixtureCaptureOpened(id) if id == take));
+    session.until(|event| matches!(event, Update::Capture { active: true, can_stop: true, .. }));
+    let mut generation = None;
+    session.until(|event| match event {
+        Update::CaptureGeneration(Some(value)) => { generation = Some(value); true }
+        _ => false,
+    });
+    session.tx.send(Request::FixtureCompleted(job.id.clone(), plain.clone())).unwrap();
+    session.tx.send(Request::CancelTake { generation: generation.unwrap() }).unwrap();
+    release.recv_timeout(Duration::from_secs(2)).unwrap();
+    session.until(|event| matches!(event, Update::CaptureGeneration(None)));
+    done.send(()).unwrap();
+    session.until(|event| match event {
+        Update::SpeakerLabelingFinished { id, error: Some(reason) } if id == job.id => {
+            assert!(reason.contains("speaker labels unavailable") || reason.contains("speaker labels require"), "{reason}");
+            true
+        }
+        _ => false,
+    });
+    assert_eq!(store.list().unwrap().len(), 1, "live speaker worker failure must not start a fresh speech pass");
+    assert!(store.speaker_intent(&job.id).unwrap().is_none());
+    assert_eq!(store.result(&job.id).unwrap(), Some(plain));
+}
+
+
+#[test]
+fn stop_surfaces_persisted_live_warning_and_creates_no_replay_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let model = root.join("fixture.gguf");
+    fs::write(&model, b"GGUF").unwrap();
+    Settings {
+        engine: Some(root.join("missing-crispasr.exe")),
+        model: Some(model),
+        keep_history: true,
+        keep_audio: false,
+        auto_copy: false,
+        auto_paste: false,
+        ..Default::default()
+    }
+    .save(root)
+    .unwrap();
+    let session = Session::with_inputs(root, || Ok(vec!["Fixture mic".into()]), |_| {
+        panic!("live warning must not deliver text")
+    });
+    session.until(|event| matches!(event, Update::Ready));
+    let take = "dictation-v2-live-warning";
+    let (released, release) = mpsc::channel();
+    let (done, drain) = mpsc::channel();
+    session.tx.send(Request::FixtureSinkRoute(released, drain, take.into())).unwrap();
+    session.tx.send(Request::StartFrom(service::CaptureOrigin::Home)).unwrap();
+    session.until(|event| matches!(event, Update::FixtureCaptureOpened(id) if id == take));
+    session.until(|event| matches!(event, Update::Capture { active: true, can_stop: true, .. }));
+    let warning = "Live recognition failed: Decode a timed speech window: resident speech worker reported an error. Committed words were kept without replaying saved audio.";
+    fs::write(
+        root.join(format!("capture-live-warning-{take}.json")),
+        serde_json::to_vec(&serde_json::json!({"version": 1, "warning": warning})).unwrap(),
+    )
+    .unwrap();
+    session.tx.send(Request::FixtureSinkAudio(16_000, 1200)).unwrap();
+    session.tx.send(Request::Stop).unwrap();
+    release.recv_timeout(Duration::from_secs(2)).unwrap();
+    done.send(()).unwrap();
+    session.until(|event| matches!(event, Update::Notice(text) if text == warning));
+    assert!(
+        JobStore::open(root).unwrap().list().unwrap().is_empty(),
+        "a live failure warning must not enqueue a saved-audio replay job"
+    );
 }

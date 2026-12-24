@@ -173,6 +173,7 @@ fn harness() -> Harness {
         job_speakers: BTreeMap::new(),
         active_speaker_notice: None,
         speaker_factory: None,
+        speaker_unavailable: false,
         live_speaker_reports: BTreeMap::new(),
         finishing_hud: BTreeSet::new(),
         label_queue: VecDeque::new(),

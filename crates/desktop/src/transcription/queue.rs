@@ -5,7 +5,7 @@
 
 use crate::transcription::segmenter::StreamingOptions;
 use std::sync::{
-    Arc, Condvar, Mutex,
+    Arc, Condvar, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -65,6 +65,12 @@ struct QueueState {
 pub struct CallQueue {
     state: Mutex<QueueState>,
     ready: Condvar,
+}
+
+/// Process-wide model-call queue shared by live and background windows.
+pub(crate) fn call_queue() -> &'static CallQueue {
+    static QUEUE: OnceLock<CallQueue> = OnceLock::new();
+    QUEUE.get_or_init(CallQueue::new)
 }
 
 impl Default for CallQueue {
@@ -164,7 +170,7 @@ impl CallQueue {
         // Only choose the next owner at the actual reply boundary. Live calls
         // are scanned in arrival order; a demoted call is removed from `live`
         // but stays in `waiting` at its original position.
-        let mut index = 0;
+        let index = 0;
         while index < state.live.len() {
             let id = state.live.remove(index);
             if let Some(position) = state.waiting.iter().position(|waiter| waiter.id == id) {

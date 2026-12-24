@@ -257,7 +257,82 @@ fn publish_new(
 
 /// Explicit user action only. Leaving recovery or failing export does not call this.
 pub fn discard(root: &Path, id: &str) -> io::Result<()> {
-    tracks::release::discard_member(root, id)
+    tracks::release::discard_member(root, id)?;
+    clear_live_warning(root, id)
+}
+
+/// Durable per-take warning written when live recognition fails or skips audio.
+/// The manifest copies it so the warning survives restart without replaying
+/// the saved recording.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LiveWarningFile {
+    version: u8,
+    warning: String,
+}
+
+fn live_warning_path(root: &Path, id: &str) -> io::Result<PathBuf> {
+    if id.is_empty()
+        || id.len() > 100
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid take ID for live warning.",
+        ));
+    }
+    Ok(root.join(format!("capture-live-warning-{id}.json")))
+}
+
+pub(crate) fn write_live_warning(root: &Path, id: &str, warning: &str) -> io::Result<()> {
+    let path = live_warning_path(root, id)?;
+    let mut staged = tempfile::NamedTempFile::new_in(root)?;
+    serde_json::to_writer(
+        staged.as_file_mut(),
+        &LiveWarningFile {
+            version: 1,
+            warning: warning.to_owned(),
+        },
+    )?;
+    use std::io::Write;
+    staged.as_file_mut().write_all(b"\n")?;
+    staged.as_file().sync_all()?;
+    staged.persist(path)?;
+    Ok(())
+}
+
+pub fn read_live_warning(root: &Path, id: &str) -> io::Result<Option<String>> {
+    let path = live_warning_path(root, id)?;
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if crate::transcription::is_link(&meta) || !meta.is_file() || meta.len() > 8192 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Damaged live recognition warning file.",
+        ));
+    }
+    let file: LiveWarningFile = serde_json::from_reader(fs::File::open(path)?)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if file.version != 1 || file.warning.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Damaged live recognition warning file.",
+        ));
+    }
+    Ok(Some(file.warning))
+}
+
+pub(crate) fn clear_live_warning(root: &Path, id: &str) -> io::Result<()> {
+    let path = live_warning_path(root, id)?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -371,6 +446,7 @@ pub(crate) fn recognition_frame_for_source(frame: u64, sample_rate: u32) -> u64 
 }
 
 pub struct PcmSink {
+    root: PathBuf,
     archive: Option<CaptureArchive>,
     store: Store,
     // Standalone writers check group reservations under the namespace lock when creating their first journal. An owning track group has already reserved its exact IDs.
@@ -394,6 +470,7 @@ pub struct PcmSink {
 impl PcmSink {
     pub fn new(root: &Path, id: &str) -> io::Result<Self> {
         Ok(Self {
+            root: root.to_owned(),
             archive: None,
             store: Store::open(root)?,
             standalone_root: Some(root.canonicalize()?),
@@ -708,6 +785,9 @@ impl PcmSink {
         let mut live = self.live.take();
         if let Some(live) = &mut live {
             live.finish_and_wait(|segment| self.commit_live_segment(segment))?;
+        }
+        if let Some(warning) = self.live_monitor.as_ref().and_then(|monitor| monitor.warning()) {
+            write_live_warning(&self.root, &self.id, &warning)?;
         }
         let (format, recorder) = self
             .active

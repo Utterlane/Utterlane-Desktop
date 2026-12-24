@@ -118,6 +118,29 @@ impl LiveMonitor {
             .clone()
     }
 
+    /// User-visible degradation warning when live recognition skipped audio or
+    /// failed after the session started. The warning never authorizes a replay.
+    pub fn warning(&self) -> Option<String> {
+        let status = self.snapshot();
+        let mut detail = Vec::new();
+        if let Some(error) = &status.error {
+            detail.push(format!("Live recognition failed: {error}"));
+        }
+        if status.skipped_frames > 0 {
+            detail.push(format!(
+                "Live recognition skipped {} audio frames",
+                status.skipped_frames
+            ));
+        }
+        if detail.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{}. Committed words were kept without replaying saved audio.",
+            detail.join("; ")
+        ))
+    }
+
     pub fn has_wordless_decode(&self) -> bool {
         // The standard windowed pipeline commits only complete windows; it does
         // not run a separate wordless decoder mode.
@@ -304,12 +327,16 @@ impl LiveCapture {
             }
             return Ok(());
         };
+        let mut worker_result = None;
         loop {
             for segment in self.drain() {
                 commit(segment)?;
             }
             match done_rx.try_recv() {
-                Ok(_result) => break,
+                Ok(result) => {
+                    worker_result = Some(result);
+                    break;
+                }
                 Err(TryRecvError::Disconnected) => {
                     if self.worker.is_some() {
                         self.monitor
@@ -325,6 +352,11 @@ impl LiveCapture {
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+        if let Some(Err(error)) = worker_result
+            && self.cancellation.check().is_ok()
+        {
+            self.monitor.failed(error);
         }
         Ok(())
     }

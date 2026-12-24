@@ -268,4 +268,3 @@ pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     }
     meta.file_type().is_symlink()
 }
-

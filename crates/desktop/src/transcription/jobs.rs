@@ -5,26 +5,23 @@
 //! runs only for explicit recovery, imports, or audio that has no committed text.
 
 use crate::{
-    live::{LiveSegment, Resampler},
+    live::Resampler,
     live_speakers::{LiveSpeakerProof, LiveSpeakerResult, SpeakerSource, changed_source},
     rate::RateEstimate,
     recording::{self, capture_consent},
     retention::{self, RetentionPolicy},
-    settings::{DecodeResources, Settings},
+    settings::Settings,
     transcription::{
         backend::{CrispBackend, decode_window},
         imports::{ImportAttempt, import_path},
         session::TranscriptionSession,
         CommittedSegment, EngineSelection, ImportTiming, ImportVersion, JobResult,
-        PinnedSpeaker, RecognitionBackend, StreamingCorrections, StreamingOptions, Word,
+        RecognitionBackend, StreamingCorrections, StreamingOptions,
     },
     vocabulary::Vocabulary,
 };
 use capture_store::{Record, State, Store, Tail};
-use local_asr::{
-    AsrError, Cancellation, CrispAsr, DecodeProgress, MODEL_CATALOG, ModelArtifact, ModelKind,
-    SpeakerSegment, TimedWord,
-};
+use local_asr::{Cancellation, CrispAsr, DecodeProgress, SpeakerSegment, TimedWord};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -106,10 +103,9 @@ pub struct Job {
     pub one_speaker: bool,
 }
 
-/// Optional import speaker labels and, only when a fresh timed pass was required, the raw transcript they describe.
+/// Optional import speaker labels from verified accepted-word timing; no fresh speech pass is scheduled here.
 pub struct ImportSpeakerLabels {
     pub segments: Vec<SpeakerSegment>,
-    pub fresh_raw: Option<String>,
     /// True when labels were published to retained storage; false keeps session-only labels in controller memory.
     pub persisted: bool,
 }
@@ -149,6 +145,10 @@ struct Manifest {
     /// when live recognition committed nothing or failed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     streamed_live: bool,
+    /// User-visible live recognition warning captured with the take. Copied
+    /// into the final result so it survives a restart; it never authorizes a replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    capture_warning: Option<String>,
 }
 
 impl Manifest {
@@ -1093,13 +1093,12 @@ fn stored_words(segments: &[CommittedSegment]) -> Option<Vec<(u32, Option<u32>, 
 
 struct PipelineResult {
     raw: String,
-    segments: Vec<CommittedSegment>,
     timing: Option<ImportTiming>,
 }
 
 fn run_windowed_pipeline(
+    store: &JobStore,
     selection: &EngineSelection,
-    cancellation: &Cancellation,
     progress: Option<&ProgressObserver>,
     attempt: Option<&ImportAttempt>,
     total: Option<Duration>,
@@ -1107,14 +1106,15 @@ fn run_windowed_pipeline(
         &mut (dyn FnMut(&[i16]) -> io::Result<()> + Send),
     ) -> io::Result<()>,
 ) -> io::Result<PipelineResult> {
+    let cancellation = &store.cancellation;
     cancellation.check()?;
     if let Some(attempt) = attempt {
         if let Some(total) = total {
             attempt.set_audio_total(total);
         }
     }
-    let mut backend = CrispBackend::new(selection, cancellation.clone(), true)
-        .map_err(io::Error::other)?;
+    let engine = store.engine(selection, true).map_err(io::Error::other)?;
+    let mut backend = CrispBackend::from_engine(engine, cancellation.clone(), false);
     backend.prepare().map_err(io::Error::other)?;
     let options = StreamingOptions::default();
     let owned_audio_only = !backend.supports_overlap_timings();
@@ -1177,11 +1177,7 @@ fn run_windowed_pipeline(
         pcm_sha256: digest.finalize().into(),
         words,
     });
-    Ok(PipelineResult {
-        raw,
-        segments,
-        timing,
-    })
+    Ok(PipelineResult { raw, timing })
 }
 
 /// Feed any supported audio file as 16 kHz mono PCM. Plain PCM16 WAV reads
@@ -1244,8 +1240,8 @@ fn transcribe_import_file(
     original.with_file(|file| {
         let is_wav_path = is_wav(original.path());
         run_windowed_pipeline(
+            store,
             &manifest.selection,
-            &store.cancellation,
             progress,
             store.import_attempt.as_ref(),
             original.duration,
@@ -1269,8 +1265,8 @@ fn transcribe_take_journal(
         channels: format.channels,
     };
     let result = run_windowed_pipeline(
+        store,
         selection,
-        &store.cancellation,
         progress,
         None,
         None,
@@ -1310,8 +1306,8 @@ fn transcribe_retained_primary(
         .ok_or_else(|| invalid("The retained primary audio is unavailable or has expired."))?;
     let is_wav_path = matches!(format, retention::AudioFormat::Wav);
     let result = run_windowed_pipeline(
+        store,
         selection,
-        &store.cancellation,
         progress,
         None,
         None,
@@ -1480,6 +1476,7 @@ impl JobStore {
                 selection: selection.clone(),
                 retention,
                 streamed_live: false,
+                capture_warning: None,
             },
             false,
         )?;
@@ -1562,13 +1559,16 @@ impl JobStore {
         }
         validate_selection(selection)?;
         let mut selection = selection.clone();
+        let mut streamed_live = streamed_live;
         let (retention, one_speaker) =
             if let Some(capture) = capture_consent::snapshot(&self.root, take_id)? {
                 selection.language = capture.language;
+                streamed_live |= capture.streamed_live;
                 (Some(capture.policy), capture.one_speaker)
             } else {
                 (retention, false)
             };
+        let capture_warning = recording::read_live_warning(&self.root, take_id)?;
         private_directory(&dir)?;
         let manifest = Manifest {
             primary_timing: None,
@@ -1590,11 +1590,13 @@ impl JobStore {
             relabel_parent: None,
             relabel_audio: None,
             streamed_live,
+            capture_warning,
         };
         match publish(&dir, "job.json", &manifest, false) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             other => other?,
         }
+        let _ = recording::clear_live_warning(&self.root, take_id);
         sync_dir(&self.jobs)?;
         self.get(&id)
     }
@@ -1960,6 +1962,7 @@ impl JobStore {
         let mut primary_timing = None;
         let mut import_timing = None;
         let mut used_committed_live_text = false;
+        let mut recovery_warning = None;
         let raw = match &manifest.source {
             JobSource::File(_) | JobSource::RecoveredTake(_) => {
                 let recognized = match &manifest.source {
@@ -2022,11 +2025,16 @@ impl JobStore {
                 })?;
                 if !committed.trim().is_empty() {
                     used_committed_live_text = true;
+                    recovery_warning = manifest.capture_warning.clone();
                     committed
                 } else if manifest.streamed_live && session_model.is_none() {
                     // The live streaming session already ran over this take.
                     // A missing/error result degrades here; it never falls back
                     // to a full saved-audio decode from the beginning.
+                    let warning = manifest.capture_warning.clone().unwrap_or_else(|| {
+                        "Live recognition committed no words. The saved audio was not replayed."
+                            .into()
+                    });
                     return self.publish_result(
                         id,
                         &dir,
@@ -2035,10 +2043,7 @@ impl JobStore {
                         JobResult {
                             raw: String::new(),
                             corrected: String::new(),
-                            recovery_warning: Some(
-                                "Live recognition committed no words. The saved audio was not replayed."
-                                    .into(),
-                            ),
+                            recovery_warning: Some(warning),
                         },
                         import_timing.as_ref(),
                         primary_timing,
@@ -2086,7 +2091,7 @@ impl JobStore {
         let result = JobResult {
             raw,
             corrected,
-            recovery_warning: None,
+            recovery_warning,
         };
         if session_model.is_some() {
             return Ok(result);
@@ -2138,6 +2143,7 @@ impl JobStore {
             playback_tracks: manifest.playback_tracks.clone(),
             one_speaker: manifest.one_speaker,
             streamed_live: manifest.streamed_live,
+            capture_warning: manifest.capture_warning.clone(),
         };
         if let Some(version) = damaged {
             replace_damaged_result(dir, version, &result)?;
@@ -2304,7 +2310,6 @@ impl JobStore {
         if !segments.iter().any(|span| span.speaker.is_some()) {
             return Ok(ImportSpeakerLabels {
                 segments: Vec::new(),
-                fresh_raw: None,
                 persisted: persist,
             });
         }
@@ -2327,7 +2332,6 @@ impl JobStore {
                 })?;
             return Ok(ImportSpeakerLabels {
                 segments: published,
-                fresh_raw: None,
                 persisted: true,
             });
         }
@@ -2336,7 +2340,6 @@ impl JobStore {
             .ok_or_else(|| invalid("Speaker labels were turned off or superseded before publication."))?;
         Ok(ImportSpeakerLabels {
             segments,
-            fresh_raw: None,
             persisted: false,
         })
     }
@@ -2655,12 +2658,6 @@ impl JobStore {
     }
 }
 
-impl PipelineResult {
-    fn with_summary(self, _summary: Option<capture_store::Summary>) -> Self {
-        self
-    }
-}
-
 impl JobStore {
     pub fn save_speaker_intent(&self, id: &str, intent: &super::relabel::SpeakerIntent) -> io::Result<()> {
         let dir = self.directory(id)?;
@@ -2700,10 +2697,13 @@ impl JobStore {
         let dir = self.directory(id)?;
         let manifest: Manifest = serde_json::from_reader(regular_file(&dir.join("job.json"))?)?;
         Ok(match manifest.source {
+            // A fresh file import relabel owns its own verified word clock; the
+            // parent id links the attempt for release/retry bookkeeping.
+            JobSource::File(_) => manifest.relabel_parent,
             JobSource::RecoveredTake(take) => manifest
                 .relabel_parent
                 .filter(|parent| parent == &format!("take-{take}")),
-            _ => None,
+            JobSource::Take(_) => None,
         })
     }
 
@@ -2857,6 +2857,7 @@ impl JobStore {
                 playback_tracks: Vec::new(),
                 one_speaker: false,
                 streamed_live: false,
+                capture_warning: None,
             },
             false,
         )?;

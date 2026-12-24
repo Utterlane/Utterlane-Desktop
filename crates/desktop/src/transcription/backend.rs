@@ -1,5 +1,6 @@
 //! Faithful port of Mobile `RecognitionBackend.kt`'s bounded window contract.
 
+use crate::transcription::queue::{CallLease, call_queue};
 use crate::transcription::segmenter::{AudioWindow, StreamingOptions, WindowText};
 use crate::transcription::EngineSelection;
 use local_asr::{Cancellation, CrispAsr, RecordingPriority};
@@ -146,6 +147,7 @@ pub struct CrispBackend {
     engine: CrispAsr,
     cancellation: Cancellation,
     priority: Option<RecordingPriority>,
+    lease: Option<CallLease>,
     timed: bool,
     sample_rate: u32,
     channels: u16,
@@ -157,21 +159,29 @@ impl CrispBackend {
         cancellation: Cancellation,
         recording: bool,
     ) -> Result<Self, String> {
-        let mut engine = selection
+        let engine = selection
             .engine(&cancellation)
             .map_err(|error| error.to_string())?;
+        Ok(Self::from_engine(engine, cancellation, recording))
+    }
+
+    /// Build a windowed backend around an engine already prepared by the job
+    /// store (including background pause/resident-reuse policy). Background
+    /// and recovery work always passes `recording = false`.
+    pub fn from_engine(mut engine: CrispAsr, cancellation: Cancellation, recording: bool) -> Self {
         let priority = recording.then(RecordingPriority::default);
         if let Some(priority) = priority.clone() {
             engine = engine.for_recording(Some(priority));
         }
-        Ok(Self {
+        Self {
             engine,
             cancellation,
             priority,
+            lease: recording.then(CallLease::new),
             timed: false,
             sample_rate: 16_000,
             channels: 1,
-        })
+        }
     }
 
     pub fn supports_overlap_timings(&self) -> bool {
@@ -187,21 +197,8 @@ impl CrispBackend {
     pub fn recording_priority(&self) -> Option<RecordingPriority> {
         self.priority.clone()
     }
-}
 
-impl RecognitionBackend for CrispBackend {
-    fn prepare(&mut self) -> Result<(), String> {
-        self.cancellation
-            .check()
-            .map_err(|error| error.to_string())?;
-        self.timed = self
-            .engine
-            .supports_timed_words()
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
-    fn transcribe_window(&mut self, samples: &[i16]) -> Result<WindowResult, String> {
+    fn transcribe_window_inner(&mut self, samples: &[i16]) -> Result<WindowResult, String> {
         if self.timed {
             match self
                 .engine
@@ -246,5 +243,33 @@ impl RecognitionBackend for CrispBackend {
             .transcribe_pcm16(samples, self.sample_rate, self.channels)
             .map_err(|error| error.to_string())?;
         Ok(WindowResult::from_text(text))
+    }
+}
+
+impl Drop for CrispBackend {
+    fn drop(&mut self) {
+        if let Some(lease) = &self.lease {
+            lease.stop();
+        }
+    }
+}
+
+impl RecognitionBackend for CrispBackend {
+    fn prepare(&mut self) -> Result<(), String> {
+        self.cancellation
+            .check()
+            .map_err(|error| error.to_string())?;
+        self.timed = self
+            .engine
+            .supports_timed_words()
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    fn transcribe_window(&mut self, samples: &[i16]) -> Result<WindowResult, String> {
+        let lease = self.lease.clone();
+        call_queue()
+            .with_turn(lease.as_ref(), None, || self.transcribe_window_inner(samples))
+            .unwrap_or_else(|| Err("Speech recognition call was cancelled before it started".into()))
     }
 }

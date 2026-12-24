@@ -1159,3 +1159,246 @@ fn streamed_take_uses_committed_live_words_without_any_saved_audio_decode() {
     assert_eq!(result.recovery_warning, None);
     assert_eq!(store.get(&job.id).unwrap().status, JobStatus::Completed);
 }
+
+
+#[test]
+fn streamed_take_with_capture_warning_keeps_prefix_and_surfaces_warning() {
+    use crate::recording::{PcmSink, read_live_warning, write_live_warning};
+    use crate::retention::{AudioFormat, RetentionPolicy, RetentionWindow};
+    use crate::vocabulary::Vocabulary;
+    use utterlane_audio_input::InputFormat;
+
+    for warning in [
+        "Live recognition failed: Decode a timed speech window: resident speech worker reported an error. Committed words were kept without replaying saved audio.",
+        "Live recognition failed: Parse timed speech words: invalid timed word frame. Committed words were kept without replaying saved audio.",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let take = "dictation-streamed-warning";
+        let mut sink = PcmSink::new(root, take).unwrap();
+        sink.accept(
+            InputFormat { channels: 1, sample_rate: 16_000 },
+            &[1200; 32_000],
+        )
+        .unwrap();
+        sink.commit_segment(0, 16_000, "committed prefix").unwrap();
+        sink.finish().unwrap();
+        write_live_warning(root, take, warning).unwrap();
+        assert_eq!(read_live_warning(root, take).unwrap().as_deref(), Some(warning));
+        let selection = EngineSelection {
+            executable: root.join("missing-engine"),
+            model: root.join("missing-model.gguf"),
+            language: None,
+            resources: Default::default(),
+        };
+        let policy = RetentionPolicy {
+            text: Some(RetentionWindow::OneHour),
+            audio: None,
+            audio_format: AudioFormat::Wav,
+            import_max_seconds: None,
+            import_max_mb: None,
+        };
+        let store = JobStore::open(root).unwrap();
+        let job = store.enqueue_streamed_take(take, &selection, policy).unwrap();
+        assert!(read_live_warning(root, take).unwrap().is_none(), "manifest owns the warning after enqueue");
+        // A reopened store must still surface the warning from the manifest without any engine call.
+        let reopened = JobStore::open(root).unwrap();
+        let result = reopened.run(&job.id, &Vocabulary::new(&[]).unwrap()).unwrap();
+        assert_eq!(result.raw, "committed prefix");
+        assert_eq!(result.corrected, "committed prefix");
+        assert_eq!(result.recovery_warning.as_deref(), Some(warning));
+        assert_eq!(reopened.get(&job.id).unwrap().status, JobStatus::Completed);
+    }
+}
+
+#[test]
+fn streamed_take_provenance_from_capture_consent_prevents_replay() {
+    use crate::recording::PcmSink;
+    use crate::retention::{AudioFormat, RetentionPolicy, RetentionWindow};
+    use crate::vocabulary::Vocabulary;
+    use utterlane_audio_input::InputFormat;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let take = "notes-v2-7";
+    let policy = RetentionPolicy {
+        text: Some(RetentionWindow::OneHour),
+        audio: None,
+        audio_format: AudioFormat::Wav,
+        import_max_seconds: None,
+        import_max_mb: None,
+    };
+    let mut sink = PcmSink::new(root, take).unwrap();
+    sink.accept(InputFormat { channels: 1, sample_rate: 16_000 }, &[1200; 16_000]).unwrap();
+    sink.finish().unwrap();
+    // A v2 capture receipt records that the live streaming session ran.
+    let group = root.join(format!("trackset-{take}"));
+    std::fs::create_dir(&group).unwrap();
+    std::fs::write(
+        group.join("routes.json"),
+        serde_json::json!({
+            "version": 2,
+            "take_id": take,
+            "started_unix_ms": 1,
+            "language": null,
+            "streamed_live": true,
+            "retention": policy,
+            "tracks": [{"journal_id": take, "source": {"Input": null}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let selection = EngineSelection {
+        executable: root.join("missing-engine"),
+        model: root.join("missing-model.gguf"),
+        language: None,
+        resources: Default::default(),
+    };
+    let store = JobStore::open(root).unwrap();
+    let job = store.enqueue_recovered_take(take, &selection, None).unwrap();
+    let result = store.run(&job.id, &Vocabulary::new(&[]).unwrap()).unwrap();
+    assert_eq!(result.raw, "");
+    assert!(result.recovery_warning.as_deref().is_some_and(|w| w.contains("not replayed")));
+}
+
+
+#[test]
+fn background_gate_pauses_import_and_explicit_recovery_before_the_engine_starts() {
+    use crate::recording::PcmSink;
+    use crate::retention::{AudioFormat, RetentionPolicy, RetentionWindow};
+    use crate::vocabulary::Vocabulary;
+    use utterlane_audio_input::InputFormat;
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let executable = root.join(format!("synthetic{}", std::env::consts::EXE_SUFFIX));
+    assert!(Command::new("rustc")
+        .args(["--edition=2024", "-o"])
+        .arg(&executable)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recording/volatile_cli.rs"))
+        .status()
+        .unwrap()
+        .success());
+    let model = root.join("background-marker.gguf");
+    std::fs::write(&model, b"GGUF").unwrap();
+    let selection = EngineSelection {
+        executable,
+        model: model.clone(),
+        language: None,
+        resources: Default::default(),
+    };
+    let policy = RetentionPolicy {
+        text: Some(RetentionWindow::OneHour),
+        audio: None,
+        audio_format: AudioFormat::Wav,
+        import_max_seconds: None,
+        import_max_mb: None,
+    };
+    let mut sink = PcmSink::new(root, "source").unwrap();
+    sink.accept(
+        InputFormat { channels: 1, sample_rate: 16_000 },
+        &[234; 4096],
+    )
+    .unwrap();
+    sink.finish().unwrap();
+    let source = root.join("source.wav");
+    crate::recording::export_wav(root, "source", &source).unwrap();
+
+    // Import job.
+    let paused = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let store = JobStore::open(root).unwrap().with_background_gate(paused.clone(), false);
+    let job = store.enqueue_file_with_retention(&source, &selection, policy).unwrap();
+    let worker = store.spawn(&job.id, Vocabulary::new(&[]).unwrap()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(180));
+    assert!(!model.with_extension("ran").exists(), "background import started while live work was active");
+    assert!(!worker.is_finished());
+    paused.store(false, std::sync::atomic::Ordering::Release);
+    let result = worker.join().unwrap().unwrap();
+    assert!(result.corrected.contains("4096 frames ending in 234"), "{result:?}");
+    assert!(model.with_extension("ran").exists());
+
+    // Explicit recovery of a take with no committed live text uses the same gate.
+    std::fs::remove_file(model.with_extension("ran")).unwrap();
+    let take = "background-recovery";
+    let mut sink = PcmSink::new(root, take).unwrap();
+    sink.accept(
+        InputFormat { channels: 1, sample_rate: 16_000 },
+        &[234; 4096],
+    )
+    .unwrap();
+    sink.finish().unwrap();
+    let paused = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let store = JobStore::open(root).unwrap().with_background_gate(paused.clone(), false);
+    let job = store.enqueue_take_with_retention(take, &selection, policy).unwrap();
+    let worker = store.spawn(&job.id, Vocabulary::new(&[]).unwrap()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(180));
+    assert!(!model.with_extension("ran").exists(), "explicit recovery started while live work was active");
+    assert!(!worker.is_finished());
+    paused.store(false, std::sync::atomic::Ordering::Release);
+    let result = worker.join().unwrap().unwrap();
+    assert!(result.corrected.contains("4096 frames ending in 234"), "{result:?}");
+    assert!(model.with_extension("ran").exists());
+}
+
+
+#[test]
+fn live_worker_error_after_a_committed_prefix_persists_warning_and_prefix() {
+    use crate::recording::{PcmSink, read_live_warning};
+    use crate::retention::{AudioFormat, RetentionPolicy, RetentionWindow};
+    use crate::vocabulary::Vocabulary;
+    use utterlane_audio_input::InputFormat;
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let executable = root.join(format!("synthetic{}", std::env::consts::EXE_SUFFIX));
+    assert!(Command::new("rustc")
+        .args(["--edition=2024", "-o"])
+        .arg(&executable)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recording/volatile_cli.rs"))
+        .status()
+        .unwrap()
+        .success());
+    let model = root.join("live-fail.gguf");
+    std::fs::write(&model, b"GGUF").unwrap();
+    let selection = EngineSelection {
+        executable,
+        model,
+        language: None,
+        resources: Default::default(),
+    };
+    let take = "dictation-live-fail";
+    let mut sink = PcmSink::new_with_live(root, take, selection.clone()).unwrap();
+    let monitor = sink.live_monitor().unwrap();
+    sink.accept(
+        InputFormat { channels: 1, sample_rate: 16_000 },
+        &vec![1200i16; 23 * 16_000],
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while monitor.snapshot().error.is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(monitor.snapshot().error.is_some(), "second live window must fail: {:?}", monitor.snapshot());
+    sink.finish().unwrap();
+    let warning = read_live_warning(root, take).unwrap().expect("live failure warning must persist");
+    assert!(warning.contains("Live recognition failed"), "{warning}");
+    assert!(warning.contains("without replaying saved audio"), "{warning}");
+
+    let policy = RetentionPolicy {
+        text: Some(RetentionWindow::OneHour),
+        audio: None,
+        audio_format: AudioFormat::Wav,
+        import_max_seconds: None,
+        import_max_mb: None,
+    };
+    let store = JobStore::open(root).unwrap();
+    let job = store.enqueue_streamed_take(take, &selection, policy).unwrap();
+    let result = store.run(&job.id, &Vocabulary::new(&[]).unwrap()).unwrap();
+    assert_eq!(result.raw, "live committed prefix");
+    assert_eq!(result.corrected, "live committed prefix");
+    let result_warning = result.recovery_warning.expect("prefix result must carry the warning");
+    assert!(result_warning.contains("Live recognition failed"), "{result_warning}");
+    assert_eq!(store.get(&job.id).unwrap().status, JobStatus::Completed);
+}

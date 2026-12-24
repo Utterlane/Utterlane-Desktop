@@ -401,7 +401,13 @@ impl Lease {
         let slot = &mut admitted.slot;
         let session = slot.as_mut().expect("a session was opened under the lock");
         if owns_frames && session.protocol < TIMED_WORD_PROTOCOL {
-            return Ok(None);
+            return Err(AsrError::Io(
+                "Decode a timed speech window",
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "resident speech worker does not support timed words",
+                ),
+            ));
         }
         let result = session.decode(input, pcm, language, cancel, observer, owned);
         match result {
@@ -1657,6 +1663,63 @@ mod tests {
             error.to_string().contains("timed word"),
             "unexpected malformed timing error: {error}"
         );
+    }
+
+    #[test]
+    fn background_gate_pauses_timed_negotiation_and_decode_until_live_finishes() {
+        let _resident = admission_tests::Resident::enabled();
+        let negotiation_root = tempfile::tempdir().unwrap();
+        let (engine, _) = timed_worker_engine(negotiation_root.path(), "progress");
+        use std::sync::atomic::AtomicBool;
+        let paused = Arc::new(AtomicBool::new(true));
+        let engine = engine.for_background(paused.clone(), true);
+        let gate = paused.clone();
+        let negotiation = thread::spawn(move || engine.supports_timed_words());
+        thread::sleep(Duration::from_millis(80));
+        assert!(!negotiation.is_finished(), "background negotiation must wait while live capture is active");
+        gate.store(false, Ordering::Release);
+        assert!(negotiation.join().unwrap().unwrap());
+
+        let root = tempfile::tempdir().unwrap();
+        let (engine, model) = timed_worker_engine(root.path(), "progress");
+        let marker = PathBuf::from(format!("{}.continue", model.display()));
+        let paused = Arc::new(AtomicBool::new(true));
+        let engine = engine.for_background(paused.clone(), true);
+        let gate = paused.clone();
+        let marker_for_worker = marker.clone();
+        let samples: Vec<i16> = (0..320).map(|frame| (frame * 17) as i16).collect();
+        let worker = thread::spawn(move || {
+            engine.transcribe_timed_pcm16_with_events(&samples, 16_000, 1, &|event| {
+                if event
+                    == DecodeEvent::Progress(DecodeProgress {
+                        completed: 1,
+                        total: 4,
+                    })
+                {
+                    std::fs::write(&marker_for_worker, b"continue").unwrap();
+                }
+            })
+        });
+        thread::sleep(Duration::from_millis(120));
+        assert!(!marker.exists(), "background timed decode started while paused");
+        assert!(!worker.is_finished());
+        gate.store(false, Ordering::Release);
+        let words = worker.join().unwrap().unwrap().unwrap();
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].text, "hello");
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn older_protocol_timed_call_is_an_explicit_error_not_ok_none() {
+        let _resident = admission_tests::Resident::enabled();
+        let root = tempfile::tempdir().unwrap();
+        let (engine, _model) = timed_worker_engine(root.path(), "oldprotocol");
+        assert!(!engine.supports_timed_words().unwrap());
+        let error = engine
+            .transcribe_timed_pcm16(&[1; 160], 16_000, 1)
+            .expect_err("older resident protocol must not silently return None for a timed window");
+        assert!(error.to_string().contains("does not support timed words"), "{error}");
     }
 
     #[test]

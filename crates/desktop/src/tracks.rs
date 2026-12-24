@@ -43,6 +43,9 @@ pub struct TrackRoute {
 pub struct TrackReceipt {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub one_speaker: bool,
+    /// True when this capture ran the live streaming transcription session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub streamed_live: bool,
     version: u8,
     pub take_id: String,
     pub started_unix_ms: u64,
@@ -480,7 +483,7 @@ impl Prepared {
         language: Option<&str>,
         retention: Option<RetentionPolicy>,
     ) -> io::Result<Self> {
-        Self::new_with_capture_choices(root, id, sources, language, retention, false)
+        Self::new_with_capture_choices(root, id, sources, language, retention, false, false)
     }
 
     fn new_with_capture_choices(
@@ -490,6 +493,7 @@ impl Prepared {
         language: Option<&str>,
         retention: Option<RetentionPolicy>,
         one_speaker: bool,
+        streamed_live: bool,
     ) -> io::Result<Self> {
         let dir = group_dir(root, id)?;
         if !(1..=MAX_ROUTES).contains(&sources.len()) {
@@ -499,6 +503,7 @@ impl Prepared {
         let epoch = Instant::now();
         let receipt = TrackReceipt {
             one_speaker,
+            streamed_live,
             version: if retention.is_some() { 2 } else { 1 },
             take_id: id.to_owned(),
             started_unix_ms: wall
@@ -805,7 +810,15 @@ impl MultiTrackTake {
         speakers: Option<crate::live_speakers::CaptureSpeakers>,
         behavior: CaptureBehavior,
     ) -> io::Result<Self> {
-        let group = Prepared::new_with_capture_choices(root, id, &sources, language, Some(retention), behavior.one_speaker)?;
+        let group = Prepared::new_with_capture_choices(
+            root,
+            id,
+            &sources,
+            language,
+            Some(retention),
+            behavior.one_speaker,
+            selection.is_some(),
+        )?;
         let speakers = if behavior.one_speaker { None } else { speakers };
         Self::open_group(
             root,

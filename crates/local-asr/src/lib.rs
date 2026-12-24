@@ -646,6 +646,7 @@ impl CrispAsr {
 
     /// Ask the installed worker for its negotiated capability before sending any live audio. Call only off the capture path; a cold worker may load the model here.
     pub fn supports_timed_words(&self) -> Result<bool, AsrError> {
+        self.wait_for_background()?;
         if let Some(resident) = &self.resident {
             let model_file = open_gguf(&self.model)?;
             return resident.supports_timed_words(&self.model, &model_file, &self.cancellation, self.threads);
@@ -743,6 +744,7 @@ impl CrispAsr {
         channels: u16,
         observer: Option<DecodeObserver<'_>>,
     ) -> Result<Option<Vec<TimedWord>>, AsrError> {
+        self.wait_for_background()?;
         if let Some(resident) = &self.resident {
             let header = pcm_header(samples.len(), sample_rate, channels)?;
             let frames = samples.len() / usize::from(channels);

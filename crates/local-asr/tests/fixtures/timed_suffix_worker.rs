@@ -25,6 +25,7 @@ fn main() {
     let legacy = behavior.ends_with(b"legacy");
     let drop_timing = behavior.ends_with(b"droptiming");
     let badtiming = behavior.ends_with(b"badtiming");
+    let old_protocol = behavior.ends_with(b"oldprotocol");
     if behavior.ends_with(b"warmupfail") {
         writeln!(io::stdout().lock(), "ERROR").expect("write warm-up readiness failure");
         io::stdout().lock().flush().expect("flush warm-up readiness failure");
@@ -34,7 +35,7 @@ fn main() {
     let received = PathBuf::from(format!("{}.pcm", model.display()));
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
-    writeln!(output, "READY {}", if legacy { 6 } else { 7 }).expect("write handshake");
+    writeln!(output, "READY {}", if old_protocol { 3 } else if legacy { 6 } else { 7 }).expect("write handshake");
     output.flush().expect("flush handshake");
     let mut calls = 0_u32;
     loop {
