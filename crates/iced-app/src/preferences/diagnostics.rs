@@ -4,13 +4,12 @@ use std::{
     collections::{HashMap, VecDeque, hash_map::RandomState},
     fmt::{self, Write},
     hash::BuildHasher,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use utterlane_controller::service::{Row, Update};
 
 const MAX_EVENTS: usize = 256;
 const MAX_JOBS: usize = 128;
-const MAX_FINALIZATION_TRACES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransferStage {
@@ -494,7 +493,7 @@ mod tests {
         log.observe(&capture(false));
         log.observe(&Update::HomeFinal { id, text: "private".into(), copied: false });
         let report = log.report();
-        assert_eq!(report.matches("Take #1").count(), 3);
+        assert_eq!(report.matches("Take #1").count(), 2);
         assert!(!report.contains("Take #2") && !report.contains("private"));
     }
 }

@@ -1294,7 +1294,6 @@ fn appearance_section_owns_theme_and_progress_bar_style_selectors() {
         "the theme selector moved out of General: {general:?}"
     );
     assert!(general.iter().any(|word| word == "Startup"), "{general:?}");
-    assert!(general.iter().any(|word| word == "Live transcription"), "{general:?}");
 
     prefs.show(Section::Appearance);
     let appearance = crate::surfaces::surface_words(

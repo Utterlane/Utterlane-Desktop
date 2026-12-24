@@ -2512,7 +2512,7 @@ impl App {
     }
 
     /// The newest stopped take that is still finalizing. Both the workspace and the HUD read the
-    /// same projection so their percentage and remaining time cannot disagree.
+    /// same measured-progress projection; there is no remaining-time estimate.
     pub(crate) fn finishing_progress(&self) -> Option<hud::FinishingDisplay> {
         self.finishing_progress_at(std::time::Instant::now())
     }

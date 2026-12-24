@@ -97,9 +97,9 @@ impl fmt::Display for ResourceCount {
 impl Preferences {
     pub(super) fn advanced(&self) -> Element<'_, Message> {
         card(
-            "Live transcription",
+            "Streaming recognition",
             column![hint(
-                "Standard streaming follows Utterlane Mobile's bounded-window pipeline: one decode per window, centered pause cuts and shared seam reconciliation. No advanced live switch is required."
+                "Recognition follows Utterlane Mobile's bounded-window pipeline: one decode per window, centered pause cuts and shared seam reconciliation. There is no live-mode switch."
             )],
         )
     }
