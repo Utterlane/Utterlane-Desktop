@@ -341,6 +341,7 @@ mod tests {
 
     #[test]
     fn prepare_negotiates_timed_words_and_timed_none_is_an_error() {
+        let _resident = local_asr::ResidentTestGuard::enabled();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let executable = volatile_cli(root);
@@ -387,6 +388,7 @@ mod tests {
 
     #[test]
     fn timed_backend_error_does_not_fall_back_to_a_plain_redecode() {
+        let _resident = local_asr::ResidentTestGuard::enabled();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let executable = volatile_cli(root);
@@ -424,6 +426,7 @@ mod tests {
 
     #[test]
     fn untimed_route_sends_only_the_owned_window_slice() {
+        let _resident = local_asr::ResidentTestGuard::enabled();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let executable = volatile_cli(root);

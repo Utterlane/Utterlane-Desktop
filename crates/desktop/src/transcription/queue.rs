@@ -116,6 +116,15 @@ impl CallQueue {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn waiting_len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .waiting
+            .len()
+    }
+
     /// Run `call` while owning the sole model turn. A waiting live call wins at
     /// the next reply boundary; a stopped live call is demoted without losing
     /// its original arrival position in the waiting order. A cancelled waiter

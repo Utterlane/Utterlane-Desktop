@@ -223,6 +223,36 @@ pub struct CrispAsr {
     resident: Option<resident::Lease>,
 }
 
+/// Serialize every test in this process that enables or shuts down the global
+/// resident session. Shutdown runs while the same lock is held, so a test
+/// cannot tear down another test's worker.
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub struct ResidentTestGuard {
+    _serial: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+impl ResidentTestGuard {
+    pub fn enabled() -> Self {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = Self {
+            _serial: SERIAL
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        };
+        resident::enable();
+        guard
+    }
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+impl Drop for ResidentTestGuard {
+    fn drop(&mut self) {
+        resident::shutdown();
+    }
+}
+
 static LIVE_CLI: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -923,7 +953,6 @@ impl CrispAsr {
         dll: impl Into<PathBuf>,
         backend: impl Into<String>,
     ) -> Self {
-        resident::enable();
         let backend = backend.into();
         Self {
             cancellation: Cancellation::default(),
@@ -936,7 +965,11 @@ impl CrispAsr {
             processors: None,
             live: false,
             progress_supported: false,
-            resident: Some(resident::Lease::fixture_lease(worker.into(), dll.into(), backend)),
+            resident: Some(resident::Lease::fixture_lease(
+                worker.into(),
+                dll.into(),
+                backend,
+            )),
         }
     }
 

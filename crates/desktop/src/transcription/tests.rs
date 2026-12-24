@@ -643,10 +643,23 @@ fn legacy_error_and_malformed_timing_never_trigger_a_full_replay() {
     }
 }
 
+fn wait_for_waiters(queue: &CallQueue, expected: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while queue.waiting_len() < expected {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected {expected} queued waiters, saw {}",
+            queue.waiting_len()
+        );
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn call_queue_prefers_a_waiting_live_call_at_the_next_boundary() {
     let queue = Arc::new(CallQueue::new());
     let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let (owner_entered_tx, owner_entered_rx) = mpsc::channel();
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_file_tx, release_file_rx) = mpsc::channel::<()>();
     let (release_live_tx, release_live_rx) = mpsc::channel::<()>();
@@ -656,12 +669,13 @@ fn call_queue_prefers_a_waiting_live_call_at_the_next_boundary() {
         std::thread::spawn(move || {
             queue.with_turn(None, None, || {
                 events.lock().unwrap().push("file window");
+                owner_entered_tx.send(()).unwrap();
                 release_file_rx.recv().unwrap();
                 events.lock().unwrap().push("file window done");
             });
         });
     }
-    std::thread::sleep(std::time::Duration::from_millis(30));
+    owner_entered_rx.recv().unwrap();
     let file_eof = {
         let queue = Arc::clone(&queue);
         let events = Arc::clone(&events);
@@ -671,6 +685,7 @@ fn call_queue_prefers_a_waiting_live_call_at_the_next_boundary() {
             });
         })
     };
+    wait_for_waiters(&queue, 1);
     let live = {
         let queue = Arc::clone(&queue);
         let events = Arc::clone(&events);
@@ -686,7 +701,7 @@ fn call_queue_prefers_a_waiting_live_call_at_the_next_boundary() {
             });
         })
     };
-    std::thread::sleep(std::time::Duration::from_millis(30));
+    wait_for_waiters(&queue, 2);
     release_file_tx.send(()).unwrap();
     entered_rx.recv().unwrap();
     release_live_tx.send(()).unwrap();
@@ -726,21 +741,21 @@ fn call_queue_demotes_a_stopped_waiting_call_without_losing_its_place() {
             queue.with_turn(None, None, || events.lock().unwrap().push("first file"));
         }));
     }
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    wait_for_waiters(&queue, 1);
     {
         let (queue, events, old_mic) = (Arc::clone(&queue), Arc::clone(&events), old_mic.clone());
         threads.push(std::thread::spawn(move || {
             queue.with_turn(Some(&old_mic), None, || events.lock().unwrap().push("old mic EOF"));
         }));
     }
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    wait_for_waiters(&queue, 2);
     {
         let (queue, events) = (Arc::clone(&queue), Arc::clone(&events));
         threads.push(std::thread::spawn(move || {
             queue.with_turn(None, None, || events.lock().unwrap().push("second file"));
         }));
     }
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    wait_for_waiters(&queue, 3);
     old_mic.stop();
     {
         let (queue, events, current) = (Arc::clone(&queue), Arc::clone(&events), current.clone());
@@ -748,7 +763,7 @@ fn call_queue_demotes_a_stopped_waiting_call_without_losing_its_place() {
             queue.with_turn(Some(&current), None, || events.lock().unwrap().push("new mic"));
         }));
     }
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    wait_for_waiters(&queue, 4);
     release_owner_tx.send(()).unwrap();
     for thread in threads {
         thread.join().unwrap();
@@ -828,7 +843,7 @@ fn call_queue_cancelled_waiter_unblocks_while_owner_holds_turn() {
             cancelled_tx.send(()).unwrap();
         });
     }
-    std::thread::sleep(std::time::Duration::from_millis(30));
+    wait_for_waiters(&queue, 1);
     cancel.cancel();
     cancelled_rx
         .recv_timeout(std::time::Duration::from_secs(1))
