@@ -24,6 +24,7 @@ fn main() {
     let fail = behavior.ends_with(b"fail");
     let legacy = behavior.ends_with(b"legacy");
     let drop_timing = behavior.ends_with(b"droptiming");
+    let badtiming = behavior.ends_with(b"badtiming");
     if behavior.ends_with(b"warmupfail") {
         writeln!(io::stdout().lock(), "ERROR").expect("write warm-up readiness failure");
         io::stdout().lock().flush().expect("flush warm-up readiness failure");
@@ -129,7 +130,11 @@ fn main() {
             }
             writeln!(output, "PROGRESS 2 4").expect("write second progress");
             output.flush().expect("flush second progress");
-            let words = "0:160 5\nhello";
+            let words = if badtiming {
+                "0 5\nhello0 5\nhello"
+            } else {
+                "0:160 5\nhello"
+            };
             writeln!(output, "TEXT {}", words.len()).expect("write word header");
             output.write_all(words.as_bytes()).expect("write words");
             output.flush().expect("flush words");

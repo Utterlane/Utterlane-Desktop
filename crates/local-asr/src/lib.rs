@@ -755,7 +755,12 @@ impl CrispAsr {
                 &self.model, &selected_model, &mut Input::Pcm { header, samples }, self.language.as_deref(),
                 &self.cancellation, observer, false, self.threads, Some(0..frames as u32),
             )?;
-            return Ok(result.and_then(|text| parse_timed_words(&text, frames as u32).ok()));
+            let Some(text) = result else {
+                return Ok(None);
+            };
+            return parse_timed_words(&text, frames as u32)
+                .map(Some)
+                .map_err(|error| AsrError::Io("Parse timed speech words", error));
         }
         Ok(None)
     }
