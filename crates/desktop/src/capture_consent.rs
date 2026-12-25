@@ -90,6 +90,7 @@ pub(crate) struct CaptureConsent {
     pub(crate) policy: RetentionPolicy,
     pub(crate) language: Option<String>,
     pub(crate) one_speaker: bool,
+    pub(crate) streamed_live: bool,
 }
 
 pub(crate) fn snapshot(
@@ -135,7 +136,12 @@ pub(crate) fn snapshot(
     match (evidence.version, evidence.retention) {
         (1, None) if !versioned_id(group) => Ok(None),
         (2, Some(policy)) if group == take_id && versioned_id(group) => {
-            Ok(Some(CaptureConsent { policy, language: receipt.language, one_speaker: receipt.one_speaker }))
+            Ok(Some(CaptureConsent {
+                policy,
+                language: receipt.language,
+                one_speaker: receipt.one_speaker,
+                streamed_live: receipt.streamed_live,
+            }))
         }
         _ => Err(damaged()),
     }

@@ -48,11 +48,7 @@ use utterlane_desktop::{
     transcription::{self, EngineSelection, Job, JobSource, JobStatus, JobStore, SessionAudio, SpeakerIntent},
     vocabulary::Vocabulary,
 };
-use utterlane_desktop::finalization::LiveSpeechContext;
-#[cfg(any(test, feature = "workspace-ui"))]
-use utterlane_desktop::finalization::{
-    FinishingPlan, SPEAKER_AUDIO_PER_WALL_SEED, SpeechPassEvent, StagePlan,
-};
+use utterlane_desktop::rate::SPEAKER_AUDIO_PER_WALL_SEED;
 
 #[cfg(any(test, feature = "workspace-ui"))]
 use retention::RecoveryStatus as ManagedStatus;
@@ -113,8 +109,6 @@ pub enum Request {
     #[cfg(test)]
     FixtureLiveSinkRoute(Sender<()>, Receiver<()>, String),
     #[cfg(test)]
-    FixtureLiveJoinModes(Sender<Option<(utterlane_desktop::settings::LiveJoinMode, utterlane_desktop::settings::LiveJoinMode)>>),
-    #[cfg(test)]
     FixtureSinkAudio(usize, i16),
     #[cfg(test)]
     FixtureSinkWords(u64, Vec<(u64, u64, String)>),
@@ -128,6 +122,8 @@ pub enum Request {
     FixtureLabelTask(LabelFixture),
     #[cfg(test)]
     FixtureSpeakerFactory(Arc<dyn utterlane_desktop::live_speakers::backend::Factory>),
+    #[cfg(test)]
+    FixtureSpeakerUnavailable,
     #[cfg(test)]
     FixtureTimedLabel(String, transcription::JobResult),
     #[cfg(test)]
@@ -345,13 +341,7 @@ pub enum Update {
     #[cfg(any(test, feature = "workspace-ui"))]
     HudSpeakerCaption(Option<String>),
     #[cfg(any(test, feature = "workspace-ui"))]
-    HudFinishing { id: String, caption: String, plan: Option<FinishingPlan>, at: std::time::Instant },
-    #[cfg(any(test, feature = "workspace-ui"))]
     HudProgress { id: String, progress: local_asr::DecodeProgress, at: std::time::Instant },
-    #[cfg(any(test, feature = "workspace-ui"))]
-    HudLiveDrain { id: String, progress: local_asr::DecodeProgress, at: std::time::Instant },
-    #[cfg(any(test, feature = "workspace-ui"))]
-    HudSpeechPass { id: String, event: SpeechPassEvent, at: std::time::Instant },
     #[cfg(any(test, feature = "workspace-ui"))]
     HudSpeakerStarted(String, std::time::Instant),
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -894,6 +884,8 @@ pub(crate) fn run_with_platform(
         active_speaker_notice: None,
         #[cfg(test)]
         speaker_factory: None,
+        #[cfg(test)]
+        speaker_unavailable: false,
         #[cfg(any(test, feature = "workspace-ui"))]
         live_speaker_reports: BTreeMap::new(),
         #[cfg(any(test, feature = "workspace-ui"))]
@@ -930,7 +922,6 @@ pub(crate) fn run_with_platform(
         fixture_routes: VecDeque::new(),
         finalizer: Some(stop_tx),
         finalizing: 0,
-        saved_audio_drains: BTreeMap::new(),
         device_release_failed: false,
         takes: BTreeMap::new(),
         recovery: RecoveryList::default(),
@@ -969,7 +960,7 @@ pub(crate) fn run_with_platform(
         running: BTreeMap::new(),
         import_runs: BTreeMap::new(),
         session_speaker_labels: BTreeMap::new(),
-        live_jobs: BTreeMap::new(),
+        live_jobs: BTreeSet::new(),
         background_paused: Arc::new(AtomicBool::new(false)),
         failures: BTreeMap::new(),
         helpers: vec![],
@@ -1023,9 +1014,6 @@ pub(crate) fn run_with_platform(
             stopping_speakers.push(live);
         }
     }
-    for drain in service.saved_audio_drains.values() {
-        drain.monitor.cancel_saved_audio_drain();
-    }
     service.notice("Closing: releasing microphone and waiting for active local work.");
     service.delivery = TakeDelivery::default();
     if let Err(e) = service.stop(false) {
@@ -1040,10 +1028,6 @@ pub(crate) fn run_with_platform(
     local_asr::resident::shutdown();
     drop(service.finalizer.take());
     let _ = finalizer.join();
-    // Both kinds of Stop completion can schedule archive publication. Receive them before joining publication workers.
-    for drain in std::mem::take(&mut service.saved_audio_drains).into_values() {
-        let _ = drain.worker.join();
-    }
     service.worker_completions();
     for (id, worker) in std::mem::take(&mut service.running) {
         let cancelled = service.import_runs.remove(&id).is_some_and(|run| run.cancelled());
@@ -1162,30 +1146,6 @@ impl LiveSpeakerTrack {
         });
         self.active = Some(self.sessions.len() - 1);
         self.notice = Some(notice);
-    }
-
-    #[cfg(any(test, feature = "workspace-ui"))]
-    fn finishing_progress(&self, total_ms: u64) -> Option<(f64, f64, f64)> {
-        let mut total = 0.0;
-        let mut completed = 0.0;
-        let mut rate = SPEAKER_AUDIO_PER_WALL_SEED;
-        for session in &self.sessions {
-            if session.result.unavailable() || session.result.word_labels_unavailable() {
-                continue;
-            }
-            let end_ms = session.end_ms.unwrap_or(total_ms);
-            let expected = end_ms.saturating_sub(session.origin_ms) as f64 / 1000.0;
-            if expected <= 0.0 {
-                continue;
-            }
-            let progress = session.result.progress();
-            total += expected;
-            completed += (progress.processed_frames as f64 / 16_000.0).min(expected);
-            if progress.audio_per_wall.is_finite() && progress.audio_per_wall > 0.0 {
-                rate = progress.audio_per_wall;
-            }
-        }
-        (total > 0.0).then_some((total, completed, rate))
     }
 
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -1412,6 +1372,8 @@ struct Service {
     active_speaker_notice: Option<(String, String)>,
     #[cfg(test)]
     speaker_factory: Option<Arc<dyn utterlane_desktop::live_speakers::backend::Factory>>,
+    #[cfg(test)]
+    speaker_unavailable: bool,
     /// Last live speaker counters reported to the UI, to avoid resending unchanged ticks.
     #[cfg(any(test, feature = "workspace-ui"))]
     live_speaker_reports: BTreeMap<String, (u64, u64, u64, bool)>,
@@ -1434,7 +1396,6 @@ struct Service {
     fixture_routes: VecDeque<Capture>,
     finalizer: Option<Sender<StopWork>>,
     finalizing: usize,
-    saved_audio_drains: BTreeMap<String, SavedAudioDrain>,
     device_release_failed: bool,
     takes: BTreeMap<String, Take>,
     recovery: RecoveryList,
@@ -1476,7 +1437,7 @@ struct Service {
     import_runs: BTreeMap<String, transcription::ImportAttempt>,
     /// Session-only import labels live only in controller memory; retention off never writes labels to disk.
     session_speaker_labels: BTreeMap<String, Vec<local_asr::SpeakerSegment>>,
-    live_jobs: BTreeMap<String, LiveSpeechContext>,
+    live_jobs: BTreeSet<String>,
     background_paused: Arc<AtomicBool>,
     failures: BTreeMap<String, String>,
     helpers: Vec<JoinHandle<()>>,
@@ -1530,25 +1491,17 @@ struct StopWork {
     discard: bool,
 }
 
-struct SavedAudioDrain {
-    monitor: utterlane_desktop::live::LiveMonitor,
-    #[cfg(any(test, feature = "workspace-ui"))]
-    reported_frames: u64,
-    worker: thread::JoinHandle<()>,
-}
-
 struct Stopped {
     archives: Vec<retention::compressed::PendingTrack>,
     archive_ready: bool,
     id: String,
-    live_coverage: Option<utterlane_desktop::live::StoppedLiveCoverage>,
-    live_speech: LiveSpeechContext,
     seal: Option<(ReleaseKey, Vec<recording::tracks::TrackOutcome>)>,
     finishing_caption: Option<String>,
     preferences: Option<capture_preferences::TakeSnapshot>,
     primary_ready: bool,
     takes: Vec<Take>,
     notices: Vec<String>,
+    live_warning: Option<String>,
     discarded: bool,
 }
 
@@ -1559,9 +1512,10 @@ impl StopWork {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.finish(root)));
         let done = result.unwrap_or_else(|_| Stopped {
             id, discarded,
-            live_coverage: None, live_speech: LiveSpeechContext::default(), seal: None, finishing_caption: None, preferences: None,
+            seal: None, finishing_caption: None, preferences: None,
             archives: Vec::new(), archive_ready: false, primary_ready: false, takes: vec![],
             notices: vec!["Capture finalization failed. Review the private journals on relaunch.".into()],
+            live_warning: None,
         });
         let _ = tx.send(WorkerCompletion::Stopped(done));
     }
@@ -1571,14 +1525,13 @@ impl StopWork {
             archives: Vec::new(),
             archive_ready: false,
             id: self.id,
-            live_coverage: None,
-            live_speech: LiveSpeechContext::default(),
             seal: None,
             finishing_caption: None,
             preferences: self.preferences,
             primary_ready: false,
             takes: vec![],
             notices: vec![],
+            live_warning: None,
             discarded: self.discard,
         };
         let outcomes = match self.capture {
@@ -1591,20 +1544,23 @@ impl StopWork {
                 }
                 let monitor = handle.primary().and_then(|take| take.live_monitor());
                 let outcomes = handle.stop();
-                let requested_full_decode = done.preferences.as_ref().is_some_and(|preferences| !preferences.may_reuse_live());
-                done.live_speech = monitor.as_ref().map_or_else(
-                    || LiveSpeechContext { requested_full_decode, ..Default::default() },
-                    |monitor| monitor.speech_context(requested_full_decode),
-                );
+                let take_id = done.id.clone();
+                done.live_warning = match recording::read_live_warning(&root, &take_id) {
+                    Ok(Some(warning)) => Some(warning),
+                    Ok(None) => monitor.as_ref().and_then(|monitor| monitor.warning()),
+                    Err(error) => {
+                        done.notices.push(format!(
+                            "Could not read the persisted live recognition warning for {take_id}: {error}"
+                        ));
+                        monitor.as_ref().and_then(|monitor| monitor.warning())
+                    }
+                };
                 if let Some(snapshot) = monitor.as_ref().map(|monitor| monitor.snapshot())
                     && let Some(segment) = snapshot.latest
                     && snapshot.tentative.as_ref().is_none_or(|draft| draft.end_frame <= segment.end_frame)
                 {
                     done.finishing_caption = Some(segment.text);
                 }
-                done.live_coverage = done.preferences.as_ref().and_then(|preferences| {
-                    preferences.live_coverage(root, &done.id, monitor.as_ref(), &outcomes)
-                });
                 outcomes
             }
             Capture::Lecture(handle) => {
@@ -1636,6 +1592,16 @@ impl StopWork {
                 } else if fixture.route_statuses.is_some() && let Ok(take) = recording::inspect(root, &done.id) {
                     done.takes.push(take);
                 }
+                let take_id = done.id.clone();
+                done.live_warning = match recording::read_live_warning(&root, &take_id) {
+                    Ok(warning) => warning,
+                    Err(error) => {
+                        done.notices.push(format!(
+                            "Could not read the persisted live recognition warning for {take_id}: {error}"
+                        ));
+                        None
+                    }
+                };
                 return done;
             }
         };
@@ -1829,105 +1795,6 @@ impl Capture {
         }
     }
 
-    /// Freeze the stages that this take will still run after Stop. Live speech and live speakers
-    /// overlap; final passes are serial. A disabled final pass is represented by `None`, so it
-    /// cannot inflate the work weight and then cause a late jump.
-    #[cfg(any(test, feature = "workspace-ui"))]
-    fn finishing_plan(
-        &self,
-        preferences: &capture_preferences::TakeSnapshot,
-        request: Option<&SpeakerRequest>,
-    ) -> Option<FinishingPlan> {
-        let monitor = self.live_monitor()?;
-        let status = monitor.snapshot();
-        let sample_rate = status.sample_rate;
-        if sample_rate == 0 || status.captured_frames == 0 {
-            return None;
-        }
-        let total_frames = status.captured_frames;
-        let total_seconds = total_frames as f64 / f64::from(sample_rate);
-        let total_ms = total_frames.saturating_mul(1000) / u64::from(sample_rate);
-        let asr_rate = monitor.speech_context(!preferences.may_reuse_live()).measured_audio_per_wall?;
-        // Skipped frames are finished live work (the final pass owns them), not
-        // pending live ASR. Only the unprocessed/pending frames remain in the
-        // overlapping live stage; the serial final stage covers every frame the
-        // reuse proof does not safely account for.
-        let live_completed = total_frames
-            .saturating_sub(status.pending_frames.min(total_frames));
-        let live_asr = StagePlan::from_frames(
-            total_frames,
-            live_completed,
-            sample_rate,
-            asr_rate,
-        );
-
-        let (live_speakers, final_speakers) = match request {
-            Some(SpeakerRequest::Segmented { track }) => {
-                // Switched takes label only bounded session intervals and never replay the
-                // whole take retroactively; count each session's actual audio span.
-                let live_speakers = track
-                    .finishing_progress(total_ms)
-                    .map(|(total, completed, rate)| StagePlan::from_seconds(total, completed, rate));
-                (live_speakers, None)
-            }
-            _ => {
-                let speaker = request.and_then(SpeakerRequest::current_live);
-                let live_speaker = speaker
-                    .filter(|live| !live.unavailable())
-                    .map(LiveSpeakerResult::progress);
-                let live_can_own = preferences.may_reuse_live()
-                    && speaker.is_some_and(|live| !live.unavailable() && !live.word_labels_unavailable());
-                let live_speakers = live_speaker.map(|progress| {
-                    StagePlan::from_seconds(
-                        total_seconds,
-                        progress.processed_frames as f64 / 16_000.0,
-                        progress.audio_per_wall,
-                    )
-                });
-                let final_speakers = (preferences.speaker_labels
-                    && preferences.keep_transcript
-                    && speaker.is_some())
-                .then(|| {
-                    let seconds = if live_can_own {
-                        // Only the adaptive schedule's skipped audio needs a later pass; a held label is
-                        // final enough and must not be counted as new work.
-                        live_speaker.map_or(0.0, |progress| progress.skipped_frames as f64 / 16_000.0)
-                    } else {
-                        // No live ownership: the verified timing replay labels the whole source.
-                        total_seconds
-                    };
-                    StagePlan::from_seconds(
-                        seconds,
-                        0.0,
-                        live_speaker.map_or(SPEAKER_AUDIO_PER_WALL_SEED, |progress| progress.audio_per_wall),
-                    )
-                }).filter(StagePlan::enabled);
-                (live_speakers, final_speakers)
-            }
-        };
-
-        // The final decoder still processes the uncovered tail. A forced full decode processes
-        // the whole source. When live coverage is complete and reuse is allowed, no final ASR
-        // stage exists.
-        let reusable = monitor
-            .finishing_estimate(preferences.may_reuse_live())
-            .map_or(0, |estimate| estimate.work.completed.min(total_frames));
-        let final_asr_frames = if preferences.may_reuse_live() {
-            total_frames.saturating_sub(reusable)
-        } else {
-            total_frames
-        };
-        let final_asr = (final_asr_frames > 0).then(|| {
-            StagePlan::from_frames(final_asr_frames, 0, sample_rate, asr_rate)
-        });
-
-        Some(
-            FinishingPlan::new(sample_rate, live_asr)
-                .with_live_speakers(live_speakers)
-                .with_final_asr(final_asr)
-                .with_final_speakers(final_speakers),
-        )
-    }
     fn caption(&self) -> Option<(String, String)> {
         match self {
             #[cfg(test)]
@@ -2181,7 +2048,7 @@ impl Service {
         let reason = if self.capture.is_some() || self.releasing_input || self.stop_tail.is_some() {
             Some(Recording)
         } else if self.finalizing != 0
-            || !self.saved_audio_drains.is_empty()
+            || !self.live_jobs.is_empty()
             || !self.archiving.is_empty()
             || !self.releasing.is_empty()
             || !self.release_keys.is_empty()
@@ -2488,6 +2355,10 @@ impl Service {
         model: PathBuf,
     ) -> Option<(CaptureSpeakers, LiveSpeakerResult)> {
         #[cfg(test)]
+        if self.speaker_unavailable {
+            return None;
+        }
+        #[cfg(test)]
         if let Some(factory) = self.speaker_factory.clone() {
             return CaptureSpeakers::start_segment_with_factory(
                 take_id,
@@ -2680,6 +2551,15 @@ impl Service {
         }
         let job = &self.catalog[id];
         if job.status == JobStatus::Completed {
+            if let SpeakerIntent::Automatic(_) = &intent
+                && store.import_relabel_parent(id)?.is_none()
+            {
+                self.notice(format!(
+                    "Optional speaker labels unavailable for {id}: automatic live speaker labeling had no timed evidence. Plain transcription is independent."
+                ));
+                self.finish_speaker_request(id)?;
+                return Ok(());
+            }
             if store.result(id)?.is_some() && self.speakers_running.insert(id.to_owned())
                 && let Some(request) = SpeakerRequest::from_intent(intent)
             {
@@ -2981,16 +2861,6 @@ impl Service {
                 WorkerCompletion::ImportMeeting { id, result, retry, still_enabled } => match result {
                     Ok(labels) => {
                         self.speakers_running.remove(&id);
-                        if let Some(raw) = labels.fresh_raw {
-                            let corrected = Vocabulary::new(&self.settings.vocabulary)
-                                .map(|vocabulary| vocabulary.apply(&raw))
-                                .unwrap_or(raw);
-                            if self.immediate.contains_key(&id) {
-                                self.immediate.insert(id.clone(), corrected.clone());
-                            }
-                            #[cfg(any(test, feature = "workspace-ui"))]
-                            self.send(Update::ImportTranscript { id: id.clone(), text: corrected });
-                        }
                         if !labels.segments.is_empty() {
                             let speaker_segments = labels.segments;
                             let segments = speaker_segments.iter()
@@ -3140,7 +3010,7 @@ impl Service {
                         }
                     })
                     .chain(self.managed.iter()
-                        .filter(|(id, s)| !self.live_jobs.contains_key(*id) && !s.completed && !s.audio_tracks.is_empty())
+                        .filter(|(id, s)| !self.live_jobs.contains(*id) && !s.completed && !s.audio_tracks.is_empty())
                         .map(|(id, _)| Entry {
                             id: id.clone(),
                             title: format!("Live recording · {id}"),
@@ -3859,26 +3729,15 @@ impl Service {
         if discard || !transcribe {
             self.delivery.finish_stream(&format!("take-{id}"), None);
         }
-        let drain = handle.live_monitor().and_then(|monitor| {
-            if !discard && preferences.as_ref().is_some_and(|prefs| prefs.may_reuse_live()) {
-                monitor.follows_saved_audio().then_some(monitor)
-            } else {
-                monitor.cancel_saved_audio_drain();
-                None
-            }
-        });
         #[cfg(any(test, feature = "workspace-ui"))]
-        if let Some(prefs) = preferences.as_ref().filter(|prefs| !id.is_empty() && prefs.selection.is_some()) {
+        if preferences.as_ref().is_some_and(|prefs| !id.is_empty() && prefs.selection.is_some()) {
             let job = format!("take-{id}");
-            let speaker = self.job_speakers.get(&job);
             let caption = handle.caption().map(|(caption, _)| caption).unwrap_or_default();
-            let plan = handle.finishing_plan(prefs, speaker);
-            let at = Instant::now();
             self.finishing_hud.insert(job.clone());
-            self.send(Update::HudFinishing { id: job, caption, plan, at });
+            self.send(Update::HudCaption { id: job, caption });
         }
         self.capture_ready = false;
-        // Paint the estimate before native teardown can block. Start stays disabled until the input closes.
+        // Paint the finalizing state before native teardown can block. Start stays disabled until the input closes.
         self.send(Update::Capture {
             can_edit_notes: false,
             mode: self.mode.clone(),
@@ -3921,20 +3780,8 @@ impl Service {
             self.start_cue_requested = None;
         }
         publish_meter(&mut self.meter, RecordingAwareness::default(), &self.ui);
-        let warning = match &handle {
-            Capture::Durable(t) => t.primary().and_then(|p| p.live_monitor()).and_then(|m| {
-                let snapshot = m.snapshot();
-                (snapshot.skipped_frames > 0 || snapshot.error.is_some()).then(|| {
-                    format!(
-                        "{}. Final transcription uses saved audio.",
-                        live_view(&snapshot).1
-                    )
-                })
-            }),
-            _ => None,
-        };
         self.delivery
-            .caption((String::new(), warning.unwrap_or_default()), &self.ui);
+            .caption((String::new(), String::new()), &self.ui);
         if discard {
             let job = format!("take-{id}");
             #[cfg(any(test, feature = "workspace-ui"))]
@@ -3944,26 +3791,7 @@ impl Service {
         }
         let job = format!("take-{id}");
         let work = StopWork { capture: handle, key, id, preferences, stopped_at: history::now(), discard };
-        let accepted = if let Some(monitor) = drain {
-            // A long saved-audio backlog must not delay sealing unrelated takes or an explicit discard.
-            // Capture admission already bounds the number of these workers.
-            let root = self.root().to_owned();
-            let tx = self.completed_tx.clone();
-            match thread::Builder::new().name("utterlane-live-drain".into()).spawn(move || work.complete(&root, &tx)) {
-                Ok(worker) => {
-                    self.saved_audio_drains.insert(job.clone(), SavedAudioDrain {
-                        monitor,
-                        #[cfg(any(test, feature = "workspace-ui"))]
-                        reported_frames: 0,
-                        worker,
-                    });
-                    true
-                }
-                Err(_) => false,
-            }
-        } else {
-            self.finalizer.as_ref().is_some_and(|worker| worker.send(work).is_ok())
-        };
+        let accepted = self.finalizer.as_ref().is_some_and(|worker| worker.send(work).is_ok());
         if !accepted {
             if let Some(generation) = interrupted_generation {
                 self.interrupted_captures.retain(|_, owner| *owner != generation);
@@ -4004,19 +3832,17 @@ impl Service {
     }
 
     fn stopped(&mut self, stopped: Stopped) -> io::Result<()> {
-        self.saved_audio_drains.remove(&format!("take-{}", stopped.id));
         let Stopped {
             archives,
             archive_ready,
             id,
-            live_coverage,
-            live_speech,
             seal,
             finishing_caption,
             preferences,
             primary_ready,
             takes,
             notices,
+            live_warning,
             discarded,
         } = stopped;
         if discarded {
@@ -4055,6 +3881,9 @@ impl Service {
         for message in notices {
             self.notice(message);
         }
+        if let Some(warning) = live_warning {
+            self.notice(warning);
+        }
         for take in takes {
             self.takes.insert(take.id.clone(), take);
         }
@@ -4068,13 +3897,7 @@ impl Service {
             // The first selected route alone owns recognition. An auxiliary track cannot trigger another note, writing statistic or clipboard action.
             let enqueued = (|| {
                 let store = self.store()?;
-                let job = store.enqueue_streamed_take(&id, cfg, preferences.retention, live_coverage, preferences.may_reuse_live())?;
-                if preferences.retention.text.is_some()
-                    && let Some(request @ SpeakerRequest::Automatic { live: None, .. }) = self.job_speakers.get(&job.id)
-                    && let Err(error) = store.save_speaker_intent(&job.id, &request.intent())
-                {
-                    self.notice(format!("Could not retain the Meeting's speaker request for restart: {error}"));
-                }
+                let job = store.enqueue_streamed_take(&id, cfg, preferences.retention)?;
                 self.queue(job, cfg)
             })();
             if let Err(error) = enqueued {
@@ -4085,7 +3908,7 @@ impl Service {
                 self.job_speakers.remove(&format!("take-{id}"));
                 return Err(error);
             }
-            self.live_jobs.insert(format!("take-{id}"), live_speech);
+            self.live_jobs.insert(format!("take-{id}"));
             self.publish_catalog();
             self.publish_recovery();
         } else {
@@ -4230,18 +4053,6 @@ impl Service {
             }
             self.live_speaker_reports = reports;
         }
-        #[cfg(any(test, feature = "workspace-ui"))]
-        for (id, drain) in &mut self.saved_audio_drains {
-            let snapshot = drain.monitor.snapshot();
-            if snapshot.committed_frames > drain.reported_frames && snapshot.captured_frames > 0 {
-                drain.reported_frames = snapshot.committed_frames;
-                let _ = self.ui.send(Update::HudLiveDrain {
-                    id: id.clone(),
-                    progress: local_asr::DecodeProgress { completed: drain.reported_frames, total: snapshot.captured_frames },
-                    at: Instant::now(),
-                });
-            }
-        }
         if self.stop_tail.as_ref().is_some_and(|tail| Instant::now() >= tail.deadline)
             && self.capture.as_ref().is_some_and(|(_, take)| !matches!(take.status(), InputStatus::Failed(_)))
         {
@@ -4375,13 +4186,14 @@ impl Service {
                 }
             }
             let cancelled_import = import.as_ref().is_some_and(|run| run.cancelled());
-            let live = self.live_jobs.remove(&id).is_some();
+            let live = self.live_jobs.remove(&id);
             if live {
                 self.history_entries = None;
             }
             #[cfg(any(test, feature = "workspace-ui"))]
             let completed_take = id.clone();
             let session_retry = self.session_retries.remove(&id).is_some();
+            let mut pending_import_labels = None;
             match w
                 .join()
                 .unwrap_or_else(|_| Err(problem("Transcription worker stopped unexpectedly.")))
@@ -4414,9 +4226,9 @@ impl Service {
                     });
                     let plain_for_labels = import_label.as_ref().map(|_| result.clone());
                     self.finish_transcription(id.clone(), result, true);
-                    if let (Some((attempt, model)), Some(plain)) = (import_label, plain_for_labels) {
-                        self.enqueue_import_labels(id, model, plain, attempt);
-                    }
+                    pending_import_labels = import_label.and_then(|(attempt, model)| {
+                        plain_for_labels.map(|plain| (id.clone(), model, plain, attempt))
+                    });
                 }
                 Err(_) if cancelled_import => self.finish_import_cancellation(&id),
                 Err(e) => {
@@ -4432,6 +4244,11 @@ impl Service {
             }
             self.publish_catalog();
             self.publish_recovery();
+            // Publish the completed plain import before its optional label
+            // attempt reports immediate degradation or queues its worker.
+            if let Some((id, model, plain, attempt)) = pending_import_labels {
+                self.enqueue_import_labels(id, model, plain, attempt);
+            }
             #[cfg(any(test, feature = "workspace-ui"))]
             if !self.speakers_running.contains(&completed_take) {
                 self.finish_hud(&completed_take);
@@ -4443,8 +4260,8 @@ impl Service {
             live_busy,
             usize::from(self.settings.background_jobs()),
             self.running.len(),
-            self.running.keys().any(|id| self.live_jobs.contains_key(id)),
-            |id| self.live_jobs.contains_key(id),
+            self.running.keys().any(|id| self.live_jobs.contains(id)),
+            |id| self.live_jobs.contains(id),
         ) {
             let retry_policy = self.retry_policies.remove(&id);
             let import = self.pending_imports.start(&id);
@@ -4463,7 +4280,7 @@ impl Service {
                     if let Some(proof) = live_proof {
                         store = store.with_live_speaker_proof(proof);
                     }
-                    if !self.live_jobs.contains_key(&id) {
+                    if !self.live_jobs.contains(&id) {
                         let label_import = import.as_ref().and_then(|attempt| attempt.meeting_model()).is_some();
                         let reuse_resident = self.settings.background_jobs() == 1 || label_import;
                         store = store.with_background_gate(self.background_paused.clone(), reuse_resident);
@@ -4473,21 +4290,6 @@ impl Service {
                         return thread::Builder::new()
                             .name("utterlane-session-recovery".into())
                             .spawn(move || store.recover_session_audio(&job, &v, &selection, source));
-                    }
-                    #[cfg(any(test, feature = "workspace-ui"))]
-                    if let Some(&context) = self.live_jobs.get(&id) {
-                        let ui = self.ui.clone();
-                        let take = id.clone();
-                        let caption_ui = ui.clone();
-                        let caption_take = take.clone();
-                        return store.spawn_with_live_progress(&id, v, retry_policy, context,
-                            move |event| {
-                                let _ = ui.send(Update::HudSpeechPass { id: take.clone(), event, at: Instant::now() });
-                            },
-                            move |caption| {
-                                let _ = caption_ui.send(Update::HudCaption { id: caption_take.clone(), caption });
-                            },
-                        );
                     }
                     match retry_policy {
                         Some(policy) => store.spawn_with_retention(&id, v, policy),
@@ -4552,11 +4354,6 @@ impl Service {
             let ui = self.ui.clone();
             #[cfg(any(test, feature = "workspace-ui"))]
             let speaker_ui = self.ui.clone();
-            let default_policy = self.settings.retention_policy();
-            let retained_policy = match &work {
-                LabelWork::Take { id, .. } => self.catalog.get(id).and_then(|job| job.retention).unwrap_or(default_policy),
-                LabelWork::Import(_) => default_policy,
-            };
             self.label_worker = Some(thread::spawn(move || match work {
                 LabelWork::Take { id, request } => {
                     let store = store.with_cancellation(cancel.clone());
@@ -4606,7 +4403,9 @@ impl Service {
                             .result(&id)?
                             .ok_or_else(|| problem("Plain transcript is no longer retained."))?;
                         let fresh = match &request {
-                            SpeakerRequest::Automatic { model, live } => store.enqueue_speaker_relabel(&id, None, retained_policy, model, live.as_ref())?,
+                            // Automatic labeling uses existing live/timed words only.
+                            // It never creates a fresh full speech pass.
+                            SpeakerRequest::Automatic { .. } => None,
                             SpeakerRequest::Manual { model, selection, policy } => store.enqueue_import_relabel(&id, selection.as_ref(), *policy, model)?,
                             // A switched take must never be relabelled retroactively by a fresh full-take decode.
                             SpeakerRequest::Segmented { .. } | SpeakerRequest::One => None,
@@ -4783,10 +4582,14 @@ impl Service {
             return;
         }
         if !attempt.has_bound_clock(&plain.raw) {
-            self.notice(format!(
-                "Preparing a fresh timed transcription for speaker labels on {}. The plain transcript is already available.",
-                self.catalog.get(&id).map_or_else(|| id.clone(), source_title)
-            ));
+            let error = format!(
+                "Optional speaker labels unavailable for {id}: this import did not capture verified word timing. Plain transcription is independent."
+            );
+            #[cfg(any(test, feature = "workspace-ui"))]
+            self.send(Update::SpeakerLabelingFinished { id, error: Some(error) });
+            #[cfg(not(any(test, feature = "workspace-ui")))]
+            self.notice(error);
+            return;
         }
         let generation = attempt.meeting_generation();
         self.speakers_running.insert(id.clone());
@@ -4855,7 +4658,25 @@ impl Service {
             && session_open
         {
             if has_text {
-                if let Err(error) = self.enqueue_label_request(&id, request) {
+                let fresh_relabel = self
+                    .store()
+                    .ok()
+                    .and_then(|store| store.import_relabel_parent(&id).ok().flatten())
+                    .is_some();
+                if matches!(&request, SpeakerRequest::Automatic { live: None, .. }) && !fresh_relabel {
+                    let error = format!(
+                        "Optional speaker labels unavailable for {id}: live speaker labeling did not start. Plain transcription is independent."
+                    );
+                    if let Err(error) = self.finish_speaker_request(&id) {
+                        self.notice(format!("Could not persist the final speaker outcome for {id}: {error}"));
+                    }
+                    #[cfg(any(test, feature = "workspace-ui"))]
+                    self.send(Update::SpeakerLabelingFinished { id: id.clone(), error: Some(error) });
+                    #[cfg(any(test, feature = "workspace-ui"))]
+                    self.finish_hud(&id);
+                    #[cfg(not(any(test, feature = "workspace-ui")))]
+                    self.notice(error);
+                } else if let Err(error) = self.enqueue_label_request(&id, request) {
                     self.notice(format!("Could not queue speaker labels: {error}"));
                 }
             } else {
@@ -5007,10 +4828,16 @@ impl Service {
             .then(utterlane_audio_input::cue::PlaybackBlock::begin);
         if captions_only {
             // Deliberately choose this before creating any ID, journal, route receipt, notebook slot or job. Failure never falls back to saved recording.
-            let handle = TransientLecture::start(
+            let handle = match TransientLecture::start(
                 preferences.native_sources(),
                 preferences.selection.clone(),
-            )?;
+            ) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    self.notice(error.to_string());
+                    return Ok(());
+                }
+            };
             self.delivery.started("", "Lecture", origin, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
             self.active_preferences = Some(preferences);
             self.cue_playback_block = cue_playback_block;
@@ -5043,19 +4870,28 @@ impl Service {
                         language: None,
                         resources: Default::default(),
                     });
-                    sink = sink
-                        .fixture_with_owned_live(selection)
-                        .with_pre_normalized_live_audio(preferences.pre_normalize_live_audio)
-                        .with_live_join_mode(preferences.live_join_mode);
+                    sink = sink.fixture_with_owned_live(selection);
                 }
                 fixture.sink = Some(sink);
             }
+            #[cfg(test)]
+            let fixture_speaker = model_for_speakers.cloned().map(|model| {
+                let started = self.start_live_speaker_session(&id, model.clone());
+                (model, started.map(|(_capture, result)| result))
+            });
             if transcribing {
                 self.delivery.started(&id, &self.mode, origin, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
             }
             self.active_preferences = Some(preferences);
             self.cue_playback_block = cue_playback_block;
             self.capture_generation = self.capture_generation.wrapping_add(1);
+            #[cfg(test)]
+            if let Some((model, live)) = fixture_speaker {
+                self.job_speakers.insert(
+                    format!("take-{id}"),
+                    SpeakerRequest::Automatic { model, live },
+                );
+            }
             self.send(Update::FixtureCaptureOpened(id.clone()));
             self.capture = Some((id, capture));
             self.publish_capture();
@@ -5113,8 +4949,6 @@ impl Service {
             speaker_capture,
             recording::tracks::CaptureBehavior {
                 one_speaker: preferences.one_speaker,
-                pre_normalize_live_audio: preferences.pre_normalize_live_audio,
-                live_join_mode: preferences.live_join_mode,
             },
         );
         let mut handle = match handle {
@@ -5149,7 +4983,7 @@ impl Service {
         #[cfg(any(test, feature = "workspace-ui"))]
         if let Some(committed) = committed_segments {
             if stream_typing {
-                let allow_partial = preferences.may_reuse_live() && self.settings.vocabulary.is_empty();
+                let allow_partial = self.settings.vocabulary.is_empty();
                 self.delivery.watch_stream(format!("take-{id}"), committed, allow_partial);
             } else {
                 self.delivery.watch_home_segments(committed);
@@ -5547,17 +5381,6 @@ impl Service {
                 }));
             }
             #[cfg(test)]
-            Request::FixtureLiveJoinModes(reply) => {
-                let modes = match &self.capture {
-                    Some((_, Capture::Fixture(fixture))) => fixture
-                        .sink
-                        .as_ref()
-                        .and_then(|sink| sink.fixture_live_join_modes()),
-                    _ => None,
-                };
-                let _ = reply.send(modes);
-            }
-            #[cfg(test)]
             Request::FixtureSinkAudio(frames, sample) => {
                 if let Some((_, Capture::Fixture(fixture))) = &mut self.capture
                     && let Some(sink) = &mut fixture.sink
@@ -5746,6 +5569,8 @@ impl Service {
             Request::FixtureLabelTask(task) => self.label_fixture = Some(task),
             #[cfg(test)]
             Request::FixtureSpeakerFactory(factory) => self.speaker_factory = Some(factory),
+            #[cfg(test)]
+            Request::FixtureSpeakerUnavailable => self.speaker_unavailable = true,
             #[cfg(test)]
             Request::FixtureTimedLabel(id, plain) => {
                 self.job_speakers.insert(id.clone(), SpeakerRequest::Automatic {
@@ -6319,24 +6144,18 @@ mod segmented_track_tests {
     }
 
     #[test]
-    fn finishing_progress_sums_only_bounded_session_intervals() {
+    fn switched_away_sessions_still_report_drain_work_without_a_finishing_estimate() {
         let mut track = LiveSpeakerTrack::from_single(
             fixture(0),
             Some(5_000),
-            "Speaker labels stopped — earlier labels kept".into(),
+            "Speaker labels stopped - earlier labels kept".into(),
         );
         track.push(
             8_000,
             fixture(8_000),
-            "Speaker labels from 0:08 — earlier words stay unlabelled".into(),
+            "Speaker labels from 0:08 - earlier words stay unlabelled".into(),
         );
-        let (total, completed, rate) = track.finishing_progress(20_000).unwrap();
-        assert!((total - 17.0).abs() < 1e-9, "sessions cover 0..5s and 8..20s: {total}");
-        assert_eq!(completed, 0.0);
-        assert!(rate > 0.0);
-        track.end_active(Some(12_000), "Speaker labels stopped — earlier labels kept".into());
-        let (total, _, _) = track.finishing_progress(20_000).unwrap();
-        assert!((total - 9.0).abs() < 1e-9, "ended sessions cover 0..5s and 8..12s: {total}");
+        track.end_active(Some(12_000), "Speaker labels stopped - earlier labels kept".into());
         assert!(track.live_progress().is_some(), "inactive switched-away sessions still report drain work");
         assert!(!track.live_progress().unwrap().3);
     }

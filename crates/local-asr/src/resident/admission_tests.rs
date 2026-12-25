@@ -2,33 +2,14 @@ use super::{ADMISSION, Cancellation, admission::Waiter};
 use crate::RecordingPriority;
 use std::{
     io,
-    sync::{Mutex, MutexGuard, mpsc},
+    sync::mpsc,
     thread,
     time::Duration,
 };
 
 const DEADLINE: Duration = Duration::from_secs(5);
 
-pub(super) struct Resident {
-    _serial: MutexGuard<'static, ()>,
-}
-
-impl Resident {
-    pub(super) fn enabled() -> Self {
-        static SERIAL: Mutex<()> = Mutex::new(());
-        let fixture = Self {
-            _serial: SERIAL.lock().unwrap_or_else(|error| error.into_inner()),
-        };
-        super::enable();
-        fixture
-    }
-}
-
-impl Drop for Resident {
-    fn drop(&mut self) {
-        super::shutdown();
-    }
-}
+pub(super) use crate::ResidentTestGuard as Resident;
 
 fn start_waiters(
     requests: impl IntoIterator<Item = (&'static str, Waiter<'static>)>,

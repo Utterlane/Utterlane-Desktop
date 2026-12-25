@@ -628,7 +628,6 @@ fn quit_reaps_delayed_engine_and_leaves_current_and_queued_journals_pending() {
     for id in ["first", "second"] {
         let mut sink = PcmSink::new(root, id).unwrap();
         sink.accept(format, &[1, 2, 3]).unwrap();
-        sink.commit_segment(0, 3, "saved words").unwrap();
         sink.finish().unwrap();
         let path = root.join(format!("capture-{id}.ulc"));
         originals.push((path.clone(), fs::read(path).unwrap()));
@@ -716,7 +715,7 @@ fn quit_reaps_delayed_engine_and_leaves_current_and_queued_journals_pending() {
 }
 
 #[test]
-fn stopping_live_reaps_blocked_pcm_writer_without_cancelling_independent_speaker_child() {
+fn abandoning_live_capture_reaps_blocked_pcm_writer_without_cancelling_independent_speaker_child() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let (selection, _owner) = synthetic_selection(root);
@@ -748,14 +747,11 @@ fn stopping_live_reaps_blocked_pcm_writer_without_cancelling_independent_speaker
     sink.accept(format, &vec![1000; 192000]).unwrap();
     let witness = started_child(&selection.model, None).unwrap();
     let start = Instant::now();
-    let summary = sink.finish().unwrap().summary.unwrap();
+    drop(sink);
     assert!(start.elapsed() < Duration::from_secs(3));
     assert_child_terminated(&witness, &selection.model);
     assert!(!monitor.snapshot().worker_running);
-    assert_eq!(
-        recording::inspect(root, "live").unwrap().summary,
-        Some(summary)
-    );
+    let summary = recording::inspect(root, "live").unwrap().summary.unwrap();
     assert_eq!(summary.frames, 192000);
     assert_eq!(summary.segments, 0);
     assert!(

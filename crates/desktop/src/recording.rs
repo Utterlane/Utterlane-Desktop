@@ -7,10 +7,6 @@ pub mod tracks;
 #[path = "transient.rs"]
 pub mod transient;
 
-use crate::{
-    live::{Live, LiveMonitor, OwnedLive},
-    transcription::EngineSelection,
-};
 use capture_store::{PcmFormat, Record, Recorder, State, Store, Summary, Tail};
 use std::{
     fs, io,
@@ -261,7 +257,112 @@ fn publish_new(
 
 /// Explicit user action only. Leaving recovery or failing export does not call this.
 pub fn discard(root: &Path, id: &str) -> io::Result<()> {
-    tracks::release::discard_member(root, id)
+    tracks::release::discard_member(root, id)?;
+    clear_live_warning(root, id)
+}
+
+/// Durable per-take warning written when live recognition fails or skips audio.
+/// The manifest copies it so the warning survives restart without replaying
+/// the saved recording.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LiveWarningFile {
+    version: u8,
+    warning: String,
+}
+
+/// Maximum warning text retained in the sidecar and manifest. Local-asr's
+/// diagnostic tail is bounded separately, so oversized diagnostics are
+/// truncated at a UTF-8 boundary instead of making the sidecar unreadable.
+const LIVE_WARNING_BYTES: usize = 16 * 1024;
+const LIVE_WARNING_FILE_BYTES: u64 = 128 * 1024;
+
+fn bounded_live_warning(warning: &str) -> String {
+    if warning.len() <= LIVE_WARNING_BYTES {
+        return warning.to_owned();
+    }
+    const SUFFIX: &str = "… [truncated]";
+    let mut end = LIVE_WARNING_BYTES - SUFFIX.len();
+    while end > 0 && !warning.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bounded = warning[..end].to_owned();
+    bounded.push_str(SUFFIX);
+    bounded
+}
+
+fn live_warning_path(root: &Path, id: &str) -> io::Result<PathBuf> {
+    if id.is_empty()
+        || id.len() > 100
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid take ID for live warning.",
+        ));
+    }
+    Ok(root.join(format!("capture-live-warning-{id}.json")))
+}
+
+pub(crate) fn write_live_warning(root: &Path, id: &str, warning: &str) -> io::Result<()> {
+    let path = live_warning_path(root, id)?;
+    let warning = bounded_live_warning(warning);
+    if warning.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Live recognition warning is empty.",
+        ));
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(root)?;
+    serde_json::to_writer(
+        staged.as_file_mut(),
+        &LiveWarningFile {
+            version: 1,
+            warning,
+        },
+    )?;
+    use std::io::Write;
+    staged.as_file_mut().write_all(b"\n")?;
+    staged.as_file().sync_all()?;
+    staged.persist(path)?;
+    Ok(())
+}
+
+pub fn read_live_warning(root: &Path, id: &str) -> io::Result<Option<String>> {
+    let path = live_warning_path(root, id)?;
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if crate::transcription::is_link(&meta)
+        || !meta.is_file()
+        || meta.len() > LIVE_WARNING_FILE_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Damaged live recognition warning file.",
+        ));
+    }
+    let file: LiveWarningFile = serde_json::from_reader(fs::File::open(path)?)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if file.version != 1 || file.warning.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Damaged live recognition warning file.",
+        ));
+    }
+    Ok(Some(bounded_live_warning(&file.warning)))
+}
+
+pub(crate) fn clear_live_warning(root: &Path, id: &str) -> io::Result<()> {
+    let path = live_warning_path(root, id)?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -361,7 +462,21 @@ struct CaptureArchive {
 }
 
 /// Writable end of one take. The first real PCM block supplies its format. There is no synthetic rate, silence, extra queue, or finish-on-drop.
+/// Map a 16 kHz recognition-clock frame to the source capture clock. The
+/// journal and speaker timeline stay on the original clock, so a 48 kHz stereo
+/// source must keep its duration instead of being inflated by sample/channel
+/// count.
+pub(crate) fn source_frame_for_recognition(frame: u64, sample_rate: u32) -> u64 {
+    ((u128::from(frame) * u128::from(sample_rate.max(1))) / 16_000u128) as u64
+}
+
+/// Map a source capture-clock frame count to the 16 kHz recognition clock.
+pub(crate) fn recognition_frame_for_source(frame: u64, sample_rate: u32) -> u64 {
+    ((u128::from(frame) * 16_000u128) / u128::from(sample_rate.max(1))) as u64
+}
+
 pub struct PcmSink {
+    root: PathBuf,
     archive: Option<CaptureArchive>,
     store: Store,
     // Standalone writers check group reservations under the namespace lock when creating their first journal. An owning track group has already reserved its exact IDs.
@@ -371,8 +486,6 @@ pub struct PcmSink {
     frames: u64,
     segments: u64,
     failed: bool,
-    live: Option<Live>,
-    owned_live: Option<OwnedLive>,
     speakers: Option<crate::live_speakers::CaptureSpeakers>,
     /// Switched-away sessions whose audio is bounded at their cutoff but whose
     /// workers stay alive for late ASR words until this take finishes.
@@ -380,11 +493,14 @@ pub struct PcmSink {
     speaker_feed: crate::live_speakers::SpeakerFeed,
     live_text: Option<Sender<String>>,
     words: Arc<WordClock>,
+    live: Option<crate::live::LiveCapture>,
+    live_monitor: Option<crate::live::LiveMonitor>,
 }
 
 impl PcmSink {
     pub fn new(root: &Path, id: &str) -> io::Result<Self> {
         Ok(Self {
+            root: root.to_owned(),
             archive: None,
             store: Store::open(root)?,
             standalone_root: Some(root.canonicalize()?),
@@ -393,48 +509,35 @@ impl PcmSink {
             frames: 0,
             segments: 0,
             failed: false,
-            live: None,
-            owned_live: None,
             speakers: None,
             draining_speakers: Vec::new(),
             speaker_feed: crate::live_speakers::SpeakerFeed::default(),
             live_text: None,
             words: Arc::new(WordClock::default()),
+            live: None,
+            live_monitor: None,
         })
     }
 
-    pub fn new_with_live(root: &Path, id: &str, selection: EngineSelection) -> io::Result<Self> {
+    /// Start the Mobile-style bounded-window streaming pipeline for this take.
+    /// Recognition begins lazily on the first committed PCM block, so device
+    /// setup and capture never wait for model preparation.
+    pub fn new_with_live(
+        root: &Path,
+        id: &str,
+        selection: crate::transcription::EngineSelection,
+    ) -> io::Result<Self> {
         let mut sink = Self::new(root, id)?;
-        if OwnedLive::can_try(&selection) {
-            let feed = sink.speaker_feed.clone();
-            sink.owned_live = Some(OwnedLive::new(selection, feed));
-        } else {
-            sink.live = Some(Live::start_recording(selection));
-        }
+        let capture = crate::live::LiveCapture::new(selection);
+        sink.live_monitor = Some(capture.monitor());
+        sink.live = Some(capture);
         Ok(sink)
     }
 
-    /// Set the preference before the capture starts. Only a compatible timed reader uses it.
-    pub fn with_pre_normalized_live_audio(mut self, enabled: bool) -> Self {
-        if let Some(live) = &mut self.owned_live {
-            live.pre_normalize_audio = enabled;
-        }
-        self
-    }
-
-    /// Snapshot the timed window ownership choice before capture starts. Active takes keep it.
-    pub fn with_live_join_mode(mut self, mode: crate::settings::LiveJoinMode) -> Self {
-        if let Some(live) = &mut self.owned_live {
-            live.join_mode = mode;
-            live.monitor.set_join_mode(mode);
-        }
-        self
-    }
-
-    fn with_selection(
+    pub fn with_selection(
         root: &Path,
         id: &str,
-        selection: Option<EngineSelection>,
+        selection: Option<crate::transcription::EngineSelection>,
     ) -> io::Result<Self> {
         match selection {
             Some(selection) => Self::new_with_live(root, id, selection),
@@ -442,9 +545,19 @@ impl PcmSink {
         }
     }
 
-    pub fn live_monitor(&self) -> Option<LiveMonitor> {
-        self.live.as_ref().map(|live| live.monitor.clone())
-            .or_else(|| self.owned_live.as_ref().map(|live| live.monitor.clone()))
+    pub fn live_monitor(&self) -> Option<crate::live::LiveMonitor> {
+        self.live_monitor.clone()
+    }
+
+    #[cfg(feature = "controller-test-fixtures")]
+    pub fn fixture_with_owned_live(
+        mut self,
+        selection: crate::transcription::EngineSelection,
+    ) -> Self {
+        let capture = crate::live::LiveCapture::fixture(selection);
+        self.live_monitor = Some(capture.monitor());
+        self.live = Some(capture);
+        self
     }
 
     /// Follow the primary input independently of recognition; timed words are optional display evidence.
@@ -519,36 +632,63 @@ impl PcmSink {
         cutoff_ms
     }
 
-    /// Apply already-computed live results on the sole journal writer. This may synchronize a segment to disk; it never waits for inference. Normal audio callbacks drive this automatically via the storage consumer.
-    pub fn poll_live(&mut self) {
-        if let Some(mut live) = self.live.take() {
-            live.drain(|s| self.commit_segment(s.start_frame, s.end_frame, &s.text));
-            self.live = Some(live);
-        }
-        if let Some(mut live) = self.owned_live.take() {
-            if let Some(fallback) = live.drain(|s| self.commit_segment(s.start_frame, s.end_frame, &s.text)) {
-                self.live = Some(live.into_untimed(fallback));
-            } else {
-                self.owned_live = Some(live);
-            }
-        }
-    }
-
     /// Used directly by the bounded audio-input consumer worker. `Ok` means every sample in this block has been committed. An error terminates this sink; a later block cannot bridge missing audio.
     pub fn accept(&mut self, format: InputFormat, samples: &[i16]) -> io::Result<()> {
         self.ensure_healthy()?;
-        let result = self.write_pcm(format, samples);
+        let result = self.write_pcm(format, samples).and_then(|_| self.drain_live());
         if result.is_err() {
             self.failed = true;
-        } else if self.live.is_some() || self.owned_live.is_some() {
-            // After a downgrade, the next callback feeds the untimed scheduler. Earlier audio stays in the journal.
-            let was_untimed = self.live.is_some();
-            self.poll_live();
-            if was_untimed && let Some(live) = &mut self.live {
-                live.offer(format, self.frames, samples);
-            }
         }
         result
+    }
+
+    fn drain_live(&mut self) -> io::Result<()> {
+        if self.live.is_none() {
+            return Ok(());
+        }
+        let segments = self
+            .live
+            .as_mut()
+            .map(crate::live::LiveCapture::drain)
+            .unwrap_or_default();
+        for segment in segments {
+            self.commit_live_segment(segment)?;
+        }
+        Ok(())
+    }
+
+    fn commit_live_segment(
+        &mut self,
+        segment: crate::transcription::CommittedSegment,
+    ) -> io::Result<()> {
+        if segment.text.trim().is_empty() {
+            return Ok(());
+        }
+        let Some((format, _)) = &self.active else {
+            return Ok(());
+        };
+        let map = |frame: u64| -> u64 {
+            source_frame_for_recognition(frame, format.sample_rate)
+        };
+        let end = map(segment.end_frame).min(self.frames);
+        if end == 0 {
+            return Ok(());
+        }
+        let start = map(segment.start_frame).min(end.saturating_sub(1));
+        self.commit_segment(start, end, &segment.text)?;
+        if let Some(monitor) = &self.live_monitor {
+            monitor.committed(&crate::live::LiveSegment {
+                start_frame: segment.start_frame,
+                end_frame: segment.end_frame,
+                text: segment.text.clone(),
+            });
+        }
+        let words = crate::live::speaker_words_for_segment(&segment.words);
+        if !words.is_empty() {
+            self.speaker_feed.words(words, end);
+        }
+        self.speaker_feed.committed(end);
+        Ok(())
     }
 
     fn ensure_healthy(&self) -> io::Result<()> {
@@ -585,14 +725,23 @@ impl PcmSink {
             ));
         }
         self.frames = recorder.append_pcm(samples)?;
+        if first && let Some(live) = &mut self.live {
+            let follower = recorder.follow_pcm();
+            live.start(
+                follower,
+                InputFormat {
+                    sample_rate: format.sample_rate,
+                    channels: format.channels,
+                },
+            );
+        }
+        if let Some(monitor) = &self.live_monitor {
+            let recognition_frames =
+                recognition_frame_for_source(self.frames, format.sample_rate);
+            monitor.captured(recognition_frames);
+        }
         if first && let Some(speakers) = &self.speakers {
             speakers.follow(recorder.follow_pcm(), InputFormat { sample_rate: format.sample_rate, channels: format.channels });
-        }
-        if let Some(live) = &mut self.owned_live {
-            live.captured(self.frames);
-            if live.needs_reader() {
-                live.attach(InputFormat { sample_rate: format.sample_rate, channels: format.channels }, recorder.follow_pcm());
-            }
         }
         if let Some(archive) = self.archive.take() {
             let reader = recorder.follow_pcm();
@@ -645,22 +794,6 @@ impl PcmSink {
     }
 
     #[cfg(feature = "controller-test-fixtures")]
-    pub fn fixture_with_owned_live(mut self, selection: EngineSelection) -> Self {
-        let feed = self.speaker_feed.clone();
-        self.owned_live = Some(OwnedLive::new(selection, feed));
-        self
-    }
-
-    #[cfg(feature = "controller-test-fixtures")]
-    pub fn fixture_live_join_modes(
-        &self,
-    ) -> Option<(crate::settings::LiveJoinMode, crate::settings::LiveJoinMode)> {
-        self.owned_live
-            .as_ref()
-            .map(|live| (live.join_mode, live.monitor.join_mode()))
-    }
-
-    #[cfg(feature = "controller-test-fixtures")]
     pub fn fixture_words(&self, boundary: u64, words: Vec<(u64, u64, String)>) {
         self.speaker_feed.words(
             words
@@ -678,22 +811,21 @@ impl PcmSink {
 
     pub fn finish(mut self) -> io::Result<Take> {
         self.end_pcm_followers();
-        if let Some(live) = self.owned_live.take() {
-            live.finish(|s| self.commit_segment(s.start_frame, s.end_frame, &s.text));
-        }
-        self.poll_live();
-        // Keep useful in-flight resident work when it can extend the prefix, even if an audible tail still needs decoding. Native input was already released.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while self.live.as_ref().is_some_and(Live::can_drain_live_prefix) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-            self.poll_live();
-        }
-        drop(self.live.take());
         self.ensure_healthy()?;
+        let mut live = self.live.take();
+        if let Some(live) = &mut live {
+            live.finish_and_wait(|segment| self.commit_live_segment(segment))?;
+        }
         let (format, recorder) = self
             .active
+            .take()
             .ok_or_else(|| io::Error::other("capture stopped before the first block"))?;
         recorder.finish()?;
+        // Seal the journal before persisting the optional warning sidecar and
+        // keep sidecar I/O best-effort: a warning must never block sealing.
+        if let Some(warning) = self.live_monitor.as_ref().and_then(|monitor| monitor.warning()) {
+            let _ = write_live_warning(&self.root, &self.id, &warning);
+        }
         if let Some(speakers) = self.speakers.take() {
             speakers.finish();
         }
@@ -713,11 +845,6 @@ impl PcmSink {
     }
 
     fn end_pcm_followers(&mut self) {
-        if let Some(live) = &self.owned_live {
-            live.input_closed();
-        } else if let Some(live) = &self.live {
-            live.monitor.input_closed();
-        }
         if let Some((_, recorder)) = &mut self.active {
             recorder.end_pcm_followers();
         }
@@ -729,7 +856,7 @@ impl PcmSink {
 pub struct RunningTake {
     input: InputSession,
     sink: Arc<Mutex<PcmSink>>,
-    live: Option<LiveMonitor>,
+    live: Option<crate::live::LiveMonitor>,
     words: Arc<WordClock>,
     wall_start: SystemTime,
     reminder: HourlyReminder,
@@ -744,12 +871,13 @@ impl RunningTake {
         Self::start_source(root, id, CaptureSource::Input(mic.map(str::to_owned)), None)
     }
 
-    /// Explicit opt-in for dictation or a meeting. Missing/incompatible models disable captions only, and do not gate microphone startup.
+    /// Explicit opt-in for dictation or a meeting. Missing or incompatible
+    /// models disable live captions only and never gate microphone startup.
     pub fn start_with_live(
         root: &Path,
         id: &str,
         mic: Option<&str>,
-        selection: EngineSelection,
+        selection: crate::transcription::EngineSelection,
     ) -> io::Result<Self> {
         Self::start_source(
             root,
@@ -759,16 +887,17 @@ impl RunningTake {
         )
     }
 
-    pub fn live_monitor(&self) -> Option<LiveMonitor> {
+    pub fn live_monitor(&self) -> Option<crate::live::LiveMonitor> {
         self.live.clone()
     }
 
-    /// Capture one explicit input or playback endpoint, with optional independent live recognition.
+    /// Capture one explicit input or playback endpoint, with optional
+    /// Mobile-style streaming recognition on the primary route.
     pub fn start_source(
         root: &Path,
         id: &str,
         source: CaptureSource,
-        selection: Option<EngineSelection>,
+        selection: Option<crate::transcription::EngineSelection>,
     ) -> io::Result<Self> {
         Self::start_observed(
             PcmSink::with_selection(root, id, selection)?,
@@ -785,7 +914,6 @@ impl RunningTake {
         ended: impl FnOnce(u64, Option<&InputError>) + Send + 'static,
     ) -> io::Result<Self> {
         let live = sink.live_monitor();
-        let closing_live = live.clone();
         let words = sink.words.clone();
         let sink = Arc::new(Mutex::new(sink));
         let writer = Arc::clone(&sink);
@@ -807,9 +935,6 @@ impl RunningTake {
             },
             move |frames, error| {
                 // Native delivery and queued PCM writes have ended, including the requested Stop tail.
-                if let Some(monitor) = &closing_live {
-                    monitor.input_closed();
-                }
                 ended(frames, error);
             },
         )
@@ -848,7 +973,9 @@ impl RunningTake {
             self.words.start().elapsed(),
             self.words.last_word(),
             &levels,
-            self.live.as_ref().is_some_and(LiveMonitor::has_wordless_decode),
+            self.live
+                .as_ref()
+                .is_some_and(crate::live::LiveMonitor::has_wordless_decode),
         );
         RecordingAwareness { levels, sequence, warning }
     }
@@ -1186,9 +1313,7 @@ mod speaker_lifecycle_tests {
     }
 
     #[test]
-    fn switched_away_session_finishes_with_final_rows_and_completed_progress_on_stop() {
-        use crate::finalization::{ESTIMATE_STALE_AFTER, FinishingPlan, FinishingProgress, StagePlan};
-
+    fn switched_away_session_finishes_with_final_rows_on_stop() {
         let _serial = crate::live_speakers::backend_tests::SERIAL.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut sink = PcmSink::new(dir.path(), "switch-finish").unwrap();
@@ -1253,33 +1378,6 @@ mod speaker_lifecycle_tests {
         assert!(snapshot.finishing);
         assert_eq!(snapshot.consumed_frames, 16_000);
         assert_eq!(snapshot.processed_frames, 16_000);
-
-        // The service plan freezes the bounded session span; the finishing
-        // observation must complete it without leaving a sub-100% stale stage.
-        let start = Instant::now();
-        let mut finishing = FinishingProgress::new_at(
-            FinishingPlan::new(16_000, StagePlan::from_seconds(1.0, 1.0, 4.0)).with_live_speakers(
-                Some(StagePlan::from_seconds(1.0, 0.0, snapshot.audio_per_wall)),
-            ),
-            start,
-        );
-        finishing.observe_live_speaker_snapshot(
-            snapshot.processed_frames,
-            snapshot.audio_per_wall,
-            start,
-        );
-        let observed = finishing.live_speaker_projection().unwrap();
-        assert_eq!(observed.fraction, 1.0);
-        assert_eq!(observed.remaining, Duration::ZERO);
-        finishing.finish_live_speakers(start);
-        let projection = finishing.projection();
-        assert_eq!(projection.fraction, 1.0);
-        assert_eq!(projection.remaining, Duration::ZERO);
-        assert_eq!(finishing.stale_at(), None);
-        assert!(!finishing.estimate_unavailable_at(start + ESTIMATE_STALE_AFTER * 2));
-        let live = finishing.live_speaker_projection().unwrap();
-        assert_eq!(live.fraction, 1.0);
-        assert_eq!(live.remaining, Duration::ZERO);
 
         let segments = old_result.wait(&local_asr::Cancellation::default()).unwrap();
         let text: String = segments.iter().map(|segment| segment.text.as_str()).collect();
@@ -1368,5 +1466,51 @@ mod speaker_lifecycle_tests {
         assert!(!old_text.contains("new"), "{old_text}");
         assert!(new_text.contains("new"), "{new_text}");
         assert!(!new_text.contains("late"), "{new_text}");
+    }
+}
+
+#[cfg(test)]
+mod frame_math_tests {
+    use super::{recognition_frame_for_source, source_frame_for_recognition};
+
+    #[test]
+    fn recognition_clock_preserves_duration_for_16k_mono_and_48k_stereo() {
+        for rate in [16_000u32, 48_000] {
+            let one_second = u64::from(rate);
+            assert_eq!(recognition_frame_for_source(one_second, rate), 16_000);
+            assert_eq!(source_frame_for_recognition(16_000, rate), one_second);
+            assert_eq!(recognition_frame_for_source(0, rate), 0);
+            assert_eq!(source_frame_for_recognition(0, rate), 0);
+        }
+        // 48 kHz stereo is still one frame per sample interval, never 3x inflated
+        // by channels or sample rate.
+        assert_eq!(source_frame_for_recognition(8_000, 48_000), 24_000);
+        assert_eq!(recognition_frame_for_source(24_000, 48_000), 8_000);
+        assert_eq!(recognition_frame_for_source(305 * 48_000, 48_000), 305 * 16_000);
+        assert_eq!(source_frame_for_recognition(305 * 16_000, 48_000), 305 * 48_000);
+    }
+
+    #[test]
+    fn live_resampler_matches_16k_mono_and_48k_stereo_frame_math() {
+        use crate::live::Resampler;
+        use utterlane_audio_input::InputFormat;
+
+        let mono_input: Vec<i16> = (0..16_000).map(|i| (i % 1000) as i16).collect();
+        let mut mono = Resampler::default();
+        let mut mono_out = mono.accept(InputFormat { sample_rate: 16_000, channels: 1 }, &mono_input);
+        mono_out.extend(mono.finish());
+        assert_eq!(mono_out, mono_input);
+
+        let mut stereo_input = Vec::with_capacity(48_000 * 2);
+        for frame in 0..48_000 {
+            let value = (frame % 500) as i16;
+            stereo_input.push(value);
+            stereo_input.push(value);
+        }
+        let mut stereo = Resampler::default();
+        let mut stereo_out = stereo.accept(InputFormat { sample_rate: 48_000, channels: 2 }, &stereo_input);
+        stereo_out.extend(stereo.finish());
+        assert_eq!(stereo_out.len(), 16_000);
+        assert!(stereo_out.iter().enumerate().all(|(i, &v)| v == ((i * 3) % 500) as i16));
     }
 }
